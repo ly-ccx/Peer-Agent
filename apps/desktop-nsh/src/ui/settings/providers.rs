@@ -1,11 +1,13 @@
 //! Settings Center `providers` panel (`276pt` master list + 100% full-width detail):
-//! - Provider CRUD + connectivity test + dynamic model listing;
-//! - Restrained header: strictly `1 primary button + ··· borderless overflow menu`;
-//! - Unified `oauth.prompt` interactive loop (ChatGPT PKCE / Grok Device Flow: auth link,
-//!   device code badge, waiting state, manual code/callback submission, cancel);
-//! - ADR 142 Channel Budget & Isolated Billing Calibration (`incognito(true)` WebView
-//!   gated behind explicit consent, coordinated with `OverlayAirspaceCoordinator`, honest
-//!   fallback when WebKitGTK is unavailable, syncing ONLY through host RPCs).
+//! - Grouped channel directory (`groupId` 1:1 with `v0.1.0` `ProviderDirectory.tsx`),
+//!   official vendored brand SVG marks, accurate model counts, and human-readable
+//!   protocol & authentication labels (zero raw internal enums or RPC names);
+//! - Full per-channel model management (view configured models, add model, remove model,
+//!   set default model, test connectivity, refresh remote catalog);
+//! - Conditional OAuth subscription sign-in panel (ONLY shown for genuine OAuth channels
+//!   such as ChatGPT / Grok subscription; hidden on pure API-key channels);
+//! - Channel monthly budget & isolated billing calibration (`incognito(true)` WebView
+//!   gated behind explicit consent and coordinated with `OverlayAirspaceCoordinator`).
 
 #![forbid(unsafe_code)]
 
@@ -18,7 +20,10 @@ use nsh_core::{
 };
 
 use crate::{
-    rpc::{LlmProviderRecord, OAuthSessionPhase, OAuthSessionState},
+    rpc::{
+        LlmProviderRecord, OAuthSessionPhase, OAuthSessionState, auth_method_display_label,
+        oauth_flow_display_label, oauth_status_display_label, protocol_display_label,
+    },
     state::RuntimeBridge,
     ui::{
         airspace::{
@@ -30,15 +35,15 @@ use crate::{
             raised_section_card, recessed_input, secondary_button, segmented_control, settings_row,
             settings_section_card, stat_summary_cell, status_dot,
         },
-        icons::{PeerIconName, peer_icon},
+        icons::{PeerIconName, llm_provider_brand_icon, peer_icon},
         theme::{
             FONT_SIZE_BODY, FONT_SIZE_DISPLAY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE,
-            FrostTheme, RADIUS_PILL, RADIUS_ROW, SETTINGS_MASTER_WIDTH, StatusTone,
+            FrostTheme, RADIUS_ROW, SETTINGS_MASTER_WIDTH, StatusTone,
         },
     },
 };
 
-/// Render state for ADR 142 Isolated Billing Calibration WebView.
+/// Render state for isolated billing calibration WebView.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BillingCalibrationRenderState {
     ConsentRequired,
@@ -47,7 +52,7 @@ pub enum BillingCalibrationRenderState {
     LiveIsolatedWebView,
 }
 
-/// Pure deterministic resolver for ADR 142 isolated billing calibration surface.
+/// Pure deterministic resolver for isolated billing calibration surface.
 pub fn resolve_billing_calibration_state(
     consent_confirmed: bool,
     airspace_blocked_by_other_overlay: bool,
@@ -71,10 +76,68 @@ pub struct ProvidersCallbacks {
     pub on_save_provider: Rc<dyn Fn(LlmProviderRecord)>,
     pub on_remove_provider: Rc<dyn Fn(String)>,
     pub on_test_provider: Rc<dyn Fn(String)>,
+    pub on_add_model: Rc<dyn Fn(String, String, Option<String>)>,
+    pub on_remove_model: Rc<dyn Fn(String, String)>,
+    pub on_set_default_model: Rc<dyn Fn(String, String)>,
+    pub on_fetch_models: Rc<dyn Fn(String, String)>,
     pub on_start_oauth: Rc<dyn Fn(String, String)>,
     pub on_submit_oauth_code: Rc<dyn Fn(String, String)>,
     pub on_cancel_oauth: Rc<dyn Fn(Option<String>)>,
     pub on_save_budget: Rc<dyn Fn(String, String, String, Option<String>)>,
+}
+
+fn provider_directory_subtitle(prov: &LlmProviderRecord, zh: bool) -> (String, StatusTone) {
+    let signed_out = prov.supports_oauth && prov.oauth_status.as_deref() != Some("connected");
+    if signed_out {
+        return (
+            oauth_status_display_label(prov.oauth_status.as_deref(), zh).to_owned(),
+            StatusTone::Warn,
+        );
+    }
+    let failures = prov
+        .model_entries
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.connection_state.as_deref(),
+                Some("unavailable" | "needs_attention")
+            )
+        })
+        .count();
+    if failures > 0 {
+        let label = if zh {
+            format!("{failures} 个模型连接异常")
+        } else if failures == 1 {
+            "1 model connection issue".to_owned()
+        } else {
+            format!("{failures} model connection issues")
+        };
+        return (label, StatusTone::Danger);
+    }
+    let auth_lbl = auth_method_display_label(&prov.auth_method, zh);
+    let label = if zh {
+        format!("{auth_lbl} · {} 个模型", prov.model_count)
+    } else if prov.model_count == 1 {
+        format!("{auth_lbl} · 1 model")
+    } else {
+        format!("{auth_lbl} · {} models", prov.model_count)
+    };
+    let tone = if prov.connected || prov.api_key_configured {
+        StatusTone::Good
+    } else {
+        StatusTone::Warn
+    };
+    (label, tone)
+}
+
+fn format_context_window(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{}M", tokens / 1_000_000)
+    } else if tokens >= 1_000 {
+        format!("{}K", tokens / 1_000)
+    } else {
+        tokens.to_string()
+    }
 }
 
 /// Renders the `276pt` provider master list + 100% full-width provider detail page.
@@ -89,11 +152,11 @@ pub fn providers_settings_view(
     webview_available_override: Option<bool>,
     callbacks: ProvidersCallbacks,
 ) -> View {
-    let initial_id = providers
+    let initial_group_id = providers
         .first()
-        .map(|pr| pr.id.clone())
+        .map(|pr| pr.group_id.clone())
         .unwrap_or_default();
-    let selected_id = signal(initial_id);
+    let selected_group_id = signal(initial_group_id);
     let editing_name = signal(
         providers
             .first()
@@ -106,28 +169,18 @@ pub fn providers_settings_view(
             .map(|pr| pr.base_url.clone())
             .unwrap_or_default(),
     );
-    let editing_key = signal(
-        providers
-            .first()
-            .map(|pr| pr.api_key_masked.clone())
-            .unwrap_or_default(),
-    );
+    let editing_key = signal(String::new());
+    let new_model_draft = signal(String::new());
     let budget_draft = signal(
         providers
             .first()
             .and_then(|pr| pr.monthly_budget_limit.clone())
-            .unwrap_or_else(|| "100.00".to_owned()),
+            .unwrap_or_default(),
     );
-    let budget_currency_idx = signal(
-        if providers
-            .first()
-            .is_some_and(|pr| pr.budget_currency.eq_ignore_ascii_case("CNY"))
-        {
-            1usize
-        } else {
-            0usize
-        },
-    );
+    let budget_currency_idx =
+        signal(usize::from(providers.first().is_some_and(|pr| {
+            pr.budget_currency.eq_ignore_ascii_case("CNY")
+        })));
     let oauth_code_input = signal(String::new());
     let calibration_consent = signal(false);
     let overflow_open = signal(false);
@@ -144,53 +197,49 @@ pub fn providers_settings_view(
     let p = theme.get().palette();
     let providers_for_add = providers.clone();
     let add_cb = Rc::clone(&callbacks.on_save_provider);
+    let total_channels = providers.len();
 
-    // Left 276pt master column
+    // Left 276pt master column (grouped by channel, 1:1 with v0.1.0 ProviderDirectory)
     let mut list_rows = view().w_full().flex_col().gap(px(4.0));
     for prov in &providers {
-        let pid = prov.id.clone();
+        let gid = prov.group_id.clone();
         let prov_clone = prov.clone();
         let hover_bg = p.paper_hover;
-        let tone = if prov.connected {
-            StatusTone::Good
-        } else {
-            StatusTone::Warn
-        };
+        let (subtitle_text, tone) = provider_directory_subtitle(prov, zh);
 
         list_rows = list_rows.child(dynamic(move || {
             let pal = theme.get().palette();
-            let is_sel = selected_id.get() == pid;
+            let dark = theme.get().is_dark();
+            let is_sel = selected_group_id.get() == gid;
             let snap = prov_clone.clone();
+            let sub = subtitle_text.clone();
 
             view()
                 .w_full()
                 .px(px(10.0))
-                .py(px(10.0))
+                .py(px(9.0))
                 .rounded(px(RADIUS_ROW))
-                .flex_col()
-                .gap(px(4.0))
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
                 .cursor_pointer()
                 .bg(if is_sel {
                     pal.paper_raised
                 } else {
                     pal.paper_sunken.opacity(0.0)
                 })
-                .when(is_sel, |v| v.border_1().border_color(pal.hairline))
                 .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
                 .on_press(move || {
                     overflow_open.set(false);
                     calibration_consent.set(false);
                     airspace.set_open(OVERLAY_OVERFLOW_MENU, false);
                     airspace.set_open(OVERLAY_BILLING_CALIBRATION, false);
-                    selected_id.set(snap.id.clone());
+                    selected_group_id.set(snap.group_id.clone());
                     editing_name.set(snap.name.clone());
                     editing_url.set(snap.base_url.clone());
-                    editing_key.set(snap.api_key_masked.clone());
-                    budget_draft.set(
-                        snap.monthly_budget_limit
-                            .clone()
-                            .unwrap_or_else(|| "100.00".to_owned()),
-                    );
+                    editing_key.set(String::new());
+                    new_model_draft.set(String::new());
+                    budget_draft.set(snap.monthly_budget_limit.clone().unwrap_or_default());
                     budget_currency_idx.set(usize::from(
                         snap.budget_currency.eq_ignore_ascii_case("CNY"),
                     ));
@@ -199,56 +248,72 @@ pub fn providers_settings_view(
                 .label(prov_clone.name.clone())
                 .child(
                     view()
-                        .w_full()
-                        .flex_row()
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .rounded(px(8.0))
+                        .bg(if is_sel {
+                            pal.control_fill
+                        } else {
+                            pal.paper_sunken
+                        })
+                        .flex_shrink_0()
                         .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            text(prov_clone.name.clone())
-                                .text_size(px(FONT_SIZE_BODY))
-                                .font_weight(if is_sel {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .truncate()
-                                .flex_1()
-                                .text_color(pal.graphite_base),
-                        )
-                        .when(prov_clone.is_default, |r| {
-                            r.child(neutral_badge(theme, if zh { "默认" } else { "Default" }))
-                        }),
+                        .justify_center()
+                        .child(llm_provider_brand_icon(
+                            Some(prov_clone.channel_id.as_str()),
+                            Some(prov_clone.name.as_str()),
+                            prov_clone.service_template_id.as_deref(),
+                            Some(prov_clone.base_url.as_str()),
+                            None,
+                            18.0,
+                            dark,
+                        )),
                 )
                 .child(
                     view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
+                        .flex_1()
+                        .min_w_0()
+                        .flex_col()
+                        .gap(px(3.0))
                         .child(
-                            text(prov_clone.protocol.clone())
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .whitespace_nowrap()
-                                .text_color(pal.graphite_fade),
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    text(prov_clone.name.clone())
+                                        .text_size(px(FONT_SIZE_BODY))
+                                        .font_weight(if is_sel {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .truncate()
+                                        .flex_1()
+                                        .text_color(pal.graphite_base),
+                                )
+                                .when(prov_clone.is_default, |r| {
+                                    r.child(neutral_badge(
+                                        theme,
+                                        if zh { "默认" } else { "Default" },
+                                    ))
+                                }),
                         )
                         .child(
                             view()
+                                .w_full()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(4.0))
-                                .flex_shrink_0()
+                                .gap(px(5.0))
                                 .child(status_dot(tone, 6.0, None, pal))
                                 .child(
-                                    text(if zh {
-                                        format!("{} 模型", prov_clone.model_count)
-                                    } else {
-                                        format!("{} models", prov_clone.model_count)
-                                    })
-                                    .text_size(px(FONT_SIZE_MICRO))
-                                    .whitespace_nowrap()
-                                    .text_color(pal.graphite_soft),
+                                    text(sub)
+                                        .text_size(px(FONT_SIZE_MICRO))
+                                        .truncate()
+                                        .flex_1()
+                                        .text_color(pal.graphite_soft),
                                 ),
                         ),
                 )
@@ -266,14 +331,17 @@ pub fn providers_settings_view(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .child(
                     text(if zh {
-                        "模型提供商"
+                        format!("已接入提供商（{total_channels}）")
                     } else {
-                        "Model Providers"
+                        format!("Providers ({total_channels})")
                     })
                     .text_size(px(FONT_SIZE_TITLE))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .flex_1()
                     .text_color(p.graphite_base),
                 )
                 .child(secondary_button(
@@ -291,27 +359,35 @@ pub fn providers_settings_view(
                                 format!("Custom Provider #{idx}")
                             },
                             channel_id: "custom".to_owned(),
+                            service_template_id: None,
                             protocol: "openai_compatible".to_owned(),
                             auth_method: "api_key".to_owned(),
-                            base_url: "https://api.example.com/v1".to_owned(),
+                            base_url: "https://api.openai.com/v1".to_owned(),
+                            api_key_configured: false,
                             api_key_masked: String::new(),
                             is_default: false,
                             connected: false,
                             model_count: 0,
                             models: Vec::new(),
+                            model_entries: Vec::new(),
                             supports_oauth: false,
                             oauth_flow: None,
+                            oauth_status: None,
                             last_test_summary: None,
-                            monthly_budget_limit: Some("50.00".to_owned()),
+                            monthly_budget_limit: None,
+                            estimated_spend_usd: None,
+                            budget_percent_used: None,
                             budget_currency: "USD".to_owned(),
                             budget_revision: String::new(),
                             billing_portal_url: None,
                             last_calibration_note: None,
                         };
-                        selected_id.set(new_rec.id.clone());
+                        selected_group_id.set(new_rec.group_id.clone());
                         editing_name.set(new_rec.name.clone());
                         editing_url.set(new_rec.base_url.clone());
                         editing_key.set(String::new());
+                        new_model_draft.set(String::new());
+                        budget_draft.set(String::new());
                         add_cb(new_rec);
                     },
                 )),
@@ -320,7 +396,7 @@ pub fn providers_settings_view(
             raised_section_card(theme)
                 .w_full()
                 .p(px(8.0))
-                .child(scroll().max_h(px(520.0)).child(list_rows)),
+                .child(scroll().max_h(px(560.0)).child(list_rows)),
         );
 
     let detail_providers = providers;
@@ -329,20 +405,25 @@ pub fn providers_settings_view(
 
     let detail_column = view().flex_1().min_w_0().flex_col().child(dynamic(move || {
         let pal = theme.get().palette();
-        let cur_id = selected_id.get();
+        let dark = theme.get().is_dark();
+        let cur_gid = selected_group_id.get();
         let Some(prov) = detail_providers
             .iter()
-            .find(|pr| pr.id == cur_id)
+            .find(|pr| pr.group_id == cur_gid || pr.id == cur_gid)
             .or_else(|| detail_providers.first())
         else {
             return settings_section_card(
                 theme,
-                if zh { "尚未配置模型渠道" } else { "No providers configured" },
+                if zh {
+                    "尚未配置模型渠道"
+                } else {
+                    "No providers configured"
+                },
                 Some(
                     if zh {
-                        "点击左侧「新增渠道」接入 OpenAI / Anthropic / GLM / Grok 或兼容服务。"
+                        "点击左侧「新增渠道」接入 DeepSeek / 智谱 GLM / OpenCode / Google Gemini / OpenAI 等模型服务。"
                     } else {
-                        "Click Add on the left to connect a provider."
+                        "Click Add on the left to connect a model provider."
                     }
                     .to_owned(),
                 ),
@@ -353,8 +434,14 @@ pub fn providers_settings_view(
         let save_cb = Rc::clone(&detail_cbs.on_save_provider);
         let test_cb = Rc::clone(&detail_cbs.on_test_provider);
         let remove_cb = Rc::clone(&detail_cbs.on_remove_provider);
+        let fetch_cb_menu = Rc::clone(&detail_cbs.on_fetch_models);
         let pid_test = prov.id.clone();
-        let pid_remove = prov.id.clone();
+        let gid_remove = prov.group_id.clone();
+        let pid_fetch_menu = prov.id.clone();
+        let gid_fetch_menu = prov.group_id.clone();
+
+        let protocol_label = protocol_display_label(&prov.protocol, zh);
+        let auth_label = auth_method_display_label(&prov.auth_method, zh);
 
         let overflow_items = vec![
             OverflowMenuAction {
@@ -365,15 +452,24 @@ pub fn providers_settings_view(
                 on_select: Rc::new(move || test_cb(pid_test.clone())),
             },
             OverflowMenuAction {
+                key: "fetch".to_owned(),
+                label: if zh { "拉取远端模型目录" } else { "Refresh model catalog" }.to_owned(),
+                icon: Some(PeerIconName::Download),
+                danger: false,
+                on_select: Rc::new(move || {
+                    fetch_cb_menu(pid_fetch_menu.clone(), gid_fetch_menu.clone());
+                }),
+            },
+            OverflowMenuAction {
                 key: "remove".to_owned(),
                 label: if zh { "删除该渠道" } else { "Remove provider" }.to_owned(),
                 icon: Some(PeerIconName::Trash),
                 danger: true,
-                on_select: Rc::new(move || remove_cb(pid_remove.clone())),
+                on_select: Rc::new(move || remove_cb(gid_remove.clone())),
             },
         ];
 
-        // Header: 1 primary CTA + `···` borderless overflow menu
+        // Header: Brand SVG + Name + human-readable auth badge + 1 primary CTA + `···` overflow menu
         let header = view()
             .w_full()
             .flex_row()
@@ -382,33 +478,60 @@ pub fn providers_settings_view(
             .gap(px(12.0))
             .child(
                 view()
-                    .flex_col()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
                     .min_w_0()
                     .flex_1()
-                    .gap(px(3.0))
                     .child(
                         view()
-                            .flex_row()
+                            .w(px(38.0))
+                            .h(px(38.0))
+                            .rounded(px(10.0))
+                            .bg(pal.paper_sunken)
+                            .flex_shrink_0()
                             .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                text(prov.name.clone())
-                                    .text_size(px(FONT_SIZE_DISPLAY))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .text_color(pal.graphite_base),
-                            )
-                            .child(neutral_badge(theme, prov.auth_method.clone())),
+                            .justify_center()
+                            .child(llm_provider_brand_icon(
+                                Some(prov.channel_id.as_str()),
+                                Some(prov.name.as_str()),
+                                prov.service_template_id.as_deref(),
+                                Some(prov.base_url.as_str()),
+                                None,
+                                22.0,
+                                dark,
+                            )),
                     )
                     .child(
-                        text(
-                            prov.last_test_summary
-                                .clone()
-                                .unwrap_or_else(|| prov.base_url.clone()),
-                        )
-                        .text_size(px(FONT_SIZE_META))
-                        .truncate()
-                        .text_color(pal.graphite_soft),
+                        view()
+                            .flex_col()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(3.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        text(prov.name.clone())
+                                            .text_size(px(FONT_SIZE_DISPLAY))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .text_color(pal.graphite_base),
+                                    )
+                                    .child(neutral_badge(theme, auth_label)),
+                            )
+                            .child(
+                                text(
+                                    prov.last_test_summary
+                                        .clone()
+                                        .unwrap_or_else(|| prov.base_url.clone()),
+                                )
+                                .text_size(px(FONT_SIZE_META))
+                                .truncate()
+                                .text_color(pal.graphite_soft),
+                            ),
                     ),
             )
             .child(
@@ -425,7 +548,11 @@ pub fn providers_settings_view(
                             let mut next = prov_save.clone();
                             next.name = editing_name.get_untracked();
                             next.base_url = editing_url.get_untracked();
-                            next.api_key_masked = editing_key.get_untracked();
+                            let entered_key = editing_key.get_untracked();
+                            if !entered_key.trim().is_empty() {
+                                next.api_key_masked = entered_key;
+                                next.api_key_configured = true;
+                            }
                             dirty.set(false);
                             save_cb(next);
                         },
@@ -441,7 +568,49 @@ pub fn providers_settings_view(
                     )),
             );
 
-        // 3-column full-width summary grid
+        // 3-column full-width summary grid (100% human-readable values)
+        let status_value = if prov.supports_oauth {
+            oauth_status_display_label(prov.oauth_status.as_deref(), zh)
+        } else if prov.connected {
+            if zh { "已连接" } else { "Connected" }
+        } else if prov.api_key_configured {
+            if zh { "已配置" } else { "Configured" }
+        } else if zh {
+            "待配置密钥"
+        } else {
+            "Key required"
+        };
+        let budget_value = match prov.monthly_budget_limit.as_deref() {
+            Some(lim) if !lim.trim().is_empty() => format!("{} {lim}", prov.budget_currency),
+            _ => {
+                if zh {
+                    "未设置上限".to_owned()
+                } else {
+                    "No cap".to_owned()
+                }
+            }
+        };
+        let budget_sub = prov
+            .estimated_spend_usd
+            .as_deref()
+            .map(|spend| match prov.budget_percent_used {
+                Some(pct) => {
+                    if zh {
+                        format!("本月已用 ${spend} · {pct}%")
+                    } else {
+                        format!("Month spend ${spend} ({pct}%)")
+                    }
+                }
+                None => {
+                    if zh {
+                        format!("本月估算 ${spend}")
+                    } else {
+                        format!("Estimated ${spend}")
+                    }
+                }
+            })
+            .or_else(|| prov.last_calibration_note.clone());
+
         let summary_grid = view()
             .w_full()
             .flex_row()
@@ -450,36 +619,65 @@ pub fn providers_settings_view(
             .child(stat_summary_cell(
                 theme,
                 if zh { "连接状态" } else { "Status" },
-                if prov.connected {
-                    if zh { "已连接" } else { "Connected" }
-                } else if zh {
-                    "待验证"
-                } else {
-                    "Unverified"
-                },
-                Some(prov.protocol.clone()),
+                status_value,
+                Some(protocol_label.to_owned()),
             ))
             .child(stat_summary_cell(
                 theme,
-                if zh { "已发现模型" } else { "Discovered models" },
+                if zh { "已配置模型" } else { "Configured models" },
                 format!("{}", prov.model_count),
-                prov.models.first().cloned(),
+                prov.models.first().cloned().or_else(|| {
+                    Some(
+                        if zh {
+                            "在下方添加可用模型"
+                        } else {
+                            "Add a model below"
+                        }
+                        .to_owned(),
+                    )
+                }),
             ))
             .child(stat_summary_cell(
                 theme,
                 if zh { "月度预算上限" } else { "Monthly budget" },
-                format!(
-                    "{} {}",
-                    prov.budget_currency,
-                    prov.monthly_budget_limit.as_deref().unwrap_or("--")
-                ),
-                prov.last_calibration_note.clone(),
+                budget_value,
+                budget_sub,
             ));
 
         // Connection form card
-        let form_card = settings_section_card(
+        let key_desc = if prov.api_key_configured {
+            let masked_hint = if !prov.api_key_masked.is_empty() {
+                prov.api_key_masked.clone()
+            } else {
+                "sk-••••••••".to_owned()
+            };
+            if zh {
+                format!("已加密保存本机密钥（{masked_hint}），留空保持不变，输入新密钥即可替换")
+            } else {
+                format!("Saved securely ({masked_hint}); leave empty to keep or enter a new key")
+            }
+        } else if zh {
+            "密钥仅保存在本机系统安全钥匙串中，不上传云端".to_owned()
+        } else {
+            "Stored exclusively in your local OS keychain".to_owned()
+        };
+        let key_placeholder = if prov.api_key_configured {
+            if zh {
+                "已保存密钥 · 输入新密钥以替换"
+            } else {
+                "Key saved · enter new key to replace"
+            }
+        } else {
+            "sk-..."
+        };
+
+        let mut form_card = settings_section_card(
             theme,
-            if zh { "渠道连接配置" } else { "Connection Settings" },
+            if zh {
+                "渠道连接配置"
+            } else {
+                "Connection Settings"
+            },
             None,
         )
         .child(settings_row(
@@ -489,7 +687,7 @@ pub fn providers_settings_view(
             view().w(px(300.0)).child(recessed_input(
                 theme,
                 move || editing_name.get(),
-                "Provider name",
+                if zh { "输入渠道名称" } else { "Provider name" },
                 "provider-name",
                 move |v| {
                     editing_name.set(v.to_owned());
@@ -499,8 +697,12 @@ pub fn providers_settings_view(
         ))
         .child(settings_row(
             theme,
-            if zh { "接口地址 (Base URL)" } else { "Base URL" },
-            None,
+            if zh {
+                "接口地址 (Base URL)"
+            } else {
+                "Base URL"
+            },
+            Some(protocol_label.to_owned()),
             view().w(px(300.0)).child(recessed_input(
                 theme,
                 move || editing_url.get(),
@@ -511,177 +713,421 @@ pub fn providers_settings_view(
                     dirty.set(true);
                 },
             )),
-        ))
-        .child(settings_row(
-            theme,
-            if zh { "API 密钥（本机加密存储）" } else { "API Key (local keychain)" },
-            None,
-            view().w(px(300.0)).child(recessed_input(
-                theme,
-                move || editing_key.get(),
-                "sk-...",
-                "provider-key",
-                move |v| {
-                    editing_key.set(v.to_owned());
-                    dirty.set(true);
-                },
-            )),
         ));
 
-        // Unified `oauth.prompt` interactive panel (PKCE / Device Flow)
-        let start_oauth_cb = Rc::clone(&detail_cbs.on_start_oauth);
-        let submit_oauth_cb = Rc::clone(&detail_cbs.on_submit_oauth_code);
-        let cancel_oauth_cb = Rc::clone(&detail_cbs.on_cancel_oauth);
-        let oauth_pid = prov.id.clone();
-        let oauth_flow = prov
-            .oauth_flow
-            .clone()
-            .unwrap_or_else(|| "pkce".to_owned());
+        if !prov.supports_oauth {
+            form_card = form_card.child(settings_row(
+                theme,
+                if zh {
+                    "API 密钥（本机加密存储）"
+                } else {
+                    "API Key (local keychain)"
+                },
+                Some(key_desc),
+                view()
+                    .w(px(300.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(prov.api_key_configured, |r| {
+                        r.child(neutral_badge(
+                            theme,
+                            if zh { "已配置" } else { "Configured" },
+                        ))
+                    })
+                    .child(view().flex_1().min_w_0().child(recessed_input(
+                        theme,
+                        move || editing_key.get(),
+                        key_placeholder,
+                        "provider-key",
+                        move |v| {
+                            editing_key.set(v.to_owned());
+                            dirty.set(true);
+                        },
+                    ))),
+            ));
+        }
 
-        let mut oauth_card = settings_section_card(
+        // Channel Models management card (with Set Default / Test / Delete / Add Model / Fetch)
+        let add_model_cb = Rc::clone(&detail_cbs.on_add_model);
+        let fetch_models_cb = Rc::clone(&detail_cbs.on_fetch_models);
+        let gid_for_add = prov.group_id.clone();
+        let pid_for_fetch = prov.id.clone();
+        let gid_for_fetch = prov.group_id.clone();
+
+        let mut models_card = settings_section_card(
             theme,
             if zh {
-                "OAuth 订阅授权（oauth.prompt 统一回路）"
+                format!("渠道可用模型（{}）", prov.model_count)
             } else {
-                "OAuth Subscription Flow (oauth.prompt)"
+                format!("Channel Models ({})", prov.model_count)
             },
             Some(
                 if zh {
-                    "支持 ChatGPT PKCE 与 Grok Device Flow：展示授权链接与设备验证码、等待态、手动回填及取消。"
+                    "管理此渠道下暴露给 Peer Core 对话与模型分工的具体模型，支持设为默认、单模型测试与增删。"
                 } else {
-                    "Supports ChatGPT PKCE & Grok Device Flow with auth link, device code, manual submit, and cancel."
+                    "Manage individual models under this channel: set default, test, add, or remove."
                 }
                 .to_owned(),
             ),
         );
 
-        let matching_session = detail_oauth
-            .as_ref()
-            .filter(|s| s.provider_or_server_id == prov.id || s.domain == "llm");
+        if prov.model_entries.is_empty() {
+            models_card = models_card.child(
+                view()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(RADIUS_ROW))
+                    .bg(pal.paper_sunken)
+                    .child(
+                        text(if zh {
+                            "该渠道尚未添加模型，请在下方输入模型标识添加或拉取远端模型目录。"
+                        } else {
+                            "No models configured yet. Enter a model ID below or fetch from remote."
+                        })
+                        .text_size(px(FONT_SIZE_META))
+                        .text_color(pal.graphite_soft),
+                    ),
+            );
+        } else {
+            let mut rows_col = view().w_full().flex_col().gap(px(6.0));
+            for entry in &prov.model_entries {
+                let mid_default = entry.id.clone();
+                let gid_default = prov.group_id.clone();
+                let mid_test = entry.id.clone();
+                let mid_remove = entry.id.clone();
+                let gid_remove = prov.group_id.clone();
+                let set_def_cb = Rc::clone(&detail_cbs.on_set_default_model);
+                let test_model_cb = Rc::clone(&detail_cbs.on_test_provider);
+                let rm_model_cb = Rc::clone(&detail_cbs.on_remove_model);
 
-        if let Some(sess) = matching_session {
-            let sid_submit = sess.session_id.clone();
-            let sid_cancel = sess.session_id.clone();
-            let phase_badge = match sess.status {
-                OAuthSessionPhase::AwaitingAuthorization => {
-                    if zh { "等待浏览器授权" } else { "Awaiting browser sign-in" }
+                let mut meta_parts: Vec<String> = Vec::new();
+                if entry.model != entry.label && !entry.model.is_empty() {
+                    meta_parts.push(entry.model.clone());
                 }
-                OAuthSessionPhase::SubmittingCode => {
-                    if zh { "提交中…" } else { "Submitting…" }
+                if let Some(ctx) = entry.context_window
+                    && ctx > 0
+                {
+                    meta_parts.push(format!("{} 上下文", format_context_window(ctx)));
                 }
-                OAuthSessionPhase::Completed => {
-                    if zh { "授权已完成" } else { "Authorized" }
+                if entry.supports_reasoning {
+                    meta_parts.push(if zh { "深度推理" } else { "Reasoning" }.to_owned());
                 }
-                OAuthSessionPhase::Cancelled => {
-                    if zh { "已取消" } else { "Cancelled" }
+                if entry.supports_vision {
+                    meta_parts.push(if zh { "视觉理解" } else { "Vision" }.to_owned());
                 }
-                OAuthSessionPhase::Failed => {
-                    if zh { "授权失败" } else { "Failed" }
-                }
-            };
-            oauth_card = oauth_card
-                .child(
+                let meta_line = meta_parts.join(" · ");
+
+                rows_col = rows_col.child(
                     view()
                         .w_full()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(RADIUS_ROW))
+                        .bg(pal.paper_sunken)
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(10.0))
                         .child(
-                            text(format!("{} · {}", sess.flow, sess.authorization_url))
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .truncate()
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .min_w_0()
                                 .flex_1()
-                                .text_color(pal.graphite_soft),
+                                .child(llm_provider_brand_icon(
+                                    Some(prov.channel_id.as_str()),
+                                    Some(prov.name.as_str()),
+                                    prov.service_template_id.as_deref(),
+                                    Some(prov.base_url.as_str()),
+                                    Some(entry.model.as_str()),
+                                    18.0,
+                                    dark,
+                                ))
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap(px(2.0))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    text(entry.label.clone())
+                                                        .text_size(px(FONT_SIZE_BODY))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .truncate()
+                                                        .text_color(pal.graphite_base),
+                                                )
+                                                .when(entry.is_default, |r| {
+                                                    r.child(neutral_badge(
+                                                        theme,
+                                                        if zh { "默认" } else { "Default" },
+                                                    ))
+                                                }),
+                                        )
+                                        .when(!meta_line.is_empty(), |c| {
+                                            c.child(
+                                                text(meta_line)
+                                                    .text_size(px(FONT_SIZE_MICRO))
+                                                    .truncate()
+                                                    .text_color(pal.graphite_soft),
+                                            )
+                                        }),
+                                ),
                         )
-                        .child(neutral_badge(theme, phase_badge)),
-                )
-                .when_some(sess.user_code.clone(), |c, code| {
-                    c.child(
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .when(!entry.is_default, |r| {
+                                    r.child(secondary_button(
+                                        theme,
+                                        if zh { "设为默认" } else { "Set default" },
+                                        None,
+                                        move || {
+                                            set_def_cb(mid_default.clone(), gid_default.clone());
+                                        },
+                                    ))
+                                })
+                                .child(secondary_button(
+                                    theme,
+                                    if zh { "测试" } else { "Test" },
+                                    Some(PeerIconName::Refresh),
+                                    move || test_model_cb(mid_test.clone()),
+                                ))
+                                .child(secondary_button(
+                                    theme,
+                                    if zh { "移除" } else { "Remove" },
+                                    Some(PeerIconName::Trash),
+                                    move || rm_model_cb(mid_remove.clone(), gid_remove.clone()),
+                                )),
+                        ),
+                );
+            }
+            models_card = models_card.child(rows_col);
+        }
+
+        // Inline add-model & fetch-catalog footer row
+        models_card = models_card.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(view().flex_1().min_w_0().child(recessed_input(
+                    theme,
+                    move || new_model_draft.get(),
+                    if zh {
+                        "输入模型标识（如 deepseek-chat、glm-5、gpt-5.4）…"
+                    } else {
+                        "Enter model ID (e.g. deepseek-chat, gpt-5.4)…"
+                    },
+                    "add-channel-model",
+                    move |v| new_model_draft.set(v.to_owned()),
+                )))
+                .child(secondary_button(
+                    theme,
+                    if zh { "添加模型" } else { "Add model" },
+                    Some(PeerIconName::Plus),
+                    move || {
+                        let raw = new_model_draft.get_untracked();
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            add_model_cb(gid_for_add.clone(), trimmed.to_owned(), None);
+                            new_model_draft.set(String::new());
+                        }
+                    },
+                ))
+                .child(secondary_button(
+                    theme,
+                    if zh { "拉取目录" } else { "Fetch models" },
+                    Some(PeerIconName::Download),
+                    move || fetch_models_cb(pid_for_fetch.clone(), gid_for_fetch.clone()),
+                )),
+        );
+
+        // Conditional OAuth subscription panel — ONLY mounted when `prov.supports_oauth == true`!
+        let oauth_section = if prov.supports_oauth {
+            let start_oauth_cb = Rc::clone(&detail_cbs.on_start_oauth);
+            let submit_oauth_cb = Rc::clone(&detail_cbs.on_submit_oauth_code);
+            let cancel_oauth_cb = Rc::clone(&detail_cbs.on_cancel_oauth);
+            let oauth_pid = prov.id.clone();
+            let oauth_flow = prov
+                .oauth_flow
+                .clone()
+                .unwrap_or_else(|| "pkce".to_owned());
+            let flow_human = oauth_flow_display_label(&oauth_flow, zh);
+
+            let mut oauth_card = settings_section_card(
+                theme,
+                if zh {
+                    "订阅授权登录"
+                } else {
+                    "Subscription Sign-In"
+                },
+                Some(
+                    if zh {
+                        "通过官方浏览器授权或设备码完成订阅账号登录，令牌仅加密保存在本机安全钥匙串中。"
+                    } else {
+                        "Sign in with your subscription account via browser or device code. Tokens stay on this device."
+                    }
+                    .to_owned(),
+                ),
+            );
+
+            let matching_session = detail_oauth.as_ref().filter(|s| {
+                s.provider_or_server_id == prov.id
+                    || s.provider_or_server_id == prov.group_id
+                    || s.domain == "llm"
+            });
+
+            if let Some(sess) = matching_session {
+                let sid_submit = sess.session_id.clone();
+                let sid_cancel = sess.session_id.clone();
+                let sess_flow_human = oauth_flow_display_label(&sess.flow, zh);
+                let phase_badge = match sess.status {
+                    OAuthSessionPhase::AwaitingAuthorization => {
+                        if zh {
+                            "等待浏览器授权"
+                        } else {
+                            "Awaiting sign-in"
+                        }
+                    }
+                    OAuthSessionPhase::SubmittingCode => {
+                        if zh { "提交中…" } else { "Submitting…" }
+                    }
+                    OAuthSessionPhase::Completed => {
+                        if zh { "授权已完成" } else { "Authorized" }
+                    }
+                    OAuthSessionPhase::Cancelled => {
+                        if zh { "已取消" } else { "Cancelled" }
+                    }
+                    OAuthSessionPhase::Failed => {
+                        if zh { "授权失败" } else { "Failed" }
+                    }
+                };
+                oauth_card = oauth_card
+                    .child(
                         view()
                             .w_full()
-                            .p(px(12.0))
-                            .rounded(px(RADIUS_ROW))
-                            .bg(pal.paper_sunken)
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .child(
-                                text(if zh { "设备授权码" } else { "Device code" })
-                                    .text_size(px(FONT_SIZE_META))
+                                text(format!("{sess_flow_human} · {}", sess.authorization_url))
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .truncate()
+                                    .flex_1()
                                     .text_color(pal.graphite_soft),
                             )
-                            .child(
-                                text(code)
-                                    .text_size(px(FONT_SIZE_TITLE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.graphite_base),
-                            ),
+                            .child(neutral_badge(theme, phase_badge)),
                     )
-                })
-                .when_some(sess.message.clone(), |c, msg| {
-                    c.child(
-                        text(msg)
-                            .text_size(px(FONT_SIZE_META))
-                            .text_color(pal.graphite_soft),
-                    )
-                })
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(view().flex_1().child(recessed_input(
-                            theme,
-                            move || oauth_code_input.get(),
-                            if zh {
-                                "粘贴授权验证码或回调 URL…"
-                            } else {
-                                "Paste authorization code or callback URL…"
-                            },
-                            "oauth-code-input",
-                            move |v| oauth_code_input.set(v.to_owned()),
-                        )))
-                        .child(primary_button(
-                            theme,
-                            if zh { "提交授权码" } else { "Submit code" },
-                            Some(PeerIconName::Check),
-                            move || {
-                                submit_oauth_cb(sid_submit.clone(), oauth_code_input.get_untracked());
-                            },
-                        ))
-                        .child(secondary_button(
-                            theme,
-                            if zh { "取消授权" } else { "Cancel" },
-                            Some(PeerIconName::Close),
-                            move || {
-                                cancel_oauth_cb(Some(sid_cancel.clone()));
-                            },
-                        )),
-                );
-        } else {
-            let flow_btn = oauth_flow.clone();
-            oauth_card = oauth_card.child(settings_row(
-                theme,
-                if zh { "发起本机 OAuth 登录" } else { "Start OAuth sign-in" },
-                Some(if zh {
-                    format!("协议模式：{flow_btn}（凭据仅存本机安全库）")
-                } else {
-                    format!("Flow: {flow_btn} (tokens stored locally)")
-                }),
-                secondary_button(
+                    .when_some(sess.user_code.clone(), |c, code| {
+                        c.child(
+                            view()
+                                .w_full()
+                                .p(px(12.0))
+                                .rounded(px(RADIUS_ROW))
+                                .bg(pal.paper_sunken)
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    text(if zh { "设备授权码" } else { "Device code" })
+                                        .text_size(px(FONT_SIZE_META))
+                                        .text_color(pal.graphite_soft),
+                                )
+                                .child(
+                                    text(code)
+                                        .text_size(px(FONT_SIZE_TITLE))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.graphite_base),
+                                ),
+                        )
+                    })
+                    .when_some(sess.message.clone(), |c, msg| {
+                        c.child(
+                            text(msg)
+                                .text_size(px(FONT_SIZE_META))
+                                .text_color(pal.graphite_soft),
+                        )
+                    })
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(view().flex_1().child(recessed_input(
+                                theme,
+                                move || oauth_code_input.get(),
+                                if zh {
+                                    "粘贴授权验证码或回调链接…"
+                                } else {
+                                    "Paste authorization code or callback URL…"
+                                },
+                                "oauth-code-input",
+                                move |v| oauth_code_input.set(v.to_owned()),
+                            )))
+                            .child(primary_button(
+                                theme,
+                                if zh { "提交授权码" } else { "Submit code" },
+                                Some(PeerIconName::Check),
+                                move || {
+                                    submit_oauth_cb(
+                                        sid_submit.clone(),
+                                        oauth_code_input.get_untracked(),
+                                    );
+                                },
+                            ))
+                            .child(secondary_button(
+                                theme,
+                                if zh { "取消授权" } else { "Cancel" },
+                                Some(PeerIconName::Close),
+                                move || {
+                                    cancel_oauth_cb(Some(sid_cancel.clone()));
+                                },
+                            )),
+                    );
+            } else {
+                let flow_btn = oauth_flow.clone();
+                oauth_card = oauth_card.child(settings_row(
                     theme,
-                    if zh { "启动 OAuth 授权" } else { "Start OAuth" },
-                    Some(PeerIconName::Lock),
-                    move || start_oauth_cb(oauth_pid.clone(), flow_btn.clone()),
-                ),
-            ));
-        }
+                    if zh {
+                        "发起订阅账号登录"
+                    } else {
+                        "Start subscription sign-in"
+                    },
+                    Some(if zh {
+                        format!("{flow_human} · 凭据仅存本机安全钥匙串")
+                    } else {
+                        format!("{flow_human} · tokens stored locally")
+                    }),
+                    secondary_button(
+                        theme,
+                        if zh { "启动授权登录" } else { "Sign in" },
+                        Some(PeerIconName::Lock),
+                        move || start_oauth_cb(oauth_pid.clone(), flow_btn.clone()),
+                    ),
+                ));
+            }
+            Some(oauth_card)
+        } else {
+            None
+        };
 
-        // ADR 142 Budget & Isolated Billing Calibration card
-        let budget_pid = prov.id.clone();
+        // Channel Budget & Isolated Billing Calibration card
+        let budget_gid = prov.group_id.clone();
         let budget_save_cb = Rc::clone(&detail_cbs.on_save_budget);
-        let cal_pid = prov.id.clone();
+        let cal_gid = prov.group_id.clone();
         let cal_save_cb = Rc::clone(&detail_cbs.on_save_budget);
         let portal_url = prov
             .billing_portal_url
@@ -708,7 +1154,7 @@ pub fn providers_settings_view(
                 .gap(px(12.0))
                 .child(
                     text(if zh {
-                        "隔离账单校准默认关闭。确认后按需开启独立无痕视图，仅通过本地核心同步校准结果。"
+                        "隔离账单校准默认关闭。确认后按需开启独立无痕视图，仅将校准结果同步到本地账本。"
                     } else {
                         "Isolated billing calibration opens an ephemeral incognito view only after explicit consent."
                     })
@@ -718,7 +1164,11 @@ pub fn providers_settings_view(
                 )
                 .child(secondary_button(
                     theme,
-                    if zh { "确认并启动校准视图" } else { "Confirm & open" },
+                    if zh {
+                        "确认并启动校准视图"
+                    } else {
+                        "Confirm & open"
+                    },
                     Some(PeerIconName::ShieldCheck),
                     move || {
                         calibration_consent.set(true);
@@ -736,9 +1186,9 @@ pub fn providers_settings_view(
                 .child(peer_icon(PeerIconName::Monitor, 14.0, pal.graphite_soft))
                 .child(
                     text(if zh {
-                        "浮层展开中 · 隔离账单 WebView 已自动挂起避免遮挡"
+                        "浮层展开中 · 隔离账单视图已自动挂起避免遮挡"
                     } else {
-                        "Overlay active · isolated billing WebView paused to avoid airspace occlusion"
+                        "Overlay active · isolated billing view paused"
                     })
                     .text_size(px(FONT_SIZE_META))
                     .text_color(pal.graphite_soft),
@@ -752,9 +1202,9 @@ pub fn providers_settings_view(
                 .gap(px(8.0))
                 .child(
                     text(if zh {
-                        "当前环境未检测到可用 WebKitGTK / 原生 WebView，已诚实降级为手动校准录入（仅通过宿主 usage.channelBudget RPC 写回）。"
+                        "当前环境未检测到可用内嵌浏览器组件，已切换为手动预算校准录入并安全写回本地账本。"
                     } else {
-                        "WebKitGTK / WebView unavailable; degraded cleanly to manual budget calibration via host RPC."
+                        "Embedded browser component unavailable; switched cleanly to manual budget calibration."
                     })
                     .text_size(px(FONT_SIZE_META))
                     .text_color(pal.graphite_base),
@@ -766,7 +1216,11 @@ pub fn providers_settings_view(
                         .gap(px(8.0))
                         .child(primary_button(
                             theme,
-                            if zh { "写回校准基线" } else { "Commit calibration" },
+                            if zh {
+                                "写回校准基线"
+                            } else {
+                                "Commit calibration"
+                            },
                             Some(PeerIconName::Check),
                             move || {
                                 let cur_code = if budget_currency_idx.get_untracked() == 1 {
@@ -775,10 +1229,10 @@ pub fn providers_settings_view(
                                     "USD".to_owned()
                                 };
                                 cal_save_cb(
-                                    cal_pid.clone(),
+                                    cal_gid.clone(),
                                     budget_draft.get_untracked(),
                                     cur_code,
-                                    Some("已通过宿主 RPC 完成隔离账单校准写回".to_owned()),
+                                    Some("已完成本地账单基线校准".to_owned()),
                                 );
                                 calibration_consent.set(false);
                                 airspace.set_open(OVERLAY_BILLING_CALIBRATION, false);
@@ -819,7 +1273,11 @@ pub fn providers_settings_view(
                         .gap(px(8.0))
                         .child(primary_button(
                             theme,
-                            if zh { "同步校准结果" } else { "Sync calibration" },
+                            if zh {
+                                "同步校准结果"
+                            } else {
+                                "Sync calibration"
+                            },
                             Some(PeerIconName::Check),
                             move || {
                                 let cur_code = if budget_currency_idx.get_untracked() == 1 {
@@ -828,7 +1286,7 @@ pub fn providers_settings_view(
                                     "USD".to_owned()
                                 };
                                 cal_save_cb(
-                                    cal_pid.clone(),
+                                    cal_gid.clone(),
                                     budget_draft.get_untracked(),
                                     cur_code,
                                     Some("隔离账单校准已同步".to_owned()),
@@ -867,7 +1325,11 @@ pub fn providers_settings_view(
         )
         .child(settings_row(
             theme,
-            if zh { "月度预算上限" } else { "Monthly spend cap" },
+            if zh {
+                "月度预算上限"
+            } else {
+                "Monthly spend cap"
+            },
             None,
             view()
                 .flex_row()
@@ -896,7 +1358,7 @@ pub fn providers_settings_view(
                             "USD".to_owned()
                         };
                         budget_save_cb(
-                            budget_pid.clone(),
+                            budget_gid.clone(),
                             budget_draft.get_untracked(),
                             cur_code,
                             None,
@@ -906,23 +1368,6 @@ pub fn providers_settings_view(
         ))
         .child(calibration_surface);
 
-        // Models chip list
-        let mut model_chips = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-        for m in &prov.models {
-            model_chips = model_chips.child(
-                view()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(RADIUS_PILL))
-                    .bg(pal.paper_sunken)
-                    .child(
-                        text(m.clone())
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .text_color(pal.graphite_base),
-                    ),
-            );
-        }
-
         view()
             .w_full()
             .flex_col()
@@ -930,18 +1375,9 @@ pub fn providers_settings_view(
             .child(header)
             .child(summary_grid)
             .child(form_card)
-            .child(oauth_card)
+            .child(models_card)
+            .when_some(oauth_section, |col, card| col.child(card))
             .child(budget_card)
-            .when(!prov.models.is_empty(), |col| {
-                col.child(
-                    settings_section_card(
-                        theme,
-                        if zh { "渠道可用模型" } else { "Channel Models" },
-                        None,
-                    )
-                    .child(model_chips),
-                )
-            })
     }));
 
     view()

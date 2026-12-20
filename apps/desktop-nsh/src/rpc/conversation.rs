@@ -565,18 +565,27 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
         .get("deltaCursor")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let has_older = raw
-        .get("hasOlder")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let next_before = raw
-        .get("nextBefore")
+        .get("nextCursor")
+        .or_else(|| raw.get("nextBefore"))
         .or_else(|| raw.get("before"))
         .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
+    let has_older = raw
+        .get("hasMore")
+        .or_else(|| raw.get("hasOlder"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| next_before.is_some());
     let active_runtime = raw
         .get("threadRuntime")
-        .and_then(|tr| tr.get("runtimeBinding").or(Some(tr)))
+        .and_then(|tr| {
+            tr.get("runtimeCandidate")
+                .filter(|v| v.is_object())
+                .or_else(|| tr.get("runtimeBinding").filter(|v| v.is_object()))
+                .or_else(|| tr.get("lockedRuntime").filter(|v| v.is_object()))
+                .or(Some(tr))
+        })
         .and_then(|v| serde_json::from_value::<RuntimeBinding>(v.clone()).ok())
         .filter(|b| !b.kind.trim().is_empty());
 
@@ -589,28 +598,52 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
 
     let mut messages = Vec::with_capacity(raw_items.len());
     for (idx, item) in raw_items.iter().enumerate() {
+        let kind_str = item.get("kind").and_then(Value::as_str).unwrap_or("");
+        let role_str = item.get("role").and_then(Value::as_str).unwrap_or("");
+        // Skip purely empty `agent_turn` narration wrappers that have no body text and no cards.
+        let mut content = item
+            .get("content")
+            .or_else(|| item.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if kind_str == "agent_turn" && content.trim().is_empty() {
+            let has_updates = item
+                .get("publicUpdates")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if !has_updates {
+                continue;
+            }
+            if let Some(arr) = item.get("publicUpdates").and_then(Value::as_array) {
+                content = arr
+                    .iter()
+                    .filter_map(|u| {
+                        u.get("text")
+                            .or_else(|| u.get("summary"))
+                            .and_then(Value::as_str)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            if content.trim().is_empty() {
+                continue;
+            }
+        }
         let id = item
             .get("id")
             .or_else(|| item.get("messageId"))
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| format!("msg-{idx}"));
-        let role = match item
-            .get("kind")
-            .or_else(|| item.get("role"))
-            .and_then(Value::as_str)
-            .unwrap_or("assistant")
-        {
-            "user" | "user_input" => ConversationRole::User,
-            "system" | "context_boundary" => ConversationRole::System,
-            _ => ConversationRole::Assistant,
-        };
-        let content = item
-            .get("content")
-            .or_else(|| item.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let role =
+            if matches!(kind_str, "user" | "user_input" | "user_message") || role_str == "user" {
+                ConversationRole::User
+            } else if matches!(kind_str, "system" | "context_boundary") || role_str == "system" {
+                ConversationRole::System
+            } else {
+                ConversationRole::Assistant
+            };
         let timestamp_label = item
             .get("createdAt")
             .or_else(|| item.get("at"))
@@ -639,22 +672,92 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
             .get("quoteRefs")
             .and_then(Value::as_array)
             .and_then(|q| {
-                let target_id = q.first()?.as_str()?.to_owned();
-                let excerpt = q
-                    .get(1)
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                if excerpt.is_empty() {
-                    None
+                let first = q.first()?;
+                if let Some(target_id) = first.as_str() {
+                    let excerpt = q
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if excerpt.is_empty() {
+                        None
+                    } else {
+                        Some(QuoteReference {
+                            message_id: target_id.to_owned(),
+                            sender_name: String::new(),
+                            excerpt,
+                        })
+                    }
+                } else if let Some(obj) = first.as_object() {
+                    let target_id = obj
+                        .get("messageId")
+                        .or_else(|| obj.get("id"))
+                        .and_then(Value::as_str)?
+                        .to_owned();
+                    let excerpt = obj
+                        .get("excerpt")
+                        .or_else(|| obj.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if excerpt.is_empty() {
+                        None
+                    } else {
+                        Some(QuoteReference {
+                            message_id: target_id,
+                            sender_name: obj
+                                .get("senderName")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            excerpt,
+                        })
+                    }
                 } else {
-                    Some(QuoteReference {
-                        message_id: target_id,
-                        sender_name: String::new(),
-                        excerpt,
-                    })
+                    None
                 }
             });
+        let attachments = item
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .enumerate()
+                    .map(|(a_idx, a)| {
+                        let kind = match a.get("kind").and_then(Value::as_str).unwrap_or("file") {
+                            "image" => AttachmentKind::Image,
+                            "folder" | "directory" => AttachmentKind::Folder,
+                            _ => AttachmentKind::File,
+                        };
+                        ComposerAttachmentPayload {
+                            id: a
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("att-{idx}-{a_idx}")),
+                            kind,
+                            name: a
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("附件")
+                                .to_owned(),
+                            mime_type: a
+                                .get("mimeType")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            size_bytes: a.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0),
+                            local_path: a
+                                .get("path")
+                                .or_else(|| a.get("localPath"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            data_url: a.get("dataUrl").and_then(Value::as_str).map(str::to_owned),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let delivery_state = match item.get("pending").and_then(Value::as_str) {
             Some("sending") => DeliveryReceiptState::Sending,
             Some("received" | "queued") => DeliveryReceiptState::Queued,
@@ -670,7 +773,7 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
             timestamp_label,
             time_divider: None,
             quote,
-            attachments: Vec::new(),
+            attachments,
             delivery_state,
             quiet_steps: Vec::new(),
             quiet_elapsed_label: None,

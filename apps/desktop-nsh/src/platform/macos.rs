@@ -404,6 +404,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     }
 
     let capture_suite = env::var("PEER_NSH_CAPTURE_SUITE").unwrap_or_default();
+    let is_real_parity = capture_suite.eq_ignore_ascii_case("real-parity");
     let is_wave2 = capture_suite.eq_ignore_ascii_case("wave2");
     let is_wave3 = capture_suite.eq_ignore_ascii_case("wave3");
     let is_wave4 = capture_suite.eq_ignore_ascii_case("wave4");
@@ -411,7 +412,20 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     let is_wave6 = capture_suite.eq_ignore_ascii_case("wave6");
 
     // Hydrate rich verification scene (preserving live Core connection/generation/PID metadata).
-    if is_wave6 {
+    if is_real_parity {
+        // Strictly live peer-native data (ZERO mock fixtures!): wait until sidecar hydration
+        // populates grouped providers and the dynamic runtime catalog.
+        let hydrate_deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < hydrate_deadline {
+            pump_run_loop(&app, Duration::from_millis(80));
+            let s = bridge.snapshot();
+            if s.ready && s.runtime_catalog.loaded && !s.providers.is_empty() {
+                break;
+            }
+        }
+        bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
+        pump_run_loop(&app, Duration::from_millis(320));
+    } else if is_wave6 {
         if env::var_os("PEER_NSH_PRESERVE_LIVE_DATA").is_none() {
             bridge.update_snapshot(apply_wave5_verification_fixture);
         }
@@ -439,7 +453,58 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         pump_run_loop(&app, Duration::from_millis(250));
     }
 
-    let specs: Vec<ShotSpec> = if is_wave6 {
+    let specs: Vec<ShotSpec> = if is_real_parity {
+        vec![
+            ShotSpec {
+                key: "providersPaper",
+                file: "real-parity-providers-paper-2x.png",
+                mode: ShellViewMode::SettingsCenter,
+                theme: FrostTheme::Paper,
+                select_group: None,
+                select_bot_idx: Some(0),
+                popover: CapturePopoverMode::None,
+                right_route: None,
+                settings_section: Some(SettingsSection::Providers),
+                bot_drawer_open: false,
+            },
+            ShotSpec {
+                key: "providersObsidian",
+                file: "real-parity-providers-obsidian-2x.png",
+                mode: ShellViewMode::SettingsCenter,
+                theme: FrostTheme::Obsidian,
+                select_group: None,
+                select_bot_idx: Some(0),
+                popover: CapturePopoverMode::None,
+                right_route: None,
+                settings_section: Some(SettingsSection::Providers),
+                bot_drawer_open: false,
+            },
+            ShotSpec {
+                key: "composerPaper",
+                file: "real-parity-composer-paper-2x.png",
+                mode: ShellViewMode::Main,
+                theme: FrostTheme::Paper,
+                select_group: None,
+                select_bot_idx: Some(0),
+                popover: CapturePopoverMode::RuntimeCapsule,
+                right_route: None,
+                settings_section: None,
+                bot_drawer_open: false,
+            },
+            ShotSpec {
+                key: "composerObsidian",
+                file: "real-parity-composer-obsidian-2x.png",
+                mode: ShellViewMode::Main,
+                theme: FrostTheme::Obsidian,
+                select_group: None,
+                select_bot_idx: Some(0),
+                popover: CapturePopoverMode::RuntimeCapsule,
+                right_route: None,
+                settings_section: None,
+                bot_drawer_open: false,
+            },
+        ]
+    } else if is_wave6 {
         vec![
             ShotSpec {
                 key: "shellPaper",

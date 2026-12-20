@@ -24,13 +24,16 @@ pub use capabilities::{
 };
 pub use settings::{
     AppearanceDiffStyle, BotMemoryCandidate, BotMemoryEntry, BotMemoryState, FullSettingsState,
-    GlobalSearchCategory, GlobalSearchHit, LlmProviderRecord, ModelRoutingRoleEntry,
-    ModelRoutingState, OAuthSessionPhase, OAuthSessionState, RemoteAccessState, RemotePairedDevice,
-    RemotePairingSession, RuntimeDirectoryEntry, RuntimeDirectoryState, SecurityCenterState,
-    SettingsSection, ShortcutBinding, UpdateCenterState, UpdateChannelPreference,
-    VaultApprovalRuleItem, VaultTemplateRecord, build_redacted_diagnostics_json,
-    decode_providers_list, decode_remote_access_state, decode_sandbox_status,
-    default_shortcut_bindings, resolve_settings_section,
+    GlobalSearchCategory, GlobalSearchHit, LlmChannelModelEntry, LlmProviderRecord,
+    ModelRoutingRoleEntry, ModelRoutingState, OAuthSessionPhase, OAuthSessionState,
+    RemoteAccessState, RemotePairedDevice, RemotePairingSession, RuntimeDirectoryEntry,
+    RuntimeDirectoryState, SecurityCenterState, SettingsSection, ShortcutBinding,
+    UpdateCenterState, UpdateChannelPreference, VaultApprovalRuleItem, VaultTemplateRecord,
+    apply_channel_budget_response, apply_settings_json, auth_method_display_label,
+    build_redacted_diagnostics_json, decode_model_routing, decode_providers_list,
+    decode_remote_access_state, decode_runtime_directory, decode_sandbox_status,
+    decode_security_center_extras, default_shortcut_bindings, oauth_flow_display_label,
+    oauth_status_display_label, protocol_display_label, resolve_settings_section,
 };
 pub use usage::{
     CurrencyRateCatalog, DailyActivityPoint, QuotaChannelCard, QuotaHealth, QuotaWindowItem,
@@ -66,7 +69,8 @@ pub use runtime::{
     GitOverviewState, GitRepoSummary, InputPredictionCandidate, InputPredictionRequest,
     ManagedWorktreeItem, RuntimeCatalogState, RuntimeEngineOption, RuntimeModelOption,
     SetConversationRuntimeRequest, WorkspaceAccessLevel, decode_git_overview,
-    decode_input_prediction, decode_runtime_catalog, short_branch_name,
+    decode_input_prediction, decode_runtime_catalog, decode_runtime_catalog_with_llm,
+    looks_like_uuid, normalize_and_dedup_efforts, short_branch_name,
 };
 pub use types::{
     BootstrapSnapshot, BotAvatarModel, BotKind, BotListItem, BotListResponse, BotListSession,
@@ -165,9 +169,20 @@ impl PeerRpcClient {
         self.inner.verify_or_rebind_bundle().await
     }
 
-    /// Reads persisted settings (`settings.get`), including theme mode and locale.
+    /// Reads persisted settings (`settings.get`), preserving raw JSON for full Settings hydration.
     pub async fn get_settings(&self) -> Result<SettingsSnapshot, LocalCoreError> {
-        self.call_typed("settings.get", json!({})).await
+        let raw = self.inner.request("settings.get", json!({})).await?;
+        let mut snap: SettingsSnapshot =
+            serde_json::from_value(raw.clone()).map_err(|err| LocalCoreError::Protocol {
+                message: format!("failed decoding 'settings.get' response: {err}"),
+            })?;
+        snap.raw_json = Some(raw);
+        Ok(snap)
+    }
+
+    /// Reads raw persisted settings JSON (`settings.get`).
+    pub async fn get_settings_raw(&self) -> Result<Value, LocalCoreError> {
+        self.inner.request("settings.get", json!({})).await
     }
 
     /// Persists the selected Frost v2 appearance mode (`settings.update`).
@@ -470,29 +485,54 @@ impl PeerRpcClient {
     }
 
     /// Reads the dynamic runtime engine, model, and reasoning-effort catalog from Peer Core
-    /// (`runtime.list` + `runtime.instances.list` + `runtime.probe`). Zero models hardcoded.
+    /// (`runtime.list`, `runtime.instances.list`, `runtime.manifests.list`, `classic.llm.catalog`,
+    /// `classic.llm.providers.groups`, and `runtime.instances.probe({ all: true })`).
+    ///
+    /// Zero models hardcoded and zero raw UUIDs surfaced as display names.
     pub async fn load_runtime_catalog(&self) -> Result<RuntimeCatalogState, LocalCoreError> {
-        let (list_res, instances_res, peer_probe, codex_probe, claude_probe) = tokio::join!(
+        let (
+            list_res,
+            instances_res,
+            manifests_res,
+            llm_catalog_res,
+            llm_groups_res,
+            all_probes_res,
+        ) = tokio::join!(
             self.inner.request("runtime.list", json!({})),
             self.inner.request("runtime.instances.list", json!({})),
+            self.inner.request("runtime.manifests.list", json!({})),
+            self.inner.request("classic.llm.catalog", json!({})),
             self.inner
-                .request("runtime.probe", json!({ "kind": "peer" })),
+                .request("classic.llm.providers.groups", json!({})),
             self.inner
-                .request("runtime.probe", json!({ "kind": "codex" })),
-            self.inner
-                .request("runtime.probe", json!({ "kind": "claude_code" })),
+                .request("runtime.instances.probe", json!({ "all": true })),
         );
         let mut probes = Vec::new();
-        for v in [peer_probe, codex_probe, claude_probe]
-            .into_iter()
-            .flatten()
-        {
-            probes.push(v);
+        if let Ok(all_p) = all_probes_res {
+            probes.push(all_p);
+        } else {
+            let (peer_probe, codex_probe, claude_probe) = tokio::join!(
+                self.inner
+                    .request("runtime.probe", json!({ "kind": "peer" })),
+                self.inner
+                    .request("runtime.probe", json!({ "kind": "codex" })),
+                self.inner
+                    .request("runtime.probe", json!({ "kind": "claude_code" })),
+            );
+            for v in [peer_probe, codex_probe, claude_probe]
+                .into_iter()
+                .flatten()
+            {
+                probes.push(v);
+            }
         }
-        Ok(decode_runtime_catalog(
+        Ok(decode_runtime_catalog_with_llm(
             list_res.ok().as_ref(),
             instances_res.ok().as_ref(),
+            manifests_res.ok().as_ref(),
             &probes,
+            llm_catalog_res.ok().as_ref(),
+            llm_groups_res.ok().as_ref(),
         ))
     }
 
@@ -1322,13 +1362,31 @@ impl PeerRpcClient {
     }
 
     /// Sets default runtime instance (`runtime.instances.setDefault`).
-    pub async fn runtime_set_default(&self, instance_id: &str) -> Result<Value, LocalCoreError> {
+    pub async fn runtime_set_default(
+        &self,
+        instance_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<Value, LocalCoreError> {
+        let mut map = serde_json::Map::new();
+        map.insert("instanceId".to_owned(), json!(instance_id));
+        if let Some(rev) = expected_revision {
+            map.insert("expectedRevision".to_owned(), json!(rev));
+        }
         self.inner
-            .request(
-                "runtime.instances.setDefault",
-                json!({ "instanceId": instance_id }),
-            )
+            .request("runtime.instances.setDefault", Value::Object(map))
             .await
+    }
+
+    /// Probes all configured & discovered runtime instances (`runtime.instances.probe`).
+    pub async fn runtime_instances_probe_all(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("runtime.instances.probe", json!({ "all": true }))
+            .await
+    }
+
+    /// Reads runtime process pool status (`runtime.pool.status`).
+    pub async fn runtime_pool_status(&self) -> Result<Value, LocalCoreError> {
+        self.inner.request("runtime.pool.status", json!({})).await
     }
 
     /// Probes a runtime kind (`runtime.probe`).
@@ -1359,10 +1417,36 @@ impl PeerRpcClient {
             .await
     }
 
+    /// Lists all configured LLM provider channel groups including empty channels (`classic.llm.providers.groups`).
+    pub async fn llm_providers_groups(&self) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("classic.llm.providers.groups", json!({}))
+            .await
+    }
+
+    /// Lists normalized Peer Core model catalog entries (`classic.llm.catalog`).
+    pub async fn llm_catalog(&self) -> Result<Value, LocalCoreError> {
+        self.inner.request("classic.llm.catalog", json!({})).await
+    }
+
     /// Adds an LLM provider (`classic.llm.providers.add`).
     pub async fn llm_provider_add(&self, payload: Value) -> Result<Value, LocalCoreError> {
         self.inner
             .request("classic.llm.providers.add", payload)
+            .await
+    }
+
+    /// Adds a model to an existing provider channel group (`classic.llm.providers.add_model`).
+    pub async fn llm_provider_add_model(
+        &self,
+        group_id: &str,
+        patch: Value,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "classic.llm.providers.add_model",
+                json!({ "groupId": group_id, "patch": patch }),
+            )
             .await
     }
 
@@ -1373,10 +1457,33 @@ impl PeerRpcClient {
             .await
     }
 
-    /// Removes an LLM provider (`classic.llm.providers.remove`).
+    /// Removes a single LLM model entry (`classic.llm.providers.remove`).
     pub async fn llm_provider_remove(&self, provider_id: &str) -> Result<Value, LocalCoreError> {
         self.inner
             .request("classic.llm.providers.remove", json!({ "id": provider_id }))
+            .await
+    }
+
+    /// Removes an entire LLM provider channel group (`classic.llm.providers.remove_group`).
+    pub async fn llm_provider_remove_group(&self, group_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "classic.llm.providers.remove_group",
+                json!({ "groupId": group_id }),
+            )
+            .await
+    }
+
+    /// Marks one model config entry as the default Peer Core model (`classic.llm.providers.set_default`).
+    pub async fn llm_provider_set_default(
+        &self,
+        provider_id: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "classic.llm.providers.set_default",
+                json!({ "id": provider_id }),
+            )
             .await
     }
 
@@ -1384,6 +1491,20 @@ impl PeerRpcClient {
     pub async fn llm_provider_test(&self, provider_id: &str) -> Result<Value, LocalCoreError> {
         self.inner
             .request("classic.llm.providers.test", json!({ "id": provider_id }))
+            .await
+    }
+
+    /// Lists / refreshes remote models for a provider channel (`classic.llm.models.list`).
+    pub async fn llm_models_list(
+        &self,
+        provider_id: &str,
+        force: bool,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "classic.llm.models.list",
+                json!({ "id": provider_id, "force": force }),
+            )
             .await
     }
 
@@ -1497,16 +1618,38 @@ impl PeerRpcClient {
             .await
     }
 
+    /// Lists Vault standing approval rules (`vault.rules.list`).
+    pub async fn vault_rules_list(&self) -> Result<Value, LocalCoreError> {
+        self.inner.request("vault.rules.list", json!({})).await
+    }
+
     /// Revokes a standing approval rule (`vault.rules.revoke`).
-    pub async fn vault_rule_revoke(&self, rule_id: &str) -> Result<Value, LocalCoreError> {
+    pub async fn vault_rule_revoke(
+        &self,
+        rule_id: &str,
+        expected_revision: u64,
+        operation_id: &str,
+    ) -> Result<Value, LocalCoreError> {
         self.inner
-            .request("vault.rules.revoke", json!({ "ruleId": rule_id }))
+            .request(
+                "vault.rules.revoke",
+                json!({
+                    "ruleId": rule_id,
+                    "expectedRevision": expected_revision,
+                    "operationId": operation_id,
+                }),
+            )
             .await
     }
 
     /// Reads OS execution sandbox baseline status (`sandbox.status`).
     pub async fn sandbox_status(&self) -> Result<Value, LocalCoreError> {
         self.inner.request("sandbox.status", json!({})).await
+    }
+
+    /// Lists configured OS sandbox hooks (`sandbox.hooks.list`).
+    pub async fn sandbox_hooks_list(&self) -> Result<Value, LocalCoreError> {
+        self.inner.request("sandbox.hooks.list", json!({})).await
     }
 
     /// Reads Computer Use policy (`computerUse.policy.get`).
@@ -1665,16 +1808,40 @@ impl PeerRpcClient {
     }
 
     /// Deletes a routine (`routine.delete`).
-    pub async fn routine_delete(&self, routine_id: &str) -> Result<Value, LocalCoreError> {
+    pub async fn routine_delete(
+        &self,
+        routine_id: &str,
+        expected_revision: u64,
+        operation_id: &str,
+    ) -> Result<Value, LocalCoreError> {
         self.inner
-            .request("routine.delete", json!({ "routineId": routine_id }))
+            .request(
+                "routine.delete",
+                json!({
+                    "routineId": routine_id,
+                    "expectedRevision": expected_revision,
+                    "operationId": operation_id,
+                }),
+            )
             .await
     }
 
     /// Triggers an immediate routine run (`routine.run_now`).
-    pub async fn routine_run_now(&self, routine_id: &str) -> Result<Value, LocalCoreError> {
+    pub async fn routine_run_now(
+        &self,
+        routine_id: &str,
+        expected_revision: u64,
+        operation_id: &str,
+    ) -> Result<Value, LocalCoreError> {
         self.inner
-            .request("routine.run_now", json!({ "routineId": routine_id }))
+            .request(
+                "routine.run_now",
+                json!({
+                    "routineId": routine_id,
+                    "expectedRevision": expected_revision,
+                    "operationId": operation_id,
+                }),
+            )
             .await
     }
 

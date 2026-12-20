@@ -469,6 +469,23 @@ pub enum AppCommand {
     SaveProvider(LlmProviderRecord),
     RemoveProvider(String),
     TestProvider(String),
+    AddProviderModel {
+        group_id: String,
+        model: String,
+        label: Option<String>,
+    },
+    RemoveProviderModel {
+        provider_id: String,
+        group_id: String,
+    },
+    SetDefaultProviderModel {
+        provider_id: String,
+        group_id: String,
+    },
+    FetchProviderModels {
+        provider_id: String,
+        group_id: String,
+    },
     StartOAuthFlow {
         domain: String,
         target_id: String,
@@ -679,9 +696,11 @@ impl RuntimeBridge {
 
         thread::Builder::new()
             .name("peer-nsh-core".to_owned())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
+                    .thread_stack_size(8 * 1024 * 1024)
                     .enable_all()
                     .build()
                 else {
@@ -692,7 +711,7 @@ impl RuntimeBridge {
                     return;
                 };
 
-                rt.block_on(async move {
+                rt.block_on(Box::pin(async move {
                     let bridge_notify = Arc::clone(&bridge);
                     let handler = build_nsh_reverse_host_handler(
                         |_url| Ok(()),
@@ -805,7 +824,8 @@ impl RuntimeBridge {
                                             text,
                                             quote_refs,
                                             attachments,
-                                            runtime_override,
+                                            runtime_override: runtime_override
+                                                .map(|b| b.sanitized_for_rpc()),
                                             answer_to: None,
                                         };
                                         match rpc.submit_input(&req).await {
@@ -948,18 +968,19 @@ impl RuntimeBridge {
                                         conversation_id,
                                         binding,
                                     }) => {
+                                        let clean_binding = binding.sanitized_for_rpc();
                                         bridge.update_snapshot(|s| {
                                             if let Some(bot) = s.bots.iter_mut().find(|b| b.workspace_id == workspace_id) {
-                                                bot.active_runtime_binding = Some(binding.clone());
+                                                bot.active_runtime_binding = Some(clean_binding.clone());
                                             }
                                             let conv = s.conversations.entry(workspace_id.clone()).or_default();
-                                            conv.active_runtime = Some(binding.clone());
+                                            conv.active_runtime = Some(clean_binding.clone());
                                         });
                                         let _ = rpc
                                             .set_conversation_runtime(&SetConversationRuntimeRequest {
                                                 workspace_id,
                                                 conversation_id,
-                                                runtime_binding: binding,
+                                                runtime_binding: clean_binding,
                                             })
                                             .await;
                                     }
@@ -1467,11 +1488,11 @@ impl RuntimeBridge {
                                         return;
                                     }
                                     Some(wave4_cmd) => {
-                                        crate::state_wave4::handle_wave4_worker_command(
+                                        Box::pin(crate::state_wave4::handle_wave4_worker_command(
                                             &rpc,
                                             &bridge,
                                             wave4_cmd,
-                                        )
+                                        ))
                                         .await;
                                     }
                                 }
@@ -1587,6 +1608,27 @@ impl RuntimeBridge {
                                             if let Some(ws_id) = params.get("workspaceId").and_then(serde_json::Value::as_str) {
                                                 hydrate_single_projection(&rpc, &bridge, ws_id).await;
                                             }
+                                        } else if method == "llm.providers.changed" {
+                                            Box::pin(
+                                                crate::state_wave4::refresh_providers_and_catalog(
+                                                    &rpc,
+                                                    &bridge,
+                                                ),
+                                            )
+                                            .await;
+                                        } else if matches!(
+                                            method.as_str(),
+                                            "routine.changed"
+                                                | "vault.changed"
+                                                | "remoteAccess.changed"
+                                        ) {
+                                            Box::pin(
+                                                crate::state_wave4::hydrate_wave4_domains_rpc(
+                                                    &rpc,
+                                                    &bridge,
+                                                ),
+                                            )
+                                            .await;
                                         } else if matches!(
                                             method.as_str(),
                                             "settings.changed"
@@ -1595,7 +1637,10 @@ impl RuntimeBridge {
                                                 | "project.bot.globalPreferences.changed"
                                         ) && let Ok(snap) = rpc.bootstrap().await
                                         {
-                                            hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
+                                            Box::pin(hydrate_bootstrap_and_sidecars(
+                                                &rpc, &bridge, snap,
+                                            ))
+                                            .await;
                                         }
                                     }
                                     Err(_) => return,
@@ -1603,7 +1648,7 @@ impl RuntimeBridge {
                             }
                         }
                     }
-                });
+                }));
             })
             .ok();
     }
@@ -1639,12 +1684,10 @@ async fn hydrate_sidecars(
     locale: String,
     bots_snapshot: Vec<BotListItem>,
 ) {
-    // Hydrate dynamic runtime/model/effort catalog from Peer Core (zero hardcoded models).
-    if let Ok(catalog) = rpc.load_runtime_catalog().await {
-        bridge.update_snapshot(|s| {
-            s.runtime_catalog = catalog;
-        });
-    }
+    // Hydrate all Settings / Providers / Peer Core model catalog / Routing / Usage / Security /
+    // Remote / Capabilities / Automations domains via 2-phase hydration (fast local-disk data
+    // publishes in <50ms, then single external CLI probe enriches runtime capabilities).
+    Box::pin(crate::state_wave4::hydrate_wave4_domains_rpc(rpc, bridge)).await;
 
     // Fetch authoritative Matter projections, initial conversation window, access policy,
     // git worktree baseline, and any custom avatars for the first few active Bots.
@@ -1997,6 +2040,13 @@ fn apply_bootstrap(bridge: &RuntimeBridge, snap: BootstrapSnapshot) {
         s.server_version = snap.server_version;
         s.daemon_pid = snap.daemon_pid;
         s.locale = snap.settings.effective_locale().to_owned();
+        crate::rpc::apply_settings_json(
+            &mut s.settings_state,
+            snap.settings.raw_json.as_ref(),
+            None,
+        );
+        s.settings_state.locale = s.locale.clone();
+        s.settings_state.appearance_mode = snap.settings.appearance.mode;
         s.bots = snap.bots;
         s.groups = snap.groups;
         s.workspace_count = snap.workspaces.len();
@@ -2517,8 +2567,10 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 models: vec![
                     RuntimeModelOption {
                         id: "claude-sonnet-4-6".to_owned(),
+                        entry_id: None,
                         label: "Claude Sonnet 4.6".to_owned(),
                         provider_label: Some("Anthropic".to_owned()),
+                        model_slug: Some("claude-sonnet-4-6".to_owned()),
                         supported_efforts: vec![
                             "low".to_owned(),
                             "medium".to_owned(),
@@ -2526,17 +2578,21 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                             "xhigh".to_owned(),
                         ],
                         default_effort: Some("high".to_owned()),
+                        is_default: true,
                     },
                     RuntimeModelOption {
                         id: "gpt-5.4".to_owned(),
+                        entry_id: None,
                         label: "GPT-5.4".to_owned(),
                         provider_label: Some("OpenAI".to_owned()),
+                        model_slug: Some("gpt-5.4".to_owned()),
                         supported_efforts: vec![
                             "low".to_owned(),
                             "medium".to_owned(),
                             "high".to_owned(),
                         ],
                         default_effort: Some("medium".to_owned()),
+                        is_default: false,
                     },
                 ],
             },
@@ -2556,8 +2612,10 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 models: vec![
                     RuntimeModelOption {
                         id: "gpt-5.4".to_owned(),
+                        entry_id: None,
                         label: "GPT-5.4".to_owned(),
                         provider_label: Some("Codex CLI".to_owned()),
+                        model_slug: Some("gpt-5.4".to_owned()),
                         supported_efforts: vec![
                             "low".to_owned(),
                             "medium".to_owned(),
@@ -2565,13 +2623,17 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                             "xhigh".to_owned(),
                         ],
                         default_effort: Some("high".to_owned()),
+                        is_default: true,
                     },
                     RuntimeModelOption {
                         id: "gpt-5.3-codex".to_owned(),
+                        entry_id: None,
                         label: "GPT-5.3 Codex".to_owned(),
                         provider_label: Some("Codex CLI".to_owned()),
+                        model_slug: Some("gpt-5.3-codex".to_owned()),
                         supported_efforts: vec!["medium".to_owned(), "high".to_owned()],
                         default_effort: Some("high".to_owned()),
+                        is_default: false,
                     },
                 ],
             },
@@ -2585,10 +2647,13 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 supported_efforts: vec!["medium".to_owned(), "high".to_owned()],
                 models: vec![RuntimeModelOption {
                     id: "claude-opus-4-6".to_owned(),
+                    entry_id: None,
                     label: "Claude Opus 4.6".to_owned(),
                     provider_label: Some("Claude CLI".to_owned()),
+                    model_slug: Some("claude-opus-4-6".to_owned()),
                     supported_efforts: vec!["medium".to_owned(), "high".to_owned()],
                     default_effort: Some("high".to_owned()),
+                    is_default: true,
                 }],
             },
             RuntimeEngineOption {
@@ -2601,10 +2666,13 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 supported_efforts: vec!["auto".to_owned(), "high".to_owned()],
                 models: vec![RuntimeModelOption {
                     id: "opencode-default".to_owned(),
+                    entry_id: None,
                     label: "OpenCode Default".to_owned(),
                     provider_label: Some("ACP".to_owned()),
+                    model_slug: Some("opencode-default".to_owned()),
                     supported_efforts: vec!["auto".to_owned(), "high".to_owned()],
                     default_effort: Some("auto".to_owned()),
+                    is_default: true,
                 }],
             },
         ],

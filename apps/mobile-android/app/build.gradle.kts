@@ -1,8 +1,24 @@
+buildscript {
+    if (project.findProperty("peerSkipRoborazzi")?.toString() != "true") {
+        repositories {
+            mavenCentral()
+        }
+        val tomlText = project.rootProject.file("gradle/libs.versions.toml").readText()
+        val roborazziVersion = Regex("""^roborazzi\s*=\s*"([^"]+)"""", RegexOption.MULTILINE)
+            .find(tomlText)
+            ?.groupValues
+            ?.get(1)
+            ?: error("Missing roborazzi version in gradle/libs.versions.toml")
+        dependencies {
+            classpath("io.github.takahirom.roborazzi:roborazzi-gradle-plugin:$roborazziVersion")
+        }
+    }
+}
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
-    alias(libs.plugins.roborazzi)
 }
 
 android {
@@ -51,7 +67,9 @@ android {
     }
 }
 kotlin { jvmToolchain(17) }
-roborazzi { outputDir.set(file("build/roborazzi")) }
+if (providers.gradleProperty("peerSkipRoborazzi").orNull != "true") {
+    apply(from = "roborazzi.gradle")
+}
 
 dependencies {
     implementation(files("libs/peer-mobile-ffi.aar"))

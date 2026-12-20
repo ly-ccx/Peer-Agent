@@ -7,24 +7,36 @@
 use crate::{
     rpc::{
         AppearanceDiffStyle, AutomationCenterState, AutomationProposalItem, AutomationRoutineItem,
-        AutomationRunRecord, BotMemoryCandidate, BotMemoryEntry, BotMemoryState,
+        AutomationRunRecord, BotAvatarModel, BotMemoryCandidate, BotMemoryEntry, BotMemoryState,
         CapabilityWorkbenchState, CurrencyRateCatalog, DailyActivityPoint, FullSettingsState,
-        InstalledSkillItem, LlmProviderRecord, MarketplaceSkillItem, McpProjectedTool,
-        McpServerRecord, ModelRoutingRoleEntry, ModelRoutingState, OAuthSessionPhase,
-        OAuthSessionState, PeerRpcClient, QuotaChannelCard, QuotaHealth, QuotaWindowItem,
-        RemoteAccessState, RemotePairedDevice, RemotePairingSession, RuntimeBinding,
-        RuntimeDirectoryEntry, RuntimeDirectoryState, SecurityCenterState, SettingsAppearanceMode,
-        UnifiedUsageState, UpdateCenterState, UpdateChannelPreference, UsageAttributionRow,
-        UsageHeatmapCell, VaultApprovalRuleItem, VaultTemplateRecord,
-        build_redacted_diagnostics_json, decode_installed_skills, decode_mcp_servers,
-        decode_providers_list, decode_remote_access_state, decode_routines_list,
-        decode_sandbox_status, default_shortcut_bindings, merge_usage_snapshot,
-        sort_quota_channels,
+        InstalledSkillItem, LlmChannelModelEntry, LlmProviderRecord, MarketplaceSkillItem,
+        McpProjectedTool, McpServerRecord, ModelRoutingRoleEntry, ModelRoutingState,
+        OAuthSessionPhase, OAuthSessionState, PeerRpcClient, QuotaChannelCard, QuotaHealth,
+        QuotaWindowItem, RemoteAccessState, RemotePairedDevice, RemotePairingSession,
+        RuntimeBinding, RuntimeDirectoryEntry, RuntimeDirectoryState, SecurityCenterState,
+        SettingsAppearanceMode, UnifiedUsageState, UpdateCenterState, UpdateChannelPreference,
+        UsageAttributionRow, UsageHeatmapCell, VaultApprovalRuleItem, VaultTemplateRecord,
+        apply_channel_budget_response, apply_settings_json, build_redacted_diagnostics_json,
+        decode_installed_skills, decode_mcp_servers, decode_model_routing, decode_providers_list,
+        decode_remote_access_state, decode_routines_list, decode_runtime_catalog_with_llm,
+        decode_runtime_directory, decode_sandbox_status, decode_security_center_extras,
+        default_shortcut_bindings, merge_usage_snapshot, sort_quota_channels,
     },
     state::{AppCommand, RuntimeBridge, RuntimeSnapshot, apply_wave3_verification_fixture},
 };
-use serde_json::json;
-use std::sync::Arc;
+use serde_json::{Value, json};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+fn next_operation_id(prefix: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("nsh-{prefix}-{nanos}")
+}
 
 /// Generates a deterministic 6-digit security fingerprint from host ID and pairing token.
 pub fn derive_pairing_fingerprint(seed: &str) -> String {
@@ -86,12 +98,86 @@ pub fn apply_local_wave4_mutation(s: &mut RuntimeSnapshot, cmd: &AppCommand) {
             }
         }
         AppCommand::RemoveProvider(provider_id) => {
-            s.providers.retain(|p| p.id != *provider_id);
+            s.providers
+                .retain(|p| p.id != *provider_id && p.group_id != *provider_id);
         }
         AppCommand::TestProvider(provider_id) => {
-            if let Some(p) = s.providers.iter_mut().find(|p| p.id == *provider_id) {
+            if let Some(p) = s.providers.iter_mut().find(|p| {
+                p.id == *provider_id
+                    || p.group_id == *provider_id
+                    || p.model_entries.iter().any(|m| m.id == *provider_id)
+            }) {
                 p.connected = true;
-                p.last_test_summary = Some("连通性校验通过 · 142ms".to_owned());
+                p.last_test_summary = Some("正在测试连通性…".to_owned());
+            }
+        }
+        AppCommand::AddProviderModel {
+            group_id,
+            model,
+            label,
+        } => {
+            let trimmed = model.trim();
+            if !trimmed.is_empty()
+                && let Some(p) = s
+                    .providers
+                    .iter_mut()
+                    .find(|p| p.group_id == *group_id || p.id == *group_id)
+            {
+                let disp = label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(trimmed)
+                    .to_owned();
+                if !p.model_entries.iter().any(|m| m.model == trimmed) {
+                    p.model_entries.push(LlmChannelModelEntry {
+                        id: format!("{group_id}:{trimmed}"),
+                        model: trimmed.to_owned(),
+                        label: disp.clone(),
+                        enabled: true,
+                        is_default: false,
+                        ..Default::default()
+                    });
+                    if !p.models.iter().any(|m| m == &disp) {
+                        p.models.push(disp);
+                    }
+                    p.model_count = p.model_entries.len();
+                }
+            }
+        }
+        AppCommand::RemoveProviderModel {
+            provider_id,
+            group_id,
+        } => {
+            if let Some(p) = s
+                .providers
+                .iter_mut()
+                .find(|p| p.group_id == *group_id || p.id == *group_id)
+            {
+                p.model_entries.retain(|m| m.id != *provider_id);
+                p.models = p.model_entries.iter().map(|m| m.label.clone()).collect();
+                p.model_count = p.model_entries.len();
+            }
+        }
+        AppCommand::SetDefaultProviderModel { provider_id, .. } => {
+            for p in &mut s.providers {
+                let mut group_has_default = false;
+                for m in &mut p.model_entries {
+                    m.is_default = m.id == *provider_id;
+                    if m.is_default {
+                        group_has_default = true;
+                    }
+                }
+                p.is_default = group_has_default;
+            }
+        }
+        AppCommand::FetchProviderModels { group_id, .. } => {
+            if let Some(p) = s
+                .providers
+                .iter_mut()
+                .find(|p| p.group_id == *group_id || p.id == *group_id)
+            {
+                p.last_test_summary = Some("正在同步远端模型目录…".to_owned());
             }
         }
         AppCommand::StartOAuthFlow {
@@ -501,6 +587,7 @@ pub fn apply_local_wave4_mutation(s: &mut RuntimeSnapshot, cmd: &AppCommand) {
                             workspace_name: prop.bot_name,
                             prompt: prop.rationale,
                             paused: false,
+                            revision: 0,
                             last_run_status: Some("scheduled".to_owned()),
                             next_run_label: Some("已批准并排期".to_owned()),
                         },
@@ -589,6 +676,233 @@ pub fn apply_local_wave4_mutation(s: &mut RuntimeSnapshot, cmd: &AppCommand) {
     }
 }
 
+/// Refreshes grouped LLM providers (+ per-channel budgets) and the unified dynamic runtime catalog
+/// after any provider/model mutation or `llm.providers.changed` Core notification.
+pub async fn refresh_providers_and_catalog(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
+    let (groups_res, list_fallback, catalog_res) = tokio::join!(
+        rpc.llm_providers_groups(),
+        rpc.llm_providers_list(),
+        rpc.load_runtime_catalog(),
+    );
+    let raw_providers = groups_res.ok().or_else(|| list_fallback.ok());
+    let mut parsed_providers = raw_providers
+        .as_ref()
+        .map(decode_providers_list)
+        .unwrap_or_default();
+
+    for prov in &mut parsed_providers {
+        if !prov.group_id.trim().is_empty()
+            && let Ok(budget_val) = rpc.usage_channel_budget(&prov.group_id).await
+        {
+            apply_channel_budget_response(prov, &budget_val);
+        }
+    }
+
+    bridge.update_snapshot(|s| {
+        if raw_providers.is_some() {
+            s.providers = parsed_providers;
+        }
+        if let Ok(cat) = catalog_res {
+            s.runtime_catalog = cat;
+        }
+    });
+}
+
+/// Hydrates all Settings, Providers, Runtimes, Model Routing, Usage/Quotas, Security/Vault/Sandbox,
+/// Remote Access, Routines, and Skills/MCP domains directly from real `peer-native` RPCs.
+///
+/// Uses a 2-phase pipeline so fast local-disk domains (grouped Model Providers, Peer Core model
+/// catalog, channel budgets, Settings, Usage, Security, Remote Access, Routines, Skills/MCP)
+/// publish to the UI in <50ms WITHOUT blocking behind slower external CLI probes
+/// (`runtime.instances.probe({ all: true })`).
+pub async fn hydrate_wave4_domains_rpc(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
+    // Phase 1: fast local-JSON / SQLite RPCs (zero external CLI subprocess spawning).
+    let (
+        providers_groups_res,
+        providers_list_res,
+        llm_catalog_res,
+        settings_raw_res,
+        global_rules_res,
+        rt_instances_res,
+        rt_manifests_res,
+        rt_pool_res,
+        routing_res,
+        usage_snap,
+        usage_stats,
+        usage_daily,
+        sandbox_res,
+        sandbox_hooks_res,
+        vault_rules_res,
+        computer_use_res,
+        remote_st,
+        remote_dev,
+        routines_res,
+        routines_state_res,
+        skills_res,
+        mcp_inst,
+        mcp_caps,
+    ) = tokio::join!(
+        rpc.llm_providers_groups(),
+        rpc.llm_providers_list(),
+        rpc.llm_catalog(),
+        rpc.get_settings_raw(),
+        rpc.vault_global_rules_get(),
+        rpc.runtime_instances_list(),
+        rpc.runtime_manifests_list(),
+        rpc.runtime_pool_status(),
+        rpc.model_routing_get(),
+        rpc.usage_snapshot(),
+        rpc.usage_stats(),
+        rpc.usage_daily("1m"),
+        rpc.sandbox_status(),
+        rpc.sandbox_hooks_list(),
+        rpc.vault_rules_list(),
+        rpc.computer_use_policy_get(),
+        rpc.remote_access_status(),
+        rpc.remote_access_list_devices(),
+        rpc.routines_list(),
+        rpc.routines_runtime_state(),
+        rpc.skills_list(),
+        rpc.mcp_list_installed(),
+        rpc.mcp_list_capabilities(),
+    );
+
+    let raw_providers = providers_groups_res
+        .ok()
+        .or_else(|| providers_list_res.ok());
+    let llm_catalog_val = llm_catalog_res.ok();
+    let rt_instances_val = rt_instances_res.ok();
+    let rt_manifests_val = rt_manifests_res.ok();
+    let rt_pool_val = rt_pool_res.ok();
+
+    let mut parsed_providers = raw_providers
+        .as_ref()
+        .map(decode_providers_list)
+        .unwrap_or_default();
+
+    // Hydrate real ADR 142 channel budgets for every grouped channel.
+    for prov in &mut parsed_providers {
+        if !prov.group_id.trim().is_empty()
+            && let Ok(budget_val) = rpc.usage_channel_budget(&prov.group_id).await
+        {
+            apply_channel_budget_response(prov, &budget_val);
+        }
+    }
+
+    // Build immediate dynamic runtime catalog (Peer Core models + registered instances)
+    // before external CLI probes complete so Composer & Settings never stall on cold start.
+    let initial_catalog = decode_runtime_catalog_with_llm(
+        None,
+        rt_instances_val.as_ref(),
+        rt_manifests_val.as_ref(),
+        &[],
+        llm_catalog_val.as_ref(),
+        raw_providers.as_ref(),
+    );
+
+    bridge.update_snapshot(|s| {
+        if settings_raw_res.is_ok() || global_rules_res.is_ok() {
+            apply_settings_json(
+                &mut s.settings_state,
+                settings_raw_res.ok().as_ref(),
+                global_rules_res.ok().as_ref(),
+            );
+        }
+        if raw_providers.is_some() {
+            s.providers = parsed_providers;
+        }
+        if !initial_catalog.engines.is_empty() {
+            s.runtime_catalog = initial_catalog;
+        }
+        if rt_instances_val.is_some() {
+            let dir = decode_runtime_directory(
+                rt_instances_val.as_ref(),
+                rt_manifests_val.as_ref(),
+                None,
+                rt_pool_val.as_ref(),
+            );
+            if !dir.entries.is_empty() {
+                s.runtime_directory = dir;
+            }
+        }
+        if let Ok(val) = routing_res {
+            s.model_routing = decode_model_routing(&val, &s.model_routing);
+        }
+        merge_usage_snapshot(
+            &mut s.usage_state,
+            usage_snap.ok().as_ref(),
+            usage_stats.ok().as_ref(),
+            usage_daily.ok().as_ref(),
+        );
+        if let Ok(val) = sandbox_res {
+            decode_sandbox_status(&val, &mut s.security_state);
+        }
+        decode_security_center_extras(
+            &mut s.security_state,
+            vault_rules_res.ok().as_ref(),
+            sandbox_hooks_res.ok().as_ref(),
+            computer_use_res.ok().as_ref(),
+        );
+        if remote_st.is_ok() || remote_dev.is_ok() {
+            let decoded =
+                decode_remote_access_state(remote_st.ok().as_ref(), remote_dev.ok().as_ref());
+            if !decoded.host_id.is_empty() || decoded.enabled || !decoded.devices.is_empty() {
+                s.remote_access = decoded;
+            }
+        }
+        if let Ok(val) = routines_res {
+            if let Some(gp) = val.get("globallyPaused").and_then(Value::as_bool) {
+                s.automations.scheduler_paused = gp;
+            }
+            s.automations.routines = decode_routines_list(&val);
+        }
+        if let Ok(st) = routines_state_res
+            && let Some(paused) = st
+                .get("paused")
+                .or_else(|| st.get("globallyPaused"))
+                .and_then(Value::as_bool)
+        {
+            s.automations.scheduler_paused = paused;
+        }
+        if let Ok(val) = skills_res {
+            s.capabilities.installed_skills = decode_installed_skills(&val);
+        }
+        if let Ok(inst_val) = mcp_inst {
+            s.capabilities.mcp_servers = decode_mcp_servers(&inst_val, mcp_caps.ok().as_ref());
+        }
+    });
+
+    // Phase 2: probe external CLIs ONCE and enrich both `runtime_directory` and `runtime_catalog`.
+    if let Ok(probes_val) = rpc.runtime_instances_probe_all().await {
+        let enriched_catalog = decode_runtime_catalog_with_llm(
+            None,
+            rt_instances_val.as_ref(),
+            rt_manifests_val.as_ref(),
+            std::slice::from_ref(&probes_val),
+            llm_catalog_val.as_ref(),
+            raw_providers.as_ref(),
+        );
+        let enriched_dir = rt_instances_val.as_ref().map(|_| {
+            decode_runtime_directory(
+                rt_instances_val.as_ref(),
+                rt_manifests_val.as_ref(),
+                Some(&probes_val),
+                rt_pool_val.as_ref(),
+            )
+        });
+        bridge.update_snapshot(|s| {
+            if !enriched_catalog.engines.is_empty() {
+                s.runtime_catalog = enriched_catalog;
+            }
+            if let Some(dir) = enriched_dir
+                && !dir.entries.is_empty()
+            {
+                s.runtime_directory = dir;
+            }
+        });
+    }
+}
+
 /// Dispatches Wave 4 commands to the real in-process `PeerRpcClient` (called from the
 /// background Tokio worker loop in `state.rs`).
 pub async fn handle_wave4_worker_command(
@@ -600,76 +914,7 @@ pub async fn handle_wave4_worker_command(
 
     match cmd {
         AppCommand::HydrateWave4Domains => {
-            let (
-                providers_res,
-                usage_snap,
-                usage_stats,
-                usage_daily,
-                sandbox_res,
-                remote_st,
-                remote_dev,
-                routines_res,
-                skills_res,
-                mcp_inst,
-                mcp_caps,
-            ) = tokio::join!(
-                rpc.llm_providers_list(),
-                rpc.usage_snapshot(),
-                rpc.usage_stats(),
-                rpc.usage_daily("14d"),
-                rpc.sandbox_status(),
-                rpc.remote_access_status(),
-                rpc.remote_access_list_devices(),
-                rpc.routines_list(),
-                rpc.skills_list(),
-                rpc.mcp_list_installed(),
-                rpc.mcp_list_capabilities(),
-            );
-            bridge.update_snapshot(|s| {
-                if let Ok(val) = providers_res {
-                    let parsed = decode_providers_list(&val);
-                    if !parsed.is_empty() {
-                        s.providers = parsed;
-                    }
-                }
-                merge_usage_snapshot(
-                    &mut s.usage_state,
-                    usage_snap.ok().as_ref(),
-                    usage_stats.ok().as_ref(),
-                    usage_daily.ok().as_ref(),
-                );
-                if let Ok(val) = sandbox_res {
-                    decode_sandbox_status(&val, &mut s.security_state);
-                }
-                if remote_st.is_ok() || remote_dev.is_ok() {
-                    let decoded = decode_remote_access_state(
-                        remote_st.ok().as_ref(),
-                        remote_dev.ok().as_ref(),
-                    );
-                    if !decoded.host_id.is_empty() || decoded.enabled || !decoded.devices.is_empty()
-                    {
-                        s.remote_access = decoded;
-                    }
-                }
-                if let Ok(val) = routines_res {
-                    let parsed = decode_routines_list(&val);
-                    if !parsed.is_empty() {
-                        s.automations.routines = parsed;
-                    }
-                }
-                if let Ok(val) = skills_res {
-                    let parsed = decode_installed_skills(&val);
-                    if !parsed.is_empty() {
-                        s.capabilities.installed_skills = parsed;
-                    }
-                }
-                if let Ok(inst_val) = mcp_inst {
-                    let parsed = decode_mcp_servers(&inst_val, mcp_caps.ok().as_ref());
-                    if !parsed.is_empty() {
-                        s.capabilities.mcp_servers = parsed;
-                    }
-                }
-            });
+            hydrate_wave4_domains_rpc(rpc, bridge).await;
         }
         AppCommand::SaveFullSettings(next) => {
             let _ = rpc.set_locale(&next.locale).await;
@@ -694,7 +939,8 @@ pub async fn handle_wave4_worker_command(
             let _ = rpc.set_locale(&locale).await;
         }
         AppCommand::SetDefaultRuntimeInstance(instance_id) => {
-            let _ = rpc.runtime_set_default(&instance_id).await;
+            let rev = bridge.snapshot().runtime_directory.revision;
+            let _ = rpc.runtime_set_default(&instance_id, Some(rev)).await;
         }
         AppCommand::InstallManagedRuntime { manifest_id } => {
             let _ = rpc.runtime_install(&manifest_id).await;
@@ -703,34 +949,163 @@ pub async fn handle_wave4_worker_command(
             let _ = rpc.runtime_pool_release_all().await;
         }
         AppCommand::SaveProvider(provider) => {
-            let _ = rpc
-                .llm_provider_update(json!({
-                    "id": provider.id,
-                    "name": provider.name,
-                    "baseUrl": provider.base_url,
-                }))
-                .await;
+            let is_new_draft = provider.id.starts_with("prov-custom-");
+            if is_new_draft {
+                let mut payload = serde_json::Map::new();
+                payload.insert("name".to_owned(), json!(provider.name));
+                payload.insert("channelId".to_owned(), json!(provider.channel_id));
+                payload.insert("provider".to_owned(), json!("openai_compatible"));
+                payload.insert("baseUrl".to_owned(), json!(provider.base_url));
+                payload.insert("authMethod".to_owned(), json!(provider.auth_method));
+                if !provider.api_key_masked.trim().is_empty()
+                    && !provider.api_key_masked.contains('•')
+                    && !provider.api_key_masked.contains('*')
+                {
+                    payload.insert("apiKey".to_owned(), json!(provider.api_key_masked.trim()));
+                }
+                if let Some(first_model) = provider.models.first() {
+                    payload.insert("model".to_owned(), json!(first_model));
+                }
+                let _ = rpc.llm_provider_add(Value::Object(payload)).await;
+            } else {
+                let mut patch = serde_json::Map::new();
+                patch.insert("name".to_owned(), json!(provider.name));
+                patch.insert("baseUrl".to_owned(), json!(provider.base_url));
+                let trimmed_key = provider.api_key_masked.trim();
+                // Only send `apiKey` when the user actually typed a new unmasked key.
+                if !trimmed_key.is_empty()
+                    && !trimmed_key.contains('•')
+                    && !trimmed_key.contains('*')
+                {
+                    patch.insert("apiKey".to_owned(), json!(trimmed_key));
+                }
+                let _ = rpc
+                    .llm_provider_update(json!({
+                        "id": provider.id,
+                        "patch": Value::Object(patch),
+                    }))
+                    .await;
+            }
+            refresh_providers_and_catalog(rpc, bridge).await;
         }
         AppCommand::RemoveProvider(provider_id) => {
-            let _ = rpc.llm_provider_remove(&provider_id).await;
+            let group_id = bridge
+                .snapshot()
+                .providers
+                .iter()
+                .find(|p| p.id == provider_id || p.group_id == provider_id)
+                .map(|p| p.group_id.clone())
+                .unwrap_or_else(|| provider_id.clone());
+            if rpc.llm_provider_remove_group(&group_id).await.is_err() {
+                let _ = rpc.llm_provider_remove(&provider_id).await;
+            }
+            refresh_providers_and_catalog(rpc, bridge).await;
         }
-        AppCommand::TestProvider(provider_id) => {
-            let _ = rpc.llm_provider_test(&provider_id).await;
+        AppCommand::TestProvider(provider_id) => match rpc.llm_provider_test(&provider_id).await {
+            Ok(val) => {
+                let ok = val
+                    .get("ok")
+                    .or_else(|| val.get("success"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let latency = val
+                    .get("latencyMs")
+                    .or_else(|| val.get("elapsedMs"))
+                    .and_then(Value::as_u64);
+                let err_msg = val
+                    .get("error")
+                    .or_else(|| val.get("message"))
+                    .and_then(Value::as_str);
+                let summary = if ok {
+                    match latency {
+                        Some(ms) => format!("连通性校验通过 · {ms}ms"),
+                        None => "连通性校验通过".to_owned(),
+                    }
+                } else {
+                    format!(
+                        "连通失败：{}",
+                        err_msg.unwrap_or("请检查接口地址与 API 密钥")
+                    )
+                };
+                bridge.update_snapshot(|s| {
+                    if let Some(p) = s.providers.iter_mut().find(|p| {
+                        p.id == provider_id
+                            || p.group_id == provider_id
+                            || p.model_entries.iter().any(|m| m.id == provider_id)
+                    }) {
+                        p.connected = ok;
+                        p.last_test_summary = Some(summary);
+                    }
+                });
+            }
+            Err(err) => {
+                bridge.update_snapshot(|s| {
+                    if let Some(p) = s.providers.iter_mut().find(|p| {
+                        p.id == provider_id
+                            || p.group_id == provider_id
+                            || p.model_entries.iter().any(|m| m.id == provider_id)
+                    }) {
+                        p.last_test_summary = Some(format!("测试失败：{err}"));
+                    }
+                });
+            }
+        },
+        AppCommand::AddProviderModel {
+            group_id,
+            model,
+            label,
+        } => {
+            let mut patch = serde_json::Map::new();
+            patch.insert("model".to_owned(), json!(model.trim()));
+            if let Some(lbl) = label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                patch.insert("modelLabel".to_owned(), json!(lbl));
+            }
+            let _ = rpc
+                .llm_provider_add_model(&group_id, Value::Object(patch))
+                .await;
+            refresh_providers_and_catalog(rpc, bridge).await;
+        }
+        AppCommand::RemoveProviderModel { provider_id, .. } => {
+            let _ = rpc.llm_provider_remove(&provider_id).await;
+            refresh_providers_and_catalog(rpc, bridge).await;
+        }
+        AppCommand::SetDefaultProviderModel { provider_id, .. } => {
+            let _ = rpc.llm_provider_set_default(&provider_id).await;
+            refresh_providers_and_catalog(rpc, bridge).await;
+        }
+        AppCommand::FetchProviderModels {
+            provider_id,
+            group_id,
+        } => {
+            if let Ok(val) = rpc.llm_models_list(&provider_id, true).await {
+                let fetched_count = val
+                    .get("models")
+                    .or_else(|| val.get("items"))
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                bridge.update_snapshot(|s| {
+                    if let Some(p) = s
+                        .providers
+                        .iter_mut()
+                        .find(|p| p.group_id == group_id || p.id == provider_id)
+                    {
+                        p.last_test_summary = Some(if fetched_count > 0 {
+                            format!("远端模型目录同步完成 · 发现 {fetched_count} 个可用模型")
+                        } else {
+                            "已刷新模型目录".to_owned()
+                        });
+                    }
+                });
+            }
         }
         AppCommand::StartOAuthFlow {
-            domain,
-            target_id,
-            flow,
+            domain, target_id, ..
         } => {
             if domain == "mcp" {
                 let _ = rpc.mcp_oauth_start(&target_id).await;
             } else {
-                let _ = rpc
-                    .llm_oauth_start(json!({
-                        "providerId": target_id,
-                        "flow": flow,
-                    }))
-                    .await;
+                let _ = rpc.llm_oauth_start(json!({ "id": target_id })).await;
             }
         }
         AppCommand::CancelOAuthFlow { session_id } => {
@@ -740,47 +1115,146 @@ pub async fn handle_wave4_worker_command(
         AppCommand::SaveChannelBudget {
             provider_id,
             monthly_limit,
-            currency,
             ..
         } => {
-            let rev = bridge
+            let (group_id, rev) = bridge
                 .snapshot()
                 .providers
                 .iter()
-                .find(|p| p.id == provider_id)
-                .map(|p| p.budget_revision.clone())
-                .unwrap_or_default();
-            if let Ok(limit_num) = monthly_limit.parse::<f64>() {
-                let _ = rpc
+                .find(|p| p.id == provider_id || p.group_id == provider_id)
+                .map(|p| (p.group_id.clone(), p.budget_revision.clone()))
+                .unwrap_or_else(|| (provider_id.clone(), String::new()));
+            let trimmed = monthly_limit.trim();
+            if let Ok(limit_num) = trimmed.parse::<f64>()
+                && limit_num > 0.0
+            {
+                let limit_str = format!("{limit_num:.2}");
+                if let Ok(saved) = rpc
                     .usage_save_channel_budget(
-                        &provider_id,
+                        &group_id,
                         &rev,
                         json!({
-                            "currency": currency,
-                            "monthlyLimit": limit_num,
+                            "enabled": true,
+                            "monthlyLimitUsd": limit_str,
                         }),
                     )
-                    .await;
+                    .await
+                {
+                    let refreshed = rpc.usage_channel_budget(&group_id).await.ok();
+                    bridge.update_snapshot(|s| {
+                        if let Some(p) = s
+                            .providers
+                            .iter_mut()
+                            .find(|p| p.group_id == group_id || p.id == provider_id)
+                        {
+                            apply_channel_budget_response(p, &saved);
+                            if let Some(ref val) = refreshed {
+                                apply_channel_budget_response(p, val);
+                            }
+                        }
+                    });
+                }
             }
         }
         AppCommand::UpdateModelRouting { slot_id, binding } => {
-            let _ = rpc
-                .model_routing_update(json!({
-                    "slot": slot_id,
-                    "binding": binding,
-                }))
-                .await;
+            let clean = binding.sanitized_for_rpc();
+            let model_or_provider = clean.model.clone().unwrap_or_default();
+            let target_obj = if clean.kind.eq_ignore_ascii_case("peer") {
+                json!({
+                    "kind": "peer",
+                    "providerId": model_or_provider,
+                })
+            } else {
+                let mut map = serde_json::Map::new();
+                map.insert("kind".to_owned(), json!(clean.kind));
+                if let Some(inst) = clean.instance_id.as_deref() {
+                    map.insert("instanceId".to_owned(), json!(inst));
+                }
+                if let Some(m) = clean.model.as_deref() {
+                    map.insert("model".to_owned(), json!(m));
+                }
+                if let Some(e) = clean.effort.as_deref() {
+                    map.insert("effort".to_owned(), json!(e));
+                }
+                Value::Object(map)
+            };
+            let patch = if slot_id == "primary" {
+                json!({
+                    "tiers": {
+                        "strong": {
+                            "primary": model_or_provider,
+                            "primaryTarget": target_obj,
+                            "fallbacks": [],
+                        }
+                    }
+                })
+            } else if slot_id == "fallback" {
+                json!({
+                    "tiers": {
+                        "strong": {
+                            "fallbacks": [model_or_provider],
+                            "fallbackTargets": [target_obj],
+                        }
+                    }
+                })
+            } else {
+                let mut roles_map = serde_json::Map::new();
+                roles_map.insert(
+                    slot_id,
+                    json!({
+                        "primary": model_or_provider,
+                        "primaryTarget": target_obj,
+                    }),
+                );
+                json!({ "roles": Value::Object(roles_map) })
+            };
+            let _ = rpc.model_routing_update(patch).await;
         }
         AppCommand::SetComputerUseEnabled(enabled) => {
-            let _ = rpc
-                .computer_use_policy_update(json!({ "enabled": enabled }))
-                .await;
+            let (rev, mut policy_obj) = {
+                let snap = bridge.snapshot();
+                let rev = snap.security_state.computer_use_revision;
+                let base = snap
+                    .security_state
+                    .computer_use_policy_raw
+                    .unwrap_or_else(|| json!({ "enabled": false }));
+                (rev, base)
+            };
+            if let Some(obj) = policy_obj.as_object_mut() {
+                obj.insert("enabled".to_owned(), json!(enabled));
+            }
+            if let Ok(updated) = rpc
+                .computer_use_policy_update(json!({
+                    "version": 1,
+                    "expectedRevision": rev,
+                    "policy": policy_obj,
+                }))
+                .await
+            {
+                bridge.update_snapshot(|s| {
+                    decode_security_center_extras(
+                        &mut s.security_state,
+                        None,
+                        None,
+                        Some(&updated),
+                    );
+                });
+            }
         }
         AppCommand::TriggerComputerUseEmergencyStop => {
             let _ = rpc.computer_use_emergency_stop().await;
         }
         AppCommand::RevokeVaultRule(rule_id) => {
-            let _ = rpc.vault_rule_revoke(&rule_id).await;
+            let rev = bridge
+                .snapshot()
+                .security_state
+                .approval_rules
+                .iter()
+                .find(|r| r.rule_id == rule_id)
+                .map(|r| r.revision)
+                .unwrap_or(0);
+            let op_id = next_operation_id("revoke-rule");
+            let _ = rpc.vault_rule_revoke(&rule_id, rev, &op_id).await;
         }
         AppCommand::SetRemoteAccessConfig {
             enabled,
@@ -788,28 +1262,42 @@ pub async fn handle_wave4_worker_command(
             relay_enabled,
             relay_url,
         } => {
-            let rev = bridge.snapshot().remote_access.revision.saturating_sub(1);
-            let _ = rpc
+            // `apply_local_wave4_mutation` already bumped `remote_access.revision` by 1 optimistically;
+            // send the pre-mutation server revision (`saturating_sub(1)` matches server's current revision).
+            let expected_rev = bridge.snapshot().remote_access.revision.saturating_sub(1);
+            let clean_relay = if relay_enabled && !relay_url.trim().is_empty() {
+                json!(relay_url.trim())
+            } else {
+                Value::Null
+            };
+            if let Ok(updated) = rpc
                 .remote_access_set_config(json!({
-                    "expectedRevision": rev,
+                    "expectedRevision": expected_rev,
                     "enabled": enabled,
                     "lanDiscoveryEnabled": lan_discovery_enabled,
-                    "relayUrl": if relay_enabled { relay_url } else { String::new() },
+                    "relayUrl": clean_relay,
                 }))
-                .await;
+                .await
+            {
+                bridge.update_snapshot(|s| {
+                    if let Some(rev) = updated.get("revision").and_then(Value::as_u64) {
+                        s.remote_access.revision = rev;
+                    }
+                });
+            }
         }
         AppCommand::CreateRemotePairing => {
             if let Ok(val) = rpc.remote_access_create_pairing().await
-                && let Some(uri) = val.get("uri").and_then(serde_json::Value::as_str)
+                && let Some(uri) = val.get("uri").and_then(Value::as_str)
             {
                 let pairing_id = val
                     .get("pairingId")
-                    .and_then(serde_json::Value::as_str)
+                    .and_then(Value::as_str)
                     .unwrap_or("pair-core")
                     .to_owned();
                 let fp = val
                     .get("fingerprint")
-                    .and_then(serde_json::Value::as_str)
+                    .and_then(Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or_else(|| derive_pairing_fingerprint(uri));
                 bridge.update_snapshot(|s| {
@@ -842,15 +1330,35 @@ pub async fn handle_wave4_worker_command(
             if let Some(r) = role {
                 patch.insert("role".to_owned(), json!(r));
             }
-            if let Some(av) = avatar {
-                patch.insert("avatarParts".to_owned(), json!(av));
+            // `project.profile.update` strictly accepts `{ shape, color, head?, neck?, backdrop? }`
+            // for `avatarParts` (without `"kind"` or `"variant"`).
+            if let Some(BotAvatarModel::Generated {
+                shape,
+                color,
+                head,
+                neck,
+                backdrop,
+                ..
+            }) = avatar
+            {
+                let mut parts = serde_json::Map::new();
+                parts.insert("shape".to_owned(), json!(shape));
+                parts.insert("color".to_owned(), json!(color));
+                if let Some(h) = head {
+                    parts.insert("head".to_owned(), json!(h));
+                }
+                if let Some(n) = neck {
+                    parts.insert("neck".to_owned(), json!(n));
+                }
+                if let Some(b) = backdrop {
+                    parts.insert("backdrop".to_owned(), json!(b));
+                }
+                patch.insert("avatarParts".to_owned(), Value::Object(parts));
             }
             if let Some(rt) = runtime_binding {
-                patch.insert("runtimeBinding".to_owned(), json!(rt));
+                patch.insert("runtimeBinding".to_owned(), json!(rt.sanitized_for_rpc()));
             }
-            let _ = rpc
-                .update_bot_profile(serde_json::Value::Object(patch))
-                .await;
+            let _ = rpc.update_bot_profile(Value::Object(patch)).await;
         }
         AppCommand::SetBotMemorySwitches {
             workspace_id,
@@ -883,13 +1391,22 @@ pub async fn handle_wave4_worker_command(
             }
         }
         AppCommand::CreateAutomation(item) => {
+            let op_id = next_operation_id("routine-create");
             let _ = rpc
                 .routine_create(json!({
-                    "title": item.title,
-                    "workspaceId": item.workspace_id,
-                    "cron": item.cron_expr,
-                    "timezone": item.timezone,
-                    "prompt": item.prompt,
+                    "operationId": op_id,
+                    "definition": {
+                        "name": item.title,
+                        "prompt": item.prompt,
+                        "targetKind": "bot",
+                        "targetId": if item.workspace_id.is_empty() { "__global__" } else { item.workspace_id.as_str() },
+                        "trigger": {
+                            "kind": "cron",
+                            "expression": item.cron_expr,
+                            "timezone": item.timezone,
+                        },
+                        "enabled": !item.paused,
+                    }
                 }))
                 .await;
         }
@@ -898,7 +1415,16 @@ pub async fn handle_wave4_worker_command(
             let _ = rpc.routines_set_paused(paused).await;
         }
         AppCommand::RunAutomationNow(routine_id) => {
-            let _ = rpc.routine_run_now(&routine_id).await;
+            let rev = bridge
+                .snapshot()
+                .automations
+                .routines
+                .iter()
+                .find(|r| r.id == routine_id)
+                .map(|r| r.revision)
+                .unwrap_or(0);
+            let op_id = next_operation_id("routine-run");
+            let _ = rpc.routine_run_now(&routine_id, rev, &op_id).await;
         }
         AppCommand::ToggleSkillEnabled { skill_id, enabled } => {
             let _ = rpc.skill_set_enabled(&skill_id, enabled).await;
@@ -956,6 +1482,7 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
 
     snapshot.runtime_directory = RuntimeDirectoryState {
         default_instance_id: "local:peer".to_owned(),
+        revision: 1,
         active_pool_processes: 2,
         idle_pool_processes: 1,
         last_install_status: None,
@@ -1088,19 +1615,44 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             id: "prov-openai-oauth".to_owned(),
             group_id: "grp-openai".to_owned(),
             name: "ChatGPT / Codex 订阅".to_owned(),
-            channel_id: "codex".to_owned(),
+            channel_id: "openai".to_owned(),
+            service_template_id: None,
             protocol: "openai_responses".to_owned(),
             auth_method: "oauth_chatgpt".to_owned(),
             base_url: "https://api.openai.com/v1".to_owned(),
+            api_key_configured: true,
             api_key_masked: "oauth-session-active".to_owned(),
             is_default: true,
             connected: true,
             model_count: 2,
             models: vec!["gpt-5.4-codex".to_owned(), "o4-mini-codex".to_owned()],
+            model_entries: vec![
+                LlmChannelModelEntry {
+                    id: "prov-openai-oauth".to_owned(),
+                    model: "gpt-5.4-codex".to_owned(),
+                    label: "gpt-5.4-codex".to_owned(),
+                    enabled: true,
+                    is_default: true,
+                    supports_reasoning: true,
+                    ..Default::default()
+                },
+                LlmChannelModelEntry {
+                    id: "prov-openai-oauth-mini".to_owned(),
+                    model: "o4-mini-codex".to_owned(),
+                    label: "o4-mini-codex".to_owned(),
+                    enabled: true,
+                    is_default: false,
+                    supports_reasoning: true,
+                    ..Default::default()
+                },
+            ],
             supports_oauth: true,
             oauth_flow: Some("pkce".to_owned()),
-            last_test_summary: Some("已连接 · PKCE 会话有效".to_owned()),
+            oauth_status: Some("connected".to_owned()),
+            last_test_summary: Some("已连接 · 订阅授权有效".to_owned()),
             monthly_budget_limit: Some("120.00".to_owned()),
+            estimated_spend_usd: Some("23.24".to_owned()),
+            budget_percent_used: Some(19),
             budget_currency: "USD".to_owned(),
             budget_revision: "b-rev-1".to_owned(),
             billing_portal_url: Some("https://platform.openai.com/usage".to_owned()),
@@ -1110,19 +1662,42 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             id: "prov-zhipu-glm".to_owned(),
             group_id: "grp-glm".to_owned(),
             name: "智谱 GLM 编码套餐".to_owned(),
-            channel_id: "glm".to_owned(),
+            channel_id: "glm-coding-plan".to_owned(),
+            service_template_id: None,
             protocol: "openai_compatible".to_owned(),
             auth_method: "api_key".to_owned(),
             base_url: "https://open.bigmodel.cn/api/paas/v4".to_owned(),
+            api_key_configured: true,
             api_key_masked: "sk-glm-••••••••9021".to_owned(),
             is_default: false,
             connected: true,
             model_count: 2,
             models: vec!["glm-4.7-plus".to_owned(), "glm-4.7-flash".to_owned()],
+            model_entries: vec![
+                LlmChannelModelEntry {
+                    id: "prov-zhipu-glm".to_owned(),
+                    model: "glm-4.7-plus".to_owned(),
+                    label: "glm-4.7-plus".to_owned(),
+                    enabled: true,
+                    is_default: false,
+                    ..Default::default()
+                },
+                LlmChannelModelEntry {
+                    id: "prov-zhipu-glm-flash".to_owned(),
+                    model: "glm-4.7-flash".to_owned(),
+                    label: "glm-4.7-flash".to_owned(),
+                    enabled: true,
+                    is_default: false,
+                    ..Default::default()
+                },
+            ],
             supports_oauth: false,
             oauth_flow: None,
+            oauth_status: None,
             last_test_summary: Some("连通性校验通过 · 96ms".to_owned()),
             monthly_budget_limit: Some("299.00".to_owned()),
+            estimated_spend_usd: None,
+            budget_percent_used: None,
             budget_currency: "CNY".to_owned(),
             budget_revision: "b-rev-2".to_owned(),
             billing_portal_url: Some("https://bigmodel.cn/finance-center".to_owned()),
@@ -1131,20 +1706,33 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         LlmProviderRecord {
             id: "prov-xai-grok".to_owned(),
             group_id: "grp-grok".to_owned(),
-            name: "Grok Device 订阅".to_owned(),
-            channel_id: "grok".to_owned(),
+            name: "Grok 订阅".to_owned(),
+            channel_id: "xai".to_owned(),
+            service_template_id: None,
             protocol: "openai_compatible".to_owned(),
-            auth_method: "oauth_grok_device".to_owned(),
+            auth_method: "oauth_grok".to_owned(),
             base_url: "https://api.x.ai/v1".to_owned(),
+            api_key_configured: true,
             api_key_masked: "device-token-active".to_owned(),
             is_default: false,
             connected: true,
             model_count: 1,
             models: vec!["grok-4-code".to_owned()],
+            model_entries: vec![LlmChannelModelEntry {
+                id: "prov-xai-grok".to_owned(),
+                model: "grok-4-code".to_owned(),
+                label: "grok-4-code".to_owned(),
+                enabled: true,
+                is_default: false,
+                ..Default::default()
+            }],
             supports_oauth: true,
             oauth_flow: Some("device_code".to_owned()),
-            last_test_summary: Some("已连接 · Device Flow".to_owned()),
+            oauth_status: Some("connected".to_owned()),
+            last_test_summary: Some("已连接 · 设备码授权有效".to_owned()),
             monthly_budget_limit: Some("60.00".to_owned()),
+            estimated_spend_usd: None,
+            budget_percent_used: None,
             budget_currency: "USD".to_owned(),
             budget_revision: "b-rev-3".to_owned(),
             billing_portal_url: Some("https://console.x.ai/billing".to_owned()),
@@ -1443,6 +2031,7 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 decision: "自动放行".to_owned(),
                 workspace_id: Some("ws-peer-agent".to_owned()),
                 created_at: "2026-12-18".to_owned(),
+                revision: 1,
             },
             VaultApprovalRuleItem {
                 rule_id: "rule-git-read".to_owned(),
@@ -1451,6 +2040,7 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 decision: "长期允许".to_owned(),
                 workspace_id: None,
                 created_at: "2026-12-12".to_owned(),
+                revision: 1,
             },
         ],
         templates: vec![
@@ -1554,6 +2144,7 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 prompt: "检查 macOS / Windows / Linux 流水线状态并仅在出现阻断失败时提醒。"
                     .to_owned(),
                 paused: false,
+                revision: 1,
                 last_run_status: Some("succeeded".to_owned()),
                 next_run_label: Some("13:30".to_owned()),
             },
@@ -1568,6 +2159,7 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 workspace_name: "Peer".to_owned(),
                 prompt: "汇总活跃任务书、未拍板决策与最紧模型渠道余量。".to_owned(),
                 paused: false,
+                revision: 1,
                 last_run_status: Some("succeeded".to_owned()),
                 next_run_label: Some("明日 09:00".to_owned()),
             },

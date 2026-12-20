@@ -18,6 +18,7 @@ pub struct AutomationRoutineItem {
     pub workspace_name: String,
     pub prompt: String,
     pub paused: bool,
+    pub revision: u64,
     pub last_run_status: Option<String>,
     pub next_run_label: Option<String>,
 }
@@ -56,7 +57,8 @@ pub struct AutomationCenterState {
     pub proposals: Vec<AutomationProposalItem>,
 }
 
-/// Decodes `routine.list` response JSON into [`AutomationRoutineItem`]s.
+/// Decodes `routine.list` response JSON into [`AutomationRoutineItem`]s
+/// (aligned 1:1 with `crates/peer-protocol/src/routine.rs`).
 pub fn decode_routines_list(raw: &Value) -> Vec<AutomationRoutineItem> {
     let arr = raw
         .as_array()
@@ -73,44 +75,71 @@ pub fn decode_routines_list(raw: &Value) -> Vec<AutomationRoutineItem> {
                 .or_else(|| r.get("routineId"))
                 .and_then(Value::as_str)?
                 .to_owned();
+            if r.get("archived").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
             let title = r
-                .get("title")
-                .or_else(|| r.get("name"))
+                .get("name")
+                .or_else(|| r.get("title"))
                 .and_then(Value::as_str)
                 .unwrap_or(&id)
                 .to_owned();
+            let trigger = r.get("trigger");
+            let trigger_kind = trigger
+                .and_then(|t| t.get("kind").and_then(Value::as_str))
+                .unwrap_or("cron");
+            let cron_expr = trigger
+                .and_then(|t| t.get("expression").and_then(Value::as_str))
+                .or_else(|| r.get("cron").and_then(Value::as_str))
+                .unwrap_or("0 9 * * *")
+                .to_owned();
+            let timezone = trigger
+                .and_then(|t| t.get("timezone").and_then(Value::as_str))
+                .or_else(|| r.get("timezone").and_then(Value::as_str))
+                .unwrap_or("Asia/Shanghai")
+                .to_owned();
+            let schedule_label = r
+                .get("scheduleLabel")
+                .or_else(|| r.get("schedule"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    if trigger_kind == "interval" {
+                        let mins = trigger
+                            .and_then(|t| t.get("everyMinutes").and_then(Value::as_u64))
+                            .unwrap_or(60);
+                        format!("每 {mins} 分钟")
+                    } else {
+                        cron_expr.clone()
+                    }
+                });
+            let paused = r
+                .get("paused")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| r.get("enabled").and_then(Value::as_bool) == Some(false));
             Some(AutomationRoutineItem {
                 id,
                 title,
                 kind: r
-                    .get("kind")
+                    .get("outputMode")
+                    .or_else(|| r.get("kind"))
                     .and_then(Value::as_str)
                     .unwrap_or("routine")
                     .to_owned(),
-                schedule_label: r
-                    .get("scheduleLabel")
-                    .or_else(|| r.get("schedule"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("每日 09:00")
-                    .to_owned(),
-                cron_expr: r
-                    .get("cron")
-                    .and_then(Value::as_str)
-                    .unwrap_or("0 9 * * *")
-                    .to_owned(),
-                timezone: r
-                    .get("timezone")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Asia/Shanghai")
-                    .to_owned(),
+                schedule_label,
+                cron_expr,
+                timezone,
                 workspace_id: r
-                    .get("workspaceId")
+                    .get("targetId")
+                    .or_else(|| r.get("workspaceId"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned(),
                 workspace_name: r
                     .get("workspaceName")
+                    .or_else(|| r.get("targetId"))
                     .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
                     .unwrap_or("当前工作区")
                     .to_owned(),
                 prompt: r
@@ -119,13 +148,15 @@ pub fn decode_routines_list(raw: &Value) -> Vec<AutomationRoutineItem> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned(),
-                paused: r.get("paused").and_then(Value::as_bool).unwrap_or(false),
+                paused,
+                revision: r.get("revision").and_then(Value::as_u64).unwrap_or(0),
                 last_run_status: r
                     .get("lastRunStatus")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 next_run_label: r
-                    .get("nextRunLabel")
+                    .get("nextRunAt")
+                    .or_else(|| r.get("nextRunLabel"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
             })

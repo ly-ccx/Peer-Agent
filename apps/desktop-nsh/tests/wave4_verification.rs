@@ -140,7 +140,7 @@ fn settings_center_all_11_sections_3_aliases_and_full_width_layout_invariants() 
         (SettingsSection::Shortcuts, "恢复默认"),
         (SettingsSection::Runtimes, "释放空闲进程"),
         (SettingsSection::Providers, "渠道预算与隔离账单校准"),
-        (SettingsSection::Routing, "模型分工"),
+        (SettingsSection::Routing, "引擎与模型分工"),
         (SettingsSection::Usage, "使用统计"),
         (SettingsSection::Rules, "本机执行沙箱"),
         (SettingsSection::Remote, "移动端远程访问"),
@@ -247,6 +247,10 @@ fn guarded_navigation_intercepts_unsaved_edits_for_stay_discard_and_save() {
             on_save_provider: Rc::new(|_| {}),
             on_remove_provider: Rc::new(|_| {}),
             on_test_provider: Rc::new(|_| {}),
+            on_add_provider_model: Rc::new(|_, _, _| {}),
+            on_remove_provider_model: Rc::new(|_, _| {}),
+            on_set_default_provider_model: Rc::new(|_, _| {}),
+            on_fetch_provider_models: Rc::new(|_, _| {}),
             on_start_oauth: Rc::new(|_, _| {}),
             on_submit_oauth_code: Rc::new(|_, _| {}),
             on_cancel_oauth: Rc::new(|_| {}),
@@ -466,8 +470,10 @@ fn oauth_prompt_loop_and_adr142_isolated_billing_calibration_gates() {
     app.wait_for("写回校准基线")
         .expect("honest no-WebKitGTK fallback rendered");
     assert!(
-        app.shows("当前环境未检测到可用 WebKitGTK / 原生 WebView，已诚实降级为手动校准录入（仅通过宿主 usage.channelBudget RPC 写回）。"),
-        "honest WebKitGTK fallback message rendered"
+        app.shows(
+            "当前环境未检测到可用内嵌浏览器组件，已切换为手动预算校准录入并安全写回本地账本。"
+        ),
+        "honest WebView fallback message rendered without leaking raw RPC method names"
     );
 }
 

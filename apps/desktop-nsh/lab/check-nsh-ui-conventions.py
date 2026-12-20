@@ -49,10 +49,18 @@ SEGMENT_OR_BADGE_FN_RE = re.compile(
 )
 BORDER_CALL_RE = re.compile(r"\.border(?:_[0-9]+|_color|_width)?\s*\(")
 STRING_LITERAL_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
-# Rule 6: Zero internal engineering terminology inside user-visible production strings.
+# Rule 6: Zero internal engineering terminology or raw RPC method names inside user-visible production strings.
 FORBIDDEN_INTERNAL_TERMS_RE = re.compile(
     r"(?:\bADR[\s_-]*\d+\b|\bFrost\s+v2\b|19°|\bnsh-updater\b|\bItem\s*#\d+\b)",
     re.I,
+)
+# Raw internal RPC method / protocol names forbidden inside user-visible UI files (`src/ui/**/*.rs`).
+FORBIDDEN_UI_RPC_NAMES_RE = re.compile(
+    r"(?:\boauth\.prompt\b|\bclassic\.(?:llm|usage|skills|mcp)\.[A-Za-z0-9_.]+"
+    r"|\bproject\.(?:bot|profile|matter|git|files|documents|terminal)\.[A-Za-z0-9_.]+"
+    r"|\busage\.channelBudget\b|\bmodel_routing\.[A-Za-z0-9_.]+"
+    r"|\bremoteAccess\.[A-Za-z0-9_.]+|\bcomputerUse\.[A-Za-z0-9_.]+"
+    r"|\bvault\.(?:rules|summary|global_rules)\b|\bsandbox\.hooks\b)",
 )
 
 # Only these three single-source palette / artwork files may define raw hex color literals.
@@ -90,11 +98,17 @@ def is_hex_allowed_path(rel_path: str) -> bool:
     return any(norm.endswith(suffix) for suffix in HEX_ALLOWLIST_SUFFIXES)
 
 
+def is_ui_source_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/")
+    return norm.startswith("src/ui/") or "/src/ui/" in norm
+
+
 def check_rust_source(rel_path: str, source: str) -> list:
     errors = []
     prod = strip_cfg_test_tail(source)
     lines = prod.splitlines()
     allow_hex = is_hex_allowed_path(rel_path)
+    is_ui_file = is_ui_source_path(rel_path)
 
     in_borderless_fn = False
     seen_borderless_open = False
@@ -123,6 +137,12 @@ def check_rust_source(rel_path: str, source: str) -> list:
                 errors.append(
                     f"{rel_path}:{lineno}: forbidden internal engineering term {bad_term.group(0)!r} in user-visible string; use clean product copy"
                 )
+            if is_ui_file:
+                bad_rpc = FORBIDDEN_UI_RPC_NAMES_RE.search(literal)
+                if bad_rpc:
+                    errors.append(
+                        f"{rel_path}:{lineno}: forbidden raw internal RPC method name {bad_rpc.group(0)!r} in UI string; use human-readable product copy"
+                    )
 
         # 2. Zero blue focus rings.
         if FOCUS_LINE_RE.search(code_part):
@@ -234,8 +254,20 @@ def run_self_tests() -> None:
         'let x = text("Head tilt 19°");',
         'let x = text("Powered by nsh-updater");',
         'let x = text("Item #593 release");',
+        'let x = text("OAuth 订阅授权（oauth.prompt 统一回路）");',
+        'let x = text("由 usage.channelBudget RPC 驱动");',
+        'let x = text("调用 classic.llm.providers.list");',
+        'let x = text("等待 project.bot.send 响应");',
     ):
         assert len(check_rust_source("src/ui/settings/personal.rs", jargon)) == 1, jargon
+    # RPC method names remain allowed inside src/rpc/ and src/state*.rs (non-UI layer).
+    assert (
+        check_rust_source(
+            "src/rpc/settings.rs",
+            'let method = "classic.llm.providers.list"; let oauth = "oauth.prompt";',
+        )
+        == []
+    )
     assert (
         check_rust_source(
             "src/ui/settings/personal.rs",
