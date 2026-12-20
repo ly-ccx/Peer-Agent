@@ -708,9 +708,9 @@ pub fn providers_settings_view(
                 .gap(px(12.0))
                 .child(
                     text(if zh {
-                        "ADR 142 隔离账单校准默认关闭。确认后按需挂载独立 incognito WebView，仅经宿主 RPC 同步校准结果。"
+                        "隔离账单校准默认关闭。确认后按需开启独立无痕视图，仅通过本地核心同步校准结果。"
                     } else {
-                        "ADR 142 isolated billing calibration mounts an ephemeral incognito WebView only after explicit consent."
+                        "Isolated billing calibration opens an ephemeral incognito view only after explicit consent."
                     })
                     .text_size(px(FONT_SIZE_META))
                     .flex_1()
@@ -831,7 +831,7 @@ pub fn providers_settings_view(
                                     cal_pid.clone(),
                                     budget_draft.get_untracked(),
                                     cur_code,
-                                    Some("ADR 142 隔离账单校准已通过宿主 RPC 同步".to_owned()),
+                                    Some("隔离账单校准已同步".to_owned()),
                                 );
                                 calibration_consent.set(false);
                                 airspace.set_open(OVERLAY_BILLING_CALIBRATION, false);
@@ -852,9 +852,9 @@ pub fn providers_settings_view(
         let budget_card = settings_section_card(
             theme,
             if zh {
-                "ADR 142 渠道预算与隔离账单校准"
+                "渠道预算与隔离账单校准"
             } else {
-                "ADR 142 Channel Budget & Isolated Calibration"
+                "Channel Budget & Isolated Calibration"
             },
             Some(
                 if zh {

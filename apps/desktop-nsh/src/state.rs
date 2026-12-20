@@ -2041,7 +2041,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             running: 1,
             attention_expires_at: None,
         },
-        preview: "已完成 Wave 1 Frost v2 主题对比度核验，正在同步右栏工作现场。".to_owned(),
+        preview: "已完成双主题对比度核验，正在同步右栏工作现场。".to_owned(),
         last_active_at: Some("09:42".to_owned()),
         active_sessions: vec![
             BotListSession {
@@ -2243,7 +2243,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 acp_product_id: Some("gemini-cli".to_owned()),
             }),
             engine: Some("gemini-cli".to_owned()),
-            role_summary: Some("ADR 166 决策同步与审计".to_owned()),
+            role_summary: Some("架构决策同步与审计".to_owned()),
             status: Some("active".to_owned()),
         },
         active_runtime_binding: None,
@@ -2255,7 +2255,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             running: 0,
             attention_expires_at: None,
         },
-        preview: "ADR 166 Wave 1 验收条款与对比度红线已同步。".to_owned(),
+        preview: "核心验收条款与对比度标准已同步完成。".to_owned(),
         last_active_at: Some("昨天".to_owned()),
         active_sessions: vec![],
         active_session_total: 0,
@@ -2272,7 +2272,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             meta: GroupChatMeta {
                 id: "grp-v020-train".to_owned(),
                 title: "v0.2.0-rc.1 纯 Rust 发版群".to_owned(),
-                description: Some("ADR 166 全波次联调与三端视觉核验".to_owned()),
+                description: Some("桌面端多端联调与视觉核验".to_owned()),
                 member_bot_ids: vec![
                     global_ws.clone(),
                     "ws-peer-agent".to_owned(),
@@ -2291,7 +2291,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         GroupChatView {
             meta: GroupChatMeta {
                 id: "grp-design-qa".to_owned(),
-                title: "Frost v2 走查小组".to_owned(),
+                title: "视觉走查小组".to_owned(),
                 description: Some("猫猫头像与精工 SVG 像素验收".to_owned()),
                 member_bot_ids: vec!["ws-frost-design".to_owned(), "ws-knowledge".to_owned()],
                 coordinator_bot_id: Some("ws-frost-design".to_owned()),
@@ -2318,10 +2318,10 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 MatterProjectionItem {
                     matter_id: "matter-w1-01".to_owned(),
                     number: Some(166),
-                    title: "Frost v2 双主题三浮卡主壳与侧栏联调".to_owned(),
+                    title: "双主题三浮卡主壳与侧栏联调".to_owned(),
                     display: Some(LocalizedText::new(
-                        "Frost v2 双主题三浮卡主壳与侧栏联调",
-                        "Frost v2 dual-theme three-card shell & roster",
+                        "双主题三浮卡主壳与侧栏联调",
+                        "Dual-theme three-card shell & roster",
                     )),
                     presentation: Some(MatterPresentationV1 {
                         phase: MatterPresentationPhase::Running,
@@ -2482,15 +2482,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             group.meta.description = Some("双主题排版、气泡宽度与图标验收".to_owned());
         }
     }
-    if let Some(proj) = snapshot.projections.get_mut(&global_ws) {
-        for item in &mut proj.items {
-            item.title = item.title.replace("Frost v2 ", "");
-            if let Some(d) = item.display.as_mut() {
-                d.zh = d.zh.replace("Frost v2 ", "");
-                d.en = d.en.replace("Frost v2 ", "");
-            }
-        }
-    }
+    let _ = &global_ws;
 
     // Dynamic multi-engine runtime/model/effort catalog (populated as if probed from Core).
     snapshot.runtime_catalog = RuntimeCatalogState {

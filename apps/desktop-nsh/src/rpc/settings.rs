@@ -529,7 +529,7 @@ impl Default for UpdateCenterState {
             channel: UpdateChannelPreference::Auto,
             phase: "up_to_date".to_owned(),
             latest_version: None,
-            release_notes: "v0.2.0-rc.1 纯 Rust 原生桌面预览：11 分区全幅设置中心、实时猫猫工坊、四层统一用量与 ADR 155 零信任移动端配对。".to_owned(),
+            release_notes: "v0.2.0-rc.1 纯 Rust 原生桌面预览：11 分区全幅设置中心、实时猫猫工坊、四层统一用量与零信任移动端配对。".to_owned(),
             last_checked_label: None,
             last_exported_diagnostics: None,
         }

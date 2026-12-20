@@ -943,7 +943,9 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         diff_style: AppearanceDiffStyle::Unified,
         default_worktree_base: "PeerAgent/v0.2.0-rc1-train".to_owned(),
         git_branch_prefix: "feat/".to_owned(),
-        system_instructions: "保持中文简洁表达，修改代码前先核对 ADR 166 与 Frost v2 视觉契约，输出可验证的命令证据。".to_owned(),
+        system_instructions:
+            "保持中文简洁表达，修改代码前先核对架构决策与视觉体验规范，输出可验证的命令证据。"
+                .to_owned(),
         global_rules_revision: "rev-w4-1".to_owned(),
         memory_markdown_dir: "~/.peer-agent/memory".to_owned(),
         memory_auto_organize: true,
@@ -1102,7 +1104,7 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             budget_currency: "USD".to_owned(),
             budget_revision: "b-rev-1".to_owned(),
             billing_portal_url: Some("https://platform.openai.com/usage".to_owned()),
-            last_calibration_note: Some("ADR 142 隔离账单校准：已同步 12 月账单基线".to_owned()),
+            last_calibration_note: Some("隔离账单校准：已同步 12 月账单基线".to_owned()),
         },
         LlmProviderRecord {
             id: "prov-zhipu-glm".to_owned(),
@@ -1512,7 +1514,7 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 BotMemoryEntry {
                     id: "mem-1".to_owned(),
                     source_file: "MEMORY.md".to_owned(),
-                    title: "Frost v2 视觉零妥协铁律".to_owned(),
+                    title: "双主题视觉一致性原则".to_owned(),
                     excerpt: "设置中心全幅满铺不留左右黑沟、零横线、零蓝色焦点环与零蓝滑块。"
                         .to_owned(),
                     pinned: true,
@@ -1520,10 +1522,9 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 },
                 BotMemoryEntry {
                     id: "mem-2".to_owned(),
-                    source_file: "topics/adr-166.md".to_owned(),
-                    title: "纯 Rust NSH 0.10.1 架构基线".to_owned(),
-                    excerpt: "零 QuickJS、零 Electron 壳依赖，进程内直连 LocalCoreClient。"
-                        .to_owned(),
+                    source_file: "topics/native-desktop.md".to_owned(),
+                    title: "纯 Rust 原生桌面架构基线".to_owned(),
+                    excerpt: "零 QuickJS、零 Electron 壳依赖，进程内直连本地核心。".to_owned(),
                     pinned: false,
                     updated_at: "昨天 19:20".to_owned(),
                 },
@@ -1531,10 +1532,9 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             candidates: vec![BotMemoryCandidate {
                 candidate_id: "cand-qoder".to_owned(),
                 topic: "skills-market".to_owned(),
-                summary:
-                    "保留 ADR 136 Qoder 技能市场标签页并与 SkillHub 共用工作区安装目标选择器。"
-                        .to_owned(),
-                confidence_label: "高置信度 · 来自 ADR 136".to_owned(),
+                summary: "保留 Qoder 技能市场标签页并与 SkillHub 共用工作区安装目标选择器。"
+                    .to_owned(),
+                confidence_label: "高置信度 · 能力工作台规范".to_owned(),
             }],
         },
     );
@@ -1599,9 +1599,7 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             schedule_label: "每日 02:30".to_owned(),
             timezone: "Asia/Shanghai".to_owned(),
             workspace_id: "ws-peer-agent".to_owned(),
-            rationale:
-                "自动执行 contrast.py 与 check-nsh-ui-conventions.py，确保 Frost v2 永不退化。"
-                    .to_owned(),
+            rationale: "自动执行视觉对比度与界面规范巡检，确保深浅双主题永不退化。".to_owned(),
             read_only_watch: true,
         }],
     };
@@ -1622,13 +1620,13 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             },
             InstalledSkillItem {
                 skill_id: "skill-frost-qa".to_owned(),
-                name: "Frost v2 视觉验收检查表".to_owned(),
+                name: "双主题视觉验收检查表".to_owned(),
                 summary: "核对 Paper/Obsidian 中性色差、无蓝焦点环与卡片留白层级。".to_owned(),
                 version: "2.0.1".to_owned(),
                 source_label: "Qoder 市场".to_owned(),
                 scope_workspace_id: None,
                 enabled: true,
-                detail_markdown: "# Frost v2 QA\n\n覆盖 2x Retina 静默截屏与 WCAG AA >= 4.5:1 检查。".to_owned(),
+                detail_markdown: "# 视觉验收检查表\n\n覆盖 2x Retina 静默截屏与 WCAG AA >= 4.5:1 检查。".to_owned(),
             },
         ],
         skillhub_categories: vec![
@@ -1671,7 +1669,7 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             MarketplaceSkillItem {
                 slug: "qoder-pr-evidence-pack".to_owned(),
                 name: "PR 实证报告生成器".to_owned(),
-                summary: "ADR 136 Qoder 精选：自动归纳 HEAD SHA、门禁结果与测试矩阵。".to_owned(),
+                summary: "Qoder 精选：自动归纳提交哈希、门禁结果与测试矩阵。".to_owned(),
                 author: "Qoder Official".to_owned(),
                 category: "测试发布".to_owned(),
                 market_source: "Qoder 市场".to_owned(),

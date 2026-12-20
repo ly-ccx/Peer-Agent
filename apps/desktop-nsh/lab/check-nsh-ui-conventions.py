@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rust Frost v2 static UI conventions gate for apps/desktop-nsh/src/.
 
-Enforces five ADR 166 / Frost v2 invariants:
+Enforces six ADR 166 / Frost v2 invariants:
 1. Zero Emoji / Unicode symbol glyphs in UI source strings (use SVG icons instead).
 2. Zero blue focus rings (focus rings must stay neutral graphite / warm white).
 3. Zero forbidden hardcoded borders on segmented controls, menu items, chips, or badges.
@@ -10,6 +10,8 @@ Enforces five ADR 166 / Frost v2 invariants:
    `src/ui/icons.rs`).
 5. Zero blue / Azure backgrounds on CTA / active keycap / active row fills
    (`keycap_bg`, `primary_button`, `row_active_bg`).
+6. Zero internal engineering jargon (`ADR <N>`, `Frost v2`, `19°`, `nsh-updater`,
+   `Item #<N>`) inside user-visible production string literals.
 
 Python 3.9+ stdlib only.
 """
@@ -47,6 +49,11 @@ SEGMENT_OR_BADGE_FN_RE = re.compile(
 )
 BORDER_CALL_RE = re.compile(r"\.border(?:_[0-9]+|_color|_width)?\s*\(")
 STRING_LITERAL_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+# Rule 6: Zero internal engineering terminology inside user-visible production strings.
+FORBIDDEN_INTERNAL_TERMS_RE = re.compile(
+    r"(?:\bADR[\s_-]*\d+\b|\bFrost\s+v2\b|19°|\bnsh-updater\b|\bItem\s*#\d+\b)",
+    re.I,
+)
 
 # Only these three single-source palette / artwork files may define raw hex color literals.
 HEX_ALLOWLIST_SUFFIXES = (
@@ -103,12 +110,18 @@ def check_rust_source(rel_path: str, source: str) -> list:
             continue
 
         # 1. Zero Emoji / Unicode symbol icons in UI string literals.
+        # 6. Zero internal engineering terms in user-visible string literals.
         for match in STRING_LITERAL_RE.finditer(code_part):
             literal = match.group(1)
             bad = FORBIDDEN_GLYPHS_RE.search(literal)
             if bad:
                 errors.append(
                     f"{rel_path}:{lineno}: forbidden Emoji/Unicode symbol glyph U+{ord(bad.group(0)):04X} in UI string; use SVG icon"
+                )
+            bad_term = FORBIDDEN_INTERNAL_TERMS_RE.search(literal)
+            if bad_term:
+                errors.append(
+                    f"{rel_path}:{lineno}: forbidden internal engineering term {bad_term.group(0)!r} in user-visible string; use clean product copy"
                 )
 
         # 2. Zero blue focus rings.
@@ -213,6 +226,28 @@ def run_self_tests() -> None:
     cta_bad = "fn primary_button() -> View {\n    view().bg(p.state_info)\n}\n"
     assert len(check_rust_source("src/ui/controls.rs", cta_bad)) == 1
     assert check_rust_source("src/ui/theme.rs", "keycap_bg: c(0x1A1B1E),") == []
+    # Rule 6: Zero internal engineering jargon in user-visible strings (comments & #[cfg(test)] allowed).
+    for jargon in (
+        'let x = text("Qoder 市场（ADR 136）");',
+        'let x = text("ADR 142 Channel Budget");',
+        'let x = text("Frost v2 Paper / Obsidian");',
+        'let x = text("Head tilt 19°");',
+        'let x = text("Powered by nsh-updater");',
+        'let x = text("Item #593 release");',
+    ):
+        assert len(check_rust_source("src/ui/settings/personal.rs", jargon)) == 1, jargon
+    assert (
+        check_rust_source(
+            "src/ui/settings/personal.rs",
+            '// ADR 166 / Frost v2 / nsh-updater / Item #593 comment allowed\n'
+            'let ok = text("Qoder 技能市场 · 渠道预算与隔离账单校准");\n'
+            '#[cfg(test)]\n'
+            'mod tests {\n'
+            '    const OK_TEST: &str = "ADR 166 Frost v2 19° nsh-updater Item #593";\n'
+            '}\n',
+        )
+        == []
+    )
 
 
 def check_directory(src_dir: Path) -> list:

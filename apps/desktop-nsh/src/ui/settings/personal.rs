@@ -374,9 +374,9 @@ pub fn appearance_settings_view(
                         )
                         .child(
                             text(if zh {
-                                "Frost v2 Paper / Obsidian 双主题、中性滑块与代码差异排版。"
+                                "浅色 Paper / 深色 Obsidian 双主题、中性滑块与代码差异排版。"
                             } else {
-                                "Frost v2 Paper / Obsidian matte surfaces, neutral sliders, and diff layout."
+                                "Paper / Obsidian matte surfaces, neutral sliders, and diff layout."
                             })
                             .text_size(px(FONT_SIZE_META))
                             .text_color(p.graphite_soft),
@@ -574,9 +574,9 @@ pub fn instructions_settings_view(
                         )
                         .child(
                             text(if zh {
-                                "ADR 148 全局工作指示、本地 Markdown 记忆目录与自动整理策略。"
+                                "全局工作指示、本地 Markdown 记忆目录与自动整理策略。"
                             } else {
-                                "ADR 148 global instructions, local Markdown memory directory, and auto-curation."
+                                "Global instructions, local Markdown memory directory, and auto-curation."
                             })
                             .text_size(px(FONT_SIZE_META))
                             .text_color(p.graphite_soft),

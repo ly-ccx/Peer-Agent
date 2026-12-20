@@ -139,7 +139,7 @@ impl Default for CurrencyRateCatalog {
         Self {
             display_currency: "USD".to_owned(),
             cny_per_usd_scaled_100: 724,
-            source_label: "ADR 142 本地离线参考汇率目录 (1 USD ≈ 7.24 CNY)".to_owned(),
+            source_label: "本地离线参考汇率目录 (1 USD ≈ 7.24 CNY)".to_owned(),
         }
     }
 }

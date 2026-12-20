@@ -189,9 +189,9 @@ pub fn remote_settings_view(
             },
             Some(
                 if zh {
-                    "依据 ADR 155 最小暴露原则，远程访问默认关闭且不绑定任何本机网络端口。开启后才按需建立配对会话。"
+                    "按最小暴露原则，远程访问默认关闭且不绑定任何本机网络端口。开启后才按需建立配对会话。"
                 } else {
-                    "Per ADR 155, remote access is OFF by default with zero bound sockets until explicitly enabled."
+                    "By default, remote access is OFF with zero bound local sockets until explicitly enabled."
                 }
                 .to_owned(),
             ),
@@ -270,9 +270,9 @@ pub fn remote_settings_view(
                 )
                 .child(
                     text(if zh {
-                        "ADR 155 原生手机扫码配对、端到端加密局域网直连与零信任中继。"
+                        "原生手机扫码配对、端到端加密局域网直连与零信任中继。"
                     } else {
-                        "ADR 155 native mobile QR pairing, LAN direct, and zero-trust encrypted relay."
+                        "Native mobile QR pairing, LAN direct, and zero-trust encrypted relay."
                     })
                     .text_size(px(FONT_SIZE_META))
                     .text_color(p.graphite_soft),

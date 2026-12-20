@@ -89,7 +89,7 @@ pub fn showcase_view(theme: Signal<FrostTheme>) -> View {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.graphite_base),
                         )
-                        .child(neutral_badge(theme, format!("Frost v2 · {}", t.label()))),
+                        .child(neutral_badge(theme, format!("双主题 · {}", t.label()))),
                 )
                 .child({
                     let samples: [(CatCoat, CatBgTheme, CatHeadAccessory, CatNeckAccessory); 8] = [
@@ -519,7 +519,7 @@ pub fn showcase_view(theme: Signal<FrostTheme>) -> View {
                         .items_center()
                         .justify_between()
                         .child(
-                            text("Frost v2 原子控件总览 · 零蓝焦点 · 零 Azure CTA · 分段无描边")
+                            text("基础控件总览 · 中性焦点环 · 石墨主按钮 · 无描边分段")
                                 .text_size(px(FONT_SIZE_TITLE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.graphite_base),

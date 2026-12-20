@@ -669,9 +669,9 @@ pub fn usage_settings_view(
             .child(settings_row(
                 theme,
                 if zh {
-                    "离线多币种参考目录 (ADR 142)"
+                    "离线多币种参考目录"
                 } else {
-                    "Offline FX Catalog (ADR 142)"
+                    "Offline FX Catalog"
                 },
                 Some(usage.data_source_note),
                 neutral_badge(theme, usage.currency_catalog.display_currency),

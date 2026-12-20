@@ -6,21 +6,35 @@ on:
       - 'PeerAgent/v0.2.0-rc1-train'
     paths:
       - 'apps/desktop-nsh/**'
+      - 'apps/desktop-nsh/build/**'
       - 'crates/peer-core-rpc/src/local_client/**'
       - 'crates/peer-core-rpc/src/transport.rs'
       - 'crates/peer-core-rpc/tests/local_core_client_e2e.rs'
       - '.github/workflows/nsh-desktop-ci.yml'
       - 'scripts/check-nsh-ui-conventions.py'
+      - 'scripts/package-desktop-nsh.mjs'
+      - 'scripts/package-desktop-nsh.test.mjs'
+      - 'scripts/generate-nsh-update-manifests.mjs'
+      - 'scripts/generate-nsh-update-manifests.test.mjs'
+      - 'scripts/rc-upgrade-matrix.mjs'
+      - 'scripts/rc-upgrade-matrix.test.mjs'
   pull_request:
     branches:
       - 'PeerAgent/v0.2.0-rc1-train'
     paths:
       - 'apps/desktop-nsh/**'
+      - 'apps/desktop-nsh/build/**'
       - 'crates/peer-core-rpc/src/local_client/**'
       - 'crates/peer-core-rpc/src/transport.rs'
       - 'crates/peer-core-rpc/tests/local_core_client_e2e.rs'
       - '.github/workflows/nsh-desktop-ci.yml'
       - 'scripts/check-nsh-ui-conventions.py'
+      - 'scripts/package-desktop-nsh.mjs'
+      - 'scripts/package-desktop-nsh.test.mjs'
+      - 'scripts/generate-nsh-update-manifests.mjs'
+      - 'scripts/generate-nsh-update-manifests.test.mjs'
+      - 'scripts/rc-upgrade-matrix.mjs'
+      - 'scripts/rc-upgrade-matrix.test.mjs'
   workflow_dispatch:
 
 permissions:
@@ -56,6 +70,10 @@ jobs:
         with:
           python-version: '3.12'
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: '1.100.1'
@@ -89,6 +107,12 @@ jobs:
           fi
           python3 apps/desktop-nsh/lab/check-nsh-ui-conventions.py
           python3 apps/desktop-nsh/lab/sbom_audit.py --out apps/desktop-nsh/artifacts/sbom
+
+      - name: Verify Wave 6 packaging & dual-manifest unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/package-desktop-nsh.test.mjs scripts/generate-nsh-update-manifests.test.mjs
 
       - name: Check LocalCoreClient enhancements (peer-core-rpc)
         shell: bash
