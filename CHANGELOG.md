@@ -7,14 +7,14 @@ All notable changes to Peer Agent are tracked here.
 ### 全新纯 Rust 原生桌面预览（`beta` 尝鲜通道）
 
 - **彻底告别 Electron 与 Chromium**：桌面端以纯 Rust 原生重写并同步发布 macOS（Apple 芯片，macOS 14.0+）、Windows（x64，Windows 10/11）与 Linux（x64，GTK 4.14+）三端安装包，彻底移除 Electron、Playwright 与旧版前端外壳。
-- **体积、启动、内存与空转能效跃升**：macOS 生产签名包体积大幅收窄，冷启动进入百毫秒级，静置内存与空转处理器占用大幅降低，且 macOS Hardened Runtime 保持零 JIT 与零未签名可执行内存豁免。
+- **体积、内存与空转能效跃升**：相比上一代桌面包，macOS 生产签名 `.dmg` 安装包体积由约 180–230 MB 大幅缩减至约 53 MB，常驻内存与静置空转处理器占用显著下降，且 macOS Hardened Runtime 保持零 JIT 与零未签名可执行内存豁免。
 - **全引擎平权与自主调度**：由自研 **Peer Core** 引擎驱动，与 Claude Code、Codex、OpenCode、Gemini CLI 及社区 ACP 执行器全引擎平权；全局 Peer、项目 Bot（含小猫头像工坊与三态原生托盘）、多 Bot 群聊、工作现场、托管 Git Worktree、离线画布预览、事件等待与定时自动化全面原生化。
 - **三端跨代无缝升级与强验签更新**：内置 Ed25519 强验签增量更新引擎与旧版过渡清单桥接，支持 `v0.1.0-rc.55` 与 `v0.1.0` 老用户三端原地升级并完整保留 `~/.peer-agent` 历史数据与系统钥匙串凭据；同步合入 Windows NTFS SQLite WAL 重试修复。
 
 ### Highlights (English)
 
 - **All-New Pure-Rust Native Desktop**: Permanently retires Electron, Chromium, and Playwright, shipping pure-Rust native desktop builds simultaneously for macOS (Apple silicon, macOS 14.0+), Windows (x64, Windows 10/11), and Linux (x64, GTK 4.14+).
-- **Footprint, Speed, Memory & Zero-JIT Hardening**: Dramatically smaller signed bundles, faster cold start, much lower idle memory and near-zero idle CPU, and macOS Hardened Runtime with zero JIT or unsigned-executable-memory exemptions.
+- **Footprint, Memory & Zero-JIT Hardening**: Compared with the previous desktop shell, the signed macOS `.dmg` shrinks from ~180–230 MB to ~53 MB with significantly lower resident memory, near-zero idle CPU, and macOS Hardened Runtime with zero JIT or unsigned-executable-memory exemptions.
 - **Equal Multi-Engine Autonomy at Native Speed**: Powered by **Peer Core** with Claude Code, Codex, OpenCode, Gemini CLI, and ACP agents as equals—bringing global Peer, Project Bots (with cat avatar workshop and three-state native tray), group chats, Work Panel, managed Git worktrees, offline canvas previews, Waits, and Automations to native speed.
 - **Seamless Cross-Version Upgrades & Signed Updates**: Adds Ed25519-verified native delta updates alongside transition manifests so `v0.1.0-rc.55` and `v0.1.0` installs upgrade in place while keeping all `~/.peer-agent` history and OS keychain credentials, plus Windows NTFS SQLite WAL retry hardening.
 

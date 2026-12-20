@@ -1404,4 +1404,31 @@ mod atom_tests {
         assert_eq!(svc.snapshot().phase, UpdaterPhase::Error);
         assert!(!svc.snapshot().signature_verified);
     }
+
+    #[test]
+    fn compiled_defaults_load_pinned_ed25519_public_key_and_validate() {
+        const PINNED_KEY: &str = "OuwIDBPSN7mNsh2hlUeFrrRIj/g3E+5dT+2VKkiLHc4=";
+        assert_eq!(
+            resolve_public_key_from_sources(None, EMBEDDED_UPDATER_PUBLIC_KEY_FILE),
+            Some(PINNED_KEY)
+        );
+
+        let defaults = UpdaterConfig::from_compiled_defaults();
+        if COMPILED_UPDATER_PUBLIC_KEY
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            assert_eq!(defaults.public_key, PINNED_KEY);
+        }
+
+        let mut nsh_cfg = nsh_updater::Config::default();
+        nsh_cfg.id = defaults.app_id.clone();
+        nsh_cfg.version = defaults.current_version.clone();
+        nsh_cfg.url = Some(defaults.stable_manifest_url.clone());
+        nsh_cfg.public_key = Some(defaults.public_key.clone());
+        nsh_cfg
+            .validate()
+            .expect("pinned Ed25519 verifying key must satisfy nsh_updater::Config::validate()");
+    }
 }

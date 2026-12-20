@@ -41,6 +41,8 @@ test('release.yml enforces macOS Developer ID, notarization, zero-JIT entitlemen
   assert.match(yml, /apps\/desktop-nsh\/lab\/private_api\.py/);
   assert.match(yml, /PEER_NSH_UPDATER_PUBLIC_KEY/);
   assert.match(yml, /NSH_UPDATER_PRIVATE_KEY/);
+  assert.match(yml, /apps\/desktop-nsh\/build\/updater-public-key\.txt/);
+  assert.match(yml, /"\$PUB_KEY" != "\$PINNED_PUB_KEY"/);
   assert.match(yml, /scripts\/generate-nsh-update-manifests\.mjs/);
   assert.match(yml, /\$\{CHANNEL\}-mac\.yml/);
   assert.match(yml, /\$\{CHANNEL\}-linux\.yml/);

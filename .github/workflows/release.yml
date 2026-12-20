@@ -195,10 +195,15 @@ jobs:
           set -euo pipefail
           if [ -n "${NSH_UPDATER_PRIVATE_KEY:-}" ]; then
             PUB_KEY="$(node --input-type=module -e "import { deriveEd25519PublicKeyB64 } from './scripts/generate-nsh-update-manifests.mjs'; process.stdout.write(deriveEd25519PublicKeyB64(process.env.NSH_UPDATER_PRIVATE_KEY));")"
+            PINNED_PUB_KEY="$(grep -vE '^[[:space:]]*(#|$)' apps/desktop-nsh/build/updater-public-key.txt | head -n 1 | tr -d '[:space:]' || true)"
+            if [ -n "$PINNED_PUB_KEY" ] && [ "$PUB_KEY" != "$PINNED_PUB_KEY" ]; then
+              echo "::error::Ed25519 updater key drift detected: derived PUB_KEY from NSH_UPDATER_PRIVATE_KEY does not match apps/desktop-nsh/build/updater-public-key.txt (fail-closed)."
+              exit 1
+            fi
             echo "PEER_NSH_UPDATER_PUBLIC_KEY=$PUB_KEY" >> "$GITHUB_ENV"
-            echo "Derived compile-time Ed25519 updater verifying key."
+            echo "Derived and verified compile-time Ed25519 updater verifying key."
           else
-            echo "::warning::NSH_UPDATER_PRIVATE_KEY is unset; binary will build without an embedded updater key (publish job will fail closed)."
+            echo "::warning::NSH_UPDATER_PRIVATE_KEY is unset; binary will fall back to committed public key if present (publish job will fail closed)."
           fi
 
       - name: Import macOS Developer ID certificate into temporary keychain
@@ -593,6 +598,12 @@ jobs:
           set -euo pipefail
           if [ -z "${NSH_UPDATER_PRIVATE_KEY:-}" ]; then
             echo "::error::Missing NSH_UPDATER_PRIVATE_KEY repository secret. Configure the base64-encoded 32-byte Ed25519 updater private key before publishing a release; unsigned or empty-signature manifests are forbidden (fail-closed)."
+            exit 1
+          fi
+          PUB_KEY="$(node --input-type=module -e "import { deriveEd25519PublicKeyB64 } from './scripts/generate-nsh-update-manifests.mjs'; process.stdout.write(deriveEd25519PublicKeyB64(process.env.NSH_UPDATER_PRIVATE_KEY));")"
+          PINNED_PUB_KEY="$(grep -vE '^[[:space:]]*(#|$)' apps/desktop-nsh/build/updater-public-key.txt | head -n 1 | tr -d '[:space:]' || true)"
+          if [ -n "$PINNED_PUB_KEY" ] && [ "$PUB_KEY" != "$PINNED_PUB_KEY" ]; then
+            echo "::error::Ed25519 updater key drift detected in publish job: derived PUB_KEY from NSH_UPDATER_PRIVATE_KEY does not match apps/desktop-nsh/build/updater-public-key.txt (fail-closed)."
             exit 1
           fi
           mkdir -p release-assets

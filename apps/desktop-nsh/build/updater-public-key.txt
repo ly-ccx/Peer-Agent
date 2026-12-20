@@ -1,3 +1,1 @@
-# Optional non-secret Ed25519 verifying public key (base64, 32 bytes) for desktop update manifest verification.
-# In release builds, the compile-time environment variable `PEER_NSH_UPDATER_PUBLIC_KEY` takes precedence.
-# When both sources are empty, the updater stays strictly fail-closed and refuses unverified manifests.
+OuwIDBPSN7mNsh2hlUeFrrRIj/g3E+5dT+2VKkiLHc4=
