@@ -109,6 +109,7 @@ pub struct SettingsCenterCallbacks {
 #[allow(clippy::too_many_arguments)]
 pub fn settings_center_view(
     theme: Signal<FrostTheme>,
+    glass_opacity: Signal<u8>,
     snapshot: Signal<RuntimeSnapshot>,
     active_section: Signal<SettingsSection>,
     locate_git: Signal<bool>,
@@ -120,6 +121,16 @@ pub fn settings_center_view(
     let initial_settings = snapshot.with_untracked(|s| s.settings_state.clone());
     let draft = signal(initial_settings);
     let dirty = signal(false);
+    // Keep live Core hydration out of a dirty preview. Discard restores the latest snapshot.
+    effect(move || {
+        if !dirty.get() {
+            let saved = snapshot.with(|s| s.settings_state.clone());
+            glass_opacity.set(saved.glass_opacity);
+            if draft.get_untracked() != saved {
+                draft.set(saved);
+            }
+        }
+    });
     let nav_search = signal(String::new());
     let pending_nav = signal(Option::<GuardedNavTarget>::None);
 
@@ -320,6 +331,7 @@ pub fn settings_center_view(
                             ),
                             SettingsSection::Appearance => appearance_settings_view(
                                 theme,
+                                glass_opacity,
                                 zh,
                                 draft,
                                 dirty,

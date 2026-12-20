@@ -489,7 +489,7 @@ pub fn native_resource_window_surface(
         .min_h_0()
         .w_full()
         .flex_col()
-        .bg(move || crate::ui::surface_effects::shell_color(theme.get()))
+        .bg(move || crate::ui::surface_effects::shell_color(theme.get(), 72))
         .label(instance.title.clone())
         .child(top_bar)
         .child(

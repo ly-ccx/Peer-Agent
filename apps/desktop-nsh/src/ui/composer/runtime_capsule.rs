@@ -28,12 +28,13 @@ use crate::{
     },
     ui::{
         airspace::{OVERLAY_RUNTIME_CAPSULE, OverlayAirspaceCoordinator},
-        controls::{popover_card, segmented_control_on_change},
+        controls::segmented_control_on_change,
         i18n::UiStrings,
         icons::{
             PeerIconName, executor_brand_icon, llm_provider_brand_icon, peer_icon,
             runtime_brand_label,
         },
+        surface_effects::{Panel, popover},
         theme::{FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_PILL, RADIUS_ROW},
     },
 };
@@ -532,7 +533,7 @@ pub fn unified_runtime_popover_overlay(
                         view()
                     };
 
-                    popover_card(theme)
+                    popover(theme, Panel::Composer)
                         .w_full()
                         .flex_col()
                         .child(

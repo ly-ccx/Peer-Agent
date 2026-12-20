@@ -265,7 +265,7 @@ fn seed_realistic_v010_legacy_home(data_home: &Path) {
     let settings = json!({
         "locale": "zh-CN",
         "replyLanguage": "zh-CN",
-        "appearance": { "mode": "light" },
+        "appearance": { "mode": "light", "density":"compact" },
         "updateChannel": "beta"
     });
     fs::write(
@@ -317,7 +317,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         .with_heartbeat_interval(None)
         .with_reverse_host(build_nsh_reverse_host_handler(|_| Ok(()), |_| {}));
 
-    let rpc = PeerRpcClient::connect(cfg)
+    let rpc = PeerRpcClient::connect(cfg.clone())
         .await
         .expect("connect real peer-native core --stdio");
 
@@ -893,7 +893,26 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     .join()
     .expect("Headless Composer parity thread panicked");
 
+    let mut saved = bridge.snapshot().settings_state;
+    saved.glass_opacity = 91;
+    peer_desktop_nsh::state_wave4::handle_wave4_worker_command(
+        &rpc,
+        &bridge,
+        peer_desktop_nsh::state::AppCommand::SaveFullSettings(saved),
+    )
+    .await;
+    rpc.update_appearance_mode(SettingsAppearanceMode::Dark)
+        .await
+        .unwrap();
     rpc.shutdown(true)
         .await
         .expect("graceful shutdown of real peer-native");
+    let reopened = PeerRpcClient::connect(cfg).await.unwrap();
+    let raw = reopened.get_settings_raw().await.unwrap();
+    assert_eq!(raw["appearance"]["density"], "compact");
+    let mut restored = peer_desktop_nsh::rpc::FullSettingsState::default();
+    peer_desktop_nsh::rpc::apply_settings_json(&mut restored, Some(&raw), None);
+    assert_eq!(restored.glass_opacity, 91);
+    assert_eq!(restored.appearance_mode, SettingsAppearanceMode::Dark);
+    reopened.shutdown(true).await.unwrap();
 }

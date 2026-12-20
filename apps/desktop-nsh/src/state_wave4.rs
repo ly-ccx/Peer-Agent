@@ -918,13 +918,37 @@ pub async fn handle_wave4_worker_command(
         }
         AppCommand::SaveFullSettings(next) => {
             let _ = rpc.set_locale(&next.locale).await;
-            let _ = rpc
-                .update_settings_patch(json!({
+            let saved = async {
+                let appearance = rpc
+                    .appearance_patch(next.appearance_mode, Some(next.glass_opacity))
+                    .await?;
+                rpc.update_settings_patch(json!({
                     "locale": next.locale,
-                    "appearance": { "mode": next.appearance_mode },
+                    "appearance": appearance,
                     "updateChannel": next.update_channel.as_api_str(),
                 }))
-                .await;
+                .await
+            }
+            .await;
+            match saved {
+                Ok(raw) => bridge.update_snapshot(|s| {
+                    apply_settings_json(&mut s.settings_state, Some(&raw), None)
+                }),
+                Err(_) => {
+                    let current = rpc.get_settings_raw().await.ok();
+                    bridge.update_snapshot(|s| {
+                        apply_settings_json(&mut s.settings_state, current.as_ref(), None);
+                        s.last_error = Some(
+                            if next.locale.starts_with("zh") {
+                                "未能确认外观设置已保存"
+                            } else {
+                                "Could not confirm appearance changes"
+                            }
+                            .into(),
+                        );
+                    });
+                }
+            }
             if !next.system_instructions.is_empty() {
                 let _ = rpc
                     .vault_global_rules_set(

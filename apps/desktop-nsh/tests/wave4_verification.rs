@@ -216,6 +216,27 @@ fn settings_center_all_11_sections_3_aliases_and_full_width_layout_invariants() 
             assert!(menu.iter().any(|i| i.label == label && !i.disabled));
         }
         cross_app.close_menu().expect("cancel runtime menu");
+        cross_app
+            .press(SettingsSection::Providers.label(true))
+            .unwrap();
+        cross_app.press("更多操作").expect("open provider menu");
+        for _ in 0..100 {
+            if cross_app.menu().is_some() {
+                break;
+            }
+            cross_app
+                .wait(std::time::Duration::from_millis(16))
+                .unwrap();
+        }
+        let menu = cross_app.menu().expect("native provider actions");
+        assert_eq!(
+            menu.iter()
+                .filter(|i| !i.disabled)
+                .map(|i| i.label.as_str())
+                .collect::<Vec<_>>(),
+            ["测试连通性", "拉取远端模型目录", "删除该渠道"]
+        );
+        cross_app.close_menu().unwrap();
     }
 }
 
@@ -286,16 +307,22 @@ fn guarded_navigation_intercepts_unsaved_edits_for_stay_discard_and_save() {
             on_export_diagnostics: Rc::new(|| {}),
         };
 
-        settings_center_view(
-            theme,
-            snap,
-            active_section,
-            locate_git,
-            recording_shortcut,
-            airspace,
-            Some(true),
-            cbs,
-        )
+        let glass = signal(72u8);
+        view()
+            .flex_1()
+            .flex_col()
+            .child(dynamic(move || text(format!("glass {}", glass.get()))))
+            .child(settings_center_view(
+                theme,
+                glass,
+                snap,
+                active_section,
+                locate_git,
+                recording_shortcut,
+                airspace,
+                Some(true),
+                cbs,
+            ))
     }
 
     let root = nsh_testing::windowed_root::<GuardedNavRoot>();
@@ -333,6 +360,16 @@ fn guarded_navigation_intercepts_unsaved_edits_for_stay_discard_and_save() {
         0,
         "Discard must not invoke save callback"
     );
+
+    app.press("外观").unwrap();
+    app.wait_for("glass 76").unwrap();
+    app.press("玻璃通透度 +").unwrap();
+    app.wait_for("glass 81").unwrap();
+    app.press("重置通透度").unwrap();
+    app.wait_for("glass 72").unwrap();
+    app.press("执行引擎").unwrap();
+    app.press("放弃修改").unwrap();
+    app.wait_for("glass 76").unwrap();
 
     // 4. Switch back to General (now clean -> zero interception), dirty again, then "保存并离开"
     app.press("通用").expect("return cleanly to General");
