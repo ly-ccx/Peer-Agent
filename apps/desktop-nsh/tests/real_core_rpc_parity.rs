@@ -895,6 +895,8 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
 
     let mut saved = bridge.snapshot().settings_state;
     saved.glass_opacity = 91;
+    saved.body_font_size = 17;
+    saved.code_font_size = 12;
     peer_desktop_nsh::state_wave4::handle_wave4_worker_command(
         &rpc,
         &bridge,
@@ -975,6 +977,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     let mut restored = peer_desktop_nsh::rpc::FullSettingsState::default();
     peer_desktop_nsh::rpc::apply_settings_json(&mut restored, Some(&raw), None);
     assert_eq!(restored.glass_opacity, 91);
+    assert_eq!((restored.body_font_size, restored.code_font_size), (17, 12));
     assert_eq!(restored.appearance_mode, SettingsAppearanceMode::Dark);
     reopened.shutdown(true).await.unwrap();
 }

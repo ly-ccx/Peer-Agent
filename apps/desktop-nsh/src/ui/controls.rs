@@ -264,10 +264,20 @@ pub fn segmented_control_on_change<T: Copy + Eq + 'static>(
     options: Vec<(T, String)>,
     on_change: Rc<dyn Fn(T)>,
 ) -> View {
+    segmented_with_palette(theme, FrostTheme::palette, selected, options, on_change)
+}
+
+pub fn segmented_with_palette<T: Copy + Eq + 'static>(
+    theme: Signal<FrostTheme>,
+    palette: fn(FrostTheme) -> FrostPalette,
+    selected: Signal<T>,
+    options: Vec<(T, String)>,
+    on_change: Rc<dyn Fn(T)>,
+) -> View {
     let mut track = view()
         .p(px(3.0))
         .rounded(px(RADIUS_CONTROL))
-        .bg(move || theme.get().palette().segment_track)
+        .bg(move || palette(theme.get()).segment_track)
         .flex_row()
         .items_center()
         .gap(px(2.0));
@@ -280,7 +290,7 @@ pub fn segmented_control_on_change<T: Copy + Eq + 'static>(
             .rounded(px(RADIUS_CHIP))
             .cursor_pointer()
             .bg(move || {
-                let p = theme.get().palette();
+                let p = palette(theme.get());
                 if selected.get() == value {
                     p.segment_active_bg
                 } else {
@@ -304,7 +314,7 @@ pub fn segmented_control_on_change<T: Copy + Eq + 'static>(
                     .text_size(px(FONT_SIZE_META))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || {
-                        let p = theme.get().palette();
+                        let p = palette(theme.get());
                         if selected.get() == value {
                             p.segment_active_fg
                         } else {
@@ -640,12 +650,23 @@ pub fn frost_slider(
     step: i32,
     unit_suffix: &'static str,
     on_change: Rc<dyn Fn(i32)>,
+    on_end: Rc<dyn Fn()>,
 ) -> View {
+    use nsh_base::{SliderValue, slider};
     let title = label_text.into();
-    let span = (max_val - min_val).max(1);
-    let dec_cb = Rc::clone(&on_change);
-    let inc_cb = Rc::clone(&on_change);
-    let bar_cb = Rc::clone(&on_change);
+    let adjust = {
+        let preview = on_change.clone();
+        let finish = on_end.clone();
+        Rc::new(move |delta: i32| {
+            let next = (value.get_untracked() + delta).clamp(min_val, max_val);
+            if next != value.get_untracked() {
+                value.set(next);
+                preview(next);
+                finish();
+            }
+        })
+    };
+    let dec = adjust.clone();
 
     view()
         .w_full()
@@ -671,75 +692,37 @@ pub fn frost_slider(
                     24.0,
                     format!("{title} -"),
                     || false,
-                    move || {
-                        let next = (value.get_untracked() - step).clamp(min_val, max_val);
-                        value.set(next);
-                        dec_cb(next);
-                    },
+                    move || dec(-step),
                 ))
-                .child(dynamic(move || {
-                    let p = theme.get().palette();
-                    let cur = value.get().clamp(min_val, max_val);
-                    let pct = ((cur - min_val) as f32 / span as f32).clamp(0.0, 1.0);
-                    let track_w = 148.0_f32;
-                    let fill_w = (track_w * pct).clamp(12.0, track_w);
-                    let next_step_cb = Rc::clone(&bar_cb);
-                    let step_targets: [i32; 5] = [
-                        min_val,
-                        min_val + span / 4,
-                        min_val + span / 2,
-                        min_val + (span * 3) / 4,
-                        max_val,
-                    ];
-
-                    let mut stops = view()
-                        .absolute()
-                        .inset_0()
-                        .flex_row()
-                        .items_center()
-                        .justify_between();
-                    for target in step_targets {
-                        let cb = Rc::clone(&next_step_cb);
-                        stops = stops.child(view().flex_1().h(px(20.0)).cursor_pointer().on_press(
-                            move || {
-                                value.set(target);
-                                cb(target);
-                            },
-                        ));
-                    }
-
-                    view()
-                        .w(px(track_w))
-                        .h(px(20.0))
-                        .relative()
-                        .flex_row()
-                        .items_center()
-                        .child(
-                            view()
-                                .w(px(track_w))
-                                .h(px(4.0))
+                .child(
+                    slider()
+                        .min(f64::from(min_val))
+                        .max(f64::from(max_val))
+                        .step(f64::from(step))
+                        .value(move || SliderValue::Single(f64::from(value.get())))
+                        .accessibility_label(title.clone())
+                        .track_style(|s| s.w(px(148.)).h(px(26.)).justify_center().cursor_pointer())
+                        .indicator_style(move |s| {
+                            s.h(px(4.))
                                 .rounded(px(RADIUS_PILL))
-                                .bg(p.slider_track)
-                                .overflow_hidden()
-                                .child(
-                                    view()
-                                        .w(px(fill_w))
-                                        .h(px(4.0))
-                                        .rounded(px(RADIUS_PILL))
-                                        .bg(p.slider_fill),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .absolute()
-                                .left(px((fill_w - 7.0).clamp(0.0, track_w - 14.0)))
-                                .w(px(14.0))
-                                .h(px(14.0))
+                                .bg(theme.get().palette().slider_track)
+                        })
+                        .range_style(move |s| {
+                            s.rounded(px(RADIUS_PILL))
+                                .bg(theme.get().palette().slider_fill)
+                        })
+                        .thumb_style(move |s| {
+                            s.size(px(14.))
                                 .rounded(px(RADIUS_PILL))
-                                .bg(p.slider_thumb),
-                        )
-                        .child(stops)
-                }))
+                                .bg(theme.get().palette().slider_thumb)
+                        })
+                        .on_change(move |v: &SliderValue| {
+                            let next = v.start() as i32;
+                            value.set(next);
+                            on_change(next);
+                        })
+                        .on_change_end(move |_: &SliderValue| on_end()),
+                )
                 .child(icon_button(
                     theme,
                     PeerIconName::Plus,
@@ -747,11 +730,7 @@ pub fn frost_slider(
                     24.0,
                     format!("{title} +"),
                     || false,
-                    move || {
-                        let next = (value.get_untracked() + step).clamp(min_val, max_val);
-                        value.set(next);
-                        inc_cb(next);
-                    },
+                    move || adjust(step),
                 ))
                 .child(dynamic(move || {
                     let cur = value.get();

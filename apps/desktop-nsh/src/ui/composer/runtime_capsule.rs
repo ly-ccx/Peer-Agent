@@ -6,7 +6,7 @@
 //! - Resting state is a borderless neutral pill (`control_fill`) showing engine SVG
 //!   (Peer Core uses Peer native mark), active model label, and effort short label;
 //! - Expanded state opens a single unified popover (left engine list, right dynamic
-//!   models, bottom borderless solid-fill segmented effort strip) and links to
+//!   models, bottom borderless segmented effort strip) and links to
 //!   `OverlayAirspaceCoordinator` so inline WebViews suspend while open;
 //! - Selecting immediately switches in place (`project.conversation.setRuntime`) with
 //!   zero lock icons and zero conversation-splitting modal dialogs.
@@ -28,7 +28,7 @@ use crate::{
     },
     ui::{
         airspace::{OVERLAY_RUNTIME_CAPSULE, OverlayAirspaceCoordinator},
-        controls::segmented_control_on_change,
+        controls::segmented_with_palette,
         i18n::UiStrings,
         icons::{
             PeerIconName, executor_brand_icon, llm_provider_brand_icon, peer_icon,
@@ -192,7 +192,7 @@ pub fn unified_runtime_capsule_trigger(
 }
 
 /// Renders the unified single floating popover (left engines, right dynamic models,
-/// bottom borderless solid-fill reasoning-effort segmented control) anchored cleanly
+/// bottom borderless reasoning-effort segmented control) anchored cleanly
 /// above the bottom-right composer toolbar.
 #[allow(clippy::too_many_arguments)]
 pub fn unified_runtime_popover_overlay(
@@ -235,7 +235,10 @@ pub fn unified_runtime_popover_overlay(
                 .right(px(36.0))
                 .w(px(452.0))
                 .child(dynamic(move || {
-                    let p = theme.get().palette();
+                    let p = crate::ui::surface_effects::panel_palette(
+                        theme.get(),
+                        crate::ui::surface_effects::Panel::Composer,
+                    );
                     let dark = theme.get().is_dark();
                     let active_eid = browsing_engine_id.get();
                     let active_engine: Option<&RuntimeEngineOption> = catalog
@@ -490,9 +493,15 @@ pub fn unified_runtime_popover_overlay(
                         let model_for_commit = effective_model_for_engine.clone();
                         let commit_effort = Rc::clone(&on_commit);
 
-                        // Render borderless solid-fill segmented effort control with direct on_change
-                        let effort_seg = segmented_control_on_change(
+                        // Render borderless segmented effort control with direct on_change
+                        let effort_seg = segmented_with_palette(
                             theme,
+                            |t| {
+                                crate::ui::surface_effects::panel_palette(
+                                    t,
+                                    crate::ui::surface_effects::Panel::Composer,
+                                )
+                            },
                             selected_effort_idx,
                             opts,
                             Rc::new(move |idx: usize| {
