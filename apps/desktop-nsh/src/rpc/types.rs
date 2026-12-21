@@ -279,6 +279,11 @@ pub struct BotStateSummary {
     pub attention_expires_at: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PreviewCard {
+    pub kind: String,
+}
+
 /// Single Bot row returned by `project.bot.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -301,6 +306,8 @@ pub struct BotListItem {
     pub state: BotStateSummary,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub preview: String,
+    #[serde(default)]
+    pub last_preview_card: Option<PreviewCard>,
     #[serde(default)]
     pub last_active_at: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]

@@ -1760,12 +1760,23 @@ async fn hydrate_bootstrap_and_sidecars(
     hydrate_sidecars(rpc, bridge, locale, bots_snapshot).await;
 }
 
+pub(crate) fn default_bot(bots: &[BotListItem]) -> Option<&BotListItem> {
+    bots.iter().find(|b| b.is_global()).or_else(|| bots.first())
+}
+
 async fn hydrate_sidecars(
     rpc: &PeerRpcClient,
     bridge: &RuntimeBridge,
     locale: String,
     bots_snapshot: Vec<BotListItem>,
 ) {
+    // The shell selects Peer by identity regardless of roster order. Load its
+    // history before unrelated model discovery, projections or worktree probes.
+    let primary = default_bot(&bots_snapshot);
+    if let Some(bot) = primary {
+        hydrate_conversation_window(rpc, bridge, &bot.workspace_id, None).await;
+    }
+
     // Hydrate all Settings / Providers / Peer Core model catalog / Routing / Usage / Security /
     // Remote / Capabilities / Automations domains via 2-phase hydration (fast local-disk data
     // publishes in <50ms, then single external CLI probe enriches runtime capabilities).
@@ -1788,7 +1799,9 @@ async fn hydrate_sidecars(
             });
         }
         if idx < 2 {
-            hydrate_conversation_window(rpc, bridge, &bot.workspace_id, None).await;
+            if primary.is_none_or(|current| current.workspace_id != bot.workspace_id) {
+                hydrate_conversation_window(rpc, bridge, &bot.workspace_id, None).await;
+            }
             if let Ok(level) = rpc.read_access_policy(&bot.workspace_id).await {
                 let ws_id = bot.workspace_id.clone();
                 bridge.update_snapshot(|s| {
@@ -2187,7 +2200,8 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             attention_expires_at: None,
         },
         preview: "已完成双主题对比度核验，正在同步右栏工作现场。".to_owned(),
-        last_active_at: Some("09:42".to_owned()),
+        last_preview_card: None,
+        last_active_at: Some("2026-12-20T13:49:13.826Z".to_owned()),
         active_sessions: vec![
             BotListSession {
                 session_id: "sess-w1-theme".to_owned(),
@@ -2250,7 +2264,8 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             attention_expires_at: None,
         },
         preview: "需要你确认 PR #791 幽灵浮窗回归用例是否并入 Wave 1 门禁。".to_owned(),
-        last_active_at: Some("09:38".to_owned()),
+        last_preview_card: None,
+        last_active_at: Some("2026-12-15T13:44:27.687Z".to_owned()),
         active_sessions: vec![
             BotListSession {
                 session_id: "sess-roster-peek".to_owned(),
@@ -2313,7 +2328,8 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             attention_expires_at: None,
         },
         preview: "Paper 与 Obsidian 阴影与发丝线间距已按 16pt/10pt 精确对齐。".to_owned(),
-        last_active_at: Some("09:15".to_owned()),
+        last_preview_card: None,
+        last_active_at: Some("2026-12-14T07:06:41.384Z".to_owned()),
         active_sessions: vec![],
         active_session_total: 0,
         history_session_total: 4,
@@ -2357,7 +2373,8 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             attention_expires_at: None,
         },
         preview: "三端构建与 0 QuickJS / 0 私有 API 审计全部通过。".to_owned(),
-        last_active_at: Some("昨天".to_owned()),
+        last_preview_card: None,
+        last_active_at: Some("2026-11-11T16:53:29.739Z".to_owned()),
         active_sessions: vec![],
         active_session_total: 0,
         history_session_total: 11,
@@ -2401,7 +2418,8 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             attention_expires_at: None,
         },
         preview: "核心验收条款与对比度标准已同步完成。".to_owned(),
-        last_active_at: Some("昨天".to_owned()),
+        last_preview_card: None,
+        last_active_at: Some("2026-11-10T16:53:29.739Z".to_owned()),
         active_sessions: vec![],
         active_session_total: 0,
         history_session_total: 3,
@@ -4012,6 +4030,16 @@ pub fn resolve_data_home() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_history_follows_global_identity_beyond_prefetch_window() {
+        let mut bots = vec![BotListItem::default(); 8];
+        bots[7].profile.kind = crate::rpc::BotKind::Global;
+        bots[7].workspace_id = "peer-workspace".into();
+        assert_eq!(default_bot(&bots), Some(&bots[7]));
+        assert_eq!(default_bot(&bots[..7]), Some(&bots[0]));
+        assert!(default_bot(&[]).is_none());
+    }
 
     #[tokio::test]
     async fn ui_wake_enable_before_drain_prevents_lost_notify_waiters() {

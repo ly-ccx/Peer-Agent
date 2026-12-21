@@ -114,6 +114,33 @@ pub fn move_pin(order: &[String], id: &str, before: Option<&str>) -> Vec<String>
     remaining
 }
 
+// Match formatBotListTime in the previous desktop shell, using local calendar days.
+fn roster_time(raw: &str, today: chrono::NaiveDate) -> String {
+    let Ok(date) = chrono::DateTime::parse_from_rfc3339(raw.trim()) else {
+        return String::new();
+    };
+    let local = date.with_timezone(&chrono::Local);
+    local
+        .format(if local.date_naive() == today {
+            "%H:%M"
+        } else {
+            "%-m/%-d"
+        })
+        .to_string()
+}
+
+pub fn bot_preview(bot: &BotListItem, strings: UiStrings) -> String {
+    if bot
+        .last_preview_card
+        .as_ref()
+        .is_some_and(|card| card.kind == "agent_unavailable")
+        || (bot.last_preview_card.is_none() && bot.preview.trim() == "Agent unavailable")
+    {
+        return strings.agent_unavailable.to_owned();
+    }
+    strip_preview_markdown(&bot.preview)
+}
+
 /// Drops lightweight markdown markers from sidebar/peek preview text without
 /// turning the preview into a full markdown renderer (`rosterPreviewFormat.ts`).
 pub fn strip_preview_markdown(raw: &str) -> String {
@@ -614,7 +641,7 @@ fn regular_bot_row(
     let title = bot.display_name().to_owned();
     let (exec_kind, manifest_id) = bot.effective_runtime();
 
-    let preview_clean = strip_preview_markdown(&bot.preview);
+    let preview_clean = bot_preview(bot, strings);
     let preview_text = if !preview_clean.is_empty() {
         preview_clean
     } else if let Some(first_task) = bot.active_sessions.first() {
@@ -635,7 +662,7 @@ fn regular_bot_row(
         && !ts.trim().is_empty()
     {
         view().child(
-            text(ts.clone())
+            text(roster_time(ts, chrono::Local::now().date_naive()))
                 .text_size(px(FONT_SIZE_MICRO))
                 .whitespace_nowrap()
                 .text_color(p.graphite_mute),
@@ -706,6 +733,7 @@ fn regular_bot_row(
                         .gap(px(6.0))
                         .child(
                             text(title)
+                                .min_w(px(72.))
                                 .text_size(px(FONT_SIZE_BODY))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .truncate()
@@ -921,7 +949,10 @@ fn group_chat_section(
             } else {
                 strings.member_count(grp.meta.member_bot_ids.len())
             };
-            let ts = grp.meta.updated_at.clone().unwrap_or_default();
+            let ts = roster_time(
+                grp.meta.updated_at.as_deref().unwrap_or_default(),
+                chrono::Local::now().date_naive(),
+            );
 
             let on_select = cb.on_select_group.clone();
             let on_down = cb.on_pointer_down_item.clone();
@@ -1032,6 +1063,23 @@ mod tests {
             Some("bot:a"),
         );
         assert_eq!(moved, vec!["bot:c", "bot:a", "bot:b"]);
+    }
+
+    #[test]
+    fn compact_local_dates_and_unavailable_card() {
+        let iso = "2026-12-20T13:49:13.826Z";
+        let local = chrono::DateTime::parse_from_rfc3339(iso)
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        assert_eq!(
+            roster_time(iso, local.date_naive()),
+            local.format("%H:%M").to_string()
+        );
+        assert!(roster_time(iso, chrono::NaiveDate::MIN).len() <= 5);
+        assert!(roster_time("invalid", local.date_naive()).is_empty());
+        let zh = UiStrings::for_locale(crate::ui::i18n::Locale::from_code("zh-CN"));
+        let bot:BotListItem=serde_json::from_value(serde_json::json!({"preview":"Agent unavailable","lastPreviewCard":{"kind":"agent_unavailable","errorCode":"runtime_protocol_timeout"}})).unwrap();
+        assert_eq!(bot_preview(&bot, zh), "助手暂不可用");
     }
 
     #[test]

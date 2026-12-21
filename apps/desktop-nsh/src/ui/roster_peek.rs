@@ -14,7 +14,7 @@ use crate::{
         controls::status_dot,
         i18n::UiStrings,
         icons::runtime_brand_label,
-        roster::strip_preview_markdown,
+        roster::bot_preview,
         theme::{
             FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostTheme, RADIUS_ROW, StatusTone,
         },
@@ -219,7 +219,7 @@ pub fn roster_peek_card(
         StatusTone::Neutral => strings.state_idle,
     };
 
-    let preview_clean = strip_preview_markdown(&bot.preview);
+    let preview_clean = bot_preview(bot, strings);
     let preview_line = if preview_clean.is_empty() {
         strings.no_preview.to_owned()
     } else {

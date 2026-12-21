@@ -148,6 +148,43 @@ impl Default for ShellProps {
     }
 }
 
+// The Peek is non-modal. Neither its full-window positioning plane nor
+// its offset wrapper may intercept input outside the interactive card.
+fn peek_plane(card: View) -> impl IntoElement {
+    overlay()
+        .w_full()
+        .h_full()
+        .pointer_events(nsh_core::PointerEvents::BoxNone)
+        .child(
+            view()
+                .absolute()
+                .top(px(76.))
+                .left(px(272.))
+                .pointer_events(nsh_core::PointerEvents::BoxNone)
+                .child(card),
+        )
+}
+
+fn schedule_peek_close(state: Signal<RosterPeekState>) {
+    let current = state.get_untracked();
+    let Some(deadline) = current.pending_close_at_ms else {
+        return;
+    };
+    spawn(async move {
+        tokio::time::sleep(Duration::from_millis(
+            super::roster_peek::PEEK_CLOSE_DELAY_MS,
+        ))
+        .await;
+        if let Some(mut latest) = state.try_get()
+            && latest.generation == current.generation
+            && latest.pending_close_at_ms == Some(deadline)
+        {
+            latest.tick(deadline);
+            state.try_set(latest);
+        }
+    });
+}
+
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -156,11 +193,8 @@ fn now_epoch_ms() -> u64 {
 }
 
 fn resolve_default_selection(snap: &RuntimeSnapshot) -> Option<RosterSelection> {
-    if let Some(global) = snap.bots.iter().find(|b| b.is_global()) {
-        return Some(RosterSelection::Bot(global.workspace_id.clone()));
-    }
-    if let Some(first) = snap.bots.first() {
-        return Some(RosterSelection::Bot(first.workspace_id.clone()));
+    if let Some(bot) = crate::state::default_bot(&snap.bots) {
+        return Some(RosterSelection::Bot(bot.workspace_id.clone()));
     }
     snap.groups
         .first()
@@ -626,6 +660,7 @@ pub fn peer_shell(props: ShellProps) -> View {
         }),
         on_hover_leave_item: Rc::new(move || {
             peek_state.update(|st| st.on_hover_leave(now_epoch_ms()));
+            schedule_peek_close(peek_state);
         }),
         on_open_context_menu: Rc::new(move |req: ContextMenuRequest| {
             use super::native_menu::{self, Anchor};
@@ -1169,25 +1204,23 @@ pub fn peer_shell(props: ShellProps) -> View {
                         return view().into_element();
                     };
                     let strings = UiStrings::for_locale(Locale::from_code(&snap_cur.locale));
-                    overlay()
-                        .w_full()
-                        .h_full()
-                        .child(
-                            view().absolute().top(px(76.0)).left(px(272.0)).child(
-                                peek_motion.bind(roster_peek_card(
-                                    theme,
-                                    strings,
-                                    bot,
-                                    snap_cur
-                                        .custom_avatars
-                                        .get(&bot.workspace_id)
-                                        .map(String::as_str),
-                                    move || peek_state.update(RosterPeekState::on_card_enter),
-                                    move || peek_state.update(|s| s.on_card_leave(now_epoch_ms())),
-                                )),
-                            ),
-                        )
-                        .into_element()
+                    peek_plane(
+                        peek_motion.bind(roster_peek_card(
+                            theme,
+                            strings,
+                            bot,
+                            snap_cur
+                                .custom_avatars
+                                .get(&bot.workspace_id)
+                                .map(String::as_str),
+                            move || peek_state.update(RosterPeekState::on_card_enter),
+                            move || {
+                                peek_state.update(|s| s.on_card_leave(now_epoch_ms()));
+                                schedule_peek_close(peek_state);
+                            },
+                        )),
+                    )
+                    .into_element()
                 },
             );
 
@@ -2445,4 +2478,69 @@ fn right_panel_host(
             capabilities_open.set(true);
         }),
     )
+}
+
+#[cfg(test)]
+mod peek_tests {
+    use super::*;
+
+    #[test]
+    fn leave_timer_closes_without_further_pointer_events() {
+        #[component]
+        fn Harness() -> impl IntoElement {
+            let mut initial = RosterPeekState::new();
+            let generation = initial.on_hover_enter("bot:a", 0);
+            assert!(initial.commit_if_current(generation));
+            let state = signal(initial);
+            view()
+                .on_press(move || {
+                    state.update(|s| s.on_hover_leave(now_epoch_ms()));
+                    schedule_peek_close(state);
+                })
+                .child(text(move || {
+                    if state.get().active_key().is_some() {
+                        "open"
+                    } else {
+                        "closed"
+                    }
+                }))
+        }
+        let root = nsh_testing::windowed_root::<Harness>();
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(root)).unwrap();
+        app.wait_for("open").unwrap();
+        app.press("open").unwrap();
+        app.wait_for("closed").unwrap();
+    }
+
+    #[test]
+    fn open_peek_passes_outside_presses_and_keeps_card_interactive() {
+        #[component]
+        fn Harness() -> impl IntoElement {
+            let pressed = signal("under");
+            view()
+                .w_full()
+                .h_full()
+                .child(
+                    view()
+                        .w(px(100.))
+                        .h(px(50.))
+                        .on_press(move || pressed.set("outside"))
+                        .child(text(move || pressed.get())),
+                )
+                .child(peek_plane(
+                    view()
+                        .w(px(80.))
+                        .h(px(40.))
+                        .on_press(move || pressed.set("inside"))
+                        .child(text("card")),
+                ))
+        }
+        let root = nsh_testing::windowed_root::<Harness>();
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(root)).unwrap();
+        app.wait_for("card").unwrap();
+        app.press("under").unwrap();
+        app.wait_for("outside").unwrap();
+        app.press("card").unwrap();
+        app.wait_for("inside").unwrap();
+    }
 }

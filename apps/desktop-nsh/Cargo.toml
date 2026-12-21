@@ -33,6 +33,8 @@ nsh-platform-windows = { version = "=0.10.1", default-features = false, features
 nsh-platform-linux = { version = "=0.10.1", default-features = false, features = ["svg", "editor", "highlight", "math", "term", "updater", "webview"] }
 
 [dev-dependencies]
+peer-project-agent = { path = "../../crates/peer-project-agent" }
+peer-store = { path = "../../crates/peer-store", features = ["test-fixtures"] }
 nsh-engine = { version = "=0.10.1", default-features = false }
 nsh-testing = { version = "=0.10.1", default-features = false }
 
