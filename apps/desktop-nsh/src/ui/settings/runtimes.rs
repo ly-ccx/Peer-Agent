@@ -56,6 +56,25 @@ pub fn runtimes_settings_view(
     airspace: OverlayAirspaceCoordinator,
     callbacks: RuntimesCallbacks,
 ) -> View {
+    if directory.entries.is_empty() {
+        let retry = callbacks.on_probe.clone();
+        return settings_section_card(
+            theme,
+            if directory.load_failed {
+                "执行引擎信息加载失败"
+            } else {
+                "正在读取执行引擎…"
+            },
+            None,
+        )
+        .child(secondary_button(
+            theme,
+            if zh { "重试" } else { "Retry" },
+            None,
+            move || retry(String::new()),
+        ));
+    }
+    let dispatch = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
     let initial_id = directory
         .entries
         .first()
@@ -64,6 +83,7 @@ pub fn runtimes_settings_view(
     let selected_id = signal(initial_id);
     let detail_tab = signal(0usize);
     let wizard_open = signal(false);
+    let editor = signal(None::<serde_json::Value>);
     let custom_name = signal(String::new());
     let custom_cmd = signal(String::new());
 
@@ -83,7 +103,17 @@ pub fn runtimes_settings_view(
         let eid = entry.instance_id.clone();
         let eid_press = eid.clone();
         let entry_name = entry.display_name.clone();
-        let version_lbl = entry.version_label.clone();
+        let count = if entry.is_builtin {
+            entry.models.len().max(provider_model_count)
+        } else {
+            entry.models.len()
+        };
+        let version_lbl = format!(
+            "{} · {} {}",
+            entry.version_label,
+            count,
+            if zh { "模型" } else { "models" }
+        );
         let status_lbl = entry.status_label.clone();
         let kind = entry.kind.clone();
         let acp_id = entry.acp_product_id.clone();
@@ -116,7 +146,6 @@ pub fn runtimes_settings_view(
                 } else {
                     pal.paper_sunken.opacity(0.0)
                 })
-                .when(is_sel, |v| v.border_1().border_color(pal.hairline))
                 .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
                 .on_press(move || {
                     selected_id.set(press_id.clone());
@@ -222,7 +251,10 @@ pub fn runtimes_settings_view(
                     theme,
                     if zh { "添加" } else { "Add" },
                     Some(PeerIconName::Plus),
-                    move || wizard_open.update(|v| *v = !*v),
+                    move || {
+                        editor.set(None);
+                        wizard_open.update(|v| *v = !*v);
+                    },
                 )),
         )
         .child(
@@ -279,7 +311,16 @@ pub fn runtimes_settings_view(
     // Right 100% full-width detail column
     let detail_entries = entries.clone();
     let detail_cbs = callbacks.clone();
+    let retry = detail_cbs.on_probe.clone();
     let detail_column = view()
+        .when(directory.load_failed, |v| {
+            v.child(settings_row(
+                theme,
+                "部分引擎信息未能加载",
+                None,
+                secondary_button(theme, "重试", None, move || retry(String::new())),
+            ))
+        })
         .flex_1()
         .min_w_0()
         .flex_col()
@@ -288,108 +329,26 @@ pub fn runtimes_settings_view(
             let pal = theme.get().palette();
             let is_dark = theme.get().is_dark();
 
-            // Optional AddRuntimeWizard sheet
-            let wizard_block = if wizard_open.get() {
-                let install_gemini = Rc::clone(&detail_cbs.on_install_managed);
-                let install_custom = Rc::clone(&detail_cbs.on_install_managed);
-                settings_section_card(
-                    theme,
-                    if zh {
-                        "添加或受管安装执行引擎"
-                    } else {
-                        "Add or Install Execution Engine"
-                    },
-                    Some(
-                        if zh {
-                            "一键受管部署官方 ACP 引擎，或登记自定义本机可执行路径。"
-                        } else {
-                            "Deploy managed ACP runtimes or register a custom local executable."
-                        }
-                        .to_owned(),
-                    ),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(view().flex_1().child(recessed_input(
-                            theme,
-                            move || custom_name.get(),
-                            if zh {
-                                "自定义引擎名称（如 OpenCode）"
-                            } else {
-                                "Runtime display name"
-                            },
-                            "runtime-name",
-                            move |v| custom_name.set(v.to_owned()),
-                        )))
-                        .child(view().flex_1().child(recessed_input(
-                            theme,
-                            move || custom_cmd.get(),
-                            if zh {
-                                "可执行文件路径或 ACP 启动命令"
-                            } else {
-                                "Binary path or ACP command"
-                            },
-                            "runtime-cmd",
-                            move |v| custom_cmd.set(v.to_owned()),
-                        )))
-                        .child(primary_button(
-                            theme,
-                            if zh { "受管部署" } else { "Install" },
-                            Some(PeerIconName::Download),
-                            move || {
-                                let target = custom_name.get_untracked();
-                                let id = if target.trim().is_empty() {
-                                    "gemini".to_owned()
-                                } else {
-                                    target.trim().to_ascii_lowercase()
-                                };
-                                install_custom(id);
-                                wizard_open.set(false);
-                            },
-                        )),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(secondary_button(
-                            theme,
-                            if zh {
-                                "一键安装 Gemini CLI"
-                            } else {
-                                "Install Gemini CLI"
-                            },
-                            Some(PeerIconName::Download),
-                            move || {
-                                install_gemini("gemini".to_owned());
-                                wizard_open.set(false);
-                            },
-                        ))
-                        .child(secondary_button(
-                            theme,
-                            if zh { "收起向导" } else { "Close wizard" },
-                            None,
-                            move || wizard_open.set(false),
-                        )),
-                )
-            } else {
-                view()
-            };
-
-            let cur_id = selected_id.get();
+            let revision = directory.revision;
             let Some(entry) = detail_entries
                 .iter()
-                .find(|e| e.instance_id == cur_id)
+                .find(|e| e.instance_id == selected_id.get())
                 .or_else(|| detail_entries.first())
             else {
-                return view().child(wizard_block);
+                return view();
             };
-
+            let controls = EngineEditor {
+                theme,
+                zh,
+                wizard_open,
+                editor,
+                custom_name,
+                custom_cmd,
+            };
+            if wizard_open.get() || editor.get().is_some() {
+                return controls.form(&directory, &detail_cbs, dispatch.clone());
+            }
+            let wizard_block = controls.actions(&directory, entry, dispatch.clone(), revision);
             render_runtime_detail(
                 theme,
                 zh,
@@ -579,7 +538,7 @@ fn render_runtime_detail(
                                 .child(neutral_badge(theme, entry.version_label.clone())),
                         )
                         .child(
-                            text(format!("{} · {}", entry.status_label, entry.instance_id))
+                            text(entry.status_label.clone())
                                 .text_size(px(FONT_SIZE_META))
                                 .text_color(p.graphite_soft),
                         ),
@@ -712,14 +671,22 @@ fn render_runtime_detail(
             } else {
                 "Protocol & Diagnostics"
             },
-            Some(entry.diagnostic.clone().unwrap_or_else(|| {
+            Some({
                 if zh {
-                    "探测正常：已通过本地 Runtime Projection 边界校验，零绕过路径。"
+                    if entry.admitted {
+                        "引擎可用"
+                    } else {
+                        "引擎尚未就绪，请检查安装路径与登录状态。"
+                    }
                 } else {
-                    "Healthy probe: routed through local Runtime Projection with zero bypass."
+                    if entry.admitted {
+                        "Ready"
+                    } else {
+                        "Check installation and sign-in."
+                    }
                 }
                 .to_owned()
-            })),
+            }),
         )
         .child(settings_row(
             theme,
@@ -812,18 +779,18 @@ fn render_runtime_detail(
                         .child(
                             text(if entry.is_builtin {
                                 if zh {
-                                    "Peer Core 内置全能力引擎"
+                                    "Peer Core 内置引擎"
                                 } else {
                                     "Peer Core Built-in Engine"
                                 }
                             } else if entry.cli_missing {
                                 if zh {
-                                    "尚未检测到本机 CLI 可执行文件"
+                                    "引擎尚未就绪"
                                 } else {
                                     "Local CLI executable not found"
                                 }
                             } else if zh {
-                                "外部 ACP 引擎已通过本地安全投影接入"
+                                "本地引擎可用"
                             } else {
                                 "External ACP runtime connected via local projection"
                             })
@@ -834,13 +801,13 @@ fn render_runtime_detail(
                         .child(
                             text(if entry.is_builtin {
                                 if zh {
-                                    "直接复用「模型提供商」中配置的全部 API Key 与 OAuth 订阅模型，零外部 CLI 依赖，完整支持任务书与证据链。"
+                                    "在「模型提供商」中添加或管理 Peer Core 使用的模型。"
                                 } else {
                                     "Reuses every API key and OAuth subscription from Model Providers with zero external CLI."
                                 }
                             } else if entry.cli_missing {
                                 if zh {
-                                    "点击右上角「一键安装」即可安全部署到 Peer 受管目录，或在「权限与目录」标签指定已有本机路径。"
+                                    "请检查可执行路径和登录状态，然后重新探测。"
                                 } else {
                                     "Click Install above to deploy into the Peer managed directory, or specify a local path."
                                 }
@@ -882,15 +849,15 @@ fn render_runtime_detail(
             let models_card = settings_section_card(
                 theme,
                 if zh {
-                    "核心实时探测模型清单"
+                    "可用模型"
                 } else {
                     "Dynamically Probed Models"
                 },
                 Some(
                     if zh {
-                        "零前端硬编码：以下模型列表完全由本地 Peer Core 探测结果驱动。"
+                        "可在对话输入框中选择模型和思考力度。"
                     } else {
-                        "Zero hardcoded models: populated strictly from Peer Core runtime probes."
+                        "Choose the model and reasoning effort in the composer."
                     }
                     .to_owned(),
                 ),
@@ -946,4 +913,177 @@ fn render_runtime_detail(
         .child(header)
         .child(tabs_strip)
         .child(tab_body)
+}
+
+struct EngineEditor {
+    theme: Signal<FrostTheme>,
+    zh: bool,
+    wizard_open: Signal<bool>,
+    editor: Signal<Option<serde_json::Value>>,
+    custom_name: Signal<String>,
+    custom_cmd: Signal<String>,
+}
+impl EngineEditor {
+    fn form(
+        self,
+        directory: &RuntimeDirectoryState,
+        detail_cbs: &RuntimesCallbacks,
+        dispatch: Option<crate::ui::shell_wave4::SettingsDispatch>,
+    ) -> View {
+        let Self {
+            theme,
+            zh,
+            wizard_open,
+            editor,
+            custom_name,
+            custom_cmd,
+        } = self;
+        let revision = directory.revision;
+        if wizard_open.get() {
+            let mut card = settings_section_card(
+                theme,
+                if zh {
+                    "添加执行引擎"
+                } else {
+                    "Add an engine"
+                },
+                None,
+            )
+            .child(secondary_button(
+                theme,
+                if zh { "取消" } else { "Cancel" },
+                None,
+                move || wizard_open.set(false),
+            ));
+            for (id, name, managed) in &directory.manifests {
+                let (manifest, label) = (id.clone(), name.clone());
+                let mut actions=view().flex_row().gap(px(8.0)).child(secondary_button(theme,if zh{"配置"}else{"Configure"},None,move||{
+                        custom_name.set(label.clone());custom_cmd.set(String::new());
+                        editor.set(Some(serde_json::json!({"manifestId":manifest,"authMode":"byos","enabled":true})));
+                        wizard_open.set(false);
+                    }));
+                if *managed {
+                    let install = detail_cbs.on_install_managed.clone();
+                    let key = id.clone();
+                    actions = actions.child(secondary_button(
+                        theme,
+                        if zh { "安装" } else { "Install" },
+                        None,
+                        move || install(key.clone()),
+                    ));
+                }
+                card = card.child(settings_row(theme, name.clone(), None, actions));
+            }
+            return card;
+        }
+        if let Some(draft) = editor.get() {
+            let send = dispatch.clone();
+            return settings_section_card(
+                theme,
+                if zh {
+                    "引擎配置"
+                } else {
+                    "Engine configuration"
+                },
+                None,
+            )
+            .child(recessed_input(
+                theme,
+                move || custom_name.get(),
+                "名称",
+                "runtime-name",
+                move |v| custom_name.set(v.to_owned()),
+            ))
+            .child(recessed_input(
+                theme,
+                move || custom_cmd.get(),
+                "可执行文件绝对路径（留空自动探测）",
+                "runtime-cmd",
+                move |v| custom_cmd.set(v.to_owned()),
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(secondary_button(theme, "取消", None, move || {
+                        editor.set(None)
+                    }))
+                    .child(primary_button(theme, "保存", None, move || {
+                        let mut instance = draft.clone();
+                        instance["displayName"] =
+                            serde_json::json!(custom_name.get_untracked().trim());
+                        let path = custom_cmd.get_untracked();
+                        if let Some(obj) = instance.as_object_mut() {
+                            for key in ["createdAt", "updatedAt", "builtin", "binaryPath"] {
+                                obj.remove(key);
+                            }
+                            if !path.trim().is_empty() {
+                                obj.insert("binaryPath".into(), serde_json::json!(path.trim()));
+                            }
+                        }
+                        if let Some(send) = &send {
+                            (send.0)(crate::state::AppCommand::SaveRuntime { revision, instance });
+                        }
+                    })),
+            );
+        }
+        view()
+    }
+    fn actions(
+        self,
+        directory: &RuntimeDirectoryState,
+        entry: &RuntimeDirectoryEntry,
+        dispatch: Option<crate::ui::shell_wave4::SettingsDispatch>,
+        revision: u64,
+    ) -> View {
+        let Self {
+            theme,
+            custom_name,
+            custom_cmd,
+            editor,
+            ..
+        } = self;
+        let mut wizard_block = view().flex_row().gap(px(8.0));
+        if !entry.is_builtin
+            && let Some(row) = directory
+                .configured
+                .iter()
+                .find(|row| row["instanceId"] == entry.instance_id)
+                .cloned()
+        {
+            let id = entry.instance_id.clone();
+            let send = dispatch.clone();
+            let confirm = signal(false);
+            wizard_block = wizard_block
+                .child(secondary_button(theme, "编辑配置", None, move || {
+                    custom_name.set(row["displayName"].as_str().unwrap_or_default().into());
+                    custom_cmd.set(row["binaryPath"].as_str().unwrap_or_default().into());
+                    editor.set(Some(row.clone()));
+                }))
+                .child(dynamic(move || {
+                    let id = id.clone();
+                    let send = send.clone();
+                    secondary_button(
+                        theme,
+                        if confirm.get() {
+                            "确认删除"
+                        } else {
+                            "删除实例"
+                        },
+                        None,
+                        move || {
+                            if !confirm.get_untracked() {
+                                confirm.set(true);
+                            } else if let Some(send) = &send {
+                                (send.0)(crate::state::AppCommand::DeleteRuntime {
+                                    revision,
+                                    id: id.clone(),
+                                });
+                            }
+                        },
+                    )
+                }));
+        }
+        wizard_block
+    }
 }

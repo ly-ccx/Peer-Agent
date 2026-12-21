@@ -41,6 +41,9 @@ fn dispatch_wave4(
     bridge.send_worker_command(cmd);
 }
 
+#[derive(Clone)]
+pub(crate) struct SettingsDispatch(pub Rc<dyn Fn(AppCommand)>);
+
 /// Builds the full typed callback bundle for the 11-section Settings Center.
 #[allow(clippy::too_many_arguments)]
 pub fn build_settings_center_callbacks(
@@ -51,6 +54,10 @@ pub fn build_settings_center_callbacks(
     archive_expanded: Signal<bool>,
     bridge: Arc<RuntimeBridge>,
 ) -> SettingsCenterCallbacks {
+    let commands = bridge.clone();
+    provide_context(SettingsDispatch(Rc::new(move |cmd| {
+        commands.send_worker_command(cmd)
+    })));
     let b_locale = bridge.clone();
     let b_save = bridge.clone();
     let b_def_rt = bridge.clone();
@@ -113,7 +120,7 @@ pub fn build_settings_center_callbacks(
             );
         }),
         on_probe_runtime: Rc::new(move |_kind: String| {
-            b_probe_rt.send_worker_command(AppCommand::Refresh);
+            b_probe_rt.send_worker_command(AppCommand::HydrateWave4Domains);
         }),
         on_install_runtime: Rc::new(move |manifest_id: String| {
             dispatch_wave4(
@@ -353,6 +360,29 @@ pub fn wave4_overlays_layer(
     airspace: OverlayAirspaceCoordinator,
     bridge: Arc<RuntimeBridge>,
 ) -> View {
+    let refresh = bridge.clone();
+    effect(move || {
+        if signals.view_mode.get() == ShellViewMode::SettingsCenter {
+            let _section = signals.settings_section.get();
+            refresh.send_worker_command(AppCommand::RefreshSettingsIfStale);
+        }
+    });
+    let memory_bridge = bridge.clone();
+    effect(move || {
+        if signals.bot_drawer_open.get() {
+            let ws = match selection.get() {
+                Some(RosterSelection::Bot(ws)) => Some(ws),
+                _ => snapshot
+                    .get_untracked()
+                    .bots
+                    .first()
+                    .map(|b| b.workspace_id.clone()),
+            };
+            if let Some(ws) = ws {
+                memory_bridge.send_worker_command(AppCommand::LoadBotMemory(ws));
+            }
+        }
+    });
     let b_drawer = bridge.clone();
     let drawer_motion = signals.drawer_motion;
     let bot_drawer_layer = when(

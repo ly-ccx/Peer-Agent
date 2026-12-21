@@ -309,6 +309,9 @@ pub struct RuntimeDirectoryEntry {
 /// Runtime engine pool & directory state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeDirectoryState {
+    pub manifests: Vec<(String, String, bool)>,
+    pub configured: Vec<Value>,
+    pub load_failed: bool,
     pub entries: Vec<RuntimeDirectoryEntry>,
     pub default_instance_id: String,
     pub revision: u64,
@@ -657,6 +660,7 @@ pub struct RemotePairingSession {
 /// ADR 155 Mobile Remote Access state (strictly OFF by default with zero listening).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RemoteAccessState {
+    pub unavailable: bool,
     pub enabled: bool,
     pub listening: bool,
     pub host_id: String,
@@ -710,6 +714,7 @@ pub struct BotMemoryEntry {
 /// Pending memory suggestion awaiting user confirmation or dismissal.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BotMemoryCandidate {
+    pub revision: u64,
     pub candidate_id: String,
     pub topic: String,
     pub summary: String,
@@ -719,6 +724,8 @@ pub struct BotMemoryCandidate {
 /// Per-Bot memory governance state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BotMemoryState {
+    pub settings_revision: String,
+    pub profile_revision: String,
     pub global_memory_enabled: bool,
     pub project_memory_enabled: bool,
     pub items: Vec<BotMemoryEntry>,
@@ -1155,6 +1162,9 @@ pub fn apply_settings_json(
     global_rules_val: Option<&Value>,
 ) {
     if let Some(raw) = settings_val {
+        if let Some(text) = raw["systemInstructions"].as_str() {
+            target.system_instructions = text.into();
+        }
         if let Some(loc) = raw
             .get("locale")
             .and_then(Value::as_str)
@@ -1207,11 +1217,34 @@ pub fn apply_settings_json(
                 target.git_branch_prefix = prefix.to_owned();
             }
         }
+        if let Some(keys) = raw.get("shortcuts").and_then(Value::as_object) {
+            for binding in &mut target.shortcuts {
+                if let Some(key) = keys.get(&binding.id).and_then(Value::as_str) {
+                    binding.accelerator = key.into();
+                }
+            }
+        }
+        if let Some(key) = raw["emergencyStopHotkey"].as_str()
+            && let Some(binding) = target
+                .shortcuts
+                .iter_mut()
+                .find(|b| b.id == "computer_use_emergency_stop")
+        {
+            binding.accelerator = key.into();
+        }
         if let Some(mem) = raw.get("memory") {
-            if let Some(auto) = mem.get("autoOrganize").and_then(Value::as_bool) {
+            if let Some(auto) = mem
+                .get("autoCurate")
+                .or_else(|| mem.get("autoOrganize"))
+                .and_then(Value::as_bool)
+            {
                 target.memory_auto_organize = auto;
             }
-            if let Some(pref) = mem.get("preferenceLearning").and_then(Value::as_bool) {
+            if let Some(pref) = mem
+                .get("learnPreferences")
+                .or_else(|| mem.get("preferenceLearning"))
+                .and_then(Value::as_bool)
+            {
                 target.memory_preference_learning = pref;
             }
             if let Some(dir) = mem.get("markdownDir").and_then(Value::as_str) {
@@ -1227,9 +1260,7 @@ pub fn apply_settings_json(
         }
     }
     if let Some(rules) = global_rules_val {
-        if let Some(content) = rules.get("content").and_then(Value::as_str) {
-            target.system_instructions = content.to_owned();
-        }
+        // Vault rule text must never be promoted to system instructions.
         if let Some(rev) = rules.get("revision").and_then(Value::as_str) {
             target.global_rules_revision = rev.to_owned();
         }
@@ -1259,6 +1290,15 @@ pub fn decode_runtime_directory(
                     .or_else(|| m.get("manifestId"))
                     .and_then(Value::as_str)
                 {
+                    if id != "peer"
+                        && let Some(label) = m["displayName"].as_str()
+                    {
+                        state.manifests.push((
+                            id.into(),
+                            label.into(),
+                            m["managedInstall"].is_object(),
+                        ));
+                    }
                     manifest_map.insert(id.to_owned(), m);
                 }
             }
@@ -1293,6 +1333,10 @@ pub fn decode_runtime_directory(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        state.configured = inst_root["instances"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let mut all_items: Vec<&Value> = Vec::new();
         for key in ["instances", "discoveredInstances"] {
             if let Some(arr) = inst_root.get(key).and_then(Value::as_array) {
@@ -1300,11 +1344,7 @@ pub fn decode_runtime_directory(
             }
         }
         for item in all_items {
-            let Some(kind) = item
-                .get("kind")
-                .or_else(|| item.get("runtimeKind"))
-                .and_then(Value::as_str)
-            else {
+            let Some(kind) = crate::rpc::runtime::instance_kind(item, manifests_val) else {
                 continue;
             };
             let instance_id = item
@@ -1349,7 +1389,8 @@ pub fn decode_runtime_directory(
                 .unwrap_or(kind.eq_ignore_ascii_case("peer"));
             let is_builtin = kind.eq_ignore_ascii_case("peer")
                 || item
-                    .get("builtIn")
+                    .get("builtin")
+                    .or_else(|| item.get("builtIn"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
             let is_default = (!state.default_instance_id.is_empty()
@@ -1373,7 +1414,7 @@ pub fn decode_runtime_directory(
                         .collect()
                 })
                 .unwrap_or_default();
-            let raw_efforts: Vec<String> = probe
+            let mut raw_efforts: Vec<String> = probe
                 .and_then(|p| p.get("capabilities"))
                 .and_then(|c| c.get("efforts"))
                 .and_then(Value::as_array)
@@ -1384,6 +1425,15 @@ pub fn decode_runtime_directory(
                         .collect()
                 })
                 .unwrap_or_default();
+            if let Some(rows) = probe.and_then(|p| p["routingModels"].as_array()) {
+                raw_efforts.extend(
+                    rows.iter()
+                        .filter_map(|m| m["reasoningEffortLevels"].as_array())
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned),
+                );
+            }
             state.entries.push(RuntimeDirectoryEntry {
                 instance_id,
                 kind: kind.to_owned(),
@@ -1414,8 +1464,10 @@ pub fn decode_runtime_directory(
                 } else {
                     "外部 CLI 本地鉴权".to_owned()
                 },
-                binary_path: item
-                    .get("binaryPath")
+                binary_path: probe
+                    .and_then(|p| p.get("installationPath"))
+                    .filter(|v| v.is_string())
+                    .or_else(|| item.get("binaryPath"))
                     .or_else(|| item.get("command"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
@@ -1438,7 +1490,11 @@ pub fn decode_runtime_directory(
         }
     }
 
-    if let Some(pool) = pool_val {
+    state.entries.sort_by_key(|e| !e.is_builtin);
+    if let Some(slots) = pool_val.and_then(|p| p["slots"].as_array()) {
+        state.active_pool_processes = slots.iter().filter(|s| s["state"] == "busy").count();
+        state.idle_pool_processes = slots.iter().filter(|s| s["state"] == "idle").count();
+    } else if let Some(pool) = pool_val {
         state.active_pool_processes = pool
             .get("activeCount")
             .or_else(|| pool.get("active"))
@@ -1456,13 +1512,26 @@ pub fn decode_runtime_directory(
 /// Decodes `model_routing.get` response into [`ModelRoutingState`], resolving provider UUIDs
 /// into human-readable bindings while keeping exact `kind` / `model` / `effort` fields.
 pub fn decode_model_routing(raw: &Value, existing: &ModelRoutingState) -> ModelRoutingState {
-    let config = raw.get("config").unwrap_or(raw);
+    let config = raw
+        .get("routing")
+        .or_else(|| raw.get("config"))
+        .unwrap_or(raw);
     let mut out = existing.clone();
 
     let parse_target = |v: &Value| -> Option<RuntimeBinding> {
-        if let Some(obj) = v.get("primaryTarget").and_then(Value::as_object) {
+        if let Some(obj) = v
+            .get("primaryTarget")
+            .or_else(|| v.get("target"))
+            .and_then(Value::as_object)
+        {
+            let runtime = obj.get("runtimeId").and_then(Value::as_str);
+            let engine = raw["runtimes"].as_array().and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["instanceId"].as_str() == runtime)
+            });
             let kind = obj
                 .get("kind")
+                .or_else(|| engine.and_then(|r| r.get("kind")))
                 .and_then(Value::as_str)
                 .unwrap_or("peer")
                 .to_owned();
@@ -1474,6 +1543,7 @@ pub fn decode_model_routing(raw: &Value, existing: &ModelRoutingState) -> ModelR
                 .map(str::to_owned);
             let instance_id = obj
                 .get("instanceId")
+                .or_else(|| obj.get("runtimeId").filter(|v| *v != "local:peer"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let effort = obj
@@ -1491,6 +1561,7 @@ pub fn decode_model_routing(raw: &Value, existing: &ModelRoutingState) -> ModelR
         }
         if let Some(primary_id) = v
             .get("primary")
+            .or_else(|| v.get("modelProviderId"))
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         {
@@ -1527,8 +1598,44 @@ pub fn decode_model_routing(raw: &Value, existing: &ModelRoutingState) -> ModelR
         }
     }
 
+    if let Some(target) = config.pointer("/tiers/strong/fallbackTargets/0") {
+        out.fallback = parse_target(&serde_json::json!({"target":target}));
+    }
     if let Some(roles_obj) = config.get("roles").and_then(Value::as_object) {
         let tier_map = config.get("tiers").and_then(Value::as_object);
+        if raw.get("routing").is_some() {
+            out.roles = [
+                ("project_agent", "项目助手", "Project agent"),
+                ("session_worker", "会话执行", "Session worker"),
+                ("explorer", "探索", "Explorer"),
+                ("verifier", "核验", "Verifier"),
+                ("visual_verifier", "视觉核验", "Visual verifier"),
+                ("memory_curator", "记忆整理", "Memory curator"),
+                ("objective_probe", "目标检查", "Objective probe"),
+                ("compactor", "上下文压缩", "Compactor"),
+            ]
+            .into_iter()
+            .filter(|(id, _, _)| roles_obj.contains_key(*id))
+            .map(|(id, zh, en)| {
+                let (description_zh, description_en) = match roles_obj[id]["tier"].as_str() {
+                    Some("fast") => ("快速", "Fast"),
+                    Some("strong") => ("高性能", "Strong"),
+                    Some("vision") => ("视觉", "Vision"),
+                    Some("economy") => ("经济", "Economy"),
+                    _ if roles_obj[id]["mode"] == "fixed" => ("指定模型", "Fixed model"),
+                    _ => ("自动选择", "Automatic"),
+                };
+                ModelRoutingRoleEntry {
+                    role_id: id.into(),
+                    label_zh: zh.into(),
+                    label_en: en.into(),
+                    description_zh: description_zh.into(),
+                    description_en: description_en.into(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        }
         for entry in &mut out.roles {
             let role_val = roles_obj
                 .get(&entry.role_id)
@@ -1632,7 +1739,7 @@ pub fn decode_security_center_extras(
                 }
             }
         }
-        if !hooks.is_empty() {
+        if hv["layers"].is_array() {
             target.sandbox_hooks = hooks;
         }
     }
@@ -1670,7 +1777,7 @@ pub fn decode_remote_access_state(
             .get("listening")
             .or_else(|| st.get("lanListening"))
             .and_then(Value::as_bool)
-            .unwrap_or(out.enabled);
+            .unwrap_or_else(|| st["lanListener"].is_string() || st["directListener"].is_string());
         out.host_id = st
             .get("hostId")
             .and_then(Value::as_str)
@@ -1705,7 +1812,7 @@ pub fn decode_remote_access_state(
                             .filter(|&ms| ms > 0)
                             .map(|_| "最近活跃".to_owned())
                     })
-                    .unwrap_or_else(|| "刚刚".to_owned());
+                    .unwrap_or_else(|| "暂无活动".to_owned());
                 Some(RemotePairedDevice {
                     device_id,
                     name: d
@@ -1717,7 +1824,7 @@ pub fn decode_remote_access_state(
                     platform: d
                         .get("platform")
                         .and_then(Value::as_str)
-                        .unwrap_or("iOS")
+                        .unwrap_or("移动设备")
                         .to_owned(),
                     last_seen,
                     transport: d

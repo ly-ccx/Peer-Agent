@@ -181,10 +181,13 @@ impl PeerRpcClient {
 
     /// Reads persisted settings (`settings.get`), preserving raw JSON for full Settings hydration.
     pub async fn get_settings(&self) -> Result<SettingsSnapshot, LocalCoreError> {
-        let raw = self.inner.request("settings.get", json!({})).await?;
+        let raw = self.read_domain("settings.get", json!({})).await?;
         let mut snap: SettingsSnapshot =
-            serde_json::from_value(raw.clone()).map_err(|err| LocalCoreError::Protocol {
-                message: format!("failed decoding 'settings.get' response: {err}"),
+            serde_path_to_error::deserialize(raw.clone()).map_err(|err| {
+                tracing::warn!(method="settings.get",path=%err.path(),"invalid Core response");
+                LocalCoreError::Protocol {
+                    message: format!("invalid settings response at {}", err.path()),
+                }
             })?;
         snap.raw_json = Some(raw);
         Ok(snap)
@@ -192,7 +195,7 @@ impl PeerRpcClient {
 
     /// Reads raw persisted settings JSON (`settings.get`).
     pub async fn get_settings_raw(&self) -> Result<Value, LocalCoreError> {
-        self.inner.request("settings.get", json!({})).await
+        self.read_domain("settings.get", json!({})).await
     }
 
     /// Persists the selected Frost v2 appearance mode (`settings.update`).
@@ -318,10 +321,20 @@ impl PeerRpcClient {
         } else if let Some(arr) = raw.get("workspaces").and_then(Value::as_array) {
             arr.clone()
         } else {
-            Vec::new()
+            tracing::warn!(
+                method = "workspace.list",
+                path = "$",
+                "invalid Core response"
+            );
+            return Err(LocalCoreError::Protocol {
+                message: "invalid workspace list".into(),
+            });
         };
-        serde_json::from_value(Value::Array(array)).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed decoding workspace.list: {err}"),
+        serde_path_to_error::deserialize(Value::Array(array)).map_err(|err| {
+            tracing::warn!(method="workspace.list",path=%err.path(),"invalid Core response");
+            LocalCoreError::Protocol {
+                message: format!("invalid workspace list at {}", err.path()),
+            }
         })
     }
 
@@ -529,13 +542,11 @@ impl PeerRpcClient {
             all_probes_res,
         ) = tokio::join!(
             self.inner.request("runtime.list", json!({})),
-            self.inner.request("runtime.instances.list", json!({})),
-            self.inner.request("runtime.manifests.list", json!({})),
-            self.inner.request("classic.llm.catalog", json!({})),
-            self.inner
-                .request("classic.llm.providers.groups", json!({})),
-            self.inner
-                .request("runtime.instances.probe", json!({ "all": true })),
+            self.read_domain("runtime.instances.list", json!({})),
+            self.read_domain("runtime.manifests.list", json!({})),
+            self.read_domain("classic.llm.catalog", json!({})),
+            self.read_domain("classic.llm.providers.groups", json!({})),
+            self.read_domain("runtime.instances.probe", json!({ "all": true })),
         );
         let mut probes = Vec::new();
         if let Ok(all_p) = all_probes_res {
@@ -1323,18 +1334,34 @@ impl PeerRpcClient {
 
     /// Lists runtime manifests (`runtime.manifests.list`).
     pub async fn runtime_manifests_list(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("runtime.manifests.list", json!({}))
-            .await
+        self.read_domain("runtime.manifests.list", json!({})).await
     }
 
     /// Lists runtime instances (`runtime.instances.list`).
     pub async fn runtime_instances_list(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("runtime.instances.list", json!({}))
-            .await
+        self.read_domain("runtime.instances.list", json!({})).await
     }
 
+    pub async fn runtime_upsert(
+        &self,
+        revision: u64,
+        instance: Value,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "runtime.instances.upsert",
+                json!({"expectedRevision":revision,"instance":instance}),
+            )
+            .await
+    }
+    pub async fn runtime_delete(&self, revision: u64, id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "runtime.instances.delete",
+                json!({"expectedRevision":revision,"instanceId":id}),
+            )
+            .await
+    }
     /// Sets default runtime instance (`runtime.instances.setDefault`).
     pub async fn runtime_set_default(
         &self,
@@ -1353,14 +1380,13 @@ impl PeerRpcClient {
 
     /// Probes all configured & discovered runtime instances (`runtime.instances.probe`).
     pub async fn runtime_instances_probe_all(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("runtime.instances.probe", json!({ "all": true }))
+        self.read_domain("runtime.instances.probe", json!({ "all": true }))
             .await
     }
 
     /// Reads runtime process pool status (`runtime.pool.status`).
     pub async fn runtime_pool_status(&self) -> Result<Value, LocalCoreError> {
-        self.inner.request("runtime.pool.status", json!({})).await
+        self.read_domain("runtime.pool.status", json!({})).await
     }
 
     /// Probes a runtime kind (`runtime.probe`).
@@ -1386,21 +1412,19 @@ impl PeerRpcClient {
 
     /// Lists configured LLM providers (`classic.llm.providers.list`).
     pub async fn llm_providers_list(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("classic.llm.providers.list", json!({}))
+        self.read_domain("classic.llm.providers.list", json!({}))
             .await
     }
 
     /// Lists all configured LLM provider channel groups including empty channels (`classic.llm.providers.groups`).
     pub async fn llm_providers_groups(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("classic.llm.providers.groups", json!({}))
+        self.read_domain("classic.llm.providers.groups", json!({}))
             .await
     }
 
     /// Lists normalized Peer Core model catalog entries (`classic.llm.catalog`).
     pub async fn llm_catalog(&self) -> Result<Value, LocalCoreError> {
-        self.inner.request("classic.llm.catalog", json!({})).await
+        self.read_domain("classic.llm.catalog", json!({})).await
     }
 
     /// Adds an LLM provider (`classic.llm.providers.add`).
@@ -1508,7 +1532,7 @@ impl PeerRpcClient {
 
     /// Reads model routing config (`model_routing.get`).
     pub async fn model_routing_get(&self) -> Result<Value, LocalCoreError> {
-        self.inner.request("model_routing.get", json!({})).await
+        self.read_domain("model_routing.get", json!({})).await
     }
 
     /// Updates model routing config (`model_routing.update`).
@@ -1518,18 +1542,17 @@ impl PeerRpcClient {
 
     /// Reads four-layer unified usage snapshot (`usage.snapshot`).
     pub async fn usage_snapshot(&self) -> Result<Value, LocalCoreError> {
-        self.inner.request("usage.snapshot", json!({})).await
+        self.read_domain("usage.snapshot", json!({})).await
     }
 
     /// Reads classic usage summary stats (`classic.usage.stats`).
     pub async fn usage_stats(&self) -> Result<Value, LocalCoreError> {
-        self.inner.request("classic.usage.stats", json!({})).await
+        self.read_domain("classic.usage.stats", json!({})).await
     }
 
     /// Reads daily usage activity series (`classic.usage.daily`).
     pub async fn usage_daily(&self, range: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("classic.usage.daily", json!({ "range": range }))
+        self.read_domain("classic.usage.daily", json!({ "range": range }))
             .await
     }
 
@@ -1569,9 +1592,7 @@ impl PeerRpcClient {
 
     /// Reads global rules (`vault.global_rules.get`).
     pub async fn vault_global_rules_get(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("vault.global_rules.get", json!({}))
-            .await
+        self.read_domain("vault.global_rules.get", json!({})).await
     }
 
     /// Saves global rules (`vault.global_rules.set`).
@@ -1594,7 +1615,7 @@ impl PeerRpcClient {
 
     /// Lists Vault standing approval rules (`vault.rules.list`).
     pub async fn vault_rules_list(&self) -> Result<Value, LocalCoreError> {
-        self.inner.request("vault.rules.list", json!({})).await
+        self.read_domain("vault.rules.list", json!({})).await
     }
 
     /// Revokes a standing approval rule (`vault.rules.revoke`).
@@ -1618,18 +1639,17 @@ impl PeerRpcClient {
 
     /// Reads OS execution sandbox baseline status (`sandbox.status`).
     pub async fn sandbox_status(&self) -> Result<Value, LocalCoreError> {
-        self.inner.request("sandbox.status", json!({})).await
+        self.read_domain("sandbox.status", json!({})).await
     }
 
     /// Lists configured OS sandbox hooks (`sandbox.hooks.list`).
     pub async fn sandbox_hooks_list(&self) -> Result<Value, LocalCoreError> {
-        self.inner.request("sandbox.hooks.list", json!({})).await
+        self.read_domain("sandbox.hooks.list", json!({})).await
     }
 
     /// Reads Computer Use policy (`computerUse.policy.get`).
     pub async fn computer_use_policy_get(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("computerUse.policy.get", json!({ "version": 1 }))
+        self.read_domain("computerUse.policy.get", json!({ "version": 1 }))
             .await
     }
 
@@ -1647,13 +1667,12 @@ impl PeerRpcClient {
 
     /// Reads ADR 155 mobile remote access status (`remoteAccess.status`).
     pub async fn remote_access_status(&self) -> Result<Value, LocalCoreError> {
-        self.inner.request("remoteAccess.status", json!({})).await
+        self.read_domain("remoteAccess.status", json!({})).await
     }
 
     /// Lists ADR 155 paired mobile devices (`remoteAccess.listDevices`).
     pub async fn remote_access_list_devices(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("remoteAccess.listDevices", json!({}))
+        self.read_domain("remoteAccess.listDevices", json!({}))
             .await
     }
 
@@ -1714,20 +1733,85 @@ impl PeerRpcClient {
             .await
     }
 
+    pub async fn bot_memory(&self, workspace_id: &str) -> Result<BotMemoryState, LocalCoreError> {
+        let (list, review) = tokio::try_join!(
+            self.project_memory_list(workspace_id),
+            self.inner.request(
+                "memory.candidates.list",
+                json!({"workspaceId":workspace_id})
+            )
+        )?;
+        let invalid = || LocalCoreError::Protocol {
+            message: "Invalid memory response".into(),
+        };
+        let policy = &list["policy"];
+        if list["ok"] != true {
+            return Err(invalid());
+        }
+        let mut state = BotMemoryState {
+            settings_revision: policy["settingsRevision"]
+                .as_str()
+                .ok_or_else(invalid)?
+                .into(),
+            profile_revision: policy["profileRevision"]
+                .as_str()
+                .ok_or_else(invalid)?
+                .into(),
+            global_memory_enabled: policy["globalEnabled"].as_bool().ok_or_else(invalid)?,
+            project_memory_enabled: policy["projectEnabled"].as_bool().ok_or_else(invalid)?,
+            ..Default::default()
+        };
+        for item in list["items"].as_array().ok_or_else(invalid)? {
+            state.items.push(BotMemoryEntry {
+                id: item["id"].as_str().ok_or_else(invalid)?.into(),
+                title: if item["scope"] == "global" {
+                    "全局记忆"
+                } else {
+                    "项目记忆"
+                }
+                .into(),
+                excerpt: item["text"].as_str().ok_or_else(invalid)?.into(),
+                updated_at: item["updatedAt"].as_str().unwrap_or_default().into(),
+                pinned: item["pinned"].as_bool().unwrap_or_default(),
+                source_file: if item["pinned"] == true {
+                    "已置顶"
+                } else {
+                    "已保存"
+                }
+                .into(),
+            });
+        }
+        if let Some(rows) = review["candidates"].as_array() {
+            for row in rows {
+                state.candidates.push(BotMemoryCandidate {
+                    candidate_id: row["id"].as_str().ok_or_else(invalid)?.into(),
+                    revision: row["revision"].as_u64().ok_or_else(invalid)?,
+                    topic: "记忆建议".into(),
+                    summary: row["text"].as_str().ok_or_else(invalid)?.into(),
+                    confidence_label: "待确认".into(),
+                });
+            }
+        } else if policy["useMemory"] == true {
+            return Err(invalid());
+        }
+        Ok(state)
+    }
+
     /// Updates Bot global/project memory switches (`project.memory.setSwitches`).
     pub async fn project_memory_set_switches(
         &self,
         workspace_id: &str,
         global_enabled: bool,
         project_enabled: bool,
+        memory: &BotMemoryState,
     ) -> Result<Value, LocalCoreError> {
         self.inner
             .request(
                 "project.memory.setSwitches",
                 json!({
                     "workspaceId": workspace_id,
-                    "globalEnabled": global_enabled,
-                    "projectEnabled": project_enabled,
+                    "patch":{"globalEnabled":global_enabled,"projectEnabled":project_enabled},
+                    "expected":{"settingsRevision":memory.settings_revision,"profileRevision":memory.profile_revision},
                 }),
             )
             .await
@@ -1738,6 +1822,7 @@ impl PeerRpcClient {
         &self,
         workspace_id: &str,
         candidate_id: &str,
+        revision: u64,
         action: &str,
     ) -> Result<Value, LocalCoreError> {
         self.inner
@@ -1745,8 +1830,7 @@ impl PeerRpcClient {
                 "memory.candidates.resolve",
                 json!({
                     "workspaceId": workspace_id,
-                    "candidateId": candidate_id,
-                    "action": action,
+                    "id": candidate_id, "revision":revision, "choice":action,
                 }),
             )
             .await
@@ -2039,14 +2123,83 @@ impl PeerRpcClient {
         self.inner.shutdown(shutdown_if_last).await
     }
 
+    /// Validate the wire envelope before a partial settings projection can erase cached facts.
+    async fn read_domain(&self, method: &str, params: Value) -> Result<Value, LocalCoreError> {
+        let value = self.inner.request(method, params).await.inspect_err(|_| {
+            tracing::warn!(method, path = "$", "Core read unavailable");
+        })?;
+        let (path, valid) = match method {
+            "runtime.instances.list" => (
+                "instances[].manifestId",
+                value["instances"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|row| row["instanceId"] == "peer-builtin")
+                        && rows
+                            .iter()
+                            .all(|r| r["manifestId"].is_string() && r["instanceId"].is_string())
+                }) && value["revision"].is_u64(),
+            ),
+            "runtime.manifests.list" => (
+                "manifests[].transport",
+                value["manifests"].as_array().is_some_and(|rows| {
+                    !rows.is_empty()
+                        && rows
+                            .iter()
+                            .all(|r| r["transport"].is_string() && r["id"].is_string())
+                }),
+            ),
+            "runtime.pool.status" => (
+                "slots[].state",
+                value["slots"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .all(|r| matches!(r["state"].as_str(), Some("busy" | "idle")))
+                }),
+            ),
+            "runtime.instances.probe" => ("probes", value["probes"].is_array()),
+            "model_routing.get" => ("routing.roles", value["routing"]["roles"].is_object()),
+            "classic.usage.stats" => (
+                "totals.totalTokens",
+                value["totals"]["totalTokens"].is_number(),
+            ),
+            "classic.usage.daily" => ("days", value["days"].is_array()),
+            "usage.snapshot" => ("l1", value["l1"].is_object()),
+            "sandbox.status" => ("probe", value["probe"].is_object()),
+            "sandbox.hooks.list" => ("layers", value["layers"].is_array()),
+            "vault.rules.list" => ("items", value["items"].is_array()),
+            "vault.global_rules.get" => ("content", value["content"].is_string()),
+            "computerUse.policy.get" => ("policy.enabled", value["policy"]["enabled"].is_boolean()),
+            "remoteAccess.status" => ("enabled", value["enabled"].is_boolean()),
+            "remoteAccess.listDevices" => ("devices", value["devices"].is_array()),
+            "classic.llm.providers.groups"
+            | "classic.llm.providers.list"
+            | "classic.llm.catalog" => (
+                "$",
+                value.is_array()
+                    || value["items"].is_array()
+                    || value["models"].is_array()
+                    || value["providers"].is_array(),
+            ),
+            _ => ("$", value.is_object()),
+        };
+        if !valid {
+            tracing::warn!(method, path, "invalid Core response");
+            return Err(LocalCoreError::Protocol {
+                message: format!("invalid {method} response at {path}"),
+            });
+        }
+        Ok(value)
+    }
+
     async fn call_typed<T: DeserializeOwned>(
         &self,
         method: &str,
         params: Value,
     ) -> Result<T, LocalCoreError> {
         let value = self.inner.request(method, params).await?;
-        serde_json::from_value(value).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed decoding '{method}' response: {err}"),
+        serde_path_to_error::deserialize(value).map_err(|err| {
+            tracing::warn!(method, path = %err.path(), "invalid Core response");
+            LocalCoreError::Protocol {
+                message: format!("failed decoding '{method}' at {}", err.path()),
+            }
         })
     }
 }

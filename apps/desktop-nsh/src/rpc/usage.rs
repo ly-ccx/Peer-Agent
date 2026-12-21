@@ -267,13 +267,16 @@ pub fn merge_usage_snapshot(
                 });
             }
         }
-        if !attr_rows.is_empty() {
+        if st["byModel"].is_array() {
             target.attribution = attr_rows;
         }
     }
 
     if let Some(snap) = snapshot_val {
         // Real `usage.snapshot` exposes top-level `quotaChannels` (fallback legacy `l2.channels`).
+        if snap["schemaVersion"].is_number() {
+            target.channels.clear();
+        }
         let quota_arr = snap
             .get("quotaChannels")
             .and_then(Value::as_array)
@@ -283,9 +286,7 @@ pub fn merge_usage_snapshot(
                     .and_then(|l2| l2.get("channels"))
                     .and_then(Value::as_array)
             });
-        if let Some(arr) = quota_arr
-            && !arr.is_empty()
-        {
+        if let Some(arr) = quota_arr {
             let mut parsed = Vec::new();
             for ch in arr {
                 let id = ch

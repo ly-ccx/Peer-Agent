@@ -458,11 +458,20 @@ pub enum AppCommand {
     SetAutomationsOpen(bool),
     SetCapabilitiesOpen(bool),
     HydrateWave4Domains,
+    RefreshSettingsIfStale,
     SaveFullSettings(FullSettingsState),
     SetLocale(String),
     SetDefaultRuntimeInstance(String),
     InstallManagedRuntime {
         manifest_id: String,
+    },
+    SaveRuntime {
+        revision: u64,
+        instance: serde_json::Value,
+    },
+    DeleteRuntime {
+        revision: u64,
+        id: String,
     },
     ReleaseIdleRuntimePool,
     SaveProvider(LlmProviderRecord),
@@ -531,6 +540,7 @@ pub enum AppCommand {
         custom_avatar_data_url: Option<Option<String>>,
         runtime_binding: Option<RuntimeBinding>,
     },
+    LoadBotMemory(String),
     SetBotMemorySwitches {
         workspace_id: String,
         global_enabled: bool,
@@ -601,6 +611,7 @@ pub struct RuntimeBridge {
     started: AtomicBool,
     shutdown_done: AtomicBool,
     embedded_capture: AtomicBool,
+    pub(crate) settings_loaded: Mutex<Option<std::time::Instant>>,
 }
 
 static BRIDGE: OnceLock<Arc<RuntimeBridge>> = OnceLock::new();
@@ -624,6 +635,7 @@ impl RuntimeBridge {
             started: AtomicBool::new(false),
             shutdown_done: AtomicBool::new(false),
             embedded_capture: AtomicBool::new(false),
+            settings_loaded: Mutex::new(None),
         })
     }
 

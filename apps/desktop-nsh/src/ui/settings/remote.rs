@@ -44,6 +44,35 @@ pub fn remote_settings_view(
     callbacks: RemoteAccessCallbacks,
 ) -> View {
     let p = theme.get().palette();
+    if remote.unavailable {
+        let dispatch = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
+        return settings_section_card(
+            theme,
+            if zh {
+                "远程访问暂不可用"
+            } else {
+                "Remote access unavailable"
+            },
+            Some(
+                if zh {
+                    "请确认本地后台服务正在运行，然后重试。"
+                } else {
+                    "Check that the local service is running and try again."
+                }
+                .into(),
+            ),
+        )
+        .child(secondary_button(
+            theme,
+            if zh { "重试" } else { "Retry" },
+            None,
+            move || {
+                if let Some(send) = &dispatch {
+                    (send.0)(crate::state::AppCommand::HydrateWave4Domains);
+                }
+            },
+        ));
+    }
     let enabled_sig = signal(remote.enabled);
     let lan_sig = signal(remote.lan_discovery_enabled);
     let relay_sig = signal(remote.relay_enabled);
@@ -117,10 +146,19 @@ pub fn remote_settings_view(
                                         .text_color(p.graphite_soft),
                                     )
                                     .child(
-                                        text(pair.fingerprint_6digit.clone())
-                                            .text_size(px(FONT_SIZE_DISPLAY))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.graphite_base),
+                                        text(if pair.fingerprint_6digit.is_empty() {
+                                            if zh {
+                                                "等待扫码"
+                                            } else {
+                                                "Waiting for scan"
+                                            }
+                                            .to_owned()
+                                        } else {
+                                            pair.fingerprint_6digit.clone()
+                                        })
+                                        .text_size(px(FONT_SIZE_DISPLAY))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.graphite_base),
                                     ),
                             )
                             .child(
