@@ -475,9 +475,11 @@ pub async fn handle_wave4_worker_command(
                 fail("操作未确认，请刷新后重试 / Change unconfirmed. Refresh and retry.")
             }
             let saved = async {
-                let appearance = rpc
+                let mut appearance = rpc
                     .appearance_patch(next.appearance_mode, Some(next.glass_opacity))
                     .await?;
+                appearance["bodyFontSize"] = json!(next.body_font_size.clamp(12, 20));
+                appearance["codeFontSize"] = json!(next.code_font_size.clamp(11, 18));
                 rpc.update_settings_patch(json!({
                     "locale": next.locale,
                     "appearance": appearance,

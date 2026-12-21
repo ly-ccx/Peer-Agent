@@ -361,7 +361,10 @@ fn tray_state_preview_item(
     active: bool,
 ) -> View {
     let cur_theme = theme.get();
-    let p = cur_theme.palette();
+    let p = crate::ui::surface_effects::panel_palette(
+        cur_theme,
+        crate::ui::surface_effects::Panel::Tray,
+    );
     let tinted = cur_theme.tint_tray_template_svg(raw_svg);
 
     view()
@@ -408,7 +411,10 @@ fn tray_bot_row(
     on_action: Rc<dyn Fn(TrayAction)>,
 ) -> View {
     let cur_theme = theme.get();
-    let p = cur_theme.palette();
+    let p = crate::ui::surface_effects::panel_palette(
+        cur_theme,
+        crate::ui::surface_effects::Panel::Tray,
+    );
     let ws_id = bot.workspace_id.clone();
     let matter_id = bot.active_matter_id.clone();
     let tone = if is_needs_you {
@@ -493,7 +499,10 @@ pub fn tray_popover_card(
     on_action: Rc<dyn Fn(TrayAction)>,
 ) -> View {
     let cur_theme = theme.get();
-    let p = cur_theme.palette();
+    let p = crate::ui::surface_effects::panel_palette(
+        cur_theme,
+        crate::ui::surface_effects::Panel::Tray,
+    );
     let zh = snap.is_zh();
 
     let open_main_cb = Rc::clone(&on_action);

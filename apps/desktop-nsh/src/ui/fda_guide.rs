@@ -75,7 +75,11 @@ pub fn fda_drag_guide_card(
     compact_popup: bool,
     on_action: impl Fn(FdaGuideAction) + Clone + 'static,
 ) -> View {
-    let p = theme.palette();
+    let p = if compact_popup {
+        crate::ui::surface_effects::panel_palette(theme, crate::ui::surface_effects::Panel::Tray)
+    } else {
+        theme.palette()
+    };
     let fda_tone = permission_tone(snap.fda_state);
     let app_name = if snap.drag_target.display_name.trim().is_empty() {
         "Peer Agent"
@@ -432,7 +436,7 @@ pub fn fda_drag_guide_card(
             if compact_popup
                 && crate::ui::surface_effects::backdrop(true) != nsh_core::desktop::Backdrop::None
             {
-                p.paper_raised.opacity(0.96)
+                crate::ui::surface_effects::popup_veil(theme)
             } else {
                 p.paper_raised
             },

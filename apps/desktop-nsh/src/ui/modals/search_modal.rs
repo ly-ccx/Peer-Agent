@@ -313,7 +313,10 @@ pub fn global_search_modal_overlay(
     let query_sig = signal(String::new());
     let active_idx = signal(0usize);
 
-    let p = theme.get().palette();
+    let p = crate::ui::surface_effects::panel_palette(
+        theme.get(),
+        crate::ui::surface_effects::Panel::Search,
+    );
     let zh = Locale::from_code(&snapshot.with_untracked(|s| s.locale.clone())).is_zh();
     let close_bg = Rc::clone(&on_close);
     let close_x = Rc::clone(&on_close);
@@ -418,7 +421,10 @@ pub fn global_search_modal_overlay(
                 .max_h(px(390.0))
                 .w_full()
                 .child(dynamic(move || {
-                    let pal = theme.get().palette();
+                    let pal = crate::ui::surface_effects::panel_palette(
+                        theme.get(),
+                        crate::ui::surface_effects::Panel::Search,
+                    );
                     let snap = snapshot.get();
                     let loc = Locale::from_code(&snap.locale);
                     let is_zh = loc.is_zh();

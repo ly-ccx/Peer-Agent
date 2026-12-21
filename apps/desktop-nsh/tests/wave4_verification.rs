@@ -272,7 +272,8 @@ fn guarded_navigation_intercepts_unsaved_edits_for_stay_discard_and_save() {
             on_open_archive: Rc::new(|| {}),
             on_set_theme: Rc::new(|_| {}),
             on_set_locale: Rc::new(|_| {}),
-            on_save_settings: Rc::new(move |_next: FullSettingsState| {
+            on_save_settings: Rc::new(move |next: FullSettingsState| {
+                snap.update(|s| s.settings_state = next);
                 c_save.fetch_add(1, Ordering::SeqCst);
             }),
             on_set_default_runtime: Rc::new(|_| {}),
@@ -365,12 +366,27 @@ fn guarded_navigation_intercepts_unsaved_edits_for_stay_discard_and_save() {
     app.press("外观").unwrap();
     app.wait_for("glass 76").unwrap();
     app.press("玻璃通透度 +").unwrap();
-    app.wait_for("glass 81").unwrap();
+    app.wait_for("glass 77").unwrap();
+    assert_eq!(
+        saved_count.load(Ordering::SeqCst),
+        1,
+        "one fine step saves once"
+    );
     app.press("重置通透度").unwrap();
     app.wait_for("glass 72").unwrap();
+    assert_eq!(saved_count.load(Ordering::SeqCst), 2, "reset saves once");
     app.press("执行引擎").unwrap();
+    app.wait_for("释放空闲进程")
+        .expect("no draft guard for auto-saved sliders");
+    app.press("外观").unwrap();
+    app.wait_for("glass 72").unwrap();
+    // A separate draft must still be guarded and discard must preserve the saved slider.
+    app.press("分栏对比").unwrap();
+    app.press("执行引擎").unwrap();
+    app.wait_for("有尚未保存的修改").unwrap();
     app.press("放弃修改").unwrap();
-    app.wait_for("glass 76").unwrap();
+    app.wait_for("glass 72").unwrap();
+    assert_eq!(saved_count.load(Ordering::SeqCst), 2);
 
     // 4. Switch back to General (now clean -> zero interception), dirty again, then "保存并离开"
     app.press("通用").expect("return cleanly to General");
@@ -382,8 +398,8 @@ fn guarded_navigation_intercepts_unsaved_edits_for_stay_discard_and_save() {
     app.press("保存并离开").expect("press Save & leave");
     assert_eq!(
         saved_count.load(Ordering::SeqCst),
-        1,
-        "Save & leave must persist settings"
+        3,
+        "Save & leave must persist settings once after both slider saves"
     );
     assert!(
         closed_flag.load(Ordering::SeqCst),

@@ -122,10 +122,26 @@ pub fn settings_center_view(
     let initial_settings = snapshot.with_untracked(|s| s.settings_state.clone());
     let draft = signal(initial_settings);
     let dirty = signal(false);
+    // Do not replace the active thumb on background snapshots or older save replies.
+    let slider_pending = signal(false);
     // Keep live Core hydration out of a dirty preview. Discard restores the latest snapshot.
     effect(move || {
         if !dirty.get() {
             let saved = snapshot.with(|s| s.settings_state.clone());
+            if slider_pending.get_untracked() {
+                let matches = draft.with_untracked(|d| {
+                    (d.glass_opacity, d.body_font_size, d.code_font_size)
+                        == (
+                            saved.glass_opacity,
+                            saved.body_font_size,
+                            saved.code_font_size,
+                        )
+                });
+                if !matches && snapshot.with_untracked(|s| s.command_error.is_none()) {
+                    return;
+                }
+                slider_pending.set(false);
+            }
             glass_opacity.set(saved.glass_opacity);
             if draft.get_untracked() != saved {
                 draft.set(saved);
@@ -320,7 +336,11 @@ pub fn settings_center_view(
                     }))
                     .child(dynamic(move || {
                         let sec = active_section.get();
-                        let snap = snapshot.get();
+                        let snap = if sec == SettingsSection::Appearance {
+                            snapshot.get_untracked()
+                        } else {
+                            snapshot.get()
+                        };
                         let locale = Locale::from_code(&snap.locale);
                         let zh = locale.is_zh();
 
@@ -338,6 +358,8 @@ pub fn settings_center_view(
                             SettingsSection::Appearance => appearance_settings_view(
                                 theme,
                                 glass_opacity,
+                                slider_pending,
+                                snapshot,
                                 zh,
                                 draft,
                                 dirty,
