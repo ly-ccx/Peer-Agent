@@ -28,6 +28,7 @@ nsh-platform-macos = { version = "=0.10.1", default-features = false, features =
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "=0.10.1", default-features = false, features = ["svg", "editor", "highlight", "math", "term", "updater", "webview"] }
+windows-registry = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { version = "=0.10.1", default-features = false, features = ["svg", "editor", "highlight", "math", "term", "updater", "webview"] }

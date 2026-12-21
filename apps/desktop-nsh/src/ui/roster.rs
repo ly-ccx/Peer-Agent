@@ -501,6 +501,11 @@ fn pinned_hero_tile(
         } else {
             p.chrome_canvas.opacity(0.0)
         })
+        .when(
+            bot.is_global()
+                && crate::ui::surface_effects::backdrop(false) != nsh_core::desktop::Backdrop::None,
+            |card| crate::ui::surface_effects::pinned_peer(card, dark, is_selected),
+        )
         .when(!is_selected, |v| v.hover(move |s| s.bg(hover_bg)))
         .on_press_down(move || on_down())
         .on_press(move || on_select(ws_id.clone()))
@@ -583,6 +588,11 @@ fn pinned_grid_tile(
         } else {
             p.chrome_canvas.opacity(0.0)
         })
+        .when(
+            bot.is_global()
+                && crate::ui::surface_effects::backdrop(false) != nsh_core::desktop::Backdrop::None,
+            |card| crate::ui::surface_effects::pinned_peer(card, dark, is_selected),
+        )
         .when(!is_selected, |v| v.hover(move |s| s.bg(hover_bg)))
         .on_press_down(move || on_down())
         .on_press(move || on_select(ws_id.clone()))

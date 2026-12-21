@@ -92,6 +92,14 @@ impl FrostTheme {
         }
     }
 
+    pub fn material_tint(self) -> Hsla {
+        c(if self.is_dark() {
+            0x18181C
+        } else {
+            PAPER_PAPER_BASE_HEX
+        })
+    }
+
     pub fn palette(self) -> FrostPalette {
         match self {
             Self::Paper => FrostPalette::paper(),

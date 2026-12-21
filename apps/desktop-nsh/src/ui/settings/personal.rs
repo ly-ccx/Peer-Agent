@@ -328,6 +328,8 @@ pub fn general_settings_view(
 pub fn appearance_settings_view(
     theme: Signal<FrostTheme>,
     glass_opacity: Signal<u8>,
+    slider_pending: Signal<bool>,
+    snapshot: Signal<crate::state::RuntimeSnapshot>,
     zh: bool,
     draft: Signal<FullSettingsState>,
     dirty: Signal<bool>,
@@ -335,7 +337,7 @@ pub fn appearance_settings_view(
     on_save: Rc<dyn Fn(FullSettingsState)>,
 ) -> View {
     let p = theme.get().palette();
-    let cur = draft.get();
+    let cur = draft.get_untracked();
 
     let mode_sig = signal(match cur.appearance_mode {
         SettingsAppearanceMode::Light => 0usize,
@@ -345,6 +347,26 @@ pub fn appearance_settings_view(
     let glass_sig = signal(i32::from(cur.glass_opacity));
     let body_sig = signal(cur.body_font_size);
     let code_sig = signal(cur.code_font_size);
+    effect(move || {
+        let state = draft.get();
+        glass_sig.set(i32::from(state.glass_opacity));
+        body_sig.set(state.body_font_size);
+        code_sig.set(state.code_font_size);
+    });
+    // Persist only the slider values. Other edits still belong to Save / Discard.
+    let save_sliders: Rc<dyn Fn()> = {
+        let save = on_save.clone();
+        Rc::new(move || {
+            let mut next = snapshot.with_untracked(|s| s.settings_state.clone());
+            draft.with_untracked(|d| {
+                next.glass_opacity = d.glass_opacity;
+                next.body_font_size = d.body_font_size;
+                next.code_font_size = d.code_font_size;
+            });
+            save(next);
+        })
+    };
+    let reset = save_sliders.clone();
     let diff_sig = signal(match cur.diff_style {
         AppearanceDiffStyle::Unified => 0usize,
         AppearanceDiffStyle::Split => 1usize,
@@ -462,26 +484,28 @@ pub fn appearance_settings_view(
                 glass_sig,
                 40,
                 100,
-                5,
+                1,
                 "%",
                 Rc::new(move |val| {
-                    dirty.set(true);
+                    slider_pending.set(true);
                     let val = val.clamp(40, 100) as u8;
                     glass_opacity.set(val);
                     draft.update(|d| d.glass_opacity = val);
                 }),
+                save_sliders.clone(),
             ))
-            .child(secondary_button(
+            .child(view().w_full().items_end().child(secondary_button(
                 theme,
                 if zh { "重置通透度" } else { "Reset translucency" },
                 None,
                 move || {
-                    dirty.set(true);
+                    slider_pending.set(true);
                     glass_sig.set(72);
                     glass_opacity.set(72);
                     draft.update(|d| d.glass_opacity = 72);
+                    reset();
                 },
-            ))
+            )))
             .child(frost_slider(
                 theme,
                 if zh { "正文字号" } else { "Body font size" },
@@ -492,8 +516,9 @@ pub fn appearance_settings_view(
                 "pt",
                 Rc::new(move |val| {
                     draft.update(|d| d.body_font_size = val);
-                    dirty.set(true);
+                    slider_pending.set(true);
                 }),
+                save_sliders.clone(),
             ))
             .child(frost_slider(
                 theme,
@@ -505,8 +530,9 @@ pub fn appearance_settings_view(
                 "pt",
                 Rc::new(move |val| {
                     draft.update(|d| d.code_font_size = val);
-                    dirty.set(true);
+                    slider_pending.set(true);
                 }),
+                save_sliders.clone(),
             )),
         )
         .child(
@@ -943,4 +969,156 @@ pub fn shortcuts_settings_view(
             }
             card
         }))
+}
+
+#[cfg(test)]
+mod slider_tests {
+    use super::*;
+    use nsh_core::{
+        EventKind, EventPayload, NodeId, PointerType, ROOT_ID, Size, TouchEvent, TouchPhase,
+        TouchPoint, geometry::point,
+    };
+    use nsh_testing::Headless;
+
+    #[component]
+    fn AppearanceHarness() -> impl IntoElement {
+        let draft = signal(FullSettingsState::default());
+        let preview = signal(72);
+        let saves = signal(0);
+        view()
+            .w_full()
+            .child(appearance_settings_view(
+                signal(FrostTheme::Paper),
+                preview,
+                signal(false),
+                signal(crate::state::RuntimeSnapshot::default()),
+                true,
+                draft,
+                signal(false),
+                Rc::new(|_| {}),
+                Rc::new(move |saved| {
+                    assert_eq!(saved.glass_opacity, preview.get_untracked());
+                    assert_eq!(saved, draft.get_untracked());
+                    saves.update(|n| *n += 1);
+                }),
+            ))
+            .child(text(move || {
+                use crate::ui::surface_effects::{Platform, SurfaceEffectPolicy};
+                let alpha = SurfaceEffectPolicy {
+                    platform: Platform::Mac((26, 0)),
+                    dark: false,
+                    glass_opacity: preview.get(),
+                    reduce_transparency: false,
+                    deterministic_capture: false,
+                }
+                .alpha();
+                format!("alpha={alpha:.3}")
+            }))
+            .child(text(move || {
+                format!("preview={} saves={}", preview.get(), saves.get())
+            }))
+    }
+
+    fn pointer(app: &mut Headless, label: &str, phase: TouchPhase, x: f32, y: f32) {
+        let nodes = app.screen().layout_nodes();
+        let node = |id: NodeId| nodes.iter().find(|n| n.id == id).unwrap();
+        let thumb = app.screen().id(&format!("label:{label}")).unwrap();
+        let track = node(node(thumb).parent).parent;
+        let bounds = node(track).bounds;
+        assert_eq!(bounds.size, Size::new(px(148.), px(26.)));
+        let location = point(px(x), px(y));
+        thread_local! {static CLOCK: std::cell::Cell<f64> = const { std::cell::Cell::new(0.) };}
+        let payload = EventPayload::Touch(Box::new(TouchEvent {
+            phase,
+            timestamp: CLOCK.with(|t| {
+                t.set(t.get() + 16.);
+                t.get()
+            }),
+            modifiers: Default::default(),
+            activated: None,
+            points: vec![TouchPoint {
+                id: 1,
+                target: track,
+                path: if phase == TouchPhase::Start {
+                    vec![track]
+                } else {
+                    Vec::new()
+                },
+                page: bounds.origin + location,
+                location,
+                changed: true,
+                pointer_type: PointerType::Mouse,
+                pressure: 0.5,
+                tilt_x: 0.,
+                tilt_y: 0.,
+                coalesced: Vec::new(),
+                eraser: false,
+                barrel: false,
+            }],
+        }));
+        app.engine()
+            .control()
+            .dispatch_event(ROOT_ID, EventKind::Touch, payload);
+    }
+
+    #[test]
+    fn appearance_sliders_track_drag_cancel_and_steps() {
+        use TouchPhase::*;
+        let mut config =
+            nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<AppearanceHarness>());
+        config.viewport = Size::new(px(620.), px(960.));
+        config.environment.os = nsh_core::platform::Os::Linux;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("text:preview=72 saves=0").unwrap();
+        for (label, values) in [
+            ("玻璃通透度", ["40%", "70%", "100%"]),
+            ("正文字号", ["12pt", "15pt", "18pt"]),
+            ("代码字号", ["11pt", "14pt", "16pt"]),
+        ] {
+            for (x, expected) in [0., 74., 148.].into_iter().zip(values) {
+                pointer(&mut app, label, Start, x, 13.);
+                pointer(&mut app, label, End, x, 13.);
+                app.wait_for(&format!("text:{expected}")).unwrap();
+            }
+        }
+        app.wait_for("text:preview=100 saves=9").unwrap();
+        app.wait_for("text:alpha=0.000").unwrap();
+        pointer(&mut app, "玻璃通透度", Start, 0., 13.);
+        app.wait_for("text:preview=40 saves=9").unwrap();
+        app.wait_for("text:alpha=0.850").unwrap();
+        pointer(&mut app, "玻璃通透度", Move, 74., 45.);
+        app.wait_for("text:preview=70 saves=9").unwrap();
+        app.wait_for("text:alpha=0.213").unwrap();
+        pointer(&mut app, "玻璃通透度", Move, 170., 45.);
+        app.wait_for("text:preview=100 saves=9").unwrap();
+        app.wait_for("text:alpha=0.000").unwrap();
+        pointer(&mut app, "玻璃通透度", Cancel, 170., 45.);
+        app.wait_for("text:preview=100 saves=10").unwrap();
+        app.press("label:玻璃通透度 -").unwrap();
+        app.wait_for("text:preview=99 saves=11").unwrap();
+        app.press("label:玻璃通透度 +").unwrap();
+        app.wait_for("text:preview=100 saves=12").unwrap();
+        app.drag_and_hold(
+            "label:玻璃通透度",
+            point(px(-74.), px(30.)),
+            Default::default(),
+        )
+        .unwrap();
+        app.wait_for("text:preview=70 saves=12").unwrap();
+        app.drop_held().unwrap();
+        app.wait_for("text:preview=70 saves=13").unwrap();
+        for _ in 0..6 {
+            app.press_key("tab").unwrap();
+        }
+        for (key, expected, count) in [
+            ("home", 40, 14),
+            ("right", 41, 15),
+            ("end", 100, 16),
+            ("left", 99, 17),
+        ] {
+            app.press_key(key).unwrap();
+            app.wait_for(&format!("text:preview={expected} saves={count}"))
+                .unwrap();
+        }
+    }
 }
