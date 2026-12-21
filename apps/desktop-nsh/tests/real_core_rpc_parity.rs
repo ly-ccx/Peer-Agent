@@ -275,6 +275,65 @@ fn seed_realistic_v010_legacy_home(data_home: &Path) {
     .expect("write settings.json");
 }
 
+fn seed_global_history(tmp: &TempDir) {
+    use peer_store::matter::{MatterStore, v10::cutover::OfflineIsolation};
+    let home = tmp.path().canonicalize().unwrap();
+    let global = peer_project_agent::NativeProjectHost::new(&home, "test", None)
+        .unwrap()
+        .ensure_global_bot()
+        .unwrap();
+    let id = global.profile.agent_conversation_id.unwrap();
+    // Keep the generated registration but stage a pre-cutover database in this fresh TempDir.
+    fs::rename(
+        home.join("project-runtime/matters.sqlite"),
+        home.join("empty-v10.sqlite"),
+    )
+    .unwrap();
+    peer_store::ConversationStore::new(&home)
+        .create_project_conversation(
+            &peer_store::NewProjectConversation {
+                id: Some(&id),
+                title: "Peer",
+                workspace_id: &global.workspace_id,
+                workspace_path: home.join("global-workspace").to_str(),
+                role: "project_agent",
+                parent_conversation_id: None,
+                mode: "project_agent",
+                created_at: "2026-12-20T08:59:00.000Z",
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let legacy_history = format!(
+        "{}\n{}\n{}\n",
+        json!({
+            "id": "hist-u-1",
+            "role": "user",
+            "kind": "user_input",
+            "content": "请检查真实模型提供商与思考力度配置",
+            "createdAt": "2026-12-20T09:00:00.000Z"
+        }),
+        json!({
+            "id": "hist-a-1",
+            "role": "assistant",
+            "kind": "agent_reply",
+            "content": "已完成核查：5 个渠道与 9 个模型全部正常解析，零 UUID 泄露。",
+            "createdAt": "2026-12-20T09:00:12.000Z"
+        }),
+        json!({"id":"hist-failure","role":"assistant","kind":"system_card","card":"agent_unavailable","content":"","cards":[{"kind":"agent_unavailable","errorCode":"agent_unavailable"}],"createdAt":"2026-12-20T09:00:13.000Z"})
+    );
+
+    fs::write(
+        home.join("conversations").join(format!("{id}.jsonl")),
+        legacy_history,
+    )
+    .unwrap();
+    MatterStore::new(&home).create_legacy_fixture().unwrap();
+    let guard = OfflineIsolation::acquire(&home, true, true, true).unwrap();
+    peer_project_agent::vnext::offline::migrate(&guard).unwrap();
+}
+
 fn desktop_config(root: nsh_core::element::Root) -> nsh_engine::EngineConfig {
     let mut config = nsh_engine::EngineConfig::new(root);
     config.environment.os = Os::MacOs;
@@ -309,6 +368,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     let tmp = TempDir::new().expect("isolated PEER_AGENT_HOME");
     let data_home = tmp.path();
     seed_realistic_v010_legacy_home(data_home);
+    seed_global_history(&tmp);
 
     let cfg = LocalCoreClientConfig::new(data_home)
         .with_transport(TransportMode::Stdio)
@@ -454,11 +514,6 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         .await
         .expect("restore gpt-5.4 binding");
 
-    // Seed real historical conversation JSONL for `ws_id` so `project.bot.readConversation` returns real history!
-    let conv_file = data_home
-        .join("conversations")
-        .join(format!("bot_{ws_id}.jsonl"));
-    // Also read bot profile to discover its exact `agentConversationId` and seed that conversation file.
     let bootstrap_snap = rpc.bootstrap().await.expect("bootstrap real peer-native");
     let bot_item = bootstrap_snap
         .bots
@@ -466,28 +521,51 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         .find(|b| b.workspace_id == ws_id)
         .expect("created bot present in bootstrap");
     let conv_id = bot_item.effective_conversation_id();
-    let _ = conv_file; // suppress unused
-    let conv_dir = data_home.join("conversations");
-    let _ = fs::create_dir_all(&conv_dir);
-    let real_conv_path = conv_dir.join(format!("{conv_id}.jsonl"));
-    let legacy_history = format!(
-        "{}\n{}\n",
-        json!({
-            "id": "hist-u-1",
-            "role": "user",
-            "kind": "user_input",
-            "content": "请检查真实模型提供商与思考力度配置",
-            "createdAt": "2026-12-20T09:00:00.000Z"
-        }),
-        json!({
-            "id": "hist-a-1",
-            "role": "assistant",
-            "kind": "agent_reply",
-            "content": "已完成核查：5 个渠道与 9 个模型全部正常解析，零 UUID 泄露。",
-            "createdAt": "2026-12-20T09:00:12.000Z"
+    let global = bootstrap_snap.bots.iter().find(|b| b.is_global()).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(
+        &fs::read(data_home.join("projects/global-bot-bootstrap.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(global.workspace_id, record["workspaceId"]);
+    let page = rpc
+        .read_conversation(&ReadConversationRequest {
+            workspace_id: global.workspace_id.clone(),
+            conversation_id: None,
+            before: None,
+            limit: Some(50),
+            view: Some("interactions".into()),
+            include_quiet_feed: Some(true),
+            source_version: None,
+            delta_cursor: None,
         })
+        .await
+        .unwrap();
+    assert!(page.ok);
+    assert_eq!(
+        page.logical_conversation_id.as_deref(),
+        Some(global.logical_conversation_id.as_str())
     );
-    let _ = fs::write(&real_conv_path, legacy_history);
+    assert!(
+        page.messages
+            .iter()
+            .any(|m| m.role == ConversationRole::Assistant && m.content.contains("已完成核查"))
+    );
+    assert_eq!(global.preview, "Agent unavailable");
+    assert_eq!(
+        peer_desktop_nsh::ui::roster::bot_preview(
+            global,
+            UiStrings::for_locale(Locale::from_code("zh-CN"))
+        ),
+        "助手暂不可用"
+    );
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(global.last_active_at.as_deref().unwrap()).is_ok()
+    );
+    assert!(
+        page.messages
+            .iter()
+            .any(|m| m.content.contains("请检查真实"))
+    );
 
     // Hydrate production `RuntimeBridge` using REAL `rpc.bootstrap()`, `rpc.load_runtime_catalog()`,
     // and `hydrate_wave4_domains_rpc`!

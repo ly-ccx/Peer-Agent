@@ -505,6 +505,10 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
             },
         ]
     } else if is_wave6 {
+        // Live captures exercise the same identity-based default as cold launch.
+        let selection = env::var_os("PEER_NSH_PRESERVE_LIVE_DATA")
+            .is_none()
+            .then_some(0);
         vec![
             ShotSpec {
                 key: "shellPaper",
@@ -512,7 +516,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 mode: ShellViewMode::Main,
                 theme: FrostTheme::Paper,
                 select_group: None,
-                select_bot_idx: Some(0),
+                select_bot_idx: selection,
                 popover: CapturePopoverMode::None,
                 right_route: None,
                 settings_section: None,
@@ -524,7 +528,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 mode: ShellViewMode::Main,
                 theme: FrostTheme::Obsidian,
                 select_group: None,
-                select_bot_idx: Some(0),
+                select_bot_idx: selection,
                 popover: CapturePopoverMode::None,
                 right_route: None,
                 settings_section: None,
@@ -536,7 +540,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 mode: ShellViewMode::SettingsCenter,
                 theme: FrostTheme::Paper,
                 select_group: None,
-                select_bot_idx: Some(0),
+                select_bot_idx: selection,
                 popover: CapturePopoverMode::None,
                 right_route: None,
                 settings_section: Some(SettingsSection::Updates),
@@ -548,7 +552,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 mode: ShellViewMode::SettingsCenter,
                 theme: FrostTheme::Obsidian,
                 select_group: None,
-                select_bot_idx: Some(0),
+                select_bot_idx: selection,
                 popover: CapturePopoverMode::None,
                 right_route: None,
                 settings_section: Some(SettingsSection::Updates),
