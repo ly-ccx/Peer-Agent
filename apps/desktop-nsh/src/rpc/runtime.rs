@@ -389,6 +389,37 @@ pub struct InputPredictionCandidate {
     pub draft_version: i64,
 }
 
+/// RuntimeInstanceConfig carries a manifest reference. Match FrozenRuntimeInstance::kind.
+pub(super) fn instance_kind<'a>(item: &'a Value, manifests: Option<&Value>) -> Option<&'a str> {
+    if let Some(kind) = item
+        .get("kind")
+        .or_else(|| item.get("runtimeKind"))
+        .and_then(Value::as_str)
+    {
+        return Some(kind);
+    }
+    let id = item["manifestId"].as_str()?;
+    let transport = manifests
+        .and_then(|root| root.as_array().or_else(|| root["manifests"].as_array()))
+        .and_then(|rows| rows.iter().find(|row| row["id"] == id))
+        .and_then(|row| row["transport"].as_str());
+    match transport {
+        Some("peer_native") => Some("peer"),
+        Some("codex_app_server") => Some("codex"),
+        Some("claude_stream_json") => Some("claude_code"),
+        Some("acp_stdio") => Some("acp"),
+        _ if item["instanceId"] == "peer-builtin" => Some("peer"),
+        _ => {
+            tracing::warn!(
+                method = "runtime.instances.list",
+                path = "instances[].manifestId",
+                "unresolved runtime manifest"
+            );
+            None
+        }
+    }
+}
+
 /// Decodes `runtime.list` + `runtime.instances.list` + per-kind `runtime.probe`
 /// responses into a purely dynamic [`RuntimeCatalogState`] (zero hardcoded models/efforts).
 pub fn decode_runtime_catalog(
@@ -446,11 +477,7 @@ pub fn decode_runtime_catalog_with_llm(
             }
         }
         for item in all_entries {
-            let Some(kind) = item
-                .get("kind")
-                .or_else(|| item.get("runtimeKind"))
-                .and_then(Value::as_str)
-            else {
+            let Some(kind) = crate::rpc::runtime::instance_kind(item, manifests_val) else {
                 continue;
             };
             let raw_instance_id = item
@@ -1028,7 +1055,7 @@ pub fn decode_runtime_catalog_with_llm(
 
         if let Some(target) = engines.iter_mut().find(|e| {
             instance_id.is_some_and(|iid| e.instance_id.as_deref() == Some(iid) || e.id == iid)
-                || (!kind.is_empty() && e.kind.eq_ignore_ascii_case(kind))
+                || (instance_id.is_none() && !kind.is_empty() && e.kind.eq_ignore_ascii_case(kind))
         }) {
             target.admitted = admitted || !probe_models.is_empty();
             if !probe_models.is_empty() {

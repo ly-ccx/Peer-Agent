@@ -19,6 +19,8 @@ peer-core-rpc = { path = "../../crates/peer-core-rpc" }
 reqwest = { version = "=0.12.24", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tracing = "0.1"
+serde_path_to_error = "0.1"
 tempfile = "3.23.0"
 tokio = { version = "=1.48.0", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 

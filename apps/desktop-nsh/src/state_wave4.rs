@@ -78,6 +78,21 @@ pub async fn refresh_providers_and_catalog(rpc: &PeerRpcClient, bridge: &Runtime
     });
 }
 
+fn apply_directory(s: &mut RuntimeSnapshot, dir: RuntimeDirectoryState, partial: bool) {
+    s.runtime_directory = dir;
+    s.runtime_directory.load_failed = partial;
+    if let Some(peer) = s
+        .runtime_directory
+        .entries
+        .iter_mut()
+        .find(|e| e.is_builtin)
+        && let Some(engine) = s.runtime_catalog.engines.iter().find(|e| e.kind == "peer")
+    {
+        peer.models = engine.models.iter().map(|m| m.label.clone()).collect();
+        peer.efforts = engine.supported_efforts.clone();
+    }
+}
+
 /// Hydrates all Settings, Providers, Runtimes, Model Routing, Usage/Quotas, Security/Vault/Sandbox,
 /// Remote Access, Routines, and Skills/MCP domains directly from real `peer-native` RPCs.
 ///
@@ -137,6 +152,18 @@ pub async fn hydrate_wave4_domains_rpc(rpc: &PeerRpcClient, bridge: &RuntimeBrid
         rpc.mcp_list_capabilities(),
     );
 
+    let incomplete = (providers_groups_res.is_err() && providers_list_res.is_err())
+        || llm_catalog_res.is_err()
+        || settings_raw_res.is_err()
+        || global_rules_res.is_err()
+        || routing_res.is_err()
+        || usage_snap.is_err()
+        || usage_daily.is_err()
+        || usage_stats.is_err()
+        || sandbox_res.is_err()
+        || sandbox_hooks_res.is_err()
+        || vault_rules_res.is_err()
+        || computer_use_res.is_err();
     let raw_providers = providers_groups_res
         .ok()
         .or_else(|| providers_list_res.ok());
@@ -172,6 +199,9 @@ pub async fn hydrate_wave4_domains_rpc(rpc: &PeerRpcClient, bridge: &RuntimeBrid
 
     let proposals = rpc.proposal_metadata().await;
     bridge.update_snapshot(|s| {
+        if incomplete && s.command_error.is_none() {
+            s.command_error = Some("部分设置未能加载，请重新打开设置重试".into());
+        }
         if let Ok(rows) = proposals {
             s.automations.proposals = crate::rpc::automations::active_proposals(&rows);
         }
@@ -189,6 +219,7 @@ pub async fn hydrate_wave4_domains_rpc(rpc: &PeerRpcClient, bridge: &RuntimeBrid
         if !initial_catalog.engines.is_empty() {
             s.runtime_catalog = initial_catalog;
         }
+        s.runtime_directory.load_failed = true;
         if rt_instances_val.is_some() {
             let dir = decode_runtime_directory(
                 rt_instances_val.as_ref(),
@@ -196,8 +227,8 @@ pub async fn hydrate_wave4_domains_rpc(rpc: &PeerRpcClient, bridge: &RuntimeBrid
                 None,
                 rt_pool_val.as_ref(),
             );
-            if !dir.entries.is_empty() {
-                s.runtime_directory = dir;
+            if dir.entries.iter().any(|e| e.is_builtin) {
+                apply_directory(s, dir, rt_pool_val.is_none() || rt_manifests_val.is_none());
             }
         }
         if let Ok(val) = routing_res {
@@ -226,11 +257,28 @@ pub async fn hydrate_wave4_domains_rpc(rpc: &PeerRpcClient, bridge: &RuntimeBrid
                 s.usage_state.currency_catalog.display_currency = currency.into();
             }
         }
-        if remote_st.is_ok() || remote_dev.is_ok() {
-            let decoded =
-                decode_remote_access_state(remote_st.ok().as_ref(), remote_dev.ok().as_ref());
-            if !decoded.host_id.is_empty() || decoded.enabled || !decoded.devices.is_empty() {
-                s.remote_access = decoded;
+        match (&remote_st, &remote_dev) {
+            (Ok(status), Ok(devices)) => {
+                let previous = s.remote_access.active_pairing.take();
+                s.remote_access = decode_remote_access_state(Some(status), Some(devices));
+                if s.remote_access.enabled
+                    && let Some(mut session) = previous
+                {
+                    session.fingerprint_6digit = status["pendingConfirmations"]
+                        .as_array()
+                        .and_then(|rows| rows.iter().find(|r| r["pairingId"] == session.pairing_id))
+                        .and_then(|r| r["fingerprint"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    s.remote_access.active_pairing = Some(session);
+                }
+            }
+            _ => {
+                s.remote_access.unavailable = true;
+                tracing::warn!(
+                    method = "remoteAccess.status/listDevices",
+                    "remote service unavailable"
+                );
             }
         }
         if let Ok(val) = routines_res {
@@ -256,7 +304,12 @@ pub async fn hydrate_wave4_domains_rpc(rpc: &PeerRpcClient, bridge: &RuntimeBrid
     });
 
     // Phase 2: probe external CLIs ONCE and enrich both `runtime_directory` and `runtime_catalog`.
-    if let Ok(probes_val) = rpc.runtime_instances_probe_all().await {
+    if let Ok(probes_val) = rpc.runtime_instances_probe_all().await
+        && probes_val["revision"].as_u64()
+            == rt_instances_val
+                .as_ref()
+                .and_then(|v| v["revision"].as_u64())
+    {
         let enriched_catalog = decode_runtime_catalog_with_llm(
             None,
             rt_instances_val.as_ref(),
@@ -278,11 +331,138 @@ pub async fn hydrate_wave4_domains_rpc(rpc: &PeerRpcClient, bridge: &RuntimeBrid
                 s.runtime_catalog = enriched_catalog;
             }
             if let Some(dir) = enriched_dir
-                && !dir.entries.is_empty()
+                && dir.entries.iter().any(|e| e.is_builtin)
             {
-                s.runtime_directory = dir;
+                apply_directory(s, dir, rt_pool_val.is_none() || rt_manifests_val.is_none());
             }
         });
+    } else {
+        tracing::warn!(
+            method = "runtime.instances.probe",
+            "runtime health check unavailable"
+        );
+        bridge.update_snapshot(|s| s.runtime_directory.load_failed = true);
+    }
+    if let Ok(mut loaded) = bridge.settings_loaded.lock() {
+        *loaded = (!incomplete).then(std::time::Instant::now);
+    }
+}
+
+/// Core shallow-merges the top level. Preserve unknown nested fields and submit only changed keys.
+async fn save_preferences(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    next: &FullSettingsState,
+) -> Result<(), ()> {
+    let snapshot = bridge.snapshot();
+    let prior = &snapshot.settings_state;
+    let mut patch = json!({});
+    if prior.reply_language != next.reply_language {
+        patch["replyLanguage"] = json!(next.reply_language);
+    }
+    if prior.system_instructions != next.system_instructions {
+        patch["systemInstructions"] = json!(next.system_instructions);
+    }
+    if prior.git_branch_prefix != next.git_branch_prefix
+        || prior.default_worktree_base != next.default_worktree_base
+        || prior.shortcuts != next.shortcuts
+    {
+        let current = rpc.get_settings_raw().await.map_err(|_| ())?;
+        if prior.git_branch_prefix != next.git_branch_prefix
+            || prior.default_worktree_base != next.default_worktree_base
+        {
+            patch["git"] = current["git"].clone();
+            if !patch["git"].is_null() && !patch["git"].is_object() {
+                return Err(());
+            }
+            patch["git"]["branchPrefix"] = json!(next.git_branch_prefix);
+            patch["git"]["defaultWorktreeBase"] = json!(next.default_worktree_base);
+        }
+        if prior.shortcuts != next.shortcuts {
+            let mut keys = current["shortcuts"].clone();
+            if !keys.is_null() && !keys.is_object() {
+                return Err(());
+            }
+            for key in &next.shortcuts {
+                if prior.shortcuts.iter().any(|b| b == key) {
+                    continue;
+                }
+                if key.id == "computer_use_emergency_stop" {
+                    crate::platform::hotkeys::normalize_nsh_accelerator(
+                        &key.accelerator,
+                        cfg!(target_os = "macos"),
+                    )
+                    .map_err(|_| ())?;
+                    patch["emergencyStopHotkey"] = json!(key.accelerator);
+                } else {
+                    keys[&key.id] = json!(key.accelerator);
+                }
+            }
+            if keys != current["shortcuts"] {
+                patch["shortcuts"] = keys;
+            }
+        }
+    }
+    if patch != json!({}) {
+        let raw = rpc.update_settings_patch(patch).await.map_err(|_| ())?;
+        bridge.update_snapshot(|s| {
+            apply_settings_json(&mut s.settings_state, Some(&raw), None);
+            if let Some(key) = raw["emergencyStopHotkey"].as_str() {
+                s.security_state.emergency_stop_hotkey = key.into();
+            }
+        });
+    }
+    if prior.memory_auto_organize != next.memory_auto_organize
+        || prior.memory_preference_learning != next.memory_preference_learning
+    {
+        let ws = &snapshot
+            .bots
+            .iter()
+            .find(|b| b.is_global())
+            .or_else(|| snapshot.bots.first())
+            .ok_or(())?
+            .workspace_id;
+        let record = rpc.project_memory_list(ws).await.map_err(|_| ())?;
+        let revision = record["policy"]["settingsRevision"].as_str().ok_or(())?;
+        let mut changes = json!({});
+        if prior.memory_auto_organize != next.memory_auto_organize {
+            changes["autoCurate"] = json!(next.memory_auto_organize);
+        }
+        if prior.memory_preference_learning != next.memory_preference_learning {
+            changes["learnPreferences"] = json!(next.memory_preference_learning);
+        }
+        let receipt = rpc
+            .inner()
+            .request(
+                "project.memory.setSwitches",
+                json!({"workspaceId":ws,"patch":changes,"expected":{"settingsRevision":revision}}),
+            )
+            .await
+            .map_err(|_| ())?;
+        if receipt["ok"] != true {
+            return Err(());
+        }
+        let raw = rpc.get_settings_raw().await.map_err(|_| ())?;
+        bridge.update_snapshot(|s| apply_settings_json(&mut s.settings_state, Some(&raw), None));
+    }
+    Ok(())
+}
+
+async fn refresh_memory(rpc: &PeerRpcClient, bridge: &RuntimeBridge, workspace_id: String) {
+    match rpc.bot_memory(&workspace_id).await {
+        Ok(state) => bridge.update_snapshot(|s| {
+            s.bot_memories.insert(workspace_id, state);
+        }),
+        Err(_) => {
+            tracing::warn!(
+                method = "project.memory.list/memory.candidates.list",
+                path = "policy/items/candidates",
+                "memory unavailable"
+            );
+            bridge.update_snapshot(|s| {
+                s.command_error = Some("记忆加载失败，请重新打开设置重试".into())
+            });
+        }
     }
 }
 
@@ -313,6 +493,17 @@ pub async fn handle_wave4_worker_command(
     bridge: &Arc<RuntimeBridge>,
     cmd: AppCommand,
 ) {
+    if matches!(cmd, AppCommand::RefreshSettingsIfStale) {
+        // The Core worker serializes commands. Recheck freshness here after queued reads finish.
+        let fresh = bridge
+            .settings_loaded
+            .lock()
+            .is_ok_and(|last| last.is_some_and(|t| t.elapsed().as_secs() < 30));
+        if !fresh {
+            hydrate_wave4_domains_rpc(rpc, bridge).await;
+        }
+        return;
+    }
     bridge.update_snapshot(|s| s.command_error = None);
     let fail = |msg: &str| bridge.update_snapshot(|s| s.command_error = Some(msg.into()));
     let confirmed = |v: &Value| v["ok"] != false && v["success"] != false;
@@ -321,6 +512,8 @@ pub async fn handle_wave4_worker_command(
         &cmd,
         AppCommand::SetDefaultRuntimeInstance(_)
             | AppCommand::InstallManagedRuntime { .. }
+            | AppCommand::SaveRuntime { .. }
+            | AppCommand::DeleteRuntime { .. }
             | AppCommand::ReleaseIdleRuntimePool
             | AppCommand::UpdateModelRouting { .. }
             | AppCommand::RevokeVaultRule(_)
@@ -505,18 +698,8 @@ pub async fn handle_wave4_worker_command(
                     });
                 }
             }
-            if !next.system_instructions.is_empty()
-                && !rpc
-                    .vault_global_rules_set(
-                        &next.system_instructions,
-                        (!next.global_rules_revision.is_empty())
-                            .then_some(next.global_rules_revision.as_str()),
-                    )
-                    .await
-                    .as_ref()
-                    .is_ok_and(confirmed)
-            {
-                fail("操作未确认，请刷新后重试 / Change unconfirmed. Refresh and retry.")
+            if save_preferences(rpc, bridge, &next).await.is_err() {
+                fail("部分设置未保存，请重新加载后重试");
             }
         }
         AppCommand::SetLocale(locale) => {
@@ -548,6 +731,30 @@ pub async fn handle_wave4_worker_command(
                 .is_ok_and(confirmed)
             {
                 fail("操作未确认，请刷新后重试 / Change unconfirmed. Refresh and retry.")
+            }
+        }
+        AppCommand::SaveRuntime {
+            revision,
+            mut instance,
+        } => {
+            if instance.get("instanceId").is_none() {
+                instance["instanceId"] = json!(next_operation_id("engine"));
+            }
+            if !rpc
+                .runtime_upsert(revision, instance)
+                .await
+                .is_ok_and(|receipt| receipt["revision"].is_u64())
+            {
+                fail("引擎未保存，请检查路径和配置后重试")
+            }
+        }
+        AppCommand::DeleteRuntime { revision, id } => {
+            if !rpc
+                .runtime_delete(revision, &id)
+                .await
+                .is_ok_and(|receipt| receipt["revision"].is_u64())
+            {
+                fail("引擎未删除，请刷新后重试")
             }
         }
         AppCommand::ReleaseIdleRuntimePool => {
@@ -824,56 +1031,36 @@ pub async fn handle_wave4_worker_command(
             }
         }
         AppCommand::UpdateModelRouting { slot_id, binding } => {
-            let clean = binding.sanitized_for_rpc();
-            let model_or_provider = clean.model.clone().unwrap_or_default();
-            let target_obj = if clean.kind.eq_ignore_ascii_case("peer") {
-                json!({
-                    "kind": "peer",
-                    "providerId": model_or_provider,
-                })
+            let runtime_id = if binding.kind == "peer" {
+                "local:peer"
+            } else if let Some(id) = binding.instance_id.as_deref() {
+                id
             } else {
-                let mut map = serde_json::Map::new();
-                map.insert("kind".to_owned(), json!(clean.kind));
-                if let Some(inst) = clean.instance_id.as_deref() {
-                    map.insert("instanceId".to_owned(), json!(inst));
-                }
-                if let Some(m) = clean.model.as_deref() {
-                    map.insert("model".to_owned(), json!(m));
-                }
-                if let Some(e) = clean.effort.as_deref() {
-                    map.insert("effort".to_owned(), json!(e));
-                }
-                Value::Object(map)
+                fail("请选择执行引擎");
+                return;
             };
-            let patch = if slot_id == "primary" {
-                json!({
-                    "tiers": {
-                        "strong": {
-                            "primary": model_or_provider,
-                            "primaryTarget": target_obj,
-                            "fallbacks": [],
-                        }
-                    }
-                })
-            } else if slot_id == "fallback" {
-                json!({
-                    "tiers": {
-                        "strong": {
-                            "fallbacks": [model_or_provider],
-                            "fallbackTargets": [target_obj],
-                        }
-                    }
-                })
+            let model = binding.model.as_deref().unwrap_or_default();
+            let target =
+                json!({"runtimeId":runtime_id,"modelId":model,"reasoningEffort":binding.effort});
+            let patch = if slot_id == "primary" || slot_id == "fallback" {
+                let Ok(current) = rpc.model_routing_get().await else {
+                    fail("无法读取当前分工，请重试");
+                    return;
+                };
+                let mut strong = current
+                    .pointer("/routing/tiers/strong")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if slot_id == "primary" {
+                    strong["primary"] = json!(model);
+                    strong["primaryTarget"] = target;
+                } else {
+                    strong["fallbacks"] = json!([model]);
+                    strong["fallbackTargets"] = json!([target]);
+                }
+                json!({"tiers":{"strong":strong}})
             } else {
-                let mut roles_map = serde_json::Map::new();
-                roles_map.insert(
-                    slot_id,
-                    json!({
-                        "primary": model_or_provider,
-                        "primaryTarget": target_obj,
-                    }),
-                );
-                json!({ "roles": Value::Object(roles_map) })
+                json!({"roles":{(slot_id):{"mode":"fixed","target":target}}})
             };
             if !rpc
                 .model_routing_update(patch)
@@ -982,22 +1169,18 @@ pub async fn handle_wave4_worker_command(
             if let Ok(val) = rpc.remote_access_create_pairing().await
                 && let Some(uri) = val.get("uri").and_then(Value::as_str)
             {
-                let pairing_id = val
-                    .get("pairingId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("pair-core")
-                    .to_owned();
-                let fp = val
-                    .get("fingerprint")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| derive_pairing_fingerprint(uri));
+                let (Some(id), Some(ttl)) = (val["pairingId"].as_str(), val["ttlMs"].as_u64())
+                else {
+                    fail("配对信息不完整，请重试");
+                    return;
+                };
+                let pairing_id = id.to_owned();
                 bridge.update_snapshot(|s| {
                     s.remote_access.active_pairing = Some(RemotePairingSession {
                         pairing_id,
                         uri: uri.to_owned(),
-                        fingerprint_6digit: fp,
-                        expires_in_secs: 300,
+                        fingerprint_6digit: String::new(),
+                        expires_in_secs: ttl / 1000,
                         confirmed: false,
                     });
                 });
@@ -1068,34 +1251,58 @@ pub async fn handle_wave4_worker_command(
                 fail("操作未确认，请刷新后重试 / Change unconfirmed. Refresh and retry.")
             }
         }
+        AppCommand::LoadBotMemory(workspace_id) => refresh_memory(rpc, bridge, workspace_id).await,
         AppCommand::SetBotMemorySwitches {
             workspace_id,
             global_enabled,
             project_enabled,
         } => {
+            let Some(memory) = bridge.snapshot().bot_memories.remove(&workspace_id) else {
+                fail("请先刷新记忆设置");
+                return;
+            };
             if !rpc
-                .project_memory_set_switches(&workspace_id, global_enabled, project_enabled)
+                .project_memory_set_switches(
+                    &workspace_id,
+                    global_enabled,
+                    project_enabled,
+                    &memory,
+                )
                 .await
-                .as_ref()
-                .is_ok_and(confirmed)
+                .is_ok_and(|r| r["ok"] == true)
             {
-                fail("操作未确认，请刷新后重试 / Change unconfirmed. Refresh and retry.")
+                fail("记忆设置未确认，请刷新后重试");
             }
+            refresh_memory(rpc, bridge, workspace_id).await;
         }
         AppCommand::ResolveBotMemoryCandidate {
             workspace_id,
             candidate_id,
             approve,
         } => {
-            let action = if approve { "accept" } else { "dismiss" };
+            let Some(revision) = bridge
+                .snapshot()
+                .bot_memories
+                .get(&workspace_id)
+                .and_then(|m| m.candidates.iter().find(|c| c.candidate_id == candidate_id))
+                .map(|c| c.revision)
+            else {
+                fail("记忆建议已变更，请刷新后重试");
+                return;
+            };
             if !rpc
-                .memory_candidate_resolve(&workspace_id, &candidate_id, action)
+                .memory_candidate_resolve(
+                    &workspace_id,
+                    &candidate_id,
+                    revision,
+                    if approve { "project" } else { "ignore" },
+                )
                 .await
-                .as_ref()
-                .is_ok_and(confirmed)
+                .is_ok_and(|r| r["ok"] == true)
             {
-                fail("操作未确认，请刷新后重试 / Change unconfirmed. Refresh and retry.")
+                fail("记忆建议处理未确认，请刷新后重试");
             }
+            refresh_memory(rpc, bridge, workspace_id).await;
         }
         AppCommand::CreateOnboardingBot {
             display_name,
@@ -1271,6 +1478,9 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
     };
 
     snapshot.runtime_directory = RuntimeDirectoryState {
+        manifests: vec![],
+        configured: vec![],
+        load_failed: false,
         default_instance_id: "local:peer".to_owned(),
         revision: 1,
         active_pool_processes: 2,
@@ -1853,6 +2063,7 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
 
     // ADR 155 default OFF & zero listening!
     snapshot.remote_access = RemoteAccessState {
+        unavailable: false,
         enabled: false,
         listening: false,
         host_id: "peer-mac-studio-01".to_owned(),
@@ -1889,6 +2100,8 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
     snapshot.bot_memories.insert(
         global_ws,
         BotMemoryState {
+            settings_revision: String::new(),
+            profile_revision: String::new(),
             global_memory_enabled: true,
             project_memory_enabled: true,
             items: vec![
@@ -1911,6 +2124,7 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 },
             ],
             candidates: vec![BotMemoryCandidate {
+                revision: 1,
                 candidate_id: "cand-qoder".to_owned(),
                 topic: "skills-market".to_owned(),
                 summary: "保留 Qoder 技能市场标签页并与 SkillHub 共用工作区安装目标选择器。"

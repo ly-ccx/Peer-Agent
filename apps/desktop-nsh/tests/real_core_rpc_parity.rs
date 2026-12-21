@@ -321,6 +321,21 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         .await
         .expect("connect real peer-native core --stdio");
 
+    let clean_list = rpc.runtime_instances_list().await.unwrap();
+    let manifests = rpc.runtime_manifests_list().await.unwrap();
+    assert!(manifests["manifests"].as_array().unwrap().len() >= 12);
+    for (rev, id, manifest, name) in [
+        (0, "codex-work", "codex", "Codex CLI"),
+        (1, "open-work", "opencode", "OpenCode"),
+    ] {
+        let receipt=rpc.runtime_upsert(rev,json!({"instanceId":id,"manifestId":manifest,"displayName":name,"enabled":false,"authMode":"byos"})).await.unwrap();
+        assert_eq!(receipt["revision"], rev + 1);
+    }
+    assert_eq!(clean_list["defaultInstanceId"], "peer-builtin");
+    assert!(rpc.runtime_delete(0, "open-work").await.is_err());
+    let stats = rpc.usage_stats().await.unwrap();
+    fs::create_dir_all(data_home.join("usage")).unwrap();
+    fs::write(data_home.join("usage/requests.jsonl"),format!("{}\n",json!({"at":stats["generatedAt"],"model":"deepseek-chat","providerId":DEEPSEEK_UUID,"inputTokens":12345,"outputTokens":456,"estimatedCostUsd":1.25}))).unwrap();
     // Seed real Bots, cat avatar parts, group chat, and channel budget via real Core RPCs!
     let _ = rpc.ensure_global_bot().await.expect("ensure global bot");
     let created_bot = rpc
@@ -588,6 +603,32 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
 
     let snap: RuntimeSnapshot = bridge.snapshot();
 
+    assert_eq!(
+        snap.runtime_directory.entries[0].instance_id,
+        "peer-builtin"
+    );
+    assert!(
+        snap.runtime_directory
+            .entries
+            .iter()
+            .any(|e| e.instance_id == "codex-work" && e.kind == "codex")
+    );
+    assert!(
+        snap.runtime_directory
+            .entries
+            .iter()
+            .any(|e| e.instance_id == "open-work" && e.kind == "acp")
+    );
+    assert_eq!(snap.usage_state.total_tokens, 12801);
+    assert_eq!(snap.usage_state.total_cost_usd_cents, 125);
+    assert!(!snap.security_state.sandbox_hooks.is_empty());
+    assert!(
+        snap.model_routing
+            .roles
+            .iter()
+            .any(|r| r.role_id == "project_agent")
+    );
+    assert!(snap.remote_access.unavailable);
     // ── HARD ASSERTION 1: Grouped Providers Parity (ZERO duplicate cards, ZERO `0 模型`, ZERO OAuth on api_key) ──
     assert_eq!(
         snap.providers.len(),
@@ -893,8 +934,31 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     .join()
     .expect("Headless Composer parity thread panicked");
 
+    peer_desktop_nsh::state_wave4::handle_wave4_worker_command(
+        &rpc,
+        &bridge,
+        peer_desktop_nsh::state::AppCommand::UpdateModelRouting {
+            slot_id: "session_worker".into(),
+            binding: RuntimeBinding {
+                kind: "peer".into(),
+                model: Some(DEEPSEEK_UUID.into()),
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    assert_eq!(bridge.snapshot().command_error, None);
+    assert_eq!(
+        rpc.runtime_delete(2, "open-work").await.unwrap()["revision"],
+        3
+    );
     let mut saved = bridge.snapshot().settings_state;
     saved.glass_opacity = 91;
+    saved.system_instructions = "以中文回复".into();
+    saved.shortcuts[0].accelerator = "CmdOrCtrl+Shift+U".into();
+    saved.memory_auto_organize = false;
+    saved.memory_preference_learning = false;
+    saved.git_branch_prefix = "test/".into();
     peer_desktop_nsh::state_wave4::handle_wave4_worker_command(
         &rpc,
         &bridge,
@@ -967,6 +1031,15 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     assert_eq!(raw["appearance"]["density"], "compact");
     assert_eq!(raw["emergencyStopHotkey"], "CmdOrCtrl+Shift+K");
     assert_eq!(raw["usageCurrency"], "USD");
+    assert_eq!(raw["shortcuts"]["global_search"], "CmdOrCtrl+Shift+U");
+    assert_eq!(raw["systemInstructions"], "以中文回复");
+    assert_eq!(raw["git"]["branchPrefix"], "test/");
+    assert_eq!(raw["memory"]["autoCurate"], false);
+    assert_eq!(raw["memory"]["learnPreferences"], false);
+    assert_eq!(
+        reopened.vault_global_rules_get().await.unwrap()["content"],
+        ""
+    );
     #[cfg(debug_assertions)]
     {
         assert_eq!(raw["updateChannel"], "stable");
@@ -976,5 +1049,83 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     peer_desktop_nsh::rpc::apply_settings_json(&mut restored, Some(&raw), None);
     assert_eq!(restored.glass_opacity, 91);
     assert_eq!(restored.appearance_mode, SettingsAppearanceMode::Dark);
+    let routing = reopened.model_routing_get().await.unwrap();
+    assert_eq!(
+        routing
+            .pointer("/routing/roles/session_worker/target/modelId")
+            .unwrap(),
+        DEEPSEEK_UUID
+    );
     reopened.shutdown(true).await.unwrap();
+}
+
+#[tokio::test]
+async fn clean_settings_and_drawer_use_real_core_contracts() {
+    let Some(binary) = locate_peer_native_binary() else {
+        eprintln!("peer-native unavailable");
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let cfg = LocalCoreClientConfig::new(tmp.path())
+        .with_transport(TransportMode::Stdio)
+        .with_binary_path(binary)
+        .with_client_info("peer-desktop", env!("CARGO_PKG_VERSION"))
+        .with_heartbeat_interval(None)
+        .with_reverse_host(build_nsh_reverse_host_handler(|_| Ok(()), |_| {}));
+    let rpc = PeerRpcClient::connect(cfg).await.unwrap();
+    let ws = rpc.ensure_global_bot().await.unwrap().workspace_id;
+    let bridge = RuntimeBridge::updater_settings_bridge(rpc.clone());
+    hydrate_wave4_domains_rpc(&rpc, &bridge).await;
+    let snap = bridge.snapshot();
+    assert_eq!(snap.runtime_directory.entries[0].display_name, "Peer Core");
+    assert!(snap.runtime_directory.entries[0].is_builtin);
+    assert!(snap.runtime_directory.manifests.len() >= 11);
+    assert!(!snap.runtime_directory.load_failed);
+    assert!(
+        snap.runtime_catalog
+            .engines
+            .iter()
+            .any(|e| e.kind == "peer")
+    );
+    assert_eq!(snap.model_routing.roles.len(), 8);
+    assert_eq!(snap.usage_state.total_tokens, 0);
+    assert!(!snap.security_state.computer_use_enabled);
+    assert!(snap.remote_access.unavailable);
+    assert_eq!(
+        rpc.runtime_pool_release_all().await.unwrap()["releasedCount"],
+        0
+    );
+    for method in [
+        "settings.get",
+        "classic.llm.providers.groups",
+        "classic.llm.providers.list",
+        "classic.llm.catalog",
+        "model_routing.get",
+        "usage.snapshot",
+        "classic.usage.stats",
+        "sandbox.status",
+        "sandbox.hooks.list",
+        "vault.rules.list",
+        "vault.global_rules.get",
+        "classic.skills.list",
+        "classic.mcp.listInstalled",
+        "classic.mcp.listCapabilities",
+        "routine.list",
+        "routine.runtime_state",
+    ] {
+        rpc.inner()
+            .request(method, json!({}))
+            .await
+            .unwrap_or_else(|_| panic!("{method} failed"));
+    }
+    assert!(rpc.usage_daily("1m").await.unwrap()["days"].is_array());
+    assert!(rpc.computer_use_policy_get().await.unwrap()["policy"].is_object());
+    let mem = rpc.bot_memory(&ws).await.unwrap();
+    let receipt = rpc
+        .project_memory_set_switches(&ws, mem.global_memory_enabled, false, &mem)
+        .await
+        .unwrap();
+    assert_eq!(receipt["ok"], true);
+    assert!(!rpc.bot_memory(&ws).await.unwrap().project_memory_enabled);
+    rpc.shutdown(true).await.unwrap();
 }

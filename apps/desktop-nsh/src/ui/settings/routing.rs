@@ -46,7 +46,7 @@ pub fn routing_settings_view(
         if zh { "角色分工与专项路由" } else { "Role-Based Routing" },
         Some(
             if zh {
-                "每个角色统一使用「引擎 + 模型 + 思考力度」三合一选择器，全部档位由本机 Core 动态探测驱动。"
+                "点击右侧的模型可单独调整角色设置。"
             } else {
                 "Every role uses the unified Engine + Model + Effort selector hydrated dynamically by Core."
             }
@@ -153,7 +153,7 @@ pub fn routing_settings_view(
                 )
                 .child(
                     text(if zh {
-                        "为主对话、备选回退及各协作角色分配执行引擎、模型与思考力度（零硬编码模型目录）。"
+                        "为主对话、备选方案和各个角色选择执行引擎、模型与思考力度。"
                     } else {
                         "Assign primary, fallback, and role-specific runtimes using dynamic Core catalogs."
                     })
