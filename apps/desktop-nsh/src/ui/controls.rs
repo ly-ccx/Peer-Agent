@@ -717,7 +717,7 @@ pub fn frost_slider(
                                 .bg(theme.get().palette().slider_thumb)
                         })
                         .on_change(move |v: &SliderValue| {
-                            let next = v.start() as i32;
+                            let next = v.start().round() as i32;
                             value.set(next);
                             on_change(next);
                         })

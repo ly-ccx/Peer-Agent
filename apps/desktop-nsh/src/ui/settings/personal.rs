@@ -494,7 +494,7 @@ pub fn appearance_settings_view(
                 }),
                 save_sliders.clone(),
             ))
-            .child(view().w_full().items_center().child(secondary_button(
+            .child(view().w_full().items_end().child(secondary_button(
                 theme,
                 if zh { "重置通透度" } else { "Reset translucency" },
                 None,
