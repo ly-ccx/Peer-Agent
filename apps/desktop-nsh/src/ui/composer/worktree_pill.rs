@@ -183,6 +183,8 @@ pub fn access_scope_popover(
 pub fn worktree_baseline_trigger(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
+    workspace_id: String,
+    menu_git: Signal<Option<GitOverviewState>>,
     git: Option<&GitOverviewState>,
     popover_open: Signal<bool>,
     airspace: OverlayAirspaceCoordinator,
@@ -194,6 +196,9 @@ pub fn worktree_baseline_trigger(
     let p = theme.get().palette();
     let hover_bg = p.control_hover;
     let ring = p.focus_ring;
+    let git = overview.clone();
+    let bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>();
+    let pending = Rc::new(std::cell::Cell::new(false));
     let base = overview.active_base_ref();
     let count = overview.managed_worktrees.len();
     let caption = if compact {
@@ -223,9 +228,30 @@ pub fn worktree_baseline_trigger(
         .flex_shrink_0()
         .cursor_pointer()
         .on_press(move || {
-            let next = !popover_open.get_untracked();
-            popover_open.set(next);
-            airspace.set_open(OVERLAY_WORKTREE_POPOVER, next);
+            if popover_open.get_untracked() {
+                popover_open.set(false);
+                airspace.set_open(OVERLAY_WORKTREE_POPOVER, false);
+                return;
+            }
+            if pending.replace(true) {
+                return;
+            }
+            let pending = pending.clone();
+            let bridge = bridge.clone();
+            let ws = workspace_id.clone();
+            let git = git.clone();
+            nsh_core::element::spawn(async move {
+                let fresh = match bridge {
+                    Some(bridge) => bridge.git_menu(ws, git).await,
+                    None => Some(git),
+                };
+                pending.set(false);
+                if popover_open.try_get() == Some(false) {
+                    menu_git.set(fresh);
+                    popover_open.set(true);
+                    airspace.set_open(OVERLAY_WORKTREE_POPOVER, true);
+                }
+            });
         })
         .label(strings.worktree_chip_label(count, &base))
         .child(peer_icon(PeerIconName::GitBranch, 13.5, p.graphite_soft))
@@ -242,12 +268,15 @@ pub fn worktree_baseline_trigger(
 pub fn worktree_baseline_popover(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
-    git: &GitOverviewState,
+    git: Option<&GitOverviewState>,
     popover_open: Signal<bool>,
     airspace: OverlayAirspaceCoordinator,
     on_select_base: Rc<dyn Fn(String, String)>,
 ) -> AnyElement {
     let p = theme.get().palette();
+    let failed = git.is_none();
+    let empty = GitOverviewState::default();
+    let git = git.unwrap_or(&empty);
     let repo_key = git
         .repos
         .first()
@@ -266,9 +295,13 @@ pub fn worktree_baseline_popover(
                     .text_color(p.graphite_base),
             )
             .child(
-                text(strings.worktree_baseline_note)
-                    .text_size(px(FONT_SIZE_MICRO))
-                    .text_color(p.graphite_soft),
+                text(if failed {
+                    strings.worktree_refresh_failed
+                } else {
+                    strings.worktree_baseline_note
+                })
+                .text_size(px(FONT_SIZE_MICRO))
+                .text_color(p.graphite_soft),
             ),
     );
 

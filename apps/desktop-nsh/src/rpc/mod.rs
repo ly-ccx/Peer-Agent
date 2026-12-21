@@ -649,7 +649,7 @@ impl PeerRpcClient {
         &self,
         workspace_id: &str,
         repo_key: &str,
-    ) -> Result<Vec<String>, LocalCoreError> {
+    ) -> Result<(Option<String>, Vec<String>), LocalCoreError> {
         let raw = self
             .inner
             .request(
@@ -657,8 +657,18 @@ impl PeerRpcClient {
                 json!({ "workspaceId": workspace_id, "repoKey": repo_key }),
             )
             .await?;
+        let keys = ["branches", "baselines", "candidates", "items"];
+        if raw["ok"] == false || !keys.iter().any(|key| raw[*key].is_array()) {
+            return Err(LocalCoreError::Protocol {
+                message: raw["code"]
+                    .as_str()
+                    .unwrap_or("invalid git branches response")
+                    .into(),
+            });
+        }
+        let current = raw["current"].as_str().map(short_branch_name);
         let mut branches = Vec::new();
-        for key in ["branches", "baselines", "candidates", "items"] {
+        for key in keys {
             if let Some(arr) = raw.get(key).and_then(Value::as_array) {
                 for item in arr {
                     if let Some(name) = item
@@ -671,7 +681,7 @@ impl PeerRpcClient {
                 }
             }
         }
-        Ok(branches)
+        Ok((current, branches))
     }
 
     /// Records the default baseline branch for future worktrees without mutating the main
@@ -2290,6 +2300,13 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut reader = BufReader::new(server_read);
             let mut line = String::new();
+            let mut branches = [
+                json!({"ok":true, "current":"main", "candidates":[{"name":"main"},{"name":"old"}]}),
+                json!({"ok":true, "current":"new", "candidates":[{"name":"main"},{"name":"new"}]}),
+                json!({"ok":false, "code":"git_unavailable"}),
+                json!({"ok":true, "current":"main", "candidates":[{"name":"main"}]}),
+            ]
+            .into_iter();
             loop {
                 line.clear();
                 let n = reader.read_line(&mut line).await.expect("read");
@@ -2319,6 +2336,13 @@ mod tests {
                             memory_writer_guard: None,
                         };
                         serde_json::to_value(init).expect("init")
+                    }
+                    "project.git.branches" => {
+                        assert_eq!(
+                            msg["params"],
+                            json!({"workspaceId":"ws-alpha","repoKey":"."})
+                        );
+                        branches.next().expect("one request per open")
                     }
                     "core.ping" => json!({
                         "ok": true,
@@ -2463,6 +2487,26 @@ mod tests {
         let rpc = PeerRpcClient::connect_io(client_read, client_write, cfg)
             .await
             .expect("connect_io");
+
+        let bridge = crate::state::RuntimeBridge::new_isolated();
+        bridge.attach_reader(&rpc);
+        let open = || {
+            let mut initial = GitOverviewState::default();
+            initial.repos.push(GitRepoSummary {
+                repo_key: ".".into(),
+                ..Default::default()
+            });
+            initial.candidate_branches = vec!["stale".into()];
+            bridge.git_menu("ws-alpha".into(), initial)
+        };
+        let first = open().await.unwrap();
+        assert_eq!(first.candidate_branches, ["main", "old"]);
+        assert_eq!(first.active_base_ref(), "main");
+        let second = open().await.unwrap();
+        assert_eq!(second.candidate_branches, ["main", "new"]);
+        assert_eq!(second.active_base_ref(), "new");
+        assert!(open().await.is_none());
+        assert_eq!(open().await.unwrap().candidate_branches, ["main"]);
 
         let ping = rpc.ping(true).await.expect("ping");
         assert!(ping.ok);

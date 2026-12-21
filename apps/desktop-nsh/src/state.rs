@@ -608,6 +608,7 @@ pub struct RuntimeBridge {
     native_rx: Receiver<AppCommand>,
     ui_wake: Arc<tokio::sync::Notify>,
     worker_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<AppCommand>>>,
+    read_client: OnceLock<(PeerRpcClient, tokio::runtime::Handle)>,
     started: AtomicBool,
     shutdown_done: AtomicBool,
     embedded_capture: AtomicBool,
@@ -632,6 +633,7 @@ impl RuntimeBridge {
             native_rx,
             ui_wake: Arc::new(tokio::sync::Notify::new()),
             worker_tx: Mutex::new(None),
+            read_client: OnceLock::new(),
             started: AtomicBool::new(false),
             shutdown_done: AtomicBool::new(false),
             embedded_capture: AtomicBool::new(false),
@@ -716,6 +718,38 @@ impl RuntimeBridge {
         *bridge.worker_tx.lock().unwrap() = Some(tx);
         bridge
     }
+
+    pub(crate) fn attach_reader(&self, rpc: &PeerRpcClient) {
+        let _ = self
+            .read_client
+            .set((rpc.clone(), tokio::runtime::Handle::current()));
+    }
+
+    pub(crate) async fn git_menu(
+        &self,
+        ws: String,
+        mut git: GitOverviewState,
+    ) -> Option<GitOverviewState> {
+        let (rpc, worker) = self.read_client.get()?;
+        let rpc = rpc.clone();
+        worker
+            .spawn(async move {
+                let repo = git.repos.first_mut()?;
+                let (head, branches) = tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    rpc.git_branches(&ws, &repo.repo_key),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                repo.head_ref = head;
+                git.candidate_branches = branches;
+                Some(git)
+            })
+            .await
+            .ok()?
+    }
+
     /// Starts the background Tokio worker connected to `peer-native` via `LocalCoreClient`.
     /// Safe to call multiple times (only spawns once).
     pub fn start_core_worker(self: &Arc<Self>) {
@@ -778,6 +812,7 @@ impl RuntimeBridge {
                         }
                     };
 
+                    bridge.attach_reader(&rpc);
                     let mut config = crate::updater::UpdaterConfig::from_compiled_defaults();
                     let staging = tempfile::Builder::new().prefix("peer-update-").tempdir();
                     if let Ok(dir) = &staging {
@@ -1821,15 +1856,8 @@ async fn hydrate_sidecars(
                 });
             }
             if !bot.is_global()
-                && let Ok(mut git) = rpc.git_overview(&bot.workspace_id).await
+                && let Ok(git) = rpc.git_overview(&bot.workspace_id).await
             {
-                if let Some(first_repo) = git.repos.first()
-                    && let Ok(branches) = rpc
-                        .git_branches(&bot.workspace_id, &first_repo.repo_key)
-                        .await
-                {
-                    git.candidate_branches = branches;
-                }
                 let ws_id = bot.workspace_id.clone();
                 bridge.update_snapshot(|s| {
                     s.git_overviews.insert(ws_id, git);

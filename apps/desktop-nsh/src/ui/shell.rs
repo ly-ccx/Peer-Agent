@@ -233,6 +233,7 @@ fn active_group<'a>(
 /// Top-level pure-Rust Frost v2 desktop shell.
 pub fn peer_shell(props: ShellProps) -> View {
     let bridge = RuntimeBridge::global();
+    provide_context(bridge.clone());
     let initial = props.initial_snapshot.unwrap_or_else(|| bridge.snapshot());
     let initial_sel = resolve_default_selection(&initial);
     let initial_pins = initial.pin_order.clone();

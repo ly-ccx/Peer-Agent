@@ -134,6 +134,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let dragging_files = signal(false);
     let access_popover_open = signal(false);
     let worktree_popover_open = signal(false);
+    let menu_git = signal(None::<GitOverviewState>);
     let composer_instance_id = format!("composer:{workspace_id}");
 
     // Sync any newly arrived Core prediction matching current draft version.
@@ -439,6 +440,8 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                         .child(worktree_baseline_trigger(
                             theme,
                             strings,
+                            workspace_id,
+                            menu_git,
                             git_overview.as_ref(),
                             worktree_popover_open,
                             airspace,
@@ -542,23 +545,18 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
 
     let worktree_pop = {
         let has_git = git_overview.is_some();
-        let git_opt = git_overview;
         let cb = Rc::clone(&callbacks.on_set_git_base);
         when(
             move || worktree_popover_open.get() && has_git,
             move || {
-                if let Some(ref g) = git_opt {
-                    worktree_baseline_popover(
-                        theme,
-                        strings,
-                        g,
-                        worktree_popover_open,
-                        airspace,
-                        Rc::clone(&cb),
-                    )
-                } else {
-                    view().into_element()
-                }
+                worktree_baseline_popover(
+                    theme,
+                    strings,
+                    menu_git.get_untracked().as_ref(),
+                    worktree_popover_open,
+                    airspace,
+                    Rc::clone(&cb),
+                )
             },
         )
     };
