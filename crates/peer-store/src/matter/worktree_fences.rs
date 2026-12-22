@@ -638,7 +638,8 @@ impl MatterRead<'_> {
          (f.disposition NOT IN ('abandoned','stopping') OR
           (m.active_run_id IS NOT NULL AND m.active_run_id NOT IN (f.run_id,coalesce(r.run_id,f.run_id))) OR
           EXISTS(SELECT 1 FROM frozen_review_pairs WHERE primary_run IN (f.run_id,coalesce(r.run_id,f.run_id))) OR
-          EXISTS(SELECT 1 FROM matter_runs r2 WHERE r2.scope=f.scope AND (r2.session_id=f.session_id OR r2.matter_id=o.matter_id)
+          EXISTS(SELECT 1 FROM matter_runs r2 WHERE r2.scope=f.scope
+             AND (r2.session_id=f.session_id OR (r2.matter_id=o.matter_id AND (m.status!='delivered' OR m.active_run_id IS NOT NULL)))
              AND r2.state IN ('reserved','running','waiting','stopping')
              AND (r2.run_id NOT IN (f.run_id,coalesce(r.run_id,f.run_id)) OR r2.epoch!=f.follow_up_epoch OR r2.session_id!=f.session_id)) OR
           EXISTS(SELECT 1 FROM matter_run_leases l WHERE (l.matter_id=o.matter_id OR l.run_id IN (f.run_id,f.session_id,coalesce(r.run_id,f.run_id)))

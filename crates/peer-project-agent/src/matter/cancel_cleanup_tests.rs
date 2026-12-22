@@ -1195,7 +1195,11 @@ fn r22_missing_plan_and_migrated_legacy_run_allow_record_only_without_deleting_f
         MATTER_DATABASE,
         worktree_fences::{Stop, WorkerKey},
     };
-    for case in ["missing_plan", "missing_plan_migrated_run"] {
+    for case in [
+        "missing_plan",
+        "missing_plan_migrated_run",
+        "missing_plan_delivered_superseded_waiting_run",
+    ] {
         let f = Fixture::new(true);
         let opened = f.dispatch("worktree", "worktree", None);
         let (tree, _) = f.tree(&opened);
@@ -1255,6 +1259,48 @@ fn r22_missing_plan_and_migrated_legacy_run_allow_record_only_without_deleting_f
                 [&v10_run_id],
             )
             .unwrap();
+        } else if case == "missing_plan_delivered_superseded_waiting_run" {
+            // Simulate a delivered legacy Matter (#11) whose earlier pre-handoff run
+            // remained in `waiting` while the Matter itself is `delivered` with `active_run_id = NULL`.
+            let (matter_id, contract_json, contract_digest): (String, String, String) = db
+                .query_row(
+                    "SELECT matter_id,contract_json,contract_digest FROM matter_runs LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO matter_session_owners VALUES(?1,'superseded-session-11',?2)",
+                rusqlite::params![&f.scope, &matter_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,execution_mode,isolation,delivery_contract,contract_json,contract_digest,state,version,started_at,ended_at)
+                 VALUES('superseded-run-11',?1,?2,1,'superseded-session-11',0,1,'write','worktree','code_patch',?3,?4,'waiting',1,1000,NULL)",
+                rusqlite::params![&f.scope, &matter_id, &contract_json, &contract_digest],
+            )
+            .unwrap();
+            // While Matter is still in_progress, another waiting run must keep blocking.
+            db.execute(
+                "UPDATE matters SET status='in_progress',active_run_id=NULL WHERE matter_id=?1",
+                [&matter_id],
+            )
+            .unwrap();
+            f.refresh_lease();
+            let blocked = host.fenced_cleanup_candidates(&f.scope).unwrap();
+            assert_eq!(blocked["candidates"][0]["clearMode"], "blocked", "{blocked}");
+            assert_eq!(
+                blocked["candidates"][0]["blockedReason"],
+                "ACTIVE_RUN_PRESENT",
+                "{blocked}"
+            );
+            // Once Matter is delivered with no active_run_id, the superseded waiting run
+            // no longer blocks record-only owner clearance.
+            db.execute(
+                "UPDATE matters SET status='delivered',active_run_id=NULL,delivery_json='{}' WHERE matter_id=?1",
+                [&matter_id],
+            )
+            .unwrap();
         }
 
         fs::write(tree.join("preserve"), "keep").unwrap();
@@ -1266,7 +1312,10 @@ fn r22_missing_plan_and_migrated_legacy_run_allow_record_only_without_deleting_f
         assert_eq!(card["clearMode"], "clear_record_only", "{case} {card}");
         assert_eq!(card["canOwnerManualClear"], true, "{case} {card}");
         assert_eq!(card["activeRunPresent"], false, "{case} {card}");
-        assert_eq!(card["directoryBlockedReason"], "PLAN_UNAVAILABLE", "{case} {card}");
+        assert_eq!(
+            card["directoryBlockedReason"], "PLAN_UNAVAILABLE",
+            "{case} {card}"
+        );
 
         // Directory removal must remain strictly blocked when plan is missing.
         assert_eq!(
@@ -1296,10 +1345,12 @@ fn r22_missing_plan_and_migrated_legacy_run_allow_record_only_without_deleting_f
                     .unwrap()
             );
             assert!(
-                db.prepare("SELECT 1 FROM matters WHERE active_run_id IS NULL AND status='cancelled'")
-                    .unwrap()
-                    .exists([])
-                    .unwrap()
+                db.prepare(
+                    "SELECT 1 FROM matters WHERE active_run_id IS NULL AND status='cancelled'"
+                )
+                .unwrap()
+                .exists([])
+                .unwrap()
             );
         }
     }
