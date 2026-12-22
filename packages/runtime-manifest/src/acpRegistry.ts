@@ -101,6 +101,7 @@ const CAPABILITIES = {
   modelCatalog: true,
   usageAccounting: true,
   mcpInjection: true,
+  managedCliControl: false,
   nativeBrowser: false,
 };
 
@@ -247,6 +248,7 @@ function normalizeAgent(
       defaultAcpArgs,
       ...(Object.keys(binaryAcpArgs).length ? { binaryAcpArgs } : {}),
     },
+    ...(agent.id === 'antigravity-acp' ? { authActions: {"loginCommand": ["agy", "login"], "statusCommand": ["agy", "login", "--status"], "configDirEnv": null, "officialDocsUrl": "https://antigravity.google/docs/cli", "interactiveHint": null} } : {}),
     authModes: [{ id: 'byos', label: 'Native account' }],
     permissionMapping: PERMISSIONS,
     capabilities: CAPABILITIES,

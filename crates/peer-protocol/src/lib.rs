@@ -101,7 +101,8 @@ pub use transcript::{
 
 pub use bounded_json::{
     DecodedJson, JsonDecodeError, JsonLimits, JsonSelection, ProjectedJson, ProjectionError,
-    ProjectionLimits, decode_json_bounded, project_json_reader, project_json_selected_reader,
+    ProjectionLimits, decode_json_bounded, decode_unique_json, project_json_reader,
+    project_json_selected_reader,
 };
 pub use permission_digest::{
     DigestError, PermissionOperation, approval_args_digest,

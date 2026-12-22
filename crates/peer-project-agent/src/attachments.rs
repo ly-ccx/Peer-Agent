@@ -22,6 +22,9 @@ use std::{
 pub const INPUT_ATTACHMENT_LIMIT: usize = 100;
 pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TEXT_ATTACHMENT_BYTES: usize = 512 * 1024;
+pub const MAX_FILE_ATTACHMENT_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_ATTACHMENT_FILENAME_CHARS: usize = 120;
+pub const FALLBACK_ATTACHMENT_FILENAME: &str = "attachment.bin";
 /// Images larger than this decoded threshold are stored out-of-line in
 /// `<workspace_runtime>/attachment-blobs/<sha256>.<ext>` so JSONL logs and RPC frames
 /// stay compact even with 100+ high-resolution screenshots.
@@ -52,6 +55,125 @@ fn clip_token(raw: Option<&str>, limit: usize, fallback: &str) -> String {
 
 fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_windows_reserved_stem(upper: &str) -> bool {
+    matches!(
+        upper,
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitize an attachment filename consistently across Core and RPC staging:
+/// basename only, strips separators / control chars / `..` / leading dots, keeps Unicode
+/// letters/digits, `_`, `-`, and a safe extension up to 120 Unicode scalar values.
+pub fn sanitize_attachment_filename(raw: &str) -> String {
+    if raw.is_empty() {
+        return FALLBACK_ATTACHMENT_FILENAME.to_owned();
+    }
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let mut cleaned = String::with_capacity(base.len());
+    for ch in base.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch == '_' || ch == '-' || ch == '.' || ch.is_alphanumeric() {
+            cleaned.push(ch);
+        } else {
+            cleaned.push('_');
+        }
+    }
+    let mut collapsed = String::with_capacity(cleaned.len());
+    let mut prev: Option<char> = None;
+    for ch in cleaned.chars() {
+        if (ch == '.' || ch == '_') && prev == Some(ch) {
+            continue;
+        }
+        collapsed.push(ch);
+        prev = Some(ch);
+    }
+    let trimmed = collapsed.trim_matches(['.', '_', '-']);
+    if trimmed.is_empty() {
+        return FALLBACK_ATTACHMENT_FILENAME.to_owned();
+    }
+
+    let (mut stem, ext) = match trimmed.rfind('.') {
+        Some(dot) if dot > 0 => {
+            let candidate_ext = &trimmed[dot + 1..];
+            if !candidate_ext.is_empty()
+                && candidate_ext.len() <= 16
+                && candidate_ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                let s = trimmed[..dot].trim_end_matches(['.', '_', '-']);
+                (s.to_owned(), format!(".{candidate_ext}"))
+            } else {
+                (trimmed.to_owned(), String::new())
+            }
+        }
+        _ => (trimmed.to_owned(), String::new()),
+    };
+    if stem.is_empty() {
+        stem = "attachment".to_owned();
+    }
+
+    let first_segment = stem.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if is_windows_reserved_stem(&first_segment) {
+        stem = format!("file_{stem}");
+    }
+
+    let ext_chars = ext.chars().count();
+    let max_stem_chars = MAX_ATTACHMENT_FILENAME_CHARS
+        .saturating_sub(ext_chars)
+        .max(1);
+    if stem.chars().count() > max_stem_chars {
+        stem = stem.chars().take(max_stem_chars).collect();
+    }
+    stem = stem.trim_end_matches(['.', '_', '-']).to_owned();
+    if stem.is_empty() {
+        stem = "attachment".to_owned();
+    }
+    let result = format!("{stem}{ext}");
+    if result.is_empty() || result == "." || result == ".." {
+        FALLBACK_ATTACHMENT_FILENAME.to_owned()
+    } else {
+        result
+    }
+}
+
+fn is_valid_safe_mime_type(mime: &str) -> bool {
+    let Some((top, sub)) = mime.split_once('/') else {
+        return false;
+    };
+    !top.is_empty()
+        && !sub.is_empty()
+        && mime.len() <= 64
+        && top
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+        && sub
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
 }
 
 fn image_ext_for_mime(mime: &str) -> Option<&'static str> {
@@ -94,12 +216,11 @@ fn normalize_user_upload_with_bytes(
             "attachment must be an object",
         ));
     };
-    let size = obj
+    let size_u64 = obj
         .get("size")
         .and_then(Value::as_u64)
         .filter(|s| *s <= (u64::MAX / 2))
-        .ok_or_else(|| ProjectError::new("INVALID_ATTACHMENT", "attachment size is invalid"))?
-        as usize;
+        .ok_or_else(|| ProjectError::new("INVALID_ATTACHMENT", "attachment size is invalid"))?;
 
     let id = clip_token(obj.get("id").and_then(Value::as_str), 80, "attachment");
     let name = clip_token(obj.get("name").and_then(Value::as_str), 240, "file");
@@ -129,7 +250,7 @@ fn normalize_user_upload_with_bytes(
                     "attachment image data is invalid",
                 ));
             }
-            if size > MAX_IMAGE_ATTACHMENT_BYTES
+            if size_u64 > MAX_IMAGE_ATTACHMENT_BYTES as u64
                 || b64.len() > MAX_IMAGE_ATTACHMENT_BYTES.div_ceil(3) * 4
             {
                 return Err(ProjectError::new(
@@ -149,7 +270,7 @@ fn normalize_user_upload_with_bytes(
                     "id": id,
                     "name": name,
                     "mimeType": mime_type,
-                    "size": size,
+                    "size": size_u64,
                     "sourceKind": "user_upload",
                     "kind": "image",
                     "dataUrl": url,
@@ -161,7 +282,8 @@ fn normalize_user_upload_with_bytes(
             let text = obj.get("text").and_then(Value::as_str).ok_or_else(|| {
                 ProjectError::new("INVALID_ATTACHMENT", "attachment text is invalid")
             })?;
-            if size > MAX_TEXT_ATTACHMENT_BYTES || text.len() > MAX_TEXT_ATTACHMENT_BYTES {
+            if size_u64 > MAX_TEXT_ATTACHMENT_BYTES as u64 || text.len() > MAX_TEXT_ATTACHMENT_BYTES
+            {
                 return Err(ProjectError::new(
                     "INVALID_ATTACHMENT",
                     "attachment text exceeds 512 KiB",
@@ -172,10 +294,40 @@ fn normalize_user_upload_with_bytes(
                     "id": id,
                     "name": name,
                     "mimeType": mime_type,
-                    "size": size,
+                    "size": size_u64,
                     "sourceKind": "user_upload",
                     "kind": "text",
                     "text": text,
+                }),
+                None,
+            ))
+        }
+        Some("file") => {
+            if size_u64 == 0 || size_u64 > MAX_FILE_ATTACHMENT_BYTES {
+                return Err(ProjectError::new(
+                    "INVALID_ATTACHMENT",
+                    "attachment file size is invalid",
+                ));
+            }
+            let digest = obj
+                .get("blobDigest")
+                .and_then(Value::as_str)
+                .filter(|s| is_valid_sha256_hex(s))
+                .ok_or_else(|| {
+                    ProjectError::new("INVALID_ATTACHMENT", "attachment file digest is invalid")
+                })?;
+            let sanitized_name =
+                sanitize_attachment_filename(obj.get("name").and_then(Value::as_str).unwrap_or(""));
+            // Never trust or retain caller-supplied `filePath` / `localPath`.
+            Ok((
+                json!({
+                    "id": id,
+                    "name": sanitized_name,
+                    "mimeType": mime_type,
+                    "size": size_u64,
+                    "sourceKind": "user_upload",
+                    "kind": "file",
+                    "blobDigest": digest,
                 }),
                 None,
             ))
@@ -185,7 +337,7 @@ fn normalize_user_upload_with_bytes(
                 "id": id,
                 "name": name,
                 "mimeType": mime_type,
-                "size": size,
+                "size": size_u64,
                 "sourceKind": "user_upload",
                 "kind": "unsupported",
             }),
@@ -332,6 +484,94 @@ fn normalize_persisted_upload(item: &Value) -> Result<Value, ProjectError> {
         return Ok(out);
     }
     normalize_user_upload(item)
+}
+
+fn verify_staged_file_in_digest_dir(canon_digest_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(candidate).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > MAX_FILE_ATTACHMENT_BYTES
+    {
+        return None;
+    }
+    let canon = fs::canonicalize(candidate).ok()?;
+    (canon.parent() == Some(canon_digest_dir)).then_some(canon)
+}
+
+/// Resolve and verify a managed local file attachment under
+/// `<data_home>/project-runtime/<workspace_id>/attachment-files/<blobDigest>/<sanitized_name>`.
+/// Never trusts any caller-supplied `filePath` and strictly rejects symlinks or path traversal.
+pub fn resolve_workspace_file_attachment_path(
+    data_home: &Path,
+    workspace_id: &str,
+    att: &Value,
+) -> Option<PathBuf> {
+    if att["kind"].as_str() != Some("file") {
+        return None;
+    }
+    let ws = workspace_id.trim();
+    if !is_valid_workspace_id(ws) {
+        return None;
+    }
+    let digest = att["blobDigest"]
+        .as_str()
+        .filter(|s| is_valid_sha256_hex(s))?;
+
+    let runtime_ws = data_home.join("project-runtime").join(ws);
+    let runtime_ws_meta = fs::symlink_metadata(&runtime_ws).ok()?;
+    if runtime_ws_meta.file_type().is_symlink() || !runtime_ws_meta.is_dir() {
+        return None;
+    }
+    let files_root = runtime_ws.join("attachment-files");
+    let files_root_meta = fs::symlink_metadata(&files_root).ok()?;
+    if files_root_meta.file_type().is_symlink() || !files_root_meta.is_dir() {
+        return None;
+    }
+    let digest_dir = files_root.join(digest);
+    let digest_dir_meta = fs::symlink_metadata(&digest_dir).ok()?;
+    if digest_dir_meta.file_type().is_symlink() || !digest_dir_meta.is_dir() {
+        return None;
+    }
+
+    let canon_files_root = fs::canonicalize(&files_root).ok()?;
+    let canon_digest_dir = fs::canonicalize(&digest_dir).ok()?;
+    if canon_digest_dir != canon_files_root.join(digest) {
+        return None;
+    }
+
+    let sanitized = sanitize_attachment_filename(att["name"].as_str().unwrap_or(""));
+    let sanitized_path = Path::new(&sanitized);
+    let mut comps = sanitized_path.components();
+    if matches!(comps.next(), Some(std::path::Component::Normal(_)))
+        && comps.next().is_none()
+        && let Some(found) =
+            verify_staged_file_in_digest_dir(&canon_digest_dir, &digest_dir.join(&sanitized))
+    {
+        return Some(found);
+    }
+
+    // Fallback: if the digest directory contains a unique non-symlink regular file, match it safely.
+    let mut regular_files = Vec::new();
+    for entry in fs::read_dir(&digest_dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let ft = entry.file_type().ok()?;
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        regular_files.push(entry.path());
+        if regular_files.len() > 1 {
+            return None;
+        }
+    }
+    if regular_files.len() == 1 {
+        return verify_staged_file_in_digest_dir(&canon_digest_dir, &regular_files[0]);
+    }
+    None
 }
 
 /// Resolve an image attachment's `data:<mime>;base64,...` URL, loading verified raw bytes from
@@ -526,6 +766,25 @@ pub(crate) fn validate_external_input_attachments(
                     .text_blocks
                     .push(format!("[Attached file: {name}]\n{text}"));
             }
+            Some("file") => {
+                let resolved_path =
+                    resolve_workspace_file_attachment_path(data_home, workspace_id, item)
+                        .ok_or_else(|| ProjectError::code("CONVERSATION_ATTACHMENT_MISSING"))?;
+                let sanitized_name =
+                    sanitize_attachment_filename(item["name"].as_str().unwrap_or(""));
+                let name = sanitize_attachment_label(Some(&sanitized_name), "file");
+                let mime = item["mimeType"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|m| is_valid_safe_mime_type(m))
+                    .unwrap_or("application/octet-stream");
+                let bytes = item["size"].as_f64().unwrap_or(0.0).max(0.0);
+                let size_str = format_attachment_size(bytes);
+                prepared.text_blocks.push(format!(
+                    "[Attached file: {name} ({mime}, {size_str})]\nLocal path: {}",
+                    resolved_path.display()
+                ));
+            }
             _ => {
                 return Err(ProjectError::code("CONVERSATION_ATTACHMENT_UNSUPPORTED"));
             }
@@ -566,6 +825,15 @@ pub(crate) fn summarize_attachments_for_handoff(attachments: &[Value]) -> Option
                 .filter(|m| is_valid_image_mime_subtype(m) && m.len() <= 64)
                 .unwrap_or("image");
             parts.push(format!("[attached image: {name}, {mime}]"));
+        } else if att["kind"].as_str() == Some("file") {
+            let sanitized = sanitize_attachment_filename(att["name"].as_str().unwrap_or(""));
+            let name = sanitize_attachment_label(Some(&sanitized), "attachment");
+            let mime = att["mimeType"]
+                .as_str()
+                .map(str::trim)
+                .filter(|m| is_valid_safe_mime_type(m))
+                .unwrap_or("application/octet-stream");
+            parts.push(format!("[attached file: {name}, {mime}]"));
         } else {
             let name = sanitize_attachment_label(att["name"].as_str(), "attachment");
             parts.push(format!("[attached file: {name}]"));
@@ -799,6 +1067,26 @@ fn project_user_message_for_model_inner(
                 } else {
                     "Content is not included because this file type is not supported yet."
                         .to_owned()
+                };
+                blocks.push(format!(
+                    "Attached file: {name}\nMIME: {mime}\nSize: {size_str}\n{tail}"
+                ));
+            } else if kind == "file" {
+                let name = sanitize_attachment_filename(a["name"].as_str().unwrap_or(""));
+                let mime = a["mimeType"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("application/octet-stream");
+                let bytes = a["size"].as_f64().unwrap_or(0.0).max(0.0);
+                let size_str = format_attachment_size(bytes);
+                let tail = match workspace_ctx
+                    .and_then(|(home, ws)| resolve_workspace_file_attachment_path(home, ws, a))
+                {
+                    Some(resolved_path) => format!(
+                        "Local path: {}\nNote: This file is stored locally at the path above. Use your local tools/scripts to inspect or process it.",
+                        resolved_path.display()
+                    ),
+                    None => "Local file is unavailable on disk.".to_owned(),
                 };
                 blocks.push(format!(
                     "Attached file: {name}\nMIME: {mime}\nSize: {size_str}\n{tail}"
@@ -1089,6 +1377,30 @@ mod tests {
     }
 
     #[test]
+    fn video_metadata_never_becomes_a_path_or_image() {
+        let file = json!({"id":"video","name":"wzths.mp4","mimeType":"video/mp4","kind":"unsupported","size":128});
+        let home = tempfile::tempdir().unwrap();
+        for kind in [
+            RuntimeKind::Codex,
+            RuntimeKind::Acp,
+            RuntimeKind::ClaudeCode,
+        ] {
+            let error = validate_external_input_attachments(
+                kind,
+                home.path(),
+                "test",
+                Some(std::slice::from_ref(&file)),
+                &[],
+            )
+            .err()
+            .unwrap();
+            assert_eq!(error.code, "CONVERSATION_ATTACHMENT_UNSUPPORTED");
+        }
+        let msg = json!({"role":"user","content":"能读到吗","attachments":[file]});
+        let projection = project_user_message_for_model(&msg).unwrap().to_string();
+        assert!(projection.contains("wzths.mp4") && projection.contains("Content is not included"));
+    }
+    #[test]
     fn external_attachment_validator_enforces_mime_magic_size_count_and_handoff_placeholders() {
         let dir = tempdir().unwrap();
         let data_home = dir.path();
@@ -1249,5 +1561,236 @@ mod tests {
         assert!(!summary.contains("base64"));
         assert!(!summary.contains("deadbeef"));
         assert!(!summary.contains("/Users/secret"));
+    }
+
+    #[test]
+    fn file_attachment_sanitization_resolution_projection_and_external_engines() {
+        // 1. Filename sanitization matches Electron JS `sanitizeAttachmentFilename` parity vectors.
+        assert_eq!(sanitize_attachment_filename("wzths.mp4"), "wzths.mp4");
+        assert_eq!(
+            sanitize_attachment_filename("../../../etc/passwd"),
+            "passwd"
+        );
+        assert_eq!(
+            sanitize_attachment_filename("C:\\Users\\alice\\我的视频 (1).MP4"),
+            "我的视频_1.MP4"
+        );
+        assert_eq!(
+            sanitize_attachment_filename("..hidden..name..pdf"),
+            "hidden.name.pdf"
+        );
+        assert_eq!(sanitize_attachment_filename("CON.mp4"), "file_CON.mp4");
+        assert_eq!(sanitize_attachment_filename("NUL"), "file_NUL");
+        assert_eq!(sanitize_attachment_filename("a\0b\nc.tar.gz"), "abc.tar.gz");
+        assert_eq!(
+            sanitize_attachment_filename(""),
+            FALLBACK_ATTACHMENT_FILENAME
+        );
+        assert_eq!(
+            sanitize_attachment_filename("..."),
+            FALLBACK_ATTACHMENT_FILENAME
+        );
+        assert_eq!(
+            sanitize_attachment_filename("///"),
+            FALLBACK_ATTACHMENT_FILENAME
+        );
+        let long_name = format!("{}.mp4", "视".repeat(140));
+        let sanitized_long = sanitize_attachment_filename(&long_name);
+        assert!(sanitized_long.chars().count() <= MAX_ATTACHMENT_FILENAME_CHARS);
+        assert!(sanitized_long.ends_with(".mp4"));
+
+        // 2. Normalization strips forged filePath, sanitizes name, and rejects invalid digest/size.
+        let digest = "a".repeat(64);
+        let normalized = normalize_user_upload(&json!({
+            "id": "att-video-1",
+            "name": "../../evil/wzths.mp4",
+            "mimeType": "video/mp4",
+            "size": 11_744_051,
+            "kind": "file",
+            "blobDigest": digest,
+            "filePath": "/etc/passwd",
+            "localPath": "/etc/shadow",
+        }))
+        .unwrap();
+        assert_eq!(normalized["kind"], "file");
+        assert_eq!(normalized["name"], "wzths.mp4");
+        assert_eq!(normalized["blobDigest"], digest);
+        assert!(normalized.get("filePath").is_none());
+        assert!(normalized.get("localPath").is_none());
+
+        assert_eq!(
+            normalize_user_upload(&json!({
+                "id": "bad-digest", "name": "wzths.mp4", "mimeType": "video/mp4",
+                "size": 100, "kind": "file", "blobDigest": "not-64-hex",
+            }))
+            .unwrap_err()
+            .code,
+            "INVALID_ATTACHMENT"
+        );
+        assert_eq!(
+            normalize_user_upload(&json!({
+                "id": "zero", "name": "wzths.mp4", "mimeType": "video/mp4",
+                "size": 0, "kind": "file", "blobDigest": digest,
+            }))
+            .unwrap_err()
+            .code,
+            "INVALID_ATTACHMENT"
+        );
+        assert_eq!(
+            normalize_user_upload(&json!({
+                "id": "too-big", "name": "wzths.mp4", "mimeType": "video/mp4",
+                "size": MAX_FILE_ATTACHMENT_BYTES + 1, "kind": "file", "blobDigest": digest,
+            }))
+            .unwrap_err()
+            .code,
+            "INVALID_ATTACHMENT"
+        );
+
+        // 3. Managed path resolution verifies regular non-symlink files inside attachment-files/<digest>.
+        let dir = tempdir().unwrap();
+        let data_home = dir.path();
+        let ws = "ws-video-bot";
+        let digest_dir = data_home
+            .join("project-runtime")
+            .join(ws)
+            .join("attachment-files")
+            .join(&digest);
+        fs::create_dir_all(&digest_dir).unwrap();
+        let staged_file = digest_dir.join("wzths.mp4");
+        fs::write(&staged_file, b"fake-mp4-stream-payload").unwrap();
+        let canonical_staged = fs::canonicalize(&staged_file).unwrap();
+
+        let att = json!({
+            "id": "att-video-1",
+            "name": "wzths.mp4",
+            "mimeType": "video/mp4",
+            "size": 11_744_051,
+            "sourceKind": "user_upload",
+            "kind": "file",
+            "blobDigest": digest,
+            "filePath": "/etc/passwd",
+        });
+        assert_eq!(
+            resolve_workspace_file_attachment_path(data_home, ws, &att),
+            Some(canonical_staged.clone())
+        );
+
+        // Unique regular file fallback when client filename slightly differs.
+        let alt_name_att = json!({
+            "id": "att-video-alt",
+            "name": "other-alias.mp4",
+            "mimeType": "video/mp4",
+            "size": 11_744_051,
+            "kind": "file",
+            "blobDigest": digest,
+        });
+        assert_eq!(
+            resolve_workspace_file_attachment_path(data_home, ws, &alt_name_att),
+            Some(canonical_staged.clone())
+        );
+
+        // Rejects workspace traversal and missing workspace.
+        assert!(resolve_workspace_file_attachment_path(data_home, "../escape", &att).is_none());
+        assert!(resolve_workspace_file_attachment_path(data_home, "other-ws", &att).is_none());
+
+        // Rejects symlinks inside attachment-files.
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside-secret.txt");
+            fs::write(&outside, b"outside").unwrap();
+            let sym_digest = "b".repeat(64);
+            let sym_dir = data_home
+                .join("project-runtime")
+                .join(ws)
+                .join("attachment-files")
+                .join(&sym_digest);
+            fs::create_dir_all(&sym_dir).unwrap();
+            std::os::unix::fs::symlink(&outside, sym_dir.join("escape.mp4")).unwrap();
+            let sym_att = json!({
+                "id": "att-sym",
+                "name": "escape.mp4",
+                "mimeType": "video/mp4",
+                "size": 7,
+                "kind": "file",
+                "blobDigest": sym_digest,
+            });
+            assert!(resolve_workspace_file_attachment_path(data_home, ws, &sym_att).is_none());
+        }
+
+        // 4. Peer built-in model projection outputs real Local path when present and honest unavailable note when absent.
+        let user_msg = json!({
+            "role": "user",
+            "content": "分析视频内容",
+            "attachments": [att.clone()],
+        });
+        let projected =
+            project_user_message_for_model_in_workspace(data_home, ws, &user_msg).unwrap();
+        let text = projected["content"].as_str().unwrap();
+        assert!(text.contains("Attached file: wzths.mp4"));
+        assert!(text.contains("MIME: video/mp4"));
+        assert!(text.contains(&format!("Local path: {}", canonical_staged.display())));
+        assert!(text.contains(
+            "Note: This file is stored locally at the path above. Use your local tools/scripts to inspect or process it."
+        ));
+
+        let missing_att = json!({
+            "id": "att-missing",
+            "name": "gone.mp4",
+            "mimeType": "video/mp4",
+            "size": 1024,
+            "kind": "file",
+            "blobDigest": "f".repeat(64),
+        });
+        let missing_msg = json!({
+            "role": "user",
+            "content": "",
+            "attachments": [missing_att.clone()],
+        });
+        let projected_missing =
+            project_user_message_for_model_in_workspace(data_home, ws, &missing_msg).unwrap();
+        let missing_text = projected_missing["content"].as_str().unwrap();
+        assert!(missing_text.contains("Local file is unavailable on disk."));
+        assert!(!missing_text.contains("Local path:"));
+
+        // 5. External engines (ACP / Codex / Claude Code) admit kind == "file" and inject Local path.
+        for runtime_kind in [
+            RuntimeKind::Acp,
+            RuntimeKind::Codex,
+            RuntimeKind::ClaudeCode,
+        ] {
+            let prepared = validate_external_input_attachments(
+                runtime_kind,
+                data_home,
+                ws,
+                Some(std::slice::from_ref(&att)),
+                &[],
+            )
+            .unwrap();
+            assert!(prepared.images.is_empty());
+            assert_eq!(prepared.text_blocks.len(), 1);
+            let block = &prepared.text_blocks[0];
+            assert!(block.starts_with("[Attached file: wzths.mp4 (video/mp4, "));
+            assert!(block.contains(&format!("Local path: {}", canonical_staged.display())));
+
+            assert_eq!(
+                validate_external_input_attachments(
+                    runtime_kind,
+                    data_home,
+                    ws,
+                    Some(std::slice::from_ref(&missing_att)),
+                    &[],
+                )
+                .unwrap_err()
+                .code,
+                "CONVERSATION_ATTACHMENT_MISSING"
+            );
+        }
+
+        // 6. Handoff summary never leaks absolute path or blobDigest.
+        let handoff = summarize_attachments_for_handoff(&[att]).unwrap();
+        assert_eq!(handoff, "[attached file: wzths.mp4, video/mp4]");
+        assert!(!handoff.contains(&digest));
+        assert!(!handoff.contains("attachment-files"));
+        assert!(!handoff.contains("/etc/passwd"));
     }
 }

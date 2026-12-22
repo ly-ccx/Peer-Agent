@@ -1,0 +1,243 @@
+use super::*;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+fn operation(data: &Value) -> String {
+    format!("answer-{:x}", Sha256::digest(data.to_string()))
+}
+
+fn request(s: &mut RuntimeSnapshot, req: &AnswerDecisionRequest) -> Option<(&'static str, Value)> {
+    let ws = &req.workspace_id;
+    let detail = s.matter_details.get_mut(&req.matter_id)?;
+    if detail.workspace_id != *ws {
+        return None;
+    }
+    let current = detail.open_gate.as_ref()?;
+    if current.gate_id != req.gate_id {
+        return None;
+    }
+    let mut source = detail.decision_source.clone();
+    let gate = if current.question_id == req.question_id {
+        current.clone()
+    } else {
+        if source["gateId"] != req.gate_id {
+            return None;
+        }
+        let question = source["questions"]
+            .as_array()?
+            .iter()
+            .find(|q| q["questionId"] == req.question_id)?
+            .clone();
+        source["questions"] = json!([question]);
+        crate::rpc::matter::decode_gate(&source, &req.matter_id)?
+    };
+    let mut answer = match (&req.option_id, &req.text) {
+        (Some(id), None) if gate.options.iter().any(|o| o.id == *id) => json!({"optionId":id}),
+        (None, Some(text)) if gate.allow_free_text && !text.trim().is_empty() => {
+            json!({"text":text.trim()})
+        }
+        _ => return None,
+    };
+    let source = &detail.decision_source;
+    if source["requestId"] == req.gate_id && source["gateId"].is_null() {
+        answer["requestId"] = json!(req.gate_id);
+        answer["decisionRevision"] = json!(source["revision"].as_u64().unwrap_or(1));
+        let mut data = json!({"workspaceId":ws,"matterId":req.matter_id,"answer":answer});
+        // Core explicitly rejects operationId when using the inputId contract.
+        data["inputId"] = json!(operation(&data));
+        return Some(("project.matter.answer_decision", data));
+    }
+    if source["gateId"] != req.gate_id {
+        return None;
+    }
+    let bot = s.bots.iter().find(|b| b.workspace_id == *ws)?;
+    let projection = s
+        .projections
+        .get(ws)
+        .filter(|p| p.logical_conversation_id == bot.effective_conversation_id())?;
+    let action = projection
+        .actions
+        .iter()
+        .find(|a| a["kind"] == "decision_gate" && a["subject"]["gateId"] == req.gate_id)?;
+    let questions = source["questions"].as_array()?;
+    answer["questionId"] = json!(req.question_id);
+    detail
+        .decision_answers
+        .insert(req.question_id.clone(), answer);
+    if let Some(next) = questions.iter().find(|q| {
+        q["questionId"]
+            .as_str()
+            .is_some_and(|id| !detail.decision_answers.contains_key(id))
+    }) {
+        let mut next_gate = source.clone();
+        next_gate["questions"] = json!([next]);
+        detail.open_gate = crate::rpc::matter::decode_gate(&next_gate, &req.matter_id);
+        return None;
+    }
+    let answers = questions
+        .iter()
+        .map(|q| {
+            detail
+                .decision_answers
+                .get(q["questionId"].as_str()?)
+                .cloned()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut data = json!({"workspaceId":ws,"botId":bot.effective_bot_id(),"logicalConversationId":projection.logical_conversation_id,"actionId":action["actionId"].as_str()?,"expectedVersion":action["version"].as_u64()?,"answers":answers});
+    data["operationId"] = json!(operation(&data));
+    Some(("project.bot.answerDecisionGate", data))
+}
+
+pub(super) async fn submit(rpc: &PeerRpcClient, b: &RuntimeBridge, req: AnswerDecisionRequest) {
+    if !b
+        .snapshot
+        .lock()
+        .is_ok_and(|s| s.matter_details.contains_key(&req.matter_id))
+    {
+        hydrate_matter_detail(rpc, b, &req.workspace_id, &req.matter_id).await;
+        hydrate_single_projection(rpc, b, &req.workspace_id).await;
+    }
+    let mut prepared = None;
+    b.update_snapshot(|s| prepared = request(s, &req));
+    let Some((method, data)) = prepared else {
+        b.update_snapshot(|s| {
+            let advanced = s
+                .matter_details
+                .get(&req.matter_id)
+                .and_then(|m| m.open_gate.as_ref())
+                .is_some_and(|g| g.gate_id == req.gate_id && g.question_id != req.question_id);
+            if !advanced {
+                s.command_error = Some("待确认的问题已变化，请查看最新任务书。".into());
+            }
+        });
+        return;
+    };
+    let ws = &req.workspace_id;
+    let reply = rpc.inner().request(method, data).await;
+    let accepted = reply.as_ref().is_ok_and(|v| {
+        if method == "project.bot.answerDecisionGate" {
+            v["status"] == "committed"
+        } else {
+            v["ok"] == true
+        }
+    });
+    if accepted {
+        b.update_snapshot(|s| {
+            if let Some(d) = s.matter_details.get_mut(&req.matter_id)
+                && d.open_gate
+                    .as_ref()
+                    .is_some_and(|g| g.gate_id == req.gate_id)
+            {
+                d.open_gate = None;
+                d.decision_answers.clear();
+            }
+        });
+    } else {
+        b.update_snapshot(|s| {
+            s.command_error = Some(
+                if s.locale.starts_with("zh") {
+                    "决定未提交，请核对最新问题后重试。"
+                } else {
+                    "Decision not submitted. Review the updated questions and retry."
+                }
+                .into(),
+            )
+        });
+    }
+    hydrate_single_projection(rpc, b, ws).await;
+    hydrate_matter_detail(rpc, b, ws, &req.matter_id).await;
+    hydrate_conversation_window(rpc, b, ws, None).await;
+}
+
+#[test]
+fn decision_channels_keep_question_order_and_stable_retry_identity() {
+    let mut s = RuntimeSnapshot::default();
+    apply_wave3_verification_fixture(&mut s);
+    let mid = "matter-w3-593";
+    let ws = s.matter_details[mid].workspace_id.clone();
+    let bot = s.bots.iter().find(|b| b.workspace_id == ws).unwrap();
+    let proj = s.projections.get_mut(&ws).unwrap();
+    proj.logical_conversation_id = bot.effective_conversation_id().to_owned();
+    proj.actions =
+        vec![json!({"kind":"decision_gate","subject":{"gateId":"g"},"actionId":"act","version":9})];
+    let d = s.matter_details.get_mut(mid).unwrap();
+    d.decision_source = json!({"gateId":"g","questions":[{"questionId":"a","prompt":"first","options":[{"id":"o"}]},{"questionId":"b","prompt":"next","options":[{"id":"o"}]}]});
+    d.open_gate = crate::rpc::matter::decode_gate(&d.decision_source, mid);
+    let mut req = AnswerDecisionRequest {
+        workspace_id: ws,
+        matter_id: mid.into(),
+        gate_id: "g".into(),
+        question_id: "a".into(),
+        option_id: Some("o".into()),
+        text: None,
+    };
+    assert!(request(&mut s, &req).is_none());
+    req.question_id = "b".into();
+    let (method, data) = request(&mut s, &req).unwrap();
+    assert_eq!(method, "project.bot.answerDecisionGate");
+    assert_eq!(data["expectedVersion"], 9);
+    assert_eq!(
+        data["answers"],
+        json!([{"questionId":"a","optionId":"o"},{"questionId":"b","optionId":"o"}])
+    );
+    assert_eq!(request(&mut s, &req).unwrap().1, data);
+    let d = s.matter_details.get_mut(mid).unwrap();
+    d.decision_source =
+        json!({"requestId":"r","revision":3,"question":"which","options":[{"id":"o"}]});
+    d.open_gate = crate::rpc::matter::decode_gate(&d.decision_source, mid);
+    assert!(request(&mut s, &req).is_none());
+    req.gate_id = "r".into();
+    req.question_id = "q-1".into();
+    let (method, data) = request(&mut s, &req).unwrap();
+    assert_eq!(method, "project.matter.answer_decision");
+    assert_eq!(
+        data["answer"],
+        json!({"requestId":"r","decisionRevision":3,"optionId":"o"})
+    );
+    assert!(data["inputId"].is_string() && data.get("operationId").is_none());
+}
+
+pub(super) fn finalization(
+    s: &RuntimeSnapshot,
+    ws: &str,
+    mid: &str,
+    operation: &str,
+) -> Option<Value> {
+    let bot = s.bots.iter().find(|b| b.workspace_id == ws)?;
+    let p = s
+        .projections
+        .get(ws)
+        .filter(|p| p.logical_conversation_id == bot.effective_conversation_id())?;
+    let result = p
+        .items
+        .iter()
+        .find(|m| m.matter_id == mid)?
+        .result_id
+        .as_deref()?;
+    let a = p.actions.iter().find(|a| {
+        a["kind"] == "retry_finalization"
+            && a["enabled"] == true
+            && a["subject"]["resultId"] == result
+    })?;
+    Some(
+        json!({"workspaceId":ws,"botId":bot.effective_bot_id(),"logicalConversationId":p.logical_conversation_id,"operationId":operation,"actionId":a["actionId"].as_str()?,"expectedVersion":a["version"].as_u64()?}),
+    )
+}
+
+#[test]
+fn reopen_finalization_binds_projection_result_action_and_version() {
+    let mut s = RuntimeSnapshot::default();
+    s.bots.push(crate::rpc::BotListItem {
+        workspace_id: "w".into(),
+        bot_id: "b".into(),
+        logical_conversation_id: "c".into(),
+        ..Default::default()
+    });
+    s.projections.insert("w".into(),serde_json::from_value(json!({"logicalConversationId":"c","items":[{"matterId":"m","resultId":"r"}],"actions":[{"enabled":true,"kind":"retry_finalization","subject":{"resultId":"r"},"version":8,"actionId":"a"}]})).unwrap());
+    assert_eq!(
+        finalization(&s, "w", "m", "op").unwrap(),
+        json!({"workspaceId":"w","botId":"b","logicalConversationId":"c","operationId":"op","actionId":"a","expectedVersion":8})
+    );
+    s.projections.get_mut("w").unwrap().actions[0]["subject"]["resultId"] = json!("another");
+    assert!(finalization(&s, "w", "m", "op").is_none());
+}

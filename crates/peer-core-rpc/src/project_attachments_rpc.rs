@@ -13,14 +13,17 @@
 use crate::{project_bot::encode_base64, protocol::RpcError, server::ServerContext};
 use peer_project_agent::{
     BotProfile, BotProfileStore, ProjectRegistry,
-    attachments::{MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, normalize_user_upload},
+    attachments::{
+        MAX_FILE_ATTACHMENT_BYTES, MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES,
+        normalize_user_upload, sanitize_attachment_filename,
+    },
     is_valid_workspace_id,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::Read,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -145,6 +148,52 @@ fn text_mime_for_ext(ext: &str) -> Option<&'static str> {
         "rs" | "py" | "go" | "java" | "c" | "h" | "cpp" | "hpp" | "sh" | "zsh" | "bash" | "sql"
         | "rb" | "php" | "swift" | "kt" => Some("text/plain"),
         _ => None,
+    }
+}
+
+fn file_mime_for_ext(ext: &str) -> Option<&'static str> {
+    match ext {
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
+        "mkv" => Some("video/x-matroska"),
+        "avi" => Some("video/x-msvideo"),
+        "mpeg" | "mpg" => Some("video/mpeg"),
+        "ogv" => Some("video/ogg"),
+        "3gp" => Some("video/3gpp"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "m4a" => Some("audio/mp4"),
+        "flac" => Some("audio/flac"),
+        "ogg" => Some("audio/ogg"),
+        "opus" => Some("audio/opus"),
+        "aac" => Some("audio/aac"),
+        "pdf" => Some("application/pdf"),
+        "zip" => Some("application/zip"),
+        "gz" | "tgz" => Some("application/gzip"),
+        "tar" => Some("application/x-tar"),
+        "7z" => Some("application/x-7z-compressed"),
+        "rar" => Some("application/vnd.rar"),
+        "bz2" => Some("application/x-bzip2"),
+        "xz" => Some("application/x-xz"),
+        "doc" => Some("application/msword"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "ppt" => Some("application/vnd.ms-powerpoint"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "epub" => Some("application/epub+zip"),
+        "wasm" => Some("application/wasm"),
+        "sqlite" | "db" => Some("application/vnd.sqlite3"),
+        other => text_mime_for_ext(other),
+    }
+}
+
+fn resolve_file_mime<'a>(explicit_mime: Option<&'a str>, ext: &str) -> &'a str {
+    let trimmed = explicit_mime.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        Some(m) if !m.eq_ignore_ascii_case("application/octet-stream") => m,
+        _ => file_mime_for_ext(ext).unwrap_or("application/octet-stream"),
     }
 }
 
@@ -568,8 +617,10 @@ fn is_protected_data_home_path(data_home: &Path, canon_target: &Path) -> bool {
         .any(|entry| *entry == first_str.as_ref())
 }
 
-fn stream_read_bounded(path: &Path, max_bytes: usize) -> Result<(Vec<u8>, String), &'static str> {
-    let mut file = File::open(path).map_err(|_| "NOT_FOUND")?;
+fn stream_read_from_file(
+    file: &mut File,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, String), &'static str> {
     let mut hasher = Sha256::new();
     let mut out = Vec::new();
     let mut buf = [0u8; STREAM_CHUNK_BYTES];
@@ -588,11 +639,124 @@ fn stream_read_bounded(path: &Path, max_bytes: usize) -> Result<(Vec<u8>, String
     Ok((out, digest))
 }
 
+fn ensure_private_dir(path: &Path) -> Result<(), &'static str> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("PATH_DENIED");
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(path).map_err(|_| "ATTACHMENT_WRITE_FAILED")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    let meta = fs::symlink_metadata(path).map_err(|_| "ATTACHMENT_WRITE_FAILED")?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("PATH_DENIED");
+    }
+    Ok(())
+}
+
+/// Stream-stage an opened regular file into
+/// `<ws_runtime_dir>/attachment-files/<sha256>/<sanitized_name>` using fixed 64 KiB
+/// chunks (zero whole-file RAM buffering), `0o600` temp file permissions, atomic rename,
+/// and content-addressed deduplication.
+fn stream_stage_managed_file(
+    ws_runtime_dir: &Path,
+    source: &mut File,
+    sanitized_name: &str,
+) -> Result<(String, u64), &'static str> {
+    let files_root = ws_runtime_dir.join("attachment-files");
+    ensure_private_dir(&files_root)?;
+
+    let tmp_path = files_root.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let mut open_tmp = fs::OpenOptions::new();
+    open_tmp.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_tmp.mode(0o600);
+    }
+    let mut tmp_file = open_tmp
+        .open(&tmp_path)
+        .map_err(|_| "ATTACHMENT_WRITE_FAILED")?;
+
+    let stream_res = (|| -> Result<(String, u64), &'static str> {
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+        let mut buf = [0u8; STREAM_CHUNK_BYTES];
+        loop {
+            let n = source
+                .read(&mut buf)
+                .map_err(|_| "ATTACHMENT_READ_FAILED")?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_FILE_ATTACHMENT_BYTES {
+                return Err("ATTACHMENT_TOO_LARGE");
+            }
+            hasher.update(&buf[..n]);
+            tmp_file
+                .write_all(&buf[..n])
+                .map_err(|_| "ATTACHMENT_WRITE_FAILED")?;
+        }
+        if total == 0 {
+            return Err("ATTACHMENT_EMPTY");
+        }
+        let _ = tmp_file.sync_all();
+        Ok((format!("{:x}", hasher.finalize()), total))
+    })();
+    drop(tmp_file);
+
+    let (digest, total) = match stream_res {
+        Ok(pair) => pair,
+        Err(code) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(code);
+        }
+    };
+
+    let digest_dir = files_root.join(&digest);
+    if let Err(code) = ensure_private_dir(&digest_dir) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(code);
+    }
+
+    let final_path = digest_dir.join(sanitized_name);
+    if let Ok(existing) = fs::symlink_metadata(&final_path) {
+        if existing.file_type().is_symlink() || !existing.is_file() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err("PATH_DENIED");
+        }
+        if existing.len() == total {
+            let _ = fs::remove_file(&tmp_path);
+            return Ok((digest, total));
+        }
+    }
+
+    if fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        if let Ok(existing) = fs::symlink_metadata(&final_path)
+            && !existing.file_type().is_symlink()
+            && existing.is_file()
+            && existing.len() == total
+        {
+            return Ok((digest, total));
+        }
+        return Err("ATTACHMENT_WRITE_FAILED");
+    }
+
+    Ok((digest, total))
+}
+
 fn write_canonical_draft_blob(
     ws_runtime_dir: &Path,
     normalized: &Value,
 ) -> Result<String, &'static str> {
-    // Match exact JS `normalizeUserUpload` key order (`id, name, mimeType, size, sourceKind, kind, [dataUrl | text]`).
+    // Match exact canonical upload key order (`id, name, mimeType, size, sourceKind, kind, [dataUrl | text | blobDigest]`).
     let mut ordered = Vec::new();
     let push_str = |vec: &mut Vec<String>, key: &str, val: &str| {
         let encoded = serde_json::to_string(val).unwrap_or_else(|_| "\"\"".to_owned());
@@ -630,6 +794,9 @@ fn write_canonical_draft_blob(
     }
     if let Some(text) = normalized.get("text").and_then(Value::as_str) {
         push_str(&mut ordered, "text", text);
+    }
+    if let Some(blob_digest) = normalized.get("blobDigest").and_then(Value::as_str) {
+        push_str(&mut ordered, "blobDigest", blob_digest);
     }
     let body = format!("{{{}}}", ordered.join(","));
     let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
@@ -676,11 +843,27 @@ pub(crate) fn ingest_attachment_path(
     if !req_path.is_absolute() {
         return Err("PATH_DENIED");
     }
+    let lmeta = fs::symlink_metadata(req_path).map_err(|_| "NOT_FOUND")?;
+    if lmeta.file_type().is_symlink() {
+        return Err("PATH_DENIED");
+    }
+    if !lmeta.is_file() {
+        return Err("INVALID_ATTACHMENT");
+    }
     let canon = fs::canonicalize(req_path).map_err(|_| "NOT_FOUND")?;
     if is_protected_data_home_path(data_home, &canon) {
         return Err("PATH_DENIED");
     }
-    let meta = fs::symlink_metadata(&canon).map_err(|_| "NOT_FOUND")?;
+    let mut source_file = peer_store::open_readonly_nofollow(req_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            "NOT_FOUND"
+        } else {
+            "PATH_DENIED"
+        }
+    })?;
+    let meta = source_file
+        .metadata()
+        .map_err(|_| "ATTACHMENT_READ_FAILED")?;
     if !meta.is_file() {
         return Err("INVALID_ATTACHMENT");
     }
@@ -696,8 +879,9 @@ pub(crate) fn ingest_attachment_path(
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "file".to_owned());
-    let ext = canon
+    let ext = Path::new(&file_name)
         .extension()
+        .or_else(|| canon.extension())
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
@@ -709,13 +893,17 @@ pub(crate) fn ingest_attachment_path(
 
     if let Some((img_ext, mime)) = image_info {
         if meta.len() == 0 {
-            return Err("INVALID_ATTACHMENT");
+            return Err("ATTACHMENT_EMPTY");
         }
         if meta.len() as usize > MAX_IMAGE_ATTACHMENT_BYTES {
             return Err("ATTACHMENT_TOO_LARGE");
         }
-        let (bytes, blob_digest) = stream_read_bounded(&canon, MAX_IMAGE_ATTACHMENT_BYTES)?;
-        if bytes.is_empty() || !matches_raster_magic(mime, &bytes) {
+        let (bytes, blob_digest) =
+            stream_read_from_file(&mut source_file, MAX_IMAGE_ATTACHMENT_BYTES)?;
+        if bytes.is_empty() {
+            return Err("ATTACHMENT_EMPTY");
+        }
+        if !matches_raster_magic(mime, &bytes) {
             return Err("INVALID_ATTACHMENT");
         }
         let blob_path = ws_runtime_dir
@@ -757,62 +945,68 @@ pub(crate) fn ingest_attachment_path(
     let text_mime = explicit_mime
         .filter(|m| m.starts_with("text/") || *m == "application/json" || *m == "application/xml")
         .or_else(|| text_mime_for_ext(&ext));
-    if let Some(mime) = text_mime {
-        if meta.len() as usize > MAX_TEXT_ATTACHMENT_BYTES {
-            return Err("ATTACHMENT_TOO_LARGE");
+    if let Some(mime) = text_mime
+        && meta.len() as usize <= MAX_TEXT_ATTACHMENT_BYTES
+    {
+        let (bytes, content_digest) =
+            stream_read_from_file(&mut source_file, MAX_TEXT_ATTACHMENT_BYTES)?;
+        if let Ok(text) = String::from_utf8(bytes) {
+            let id = explicit_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("att-{}", &content_digest[..16]));
+            let raw_upload = json!({
+                "id": id,
+                "name": file_name,
+                "mimeType": mime,
+                "size": text.len(),
+                "sourceKind": "user_upload",
+                "kind": "text",
+                "text": text,
+            });
+            let hydrated = normalize_user_upload(&raw_upload).map_err(|_| "INVALID_ATTACHMENT")?;
+            let draft_digest = write_canonical_draft_blob(&ws_runtime_dir, &hydrated)?;
+            let summary = json!({
+                "id": hydrated["id"],
+                "name": hydrated["name"],
+                "mimeType": hydrated["mimeType"],
+                "size": hydrated["size"],
+                "sourceKind": "user_upload",
+                "kind": "text",
+                "draftBlobDigest": draft_digest,
+            });
+            return Ok(IngestedAttachment { summary, hydrated });
         }
-        let (bytes, content_digest) = stream_read_bounded(&canon, MAX_TEXT_ATTACHMENT_BYTES)?;
-        let text = String::from_utf8(bytes).map_err(|_| "INVALID_ATTACHMENT")?;
-        let id = explicit_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("att-{}", &content_digest[..16]));
-        let raw_upload = json!({
-            "id": id,
-            "name": file_name,
-            "mimeType": mime,
-            "size": text.len(),
-            "sourceKind": "user_upload",
-            "kind": "text",
-            "text": text,
-        });
-        let hydrated = normalize_user_upload(&raw_upload).map_err(|_| "INVALID_ATTACHMENT")?;
-        let draft_digest = write_canonical_draft_blob(&ws_runtime_dir, &hydrated)?;
-        let summary = json!({
-            "id": hydrated["id"],
-            "name": hydrated["name"],
-            "mimeType": hydrated["mimeType"],
-            "size": hydrated["size"],
-            "sourceKind": "user_upload",
-            "kind": "text",
-            "draftBlobDigest": draft_digest,
-        });
-        return Ok(IngestedAttachment { summary, hydrated });
+        // Re-open the verified file handle if non-UTF-8 text bytes fell through to managed file staging.
+        source_file = peer_store::open_readonly_nofollow(req_path).map_err(|_| "PATH_DENIED")?;
     }
 
-    // Unsupported binary file: record bounded metadata without reading unbounded content.
-    let size = meta.len();
+    // Managed content-addressed streaming file staging (`kind: "file"`) for videos, audio,
+    // PDFs, archives, binary files, non-UTF-8 text, and oversized (> 512 KiB) text/log files.
+    if meta.len() == 0 {
+        return Err("ATTACHMENT_EMPTY");
+    }
+    if meta.len() > MAX_FILE_ATTACHMENT_BYTES {
+        return Err("ATTACHMENT_TOO_LARGE");
+    }
+    let sanitized_name = sanitize_attachment_filename(&file_name);
+    let mime = resolve_file_mime(explicit_mime, &ext);
+    let (blob_digest, staged_bytes) =
+        stream_stage_managed_file(&ws_runtime_dir, &mut source_file, &sanitized_name)?;
     let id = explicit_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| {
-            let key = format!("{}:{size}", canon.to_string_lossy());
-            let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
-            format!("att-{}", &hash[..16])
-        });
-    let mime = explicit_mime
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("application/octet-stream");
+        .unwrap_or_else(|| format!("att-{}", &blob_digest[..16]));
     let raw_upload = json!({
         "id": id,
-        "name": file_name,
+        "name": sanitized_name,
         "mimeType": mime,
-        "size": size,
+        "size": staged_bytes,
         "sourceKind": "user_upload",
-        "kind": "unsupported",
+        "kind": "file",
+        "blobDigest": blob_digest,
     });
     let hydrated = normalize_user_upload(&raw_upload).map_err(|_| "INVALID_ATTACHMENT")?;
     let draft_digest = write_canonical_draft_blob(&ws_runtime_dir, &hydrated)?;
@@ -822,7 +1016,8 @@ pub(crate) fn ingest_attachment_path(
         "mimeType": hydrated["mimeType"],
         "size": hydrated["size"],
         "sourceKind": "user_upload",
-        "kind": "unsupported",
+        "kind": "file",
+        "blobDigest": blob_digest,
         "draftBlobDigest": draft_digest,
     });
     Ok(IngestedAttachment { summary, hydrated })
@@ -861,20 +1056,54 @@ pub fn handle_attachments_ingest_path(
     }
 }
 
+fn strip_client_path_fields(mut value: Value) -> Value {
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("localPath");
+        obj.remove("sourcePath");
+        obj.remove("filePath");
+    }
+    value
+}
+
 /// Resolve an incoming attachment object that may carry `localPath`/`sourcePath`,
-/// `draftBlobDigest`, or a draft-backed `id` for `surface` into a full upload object.
+/// `draftBlobDigest`, `blobDigest` (`kind: "file"`), or a draft-backed `id` for `surface`
+/// into a canonical upload object. Always strips untrusted client path fields.
 pub(crate) fn resolve_incoming_attachment(
     ctx: &ServerContext,
     workspace_id: &str,
     surface: Option<&str>,
     item: Value,
 ) -> Result<Value, &'static str> {
+    if item.get("kind").and_then(Value::as_str) == Some("file")
+        && item
+            .get("blobDigest")
+            .and_then(Value::as_str)
+            .is_some_and(valid_sha256_hex)
+    {
+        return Ok(strip_client_path_fields(item));
+    }
+
     let missing_body = item
         .get("dataUrl")
         .and_then(Value::as_str)
         .map(str::trim)
         .is_none_or(str::is_empty)
         && item.get("text").and_then(Value::as_str).is_none();
+
+    if missing_body && let Some(digest) = item.get("draftBlobDigest").and_then(Value::as_str) {
+        let hydrated = ctx
+            .project_host
+            .host()
+            .drafts()
+            .read_blob_by_digest(workspace_id, digest)
+            .map_err(|err| err.code)?;
+        if let Some(expected_id) = item.get("id").and_then(Value::as_str)
+            && hydrated.get("id").and_then(Value::as_str) != Some(expected_id)
+        {
+            return Err("INVALID_ATTACHMENT");
+        }
+        return Ok(strip_client_path_fields(hydrated));
+    }
 
     if missing_body
         && let Some(local_path) = item
@@ -891,26 +1120,10 @@ pub(crate) fn resolve_incoming_attachment(
             item.get("name").and_then(Value::as_str),
             item.get("mimeType").and_then(Value::as_str),
         )?;
-        return Ok(ingested.hydrated);
+        return Ok(strip_client_path_fields(ingested.hydrated));
     }
 
-    if missing_body && let Some(digest) = item.get("draftBlobDigest").and_then(Value::as_str) {
-        let hydrated = ctx
-            .project_host
-            .host()
-            .drafts()
-            .read_blob_by_digest(workspace_id, digest)
-            .map_err(|err| err.code)?;
-        if let Some(expected_id) = item.get("id").and_then(Value::as_str)
-            && hydrated.get("id").and_then(Value::as_str) != Some(expected_id)
-        {
-            return Err("INVALID_ATTACHMENT");
-        }
-        return Ok(hydrated);
-    }
-
-    // Fallback: look up draft-backed upload by `id` on `surface` (replaces Electron
-    // `compactDraftBackedAttachments` reading `input-drafts/<surface>.json` from disk).
+    // Fallback: look up draft-backed upload by `id` on `surface`.
     if missing_body
         && let Some(att_id) = item.get("id").and_then(Value::as_str)
         && let Some(surf) = surface.filter(|s| matches!(*s, "desktop" | "quick_chat" | "tui"))
@@ -932,11 +1145,11 @@ pub(crate) fn resolve_incoming_attachment(
                 .drafts()
                 .read_blob_by_digest(workspace_id, digest)
         {
-            return Ok(hydrated);
+            return Ok(strip_client_path_fields(hydrated));
         }
     }
 
-    Ok(item)
+    Ok(strip_client_path_fields(item))
 }
 
 /// Resolve any `localPath`/`sourcePath` or `draftBlobDigest` entries inside
@@ -955,9 +1168,15 @@ pub(crate) fn hydrate_draft_write_uploads(
     let needs_hydration = uploads.iter().any(|item| {
         item.get("localPath").is_some()
             || item.get("sourcePath").is_some()
+            || item.get("filePath").is_some()
             || (item.get("draftBlobDigest").is_some()
                 && item.get("dataUrl").is_none()
-                && item.get("text").is_none())
+                && item.get("text").is_none()
+                && !(item.get("kind").and_then(Value::as_str) == Some("file")
+                    && item
+                        .get("blobDigest")
+                        .and_then(Value::as_str)
+                        .is_some_and(valid_sha256_hex)))
     });
     if !needs_hydration {
         return Ok(Value::Object(obj));
@@ -982,6 +1201,7 @@ pub(crate) fn hydrate_draft_write_uploads(
                 "kind",
                 "dataUrl",
                 "text",
+                "blobDigest",
             ] {
                 if let Some(v) = map.get(key) {
                     clean.insert(key.to_owned(), v.clone());
@@ -994,4 +1214,146 @@ pub(crate) fn hydrate_draft_write_uploads(
     }
     obj.insert("uploads".to_owned(), Value::Array(resolved));
     Ok(Value::Object(obj))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peer_project_agent::attachments::resolve_workspace_file_attachment_path;
+    use tempfile::tempdir;
+
+    fn setup_active_workspace(home: &Path, ws_id: &str) {
+        let store = BotProfileStore::new(home);
+        let conv_id = format!("conv-{ws_id}");
+        store
+            .create(&peer_project_agent::CreateBotProfile {
+                workspace_id: ws_id,
+                display_name: "Test Bot",
+                managed: false,
+                agent_conversation_id: &conv_id,
+                avatar_salt: ws_id,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn ingest_stages_video_and_oversized_text_and_deduplicates_safely() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+        let ws = "ws-media-1";
+        setup_active_workspace(&home, ws);
+
+        // 1. Video (.mp4) streams into attachment-files/<sha256>/<sanitized_name> with video/mp4 MIME.
+        let video_src = src_dir.join("演示 视频 (1).mp4");
+        let video_bytes = vec![
+            0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2',
+        ];
+        fs::write(&video_src, &video_bytes).unwrap();
+        let expected_digest = format!("{:x}", Sha256::digest(&video_bytes));
+
+        let ingested = ingest_attachment_path(
+            &home,
+            ws,
+            video_src.to_str().unwrap(),
+            Some("att-vid-1"),
+            None,
+            Some("application/octet-stream"),
+        )
+        .unwrap();
+        assert_eq!(ingested.summary["kind"], "file");
+        assert_eq!(ingested.summary["mimeType"], "video/mp4");
+        assert_eq!(ingested.summary["size"], video_bytes.len());
+        assert_eq!(ingested.summary["blobDigest"], expected_digest);
+        assert_eq!(ingested.summary["name"], "演示_视频_1.mp4");
+        assert!(
+            ingested.summary["draftBlobDigest"]
+                .as_str()
+                .is_some_and(valid_sha256_hex)
+        );
+        assert!(ingested.hydrated.get("localPath").is_none());
+        assert!(ingested.hydrated.get("filePath").is_none());
+
+        let resolved = resolve_workspace_file_attachment_path(&home, ws, &ingested.hydrated)
+            .expect("staged video must resolve inside attachment-files");
+        assert_eq!(fs::read(&resolved).unwrap(), video_bytes);
+
+        // Deduplicate on second ingest and leave zero .tmp leftovers.
+        let again = ingest_attachment_path(
+            &home,
+            ws,
+            video_src.to_str().unwrap(),
+            Some("att-vid-2"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(again.summary["blobDigest"], expected_digest);
+        let att_root = home
+            .join("project-runtime")
+            .join(ws)
+            .join("attachment-files");
+        for entry in fs::read_dir(&att_root).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".tmp"),
+                "unexpected leftover temp file: {name}"
+            );
+        }
+
+        // 2. Oversized text (> 512 KiB) automatically routes to kind: "file" instead of failing.
+        let large_log = src_dir.join("server.log");
+        let log_bytes = vec![b'L'; MAX_TEXT_ATTACHMENT_BYTES + 4096];
+        fs::write(&large_log, &log_bytes).unwrap();
+        let log_ingested = ingest_attachment_path(
+            &home,
+            ws,
+            large_log.to_str().unwrap(),
+            None,
+            None,
+            Some("text/plain"),
+        )
+        .unwrap();
+        assert_eq!(log_ingested.summary["kind"], "file");
+        assert_eq!(log_ingested.summary["mimeType"], "text/plain");
+        assert_eq!(log_ingested.summary["size"], log_bytes.len());
+        assert!(
+            resolve_workspace_file_attachment_path(&home, ws, &log_ingested.hydrated).is_some()
+        );
+
+        // 3. Empty file returns ATTACHMENT_EMPTY; directory returns INVALID_ATTACHMENT.
+        let empty_mp4 = src_dir.join("empty.mp4");
+        fs::write(&empty_mp4, b"").unwrap();
+        assert_eq!(
+            ingest_attachment_path(&home, ws, empty_mp4.to_str().unwrap(), None, None, None).err(),
+            Some("ATTACHMENT_EMPTY")
+        );
+        assert_eq!(
+            ingest_attachment_path(&home, ws, src_dir.to_str().unwrap(), None, None, None).err(),
+            Some("INVALID_ATTACHMENT")
+        );
+
+        // 4. Symlink source is rejected with PATH_DENIED.
+        #[cfg(unix)]
+        {
+            let link = src_dir.join("link.mp4");
+            std::os::unix::fs::symlink(&video_src, &link).unwrap();
+            assert_eq!(
+                ingest_attachment_path(&home, ws, link.to_str().unwrap(), None, None, None).err(),
+                Some("PATH_DENIED")
+            );
+        }
+
+        // 5. Sparse file exceeding 512 MiB returns ATTACHMENT_TOO_LARGE without buffering.
+        let huge_bin = src_dir.join("huge.bin");
+        let f = File::create(&huge_bin).unwrap();
+        f.set_len(MAX_FILE_ATTACHMENT_BYTES + 1).unwrap();
+        drop(f);
+        assert_eq!(
+            ingest_attachment_path(&home, ws, huge_bin.to_str().unwrap(), None, None, None).err(),
+            Some("ATTACHMENT_TOO_LARGE")
+        );
+    }
 }

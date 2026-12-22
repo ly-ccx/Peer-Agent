@@ -32,6 +32,8 @@ pub struct RuntimeManifest {
     pub transport: RuntimeTransport,
     pub discovery: RuntimeDiscoverySpec,
     pub auth_modes: Vec<RuntimeAuthModeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_actions: Option<RuntimeAuthActions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_policy: Option<RuntimeAcpPolicy>,
     pub permission_mapping: RuntimePermissionProjection,
@@ -159,6 +161,8 @@ pub struct RuntimeDeclaredCapabilities {
     pub model_catalog: bool,
     pub usage_accounting: bool,
     pub mcp_injection: bool,
+    #[serde(default)]
+    pub managed_cli_control: bool,
     pub native_browser: bool,
 }
 
@@ -320,6 +324,8 @@ pub struct RuntimeInstanceStoreSnapshot {
     pub revision: u64,
     pub default_instance_id: String,
     pub instances: Vec<RuntimeInstanceConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_manifests: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -369,11 +375,37 @@ pub enum RuntimeInstancesProbeInput {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeInstanceProbeResult {
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_diagnostic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_model_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_model_count: Option<usize>,
     #[serde(flatten)]
     pub observed: RuntimeProbeResult,
     pub manifest_id: String,
     pub transport: RuntimeTransport,
     pub installation_path: Option<String>,
+    #[serde(default)]
+    pub display_path: Option<String>,
+    #[serde(default)]
+    pub resolved_path: Option<String>,
+    #[serde(default)]
+    pub effective_config_dir: Option<String>,
+    #[serde(default)]
+    pub config_dir_source: Option<String>,
+    #[serde(default)]
+    pub install_state: String,
+    #[serde(default)]
+    pub protocol_state: String,
+    #[serde(default)]
+    pub auth_state: String,
+    #[serde(default)]
+    pub catalog_source: String,
+    #[serde(default)]
+    pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
     pub admitted: bool,
@@ -431,4 +463,14 @@ pub enum RuntimePoolReleaseInput {
 pub struct RuntimePoolReleaseResult {
     pub released_count: usize,
     pub skipped_busy_count: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeAuthActions {
+    pub login_command: Vec<String>,
+    pub status_command: Vec<String>,
+    pub config_dir_env: Option<String>,
+    pub official_docs_url: String,
+    pub interactive_hint: Option<String>,
 }

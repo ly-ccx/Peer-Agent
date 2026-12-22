@@ -67,9 +67,11 @@ async fn initialize(cli: &mut ManagedCli) -> Result<Value, &'static str> {
         None
     })
     .await;
-    result
-        .map_err(|_| "runtime_probe_timeout")?
-        .ok_or("runtime_handshake_failed")
+    match result {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => Err(cli.failure_code("runtime_handshake_failed").await),
+        Err(_) => Err(cli.failure_code("runtime_probe_timeout").await),
+    }
 }
 
 pub(super) fn verify_version(version: &str) -> Result<(), &'static str> {
@@ -226,6 +228,7 @@ pub struct ClaudeStreamJsonDriver {
     scope: PathBuf,
     home: PathBuf,
     protected: Vec<PathBuf>,
+    attachment_root: Option<PathBuf>,
     permissions: ClaudePermissions,
     shell_denial: peer_sandbox::claude_shell_gate::DenialReason,
     session: String,
@@ -241,9 +244,11 @@ pub struct ClaudeStreamJsonDriver {
     current_message: Option<String>,
     frames: VecDeque<ClaudeObservation>,
     deferred_approvals: VecDeque<Box<ClaudeToolRequest>>,
+    api_failure: Option<(&'static str, tokio::time::Instant)>,
     initialized: bool,
     model: Option<String>,
     observed_usage: Option<UsageAmounts>,
+    pub observed_reference: Option<f64>,
     last_error_detail: Option<String>,
     tool_inputs: BTreeMap<String, Value>,
     evidence_inputs: BTreeMap<String, Value>,
@@ -313,6 +318,16 @@ impl ClaudeStreamJsonDriver {
 
     pub fn last_error_detail(&self) -> Option<&str> {
         self.last_error_detail.as_deref()
+    }
+
+    pub fn set_attachment_read_root(&mut self, root: PathBuf) {
+        self.attachment_root = Some(root);
+    }
+
+    fn is_allowed_attachment_read(&self, target: &Path, allow_dir: bool) -> bool {
+        self.attachment_root.as_deref().is_some_and(|root| {
+            crate::providers::mounted_attachment_read(root, target, allow_dir).is_some()
+        })
     }
 
     pub fn take_tool_input(&mut self, id: &str) -> Option<Value> {
@@ -521,6 +536,7 @@ impl ClaudeStreamJsonDriver {
             scope,
             home,
             protected,
+            attachment_root: None,
             permissions,
             shell_denial,
             session,
@@ -536,9 +552,11 @@ impl ClaudeStreamJsonDriver {
             current_message: None,
             frames: VecDeque::new(),
             deferred_approvals: VecDeque::new(),
+            api_failure: None,
             initialized: false,
             model: None,
             observed_usage: None,
+            observed_reference: None,
             last_error_detail: None,
             tool_inputs: BTreeMap::new(),
             evidence_inputs: BTreeMap::new(),
@@ -635,6 +653,22 @@ impl ClaudeStreamJsonDriver {
             if let Some(frame) = self.frames.pop_front() {
                 return Ok(frame);
             }
+            if let Some((reason, deadline)) = self.api_failure {
+                let frame = tokio::select! {
+                    _ = cancel.cancelled() => return Err("CANCELLED"),
+                    frame = tokio::time::timeout_at(deadline,self.cli.observed_line(1024*1024)) => frame,
+                };
+                let Ok(Ok(bytes)) = frame else {
+                    return Err(if reason == "authentication failed" {
+                        "claude_auth_result_unconfirmed"
+                    } else {
+                        "claude_api_result_unconfirmed"
+                    });
+                };
+                self.observe(&serde_json::from_slice(&bytes).map_err(|_| "runtime_invalid_frame")?)
+                    .await?;
+                continue;
+            }
             if self.approved.is_empty()
                 && let Some(request) = self.deferred_approvals.pop_front()
             {
@@ -647,8 +681,10 @@ impl ClaudeStreamJsonDriver {
                 biased;
                 _ = cancel.cancelled() => return Err("CANCELLED"),
                 frame = self.cli.observed_line(1024 * 1024) => {
-                    let value = serde_json::from_slice(&frame?)
-                        .map_err(|_| "runtime_invalid_frame")?;
+                    let frame=match frame {Ok(bytes)=>bytes,Err(code)=>return Err(self.cli.failure_code(code).await)};
+                    let Ok(value) = serde_json::from_slice(&frame) else {
+                        return Err(self.cli.failure_code("runtime_invalid_frame").await);
+                    };
                     self.observe(&value).await?;
                 }
                 accepted = self.hook.listener.accept() => {
@@ -705,7 +741,12 @@ impl ClaudeStreamJsonDriver {
                 let command = request.tool_input["command"].as_str();
                 if tool == "Bash"
                     && !cancel.is_cancelled()
-                    && command.is_some_and(|cmd| self.permissions.allows_bash_command(cmd))
+                    && command.is_some_and(|cmd| {
+                        self.permissions.allows_bash_command_with_attachments(
+                            cmd,
+                            self.attachment_root.as_deref(),
+                        )
+                    })
                     && let Some(digest) = param_hash
                 {
                     self.approved
@@ -718,8 +759,12 @@ impl ClaudeStreamJsonDriver {
                 }
                 if tool == "Bash"
                     && !cancel.is_cancelled()
-                    && let Some(cmd) =
-                        command.filter(|cmd| self.permissions.admits_bash_for_approval(cmd))
+                    && let Some(cmd) = command.filter(|cmd| {
+                        self.permissions.admits_bash_for_approval_with_attachments(
+                            cmd,
+                            self.attachment_root.as_deref(),
+                        )
+                    })
                     && let Some(digest) = param_hash
                 {
                     return Ok(Some(ClaudeToolRequest {
@@ -737,9 +782,12 @@ impl ClaudeStreamJsonDriver {
                 }
                 if self.permissions.is_read_only() {
                     denial_reason = "runtime_shell_permission_tier_denied";
-                } else if tool == "Bash"
-                    && command.is_some_and(super::permissions::command_accesses_protected_resource)
-                {
+                } else if tool == "Bash" && command.is_some_and(|cmd| {
+                    crate::providers::tool_security::command_accesses_protected_with_attachments(
+                        cmd,
+                        self.attachment_root.as_deref(),
+                    )
+                }) {
                     denial_reason = "protected_command_denied";
                 }
                 self.denied.insert(request.tool_use_id.clone());
@@ -787,7 +835,7 @@ impl ClaudeStreamJsonDriver {
             && let Some((tool, target)) = self.discovery_target(&request)
             && self.permissions.decide(
                 RuntimeToolAccess::Read,
-                target.starts_with(&self.scope),
+                target.starts_with(&self.scope) || self.is_allowed_attachment_read(&target, true),
                 false,
             ) == RuntimePermissionDecision::CheckGrant
             && let Some(digest) = super::approval::digest(&request.tool_input)
@@ -810,9 +858,10 @@ impl ClaudeStreamJsonDriver {
             return Ok(None);
         }
         if fresh && let Some((tool, target, access)) = self.tool_target(&request) {
-            let decision = self
-                .permissions
-                .decide(access, target.starts_with(&self.scope), false);
+            let in_scope = target.starts_with(&self.scope)
+                || (access == RuntimeToolAccess::Read
+                    && self.is_allowed_attachment_read(&target, false));
+            let decision = self.permissions.decide(access, in_scope, false);
             if decision != RuntimePermissionDecision::Deny
                 && let Some(digest) = super::approval::digest(&request.tool_input)
                 && let Some(stamp) = TargetStamp::read(&target)
@@ -925,6 +974,13 @@ impl ClaudeStreamJsonDriver {
                     return None;
                 }
                 let raw_path = Path::new(raw);
+                if raw_path.is_absolute()
+                    && let Some(att_root) = self.attachment_root.as_deref()
+                    && let Some(mounted) =
+                        crate::providers::mounted_attachment_read(att_root, raw_path, true)
+                {
+                    return Some((tool, mounted));
+                }
                 let has_parent_dir = raw_path
                     .components()
                     .any(|component| matches!(component, std::path::Component::ParentDir));
@@ -974,6 +1030,14 @@ impl ClaudeStreamJsonDriver {
             if !only(&["file_path", "offset", "limit", "pages"]) {
                 return None;
             }
+            if raw.is_absolute()
+                && let Some(att_root) = self.attachment_root.as_deref()
+                && let Some(mounted) =
+                    crate::providers::mounted_attachment_read(att_root, raw, false)
+                && mounted.is_file()
+            {
+                return Some(("Read", mounted, RuntimeToolAccess::Read));
+            }
             let candidate = if raw.is_absolute() {
                 raw.to_path_buf()
             } else {
@@ -1019,11 +1083,18 @@ impl ClaudeStreamJsonDriver {
                 .strip_prefix(&self.scope)
                 .is_ok_and(|path| !protected_runtime_path(path))
             && !self.protected.iter().any(|root| target.starts_with(root))
+            && !self
+                .attachment_root
+                .as_deref()
+                .is_some_and(|root| target.starts_with(root))
     }
 
     fn safe_read_target(&self, target: &Path) -> bool {
         if self.protected.iter().any(|root| target.starts_with(root)) {
             return false;
+        }
+        if self.is_allowed_attachment_read(target, true) {
+            return true;
         }
         if let Ok(rel) = target.strip_prefix(&self.scope) {
             return !protected_runtime_path(rel);
@@ -1074,7 +1145,10 @@ impl ClaudeStreamJsonDriver {
                 allowed
                     && cwd == &self.scope
                     && self.scope.is_dir()
-                    && self.permissions.admits_bash_for_approval(command)
+                    && self.permissions.admits_bash_for_approval_with_attachments(
+                        command,
+                        self.attachment_root.as_deref(),
+                    )
             }
         };
         let summary = summarize_claude_input(request.tool, request.input.as_ref());
@@ -1162,7 +1236,7 @@ impl ClaudeStreamJsonDriver {
     }
 
     async fn observe(&mut self, event: &Value) -> Result<(), &'static str> {
-        if event["type"] == "error" || (event["type"] == "assistant" && !event["error"].is_null()) {
+        if event["type"] == "error" {
             return Err("runtime_invalid_frame");
         }
         if event["type"] == "control_request" {
@@ -1181,6 +1255,18 @@ impl ClaudeStreamJsonDriver {
             && event["session_id"].is_null();
         if !pre_init_error_result && event["session_id"] != self.session {
             return Err("runtime_scope_mismatch");
+        }
+        if let Some(reason) = assistant_failure(event)? {
+            self.api_failure
+                .get_or_insert((reason, tokio::time::Instant::now() + Duration::from_secs(3)));
+            self.last_error_detail = Some(reason.into());
+            return Ok(());
+        }
+        if self.api_failure.is_some() && event["type"] != "result" {
+            return Ok(());
+        }
+        if self.api_failure.is_some() && event["is_error"] != true {
+            return Err("runtime_attempt_effect_unknown");
         }
         if event["type"] == "system" && event["subtype"] == "init" {
             self.initialized = true;
@@ -1382,6 +1468,7 @@ impl ClaudeStreamJsonDriver {
             let reference = event["total_cost_usd"]
                 .as_f64()
                 .filter(|v| v.is_finite() && *v >= 0.0);
+            self.observed_reference = reference;
             transcript.settle_claude_usage(
                 identity,
                 &self.session,
@@ -1393,7 +1480,11 @@ impl ClaudeStreamJsonDriver {
             )?;
         }
         if !success {
-            self.last_error_detail = extract_claude_error_detail(event);
+            self.last_error_detail = self
+                .api_failure
+                .take()
+                .map(|(reason, _)| reason.to_owned())
+                .or_else(|| extract_claude_error_detail(event));
         }
         transcript.finish(
             identity,
@@ -1630,6 +1721,29 @@ fn sanitize_claude_tool_input(input: &Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+fn assistant_failure(event: &Value) -> Result<Option<&'static str>, &'static str> {
+    if event["type"] != "assistant"
+        || (event["error"].is_null()
+            && event["api_error"].is_null()
+            && event["is_api_error_message"] != true)
+    {
+        return Ok(None);
+    }
+    let code = event["error"]
+        .as_str()
+        .or_else(|| event["api_error"].as_str())
+        .ok_or("runtime_invalid_frame")?;
+    Ok(Some(match code {
+        "authentication_failed" | "no_credential" => "authentication failed",
+        _ if event["api_error"] == "no_credential" => "authentication failed",
+        "billing_error" => "billing error",
+        "rate_limit" | "rate_limit_error" => "rate limit",
+        "invalid_request" | "invalid_request_error" => "invalid request",
+        "server_error" => "server error",
+        _ => "Claude API error",
+    }))
 }
 
 fn extract_claude_error_detail(event: &Value) -> Option<String> {

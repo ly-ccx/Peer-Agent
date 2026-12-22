@@ -189,6 +189,7 @@ impl RuntimeFields {
             next.fenced_checkouts.clone_from(&old.fenced_checkouts);
             next.model_feedback.clone_from(&old.model_feedback);
             next.installation.clone_from(&old.installation);
+            next.install_log.clone_from(&old.install_log);
             next.host_status.clone_from(&old.host_status);
             next.checked_turns.clone_from(&old.checked_turns);
             next.recovering.clone_from(&old.recovering);
@@ -228,6 +229,8 @@ impl RuntimeFields {
             }
             next.model_routing.clone_from(&old.model_routing);
             next.command_error.clone_from(&old.command_error);
+            // Quota consumers subscribe to live data; no shell layout or scroll reset.
+            next.usage_state.clone_from(&old.usage_state);
             next.runtime_catalog.clone_from(&old.runtime_catalog);
             next.runtime_directory.clone_from(&old.runtime_directory);
             old == &next

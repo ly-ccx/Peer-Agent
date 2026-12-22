@@ -5,6 +5,7 @@ use std::{fmt::Write, time::Instant};
 #[test]
 fn shadow_directory_catalog_and_registry() {
     let home = tempfile::tempdir().unwrap();
+    crate::test_model::seed_injected_model(home.path());
     let root = home.path();
     let directory = BotDirectory::new(root);
     let seed = uuid::Uuid::new_v4().to_string();

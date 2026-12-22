@@ -162,14 +162,29 @@ pub(super) async fn install(
         .operation_id
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    if operation_id.len() > 160
+        || !operation_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_:.-".contains(&b))
+    {
+        return Err(RpcError::invalid_params("invalid operationId"));
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
     let peer = ctx.peer.clone();
     let forward = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
-            let Ok(payload) = serde_json::to_value(&event) else {
+            let Ok(mut payload) = serde_json::to_value(&event) else {
                 continue;
             };
-            let _ = peer.notify("runtime.install.progress", payload).await;
+            if matches!(
+                payload["phase"].as_str(),
+                Some("extracting" | "installing_package")
+            ) {
+                payload["phase"] = json!("installing");
+            }
+            let _ = peer
+                .notify_caller("runtime.install.progress", payload)
+                .await;
         }
     });
     let receipt = peer_runtime::harness::install_managed_runtime(
@@ -186,7 +201,7 @@ pub(super) async fn install(
             tools: None,
         },
         move |event| {
-            let _ = tx.send(event);
+            let _ = tx.try_send(event);
         },
     )
     .await;
@@ -281,6 +296,87 @@ pub(super) async fn pool(
     }
 }
 
+pub(super) async fn open_login_terminal(
+    preview: bool,
+    ctx: &crate::server::ServerContext,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let input: RuntimeInstanceMutationInput = decode(params)?;
+    let revision = input
+        .expected_revision
+        .ok_or_else(|| RpcError::invalid_params("expectedRevision required"))?;
+    let id = input.instance_id;
+    let key = id.clone();
+    let selection = read_store(ctx, move |store| {
+        let snapshot = store.list()?;
+        check_revision(&snapshot, Some(revision))?;
+        Ok(FrozenRuntimeInstance {
+            revision,
+            instance: find_enabled(&snapshot, &key)?.clone(),
+        })
+    })
+    .await?;
+    let mut plan = peer_runtime::harness::login_plan(&selection)
+        .await
+        .map_err(RpcError::invalid_params)?;
+    if preview {
+        plan["revision"] = json!(revision);
+        plan["instanceId"] = json!(id);
+        plan["manifestId"] = json!(selection.instance.settings.manifest_id);
+        return Ok(plan);
+    }
+    let key = id.clone();
+    let next = read_store(ctx, move |store| store.begin_login(&key, revision)).await?;
+    peer_runtime::usage_snapshot::invalidate_runtime_quotas();
+    ctx.routing_probes().record(next, &[]);
+    RuntimePool::global()
+        .retire(&ctx.config.data_home, id, next)
+        .await;
+    plan["revision"] = json!(next);
+    plan["instanceId"] = json!(selection.instance.settings.instance_id);
+    plan["manifestId"] = json!(selection.instance.settings.manifest_id);
+    let receipt = ctx
+        .peer
+        .call_host(
+            "host.runtime.openLoginTerminal",
+            plan,
+            &ctx.peer.shutdown_child_token(),
+        )
+        .await?;
+    Ok(json!({"revision":next,"opened":receipt["opened"]==true,"requiresReprobe":true}))
+}
+
+fn default_eligible(v: &Value) -> bool {
+    v["admitted"] == true
+        && (v["state"] == "ready"
+            || (v["state"] == "connected"
+                && v["configured"] == true
+                && v["kind"] == "acp"
+                && v["authState"] == "unknown"
+                && v["protocolState"] == "passed"
+                && v["installState"] == "installed"))
+}
+#[test]
+fn default_requires_positive_core_state() {
+    let mut v = json!({"admitted":true,"configured":true,"kind":"acp","authState":"unknown","protocolState":"passed","installState":"installed","state":"connected"});
+    assert!(default_eligible(&v));
+    for k in [
+        "kind",
+        "configured",
+        "protocolState",
+        "installState",
+        "admitted",
+        "authState",
+    ] {
+        let mut bad = v.clone();
+        bad[k] = Value::Null;
+        assert!(!default_eligible(&bad));
+    }
+    for state in ["error", "auth_required", "unconfigured", "uninstalled"] {
+        v["state"] = state.into();
+        assert!(!default_eligible(&v));
+    }
+}
 async fn set_default(
     ctx: &crate::server::ServerContext,
     input: RuntimeInstanceMutationInput,
@@ -299,7 +395,7 @@ async fn set_default(
     .await?;
     let revision = selection.revision;
     let observation = probe_configured(&ctx.config.data_home, selection, true).await?;
-    if observation["admitted"] != true {
+    if !default_eligible(&observation) {
         let mut data = json!({
             "admissionCode": observation["admissionCode"],
             "admissionBlockers": observation["admissionBlockers"],
@@ -327,6 +423,7 @@ async fn probe_instances(
         return Err(RpcError::invalid_params("expected instanceId or all: true"));
     }
     RuntimeCatalog::refresh_discovery();
+    let targeted = matches!(&input, RuntimeInstancesProbeInput::Instance { .. });
     let (revision, candidates) = read_store(ctx, move |store| {
         let snapshot = store.list()?;
         let revision = snapshot.revision;
@@ -373,6 +470,9 @@ async fn probe_instances(
             let home = ctx.config.data_home.clone();
             workers.spawn(async move {
                 let frozen = FrozenRuntimeInstance { revision, instance };
+                if targeted && configured {
+                    RuntimeCatalog::recheck_account(&frozen);
+                }
                 probe_configured(&home, frozen, configured)
                     .await
                     .map(|result| (index, result))
@@ -424,6 +524,8 @@ async fn probe_configured(
             } else {
                 RuntimeCatalog::probe_discovered(&frozen).await
             };
+            // A successful version check does not make a failed catalog probe
+            // safe to expose. Keep version and diagnostics, redact all path aliases.
             if failure.as_ref().is_some_and(|failure| {
                 matches!(
                     failure.code.as_str(),
@@ -432,9 +534,12 @@ async fn probe_configured(
                         | "runtime_probe_timeout"
                         | "runtime_version_unparseable"
                         | "runtime_model_catalog_timeout"
+                        | "runtime_catalog_probe_timeout"
                 )
             }) {
                 observation.installation_path = None;
+                observation.display_path = None;
+                observation.resolved_path = None;
             }
             let mut response = json!(observation);
             if let Some(failure) = failure {

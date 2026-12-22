@@ -18,7 +18,7 @@ test('the declarative catalog is closed, coherent, and embedded in Rust', () => 
   assert.ok(elapsed < 250, `Cold catalog: ${elapsed.toFixed(2)} ms`);
   const handwritten = [
     'claude_code', 'codex', 'cursor_agent', 'custom_acp', 'gemini_cli', 'kimi_cli',
-    'kiro', 'opencode', 'peer', 'pi', 'qwen_code',
+    'kiro', 'omp', 'opencode', 'peer', 'pi', 'qwen_code',
   ];
   assert.deepEqual(manifests.slice(0, 23).map(({ id }) => id), [
     'codex', 'claude_code', 'opencode', 'cursor_agent', 'gemini_cli', 'github_copilot_cli',
@@ -63,7 +63,7 @@ test('the declarative catalog is closed, coherent, and embedded in Rust', () => 
     'node', 'python', 'python3',
   ]);
   const external = manifests.filter(manifest => manifest.id !== 'peer' && manifest.id !== 'custom_acp');
-  assert.equal(external.length, 46);
+  assert.equal(external.length, 47);
   for (const manifest of external) {
     assert.ok(manifest.discovery.binaryNames.length > 0, manifest.id);
     for (const name of manifest.discovery.binaryNames) {
@@ -142,5 +142,17 @@ test('TypeScript unions and JSON Schema enumerate the same values', () => {
     [sections, settings.section.enum], [types, settings.type.enum],
   ] as const) {
     assert.deepEqual(Object.keys(values).sort(), [...expected].sort());
+  }
+});
+
+test('login actions use fixed argv and reject arbitrary shell text', () => {
+  const catalog = loadManifestCatalog();
+  for (const id of ['claude_code', 'codex', 'cursor_agent', 'opencode', 'pi', 'gemini_cli', 'omp', 'antigravity_acp']) {
+    const manifest = catalog.find(row => row.id === id);
+    assert.ok(manifest?.authActions, id);
+    assert.ok(manifest.authActions.officialDocsUrl.startsWith('https://'));
+    assert.ok(!validateManifest({ ...manifest, authActions: {
+      ...manifest.authActions, loginCommand: ['sh', '-c', 'echo arbitrary'],
+    } }));
   }
 });

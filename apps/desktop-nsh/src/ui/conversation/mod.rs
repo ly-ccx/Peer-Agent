@@ -33,11 +33,14 @@ use crate::{
 };
 
 pub(crate) mod actions;
+pub(crate) mod approvals;
 pub mod cards;
 mod details;
+mod lexical;
 pub mod markdown;
 pub mod message_list;
 pub mod quiet_rail;
+pub(crate) mod quote;
 pub(crate) mod recovery;
 pub mod reply_bubble;
 
@@ -99,9 +102,15 @@ pub fn bot_conversation_view(
     let highlighted_msg = signal(Option::<String>::None);
     let list_ref = element_ref();
 
-    let draft = signal(String::new());
-    let quote = signal(thread.draft_quote.clone());
-    let attachments = signal(thread.draft_attachments.clone());
+    let stored = super::drafts::bind(
+        crate::state::drafts::Key::Bot(bot.workspace_id.clone(), bot.effective_conversation_id()),
+        crate::state::drafts::Draft {
+            quote: thread.draft_quote.clone(),
+            files: thread.draft_attachments.clone(),
+            ..Default::default()
+        },
+    );
+    let (draft, quote, attachments) = (stored.text, stored.quote, stored.files);
 
     recovery::install(
         bot.workspace_id.clone(),
@@ -173,6 +182,29 @@ pub fn bot_conversation_view(
         })
     };
 
+    if let Some(target) = use_context::<super::navigation::Locate>() {
+        let ws = bot.workspace_id.clone();
+        let locate = locate_quote.clone();
+        let mounted = Rc::new(std::cell::Cell::new(true));
+        let retired = mounted.clone();
+        cleanup(move || retired.set(false));
+        effect(move || {
+            if let Some((key, id)) = target.0.get()
+                && key == ws
+            {
+                let jump = locate.clone();
+                let mounted = mounted.clone();
+                let ws = ws.clone();
+                spawn(async move {
+                    nsh_core::element::timer(std::time::Duration::from_millis(90)).await;
+                    if mounted.get() && target.0.get_untracked() == Some((ws, id.clone())) {
+                        jump(id);
+                        target.0.set(None);
+                    }
+                });
+            }
+        });
+    }
     let row_callbacks = MessageRowCallbacks {
         on_retry_delivery: callbacks.on_retry_delivery.clone(),
         on_check_status: callbacks.on_check_status.clone(),
@@ -233,14 +265,7 @@ pub fn bot_conversation_view(
     let dock_height = signal(140_f32);
     provide_context(message_list::DockHeight(dock_height));
     let bottom_dock = view()
-        .when(!empty, |v| {
-            v.absolute()
-                .bottom(px(0.))
-                .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
-                    dock_height.set(b.size.height.0)
-                })
-                .child(crate::ui::surface_effects::edge(theme.get(), false))
-        })
+        .when(!empty, |v| v.absolute().bottom(px(0.)))
         .w_full()
         .items_center()
         .px(px(16.0))
@@ -251,10 +276,22 @@ pub fn bot_conversation_view(
             super::surface_effects::DOCK_FADE
         }))
         .flex_shrink_0()
+        .when(!empty, |v| {
+            v.child(super::surface_effects::edge(theme.get(), false))
+        })
         .child(
             view()
                 .w_full()
                 .max_w(px(680.0))
+                .when(!empty, |v| {
+                    v.on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
+                        // Measure only in-flow dock content. The fade and picker do not reserve space.
+                        let h = b.size.height.0;
+                        if h.is_finite() && h > 0. && dock_height.get_untracked() != h {
+                            dock_height.set(h)
+                        }
+                    })
+                })
                 .flex_col()
                 .gap(px(8.0))
                 .child(dynamic(move || {
@@ -383,6 +420,12 @@ pub fn bot_conversation_view(
                         Rc::clone(&callbacks.on_open_matter),
                     ))
                 })
+                .child(approvals::pending(
+                    theme,
+                    strings,
+                    bot.workspace_id.clone(),
+                    None,
+                ))
                 .child(composer),
         );
 
@@ -392,6 +435,17 @@ pub fn bot_conversation_view(
         .min_h_0()
         .w_full()
         .flex_col()
+        .child(super::ambient::stage(
+            theme,
+            match &bot.profile.avatar {
+                Some(crate::rpc::BotAvatarModel::Generated { color, .. }) if color.len() == 7 => {
+                    color
+                }
+                _ => bot.avatar_spec().theme.color_key(),
+            },
+            empty,
+            busy,
+        ))
         .when(empty, |v| v.justify_center().pt(px(48.)))
         .child(if empty {
             let p = theme.get().palette();
@@ -401,7 +455,7 @@ pub fn bot_conversation_view(
                 .gap(px(14.))
                 .pb(px(8.))
                 .child(
-                    crate::ui::surface_effects::island(theme.get(), 52., false)
+                    crate::ui::surface_effects::island(theme.get(), 52.)
                         .w(px(104.))
                         .h(px(104.))
                         .items_center()

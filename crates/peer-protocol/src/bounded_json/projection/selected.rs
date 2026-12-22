@@ -185,6 +185,7 @@ pub fn project_json_selected_reader(
         utf8_max: 0xbf,
     };
     let mut budget = Budget {
+        strict: false,
         remaining: limits.selected,
         exhausted: false,
         nodes: 0,

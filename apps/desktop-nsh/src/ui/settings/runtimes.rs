@@ -82,6 +82,7 @@ pub fn runtimes_settings_view(
         selected_id,
         detail_tab,
         catalog_tab,
+        catalog_search,
         wizard_open,
         editor,
         custom_name,
@@ -90,6 +91,18 @@ pub fn runtimes_settings_view(
         args,
         ..
     } = use_context::<EngineDraft>().unwrap_or_else(EngineDraft::new);
+    if let Some(f) = use_context::<crate::ui::runtime_fields::RuntimeFields>() {
+        let login = computed(move || f.live.with(|s| s.install_log.login_target.clone()));
+        effect(move || {
+            if let Some(id) = login.get()
+                && wizard_open.get_untracked()
+            {
+                selected_id.set(id);
+                detail_tab.set(0);
+                wizard_open.set(false);
+            }
+        });
+    }
     if selected_id.get_untracked().is_empty() {
         selected_id.set(directory.entries[0].instance_id.clone());
     }
@@ -113,12 +126,7 @@ pub fn runtimes_settings_view(
         } else {
             entry.models.len()
         };
-        let version_lbl = format!(
-            "{} · {} {}",
-            entry.version_label,
-            count,
-            if zh { "模型" } else { "models" }
-        );
+        let version_lbl = runtime_subtitle(&entry.version_label, count, zh);
         let status_lbl = entry.status_label.clone();
         let kind = entry.kind.clone();
         let acp_id = entry.acp_product_id.clone();
@@ -204,6 +212,9 @@ pub fn runtimes_settings_view(
                                 .gap(px(6.0))
                                 .child(
                                     text(version_lbl.clone())
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(FONT_SIZE_MICRO))
                                         .whitespace_nowrap()
                                         .text_color(pal.graphite_fade),
@@ -256,6 +267,7 @@ pub fn runtimes_settings_view(
                         move || {
                             editor.set(None);
                             catalog_tab.set(0);
+                            catalog_search.set(String::new());
                             wizard_open.set(true);
                         },
                     )
@@ -398,7 +410,6 @@ fn render_runtime_detail(
     revision: u64,
     p: crate::ui::theme::FrostPalette,
 ) -> View {
-    let eid_primary = entry.instance_id.clone();
     let eid_default = entry.instance_id.clone();
     let eid_probe = entry.instance_id.clone();
     let busy = recovery.installing || recovery.probing;
@@ -445,72 +456,28 @@ fn render_runtime_detail(
             Some(PeerIconName::Refresh),
             move || probe_cb(eid_probe.clone()),
         )
+        .test_id("probe-current")
     };
 
     // Restrained header actions: STRICTLY 1 primary button + `···` borderless overflow menu!
     let probe_menu_cb = Rc::clone(&cbs.on_probe);
     let probe_kind = entry.instance_id.clone();
-    let def_menu_cb = Rc::clone(&cbs.on_set_default);
-    let rel_menu_cb = Rc::clone(&cbs.on_release_pool);
-    let prov_menu_cb = Rc::clone(&cbs.on_open_providers);
-    let mut overflow_items = vec![
-        OverflowMenuAction {
-            key: "probe".to_owned(),
-            label: if zh {
-                "重新探测引擎"
-            } else {
-                "Re-probe runtime"
-            }
-            .to_owned(),
-            icon: Some(PeerIconName::Refresh),
-            danger: false,
-            on_select: Rc::new(move || probe_menu_cb(probe_kind.clone())),
-        },
-        OverflowMenuAction {
-            key: "release".to_owned(),
-            label: if zh {
-                "释放空闲进程"
-            } else {
-                "Release idle pool"
-            }
-            .to_owned(),
-            icon: Some(PeerIconName::Stop),
-            danger: false,
-            on_select: Rc::new(move || rel_menu_cb()),
-        },
-    ];
-    if busy {
-        overflow_items.remove(0);
+    let mut overflow_items = vec![OverflowMenuAction {
+        key: "probe".to_owned(),
+        label: if zh {
+            "重新探测引擎"
+        } else {
+            "Re-probe runtime"
+        }
+        .to_owned(),
+        icon: Some(PeerIconName::Refresh),
+        danger: false,
+        on_select: Rc::new(move || probe_menu_cb(probe_kind.clone())),
+    }];
+    if busy || !entry.admitted || entry.is_default {
+        overflow_items.clear();
     }
     overflow_items.extend(recovery.menu);
-    if entry.admitted && !entry.is_default && !busy {
-        overflow_items.push(OverflowMenuAction {
-            key: "default".to_owned(),
-            label: if zh {
-                "设为全局默认"
-            } else {
-                "Set global default"
-            }
-            .to_owned(),
-            icon: Some(PeerIconName::Check),
-            danger: false,
-            on_select: Rc::new(move || def_menu_cb(eid_primary.clone())),
-        });
-    }
-    if entry.is_builtin {
-        overflow_items.push(OverflowMenuAction {
-            key: "providers".to_owned(),
-            label: if zh {
-                "前往模型提供商"
-            } else {
-                "Open model providers"
-            }
-            .to_owned(),
-            icon: Some(PeerIconName::ArrowRight),
-            danger: false,
-            on_select: Rc::new(move || prov_menu_cb()),
-        });
-    }
 
     let header = view()
         .w_full()
@@ -559,8 +526,9 @@ fn render_runtime_detail(
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.graphite_base),
                                 )
-                                .child(neutral_badge(theme, entry.protocol_label.clone()))
-                                .child(neutral_badge(theme, entry.version_label.clone())),
+                                .when(!entry.version_label.trim().is_empty(), |v| {
+                                    v.child(neutral_badge(theme, entry.version_label.clone()))
+                                }),
                         )
                         .child(
                             view()
@@ -584,14 +552,16 @@ fn render_runtime_detail(
                 .gap(px(6.0))
                 .flex_shrink_0()
                 .child(primary_action_btn)
-                .child(crate::ui::native_menu::overflow(
-                    theme,
-                    airspace,
-                    entry.instance_id.clone(),
-                    if zh { "更多操作" } else { "More actions" },
-                    32.,
-                    overflow_items.into_iter().map(Into::into).collect(),
-                )),
+                .when(!overflow_items.is_empty(), |v| {
+                    v.child(crate::ui::native_menu::overflow(
+                        theme,
+                        airspace,
+                        entry.instance_id.clone(),
+                        if zh { "更多操作" } else { "More actions" },
+                        32.,
+                        overflow_items.into_iter().map(Into::into).collect(),
+                    ))
+                }),
         );
 
     let tabs_strip = segmented_control(
@@ -665,32 +635,91 @@ fn render_runtime_detail(
         .child(settings_row(
             theme,
             if zh { "可执行文件" } else { "Executable" },
-            Some(entry.binary_path.clone().unwrap_or_else(|| {
-                if zh {
-                    "未检测到本机路径"
-                } else {
-                    "Not detected"
-                }
-                .to_owned()
-            })),
-            neutral_badge(theme, entry.protocol_label.clone()),
+            Some(
+                entry
+                    .binary_path
+                    .clone()
+                    .map(|path| {
+                        if path.replace('\\', "/").contains("/runtimes/managed/") {
+                            format!(
+                                "{} · {}",
+                                path,
+                                if zh {
+                                    "应用内隔离安装，不修改系统 PATH"
+                                } else {
+                                    "Isolated installation. System PATH is unchanged."
+                                }
+                            )
+                        } else {
+                            path
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        if zh {
+                            "未检测到本机路径"
+                        } else {
+                            "Not detected"
+                        }
+                        .to_owned()
+                    }),
+            ),
+            view(),
         ))
         .child(settings_row(
             theme,
             if zh {
-                "隔离配置目录"
+                "生效配置目录"
             } else {
-                "Isolated config dir"
+                "Effective config directory"
             },
             Some(
                 entry
-                    .config_dir
-                    .clone()
-                    .unwrap_or_else(|| "~/.peer-agent".to_owned()),
+                    .effective_config
+                    .as_ref()
+                    .map(|(path, source)| {
+                        let label = match (zh, source.as_str()) {
+                            (true, "instance") => "实例设置",
+                            (true, "environment") => "环境变量",
+                            (true, _) => "本机默认",
+                            (false, s) => s,
+                        };
+                        let account = if entry.kind == "claude_code" {
+                            if zh {
+                                "仅与设置相同 CLAUDE_CONFIG_DIR 的终端共享，默认终端账号独立"
+                            } else {
+                                "Shared only with terminals using the same CLAUDE_CONFIG_DIR"
+                            }
+                        } else if source == "instance" {
+                            if zh {
+                                "独立配置"
+                            } else {
+                                "Separate configuration"
+                            }
+                        } else if zh {
+                            "与使用同一配置目录的终端共享"
+                        } else {
+                            "Shared with terminals using the same directory"
+                        };
+                        format!("{path} ({label}) · {account}")
+                    })
+                    .or_else(|| entry.config_dir.clone())
+                    .unwrap_or_else(|| {
+                        if zh {
+                            "未配置".into()
+                        } else {
+                            "Not configured".into()
+                        }
+                    }),
             ),
             neutral_badge(
                 theme,
-                if zh {
+                if entry.idle_release_minutes == 0 {
+                    if zh {
+                        "未配置".into()
+                    } else {
+                        "Not configured".into()
+                    }
+                } else if zh {
                     format!("空闲回收 {} 分钟", entry.idle_release_minutes)
                 } else {
                     format!("Idle {} min", entry.idle_release_minutes)
@@ -704,27 +733,31 @@ fn render_runtime_detail(
             } else {
                 "Protocol & Diagnostics"
             },
-            Some({
+            Some(if entry.catalog_unverified {
                 if zh {
-                    if entry.admitted {
-                        "引擎可用"
-                    } else {
-                        "引擎尚未就绪，请检查安装路径与登录状态。"
-                    }
+                    "引擎已报出模型目录，完成登录后即可使用"
                 } else {
-                    if entry.admitted {
-                        "Ready"
-                    } else {
-                        "Check installation and sign-in."
-                    }
+                    "The engine reported a model catalog. Sign in to use it."
                 }
                 .to_owned()
+            } else {
+                entry.status_label.clone()
             }),
         )
         .child(
-            text(recovery.diagnostic.clone())
-                .text_size(px(FONT_SIZE_META))
-                .text_color(p.graphite_soft),
+            text(format!(
+                "{} · {}{}",
+                entry.protocol_label,
+                recovery.diagnostic,
+                entry
+                    .resolved_path
+                    .as_ref()
+                    .filter(|path| Some(*path) != entry.binary_path.as_ref())
+                    .map(|path| format!("\n{path}"))
+                    .unwrap_or_default()
+            ))
+            .text_size(px(FONT_SIZE_META))
+            .text_color(p.graphite_soft),
         )
         .child(settings_row(
             theme,
@@ -783,7 +816,7 @@ fn render_runtime_detail(
                     } else {
                         "Available on demand"
                     },
-                    Some(entry.protocol_label.clone()),
+                    None,
                 ))
                 .child(stat_summary_cell(
                     theme,
@@ -836,21 +869,17 @@ fn render_runtime_detail(
                         .gap(px(4.0))
                         .child(
                             text(if entry.is_builtin {
-                                if zh {
-                                    "Peer Core 内置引擎"
-                                } else {
-                                    "Peer Core Built-in Engine"
-                                }
+                                "Peer Core"
                             } else if entry.cli_missing {
                                 if zh {
                                     "引擎尚未就绪"
                                 } else {
                                     "Local CLI executable not found"
                                 }
-                            } else if zh {
-                                "本地引擎可用"
+                            } else if entry.probe_state == "connected" {if zh {"登录由引擎管理"}else{"Sign-in is managed by this engine"}}else if entry.probe_state!="ready"{if zh{"请重新检测引擎状态"}else{"Check the engine status again"}}else if zh {
+                                "已验证本机登录态"
                             } else {
-                                "External ACP runtime connected via local projection"
+                                "Engine ready"
                             })
                             .text_size(px(FONT_SIZE_BODY))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -861,7 +890,7 @@ fn render_runtime_detail(
                                 if zh {
                                     "在「模型提供商」中添加或管理 Peer Core 使用的模型。"
                                 } else {
-                                    "Reuses every API key and OAuth subscription from Model Providers with zero external CLI."
+                                    "Manage Peer Core models in Model Providers."
                                 }
                             } else if entry.cli_missing {
                                 if zh {
@@ -870,7 +899,7 @@ fn render_runtime_detail(
                                     "Click Install above to deploy into the Peer managed directory, or specify a local path."
                                 }
                             } else if zh {
-                                "所有可用模型与思考力度档位均由本机引擎实时探测返回，可在对话底部三合一胶囊随时无损切换。"
+                                "在输入框下方切换引擎和模型。"
                             } else {
                                 "All models and reasoning effort tiers are dynamically discovered from the local engine."
                             })
@@ -923,7 +952,13 @@ fn render_runtime_detail(
             )
             .child(if entry.models.is_empty() {
                 view().child(
-                    text(if zh {
+                    text(if entry.kind == "acp" && entry.admitted {
+                        if zh {
+                            "引擎自动选模"
+                        } else {
+                            "Automatic model selection"
+                        }
+                    } else if zh {
                         "尚未探测到模型列表，请先安装或点击右上角重新探测。"
                     } else {
                         "No models probed yet. Install or re-probe above."
@@ -949,25 +984,18 @@ fn render_runtime_detail(
         .w_full()
         .flex_col()
         .gap(px(18.0))
-        .children(recovery.confirmation)
         .child(header)
+        .children(recovery.confirmation)
         .child(tabs_strip.test_id("engine-tabs"))
         .child(tab_body)
 }
 
 fn entry_tone(entry: &RuntimeDirectoryEntry) -> StatusTone {
-    if entry.admitted {
-        StatusTone::Success
-    } else if entry.cli_missing {
-        StatusTone::Idle
-    } else if entry
-        .diagnostic
-        .as_deref()
-        .is_some_and(|d| !d.contains("auth") && !d.contains("account"))
-    {
-        StatusTone::Error
-    } else {
-        StatusTone::Warning
+    match entry.probe_state.as_str() {
+        "ready" | "connected" if entry.admitted => StatusTone::Success,
+        "error" => StatusTone::Error,
+        "auth_required" => StatusTone::Warning,
+        _ => StatusTone::Idle,
     }
 }
 #[derive(Clone, Copy)]
@@ -1109,4 +1137,18 @@ impl EngineEditor {
         }
         view()
     }
+}
+
+fn runtime_subtitle(version: &str, count: usize, zh: bool) -> String {
+    let models = format!("{count} {}", if zh { "模型" } else { "models" });
+    [version.trim(), &models]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+#[test]
+fn pi_without_version_has_no_separator() {
+    assert_eq!(runtime_subtitle(" ", 0, true), "0 模型");
+    assert_eq!(runtime_subtitle("2.6", 4, false), "2.6 · 4 models");
 }

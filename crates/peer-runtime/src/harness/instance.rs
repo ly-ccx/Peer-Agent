@@ -23,6 +23,34 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
+// A rejection from a real session overrides a successful transport handshake.
+// Pin to the exact account configuration. A targeted user probe can re-check it.
+static AUTH_REJECTIONS: LazyLock<Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(Default::default);
+pub(super) fn auth_key(instance: &FrozenRuntimeInstance) -> Option<String> {
+    if instance.kind() != RuntimeKind::Acp {
+        return None;
+    }
+    peer_protocol::javascript_json_digest(&serde_json::json!(&instance.instance.settings)).ok()
+}
+pub(super) fn reject_account(key: Option<&str>, code: &&'static str) {
+    if *code == "runtime_acp_auth_required"
+        && let Some(key) = key
+        && let Ok(mut denied) = AUTH_REJECTIONS.lock()
+    {
+        denied.insert(key.to_owned());
+    }
+}
+pub(super) fn recheck_account(instance: &FrozenRuntimeInstance) {
+    if let Some(key) = auth_key(instance)
+        && let Ok(mut denied) = AUTH_REJECTIONS.lock()
+    {
+        denied.remove(&key);
+    }
+}
+fn rejected(instance: &FrozenRuntimeInstance) -> bool {
+    auth_key(instance).is_some_and(|key| AUTH_REJECTIONS.lock().is_ok_and(|d| d.contains(&key)))
+}
 static IMAGE_INPUT_SUPPORT_CACHE: LazyLock<Mutex<HashMap<String, Option<bool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -64,6 +92,7 @@ pub fn validate_binary_override(path: &Path) -> Result<(), InstanceStoreError> {
 pub fn discovered_instances(snapshot: &RuntimeInstanceStoreSnapshot) -> Vec<RuntimeInstanceConfig> {
     ManifestCatalog::list()
         .filter(|manifest| !manifest.discovery.binary_names.is_empty())
+        .filter(|manifest| !snapshot.dismissed_manifests.contains(&manifest.id))
         .map(|manifest| (manifest, crate::manifest::preset(manifest)))
         .filter(|(_, candidate)| {
             !snapshot
@@ -141,6 +170,212 @@ pub(super) async fn resolve_instance(
         launch.config_override = Some((name.clone(), path));
     }
     Ok(launch)
+}
+
+/// Only an explicit negative from the frozen BYOS account can reject a turn.
+/// Transport errors, timeouts and unsupported products remain unknown.
+pub async fn requires_login(instance: &FrozenRuntimeInstance) -> bool {
+    if rejected(instance) {
+        return true;
+    }
+    if instance.instance.settings.auth_mode != RuntimeAuthMode::Byos
+        || instance
+            .manifest()
+            .auth_actions
+            .as_ref()
+            .is_none_or(|a| a.status_command.is_empty())
+    {
+        return false;
+    }
+    let Ok(dir) = tempfile::tempdir() else {
+        return false;
+    };
+    let Ok(launch) = resolve_instance(instance).await else {
+        return false;
+    };
+    account_status(instance, &launch, dir.path()).await == Ok("auth_required")
+}
+
+async fn account_status(
+    instance: &FrozenRuntimeInstance,
+    launch: &ResolvedLaunch,
+    dir: &Path,
+) -> Result<&'static str, &'static str> {
+    let manifest = instance.manifest();
+    let Some((_, args)) = manifest
+        .auth_actions
+        .as_ref()
+        .and_then(|a| a.status_command.split_first())
+    else {
+        return Ok("unknown");
+    };
+    if instance.kind() == RuntimeKind::Acp {
+        let binary = launch_executable(launch)
+            .file_stem()
+            .and_then(|v| v.to_str());
+        if !instance.instance.settings.launch_args.is_empty()
+            || !matches!(
+                (manifest.id.as_str(), binary),
+                ("cursor_agent", Some("cursor-agent" | "agent")) | ("antigravity_acp", Some("agy"))
+            )
+        {
+            return Ok("unknown");
+        }
+    }
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let (success, bytes) = ManagedCli::collect_status(
+        launch,
+        &args,
+        dir,
+        VERSION_PROBE_BUDGET,
+        8192,
+        "runtime_auth_invalid",
+        CliEnvironment::Account,
+    )
+    .await?;
+    let state = if instance.kind() == RuntimeKind::Acp {
+        acp_status(&manifest.id, success, &bytes)
+    } else {
+        status_auth(instance.kind(), success, &bytes)
+    };
+    if state == "unknown" {
+        Err("runtime_auth_status_unrecognized")
+    } else {
+        Ok(state)
+    }
+}
+
+fn acp_status(id: &str, success: bool, bytes: &[u8]) -> &'static str {
+    let Ok(raw) = std::str::from_utf8(bytes) else {
+        return "unknown";
+    };
+    let ansi = regex::Regex::new(r"\x1b\[[0-9;]*m").expect("static ANSI pattern");
+    let cleaned = ansi.replace_all(raw, "");
+    let text = cleaned.trim();
+    if text.chars().any(char::is_control) {
+        return "unknown";
+    }
+    match (id, success, text) {
+        ("cursor_agent", true, "Not logged in")
+        | ("antigravity_acp", false, "Error: not signed in; run 'agy login' to sign in") => {
+            "auth_required"
+        }
+        ("cursor_agent", true, t) if t.strip_prefix("Logged in as ").is_some_and(account_label) => {
+            "authenticated"
+        }
+        ("antigravity_acp", true, t)
+            if t.strip_prefix("Signed in as ").is_some_and(account_label) =>
+        {
+            "authenticated"
+        }
+        _ => "unknown",
+    }
+}
+fn account_label(label: &str) -> bool {
+    label
+        .split_once('@')
+        .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@'))
+        && !label.contains(char::is_whitespace)
+}
+
+#[test]
+fn acp_account_samples() {
+    for (id, success, bytes, state) in [
+        ("cursor_agent", true, "Not logged in", "auth_required"),
+        (
+            "cursor_agent",
+            true,
+            "\x1b[32mLogged in as a@b.test\x1b[0m",
+            "authenticated",
+        ),
+        ("cursor_agent", false, "Logged in as a@b.test", "unknown"),
+        (
+            "antigravity_acp",
+            false,
+            "Error: not signed in; run 'agy login' to sign in",
+            "auth_required",
+        ),
+        (
+            "antigravity_acp",
+            true,
+            "Signed in as a@b.test",
+            "authenticated",
+        ),
+        (
+            "antigravity_acp",
+            true,
+            "Error: not signed in; run 'agy login' to sign in",
+            "unknown",
+        ),
+        (
+            "antigravity_acp",
+            true,
+            "Signed in as a@b.test\nError",
+            "unknown",
+        ),
+    ] {
+        assert_eq!(acp_status(id, success, bytes.as_bytes()), state);
+    }
+}
+
+/// Only the interactive local host may open a terminal. Never accept command strings from RPC.
+pub async fn login_plan(
+    instance: &FrozenRuntimeInstance,
+) -> Result<serde_json::Value, &'static str> {
+    let actions = instance
+        .manifest()
+        .auth_actions
+        .as_ref()
+        .ok_or("runtime_login_unsupported")?;
+    let (native, args) = actions
+        .login_command
+        .split_first()
+        .ok_or("runtime_login_unsupported")?;
+    let launch = resolve_instance(instance).await?;
+    let mut argv = Vec::new();
+    let program = if matches!(native.as_str(), "agy" | "pi") {
+        cli_resolve::locate_host_tool(native).ok_or("runtime_native_login_cli_missing")?
+    } else {
+        #[cfg(windows)]
+        if let Some(script) = launch.script {
+            argv.push(script.to_string_lossy().into_owned());
+        }
+        #[cfg(unix)]
+        if let Some(path) = instance
+            .instance
+            .settings
+            .binary_path
+            .as_deref()
+            .map(PathBuf::from)
+            && path.is_absolute()
+            && path.canonicalize().is_ok_and(|p| p == launch.program)
+        {
+            path
+        } else {
+            launch.program
+        }
+        #[cfg(windows)]
+        {
+            launch.program
+        }
+    };
+    argv.extend_from_slice(args);
+    let mut env = std::collections::BTreeMap::new();
+    if let Some((name, path)) = launch.config_override {
+        if actions.config_dir_env.as_ref() != Some(&name) {
+            return Err("runtime_login_config_mismatch");
+        }
+        env.insert(name, path);
+    } else if let Some(dir) = &instance.instance.settings.config_dir {
+        let key = actions
+            .config_dir_env
+            .clone()
+            .ok_or("runtime_login_config_unsupported")?;
+        env.insert(key, PathBuf::from(dir));
+    }
+    Ok(
+        serde_json::json!({"program":program,"args":argv,"env":env,"interactiveHint":actions.interactive_hint,"effect":"not_dispatched"}),
+    )
 }
 
 /// A Codex launch observed and admitted through the same frozen instance.
@@ -302,7 +537,16 @@ async fn observe_instance(
         },
     };
     observed.instance_id = instance.instance.settings.instance_id.clone();
+    let mut auth_state = if kind == RuntimeKind::Peer {
+        "not_applicable"
+    } else {
+        "unknown"
+    };
+    let mut status_diagnostic = None;
+    let mut raw_model_count = None;
     let mut installation_path = None;
+    let mut effective_config_dir = None;
+    let mut config_dir_source = None;
     let mut routing_models = vec![];
     let outcome = async {
         if !instance.instance.settings.enabled {
@@ -332,10 +576,35 @@ async fn observe_instance(
         let executable_path = launch.script.as_ref().unwrap_or(&launch.program);
         #[cfg(unix)]
         let executable_path = &launch.program;
+        if let Some((key, path)) = &launch.config_override
+            && let Some(dir) = path.to_str().filter(|dir| !contains_secret(dir))
+        {
+            effective_config_dir = Some(dir.to_owned());
+            config_dir_source = Some(
+                if instance.instance.settings.config_dir.is_some() {
+                    "instance"
+                } else if std::env::var_os(key).is_some_and(|v| Path::new(&v).is_absolute()) {
+                    "environment"
+                } else {
+                    "default"
+                }
+                .to_owned(),
+            );
+        }
         installation_path = executable_path
             .to_str()
             .filter(|path| !contains_secret(path))
             .map(str::to_owned);
+        if account_authorized
+            && binding.is_none()
+            && instance.instance.settings.auth_mode == RuntimeAuthMode::Byos
+        {
+            match account_status(instance, &launch, dir.path()).await {
+                Ok(state) => auth_state = state,
+                Err("runtime_stop_unconfirmed") => return Err("runtime_stop_unconfirmed"),
+                Err(code) => status_diagnostic = Some(code.to_owned()),
+            }
+        }
         let probed = probe_version(
             manifest,
             &launch,
@@ -393,6 +662,7 @@ async fn observe_instance(
                 let preferred = binding.and_then(|row| row.model.as_deref());
                 match client.probe_catalog(preferred).await {
                     super::acp::AcpCatalogProbe::Ready(catalog) => {
+                        raw_model_count = Some(catalog.raw_count);
                         capabilities.models = catalog
                             .models
                             .into_iter()
@@ -491,7 +761,30 @@ async fn observe_instance(
             .then(|| instance.instance.settings.instance_id.clone()),
         ..RuntimeBinding::default()
     };
+    let denied = account_authorized && (auth_state == "auth_required" || rejected(instance));
+    if denied && outcome.is_ok() {
+        auth_state = "auth_required";
+        observed.diagnostic = Some(
+            if kind == RuntimeKind::Acp {
+                "runtime_acp_auth_required"
+            } else {
+                "runtime_auth_required"
+            }
+            .into(),
+        );
+    }
     let admission = match &outcome {
+        Ok(_) if denied => Err(RuntimeDenied {
+            code: if kind == RuntimeKind::Acp {
+                "runtime_acp_auth_required"
+            } else {
+                "runtime_auth_required"
+            },
+            role: HarnessRole::Direct,
+            kind,
+            version: observed.version.clone(),
+            blockers: vec![],
+        }),
         Err(code) => Err(RuntimeDenied {
             code,
             role: HarnessRole::Direct,
@@ -527,7 +820,87 @@ async fn observe_instance(
             resolve_image_input_support(kind, observed.capabilities.as_ref(), &routing_models);
         record_image_input_support(instance, resolved);
     }
+    if observed.diagnostic.as_deref() == Some("runtime_acp_auth_required") {
+        auth_state = "auth_required";
+    }
+    let missing = observed.diagnostic.as_deref() == Some("runtime_not_installed");
+    let installed = kind == RuntimeKind::Peer || installation_path.is_some();
+    let protocol = if outcome.is_ok() {
+        "passed"
+    } else if !installed {
+        "unprobed"
+    } else {
+        "failed"
+    };
+    let ready = admission.is_ok()
+        && protocol == "passed"
+        && matches!(
+            auth_state,
+            "authenticated" | "not_applicable" | "anonymous_allowed"
+        );
+    let models = observed
+        .capabilities
+        .as_ref()
+        .is_some_and(|c| !c.models.is_empty())
+        || !routing_models.is_empty();
+    let connected = account_authorized
+        && installed
+        && protocol == "passed"
+        && admission.is_ok()
+        && auth_state == "unknown"
+        && kind == RuntimeKind::Acp
+        && instance.instance.settings.auth_mode == RuntimeAuthMode::Byos;
     let result = RuntimeInstanceProbeResult {
+        configured: account_authorized,
+        status_diagnostic,
+        raw_model_count,
+        visible_model_count: raw_model_count
+            .map(|_| observed.capabilities.as_ref().map_or(0, |c| c.models.len())),
+        display_path: installation_path.as_ref().map(|resolved| {
+            instance
+                .instance
+                .settings
+                .binary_path
+                .as_ref()
+                .filter(|p| !contains_secret(p))
+                .unwrap_or(resolved)
+                .clone()
+        }),
+        effective_config_dir,
+        config_dir_source,
+        resolved_path: installation_path.clone(),
+        install_state: if missing {
+            "uninstalled"
+        } else if installed {
+            "installed"
+        } else {
+            "broken"
+        }
+        .into(),
+        protocol_state: protocol.into(),
+        auth_state: auth_state.into(),
+        catalog_source: if !models {
+            "empty"
+        } else if ready {
+            "live_verified"
+        } else {
+            "cli_reported_unverified"
+        }
+        .into(),
+        state: if missing {
+            "uninstalled"
+        } else if observed.diagnostic.as_deref() == Some("runtime_account_unverified") {
+            "unconfigured"
+        } else if connected {
+            "connected"
+        } else if auth_state == "auth_required" {
+            "auth_required"
+        } else if ready {
+            "ready"
+        } else {
+            "error"
+        }
+        .into(),
         observed,
         manifest_id: manifest.id.clone(),
         transport: manifest.transport,
@@ -538,6 +911,49 @@ async fn observe_instance(
         routing_models,
     };
     (result, admission, outcome.ok().flatten())
+}
+
+fn status_auth(kind: RuntimeKind, success: bool, bytes: &[u8]) -> &'static str {
+    match kind {
+        RuntimeKind::ClaudeCode => match serde_json::from_slice::<serde_json::Value>(bytes)
+            .ok()
+            .and_then(|v| v["loggedIn"].as_bool())
+        {
+            Some(true) if success => "authenticated",
+            Some(false) => "auth_required",
+            _ => "unknown",
+        },
+        RuntimeKind::Codex => match std::str::from_utf8(bytes).map(str::trim) {
+            Ok(text)
+                if success && (text == "Logged in" || text.starts_with("Logged in using ")) =>
+            {
+                "authenticated"
+            }
+            Ok("Not logged in") if !success => "auth_required",
+            _ => "unknown",
+        },
+        _ => "unknown",
+    }
+}
+
+#[test]
+fn auth_requires_positive_evidence() {
+    assert_eq!(
+        status_auth(
+            RuntimeKind::ClaudeCode,
+            false,
+            br#"{"loggedIn":false,"models":[1,2,3,4,5]}"#
+        ),
+        "auth_required"
+    );
+    assert_eq!(
+        status_auth(RuntimeKind::ClaudeCode, true, br#"{"models":[1,2,3,4,5]}"#),
+        "unknown"
+    );
+    assert_eq!(
+        status_auth(RuntimeKind::Codex, true, b"Logged in using ChatGPT"),
+        "authenticated"
+    );
 }
 
 pub(super) fn bounded_release(reported: &str) -> Option<String> {
@@ -917,6 +1333,33 @@ pub(super) fn version_from_output<'a>(
                     .all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte))
         })
         .ok_or("runtime_invalid_version")
+}
+
+// Only verified driver releases may inherit the attempt endpoint. A manifest
+// ceiling alone cannot attest to native shell, command approval and loopback.
+pub(super) async fn verified_control_shell(instance: &FrozenRuntimeInstance) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let expected = match instance.manifest().id.as_str() {
+        "opencode" => "2.6.6",
+        "claude_code" => "2.1.354",
+        _ => return false,
+    };
+    let Ok(launch) = resolve_instance(instance).await else {
+        return false;
+    };
+    let Ok(dir) = tempfile::tempdir() else {
+        return false;
+    };
+    probe_version(
+        instance.manifest(),
+        &launch,
+        dir.path(),
+        &instance.instance.settings.launch_args,
+    )
+    .await
+    .is_ok_and(|s| s.trim_start_matches('v') == expected)
 }
 
 #[cfg(test)]
@@ -1539,4 +1982,23 @@ for line in sys.stdin:
             assert!(cursor_probe.elapsed_ms.unwrap_or(u64::MAX) < 20_000);
         }
     }
+}
+
+#[test]
+fn session_auth_failure_is_scoped_to_frozen_account_and_explicit_recheck() {
+    let mut frozen = FrozenRuntimeInstance {
+        revision: 1,
+        instance: crate::manifest::preset(ManifestCatalog::get("cursor_agent").unwrap()),
+    };
+    frozen.instance.settings.instance_id = "cursor:isolated-recheck".into();
+    let key = auth_key(&frozen);
+    reject_account(key.as_deref(), &"runtime_acp_request_failed");
+    assert!(!rejected(&frozen));
+    reject_account(key.as_deref(), &"runtime_acp_auth_required");
+    assert!(rejected(&frozen));
+    frozen.instance.settings.config_dir = Some("/other".into());
+    assert!(!rejected(&frozen));
+    frozen.instance.settings.config_dir = None;
+    recheck_account(&frozen);
+    assert!(!rejected(&frozen));
 }

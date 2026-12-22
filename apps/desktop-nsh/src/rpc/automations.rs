@@ -106,6 +106,26 @@ pub fn decode_routines_list(raw: &Value) -> Vec<AutomationRoutineItem> {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
+                    let spec = &r["trigger"];
+                    match trigger_kind {
+                        "interval_secs" => {
+                            return spec["seconds"]
+                                .as_u64()
+                                .map(|secs| format!("每 {secs} 秒"))
+                                .unwrap_or_else(|| "按间隔执行".into());
+                        }
+                        "once" => {
+                            return spec["at"]
+                                .as_str()
+                                .map(|at| {
+                                    format!("单次执行 · {}", crate::local_time::date_time(at))
+                                })
+                                .unwrap_or_else(|| "单次执行".into());
+                        }
+                        "event" => return "事件触发".into(),
+                        "manual" => return "手动触发".into(),
+                        _ => {}
+                    }
                     if trigger_kind == "interval" {
                         let mins = trigger
                             .and_then(|t| t.get("everyMinutes").and_then(Value::as_u64))

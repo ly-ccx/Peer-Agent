@@ -26,6 +26,7 @@ pub(super) struct FileProvider {
     images: Option<ImageSlot>,
     snapshots: Snapshots,
     matter_root: Option<PathBuf>,
+    attachment_root: Option<PathBuf>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
@@ -276,6 +277,59 @@ pub(super) fn mounted_read(root: &Path, raw: &Path, capability: &str) -> Option<
     .then_some(path)
 }
 
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Read-only access to a workspace's staged attachment files under
+/// `<data_home>/project-runtime/<workspace_id>/attachment-files/<sha256>/<filename>`.
+/// Never allows writes, parent traversal, dotfiles, or symlink escapes.
+pub(crate) fn mounted_attachment_read(
+    root: &Path,
+    raw: &Path,
+    allow_directory: bool,
+) -> Option<PathBuf> {
+    if !raw.is_absolute()
+        || raw
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    let root_meta = std::fs::symlink_metadata(root).ok()?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    if canon_root != root {
+        return None;
+    }
+    let real = std::fs::canonicalize(raw).ok()?;
+    let suffix = real.strip_prefix(&canon_root).ok()?;
+    if !raw.ends_with(suffix) || symlink_inside(&canon_root, raw) {
+        return None;
+    }
+    let parts: Vec<&str> = suffix
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let valid = match parts.as_slice() {
+        [] => allow_directory && real.is_dir(),
+        [digest] => allow_directory && is_sha256_hex(digest) && real.is_dir(),
+        [digest, file] => {
+            is_sha256_hex(digest) && !file.is_empty() && !file.starts_with('.') && real.is_file()
+        }
+        _ => false,
+    };
+    (valid
+        && !crate::harness::permissions::protected_runtime_path(suffix)
+        && !crate::manifest::contains_high_confidence_secret(&suffix.to_string_lossy()))
+    .then_some(real)
+}
+
 impl FileProvider {
     pub(super) fn images(slot: ImageSlot) -> Self {
         Self {
@@ -287,6 +341,10 @@ impl FileProvider {
 impl CapabilityProvider for FileProvider {
     fn mount_matter_reads(&mut self, root: &Path) {
         self.matter_root = Some(root.to_path_buf());
+    }
+
+    fn mount_attachment_reads(&mut self, root: &Path) {
+        self.attachment_root = Some(root.to_path_buf());
     }
 
     fn manifests(&self) -> Vec<(String, Value)> {
@@ -380,11 +438,23 @@ impl CapabilityProvider for FileProvider {
                     && mounted_read(root, Path::new(raw_path.trim()), capability).as_ref()
                         == Some(&path)
             });
+        let mounted_attachment = !operation.write()
+            && self.attachment_root.as_deref().is_some_and(|root| {
+                let allow_dir = matches!(operation, Operation::List | Operation::Search);
+                path.starts_with(root)
+                    && mounted_attachment_read(root, Path::new(raw_path.trim()), allow_dir).as_ref()
+                        == Some(&path)
+            });
         if !mounted
+            && !mounted_attachment
             && (self
                 .matter_root
                 .as_ref()
                 .is_some_and(|root| path.starts_with(root))
+                || self
+                    .attachment_root
+                    .as_ref()
+                    .is_some_and(|root| path.starts_with(root))
                 || crate::harness::permissions::protected_runtime_path(
                     path.strip_prefix(&canonical_workspace).unwrap_or(&path),
                 ))

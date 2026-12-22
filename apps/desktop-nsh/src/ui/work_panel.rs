@@ -38,7 +38,6 @@ pub fn work_panel_card(
     highlighted_matter_id: Signal<Option<String>>,
     archive_expanded: Signal<bool>,
     on_close: impl Fn() + 'static,
-    on_open_history: impl Fn() + 'static,
     on_open_matter: Rc<dyn Fn(String)>,
     on_open_workbench: Rc<dyn Fn(WorkbenchTabId)>,
     on_open_automations: Rc<dyn Fn()>,
@@ -58,8 +57,7 @@ pub fn work_panel_card(
             .or_else(|| projection.clone())
     });
 
-    let hover_bg = p.control_hover;
-    let ring = p.focus_ring;
+    let list = element_ref();
 
     let wide = width();
     let panel = crate::ui::columns::current();
@@ -78,6 +76,7 @@ pub fn work_panel_card(
         .child(
             view()
                 .h(px(CARD_HEADER_HEIGHT))
+                .test_id("work-header")
                 .px(px(14.0))
                 .flex_row()
                 .items_center()
@@ -101,31 +100,6 @@ pub fn work_panel_card(
                         .flex_row()
                         .items_center()
                         .gap(px(4.0))
-                        .child(
-                            view()
-                                .h(px(28.0))
-                                .px(px(8.0))
-                                .rounded(px(RADIUS_CHIP))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .focus_visible(move |s| {
-                                    s.outline(px(2.0))
-                                        .outline_offset(px(1.0))
-                                        .outline_color(ring)
-                                })
-                                .on_press(on_open_history)
-                                .label(strings.history_button)
-                                .child(peer_icon(PeerIconName::History, 13.5, p.graphite_soft))
-                                .child(
-                                    text(strings.history_button)
-                                        .text_size(px(FONT_SIZE_META))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.graphite_soft),
-                                ),
-                        )
                         .child(expand_button(theme, locale))
                         .child(icon_button(
                             theme,
@@ -139,7 +113,7 @@ pub fn work_panel_card(
                 ),
         )
         // ── Scrollable three-card body (zero horizontal rules) ──
-        .child(scroll().flex_1().child(dynamic(move || {
+        .child(scroll().element_ref(&list).flex_1().child(dynamic(move || {
             let projection = projection.get();
             let active_items: Vec<MatterProjectionItem> = projection
                 .as_ref()
@@ -156,7 +130,8 @@ pub fn work_panel_card(
                 .unwrap_or(0);
 
             view()
-                .p(px(12.0))
+                .px(px(12.0))
+                .pb(px(12.))
                 .flex_col()
                 .gap(px(10.0))
                 // Section 1: 任务书 (authoritative MatterPresentationV1 rows)
@@ -208,6 +183,7 @@ fn matters_section(
     p: FrostPalette,
 ) -> View {
     let mut card = super::surface_effects::sheet(theme)
+        .test_id("work-first-card")
         .p(px(12.0))
         .flex_col()
         .gap(px(8.0))

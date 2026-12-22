@@ -45,6 +45,140 @@ fn mask_workspace(command: &str, root: &Path) -> Option<String> {
     Some(masked)
 }
 
+fn is_mutating_command_verb(verb: &str) -> bool {
+    matches!(
+        verb,
+        "rm" | "rmdir"
+            | "unlink"
+            | "mv"
+            | "shred"
+            | "truncate"
+            | "chmod"
+            | "chown"
+            | "chgrp"
+            | "touch"
+            | "tee"
+            | "ln"
+            | "mkdir"
+            | "dd"
+            | "install"
+    )
+}
+
+fn command_mutates_root(command: &str, root: &Path) -> bool {
+    let Some(prefix) = root
+        .to_str()
+        .map(|s| s.trim_end_matches(std::path::is_separator))
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if !command.contains(prefix) {
+        return false;
+    }
+    // Check output redirections targeting root (e.g. `> <root>/...`, `>> <root>/...`).
+    let mut rest = command;
+    while let Some(pos) = rest.find('>') {
+        let after = rest[pos + 1..].trim_start_matches(['>', '&', ' ', '\t', '\'', '"']);
+        if after.starts_with(prefix) {
+            return true;
+        }
+        rest = &rest[pos + 1..];
+    }
+    // Check each shell command segment (including subshells) that references `prefix`.
+    for segment in command
+        .split([';', '\n', '|', '(', ')', '`'])
+        .flat_map(|s| s.split("&&"))
+    {
+        if !segment.contains(prefix) {
+            continue;
+        }
+        let tokens: Vec<&str> = segment
+            .split_whitespace()
+            .map(|t| t.trim_matches(['\'', '"']))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let Some(head_idx) = tokens
+            .iter()
+            .position(|tok| !tok.contains('=') || tok.starts_with('/') || tok.starts_with('.'))
+        else {
+            continue;
+        };
+        let head = Path::new(tokens[head_idx])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(tokens[head_idx])
+            .to_ascii_lowercase();
+        let head = head.strip_suffix(".exe").unwrap_or(&head);
+        if is_mutating_command_verb(head) {
+            return true;
+        }
+        if matches!(
+            head,
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "env" | "xargs"
+        ) && tokens[head_idx + 1..].iter().any(|tok| {
+            let name = Path::new(tok)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(tok)
+                .to_ascii_lowercase();
+            let name = name.strip_suffix(".exe").unwrap_or(&name);
+            is_mutating_command_verb(name)
+        }) {
+            return true;
+        }
+        if matches!(head, "sed" | "perl")
+            && tokens[head_idx + 1..]
+                .iter()
+                .any(|arg| *arg == "-i" || arg.starts_with("-i"))
+        {
+            return true;
+        }
+        if matches!(head, "cp" | "rsync")
+            && tokens
+                .iter()
+                .rev()
+                .find(|arg| !arg.starts_with('-'))
+                .is_some_and(|dest| dest.starts_with(prefix))
+        {
+            return true;
+        }
+        if tokens
+            .windows(2)
+            .any(|pair| matches!(pair[0], "-o" | "--output" | "-O") && pair[1].starts_with(prefix))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Mask a read-only attachment root inside a shell command inspection copy when
+/// the command references it without `..` traversal and without mutating/deleting it.
+pub(crate) fn mask_read_only_attachment_root(command: &str, root: &Path) -> Option<String> {
+    if command_mutates_root(command, root) {
+        return None;
+    }
+    mask_workspace(command, root)
+}
+
+/// Check whether a shell command accesses protected resources, allowing strictly
+/// read-only, non-traversal references to the workspace's managed attachment root.
+pub(crate) fn command_accesses_protected_with_attachments(
+    command: &str,
+    attachment_root: Option<&Path>,
+) -> bool {
+    if let Some(att_root) = attachment_root {
+        if command_mutates_root(command, att_root) {
+            return true;
+        }
+        if let Some(masked) = mask_read_only_attachment_root(command, att_root) {
+            return command_accesses_protected_resource(&masked);
+        }
+    }
+    command_accesses_protected_resource(command)
+}
+
 pub(crate) fn hard_denial(code: &str) -> bool {
     matches!(
         code,
@@ -58,6 +192,7 @@ pub(super) fn check_target(
     workspace: &Path,
     home: &Path,
     matter: Option<&Path>,
+    attachment_root: Option<&Path>,
 ) -> Result<(), HostError> {
     if !capability.starts_with("local.file.")
         && !matches!(capability, "local.shell.exec" | "local.image.read")
@@ -89,7 +224,25 @@ pub(super) fn check_target(
             return Err(denied);
         }
     }
-    if let Some(code) = denial(capability, args, workspace) {
+    if let Some(att_root) = attachment_root {
+        let allow_dir = matches!(capability, "local.file.list" | "local.file.search");
+        if matches!(
+            capability,
+            "local.file.read" | "local.image.read" | "local.file.list" | "local.file.search"
+        ) && raw.is_absolute()
+            && super::file::mounted_attachment_read(att_root, raw, allow_dir).is_some()
+        {
+            return Ok(());
+        }
+        if matches!(capability, "local.file.edit" | "local.file.write")
+            && raw.is_absolute()
+            && super::write_scope::resolve_prefix(raw, true)
+                .is_some_and(|path| path.starts_with(att_root))
+        {
+            return Err(denied);
+        }
+    }
+    if let Some(code) = denial_with_attachments(capability, args, workspace, attachment_root) {
         return Err(HostError(code));
     }
     // A custom data home may have no .peer-agent component.
@@ -152,7 +305,11 @@ pub(super) fn check_target(
                     return Err(denied);
                 }
                 if let Some(target) = super::write_scope::resolve_prefix(&cwd.join(operand), true)
-                    && ((target.starts_with(&home) && !target.starts_with(&work))
+                    && ((target.starts_with(&home)
+                        && !target.starts_with(&work)
+                        && !attachment_root.is_some_and(|att_root| {
+                            !command_mutates_root(command, att_root) && target.starts_with(att_root)
+                        }))
                         || target.strip_prefix(&work).is_ok_and(protected_runtime_path))
                 {
                     return Err(denied);
@@ -163,7 +320,17 @@ pub(super) fn check_target(
     Ok(())
 }
 
+#[cfg(test)]
 fn denial(capability: &str, args: &Value, workspace: &Path) -> Option<&'static str> {
+    denial_with_attachments(capability, args, workspace, None)
+}
+
+fn denial_with_attachments(
+    capability: &str,
+    args: &Value,
+    workspace: &Path,
+    attachment_root: Option<&Path>,
+) -> Option<&'static str> {
     let payload = match capability {
         "local.file.write" => args["content"].as_str(),
         "local.file.edit" => args["new_string"].as_str(),
@@ -183,6 +350,14 @@ fn denial(capability: &str, args: &Value, workspace: &Path) -> Option<&'static s
         let mut inspected = std::borrow::Cow::Borrowed(command);
         for root in roots.clone() {
             if let Some(masked) = mask_workspace(&inspected, root) {
+                inspected = std::borrow::Cow::Owned(masked);
+            }
+        }
+        if let Some(att_root) = attachment_root {
+            if command_mutates_root(command, att_root) {
+                return Some("protected_command_denied");
+            }
+            if let Some(masked) = mask_read_only_attachment_root(&inspected, att_root) {
                 inspected = std::borrow::Cow::Owned(masked);
             }
         }

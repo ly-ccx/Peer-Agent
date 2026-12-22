@@ -85,7 +85,7 @@ pub fn normalize(cause: &str) -> &str {
         | "BUS_INVALID"
         | "INVALID_ARGUMENT"
         | "INVALID_PARAMS" => "INVALID_INPUT",
-        "RPC_DISCONNECTED" => "DAEMON_UNAVAILABLE",
+        "HOST_UNAVAILABLE" | "RPC_DISCONNECTED" => "DAEMON_UNAVAILABLE",
         "BUS_RATE_LIMITED" => "RATE_LIMITED",
         "BUS_NOT_RECIPIENT"
         | "HOST_OFFLINE"
@@ -97,6 +97,12 @@ pub fn normalize(cause: &str) -> &str {
         | "LEASE_HELD_BY_OTHER"
         | "BUS_FORBIDDEN"
         | "AUTH_FAILED"
+        | "TOOL_NOT_ALLOWED"
+        | "HOST_DENIED"
+        | "POLICY_BLOCKED"
+        | "RESOURCE_DENIED"
+        | "SCOPE_REVOKED"
+        | "APPROVAL_REQUIRED"
         | "FORBIDDEN"
         | "runtime_worker_permission_unverified"
         | "runtime_scope_mismatch"
@@ -153,6 +159,15 @@ pub fn envelope(result: Result<Value, Value>, operation: Option<&str>) -> (Value
             v.as_object_mut().unwrap().remove("version");
             v["schemaVersion"] = 1.into();
             for k in [
+                "tool",
+                "stage",
+                "field",
+                "reason",
+                "expected",
+                "actual",
+                "hint",
+                "example",
+                "effect",
                 "currentVersion",
                 "currentMatterVersion",
                 "handle",

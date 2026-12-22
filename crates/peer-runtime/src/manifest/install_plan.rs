@@ -6,6 +6,12 @@ use std::collections::BTreeMap;
 
 const NATIVE_NPM: &[NativeNpm] = &[
     NativeNpm {
+        manifest_id: "omp",
+        package: "@oh-my-pi/pi-coding-agent",
+        bin: "omp",
+        manual: "bun install -g @oh-my-pi/pi-coding-agent",
+    },
+    NativeNpm {
         manifest_id: "codex",
         package: "@openai/codex",
         bin: "codex",
@@ -443,7 +449,7 @@ mod tests {
                 None => missing.push(manifest.id.clone()),
             }
         }
-        assert_eq!(count, 46, "brand engine count");
+        assert_eq!(count, 47, "brand engine count");
         assert!(missing.is_empty(), "missing plans: {missing:?}");
     }
 

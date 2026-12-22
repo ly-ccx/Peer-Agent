@@ -7,6 +7,7 @@ pub mod deeplink;
 pub mod dock;
 pub mod editors;
 pub mod hotkeys;
+pub(crate) mod login;
 pub mod menu;
 pub mod notifications;
 pub mod permissions;

@@ -245,6 +245,8 @@ pub struct FullSettingsState {
     pub reply_language: String,
     pub appearance_mode: SettingsAppearanceMode,
     pub glass_opacity: u8,
+    pub chat_ambient_style: usize,
+    pub chat_ambient_flow: bool,
     pub body_font_size: i32,
     pub code_font_size: i32,
     pub diff_style: AppearanceDiffStyle,
@@ -266,6 +268,8 @@ impl Default for FullSettingsState {
             reply_language: "auto".to_owned(),
             appearance_mode: SettingsAppearanceMode::System,
             glass_opacity: 72,
+            chat_ambient_style: 0,
+            chat_ambient_flow: true,
             body_font_size: 14,
             code_font_size: 13,
             diff_style: AppearanceDiffStyle::Unified,
@@ -285,6 +289,7 @@ impl Default for FullSettingsState {
 /// Rich runtime directory entry for Settings -> `runtimes` (`276pt` master + full-width detail).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeDirectoryEntry {
+    pub probe_state: String,
     pub instance_id: String,
     pub kind: String,
     pub acp_product_id: Option<String>,
@@ -297,6 +302,9 @@ pub struct RuntimeDirectoryEntry {
     pub is_default: bool,
     pub auth_mode_label: String,
     pub binary_path: Option<String>,
+    pub resolved_path: Option<String>,
+    pub catalog_unverified: bool,
+    pub effective_config: Option<(String, String)>,
     pub config_dir: Option<String>,
     pub idle_release_minutes: u32,
     pub managed_install_supported: bool,
@@ -323,11 +331,18 @@ pub struct RuntimeDirectoryState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InstallGuide {
+    pub description: Option<String>,
     pub login_hint: Option<String>,
     pub executable: Option<String>,
     pub command: Option<String>,
     pub website: Option<String>,
     pub hint: Option<String>,
+}
+
+impl InstallGuide {
+    pub fn has_install_steps(&self) -> bool {
+        self.command.is_some() || self.website.is_some() || self.hint.is_some()
+    }
 }
 
 /// Single configured model entry nested inside one grouped [`LlmProviderRecord`] channel.
@@ -601,7 +616,7 @@ pub struct SecurityCenterState {
     pub emergency_stop_triggered: bool,
     pub sandbox_platform: String,
     pub sandbox_backend: String,
-    pub sandbox_enforced: bool,
+    pub sandbox_enforced: Option<bool>,
     pub sandbox_summary: String,
     pub sandbox_hooks: Vec<String>,
     pub approval_rules: Vec<VaultApprovalRuleItem>,
@@ -610,25 +625,7 @@ pub struct SecurityCenterState {
 
 impl Default for SecurityCenterState {
     fn default() -> Self {
-        let (platform, backend, summary) = if cfg!(target_os = "macos") {
-            (
-                "macOS".to_owned(),
-                "Seatbelt (sandbox-exec baseline)".to_owned(),
-                "已启用本机受限 Seatbelt 沙箱基线，命令执行限制在授权工作区内。".to_owned(),
-            )
-        } else if cfg!(target_os = "windows") {
-            (
-                "Windows".to_owned(),
-                "Restricted Job / Token".to_owned(),
-                "已启用受限进程令牌与工作区路径隔离基线。".to_owned(),
-            )
-        } else {
-            (
-                "Linux".to_owned(),
-                "Namespace / Seccomp baseline".to_owned(),
-                "已启用本机受限命名空间与工作区路径隔离基线。".to_owned(),
-            )
-        };
+        let platform = std::env::consts::OS.to_owned();
         Self {
             computer_use_enabled: false,
             computer_use_revision: 0,
@@ -637,9 +634,9 @@ impl Default for SecurityCenterState {
             emergency_stop_hotkey: "CmdOrCtrl+Shift+.".to_owned(),
             emergency_stop_triggered: false,
             sandbox_platform: platform,
-            sandbox_backend: backend,
-            sandbox_enforced: true,
-            sandbox_summary: summary,
+            sandbox_backend: String::new(),
+            sandbox_enforced: None,
+            sandbox_summary: String::new(),
             sandbox_hooks: Vec::new(),
             approval_rules: Vec::new(),
             templates: Vec::new(),
@@ -670,6 +667,10 @@ pub struct RemotePairingSession {
 /// ADR 155 Mobile Remote Access state (strictly OFF by default with zero listening).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RemoteAccessState {
+    pub confirmation: Option<String>,
+    pub expires: Option<std::time::Instant>,
+    pub routes_ready: u64,
+    pub cleanup_pending: u64,
     pub unavailable: bool,
     pub enabled: bool,
     pub listening: bool,
@@ -1055,12 +1056,16 @@ pub fn decode_providers_list(raw: &Value) -> Vec<LlmProviderRecord> {
                     })
             })
             .filter(|s| !s.trim().is_empty());
-        let budget_currency = head
-            .get("currency")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("USD")
-            .to_owned();
+        // Channel invoice currency can differ from the local USD budget.
+        let budget_currency = if spend_budget.is_some_and(|v| !v["monthlyLimitUsd"].is_null()) {
+            "USD".to_owned()
+        } else {
+            head.get("currency")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("USD")
+                .to_owned()
+        };
         let last_test_summary = rows.iter().find_map(|v| {
             v.get("lastDiagnostic")
                 .and_then(Value::as_str)
@@ -1108,6 +1113,7 @@ pub fn decode_providers_list(raw: &Value) -> Vec<LlmProviderRecord> {
 
 /// Applies a `classic.usage.channelBudget` response onto the matching [`LlmProviderRecord`].
 pub fn apply_channel_budget_response(target: &mut LlmProviderRecord, raw: &Value) {
+    let usd = !raw["config"]["monthlyLimitUsd"].is_null();
     if let Some(rev) = raw.get("revision").and_then(Value::as_str) {
         target.budget_revision = rev.to_owned();
     }
@@ -1167,6 +1173,9 @@ pub fn apply_channel_budget_response(target: &mut LlmProviderRecord, raw: &Value
             target.budget_currency = cur.to_owned();
         }
     }
+    if usd {
+        target.budget_currency = "USD".into();
+    }
 }
 
 /// Hydrates [`FullSettingsState`] from raw `settings.get` + optional `vault.global_rules.get`.
@@ -1200,6 +1209,15 @@ pub fn apply_settings_json(
                     "dark" => SettingsAppearanceMode::Dark,
                     _ => SettingsAppearanceMode::System,
                 };
+            }
+            if let Some(style) = app.get("chatAmbientStyle").and_then(Value::as_str) {
+                target.chat_ambient_style = crate::ui::ambient::STYLES
+                    .iter()
+                    .position(|s| *s == style)
+                    .unwrap_or_default();
+            }
+            if let Some(flow) = app.get("chatAmbientFlow").and_then(Value::as_bool) {
+                target.chat_ambient_flow = flow;
             }
             if let Some(op) = app.get("glassOpacity").and_then(Value::as_i64) {
                 target.glass_opacity = op.clamp(40, 100) as u8;
@@ -1313,6 +1331,7 @@ pub fn decode_runtime_directory(
                         state.guides.insert(
                             id.into(),
                             InstallGuide {
+                                description: clean(&m["shortDescription"]),
                                 login_hint: clean(&m["discovery"]["loginHint"]),
                                 executable: clean(&m["discovery"]["binaryNames"][0]),
                                 command: clean(&spec["manualCommand"]),
@@ -1324,7 +1343,16 @@ pub fn decode_runtime_directory(
                                             && url.password().is_none()
                                     })
                                 }),
-                                hint: clean(&m["discovery"]["installHint"]),
+                                hint: m["discovery"]["installHint"]
+                                    .as_str()
+                                    .filter(|s| {
+                                        !s.is_empty()
+                                            && s.len() < 512
+                                            && s.lines().all(|line| {
+                                                !line.is_empty() && !line.contains(char::is_control)
+                                            })
+                                    })
+                                    .map(str::to_owned),
                             },
                         );
                         state
@@ -1420,16 +1448,18 @@ pub fn decode_runtime_directory(
                 .unwrap_or_else(|| {
                     crate::ui::icons::runtime_brand_label(acp_product_id.as_deref().unwrap_or(kind))
                 });
-            let admitted = probe
-                .and_then(|p| p.get("admitted").and_then(Value::as_bool))
-                .or_else(|| item.get("admitted").and_then(Value::as_bool))
-                .unwrap_or(kind.eq_ignore_ascii_case("peer"));
             let is_builtin = kind.eq_ignore_ascii_case("peer")
                 || item
                     .get("builtin")
                     .or_else(|| item.get("builtIn"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+            let facts = probe.unwrap_or(&Value::Null);
+            let admitted = if is_builtin {
+                facts["admitted"].as_bool().unwrap_or(true)
+            } else {
+                super::runtime::selectable_probe(facts)
+            };
             let is_default = (!state.default_instance_id.is_empty()
                 && state.default_instance_id == instance_id)
                 || (state.default_instance_id.is_empty() && is_builtin);
@@ -1440,6 +1470,7 @@ pub fn decode_runtime_directory(
                 for v in [
                     &p["stage"],
                     &p["diagnosticCode"],
+                    &p["statusDiagnostic"],
                     &p["diagnostic"],
                     &p["admissionCode"],
                 ]
@@ -1484,6 +1515,20 @@ pub fn decode_runtime_directory(
                         .collect()
                 })
                 .unwrap_or_default();
+            let probe_state = if is_builtin && admitted {
+                "ready"
+            } else {
+                facts["state"].as_str().unwrap_or("unprobed")
+            };
+            let status = match probe_state {
+                "ready" if admitted => "已就绪",
+                "connected" if admitted => "已连接",
+                "auth_required" => "需登录",
+                "uninstalled" => "未安装",
+                "unconfigured" => "保存后检测",
+                "error" => "异常",
+                _ => "未就绪",
+            };
             let mut raw_efforts: Vec<String> = probe
                 .and_then(|p| p.get("capabilities"))
                 .and_then(|c| c.get("efforts"))
@@ -1512,35 +1557,43 @@ pub fn decode_runtime_directory(
                 version_label: probe
                     .and_then(|p| p.get("version").and_then(Value::as_str))
                     .or_else(|| item.get("version").and_then(Value::as_str))
-                    .unwrap_or(if is_builtin { "内置" } else { "本地" })
+                    .unwrap_or_default()
                     .to_owned(),
                 protocol_label: if kind.eq_ignore_ascii_case("peer") {
-                    "Peer 原生引擎".to_owned()
+                    "Peer Core".to_owned()
                 } else if kind.eq_ignore_ascii_case("acp") {
                     "ACP 协议".to_owned()
                 } else {
                     "外部执行引擎".to_owned()
                 },
-                status_label: if admitted {
-                    "已就绪".to_owned()
-                } else {
-                    "未就绪".to_owned()
-                },
+                status_label: status.into(),
+                probe_state: probe_state.into(),
+                resolved_path: facts["resolvedPath"].as_str().map(str::to_owned),
+                catalog_unverified: facts["catalogSource"] == "cli_reported_unverified",
                 admitted,
                 is_builtin,
                 is_default,
                 auth_mode_label: if is_builtin {
                     "使用已配置的模型提供商".to_owned()
+                } else if probe_state == "connected" && admitted {
+                    "ACP 外部鉴权 · 握手已通过".to_owned()
                 } else {
-                    "外部 CLI 本地鉴权".to_owned()
+                    "使用引擎账号".to_owned()
                 },
                 binary_path: probe
-                    .and_then(|p| p.get("installationPath"))
+                    .and_then(|p| p.get("displayPath"))
                     .filter(|v| v.is_string())
                     .or_else(|| item.get("binaryPath"))
                     .or_else(|| item.get("command"))
+                    .or_else(|| facts.get("installationPath"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                effective_config: probe.and_then(|v| {
+                    Some((
+                        v["effectiveConfigDir"].as_str()?.to_owned(),
+                        v["configDirSource"].as_str()?.to_owned(),
+                    ))
+                }),
                 config_dir: item
                     .get("configDir")
                     .and_then(Value::as_str)
@@ -1548,12 +1601,14 @@ pub fn decode_runtime_directory(
                 idle_release_minutes: item
                     .get("idleReleaseMinutes")
                     .and_then(Value::as_u64)
-                    .unwrap_or(15) as u32,
+                    .unwrap_or_default() as u32,
                 managed_install_supported: manifest
                     .is_some_and(|m| m["managedInstall"]["supported"] == true),
                 cli_missing: !admitted
                     && !is_builtin
-                    && probe.is_some_and(|p| p["admissionCode"] == "runtime_not_installed"),
+                    && probe.is_some_and(|p| {
+                        p["state"] == "uninstalled" || p["admissionCode"] == "runtime_not_installed"
+                    }),
                 diagnostic,
                 models,
                 efforts: crate::rpc::runtime::normalize_and_dedup_efforts(&raw_efforts),
@@ -1871,6 +1926,8 @@ pub fn decode_remote_access_state(
             .unwrap_or("")
             .to_owned();
         out.relay_enabled = !out.relay_url.trim().is_empty();
+        out.routes_ready = st["relayRoutesReady"].as_u64().unwrap_or_default();
+        out.cleanup_pending = st["relayCleanupPending"].as_u64().unwrap_or_default();
     }
     if let Some(dv) = devices
         && let Some(arr) = dv.get("devices").and_then(Value::as_array)
@@ -1937,18 +1994,29 @@ pub fn decode_sandbox_status(raw: &Value, target: &mut SecurityCenterState) {
     {
         target.sandbox_backend = backend.to_owned();
     }
-    if let Some(enforced) = probe
-        .get("enforced")
-        .or_else(|| probe.get("available"))
-        .or_else(|| raw.get("enforced"))
-        .and_then(Value::as_bool)
-    {
-        target.sandbox_enforced = enforced;
-    } else if let Some(avail) = probe.get("availability").and_then(Value::as_str) {
-        target.sandbox_enforced = matches!(
-            avail.trim().to_ascii_lowercase().as_str(),
-            "available" | "enforced" | "ready" | "active"
-        );
+    target.sandbox_enforced = if raw["ok"] == false || probe["ok"] == false {
+        None
+    } else {
+        probe
+            .get("enforced")
+            .or_else(|| raw.get("enforced"))
+            .and_then(Value::as_bool)
+            .or_else(|| match probe["availability"].as_str() {
+                Some("enforced") => Some(true),
+                Some("degraded" | "unavailable") => Some(false),
+                _ if probe["availability"]["partial_or_unavailable"].is_object()
+                    || probe["availability"]["unavailable"].is_object()
+                    || probe["available"] == false =>
+                {
+                    Some(false)
+                }
+                _ => None,
+            })
+    };
+    target.sandbox_summary.clear();
+    if target.sandbox_enforced.is_none() {
+        target.sandbox_backend.clear();
+        return;
     }
     if let Some(summary) = probe
         .get("summary")
@@ -1958,5 +2026,55 @@ pub fn decode_sandbox_status(raw: &Value, target: &mut SecurityCenterState) {
         .filter(|s| !s.trim().is_empty())
     {
         target.sandbox_summary = summary.to_owned();
+    }
+}
+
+#[test]
+fn ambient_roundtrip() {
+    let mut s = FullSettingsState::default();
+    assert_eq!((s.chat_ambient_style, s.chat_ambient_flow), (0, true));
+    for (i, key) in crate::ui::ambient::STYLES.iter().enumerate() {
+        apply_settings_json(
+            &mut s,
+            Some(
+                &serde_json::json!({"appearance":{"chatAmbientStyle":key,"chatAmbientFlow":false}}),
+            ),
+            None,
+        );
+        assert_eq!((s.chat_ambient_style, s.chat_ambient_flow), (i, false));
+    }
+}
+
+#[test]
+fn enforcement_needs_explicit_evidence() {
+    let mut s = SecurityCenterState::default();
+    assert_eq!(s.sandbox_enforced, None);
+    for (v, e) in [
+        (serde_json::json!({"enforced":true}), Some(true)),
+        (serde_json::json!({"available":true}), None),
+        (
+            serde_json::json!({"probe":{"available":true,"enforced":false}}),
+            Some(false),
+        ),
+        (Value::Null, None),
+    ] {
+        decode_sandbox_status(&v, &mut s);
+        assert_eq!(s.sandbox_enforced, e);
+    }
+}
+
+#[test]
+fn connected_requires_explicit_core_state() {
+    let mut v = serde_json::json!({"state":"connected","configured":true,"kind":"acp","authState":"unknown","protocolState":"passed","installState":"installed","admitted":true});
+    assert!(super::runtime::selectable_probe(&v));
+    for state in [
+        "error",
+        "auth_required",
+        "uninstalled",
+        "ready",
+        "unconfigured",
+    ] {
+        v["state"] = state.into();
+        assert!(!super::runtime::selectable_probe(&v));
     }
 }

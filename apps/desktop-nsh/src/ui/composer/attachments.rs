@@ -1,13 +1,16 @@
 //! Composer QuoteChip & Attachment pipeline:
-//! - Native file/image picker (`pick_files` / `pick_images`),
+//! - Native path picker (`pick_paths`),
 //! - Drag-and-drop files/folders (`FileDropEvent`),
 //! - Clipboard screenshot & file-list paste (`PasteEvent` + `clipboard_image`),
-//! - Strict 48 MiB (`MAX_ATTACHMENT_BYTES`) guard,
-//! - Borderless Frost v2 `QuoteChip` & attachment preview chips.
+//! - Tiered ceilings: 32 MiB images, 512 KiB inline UTF-8 text, 512 MiB managed files,
+//! - Core streaming path staging (`attachments.ingest_path`) and Frost v2 preview chips.
 
 #![forbid(unsafe_code)]
 
-use std::{path::Path, rc::Rc};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use nsh_core::{
     element::{ImageSrc, View, image, overlay},
@@ -23,12 +26,16 @@ use crate::{
         controls::icon_button,
         i18n::UiStrings,
         icons::{PeerIconName, peer_icon},
-        theme::{FONT_SIZE_MICRO, FrostTheme, RADIUS_CHIP, RADIUS_ROW},
+        theme::{FONT_SIZE_MICRO, FrostTheme, RADIUS_CHIP, RADIUS_INSET, RADIUS_SM},
     },
 };
 
-/// Maximum single pasted/picked image or file attachment size (48 MiB).
-pub const MAX_ATTACHMENT_BYTES: u64 = 48 * 1024 * 1024;
+/// Maximum single image attachment size (32 MiB).
+pub const MAX_IMAGE_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum inline UTF-8 text attachment size (512 KiB); larger text files stage as managed files.
+pub const MAX_INLINE_TEXT_ATTACHMENT_BYTES: u64 = 512 * 1024;
+/// Maximum single managed file attachment size (512 MiB).
+pub const MAX_ATTACHMENT_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Formats attachment size cleanly (`18 KB`, `2.4 MB`).
 pub fn format_attachment_size(bytes: u64) -> String {
@@ -41,9 +48,97 @@ pub fn format_attachment_size(bytes: u64) -> String {
     }
 }
 
-/// Validates that an attachment size is within the 48 MiB ceiling.
+/// Validates that a managed file attachment size is within the 512 MiB ceiling.
 pub fn validate_attachment_size(bytes: u64) -> bool {
     bytes <= MAX_ATTACHMENT_BYTES
+}
+
+pub(crate) fn file_mime_for_name(name: &str) -> &'static str {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "mpeg" | "mpg" => "video/mpeg",
+        "ogv" => "video/ogg",
+        "3gp" => "video/3gpp",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/opus",
+        "aac" => "audio/aac",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "json" | "jsonl" => "application/json",
+        "md" | "markdown" => "text/markdown",
+        "csv" => "text/csv",
+        "txt" | "log" | "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "java" | "c" | "cpp"
+        | "h" | "sh" | "toml" | "yaml" | "yml" | "sql" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Selects the semantic Frost v2 SVG icon for an attachment chip (Composer & UserBubble).
+pub fn attachment_icon(att: &ComposerAttachmentPayload) -> PeerIconName {
+    match att.kind {
+        AttachmentKind::Image => PeerIconName::Image,
+        AttachmentKind::Folder => PeerIconName::Folder,
+        AttachmentKind::Unsupported => PeerIconName::Warning,
+        AttachmentKind::Text => PeerIconName::FileText,
+        AttachmentKind::File => {
+            let mime = if att.mime_type.is_empty()
+                || att
+                    .mime_type
+                    .eq_ignore_ascii_case("application/octet-stream")
+            {
+                file_mime_for_name(&att.name)
+            } else {
+                att.mime_type.as_str()
+            };
+            if mime.starts_with("video/") || mime.starts_with("audio/") {
+                PeerIconName::Play
+            } else if matches!(
+                mime,
+                "application/zip"
+                    | "application/gzip"
+                    | "application/x-tar"
+                    | "application/x-7z-compressed"
+                    | "application/vnd.rar"
+                    | "application/x-bzip2"
+                    | "application/x-xz"
+            ) {
+                PeerIconName::Package
+            } else {
+                PeerIconName::FileText
+            }
+        }
+    }
+}
+
+pub(crate) fn attachment_error_message(code: &str, strings: UiStrings) -> &'static str {
+    match code {
+        "ATTACHMENT_TOO_LARGE" => strings.composer_attachment_too_large,
+        "ATTACHMENT_EMPTY" => strings.composer_attachment_empty,
+        _ => strings.composer_attachment_stage_failed,
+    }
 }
 
 fn image_mime(name: &str, mime: &str) -> Option<String> {
@@ -88,18 +183,22 @@ fn from_bytes(prefix: &str, name: &str, mime: &str, data: &[u8]) -> ComposerAtta
         ));
         a.mime_type = mime;
         a.kind = AttachmentKind::Image;
-    } else if data.len() <= 512 * 1024
+    } else if data.len() <= MAX_INLINE_TEXT_ATTACHMENT_BYTES as usize
         && !data.contains(&0)
         && let Ok(text) = std::str::from_utf8(data)
     {
         a.text = Some(text.to_owned());
         a.kind = AttachmentKind::Text;
+    } else if a.mime_type.is_empty() || a.mime_type.eq_ignore_ascii_case("application/octet-stream")
+    {
+        a.mime_type = file_mime_for_name(&a.name).to_owned();
     }
     a
 }
 
 fn within_limit(name: &str, mime: &str, size: u64) -> bool {
-    validate_attachment_size(size) && (size <= 32 * 1024 * 1024 || image_mime(name, mime).is_none())
+    validate_attachment_size(size)
+        && (size <= MAX_IMAGE_ATTACHMENT_BYTES || image_mime(name, mime).is_none())
 }
 
 pub fn attachments_from_picked_files(
@@ -172,6 +271,10 @@ pub fn paste_text(ev: &PasteEvent, items: &[ComposerAttachmentPayload]) -> Strin
     ev.text
         .split_inclusive('\n')
         .filter(|line| {
+            let name = line.trim_end_matches(['\r', '\n']);
+            if !name.is_empty() && items.iter().any(|a| a.name == name) {
+                return false;
+            }
             let Some(path) = local_path(line) else {
                 return true;
             };
@@ -200,34 +303,136 @@ pub(super) fn merge_native_files(
     items.extend(more);
 }
 
-pub fn attachments_from_drop_uris(uris: &[String], prefix: &str) -> Vec<ComposerAttachmentPayload> {
-    uris.iter()
-        .filter_map(|uri| {
-            let path = local_path(uri)?;
-            let name = path.file_name()?.to_str()?.to_owned();
-            let meta = selected_file_metadata(&path);
-            let size_bytes = meta.as_ref().map_or(0, |m| m.len());
-            if !within_limit(&name, "", size_bytes) {
-                return None;
+/// Builds attachment entries from OS-picked or dropped local paths without reading
+/// file contents into desktop memory. Enforces 32 MiB image / 512 MiB file ceilings
+/// and flags empty or oversize files via the returned error code.
+pub fn attachments_from_local_paths(
+    paths: &[PathBuf],
+    prefix: &str,
+) -> (Vec<ComposerAttachmentPayload>, Option<&'static str>) {
+    let mut out = Vec::new();
+    let mut err: Option<&'static str> = None;
+    for path in paths {
+        if !path.is_absolute() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        let meta = selected_file_metadata(path);
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+        let size_bytes = meta.as_ref().map_or(0, |m| m.len());
+        if !is_dir {
+            if meta.is_some() && size_bytes == 0 {
+                err.get_or_insert("ATTACHMENT_EMPTY");
+                continue;
             }
-            let (kind, mime_type) = if meta.is_some_and(|m| m.is_dir()) {
-                (AttachmentKind::Folder, "inode/directory".into())
-            } else if let Some(mime) = image_mime(&name, "") {
-                (AttachmentKind::Image, mime)
-            } else {
-                (AttachmentKind::File, "application/octet-stream".into())
+            if !within_limit(&name, "", size_bytes) {
+                err = Some("ATTACHMENT_TOO_LARGE");
+                continue;
+            }
+        }
+        let Some(path_str) = path.to_str() else {
+            continue;
+        };
+        let (kind, mime_type) = if is_dir {
+            (AttachmentKind::Folder, "inode/directory".into())
+        } else if let Some(mime) = image_mime(&name, "") {
+            (AttachmentKind::Image, mime)
+        } else {
+            (AttachmentKind::File, file_mime_for_name(&name).into())
+        };
+        out.push(ComposerAttachmentPayload {
+            id: attachment_id(prefix),
+            name,
+            mime_type,
+            size_bytes,
+            kind,
+            local_path: Some(path_str.into()),
+            ..Default::default()
+        });
+    }
+    (out, err)
+}
+
+pub fn attachments_from_drop_uris(uris: &[String], prefix: &str) -> Vec<ComposerAttachmentPayload> {
+    let paths: Vec<PathBuf> = uris.iter().filter_map(|uri| local_path(uri)).collect();
+    attachments_from_local_paths(&paths, prefix).0
+}
+
+pub(crate) fn attachments_from_drop_uris_checked(
+    uris: &[String],
+    prefix: &str,
+) -> (Vec<ComposerAttachmentPayload>, Option<&'static str>) {
+    let paths: Vec<PathBuf> = uris.iter().filter_map(|uri| local_path(uri)).collect();
+    attachments_from_local_paths(&paths, prefix)
+}
+
+/// Streams newly attached local-path entries through Core `attachments.ingest_path`
+/// and updates each chip in-place with Core's canonical `kind`, `blobDigest`, `mimeType`,
+/// `size`, and sanitized `name`, clearing raw `local_path` once staged.
+pub(crate) fn stage_local_attachments(
+    ws: String,
+    added: &[ComposerAttachmentPayload],
+    attachments: Signal<Vec<ComposerAttachmentPayload>>,
+    notice: Signal<Option<&'static str>>,
+    strings: UiStrings,
+) {
+    if ws.is_empty() {
+        return;
+    }
+    let bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
+        .unwrap_or_else(crate::state::RuntimeBridge::global);
+    for item in added {
+        if item.kind == AttachmentKind::Folder || item.blob_digest.is_some() {
+            continue;
+        }
+        let Some(path) = item
+            .local_path
+            .clone()
+            .filter(|p| Path::new(p).is_absolute())
+        else {
+            continue;
+        };
+        let bridge = std::sync::Arc::clone(&bridge);
+        let ws = ws.clone();
+        let id = item.id.clone();
+        let name = item.name.clone();
+        let mime = item.mime_type.clone();
+        let _stage = spawn(async move {
+            let Some(result) = bridge
+                .ingest_attachment_path(ws, path, Some(id.clone()), Some(name), Some(mime))
+                .await
+            else {
+                return;
             };
-            Some(ComposerAttachmentPayload {
-                id: attachment_id(prefix),
-                name,
-                mime_type,
-                size_bytes,
-                kind,
-                local_path: Some(path.to_str()?.into()),
-                ..Default::default()
-            })
-        })
-        .collect()
+            match result {
+                Ok(staged) => {
+                    if let Some(mut list) = attachments.try_get() {
+                        if let Some(slot) = list.iter_mut().find(|it| it.id == id) {
+                            slot.kind = staged.kind;
+                            slot.name = staged.name;
+                            slot.mime_type = staged.mime_type;
+                            slot.size_bytes = staged.size_bytes;
+                            slot.blob_digest = staged.blob_digest;
+                            slot.draft_blob_digest = staged.draft_blob_digest;
+                            slot.local_path = None;
+                            slot.data_url = None;
+                            slot.text = None;
+                        }
+                        let _ = attachments.try_set(list);
+                    }
+                }
+                Err(code) => {
+                    if let Some(mut list) = attachments.try_get() {
+                        list.retain(|it| it.id != id);
+                        let _ = attachments.try_set(list);
+                    }
+                    let _ = notice.try_set(Some(attachment_error_message(&code, strings)));
+                }
+            }
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -266,7 +471,7 @@ impl ImageCache {
             source: source.clone(),
             len,
         });
-        while entries.len() > 64 || entries.iter().map(|e| e.len).sum::<usize>() > 64 * 1024 * 1024
+        while entries.len() > 32 || entries.iter().map(|e| e.len).sum::<usize>() > 16 * 1024 * 1024
         {
             entries.pop_back();
         }
@@ -473,57 +678,50 @@ pub fn composer_quote_bar(
 ) -> View {
     let p = theme.get().palette();
     let target_id = quote.message_id.clone();
-    let header = if quote.sender_name.trim().is_empty() {
-        crate::ui::conversation::markdown::quote_preview(&quote.excerpt)
+    let (prefix, locate) = if strings.locale.is_zh() {
+        ("正在回复", "定位引用来源")
     } else {
-        format!(
-            "{}：{}",
-            quote.sender_name,
-            crate::ui::conversation::markdown::quote_preview(&quote.excerpt)
-        )
+        ("Replying to", "Locate quoted source")
     };
-    let hover_bg = p.control_hover;
-
-    view()
+    crate::ui::conversation::quote::bar(p, &quote.sender_name, &quote.excerpt, Some(prefix))
+        .test_id("composer-quote")
         .w_full()
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(RADIUS_ROW))
-        .bg(p.control_fill)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
+        .h(px(34.))
+        .flex_shrink_0()
+        .pl(px(11.))
+        .pr(px(5.))
+        .rounded(px(RADIUS_INSET))
+        .bg(p.graphite_base.opacity(0.055))
         .child(
             view()
-                .flex_1()
-                .min_w_0()
                 .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .rounded(px(RADIUS_CHIP))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_press(move || on_locate(target_id.clone()))
-                .label(header.clone())
-                .child(peer_icon(PeerIconName::Quote, 12.5, p.graphite_soft))
+                .flex_shrink_0()
+                .gap(px(1.))
                 .child(
-                    text(header)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .truncate()
-                        .flex_1()
-                        .text_color(p.graphite_soft),
+                    icon_button(
+                        theme,
+                        PeerIconName::ArrowUpRight,
+                        13.,
+                        24.,
+                        locate,
+                        || false,
+                        move || on_locate(target_id.clone()),
+                    )
+                    .rounded(px(RADIUS_SM)),
+                )
+                .child(
+                    icon_button(
+                        theme,
+                        PeerIconName::Close,
+                        13.,
+                        24.,
+                        strings.composer_remove_quote,
+                        || false,
+                        move || on_remove(),
+                    )
+                    .rounded(px(RADIUS_SM)),
                 ),
         )
-        .child(icon_button(
-            theme,
-            PeerIconName::Close,
-            12.0,
-            22.0,
-            strings.composer_remove_quote,
-            || false,
-            move || on_remove(),
-        ))
 }
 
 /// Renders the Composer attachment preview strip with borderless crafted chips,
@@ -543,11 +741,7 @@ pub fn composer_attachments_strip(
             row = row.child(tile);
             continue;
         }
-        let icon = match att.kind {
-            AttachmentKind::Image => PeerIconName::Image,
-            AttachmentKind::Folder => PeerIconName::Folder,
-            AttachmentKind::File | AttachmentKind::Text => PeerIconName::FileText,
-        };
+        let icon = attachment_icon(att);
         let remove_cb = Rc::clone(&on_remove);
         let aid = att.id.clone();
         let size_str = if att.size_bytes > 0 {
@@ -621,16 +815,85 @@ mod tests {
     }
 
     #[test]
-    fn attachment_size_guard_enforces_48mib_limit() {
+    fn attachment_size_guard_enforces_tiered_32mib_image_and_512mib_file_limits() {
         assert!(validate_attachment_size(MAX_ATTACHMENT_BYTES));
         assert!(!validate_attachment_size(MAX_ATTACHMENT_BYTES + 1));
+        assert!(within_limit("demo.mp4", "video/mp4", 120 * 1024 * 1024));
+        assert!(within_limit("demo.mp4", "video/mp4", MAX_ATTACHMENT_BYTES));
+        assert!(!within_limit(
+            "demo.mp4",
+            "video/mp4",
+            MAX_ATTACHMENT_BYTES + 1
+        ));
+        assert!(within_limit(
+            "pic.png",
+            "image/png",
+            MAX_IMAGE_ATTACHMENT_BYTES
+        ));
+        assert!(!within_limit(
+            "pic.png",
+            "image/png",
+            MAX_IMAGE_ATTACHMENT_BYTES + 1
+        ));
         assert_eq!(format_attachment_size(512), "512 B");
         assert_eq!(format_attachment_size(18_432), "18 KB");
         assert_eq!(format_attachment_size(2 * 1024 * 1024), "2.0 MB");
     }
 
     #[test]
-    fn paste_and_drop_extractors_enforce_48mib_guard_and_parse_uris() {
+    fn file_attachment_serialization_icon_and_local_path_intake() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("clip.mp4");
+        std::fs::write(&mp4, b"fake-mp4-bytes").unwrap();
+        let empty = dir.path().join("empty.mp4");
+        std::fs::write(&empty, b"").unwrap();
+        let archive = dir.path().join("bundle.zip");
+        std::fs::write(&archive, b"PK\x03\x04").unwrap();
+
+        let (items, err) = attachments_from_local_paths(&[mp4.clone(), archive.clone()], "pick");
+        assert!(err.is_none());
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].kind, AttachmentKind::File);
+        assert_eq!(items[0].mime_type, "video/mp4");
+        assert_eq!(items[0].size_bytes, 14);
+        assert_eq!(attachment_icon(&items[0]), PeerIconName::Play);
+        assert_eq!(items[1].mime_type, "application/zip");
+        assert_eq!(attachment_icon(&items[1]), PeerIconName::Package);
+
+        let (empty_items, empty_err) = attachments_from_local_paths(&[empty], "pick");
+        assert!(empty_items.is_empty());
+        assert_eq!(empty_err, Some("ATTACHMENT_EMPTY"));
+
+        // Verify JSON serialization emits kind: "file" and blobDigest (never "unsupported").
+        let digest = "a".repeat(64);
+        let staged = ComposerAttachmentPayload {
+            id: "att-1".into(),
+            name: "clip.mp4".into(),
+            mime_type: "video/mp4".into(),
+            size_bytes: 14,
+            blob_digest: Some(digest.clone()),
+            kind: AttachmentKind::File,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&staged).unwrap();
+        assert_eq!(encoded["kind"], "file");
+        assert_eq!(encoded["blobDigest"], digest);
+        assert!(encoded.get("localPath").is_none());
+
+        // Legacy "unsupported" still deserializes cleanly as AttachmentKind::Unsupported.
+        let legacy: ComposerAttachmentPayload = serde_json::from_value(serde_json::json!({
+            "id": "att-old",
+            "name": "legacy.bin",
+            "mimeType": "application/octet-stream",
+            "size": 10,
+            "kind": "unsupported"
+        }))
+        .unwrap();
+        assert_eq!(legacy.kind, AttachmentKind::Unsupported);
+    }
+
+    #[test]
+    fn paste_and_drop_extractors_enforce_512mib_guard_and_parse_uris() {
         let mut paste = PasteEvent::default();
         paste
             .files
@@ -641,7 +904,7 @@ mod tests {
         paste.uris.push("file:///tmp/demo/notes.md".to_owned());
 
         let (items, too_large) = attachments_from_paste(&paste, "t1");
-        assert!(too_large, "48 MB overflow must be flagged");
+        assert!(too_large, "512 MiB overflow must be flagged");
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].kind, AttachmentKind::Image);
         assert_eq!(items[0].name, "shot.png");

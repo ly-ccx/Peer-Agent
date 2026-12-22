@@ -68,6 +68,11 @@ impl Fixture {
         let calls = count.clone();
         let stop = cancel.clone();
         let server = std::thread::spawn(move || {
+            // Reserve the loopback endpoint and let the client time out. A dropped
+            // listener can be reused or answered by a system proxy with HTTP 5xx.
+            while statuses.is_empty() && !stop.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             for &status in statuses {
                 let mut socket = loop {
                     if stop.is_cancelled() {

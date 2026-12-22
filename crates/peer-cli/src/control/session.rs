@@ -4,13 +4,14 @@ use super::*;
 pub fn managed() -> bool {
     [
         "PEER_RUNTIME_CONTAINMENT_ID",
+        "PEER_CLI_BIN",
         "PEER_CONTROL_MCP_TOKEN",
         "PEER_CONTROL_MCP_ENDPOINT",
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some())
 }
-pub async fn request(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<Value> {
+pub fn arguments(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<Value> {
     let denied = || failure("PERMISSION_DENIED");
     let name = d.mcp.ok_or_else(denied)?;
     if ws.is_some() || p["scope"] == "all" {
@@ -95,6 +96,9 @@ pub async fn request(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<
                 ("expectedVersion", "expected_version"),
                 ("reason", "reason"),
                 ("specRef", "spec_ref"),
+                ("accessMode", "access_mode"),
+                ("workspaceBinding", "workspace_binding"),
+                ("deliveryContract", "delivery_contract"),
                 ("runtimeSpec", "runtime_spec"),
                 ("url", "url"),
                 ("kind", "kind"),
@@ -164,5 +168,5 @@ pub async fn request(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<
         "matter_list" | "matter_read" | "mail_inbox" | "mail_reply" => (),
         _ => return Err(denied()),
     }
-    peer_runtime::control_mcp::request_managed(name, args).await
+    Ok(args)
 }

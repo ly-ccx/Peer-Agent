@@ -7943,6 +7943,7 @@ mod browser_send_tests {
 
     fn browser_fixture() -> BrowserFixture {
         let home = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let workspace = tempfile::tempdir().unwrap();
         let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
         let (entry, profile) = host

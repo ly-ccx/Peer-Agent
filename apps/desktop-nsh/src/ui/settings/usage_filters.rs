@@ -57,7 +57,12 @@ pub fn selection(
 pub fn sources(theme: Signal<FrostTheme>, zh: bool, logs: Signal<Vec<&'static str>>) -> View {
     menu_button(
         theme,
-        if zh { "数据源" } else { "Sources" }.into(),
+        if zh {
+            "本机日志来源"
+        } else {
+            "Local logs"
+        }
+        .into(),
         move || {
             let mut header = Item::new(
                 if zh {
@@ -71,7 +76,7 @@ pub fn sources(theme: Signal<FrostTheme>, zh: bool, logs: Signal<Vec<&'static st
             let mut items = vec![Some(header), None];
             for (key, name) in [
                 ("codex", "Codex"),
-                ("claude_code", "Claude"),
+                ("claude_code", "Claude Code"),
                 ("antigravity", "Antigravity"),
             ] {
                 let mut item = Item::new(name, move || {

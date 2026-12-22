@@ -178,7 +178,14 @@ impl CapabilityProvider for BatchSearchProvider {
         }
         let normalized = lanes(&args)?;
         for lane in &normalized {
-            tool_security::check_target("local.file.search", &lane.args, workspace, _home, None)?;
+            tool_security::check_target(
+                "local.file.search",
+                &lane.args,
+                workspace,
+                _home,
+                None,
+                None,
+            )?;
         }
         let concurrency = concurrency(&args);
         Ok(Box::new(Batch {

@@ -4,7 +4,8 @@ mod broker;
 pub use broker::{ControlBroker, project_control_capabilities};
 mod orchestration;
 mod tools;
-pub use orchestration::{installed, request_managed};
+mod validation;
+pub use orchestration::{installed, managed_discovery, request_managed};
 mod transport;
 
 pub use tools::{ControlCall, ControlTool, ExternalMemorySource};
@@ -33,6 +34,45 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+impl McpScopeSpec {
+    /// Shared by the frozen projection and per-call checks. The transport
+    /// separately checks expiry and revocation on every request.
+    pub(crate) fn permits(&self, tool: ControlTool) -> bool {
+        if tool == ControlTool::BrowserUse || !tool.mounted() || !self.allowed_tools.contains(&tool)
+        {
+            return false;
+        }
+        if !tool.is_read_only() && self.permission_tier == RuntimePermissionLevel::Readonly {
+            return false;
+        }
+        if tool.is_lead_only() && !matches!(self.role, HarnessRole::Direct) {
+            return false;
+        }
+        if matches!(tool, ControlTool::MatterUpdate | ControlTool::MatterSubmit)
+            && self.matter_id.is_none()
+        {
+            return false;
+        }
+        if matches!(
+            tool,
+            ControlTool::MatterList | ControlTool::MatterRead | ControlTool::MatterPost
+        ) && matches!(self.role, HarnessRole::Worker)
+            && self.matter_id.is_none()
+        {
+            return false;
+        }
+        !matches!(
+            tool,
+            ControlTool::InterBotMail
+                | ControlTool::BusListBots
+                | ControlTool::MailSend
+                | ControlTool::BusBroadcast
+                | ControlTool::MailInbox
+                | ControlTool::MailReply
+        ) || self.mail.is_some()
+    }
+}
 
 pub struct MailScope {
     pub allowed_recipients: BTreeSet<String>,
@@ -165,6 +205,8 @@ pub trait PeerControlHost: Send + Sync {
 
 #[derive(Clone)]
 pub struct PeerControlMcpServer {
+    mode: Option<crate::harness::ControlSurfaceMode>,
+    pub(crate) input_root: Option<std::path::PathBuf>,
     scope: Arc<McpScopeToken>,
     host: Arc<dyn PeerControlHost>,
     mail_rate: Arc<Mutex<Bucket>>,
@@ -178,7 +220,7 @@ impl PeerControlMcpServer {
         spec: McpScopeSpec,
         host: Arc<dyn PeerControlHost>,
     ) -> io::Result<Self> {
-        Self::mount_scoped(manifest, spec, host, &CancellationToken::new())
+        Self::mount_scoped(manifest, spec, host, &CancellationToken::new(), None)
     }
 
     pub(crate) fn mount_scoped(
@@ -186,8 +228,14 @@ impl PeerControlMcpServer {
         spec: McpScopeSpec,
         host: Arc<dyn PeerControlHost>,
         cancel: &CancellationToken,
+        mode: Option<crate::harness::ControlSurfaceMode>,
     ) -> io::Result<Self> {
-        if !manifest.capabilities.mcp_injection
+        if mode == Some(crate::harness::ControlSurfaceMode::None)
+            || !(if mode == Some(crate::harness::ControlSurfaceMode::CliFirst) {
+                manifest.capabilities.managed_cli_control
+            } else {
+                manifest.capabilities.mcp_injection
+            })
             || manifest.category == RuntimeCategory::Builtin
             || ![
                 &spec.bot_id,
@@ -218,6 +266,8 @@ impl PeerControlMcpServer {
             ));
         }
         Ok(Self {
+            mode,
+            input_root: None,
             scope: Arc::new(McpScopeToken {
                 spec,
                 bearer: Bearer::generate()?,
@@ -244,38 +294,10 @@ impl PeerControlMcpServer {
     }
 
     fn visible(&self, tool: ControlTool) -> bool {
-        let scope = &self.scope.spec;
-        if !tool.mounted() || self.scope.is_revoked() || !scope.allowed_tools.contains(&tool) {
-            return false;
-        }
-        if !tool.is_read_only() && scope.permission_tier == RuntimePermissionLevel::Readonly {
-            return false;
-        }
-        if tool.is_lead_only() && !matches!(scope.role, HarnessRole::Direct) {
-            return false;
-        }
-        if matches!(tool, ControlTool::MatterUpdate | ControlTool::MatterSubmit)
-            && scope.matter_id.is_none()
-        {
-            return false;
-        }
-        if matches!(
-            tool,
-            ControlTool::MatterList | ControlTool::MatterRead | ControlTool::MatterPost
-        ) && matches!(scope.role, HarnessRole::Worker)
-            && scope.matter_id.is_none()
-        {
-            return false;
-        }
-        !matches!(
-            tool,
-            ControlTool::InterBotMail
-                | ControlTool::BusListBots
-                | ControlTool::MailSend
-                | ControlTool::BusBroadcast
-                | ControlTool::MailInbox
-                | ControlTool::MailReply
-        ) || scope.mail.is_some()
+        !self.scope.is_revoked()
+            && self.scope.spec.permits(tool)
+            && (self.mode != Some(crate::harness::ControlSurfaceMode::ThinReadOnlyMcp)
+                || tool.thin_read())
     }
 
     pub(crate) fn visible_tools(&self) -> impl Iterator<Item = ControlTool> + '_ {
@@ -288,6 +310,9 @@ impl PeerControlMcpServer {
     }
 
     fn list(&self) -> Value {
+        if self.mode == Some(crate::harness::ControlSurfaceMode::CliFirst) {
+            return json!({"tools":[]});
+        }
         json!({"tools": self.visible_tools()
             .map(|tool| tool.definition(&self.scope.spec)).collect::<Vec<_>>()})
     }
@@ -326,7 +351,16 @@ impl PeerControlMcpServer {
             return Err(ControlError::ToolNotAllowed);
         }
         let scope = &self.scope.spec;
-        let call = tools::call(tool, scope, args)?;
+        let args = match validation::normalize(tool, args) {
+            Ok(v) => v,
+            Err(e) => return Ok(e.encode(tool)),
+        };
+        let call = match tools::call(tool, scope, args) {
+            Err(ControlError::InvalidArguments) => {
+                return Ok(validation::ControlValidationError::invalid().encode(tool));
+            }
+            other => other?,
+        };
         if tool == ControlTool::InterBotMail
             && !self.mail_rate.lock().expect("MCP mail rate").take(10, 20)
         {
@@ -470,6 +504,48 @@ mod visibility_tests {
             Arc::new(NoopHost),
         )
         .expect("mount")
+    }
+
+    #[test]
+    fn managed_mapping_has_no_orphans() {
+        use peer_protocol::orchestration::{MANAGED, managed_route};
+        assert_eq!(MANAGED.len(), 49);
+        assert_eq!(MANAGED.iter().filter(|r| r.available()).count(), 48);
+        for tool in ControlTool::ALL {
+            let r = MANAGED.iter().find(|r| r.wire == tool.wire_name()).unwrap();
+            assert_eq!(r.available(), tool != ControlTool::BrowserUse);
+            for path in &r.paths {
+                let args = path.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+                assert_eq!(managed_route(&args).unwrap().0.wire, r.wire);
+            }
+        }
+        assert!(ControlTool::from_wire_name("computer_use").is_none());
+    }
+
+    #[tokio::test]
+    async fn thin_read_only_projection_is_bounded_even_with_an_overbroad_scope() {
+        let mut server = make_server(
+            HarnessRole::Direct,
+            None,
+            RuntimePermissionLevel::Readonly,
+            &ControlTool::ALL,
+        );
+        server.mode = Some(crate::harness::ControlSurfaceMode::ThinReadOnlyMcp);
+        let list = server.list();
+        assert_eq!(list["tools"].as_array().unwrap().len(), 6, "{list}");
+        eprintln!("Thin result bytes = {}", list.to_string().len());
+        assert!(list.to_string().len() <= 3355);
+        for t in ControlTool::ALL {
+            assert_eq!(server.visible(t), t.thin_read());
+            if !t.thin_read() {
+                assert!(server.execute(t, json!({})).await.is_err());
+            }
+        }
+        server.mode = Some(crate::harness::ControlSurfaceMode::CliFirst);
+        assert_eq!(server.list(), json!({"tools":[]}));
+        assert!(server.visible(ControlTool::MatterRead));
+        assert!(server.revoke_scope("run-1", "try-1"));
+        assert_eq!(server.visible_tools().count(), 0);
     }
 
     #[tokio::test]

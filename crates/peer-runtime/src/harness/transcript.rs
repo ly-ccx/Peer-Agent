@@ -286,6 +286,17 @@ impl HarnessTranscript {
             "estimatedCostUsd":reference,"pricingSource":reference.map(|_| "claude_code_result"),
         });
         f.attribute(&mut attrs, &self.bot, self.matter.as_deref());
+        let mut fields = json!(amounts);
+        if let Some(value) = reference {
+            fields["estimatedCost"] = json!(value.to_string());
+            fields["currency"] = json!("USD");
+        }
+        add_price(
+            &mut attrs,
+            f.run_runtime_kind,
+            model.or(f.model.as_deref()),
+            &fields,
+        )?;
         let usage = peer_protocol::RuntimeTurnUsage {
             provider_request_count,
             amounts,
@@ -332,6 +343,16 @@ impl HarnessTranscript {
         event: Option<&str>,
         usage: &peer_protocol::RuntimeTurnUsage,
     ) -> Result<(), &'static str> {
+        self.settle_external(f, session, event, usage, &json!(usage.amounts))
+    }
+    pub(super) fn settle_external(
+        &self,
+        f: &RuntimeFrozenIdentity,
+        session: &str,
+        event: Option<&str>,
+        usage: &peer_protocol::RuntimeTurnUsage,
+        fields: &Value,
+    ) -> Result<(), &'static str> {
         use peer_protocol::{
             RequestSpend,
             model_pricing::{CostBasis, PricingContext, catalog_quote},
@@ -368,6 +389,7 @@ impl HarnessTranscript {
         }
         let mut priced = usage.clone();
         if f.run_runtime_kind == RuntimeKind::Acp {
+            add_price(&mut attrs, f.run_runtime_kind, f.model.as_deref(), fields)?;
             if let Some(manifest) = &f.manifest_id {
                 attrs["runtimeChannel"] = json!(manifest);
             }
@@ -416,4 +438,35 @@ impl HarnessTranscript {
             .finish_runtime_usage(&self.conversation, &priced, &attrs);
         Ok(())
     }
+}
+
+fn add_price(
+    attrs: &mut Value,
+    kind: peer_protocol::runtime_harness::RuntimeKind,
+    model: Option<&str>,
+    fields: &Value,
+) -> Result<(), &'static str> {
+    let at = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| "runtime_clock_unavailable")?;
+    let price = super::external_price(kind, model, fields, &at, false);
+    attrs["at"] = json!(at);
+    if let Some(amount) = price["estimatedCost"]
+        .as_str()
+        .and_then(peer_protocol::DecimalAmount::parse)
+    {
+        attrs["costBasis"] = json!("subscription_equivalent");
+        if price["currency"] == "USD" {
+            attrs["estimatedCostUsd"] = json!(amount.as_f64());
+        }
+        attrs["pricingSource"] = price
+            .get("pricingSource")
+            .cloned()
+            .unwrap_or_else(|| price["costSource"].clone());
+        attrs
+            .as_object_mut()
+            .unwrap()
+            .extend(price.as_object().unwrap().clone());
+    }
+    Ok(())
 }

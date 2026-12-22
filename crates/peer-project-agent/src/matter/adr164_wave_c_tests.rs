@@ -813,6 +813,7 @@ async fn r07e_1_five_engine_non_git_full_local_objective_evidence_and_redaction(
             permissions: level.into(),
             resume: None,
             unknown_outcome: false,
+            attachment_root: None,
         };
         let completion = transport
             .run(

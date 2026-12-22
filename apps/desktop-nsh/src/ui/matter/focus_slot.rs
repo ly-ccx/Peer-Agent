@@ -258,7 +258,7 @@ pub fn select_matter_focus_slot(detail: &MatterDetailSnapshot, locale: Locale) -
                     format!("Delivery ready · {} commit(s) to merge", wt.ahead_commits)
                 },
                 detail: if zh {
-                    "隔离工作树状态干净且核验已通过，可查看 Diff 后一键合回并验收。"
+                    "隔离工作树状态干净且核验已通过，可查看变更对比 后一键合回并验收。"
                 } else {
                     "Isolated worktree is clean and verified. Inspect Diff or merge to accept."
                 }
@@ -318,7 +318,7 @@ pub fn select_matter_focus_slot(detail: &MatterDetailSnapshot, locale: Locale) -
             done_count,
             title,
             detail: detail_line,
-            primary_run_id: primary.run_id.clone(),
+            primary_run_id: primary.route_key(&detail.workspace_id),
             primary_session_id: primary.session_id.clone(),
             elapsed_label: primary.elapsed_label.clone(),
         };

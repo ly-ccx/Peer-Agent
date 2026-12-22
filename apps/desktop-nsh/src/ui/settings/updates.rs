@@ -179,6 +179,17 @@ pub fn updates_settings_view(
         move || (callbacks.on_auto_check)(!auto),
     ));
     match updater.phase {
+        UpdaterPhase::ReadyToRestart if !crate::updater::restart_supported() => {
+            updater_actions = updater_actions.child(
+                text(if zh {
+                    "请使用系统包管理器更新，或下载安装新版安装包。"
+                } else {
+                    "Update through your package manager or download the latest installer."
+                })
+                .text_size(px(FONT_SIZE_META))
+                .text_color(p.graphite_base),
+            );
+        }
         UpdaterPhase::ReadyToRestart => {
             updater_actions = updater_actions.child(primary_button(
                 theme,
@@ -203,7 +214,9 @@ pub fn updates_settings_view(
                 move || dl_cb(false),
             ));
         }
-        UpdaterPhase::Stalled | UpdaterPhase::Error => {
+        UpdaterPhase::Stalled | UpdaterPhase::Error
+            if updater.signature_verified && updater.available_version.is_some() =>
+        {
             updater_actions = updater_actions
                 .child(primary_button(
                     theme,
@@ -428,7 +441,7 @@ pub fn updates_settings_view(
                 )
                 .child(primary_button(
                     theme,
-                    if zh { "检查更新" } else { "Check for updates" },
+                    if matches!(updater.phase,UpdaterPhase::Error|UpdaterPhase::Stalled) && !(updater.signature_verified && updater.available_version.is_some()){if zh{"重新检查"}else{"Check again"}}else if zh { "检查更新" } else { "Check for updates" },
                     Some(PeerIconName::Refresh),
                     move || check_cb_header(),
                 )),

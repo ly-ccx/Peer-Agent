@@ -161,7 +161,7 @@ pub struct HydratedDraftSnapshot {
 }
 
 /// Serializes normalized user uploads in the exact JS `normalizeUserUpload` key order
-/// (`id, name, mimeType, size, sourceKind, kind, [dataUrl | text]`) so compact JSON
+/// (`id, name, mimeType, size, sourceKind, kind, [dataUrl | text | blobDigest]`) so compact JSON
 /// SHA-256 blob digests are identical between JS and Rust.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -176,6 +176,8 @@ struct CanonicalUploadBlob<'a> {
     data_url: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blob_digest: Option<&'a str>,
 }
 
 pub struct DraftWriteRequest<'a> {
@@ -363,6 +365,7 @@ fn canonical_upload_json(raw: &Value) -> Result<(String, Value, String), Project
             .ok_or_else(|| ProjectError::code("INVALID_DRAFT"))?,
         data_url: norm.get("dataUrl").and_then(Value::as_str),
         text: norm.get("text").and_then(Value::as_str),
+        blob_digest: norm.get("blobDigest").and_then(Value::as_str),
     };
     let serialized =
         serde_json::to_string(&blob).map_err(|_| ProjectError::code("DRAFT_SAVE_FAILED"))?;
@@ -1372,5 +1375,53 @@ mod tests {
             store.write_strict(&over_req).unwrap_err().code,
             "INVALID_DRAFT"
         );
+    }
+
+    #[test]
+    fn draft_file_attachment_roundtrip_preserves_blob_digest_and_strips_file_path() {
+        let dir = tempdir().unwrap();
+        let store = InputDraftStore::new(dir.path());
+        let digest = "d".repeat(64);
+        let req = json!({
+            "workspaceId": "ws-file-draft",
+            "surface": "desktop",
+            "revision": 0,
+            "uploads": [{
+                "id": "att-mp4",
+                "name": "../../dir/wzths.mp4",
+                "mimeType": "video/mp4",
+                "size": 11_744_051,
+                "sourceKind": "user_upload",
+                "kind": "file",
+                "blobDigest": digest,
+                "filePath": "/etc/passwd"
+            }],
+            "draft": {
+                "text": "请解析视频",
+                "quote": null,
+                "attachmentIds": ["att-mp4"]
+            },
+            "pending": []
+        });
+        assert_eq!(store.write_strict(&req).unwrap(), 1);
+        let expected_blob = format!(
+            r#"{{"id":"att-mp4","name":"wzths.mp4","mimeType":"video/mp4","size":11744051,"sourceKind":"user_upload","kind":"file","blobDigest":"{digest}"}}"#
+        );
+        let expected_digest = format!("{:x}", Sha256::digest(expected_blob.as_bytes()));
+        let blob_path = dir
+            .path()
+            .join("project-runtime/ws-file-draft/input-draft-blobs")
+            .join(format!("{expected_digest}.json"));
+        assert_eq!(fs::read_to_string(&blob_path).unwrap(), expected_blob);
+
+        let snap = store
+            .read_hydrated("ws-file-draft", "desktop", true)
+            .unwrap();
+        assert_eq!(snap.revision, 1);
+        assert_eq!(snap.draft.attachments.len(), 1);
+        assert_eq!(snap.draft.attachments[0]["kind"], "file");
+        assert_eq!(snap.draft.attachments[0]["name"], "wzths.mp4");
+        assert_eq!(snap.draft.attachments[0]["blobDigest"], digest);
+        assert!(snap.draft.attachments[0].get("filePath").is_none());
     }
 }

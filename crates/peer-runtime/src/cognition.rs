@@ -38,6 +38,9 @@ pub(crate) trait CognitionHost {
     fn workspace_image_resolver(&self) -> Option<crate::canonical_history::WorkspaceImageResolver> {
         None
     }
+    fn workspace_file_resolver(&self) -> Option<crate::canonical_history::WorkspaceFileResolver> {
+        None
+    }
     /// A frozen memory payload uses a guarded generation transport. Ancillary
     /// provider counters cannot receive that payload outside the same guard.
     fn allow_remote_input_count(&self) -> bool {
@@ -265,12 +268,15 @@ impl ContextPipeline {
             if history.history.excluded_from_message_id.is_some() {
                 return Err(HostError("native_execution_recovery_required").into());
             }
-            let mut projected = if let Some(resolve) = host.workspace_image_resolver() {
+            let resolve_image = host.workspace_image_resolver();
+            let resolve_file = host.workspace_file_resolver();
+            let mut projected = if resolve_image.is_some() || resolve_file.is_some() {
                 let rows = history.history.messages.clone();
                 let projection = tokio::task::spawn_blocking(move || {
-                    crate::canonical_history::project_history_with_workspace_images(
+                    crate::canonical_history::project_history_with_workspace_materials(
                         &rows,
-                        Some(&resolve),
+                        resolve_image.as_ref(),
+                        resolve_file.as_ref(),
                     )
                 });
                 host.wait(projection, f.owned, f.external)

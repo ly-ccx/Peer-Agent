@@ -40,11 +40,17 @@ const CONTAINMENT_ID: &str = "PEER_RUNTIME_CONTAINMENT_ID";
 
 #[derive(Clone, Copy)]
 pub(super) enum CliEnvironment<'a> {
+    Account,
     Native,
     Extra(&'a [(&'a str, &'a str)]),
     Acp(Option<&'a peer_protocol::runtime_manifest::RuntimeAcpPolicy>),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SpawnPurpose {
+    Probe,
+    Turn,
+}
 fn managed_environment() -> Vec<(String, String)> {
     let mut env = super::launch_resources::gateway_environment();
     if let Some(token) = super::launch_resources::control_bearer() {
@@ -78,6 +84,10 @@ pub(super) struct ManagedCli {
     input: tokio::process::ChildStdin,
     output: BufReader<ChildStdout>,
     partial: Vec<u8>,
+    diagnostic: tokio::sync::watch::Receiver<Option<&'static str>>,
+    drain: tokio::task::JoinHandle<()>,
+    #[cfg(unix)]
+    _diagnostic_dir: tempfile::TempDir,
     probing_catalog: bool,
     #[cfg(unix)]
     pid: u32,
@@ -93,11 +103,14 @@ pub(super) struct ManagedCli {
 const GUARD: &str = r#"
 IFS= read -r start && [ "$start" = start ] || exit 1
 capture_exit=$1
-shift
-if [ "$capture_exit" = yes ]; then
-    ( "$@" </dev/null 2>/dev/null; printf '%03d' "$?" >&2 ) &
+diagnostic=$2
+shift 2
+if [ "$capture_exit" = login_status ]; then
+    ( "$@" </dev/null 2>&1; printf '%03d' "$?" >&2 ) &
+elif [ "$capture_exit" = yes ]; then
+    ( "$@" </dev/null 2>"$diagnostic"; printf '%03d' "$?" >&2 ) &
 else
-    "$@" <&2 2>/dev/null &
+    "$@" <&2 2>"$diagnostic" &
     engine=$!
     exec 1>/dev/null
     trap '' TERM
@@ -131,7 +144,16 @@ impl ManagedCli {
         cwd: &Path,
         home: &Path,
     ) -> io::Result<Self> {
-        Self::start(launch, args, cwd, Some(home), false, CliEnvironment::Native).await
+        Self::start(
+            launch,
+            args,
+            cwd,
+            Some(home),
+            false,
+            SpawnPurpose::Probe,
+            CliEnvironment::Native,
+        )
+        .await
     }
 
     pub(super) async fn spawn_production(
@@ -146,7 +168,16 @@ impl ManagedCli {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect::<Vec<_>>();
         if env.is_empty() {
-            Self::start(launch, args, cwd, None, false, CliEnvironment::Native).await
+            Self::start(
+                launch,
+                args,
+                cwd,
+                None,
+                false,
+                SpawnPurpose::Turn,
+                CliEnvironment::Native,
+            )
+            .await
         } else {
             Self::start(
                 launch,
@@ -154,6 +185,7 @@ impl ManagedCli {
                 cwd,
                 home.as_deref(),
                 false,
+                SpawnPurpose::Turn,
                 CliEnvironment::Extra(&env),
             )
             .await
@@ -174,6 +206,11 @@ impl ManagedCli {
             cwd,
             isolated.then_some(cwd),
             false,
+            if isolated {
+                SpawnPurpose::Probe
+            } else {
+                SpawnPurpose::Turn
+            },
             CliEnvironment::Acp(policy),
         )
         .await
@@ -198,6 +235,7 @@ impl ManagedCli {
             cwd,
             home,
             false,
+            SpawnPurpose::Turn,
             CliEnvironment::Extra(&environment),
         )
         .await
@@ -209,6 +247,7 @@ impl ManagedCli {
         cwd: &Path,
         probe_home: Option<&Path>,
         #[cfg_attr(windows, allow(unused_variables))] capture_exit: bool,
+        purpose: SpawnPurpose,
         environment: CliEnvironment<'_>,
     ) -> io::Result<Self> {
         #[cfg(unix)]
@@ -234,6 +273,28 @@ impl ManagedCli {
             .as_ref()
             .and_then(|_| super::launch_resources::gateway_config_dir());
         let marker = uuid::Uuid::new_v4().to_string();
+        #[cfg(unix)]
+        let diagnostic_dir = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()?;
+        #[cfg(unix)]
+        let fifo = diagnostic_dir.path().join("stderr");
+        #[cfg(unix)]
+        let (reader, keepalive) = {
+            nix::unistd::mkfifo(
+                &fifo,
+                nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+            )?;
+            (
+                tokio::net::unix::pipe::OpenOptions::new().open_receiver(&fifo)?,
+                tokio::net::unix::pipe::OpenOptions::new().open_sender(&fifo)?,
+            )
+        };
+        let managed = if purpose == SpawnPurpose::Turn {
+            super::launch_resources::cli_environment(&launch.effective_path)?
+        } else {
+            vec![]
+        };
         let mut cmd = CommandWrap::with_new(program, |c| {
             c.current_dir(cwd)
                 .env_clear()
@@ -252,7 +313,10 @@ impl ManagedCli {
                     let Some(name) = name.to_str() else {
                         return false;
                     };
-                    if matches!(environment, CliEnvironment::Acp(_)) {
+                    if matches!(
+                        environment,
+                        CliEnvironment::Acp(_) | CliEnvironment::Account
+                    ) {
                         return matches!(
                             name,
                             "HOME"
@@ -309,7 +373,10 @@ impl ManagedCli {
                 }
             }
             // Version/schema captures must never inherit an account override.
-            if !capture_exit && let Some((name, path)) = &launch.config_override {
+            let account_status = capture_exit && matches!(environment, CliEnvironment::Account);
+            if (!capture_exit || account_status)
+                && let Some((name, path)) = &launch.config_override
+            {
                 c.env(name, path);
             }
             if probe_home.is_some()
@@ -342,7 +409,14 @@ impl ManagedCli {
                 c.arg("-c")
                     .arg(GUARD)
                     .arg("peer-runtime-guardian")
-                    .arg(if capture_exit { "yes" } else { "no" })
+                    .arg(if account_status && args != ["auth", "status"] {
+                        "login_status"
+                    } else if capture_exit {
+                        "yes"
+                    } else {
+                        "no"
+                    })
+                    .arg(&fifo)
                     .arg(&launch.program)
                     .stderr(Stdio::from(OwnedFd::from(peer)));
             }
@@ -354,7 +428,7 @@ impl ManagedCli {
                 if let Some(script) = &launch.script {
                     c.arg(script);
                 }
-                c.stderr(Stdio::null());
+                c.stderr(Stdio::piped());
             }
             if let CliEnvironment::Extra(items) = environment {
                 c.envs(items.iter().copied());
@@ -362,12 +436,7 @@ impl ManagedCli {
             // The bearer is restricted to this run. Managed CLI children must
             // fail closed when an engine has no mount.
             c.env("PEER_AGENT_HOME", cwd.join(".peer-managed-unavailable"));
-            if let Some((endpoint, token)) = super::launch_resources::control_endpoint()
-                .zip(super::launch_resources::control_bearer())
-            {
-                c.env("PEER_CONTROL_MCP_ENDPOINT", endpoint)
-                    .env(super::launch_resources::CONTROL_TOKEN_ENV, token);
-            }
+            c.envs(managed);
             c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
         });
         cmd.wrap(KillOnDrop);
@@ -406,7 +475,22 @@ impl ManagedCli {
             .stdin()
             .take()
             .ok_or_else(|| io::Error::other("missing stdin"))?;
+        #[cfg(windows)]
+        let reader = child
+            .stderr()
+            .take()
+            .ok_or_else(|| io::Error::other("missing stderr"))?;
+        let (sender, diagnostic) = tokio::sync::watch::channel(None);
+        let drain = tokio::spawn(async move {
+            #[cfg(unix)]
+            let _alive = keepalive;
+            drain_diagnostics(reader, sender).await;
+        });
         Ok(Self {
+            diagnostic,
+            drain,
+            #[cfg(unix)]
+            _diagnostic_dir: diagnostic_dir,
             observer: PROCESS_STARTED.try_with(|started| started()).ok(),
             observation: child.id().and_then(WorkerProcesses::register),
             child,
@@ -423,11 +507,19 @@ impl ManagedCli {
             stop_budget: match environment {
                 // Keep the native stop deadline below the 500 ms regression
                 // gate while allowing two process snapshots under contention.
-                CliEnvironment::Native => Duration::from_millis(400),
+                CliEnvironment::Native | CliEnvironment::Account => Duration::from_millis(400),
                 CliEnvironment::Extra(_) => Duration::from_millis(275),
                 CliEnvironment::Acp(_) => Duration::from_millis(700),
             },
         })
+    }
+
+    pub(super) async fn failure_code(&mut self, fallback: &'static str) -> &'static str {
+        if self.diagnostic.borrow().is_none() {
+            let _ =
+                tokio::time::timeout(Duration::from_millis(30), self.diagnostic.changed()).await;
+        }
+        self.diagnostic.borrow().unwrap_or(fallback)
     }
 
     pub(super) fn pid(&self) -> u32 {
@@ -553,9 +645,32 @@ impl ManagedCli {
         output_error: &'static str,
         environment: CliEnvironment<'_>,
     ) -> Result<Vec<u8>, &'static str> {
-        let mut cli = Self::start(launch, args, dir, Some(dir), true, environment)
-            .await
-            .map_err(|_| "runtime_spawn_failed")?;
+        let (success, output) =
+            Self::collect_status(launch, args, dir, budget, limit, output_error, environment)
+                .await?;
+        success.then_some(output).ok_or("runtime_spawn_failed")
+    }
+
+    pub(super) async fn collect_status(
+        launch: &ResolvedLaunch,
+        args: &[&str],
+        dir: &Path,
+        budget: Duration,
+        limit: usize,
+        output_error: &'static str,
+        environment: CliEnvironment<'_>,
+    ) -> Result<(bool, Vec<u8>), &'static str> {
+        let mut cli = Self::start(
+            launch,
+            args,
+            dir,
+            (!matches!(environment, CliEnvironment::Account)).then_some(dir),
+            true,
+            SpawnPurpose::Probe,
+            environment,
+        )
+        .await
+        .map_err(|_| "runtime_spawn_failed")?;
         let outcome = tokio::time::timeout(budget, async {
             let mut output = Vec::new();
             (&mut cli.output)
@@ -582,11 +697,7 @@ impl ManagedCli {
                 .await
                 .map_err(|_| "runtime_spawn_failed")?
                 .success();
-            if success {
-                Ok(output)
-            } else {
-                Err("runtime_spawn_failed")
-            }
+            Ok((success, output))
         })
         .await;
         cli.stop_with_budget(PROBE_CLEANUP_BUDGET)
@@ -665,8 +776,59 @@ impl ManagedCli {
     }
 }
 
+// Retain only allow-listed categories, never bytes supplied by the process.
+fn diagnostic_category(line: &[u8]) -> Option<&'static str> {
+    let line = String::from_utf8_lossy(&line[..line.len().min(1024)]).to_ascii_lowercase();
+    if [
+        "unknown option",
+        "unknown argument",
+        "unrecognized option",
+        "unexpected argument",
+    ]
+    .iter()
+    .any(|s| line.contains(s))
+    {
+        Some("runtime_cli_invalid_argument")
+    } else if line.contains("not logged in") || line.contains("no_credential") {
+        Some("runtime_cli_login_required")
+    } else {
+        None
+    }
+}
+
+async fn drain_diagnostics(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    sender: tokio::sync::watch::Sender<Option<&'static str>>,
+) {
+    let mut bytes = [0u8; 1024];
+    let mut used = 0;
+    while let Ok(n @ 1..) = reader.read(&mut bytes[used..]).await {
+        used += n;
+        let end = bytes[..used]
+            .iter()
+            .position(|b| *b == b'\n')
+            .unwrap_or(used);
+        let category = diagnostic_category(&bytes[..end]);
+        if category.is_some() || end < used || used == bytes.len() {
+            sender.send_replace(category);
+            break;
+        }
+    }
+    let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+}
+
+#[test]
+fn stderr_is_classified_without_raw_text() {
+    assert_eq!(
+        diagnostic_category(b"\x1b[31munknown option --secret=/Users/test/token"),
+        Some("runtime_cli_invalid_argument")
+    );
+    assert_eq!(diagnostic_category(b"/Users/test/token"), None);
+}
+
 impl Drop for ManagedCli {
     fn drop(&mut self) {
+        self.drain.abort();
         if let Some(observer) = self.observer.take() {
             observer(false);
         }

@@ -13,9 +13,14 @@ pub struct ActivityQuery {
 }
 
 impl ActivityQuery {
+    pub fn compatible_group(&self) -> Option<&str> {
+        self.group
+            .as_deref()
+            .filter(|_| self.engine.as_deref().is_none_or(|k| k == "peer"))
+    }
     pub fn params(&self) -> Value {
         let mut data = json!({"timezone":iana_time_zone::get_timezone().unwrap_or_else(|_|"UTC".into()),
-            "filters":{"runtimeKind":self.engine,"groupId":self.group,"botId":self.bot,"limit":1},
+            "filters":{"runtimeKind":self.engine,"groupId":self.compatible_group(),"botId":self.bot,"limit":1},
             "includeDaily":true,"includeActivity":true,"localLogs":self.logs});
         if self.window == Some("14d") {
             let day = chrono::Local::now().date_naive() - chrono::Duration::days(13);
@@ -33,13 +38,33 @@ impl ActivityQuery {
     }
 }
 
-fn amount(row: &Value) -> u64 {
-    (row["costByCurrency"]["USD"]
+pub(super) fn amount(row: &Value) -> Option<u64> {
+    let price = row["costByCurrency"]["USD"]
         .as_f64()
         .or_else(|| row["estimatedCostUsd"].as_f64())
-        .unwrap_or_default()
-        * 100.)
-        .round() as u64
+        .or_else(|| row["costUsd"].as_f64())?;
+    if price == 0. && row["missingPrices"].as_u64().unwrap_or_default() > 0 {
+        return None;
+    }
+    Some((price * 100.).round() as u64)
+}
+#[test]
+fn price_presence() {
+    let mut q = ActivityQuery {
+        group: Some("llm".into()),
+        window: Some("5h"),
+        ..Default::default()
+    };
+    assert_eq!(q.params()["filters"]["groupId"], "llm");
+    q.engine = Some("omp".into());
+    assert!(q.params()["filters"]["groupId"].is_null());
+    assert!(project(&Default::default(), &Value::Null, &q, "byRole").hourly);
+    assert_eq!(amount(&json!({})), None);
+    assert_eq!(amount(&json!({"estimatedCostUsd":0})), Some(0));
+    assert_eq!(
+        amount(&json!({"missingPrices":1,"estimatedCostUsd":0})),
+        None
+    );
 }
 
 /// Prefer Core's filtered activity (not its paginated detail rows). Legacy
@@ -51,8 +76,8 @@ pub fn project(
     facet: &str,
 ) -> UnifiedUsageState {
     let mut out = base.clone();
-    if let Some(group) = &query.group {
-        out.channels.retain(|c| &c.id == group);
+    if let Some(group) = query.compatible_group() {
+        out.channels.retain(|c| c.id == group);
     }
     if let Some(engine) = &query.engine {
         out.channels.retain(|c| {
@@ -92,8 +117,9 @@ pub fn project(
             return fallback;
         }
         return UnifiedUsageState {
+            hourly: query.window == Some("5h"),
             channels: out.channels,
-            currency_catalog: out.currency_catalog,
+
             data_source_note: "unavailable".into(),
             ..Default::default()
         };
@@ -101,7 +127,15 @@ pub fn project(
     out.data_source_note.clear();
     out.total_tokens = json_as_u64(&totals["totalTokens"]).unwrap_or_default();
     out.total_calls = json_as_u64(&totals["providerRequestCount"]).unwrap_or_default() as u32;
-    out.total_cost_usd_cents = amount(totals);
+    out.total_cost = super::NativeCosts::read(totals);
+    out.priced = !out.total_cost.0.is_empty();
+    out.hourly = activity["interval"] == "hour" || query.window == Some("5h");
+    out.engines = activity["byRuntime"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["key"].as_str().map(str::to_owned))
+        .collect();
     let cache = totals["cacheReadTokens"].as_u64().unwrap_or_default();
     let input = totals["inputTokens"].as_u64().unwrap_or_default();
     out.cache_hit_rate_pct = cache
@@ -122,6 +156,18 @@ pub fn project(
             let name = channel.map(|c| c.name.clone()).unwrap_or_default();
             let label = if facet == "byChannel" && !name.is_empty() {
                 name.clone()
+            } else if facet == "byRuntime" || facet == "byChannel" {
+                base.channels
+                    .iter()
+                    .find(|c| c.channel_id == key || c.runtime_kind == key)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| {
+                        if facet == "byRuntime" {
+                            crate::ui::icons::runtime_brand_label(key)
+                        } else {
+                            "未识别渠道".into()
+                        }
+                    })
             } else if key.is_empty() || crate::rpc::looks_like_uuid(key) {
                 "未归类".into()
             } else {
@@ -140,7 +186,8 @@ pub fn project(
                     .checked_div(out.total_tokens)
                     .unwrap_or_default()
                     .min(100) as u8,
-                cost_usd_cents: amount(row),
+                cost: super::NativeCosts::read(row),
+                priced: !super::NativeCosts::read(row).0.is_empty(),
             }
         })
         .collect();
@@ -152,7 +199,7 @@ pub fn project(
             let mut row = r.clone();
             row["date"] = row["period"].clone();
             row["requestCount"] = row["providerRequestCount"].clone();
-            row["estimatedCostUsd"] = json!(amount(r) as f64 / 100.);
+
             row
         })
         .collect();

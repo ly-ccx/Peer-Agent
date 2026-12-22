@@ -256,7 +256,7 @@ Section: devel
 Priority: optional
 Architecture: ${debArch}
 Maintainer: Peer Agent <release@peeragent.dev>
-Depends: libgtk-4-1 (>= 4.14) | libgtk-4-1, libpango-1.0-0, libdbus-1-3
+Depends: libgtk-4-1 (>= 4.14), libpango-1.0-0, libdbus-1-3
 Recommends: libwebkitgtk-6.0-4
 Homepage: https://github.com/ly-ccx/Peer-Agent
 Description: Peer Agent — Local-first Task Flow Agent

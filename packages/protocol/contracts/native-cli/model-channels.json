@@ -944,7 +944,7 @@
           "reasoningParamStyle": "openai-effort",
           "promptCaching": true,
           "maxOutputTokens": 1234.8,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "openai-beta": "responses=experimental"
@@ -985,7 +985,6 @@
             }
           ],
           "max_output_tokens": 1234,
-          "service_tier": "priority",
           "reasoning": {
             "effort": "high"
           },
@@ -13308,7 +13307,7 @@
           "reasoningParamStyle": "openai-effort",
           "promptCaching": true,
           "maxOutputTokens": 1234.8,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "openai-beta": "responses=experimental"
@@ -13349,7 +13348,6 @@
             }
           ],
           "max_output_tokens": 1234,
-          "service_tier": "priority",
           "reasoning": {
             "effort": "high"
           },
@@ -23189,7 +23187,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "x-opencode-session": "fixture-go-session"
@@ -23298,7 +23296,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "x-opencode-session": "fixture-go-session"
@@ -23399,7 +23397,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "x-opencode-session": "fixture-go-session"
@@ -23503,7 +23501,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "x-opencode-session": "custom-session"
@@ -23604,7 +23602,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "openai-beta": "responses=experimental",
@@ -23646,7 +23644,6 @@
             }
           ],
           "max_output_tokens": 2048,
-          "service_tier": "priority",
           "reasoning": {
             "effort": "max"
           },
@@ -23718,7 +23715,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "openai-beta": "responses=experimental",
@@ -23760,7 +23757,6 @@
             }
           ],
           "max_output_tokens": 2048,
-          "service_tier": "priority",
           "reasoning": {
             "effort": "max"
           },
@@ -23824,7 +23820,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "openai-beta": "responses=experimental",
@@ -23866,7 +23862,6 @@
             }
           ],
           "max_output_tokens": 2048,
-          "service_tier": "priority",
           "reasoning": {
             "effort": "max"
           },
@@ -23933,7 +23928,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "openai-beta": "responses=experimental",
@@ -23975,7 +23970,6 @@
             }
           ],
           "max_output_tokens": 2048,
-          "service_tier": "priority",
           "reasoning": {
             "effort": "max"
           },
@@ -24039,7 +24033,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "anthropic-beta": "claude-code-20250219",
@@ -24157,7 +24151,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "anthropic-beta": "claude-code-20250219",
@@ -24267,7 +24261,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "anthropic-beta": "claude-code-20250219",
@@ -24380,7 +24374,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "anthropic-beta": "claude-code-20250219",
@@ -24490,7 +24484,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "x-opencode-session": "fixture-go-session"
@@ -24599,7 +24593,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "x-opencode-session": "fixture-go-session"
@@ -24700,7 +24694,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "x-opencode-session": "fixture-go-session"
@@ -24804,7 +24798,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "x-opencode-session": "custom-session"
@@ -24905,7 +24899,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "openai-beta": "responses=experimental",
@@ -24947,7 +24941,6 @@
             }
           ],
           "max_output_tokens": 2048,
-          "service_tier": "priority",
           "reasoning": {
             "effort": "max"
           },
@@ -25019,7 +25012,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "openai-beta": "responses=experimental",
@@ -25061,7 +25054,6 @@
             }
           ],
           "max_output_tokens": 2048,
-          "service_tier": "priority",
           "reasoning": {
             "effort": "max"
           },
@@ -25125,7 +25117,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "openai-beta": "responses=experimental",
@@ -25167,7 +25159,6 @@
             }
           ],
           "max_output_tokens": 2048,
-          "service_tier": "priority",
           "reasoning": {
             "effort": "max"
           },
@@ -25234,7 +25225,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "openai-beta": "responses=experimental",
@@ -25276,7 +25267,6 @@
             }
           ],
           "max_output_tokens": 2048,
-          "service_tier": "priority",
           "reasoning": {
             "effort": "max"
           },
@@ -25340,7 +25330,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "anthropic-beta": "claude-code-20250219",
@@ -25458,7 +25448,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "anthropic-beta": "claude-code-20250219",
@@ -25568,7 +25558,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "anthropic-beta": "claude-code-20250219",
@@ -25681,7 +25671,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "anthropic-beta": "claude-code-20250219",
@@ -25791,7 +25781,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "x-opencode-session": "fixture-go-session"
@@ -25900,7 +25890,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "x-opencode-session": "fixture-go-session"
@@ -26001,7 +25991,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "x-opencode-session": "fixture-go-session"
@@ -26105,7 +26095,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "x-opencode-session": "custom-session"
@@ -26206,7 +26196,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "openai-beta": "responses=experimental",
@@ -26248,7 +26238,6 @@
             }
           ],
           "max_output_tokens": 2048,
-          "service_tier": "priority",
           "reasoning": {
             "effort": "max"
           },
@@ -26320,7 +26309,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "openai-beta": "responses=experimental",
@@ -26362,7 +26351,6 @@
             }
           ],
           "max_output_tokens": 2048,
-          "service_tier": "priority",
           "reasoning": {
             "effort": "max"
           },
@@ -26426,7 +26414,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "openai-beta": "responses=experimental",
@@ -26468,7 +26456,6 @@
             }
           ],
           "max_output_tokens": 2048,
-          "service_tier": "priority",
           "reasoning": {
             "effort": "max"
           },
@@ -26535,7 +26522,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "openai-beta": "responses=experimental",
@@ -26577,7 +26564,6 @@
             }
           ],
           "max_output_tokens": 2048,
-          "service_tier": "priority",
           "reasoning": {
             "effort": "max"
           },
@@ -26641,7 +26627,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "anthropic-beta": "claude-code-20250219",
@@ -26759,7 +26745,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "anthropic-beta": "claude-code-20250219",
@@ -26869,7 +26855,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "anthropic-beta": "claude-code-20250219",
@@ -26982,7 +26968,7 @@
           },
           "promptCaching": true,
           "maxOutputTokens": 2048,
-          "fastMode": true
+          "fastMode": false
         },
         "headers": {
           "anthropic-beta": "claude-code-20250219",

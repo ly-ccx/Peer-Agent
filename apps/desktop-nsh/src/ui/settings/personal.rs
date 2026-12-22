@@ -305,13 +305,13 @@ pub fn general_settings_view(
             settings_section_card(
                 theme,
                 if zh {
-                    "归档与历史记录"
+                    "已归档任务书"
                 } else {
                     "Archive & History"
                 },
                 Some(
                     if zh {
-                        "随时回溯已结案任务书、历史对话与审计证据链。"
+                        "在工作现场查看已归档任务书。"
                     } else {
                         "Review settled matters, archived conversations, and evidence trails."
                     }
@@ -321,7 +321,7 @@ pub fn general_settings_view(
             .child(settings_row(
                 theme,
                 if zh {
-                    "打开历史与归档面板"
+                    "查看已归档任务书"
                 } else {
                     "Open history & archive"
                 },
@@ -366,6 +366,7 @@ pub fn appearance_settings_view(
         SettingsAppearanceMode::System => 2usize,
     });
     let glass_sig = signal(i32::from(cur.glass_opacity));
+    let chat = use_context::<crate::ui::conversation::markdown::ChatSizes>();
     let body_sig = signal(cur.body_font_size);
     let code_sig = signal(cur.code_font_size);
     effect(move || {
@@ -383,12 +384,28 @@ pub fn appearance_settings_view(
         let save = on_save.clone();
         Rc::new(move || save(draft.get_untracked()))
     };
-    let reset = save_sliders.clone();
+
     let diff_sig = signal(match cur.diff_style {
         AppearanceDiffStyle::Unified => 0usize,
         AppearanceDiffStyle::Split => 1usize,
     });
 
+    let style = signal(cur.chat_ambient_style);
+    let flow = signal(cur.chat_ambient_flow);
+    let ambient = use_context::<crate::ui::ambient::Ambient>();
+    let save = on_save.clone();
+    let commit = Rc::new(move || {
+        let pair = (style.get_untracked(), flow.get_untracked());
+        draft.update(|d| {
+            d.chat_ambient_style = pair.0;
+            d.chat_ambient_flow = pair.1;
+        });
+        if let Some(a) = ambient {
+            a.prefs.set(pair);
+        }
+        save(draft.get_untracked());
+    });
+    let save_style = commit.clone();
     let theme_cb = Rc::clone(&on_set_theme);
     let save_cb = Rc::clone(&on_save);
 
@@ -477,6 +494,68 @@ pub fn appearance_settings_view(
             settings_section_card(
                 theme,
                 if zh {
+                    "主会话氛围背景"
+                } else {
+                    "Chat background"
+                },
+                None,
+            )
+            .child(segmented_control_on_change(
+                theme,
+                style,
+                if zh {
+                    ["跟随当前机器人", "晴空冰川", "珍珠霜雾", "纯净无背景"]
+                } else {
+                    ["Follow bot", "Sky", "Frost", "None"]
+                }
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| (i, s.to_owned()))
+                .collect(),
+                Rc::new(move |i| {
+                    style.set(i);
+                    save_style();
+                }),
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .style_with(move |s| {
+                        if style.get() == 3 {
+                            s.opacity(0.45)
+                                .pointer_events(nsh_core::PointerEvents::None)
+                        } else {
+                            s
+                        }
+                    })
+                    .child(
+                        text(move || match (zh, flow.get()) {
+                            (true, true) => "随主题色缓慢流动",
+                            (true, false) => "静态柔光",
+                            (false, true) => "Ink flow",
+                            _ => "Static glow",
+                        })
+                        .text_color(p.graphite_base),
+                    )
+                    .child(crate::ui::controls::frost_switch_on_change(
+                        theme,
+                        flow,
+                        if zh { "水墨缓流" } else { "Ink flow" },
+                        Rc::new(move |v| {
+                            if style.get_untracked() != 3 {
+                                flow.set(v);
+                                commit();
+                            }
+                        }),
+                    )),
+            ),
+        )
+        .child(
+            settings_section_card(
+                theme,
+                if zh {
                     "通透度与字号"
                 } else {
                     "Translucency & Type Scale"
@@ -498,6 +577,8 @@ pub fn appearance_settings_view(
                     "Glass translucency"
                 },
                 glass_sig,
+                72,
+                if zh { "重置" } else { "Reset" },
                 40,
                 100,
                 1,
@@ -510,32 +591,21 @@ pub fn appearance_settings_view(
                 }),
                 save_sliders.clone(),
             ))
-            .child(view().w_full().items_end().child(secondary_button(
-                theme,
-                if zh {
-                    "重置通透度"
-                } else {
-                    "Reset translucency"
-                },
-                None,
-                move || {
-                    slider_pending.set(true);
-                    glass_sig.set(72);
-                    glass_opacity.set(72);
-                    draft.update(|d| d.glass_opacity = 72);
-                    reset();
-                },
-            )))
             .child(frost_slider(
                 theme,
                 if zh { "正文字号" } else { "Body font size" },
                 body_sig,
+                14,
+                if zh { "重置" } else { "Reset" },
                 12,
                 18,
                 1,
                 "pt",
                 Rc::new(move |val| {
                     draft.update(|d| d.body_font_size = val);
+                    if let Some(s) = chat {
+                        s.0.update(|p| p.0 = val)
+                    }
                     slider_pending.set(true);
                 }),
                 save_sliders.clone(),
@@ -544,12 +614,17 @@ pub fn appearance_settings_view(
                 theme,
                 if zh { "代码字号" } else { "Code font size" },
                 code_sig,
+                13,
+                if zh { "重置" } else { "Reset" },
                 11,
                 16,
                 1,
                 "pt",
                 Rc::new(move |val| {
                     draft.update(|d| d.code_font_size = val);
+                    if let Some(s) = chat {
+                        s.0.update(|p| p.1 = val)
+                    }
                     slider_pending.set(true);
                 }),
                 save_sliders.clone(),
@@ -605,13 +680,13 @@ pub fn appearance_settings_view(
                 let line = move |added: bool| {
                     let (code, bg, ink) = if added {
                         (
-                            "12  +  let limit = 20;",
+                            "12  +  let ready = true;",
                             pal.state_success_soft,
                             pal.state_success,
                         )
                     } else {
                         (
-                            "12  -  let limit = 10;",
+                            "12  -  let ready = false;",
                             pal.state_danger_soft,
                             pal.state_danger,
                         )
@@ -636,9 +711,9 @@ pub fn appearance_settings_view(
                     .flex_col()
                     .child(
                         text(if zh {
-                            "预览 · 调整每页显示条数"
+                            "示例 · 代码变更"
                         } else {
-                            "Preview · Adjust page size"
+                            "Example · Code changes"
                         })
                         .px(px(12.))
                         .py(px(7.))
@@ -1141,7 +1216,12 @@ mod slider_tests {
         let draft = signal(FullSettingsState::default());
         let preview = signal(72);
         let saves = signal(0);
+        let sizes = crate::ui::conversation::markdown::ChatSizes(signal((14, 13)));
+        provide_context(sizes);
         view()
+            .child(text(move || {
+                format!("chat={}/{}", sizes.body(), sizes.code())
+            }))
             .w_full()
             .child(appearance_settings_view(
                 signal(FrostTheme::Paper),
@@ -1237,6 +1317,7 @@ mod slider_tests {
                 app.wait_for(&format!("text:{expected}")).unwrap();
             }
         }
+        app.wait_for("text:chat=18/16").unwrap();
         app.wait_for("text:preview=100 saves=9").unwrap();
         app.wait_for("text:alpha=0.000").unwrap();
         pointer(&mut app, "玻璃通透度", Start, 0., 13.);
@@ -1263,8 +1344,8 @@ mod slider_tests {
         app.wait_for("text:preview=70 saves=12").unwrap();
         app.drop_held().unwrap();
         app.wait_for("text:preview=70 saves=13").unwrap();
-        // The save button no longer precedes the theme controls.
-        for _ in 0..5 {
+        // Four ambient choices and the flow switch precede the slider.
+        for _ in 0..10 {
             app.press_key("tab").unwrap();
         }
         for (key, expected, count) in [

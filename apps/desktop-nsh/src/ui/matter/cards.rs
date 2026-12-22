@@ -1,13 +1,4 @@
-//! Zone 2 Single-Focus Hero Cards for `MatterDetailView`.
-//!
-//! Renders strictly ONE actionable card selected by [`select_matter_focus_slot`]:
-//! - `DecisionGate` (`需要你拍板`, options + free text)
-//! - `FailureReceipt` (redacted diagnostics disclosure + one-click retry)
-//! - `DeliveryReview` (accept / merge worktree / resolve conflicts / inspect diff)
-//! - `ActiveRun` (in-progress runs summary + high-priority Stop)
-//! - `Finalization` (closing checks / blockers / two-step confirmed Force Close preserving blockers)
-//! - `Settled` (calm terminal strip showing preserved force-close blockers when applicable)
-
+//! Structured decisions and delivery receipts within the matter timeline.
 #![forbid(unsafe_code)]
 
 use std::rc::Rc;
@@ -28,8 +19,8 @@ use crate::{
         icons::{PeerIconName, peer_icon},
         matter::focus_slot::{DeliveryReviewKind, MatterFocusSlot},
         theme::{
-            FONT_SIZE_META, FONT_SIZE_MICRO, FONT_STACK_MONO, FrostTheme, RADIUS_CHIP,
-            RADIUS_CONTROL, RADIUS_ROW, StatusTone,
+            FONT_SIZE_META, FONT_SIZE_MICRO, FONT_STACK_MONO, FrostTheme, RADIUS_CONTROL,
+            RADIUS_ROW, StatusTone,
         },
     },
 };
@@ -75,42 +66,7 @@ pub fn matter_focus_slot_view(
             detail,
             has_diff,
         } => delivery_review_focus_card(theme, strings, kind, title, detail, *has_diff, callbacks),
-        MatterFocusSlot::ActiveRun {
-            active_count,
-            done_count,
-            title,
-            detail,
-            primary_session_id,
-            elapsed_label,
-            ..
-        } => active_run_focus_card(
-            theme,
-            strings,
-            *active_count,
-            *done_count,
-            title,
-            detail,
-            primary_session_id,
-            elapsed_label.as_deref(),
-            callbacks,
-        ),
-        MatterFocusSlot::Finalization {
-            title,
-            detail,
-            blockers,
-            can_retry_finalization,
-            can_clean_close,
-        } => finalization_focus_card(
-            theme,
-            locale,
-            strings,
-            title,
-            detail,
-            blockers,
-            *can_retry_finalization,
-            *can_clean_close,
-            callbacks,
-        ),
+        MatterFocusSlot::ActiveRun { .. } | MatterFocusSlot::Finalization { .. } => view(),
         MatterFocusSlot::Settled {
             title,
             detail,
@@ -129,7 +85,7 @@ pub fn matter_focus_slot_view(
     }
 }
 
-fn decision_gate_focus_card(
+pub(super) fn decision_gate_focus_card(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     gate: &DecisionGateCardModel,
@@ -138,34 +94,12 @@ fn decision_gate_focus_card(
     let p = theme.get().palette();
     let free_text = signal(String::new());
 
-    let mut card = raised_section_card(theme)
-        .p(px(12.0))
-        .flex_col()
-        .gap(px(9.0))
-        .label(strings.decision_needs_you)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(status_dot(StatusTone::Warning, 7.0, None, p))
-                        .child(
-                            text(strings.decision_needs_you)
-                                .text_size(px(FONT_SIZE_META))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.graphite_base),
-                        ),
-                )
-                .child(neutral_badge(theme, "P1")),
-        )
-        .child(super::prose(theme, strings, &gate.prompt));
-
+    let mut card = view().flex_col().gap(px(8.)).child(
+        text(gate.prompt.clone())
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(12.5))
+            .text_color(p.graphite_base),
+    );
     if let Some(ref ctx_md) = gate.context_md
         && !ctx_md.trim().is_empty()
     {
@@ -179,28 +113,35 @@ fn decision_gate_focus_card(
         let qid = gate.question_id.clone();
         let oid = opt.id.clone();
         let label = opt.label.clone();
-        let btn = if opt.recommended {
-            primary_button(theme, label.clone(), Some(PeerIconName::Check), move || {
+        let btn = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .p(px(8.))
+            .rounded(px(8.))
+            .bg(p.control_hover)
+            .hover(move |s| s.bg(p.paper_sunken))
+            .cursor_pointer()
+            .label(label.clone())
+            .child(
+                view().flex_1().child(
+                    text(label.clone())
+                        .text_size(px(12.))
+                        .text_color(p.graphite_base),
+                ),
+            )
+            .when(opt.recommended, |v| v.child(neutral_badge(theme, "推荐")))
+            .on_press(move || {
                 cb(
                     gid.clone(),
                     qid.clone(),
                     Some(oid.clone()),
                     None,
                     label.clone(),
-                );
-            })
-        } else {
-            secondary_button(theme, label.clone(), None, move || {
-                cb(
-                    gid.clone(),
-                    qid.clone(),
-                    Some(oid.clone()),
-                    None,
-                    label.clone(),
-                );
-            })
-        };
-        opts_col = opts_col.child(btn.w_full().justify_start());
+                )
+            });
+        opts_col = opts_col.child(btn);
     }
     card = card.child(opts_col);
 
@@ -234,7 +175,6 @@ fn decision_gate_focus_card(
                         let txt = free_text.get_untracked().trim().to_owned();
                         if !txt.is_empty() {
                             cb(gid.clone(), qid.clone(), None, Some(txt.clone()), txt);
-                            free_text.set(String::new());
                         }
                     },
                 )),
@@ -530,238 +470,6 @@ fn delivery_review_focus_card(
             );
         }
     }
-
-    card
-}
-
-#[allow(clippy::too_many_arguments)]
-fn active_run_focus_card(
-    theme: Signal<FrostTheme>,
-    strings: UiStrings,
-    active_count: usize,
-    done_count: usize,
-    title: &str,
-    detail: &str,
-    session_id: &str,
-    elapsed_label: Option<&str>,
-    callbacks: &FocusCardCallbacks,
-) -> View {
-    let p = theme.get().palette();
-    let stop_cb = Rc::clone(&callbacks.on_stop_run);
-    let sid = session_id.to_owned();
-
-    raised_section_card(theme)
-        .p(px(12.0))
-        .flex_col()
-        .gap(px(8.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .min_w_0()
-                        .child(status_dot(StatusTone::Running, 7.0, None, p))
-                        .child(
-                            text(title.to_owned())
-                                .text_size(px(FONT_SIZE_META))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .truncate()
-                                .text_color(p.graphite_base),
-                        ),
-                )
-                .when_some(elapsed_label.map(str::to_owned), |row, el| {
-                    row.child(neutral_badge(theme, el))
-                }),
-        )
-        .child(super::prose(theme, strings, detail))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(neutral_badge(
-                    theme,
-                    format!("{done_count} / {}", done_count + active_count),
-                ))
-                .child(secondary_button(
-                    theme,
-                    strings.matter_stop_runs,
-                    Some(PeerIconName::Stop),
-                    move || stop_cb(sid.clone()),
-                )),
-        )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finalization_focus_card(
-    theme: Signal<FrostTheme>,
-    locale: Locale,
-    strings: UiStrings,
-    title: &str,
-    detail: &str,
-    blockers: &[MatterClosingBlocker],
-    can_retry_finalization: bool,
-    can_clean_close: bool,
-    callbacks: &FocusCardCallbacks,
-) -> View {
-    let p = theme.get().palette();
-    let confirm_open = signal(false);
-    let force_reason = signal(String::new());
-
-    let mut card = raised_section_card(theme)
-        .p(px(12.0))
-        .flex_col()
-        .gap(px(8.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(status_dot(
-                    if blockers.is_empty() {
-                        StatusTone::Success
-                    } else {
-                        StatusTone::Warning
-                    },
-                    7.0,
-                    None,
-                    p,
-                ))
-                .child(
-                    text(title.to_owned())
-                        .text_size(px(FONT_SIZE_META))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.graphite_base),
-                ),
-        )
-        .child(super::prose(theme, strings, detail));
-
-    if !blockers.is_empty() {
-        let mut bl = view()
-            .p(px(8.0))
-            .rounded(px(RADIUS_ROW))
-            .bg(p.paper_sunken)
-            .flex_col()
-            .gap(px(4.0));
-        for b in blockers {
-            bl = bl.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(peer_icon(PeerIconName::Warning, 12.0, p.state_warn))
-                    .child(
-                        text(b.display_label(locale))
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .text_color(p.graphite_base),
-                    ),
-            );
-        }
-        card = card.child(bl);
-    }
-
-    let retry_cb = Rc::clone(&callbacks.on_retry_finalization);
-    let accept_cb = Rc::clone(&callbacks.on_accept_delivery);
-    let force_cb = Rc::clone(&callbacks.on_request_force_close);
-
-    let mut actions = view().flex_row().items_center().gap(px(6.0));
-    if can_retry_finalization {
-        actions = actions.child(primary_button(
-            theme,
-            strings.matter_retry_finalization,
-            Some(PeerIconName::Refresh),
-            move || retry_cb(),
-        ));
-    } else if can_clean_close {
-        actions = actions.child(primary_button(
-            theme,
-            strings.matter_accept_delivery,
-            Some(PeerIconName::Check),
-            move || accept_cb(),
-        ));
-    }
-    if !blockers.is_empty() {
-        actions = actions.child(secondary_button(
-            theme,
-            strings.matter_force_close,
-            Some(PeerIconName::ShieldAlert),
-            move || confirm_open.update(|v| *v = !*v),
-        ));
-    }
-    card = card.child(actions);
-
-    // Two-step confirmation drawer preserving closing blockers in audit log.
-    card = card.child(when(
-        move || confirm_open.get(),
-        move || {
-            let pal = theme.get().palette();
-            let cb = Rc::clone(&force_cb);
-            view()
-                .p(px(10.0))
-                .rounded(px(RADIUS_ROW))
-                .bg(pal.state_warn_soft)
-                .flex_col()
-                .gap(px(7.0))
-                .child(
-                    text(strings.matter_force_close_title)
-                        .text_size(px(FONT_SIZE_META))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.graphite_base),
-                )
-                .child(
-                    text(strings.matter_force_close_desc)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(pal.graphite_soft),
-                )
-                .child(
-                    input()
-                        .w_full()
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(RADIUS_CHIP))
-                        .bg(pal.paper_raised)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(pal.graphite_base)
-                        .placeholder(strings.free_text_placeholder)
-                        .value(move || force_reason.get())
-                        .on_change(move |v: &str| force_reason.set(v.to_owned())),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(primary_button(
-                            theme,
-                            strings.matter_force_close_confirm,
-                            Some(PeerIconName::ShieldAlert),
-                            move || {
-                                let typed = force_reason.get_untracked().trim().to_owned();
-                                let reason = if typed.is_empty() {
-                                    "Owner confirmed force close with blockers recorded".to_owned()
-                                } else {
-                                    typed
-                                };
-                                confirm_open.set(false);
-                                cb(reason);
-                            },
-                        ))
-                        .child(secondary_button(
-                            theme,
-                            strings.wb_ext_gate_cancel,
-                            None,
-                            move || confirm_open.set(false),
-                        )),
-                )
-                .into_element()
-        },
-    ));
 
     card
 }

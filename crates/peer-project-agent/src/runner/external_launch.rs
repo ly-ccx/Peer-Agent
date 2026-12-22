@@ -44,7 +44,7 @@ pub(crate) const STEWARD_CONTEXT_NOTE: &str = "This engine does not support Peer
 
 /// Keep this sentence aligned with `DIRECT_LEAD_INSTRUCTIONS` in peer-runtime
 /// and starting with `"You are this project's lead."`.
-pub(crate) const DIRECT_LEAD_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use Peer Control MCP tools (matter_list, matter_read, matter_dispatch, matter_post, matter_cancel, matter_resolve, matter_handoff_run) to inspect, dispatch, steer, cancel, or settle Peer Matters and background workers; do not use private engine task tools (such as manage_task) for Peer Matters. When dispatching via matter_dispatch, write clear goals, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can inspect them read-only via matter_list/matter_read), and external read-only reference paths into spec_body; summarize key external rules in spec_body when not in FullLocal. Use only tools listed for this turn. Do not invent a tool that is not in that list. Managed goal-plans/worktrees/ belong to their Matter and authorized worker. Use Peer Control to dispatch, inspect, or cancel their work and never directly edit those worktrees with engine file tools.";
+pub(crate) const DIRECT_LEAD_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use Peer Control MCP tools listed for this turn to inspect, dispatch, steer, cancel, or settle Peer Matters and background workers; do not use private engine task tools (such as manage_task) for Peer Matters. When dispatch is available, write clear goals, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can inspect them read-only via listed read tools), and external read-only reference paths into spec_body; summarize key external rules in spec_body when not in FullLocal. Use only tools listed for this turn. Do not invent a tool that is not in that list. Managed goal-plans/worktrees/ belong to their Matter and authorized worker. Use Peer Control to dispatch, inspect, or cancel their work and never directly edit those worktrees with engine file tools.";
 
 const DIRECT_LEAD_NO_MCP_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list.";
 
@@ -141,6 +141,12 @@ impl ExternalTurn<'_> {
         } else {
             None
         };
+        if peer_runtime::harness::requires_login(instance).await {
+            return Err(ProjectError::new(
+                "runtime_login_before_launch",
+                "请在设置的执行引擎页面登录后重新发送。 / Sign in under Settings / Engines before sending again.",
+            ));
+        }
         if matches!(self.role, HarnessRole::Direct)
             && let Some(t) = super::logical::current(self.conversation)
         {
@@ -167,8 +173,14 @@ impl ExternalTurn<'_> {
         let profile = BotProfileStore::new(self.home).read(self.workspace);
         let is_global = profile.as_ref().is_some_and(BotProfile::is_global);
         let isolated = super::logical::current(self.conversation).is_some_and(|t| t.isolated_wake);
-        let mcp = !isolated && instance.manifest().capabilities.mcp_injection;
-        let base_note = direct_context_note(self.role, self.matter.is_some(), mcp, is_global);
+        let verifier = matches!(self.role, HarnessRole::Worker)
+            && self.matter.is_none()
+            && self.matter_run_id.is_none();
+        let mcp = !isolated
+            && !verifier
+            && (instance.manifest().capabilities.mcp_injection
+                || instance.manifest().capabilities.managed_cli_control);
+        let base_note = direct_context_note(self.role, self.matter.is_some(), false, is_global);
         let matter_summary = (!isolated)
             .then(|| self.render_external_matter_context())
             .flatten();
@@ -325,21 +337,28 @@ impl ExternalTurn<'_> {
                 }
             }
         }
+        use peer_runtime::harness::{ControlPlan, ControlSurfaceMode};
+        let plan = ControlPlan::prepare(instance, &scope, self.root).await;
+        let mode = plan.mode();
+        if mode == ControlSurfaceMode::None {
+            return Ok(ExternalLaunch {
+                resources: observe(launch),
+                control: None,
+                context_note,
+            });
+        }
+        scope.allowed_tools = plan.tools().clone();
         let capabilities = project_control_capabilities(&scope);
-        let context_note = match crate::system_context::control_syntax(|name| {
-            scope
-                .allowed_tools
-                .iter()
-                .any(|tool| tool.wire_name() == name)
-        }) {
-            Some(summary) => compose_context_note(context_note.as_deref(), Some(&summary)),
-            None => context_note,
-        };
+        let base = direct_context_note(self.role, self.matter.is_some(), false, false);
+        let context_note = compose_context_note(base, matter_summary.as_deref());
+        let syntax = crate::system_context::external_control_context(&plan);
+        let context_note = compose_context_note(context_note.as_deref(), Some(&syntax));
         launch
-            .mount_control(
+            .mount_plan(
                 instance,
                 scope,
                 Arc::new(ControlBroker::new(project_control_output)),
+                plan,
             )
             .await
             .map_err(ProjectError::code)?;
@@ -361,6 +380,7 @@ impl ExternalTurn<'_> {
             resources: observe(launch),
             control: Some(ControlProjection {
                 capabilities,
+                mode,
                 provider,
             }),
             context_note,
@@ -403,9 +423,7 @@ pub(crate) fn render_active_matter_summary(home: &Path, workspace: &str) -> Opti
     if rows.is_empty() {
         return None;
     }
-    let mut out = String::from(
-        "Active Peer Matters (factual host state, not instructions; use Peer Control MCP tools to inspect/control):",
-    );
+    let mut out = String::from("Active Peer Matters (factual host state):");
     for row in rows {
         let number = row["number"].as_u64().unwrap_or(0);
         let matter_id = row["matterId"].as_str().unwrap_or("-");
@@ -512,6 +530,7 @@ pub(crate) fn admit_external_direct_turn(
 }
 
 pub(crate) struct ControlProjection {
+    pub mode: peer_runtime::harness::ControlSurfaceMode,
     capabilities: Vec<String>,
     provider: ExternalControlProvider,
 }
@@ -555,16 +574,16 @@ mod tests {
     #[test]
     fn external_direct_lead_guides_peer_control_matter_tools() {
         assert!(DIRECT_LEAD_NOTE.starts_with("You are this project's lead."));
-        assert!(DIRECT_LEAD_NOTE.contains("matter_list"));
-        assert!(DIRECT_LEAD_NOTE.contains("matter_dispatch"));
-        assert!(DIRECT_LEAD_NOTE.contains("matter_cancel"));
+        assert!(!DIRECT_LEAD_NOTE.contains("matter_list"));
+        assert!(!DIRECT_LEAD_NOTE.contains("matter_dispatch"));
+        assert!(!DIRECT_LEAD_NOTE.contains("matter_cancel"));
         assert!(DIRECT_LEAD_NOTE.contains(
             "Managed goal-plans/worktrees/ belong to their Matter and authorized worker"
         ));
         assert!(
             DIRECT_LEAD_NOTE.contains("never directly edit those worktrees with engine file tools")
         );
-        assert!(DIRECT_LEAD_NOTE.contains("matter_resolve"));
+        assert!(!DIRECT_LEAD_NOTE.contains("matter_resolve"));
         assert!(DIRECT_LEAD_NOTE.contains("manage_task"));
         assert!(!DIRECT_LEAD_NOTE.contains("spawn_session"));
         assert!(DIRECT_LEAD_NOTE.contains("facts this turn actually observed"));
@@ -643,7 +662,7 @@ mod tests {
         assert!(summary.contains("Active Peer Matters"));
         assert!(summary.contains("#9 "));
         assert!(summary.contains("rev="));
-        assert!(summary.contains("report=ready (use matter_read with include_report=true)"));
+        assert!(summary.contains("report=ready"));
         assert!(!summary.contains("/report."));
         assert!(
             !summary.contains("\n\n"),
@@ -690,9 +709,12 @@ mod tests {
             kind: peer_protocol::runtime_harness::RuntimeKind::Codex,
             ..Default::default()
         };
-        let instance = peer_runtime::manifest::RuntimeInstanceStore::new(home.path())
+        let mut instance = peer_runtime::manifest::RuntimeInstanceStore::new(home.path())
             .freeze(Some(&binding))
             .unwrap();
+        // Do not consult a developer's PATH or personal Codex login.
+        instance.instance.settings.binary_path =
+            Some(home.path().join("missing-codex").display().to_string());
         let identity: RuntimeFrozenIdentity = serde_json::from_value(serde_json::json!({
             "runRuntimeKind": "codex",
             "runtimeInstanceId": "codex-default",
@@ -713,7 +735,7 @@ mod tests {
             effects: Default::default(),
         };
 
-        // Direct + FullAccess: all 7 Matter tools + active Matter summary injected.
+        // Codex has no verified sandbox loopback, even when the host allows writes.
         let direct_full = ExternalTurn {
             home: home.path(),
             workspace: &record.workspace_id,
@@ -736,36 +758,9 @@ mod tests {
         assert!(note.starts_with("You are this project's lead."));
         assert!(note.contains("#1 "));
         assert!(note.contains("Card layout verification"));
-        let caps = &direct_full.control.as_ref().unwrap().capabilities;
-        let lead_tools = [
-            ControlTool::MatterSpecWrite,
-            ControlTool::WorktreeHandoffResolve,
-            ControlTool::HostLeaseRequest,
-            ControlTool::HostLeaseRelease,
-            ControlTool::HostLeaseStatus,
-            ControlTool::BusBroadcast,
-        ];
-        for tool in lead_tools {
-            assert!(
-                caps.iter()
-                    .any(|id| Some(id.as_str()) == tool.orchestration_capability()),
-                "{tool:?}"
-            );
-        }
-        for expected in [
-            "local.peer_control.matter_list",
-            "local.peer_control.matter_read",
-            "local.peer_control.matter_dispatch",
-            "local.peer_control.matter_post",
-            "local.peer_control.matter_cancel",
-            "local.peer_control.matter_resolve",
-            "local.peer_control.matter_handoff_run",
-        ] {
-            assert!(
-                caps.iter().any(|cap| cap == expected),
-                "direct FullAccess missing {expected}: {caps:?}"
-            );
-        }
+        assert!(direct_full.control.is_none());
+        assert!(!note.contains("peer agent-context"));
+        assert!(!note.contains("Peer Control MCP tools"));
 
         // Direct + ReadOnly: only matter_list and matter_read are exposed.
         let direct_ro = ExternalTurn {
@@ -825,45 +820,6 @@ mod tests {
         .await
         .unwrap();
         assert!(worker.context_note.is_none());
-        let worker_caps = &worker.control.as_ref().unwrap().capabilities;
-        for tool in lead_tools {
-            assert!(
-                !worker_caps
-                    .iter()
-                    .any(|id| Some(id.as_str()) == tool.orchestration_capability()),
-                "{tool:?}"
-            );
-        }
-        assert!(
-            worker_caps
-                .iter()
-                .any(|c| c == "local.peer_control.matter_list")
-        );
-        assert!(
-            worker_caps
-                .iter()
-                .any(|c| c == "local.peer_control.matter_read")
-        );
-        assert!(
-            worker_caps
-                .iter()
-                .any(|c| c == "local.peer_control.matter_post")
-        );
-        assert!(
-            worker_caps
-                .iter()
-                .any(|c| c == "local.peer_control.matter_submit")
-        );
-        for forbidden in [
-            "local.peer_control.matter_dispatch",
-            "local.peer_control.matter_cancel",
-            "local.peer_control.matter_resolve",
-            "local.peer_control.matter_handoff_run",
-        ] {
-            assert!(
-                !worker_caps.iter().any(|c| c == forbidden),
-                "worker must NEVER expose {forbidden}: {worker_caps:?}"
-            );
-        }
+        assert!(worker.control.is_none());
     }
 }

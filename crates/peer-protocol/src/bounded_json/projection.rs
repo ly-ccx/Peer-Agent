@@ -240,6 +240,7 @@ pub fn project_json_reader(
         utf8_max: 0xbf,
     };
     let mut budget = Budget {
+        strict: false,
         remaining: limits.selected,
         exhausted: false,
         nodes: 1,

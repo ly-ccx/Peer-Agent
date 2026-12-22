@@ -33,6 +33,9 @@ Control commands (JSON v1, running local daemon except agent-context):
   peer host lease          Request, inspect or release a managed host resource
   peer mail                Send, read and acknowledge Bot mail
   peer search              Search authorized projects
+  Managed attempts use peer agent-context --json and per-command --help.
+  Pass one UTF-8 object via --json-stdin, or read --spec-file, --body-file
+  or --report-file from an authorized file or - for stdin.
   Use peer [--json] <command> or peer <command> --json. Check availability with agent-context.
   Top-level matter list, show and answer use v1. Use bots matter for legacy JSON and exits.
 

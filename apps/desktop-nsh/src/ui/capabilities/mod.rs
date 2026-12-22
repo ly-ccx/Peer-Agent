@@ -447,12 +447,12 @@ pub fn capability_workbench_overlay(
                             ))
                             .child(settings_row(
                                 theme,
-                                if zh { "端点 URL 或命令" } else { "Endpoint URL or command" },
+                                if zh { "Streamable HTTP 服务地址" } else { "Streamable HTTP URL" },
                                 None,
                                 view().w(px(300.0)).child(recessed_input(
                                     theme,
                                     move || mcp_url_sig.get(),
-                                    "https://mcp.example.com/sse",
+                                    "https://mcp.example.com/mcp",
                                     "mcp-url",
                                     move |v| mcp_url_sig.set(v.to_owned()),
                                 )),
@@ -671,7 +671,7 @@ pub fn capability_workbench_overlay(
                                             .child(
                                                 text(if zh {
                                                     format!(
-                                                        "已投影工具清单 ({})",
+                                                        "可用工具 ({})",
                                                         srv.projected_tools.len()
                                                     )
                                                 } else {

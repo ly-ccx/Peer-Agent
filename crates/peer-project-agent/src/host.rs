@@ -4844,6 +4844,7 @@ mod tests {
     #[test]
     fn desktop_host_lifecycle_readme_delete_and_question_guard() {
         let data_dir = tempdir().unwrap();
+        crate::test_model::seed_injected_model(data_dir.path());
         let ws_dir = tempdir().unwrap();
         let host = NativeProjectHost::new_for_surface(
             data_dir.path(),

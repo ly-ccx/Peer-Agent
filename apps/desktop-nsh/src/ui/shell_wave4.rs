@@ -142,7 +142,6 @@ pub fn build_settings_center_callbacks(
     let b_oauth_can = bridge.clone();
     let b_budget = bridge.clone();
     let b_routing = bridge.clone();
-    let b_currency = bridge.clone();
     let b_cu = bridge.clone();
     let b_hk = bridge.clone();
     let b_stop = bridge.clone();
@@ -328,13 +327,6 @@ pub fn build_settings_center_callbacks(
                 snapshot,
                 &b_routing,
                 AppCommand::UpdateModelRouting { slot_id, binding },
-            );
-        }),
-        on_set_usage_currency: Rc::new(move |currency: String| {
-            dispatch_wave4(
-                snapshot,
-                &b_currency,
-                AppCommand::SetUsageCurrency(currency),
             );
         }),
         on_toggle_computer_use: Rc::new(move |enabled: bool| {
@@ -648,59 +640,7 @@ pub fn wave4_overlays_layer(
             tools.send_worker_command(AppCommand::RefreshCapabilities)
         }
     });
-    let refresh_usage = bridge.clone();
-    let directory = computed(move || {
-        snapshot.with(|s| {
-            (
-                s.generation,
-                s.runtime_directory.revision,
-                s.providers
-                    .iter()
-                    .map(|p| (p.group_id.clone(), p.channel_id.clone()))
-                    .collect::<Vec<_>>(),
-            )
-        })
-    });
-    effect(move || {
-        if signals.usage_modal_open.get()
-            || (signals.view_mode.get() == ShellViewMode::SettingsCenter
-                && signals.settings_section.get() == SettingsSection::Usage)
-        {
-            let _ = directory.get();
-            refresh_usage.send_worker_command(AppCommand::RefreshUsage { force: false });
-        }
-    });
-    let b_usage = bridge.clone();
-    let usage_motion = super::motion::Presence::modal(move || signals.usage_modal_open.get());
-    let usage_layer = when(
-        move || usage_motion.mounted.get(),
-        move || {
-            let zh = snapshot.with_untracked(|s| Locale::from_code(&s.locale).is_zh());
-            let b_cur = b_usage.clone();
-            let reload = b_usage.clone();
-            usage_quota_modal_overlay(
-                usage_motion,
-                theme,
-                zh,
-                computed(move || snapshot.with(|s| s.usage_state.clone())),
-                UsageModalCallbacks {
-                    on_refresh: Rc::new(move || {
-                        reload.send_worker_command(AppCommand::RefreshUsage { force: true })
-                    }),
-                    on_close: Rc::new(move || signals.usage_modal_open.set(false)),
-                    on_open_full_settings: Rc::new(move || {
-                        signals.usage_modal_open.set(false);
-                        signals.settings_section.set(SettingsSection::Usage);
-                        signals.view_mode.set(ShellViewMode::SettingsCenter);
-                    }),
-                    on_set_currency: Rc::new(move |cur: String| {
-                        dispatch_wave4(snapshot, &b_cur, AppCommand::SetUsageCurrency(cur));
-                    }),
-                },
-            )
-        },
-    );
-
+    let locate = use_context::<super::navigation::Locate>();
     let b_search = bridge.clone();
     let search_motion = signals.search_motion;
     let search_layer = when(
@@ -712,6 +652,14 @@ pub fn wave4_overlays_layer(
                 theme,
                 snapshot,
                 Rc::new(move |action: SearchJumpAction| match action {
+                    SearchJumpAction::Message(ws, id) => {
+                        if let Some(target) = locate {
+                            target.0.set(Some((ws.clone(), id)));
+                        }
+                        signals.view_mode.set(ShellViewMode::Main);
+                        right_route.set(RightPanelRoute::Overview);
+                        selection.set(Some(RosterSelection::Bot(ws)));
+                    }
                     SearchJumpAction::Bot(ws_id) => {
                         selection.set(Some(RosterSelection::Bot(ws_id.clone())));
                         signals.view_mode.set(ShellViewMode::Main);
@@ -945,9 +893,82 @@ pub fn wave4_overlays_layer(
     );
 
     view()
-        .child(usage_layer)
         .child(search_layer)
         .child(onboarding_layer)
         .child(automations_layer)
         .child(capabilities_layer)
 }
+
+// Keep the modal and its presence owner outside the shell's changing layout.
+// Only opening/closing should drive the scrim, scroll owner and focus lifetime.
+pub(super) fn usage_overlay(
+    theme: Signal<FrostTheme>,
+    snapshot: Signal<RuntimeSnapshot>,
+    live: Signal<RuntimeSnapshot>,
+    signals: Wave4OverlaySignals,
+    bridge: Arc<RuntimeBridge>,
+) -> View {
+    let refresh_usage = bridge.clone();
+    let directory = computed(move || {
+        snapshot.with(|s| {
+            (
+                s.generation,
+                s.runtime_directory.revision,
+                s.providers
+                    .iter()
+                    .map(|p| (p.group_id.clone(), p.channel_id.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        })
+    });
+    effect(move || {
+        if signals.usage_modal_open.get()
+            || (signals.view_mode.get() == ShellViewMode::SettingsCenter
+                && signals.settings_section.get() == SettingsSection::Usage)
+        {
+            let _ = directory.get();
+            refresh_usage.send_worker_command(AppCommand::RefreshUsage { force: false });
+        }
+    });
+    let b_usage = bridge.clone();
+    let usage_motion = super::motion::Presence::modal(move || signals.usage_modal_open.get());
+    #[cfg(test)]
+    effect(move || {
+        let phase = usage_motion.phase.get();
+        let mut sample = QUOTA_PHASE.lock().unwrap();
+        sample.0 = phase;
+        if phase == super::motion::TransitionPresence::Opening {
+            sample.1 += 1
+        }
+    });
+    let usage_layer = when(
+        move || usage_motion.mounted.get(),
+        move || {
+            let zh = snapshot.with_untracked(|s| Locale::from_code(&s.locale).is_zh());
+            let reload = b_usage.clone();
+            usage_quota_modal_overlay(
+                usage_motion,
+                theme,
+                zh,
+                computed(move || live.with(|s| s.usage_state.clone())),
+                UsageModalCallbacks {
+                    on_refresh: Rc::new(move || {
+                        reload.send_worker_command(AppCommand::RefreshUsage { force: true })
+                    }),
+                    on_close: Rc::new(move || signals.usage_modal_open.set(false)),
+                    on_open_full_settings: Rc::new(move || {
+                        signals.usage_modal_open.set(false);
+                        signals.settings_section.set(SettingsSection::Usage);
+                        signals.view_mode.set(ShellViewMode::SettingsCenter);
+                    }),
+                },
+            )
+        },
+    );
+
+    view().child(usage_layer)
+}
+
+#[cfg(test)]
+pub(super) static QUOTA_PHASE: std::sync::Mutex<(super::motion::TransitionPresence, usize)> =
+    std::sync::Mutex::new((super::motion::TransitionPresence::Closed, 0));

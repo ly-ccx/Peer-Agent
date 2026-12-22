@@ -54,6 +54,19 @@
     "installHint": "Install Cursor Agent from its official distribution.",
     "loginHint": "Use the agent\u2019s native sign-in flow."
   },
+  "authActions": {
+    "loginCommand": [
+      "cursor-agent",
+      "login"
+    ],
+    "statusCommand": [
+      "cursor-agent",
+      "status"
+    ],
+    "configDirEnv": null,
+    "officialDocsUrl": "https://cursor.com/docs/cli/reference/authentication",
+    "interactiveHint": null
+  },
   "authModes": [
     {
       "id": "byos",
@@ -79,6 +92,7 @@
     "modelCatalog": true,
     "usageAccounting": true,
     "mcpInjection": true,
+    "managedCliControl": false,
     "nativeBrowser": false
   },
   "settingsSchema": [

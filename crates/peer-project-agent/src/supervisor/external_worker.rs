@@ -387,7 +387,13 @@ impl SessionSupervisor {
         let prompt = match (&spec, &control) {
             (Some(spec), Some(control)) => format!(
                 "{}\n\n{prompt}",
-                spec.mcp_prompt_for_binding(control.has_matter_submit(), is_worktree),
+                if control.mode == peer_runtime::harness::ControlSurfaceMode::CliFirst
+                    && control.has_matter_submit()
+                {
+                    spec.cli_prompt_for_binding(is_worktree)
+                } else {
+                    spec.mcp_prompt_for_binding(false, is_worktree)
+                },
             ),
             (Some(_), None) => match without_control.as_ref().expect("bound specification") {
                 Ok(inline) => inline.clone(),
@@ -564,6 +570,10 @@ impl SessionSupervisor {
             permissions,
             resume,
             unknown_outcome: false,
+            attachment_root: peer_runtime::providers::canonical_attachment_files_root(
+                &self.data_home,
+                workspace,
+            ),
         };
         tools.retain_worker_checkout_on_drop();
         if let Some(lease) = &mut lease {

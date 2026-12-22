@@ -48,7 +48,7 @@ pub fn routing_settings_view(
     let mut roles_card = settings_section_card(
         theme,
         if zh {
-            "Agent 协作角色"
+            "协作角色"
         } else {
             "Role-Based Routing"
         },

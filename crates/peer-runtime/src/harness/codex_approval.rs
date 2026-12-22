@@ -15,7 +15,7 @@ use crate::{
 use peer_protocol::{ExecutionResourceScope, LocalAccessLevel};
 use serde_json::{Value, json};
 use std::{
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio::sync::oneshot;
@@ -33,6 +33,7 @@ pub struct CodexApprovalBridge(
     bool,
     bool,
     Option<LocalAccessLevel>,
+    Arc<Mutex<Option<PathBuf>>>,
 );
 
 type ApprovalChannels = (oneshot::Receiver<()>, oneshot::Sender<EffectOutcome>);
@@ -49,19 +50,23 @@ impl CodexApprovalBridge {
     }
 
     pub fn with_access(level: LocalAccessLevel) -> Self {
-        Self(Arc::default(), false, false, Some(level))
+        Self(Arc::default(), false, false, Some(level), Arc::default())
     }
 
     pub(super) fn for_worker(level: Option<LocalAccessLevel>) -> Self {
-        Self(Arc::default(), false, true, level)
+        Self(Arc::default(), false, true, level, Arc::default())
     }
 
     pub(super) fn for_acp() -> Self {
-        Self(Arc::default(), true, false, None)
+        Self(Arc::default(), true, false, None, Arc::default())
     }
 
     pub(super) fn for_acp_worker() -> Self {
-        Self(Arc::default(), true, true, None)
+        Self(Arc::default(), true, true, None, Arc::default())
+    }
+
+    pub(super) fn attachment_root(&self) -> Option<PathBuf> {
+        self.4.lock().ok().and_then(|slot| slot.clone())
     }
 
     pub(super) fn stage(&self, item: Value) -> Result<ApprovalChannels, &'static str> {
@@ -292,6 +297,12 @@ impl CapabilityProvider for CodexApprovalBridge {
             }))).collect()
     }
 
+    fn mount_attachment_reads(&mut self, root: &Path) {
+        if let Ok(mut slot) = self.4.lock() {
+            *slot = Some(root.to_path_buf());
+        }
+    }
+
     fn prepare(
         &mut self,
         capability: &str,
@@ -312,15 +323,18 @@ impl CapabilityProvider for CodexApprovalBridge {
         let managed = self.2
             && (workspace.starts_with(home.join("goal-plans/worktrees"))
                 || workspace == home.join("global-workspace"));
+        let attachment_root = self.4.lock().ok().and_then(|slot| slot.clone());
         let (permission, scopes) = match capability {
             COMMAND => {
                 command_cwd(workspace, &args)
                     .filter(|cwd| !cwd.starts_with(&home) || managed)
                     .ok_or(CapabilityError("runtime_scope_mismatch"))?;
-                if args["command"]
-                    .as_str()
-                    .is_some_and(super::permissions::command_accesses_protected_resource)
-                {
+                if args["command"].as_str().is_some_and(|cmd| {
+                    crate::providers::tool_security::command_accesses_protected_with_attachments(
+                        cmd,
+                        attachment_root.as_deref(),
+                    )
+                }) {
                     return Err(CapabilityError("runtime_scope_mismatch"));
                 }
                 (ProviderPermission::Shell, Vec::new())
@@ -330,10 +344,12 @@ impl CapabilityProvider for CodexApprovalBridge {
                     command_cwd(workspace, &args)
                         .filter(|cwd| !cwd.starts_with(&home) || managed)
                         .ok_or(CapabilityError("runtime_scope_mismatch"))?;
-                    if args["command"]
-                        .as_str()
-                        .is_some_and(super::permissions::command_accesses_protected_resource)
-                    {
+                    if args["command"].as_str().is_some_and(|cmd| {
+                        crate::providers::tool_security::command_accesses_protected_with_attachments(
+                            cmd,
+                            attachment_root.as_deref(),
+                        )
+                    }) {
                         return Err(CapabilityError("runtime_scope_mismatch"));
                     }
                     (ProviderPermission::Shell, Vec::new())
@@ -350,7 +366,10 @@ impl CapabilityProvider for CodexApprovalBridge {
                         .filter(|scopes| {
                             !scopes.iter().any(|scope| {
                                 matches!(scope, ExecutionResourceScope::File { path }
-                                if Path::new(path).starts_with(&home) && !managed)
+                                if (Path::new(path).starts_with(&home) && !managed)
+                                    || attachment_root
+                                        .as_deref()
+                                        .is_some_and(|root| Path::new(path).starts_with(root)))
                             })
                         })
                         .ok_or(CapabilityError("runtime_scope_mismatch"))?;
@@ -641,5 +660,73 @@ mod tests {
             .prepare(FILE, wt_file, &worktree, &home)
             .unwrap();
         assert!(!effect.requires_once_approval());
+    }
+
+    #[test]
+    fn codex_approval_bridge_allows_read_only_attachment_commands_and_blocks_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let home = root.join(".peer-agent");
+        let att_dir = home
+            .join("project-runtime/ws-codex/attachment-files")
+            .join("a".repeat(64));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&att_dir).unwrap();
+        let video = att_dir.join("wzths.mp4");
+        std::fs::write(&video, b"mp4").unwrap();
+
+        let att_root =
+            crate::providers::canonical_attachment_files_root(&home, "ws-codex").unwrap();
+        let mut bridge = CodexApprovalBridge::with_access(LocalAccessLevel::FullLocal);
+        bridge.mount_attachment_reads(&att_root);
+
+        let inspect = json!({
+            "id": "cmd-inspect",
+            "type": "commandExecution",
+            "cwd": workspace,
+            "command": format!("ffprobe '{}'", video.display()),
+        });
+        let _ch = bridge.stage(inspect.clone()).unwrap();
+        assert!(bridge.prepare(COMMAND, inspect, &workspace, &home).is_ok());
+
+        for bad in [
+            format!("rm '{}'", video.display()),
+            format!("echo x > '{}'", video.display()),
+            format!(
+                "cat '{}/../../../credentials.vault.json'",
+                att_root.display()
+            ),
+        ] {
+            let item = json!({
+                "id": "cmd-bad",
+                "type": "commandExecution",
+                "cwd": workspace,
+                "command": bad,
+            });
+            let _ch = bridge.stage(item.clone()).unwrap();
+            assert!(
+                bridge.prepare(COMMAND, item, &workspace, &home).is_err(),
+                "mutating/traversal command must be rejected: {bad}"
+            );
+        }
+
+        // Even a managed Codex worker must never edit files inside attachment-files.
+        let mut worker_bridge = CodexApprovalBridge::for_worker(Some(LocalAccessLevel::FullLocal));
+        worker_bridge.mount_attachment_reads(&att_root);
+        let worktree = home.join("goal-plans/worktrees/plan-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let edit_att = json!({
+            "id": "file-bad",
+            "type": "fileChange",
+            "changes": [{"path": video.to_string_lossy(), "kind": "update"}],
+        });
+        let _ch = worker_bridge.stage(edit_att.clone()).unwrap();
+        assert!(
+            worker_bridge
+                .prepare(FILE, edit_att, &worktree, &home)
+                .is_err(),
+            "codex worker fileChange targeting attachment-files must be rejected"
+        );
     }
 }

@@ -276,15 +276,29 @@ pub fn workbench_surface_view(
                 ws_cloned.workspace_root.clone(),
                 terminal_mounted,
             ),
-            WorkbenchTabId::Preview => workbench_preview_view(
-                theme,
-                strings,
-                ws_cloned.controlled_preview.as_ref(),
-                &ws_cloned.openui_results,
-                airspace,
-                webview_available_override,
-                Rc::clone(&cbs.on_cleanup_openui),
-            ),
+            WorkbenchTabId::Preview => {
+                let mut panel = view().flex_1().min_h_0().w_full().flex_col();
+                if let Some(path) = &ws_cloned.preview_path {
+                    panel = panel.child(open_target_split_button(
+                        theme,
+                        locale,
+                        strings,
+                        path.clone(),
+                        false,
+                        airspace,
+                        cbs.on_open_target.clone(),
+                    ));
+                }
+                panel.child(workbench_preview_view(
+                    theme,
+                    strings,
+                    ws_cloned.controlled_preview.as_ref(),
+                    &ws_cloned.openui_results,
+                    airspace,
+                    webview_available_override,
+                    Rc::clone(&cbs.on_cleanup_openui),
+                ))
+            }
         }
     });
 
@@ -387,3 +401,5 @@ fn workbench_plan_view(
         .w_full()
         .child(scroll().flex_1().child(card))
 }
+
+pub(super) mod matter_changes;

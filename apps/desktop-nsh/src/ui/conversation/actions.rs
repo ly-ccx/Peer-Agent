@@ -195,9 +195,13 @@ pub(super) fn details(
     let open = signal(false);
     let anchor = element_ref();
     let zh = strings.locale.is_zh();
-    let rows = msg
-        .details
-        .rows(strings, msg.runtime_kind.as_deref(), &msg.timestamp_label);
+    let rows = msg.details.rows(
+        strings,
+        msg.runtime_manifest_id
+            .as_deref()
+            .or(msg.runtime_kind.as_deref()),
+        &msg.timestamp_label,
+    );
     let close = move || {
         open.set(false);
         airspace.set_open("reply-details", false);

@@ -2675,6 +2675,19 @@ pub fn get_session_projected(
         return None;
     }
 
+    // The re-review lease compares matter_results.review_revision, never
+    // the Matter revision. Expose it only on an existing result for this run.
+    if detail == Some("report")
+        && plan["status"] == "completed"
+        && !plan["resultAcceptance"]["acceptedAt"].is_string()
+        && !plan["delegationOrigin"]["supersededBy"].is_string()
+        && plan["resultId"].is_string()
+        && plan["reviewRevision"].as_i64().is_some_and(|v| v > 0)
+    {
+        session["reviewRevision"] = plan["reviewRevision"].clone();
+        session["resultId"] = plan["resultId"].clone();
+    }
+
     if let Some(worker_cid) = opt_str(&plan["delegationOrigin"]["workerConversationId"])
         && let Ok(Some(working_plan)) =
             peer_store::WorkingPlanStore::new(data_home).read(worker_cid)

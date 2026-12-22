@@ -91,10 +91,131 @@ pub(crate) fn safe_message(raw: &str) -> String {
         .take(180)
         .collect()
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    Bot(String, String),
+    Group(String),
+}
+impl Scope {
+    pub fn bot(s: &RuntimeSnapshot, ws: &str) -> Self {
+        Self::Bot(
+            ws.into(),
+            s.conversations
+                .get(ws)
+                .map(|c| c.logical_conversation_id.clone())
+                .filter(|id| !id.is_empty())
+                .or_else(|| {
+                    s.bots
+                        .iter()
+                        .find(|b| b.workspace_id == ws)
+                        .map(BotListItem::effective_conversation_id)
+                })
+                .unwrap_or_default(),
+        )
+    }
+    pub fn visible<'a>(&self, s: &'a RuntimeSnapshot) -> Option<&'a str> {
+        s.chat_error
+            .as_ref()
+            .filter(|(owner, _)| owner == self)
+            .map(|(_, text)| text.as_str())
+    }
+    pub(super) fn check(self, b: &RuntimeBridge, result: Result<Value, LocalCoreError>) -> bool {
+        if result
+            .as_ref()
+            .is_ok_and(|v| v["ok"] != false && v["success"] != false && v["error"].is_null())
+        {
+            b.update_snapshot(|s| {
+                if self.visible(s).is_some() {
+                    s.chat_error = None
+                }
+            });
+            return true;
+        }
+        b.update_snapshot(|s| {
+            let zh = s.locale.starts_with("zh");
+            s.chat_error = Some((
+                self,
+                match result {
+                    Ok(v) => rejection(&v, zh),
+                    Err(e) => error(&e, zh),
+                },
+            ));
+        });
+        false
+    }
+}
+pub(crate) fn translated(raw: &str, zh: bool) -> Option<&'static str> {
+    let code = raw.to_ascii_uppercase();
+    let has = |words: &[&str]| words.iter().any(|w| code.contains(w));
+    let (cn, en) = if has(&["ATTACHMENT_UNSUPPORTED"]) {
+        (
+            "无法使用此附件。请移除不支持的文件。视频可放入项目目录，在消息中告诉助手路径。",
+            "Unsupported attachment. Remove it, put the video in the project and share its path.",
+        )
+    } else if has(&["ATTACHMENT", "PATH_DENIED"]) {
+        (
+            "无法使用此附件。请检查文件位置和权限后重新选择。",
+            "Check file access and select the attachment again.",
+        )
+    } else if has(&["MODEL_MISMATCH"]) {
+        (
+            "当前引擎绑定或凭据可能已变化，请核对引擎与模型后重新发送。",
+            "Check your engine and model before resending.",
+        )
+    } else if has(&[
+        "RUNTIME_LOGIN_BEFORE_LAUNCH",
+        "CLAUDE_UNAUTHORIZED",
+        "AUTH_REQUIRED",
+        "AUTH_REJECTED",
+        "OAUTH_FAILED",
+        "CREDENTIAL_MISSING",
+    ]) {
+        (
+            "执行引擎需要登录或授权，请在引擎设置中检查账号和凭据。",
+            "Sign in or check your account in engine settings.",
+        )
+    } else if has(&["CAPACITY", "RATE_LIMIT", "OVERLOADED"]) {
+        (
+            "模型服务繁忙，请稍后重试。",
+            "The model is busy. Try again later.",
+        )
+    } else if has(&["NETWORK_ERROR", "TIMEOUT", "STREAM_DISCONNECTED"]) {
+        (
+            "连接中断或等待回复超时，请检查网络后重试。",
+            "Connection lost or timed out. Check your network and try again.",
+        )
+    } else if has(&["WORKTREE_FENCED"]) {
+        (
+            "工作目录仍受保护，请先检查正在运行的任务和占用情况。",
+            "Check active tasks and workspace use before continuing.",
+        )
+    } else {
+        return None;
+    };
+    Some(if zh { cn } else { en })
+}
+pub(crate) fn human(raw: &str, zh: bool) -> String {
+    if let Some(text) = translated(raw, zh) {
+        return text.into();
+    }
+    if raw
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|w| w.contains('_') && !w.bytes().any(|c| c.is_ascii_lowercase()))
+        || (zh && raw.is_ascii())
+    {
+        return if zh {
+            "操作未完成，请检查输入和引擎设置后重试。"
+        } else {
+            "Check your input and engine settings, then try again."
+        }
+        .into();
+    }
+    safe_message(raw)
+}
 pub(crate) fn error(e: &LocalCoreError, zh: bool) -> String {
     match e {
-        LocalCoreError::Rpc(r) => format!("{} · {}", r.code, safe_message(&r.message)),
-        LocalCoreError::Protocol { message } => safe_message(message),
+        LocalCoreError::Rpc(r) => human(&format!("{} {}", r.code, r.message), zh),
+        LocalCoreError::Protocol { message } => human(message, zh),
         _ => startup::reason(e, zh).into(),
     }
 }
@@ -119,7 +240,7 @@ pub(crate) fn rejection(v: &Value, zh: bool) -> String {
         .collect::<Vec<_>>()
         .join(" · ");
     if !detail.is_empty() {
-        safe_message(&detail)
+        human(&detail, zh)
     } else if zh {
         "本地服务未返回有效回执".into()
     } else {
@@ -222,12 +343,20 @@ pub(super) async fn changed(rpc: &PeerRpcClient, b: &RuntimeBridge, params: &Val
 
 fn interruption(a: &Value, when: &str, zh: bool) -> String {
     let f = &a["failure"];
-    let engine = match f["failureStage"].as_str() {
-        Some("codex_turn") => "Codex CLI",
-        Some("claude_turn") => "Claude Code",
-        Some("acp_turn") => "ACP",
-        _ => "",
-    };
+    let engine = a["runtimeManifestId"]
+        .as_str()
+        .or_else(|| a["runtimeKind"].as_str())
+        .map(crate::ui::icons::runtime_brand_label)
+        .unwrap_or_else(|| {
+            match f["failureStage"].as_str() {
+                Some("claude_turn") => "Claude Code",
+                Some("codex_turn") => "Codex",
+                Some("acp_turn") if zh => "外部引擎",
+                Some("acp_turn") => "External engine",
+                _ => "",
+            }
+            .into()
+        });
     let engine = if engine.is_empty() {
         String::new()
     } else if zh {
@@ -440,7 +569,7 @@ fn notice(s: &RuntimeSnapshot, ws: &str, c: &ConversationThreadState) -> Option<
         }
         .to_owned();
         if let Some(code) = v["errorCode"].as_str() {
-            reason.push_str(&format!(" · {}", safe_message(code)))
+            reason = human(code, zh)
         }
         return show(
             reason,
@@ -539,9 +668,10 @@ pub(super) async fn recover(
             rpc.inner().request(method, params).await
         }
     };
+    let scope = Scope::bot(&s, ws);
     let mut pending = None;
     b.update_snapshot(|s| {
-        s.command_error = match result {
+        let error = match result {
             Err(e) => Some(error(&e, zh)),
             Ok(v)
                 if v["status"] == "pending_reconciliation"
@@ -567,6 +697,9 @@ pub(super) async fn recover(
             }
             Ok(v) if v["ok"] == true => None,
             Ok(v) => Some(rejection(&v, zh)),
+        };
+        if error.is_some() || scope.visible(s).is_some() {
+            s.chat_error = error.map(|e| (scope, e))
         }
     });
     hydrate_conversation_window(rpc, b, ws, None).await;
@@ -609,6 +742,38 @@ pub(super) fn group(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn attachment_failure_stays_with_origin_and_has_one_readable_reason() {
+        let mut s = RuntimeSnapshot::default();
+        s.conversations
+            .entry("research".into())
+            .or_default()
+            .logical_conversation_id = "first".into();
+        let code = "CONVERSATION_ATTACHMENT_UNSUPPORTED";
+        let msg = rejection(&json!({"code":code,"message":code}), true);
+        assert!(msg.contains("项目目录") && !msg.contains(code) && !msg.contains(" · "));
+        let scope = Scope::bot(&s, "research");
+        s.chat_error = Some((scope.clone(), msg.clone()));
+        assert_eq!(scope.visible(&s), Some(msg.as_str()));
+        assert!(Scope::bot(&s, "Peer").visible(&s).is_none());
+        assert!(Scope::Group("research".into()).visible(&s).is_none());
+        s.conversations
+            .get_mut("research")
+            .unwrap()
+            .logical_conversation_id = "second".into();
+        assert!(Scope::bot(&s, "research").visible(&s).is_none());
+        for code in [
+            "MODEL_MISMATCH",
+            "AUTH_REQUIRED",
+            "RATE_LIMITED",
+            "OVERLOADED",
+            "NETWORK_ERROR",
+            "WORKTREE_FENCED",
+            "NEW_UNKNOWN_CODE",
+        ] {
+            assert!(!human(code, true).is_ascii())
+        }
+    }
     #[test]
     fn symbolic_failure_preserves_code_without_leaking_credentials() {
         assert_eq!(

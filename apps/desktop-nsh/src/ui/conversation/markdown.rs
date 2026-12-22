@@ -22,9 +22,7 @@ use crate::ui::{
     canvas::{PeerCanvasDirective, inline_canvas_card_rc, parse_peer_canvas_directive},
     i18n::UiStrings,
     mermaid::inline_mermaid_card,
-    theme::{
-        FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_STACK_MONO, FrostTheme, RADIUS_ROW,
-    },
+    theme::{FONT_SIZE_MICRO, FONT_STACK_MONO, FrostTheme, RADIUS_ROW},
 };
 
 /// Single parsed segment of an assistant message body.
@@ -48,40 +46,6 @@ pub enum MessageSegment {
 /// Sanitizes internal protocol tokens and untranslated English status enums out of
 /// user-visible prose so zero raw enums (`WAITING_FOR_USER`, `AWAITING_OWNER`,
 /// `Peer 内置引擎`) ever leak into rendered surfaces.
-pub fn quote_preview(raw: &str) -> String {
-    let mut value = sanitize_visible_prose(raw)
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.starts_with("```") {
-                return None;
-            }
-            Some(
-                line.trim_start_matches(['>', '#', ' ', '*'])
-                    .trim_start_matches("- "),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    while let Some(start) = value.find("](") {
-        let Some(end) = value[start + 2..].find(')') else {
-            break;
-        };
-        let Some(left) = value[..start].rfind('[') else {
-            break;
-        };
-        value.replace_range(start..start + 3 + end, "");
-        value.remove(left);
-    }
-    value
-        .replace(['`', '*'], "")
-        .replace("~~", "")
-        .replace("__", "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 pub fn sanitize_visible_prose(raw: &str) -> String {
     raw.replace("WAITING_FOR_USER", "等待你确认")
         .replace("AWAITING_OWNER", "等你确认")
@@ -279,15 +243,17 @@ fn flush_markdown_with_math_guard(
 /// inherits exact Paper/Obsidian typography, code-block backgrounds, inline code
 /// chips, table borders, and neutral links.
 pub fn provide_frost_text_view_theme(theme: Signal<FrostTheme>) {
+    provide_context(super::lexical::highlighter(theme));
+    let sizes = use_context::<ChatSizes>().unwrap_or_else(|| ChatSizes(signal((14, 13))));
     provide_context(
         TextViewParts::new()
             .part(TextViewPart::Root, move |s| {
                 let p = theme.get().palette();
-                s.text_size(px(FONT_SIZE_BODY)).text_color(p.graphite_base)
+                s.text_size(px(sizes.body())).text_color(p.graphite_base)
             })
             .part(TextViewPart::Paragraph, move |s| {
                 let p = theme.get().palette();
-                s.text_size(px(FONT_SIZE_BODY)).text_color(p.graphite_base)
+                s.text_size(px(sizes.body())).text_color(p.graphite_base)
             })
             .part(TextViewPart::Heading, move |s| {
                 let p = theme.get().palette();
@@ -297,7 +263,7 @@ pub fn provide_frost_text_view_theme(theme: Signal<FrostTheme>) {
             .part(TextViewPart::Code, move |s| {
                 let p = theme.get().palette();
                 s.font_family(FONT_STACK_MONO)
-                    .text_size(px(FONT_SIZE_META))
+                    .text_size(px(sizes.code()))
                     .bg(p.paper_sunken)
                     .text_color(p.graphite_base)
                     .rounded(px(4.0))
@@ -312,7 +278,7 @@ pub fn provide_frost_text_view_theme(theme: Signal<FrostTheme>) {
             .part(TextViewPart::CodeBlockCode, move |s| {
                 let p = theme.get().palette();
                 s.font_family(FONT_STACK_MONO)
-                    .text_size(px(FONT_SIZE_META))
+                    .text_size(px(sizes.code()))
                     .text_color(p.graphite_base)
             })
             .part(TextViewPart::Blockquote, move |s| {
@@ -508,5 +474,16 @@ mod tests {
         assert!(!out.contains("AWAITING_OWNER"));
         assert!(!out.contains("Peer 内置引擎"));
         assert!(out.contains("Peer Core"));
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ChatSizes(pub Signal<(i32, i32)>);
+impl ChatSizes {
+    pub fn body(self) -> f32 {
+        self.0.get().0 as f32
+    }
+    pub fn code(self) -> f32 {
+        self.0.get().1 as f32
     }
 }

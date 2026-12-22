@@ -502,7 +502,7 @@ fn tray_bot_row(
 pub fn tray_popover_card(
     theme: Signal<FrostTheme>,
     snap: &TraySnapshot,
-    tray_mode: TrayIconMode,
+    _tray_mode: TrayIconMode,
     on_action: Rc<dyn Fn(TrayAction)>,
 ) -> View {
     let cur_theme = theme.get();
@@ -521,36 +521,6 @@ pub fn tray_popover_card(
     let auto_paused = snap.automation_paused;
 
     let mut body = view().w_full().flex_col().gap(px(10.0));
-
-    // Three-state solid-cat tray icon preview strip
-    body = body.child(
-        view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .child(tray_state_preview_item(
-                theme,
-                TRAY_IDLE_SVG,
-                if zh { "空闲" } else { "Idle" },
-                tray_mode == TrayIconMode::Idle,
-            ))
-            .child(tray_state_preview_item(
-                theme,
-                TRAY_WORKING_SVGS[0],
-                if zh { "运行中" } else { "Working" },
-                matches!(
-                    tray_mode,
-                    TrayIconMode::Working | TrayIconMode::WorkingPaused
-                ),
-            ))
-            .child(tray_state_preview_item(
-                theme,
-                TRAY_NEEDS_YOU_SVG,
-                if zh { "需要你" } else { "Needs you" },
-                tray_mode == TrayIconMode::NeedsYou,
-            )),
-    );
 
     // Needs-you section
     if !snap.needs_you.is_empty() {
@@ -777,4 +747,38 @@ pub fn tray_popover_card(
                     move || quit_cb(TrayAction::Quit),
                 )),
         )
+}
+
+pub(crate) fn sample_states(theme: Signal<FrostTheme>) -> View {
+    let zh = true;
+    let tray_mode = TrayIconMode::Idle;
+    // Three-state solid-cat tray icon preview strip
+    view().child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(tray_state_preview_item(
+                theme,
+                TRAY_IDLE_SVG,
+                if zh { "空闲" } else { "Idle" },
+                tray_mode == TrayIconMode::Idle,
+            ))
+            .child(tray_state_preview_item(
+                theme,
+                TRAY_WORKING_SVGS[0],
+                if zh { "运行中" } else { "Working" },
+                matches!(
+                    tray_mode,
+                    TrayIconMode::Working | TrayIconMode::WorkingPaused
+                ),
+            ))
+            .child(tray_state_preview_item(
+                theme,
+                TRAY_NEEDS_YOU_SVG,
+                if zh { "需要你" } else { "Needs you" },
+                tray_mode == TrayIconMode::NeedsYou,
+            )),
+    )
 }

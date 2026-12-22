@@ -199,7 +199,10 @@ pub(super) fn list(path: &Path, workspace: &Path, run: &RunGuard) -> Result<Valu
     visit_entries(path, run, |name, kind| {
         let target = path.join(&name);
         if crate::harness::permissions::protected_runtime_path(
-            target.strip_prefix(workspace).unwrap_or(&target),
+            target
+                .strip_prefix(workspace)
+                .or_else(|_| target.strip_prefix(path))
+                .unwrap_or(&target),
         ) {
             return Ok(());
         }

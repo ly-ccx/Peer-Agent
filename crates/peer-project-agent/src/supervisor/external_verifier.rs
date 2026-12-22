@@ -239,6 +239,10 @@ impl SessionSupervisor {
             permissions: permission,
             resume: None,
             unknown_outcome: false,
+            attachment_root: peer_runtime::providers::canonical_attachment_files_root(
+                &self.data_home,
+                workspace,
+            ),
         };
         let prompt = crate::runner::external_launch::with_context_note(
             context_note.as_deref(),

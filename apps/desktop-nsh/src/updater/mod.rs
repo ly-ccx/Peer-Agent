@@ -13,6 +13,9 @@ pub mod appimage;
 pub(crate) mod bridge;
 pub mod channel;
 pub mod stall;
+pub(crate) fn restart_supported() -> bool {
+    !cfg!(target_os = "linux") || std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty())
+}
 
 use std::{
     fs,

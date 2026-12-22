@@ -55,7 +55,7 @@ pub fn automation_center_overlay(
     let title_sig = signal(String::new());
 
     let cron_sig = signal("0 9 * * *".to_owned());
-    let tz_sig = signal("Asia/Shanghai".to_owned());
+    let tz_sig = signal(iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into()));
     let prompt_sig = signal(String::new());
     let ws_idx_sig = signal(0usize);
 
@@ -154,7 +154,7 @@ pub fn automation_center_overlay(
 
             settings_section_card(
                 theme,
-                if zh { "新建例行任务或只读守望" } else { "Create Routine or Watch" },
+                if zh { "新建例行任务" } else { "Create Routine" },
                 None,
             )
             .child(settings_row(
@@ -187,7 +187,7 @@ pub fn automation_center_overlay(
                     .child(view().w(px(120.0)).child(recessed_input(
                         theme,
                         move || tz_sig.get(),
-                        "Asia/Shanghai",
+                        "Region/City",
                         "automation-tz",
                         move |v| tz_sig.set(v.to_owned()),
                     ))),

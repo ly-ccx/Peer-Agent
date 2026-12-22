@@ -18,7 +18,7 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 const COMPAT_PROTOCOL_VERSION: &str = "2025-03-26";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 /// Keep this sentence aligned with `DIRECT_LEAD_NOTE` in peer-project-agent.
-const DIRECT_LEAD_INSTRUCTIONS: &str = "You are this project's lead. Use workspace_binding='in_place' for general, ops, cleanup, research, non-Git, multi-repo parent, or Global Bot tasks, and workspace_binding='git_worktree' for isolated parallel Git branch code edits. Delivery grants no write access. When dispatching via matter_dispatch, write clear goals, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can inspect them read-only via matter_list/matter_read), and external read-only reference paths into spec_body; summarize key external rules in spec_body when not in FullLocal. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use Peer Control MCP tools (matter_list, matter_read, matter_dispatch, matter_post, matter_cancel, matter_resolve, matter_handoff_run) to inspect, dispatch, steer, cancel, or settle Peer Matters and background workers; do not use private engine task tools for Peer Matters. Use only tools listed for this turn. Do not invent a tool that is not in that list. Managed goal-plans/worktrees/ belong to their Matter and authorized worker. Use Peer Control to dispatch, inspect, or cancel their work and never directly edit those worktrees with engine file tools.";
+const DIRECT_LEAD_INSTRUCTIONS: &str = "Use only tools listed for this turn. Visible tools: ";
 
 pub struct ControlHttpMount {
     server: Loopback,
@@ -246,6 +246,10 @@ impl PeerControlMcpServer {
         let params = &message["params"];
         let result = match method {
             "initialize" => {
+                let cli = self.mode == Some(crate::harness::ControlSurfaceMode::CliFirst);
+                if cli && params["protocolVersion"] != PROTOCOL_VERSION {
+                    return Some(error(id.clone(), -32602, "INVALID_PARAMS"));
+                }
                 let protocol = match params["protocolVersion"].as_str() {
                     Some(COMPAT_PROTOCOL_VERSION) => COMPAT_PROTOCOL_VERSION,
                     Some(version) if !version.is_empty() => PROTOCOL_VERSION,
@@ -257,10 +261,33 @@ impl PeerControlMcpServer {
                     _ => Handshake::Negotiated(protocol),
                 };
                 let mut result = json!({"protocolVersion":protocol,"serverInfo":{"name":"peer-control","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}});
-                if matches!(self.scope.spec().role, crate::harness::HarnessRole::Direct)
+                if cli {
+                    result["peerCommands"] = json!(
+                        self.visible_tools()
+                            .map(ControlTool::wire_name)
+                            .collect::<Vec<_>>()
+                    );
+                    if let Some(name) = params["peerHelp"].as_str()
+                        && let Some(tool) = self.visible_tools().find(|t| t.wire_name() == name)
+                    {
+                        result["peerHelp"] = tool.definition(self.scope.spec());
+                        result["peerInputRoot"] = json!(self.input_root);
+                    }
+                } else if self.mode == Some(crate::harness::ControlSurfaceMode::ThinReadOnlyMcp) {
+                    result["instructions"] = json!("Read only. Use only listed tools.");
+                } else if matches!(self.scope.spec().role, crate::harness::HarnessRole::Direct)
                     && self.scope.spec().matter_id.is_none()
                 {
-                    result["instructions"] = json!(DIRECT_LEAD_INSTRUCTIONS);
+                    let names = self
+                        .visible_tools()
+                        .map(ControlTool::wire_name)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let mut note = format!("{DIRECT_LEAD_INSTRUCTIONS}{names}");
+                    if self.visible(ControlTool::MatterDispatch) {
+                        note.push_str(r#". Read-only matter_dispatch example: {"operation_id":"research-01","title":"Review","goal":"List gaps","done_means":["Report gaps"],"spec_body":"Review only","access_mode":"read_only","workspace_binding":"in_place"}"#);
+                    }
+                    result["instructions"] = json!(note);
                 }
                 result
             }
@@ -287,15 +314,18 @@ impl PeerControlMcpServer {
                 }
                 let arguments = match arguments {
                     Value::Null => empty_arguments(),
-                    Value::Object(_) => arguments,
-                    _ => {
-                        self.audit(Some(name), ControlError::InvalidArguments.code());
-                        return Some(fail(ControlError::InvalidArguments));
-                    }
+                    _ => arguments,
                 };
                 match self.execute(name, arguments).await {
                     Ok(result) => {
-                        self.audit(Some(name), "RETURNED");
+                        self.audit(
+                            Some(name),
+                            if result["structuredContent"]["effect"] == "not_dispatched" {
+                                "INVALID_ARGUMENTS"
+                            } else {
+                                "RETURNED"
+                            },
+                        );
                         result
                     }
                     Err(kind) => {
@@ -394,8 +424,6 @@ mod tests {
         use crate::harness::HarnessRole;
         let direct = initialize(HarnessRole::Direct, None, Some("conv-1")).await;
         assert_eq!(direct["result"]["instructions"], DIRECT_LEAD_INSTRUCTIONS);
-        assert!(DIRECT_LEAD_INSTRUCTIONS.contains("matter_dispatch"));
-        assert!(DIRECT_LEAD_INSTRUCTIONS.contains("matter_list"));
         let worker = initialize(HarnessRole::Worker, None, Some("sess-1")).await;
         assert!(worker["result"].get("instructions").is_none(), "{worker}");
         let matter = initialize(HarnessRole::Direct, Some("m-1"), Some("m-1")).await;

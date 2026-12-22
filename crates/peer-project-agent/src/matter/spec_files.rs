@@ -177,6 +177,17 @@ impl WorkerSpecification {
         self.mcp_prompt_for_binding(submit, false)
     }
 
+    pub(crate) fn cli_prompt_for_binding(&self, is_worktree: bool) -> String {
+        let location = if is_worktree {
+            "Use the assigned Git worktree."
+        } else {
+            "Use the authorized workspace."
+        };
+        format!(
+            "{}\n{location} Read peer matter read --include-spec --json. Follow specNextOffset with --spec-offset until complete and verify SHA-256 against the bound digest. Submit using peer matter submit --short-summary <summary> --report-file - --json with the complete report on stdin. Reconcile unknown submission results before any retry.",
+            self.header()
+        )
+    }
     pub(crate) fn mcp_prompt_for_binding(&self, submit: bool, is_worktree: bool) -> String {
         let delivery = if submit {
             "When done, call peer_control matter_submit with operation_id, short_summary, and the complete report_body. If submission is unavailable, put the complete report in your final reply."

@@ -43,6 +43,8 @@ fn git(repo: &Path, args: &[&str]) -> String {
 async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    crate::test_model::seed_injected_model(&home);
     let workspace = temp.path().join("repo");
     std::fs::create_dir_all(&workspace).unwrap();
     git(&workspace, &["init", "-b", "main"]);
@@ -74,7 +76,7 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
     .replace("fixture v2.4.5", "antigravity 1.5.2")
     .replace("pathlib.Path(params[\"cwd\"]) == pathlib.Path.cwd()", "pathlib.Path(params[\"cwd\"]).resolve() == pathlib.Path.cwd().resolve()")
     .replace("import sys", "import sys\nimport traceback\ndef log_exception(kind, value, trace):\n    pathlib.Path(__file__).with_suffix(\".errors\").write_text(\"\".join(traceback.format_exception(kind, value, trace)))\nsys.excepthook = log_exception")
-    .replace("assert \"OPENCODE_CONFIG_CONTENT\" in os.environ", "")
+    .replace("assert \"OPENCODE_CONFIG_CONTENT\" in os.environ", "assert \"OPENCODE_CONFIG_CONTENT\" not in os.environ")
     .replace("assert not params[\"mcpServers\"] and", "assert (worker or not params[\"mcpServers\"]) and")
     .replace("if worker and \"write the fixture\" in mode:", r#"if worker and "independent read-only Verification Reviewer" in mode:
             refs = json.loads(mode.split("Known Worker Evidence Refs: ", 1)[1].splitlines()[0])

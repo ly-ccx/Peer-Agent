@@ -138,6 +138,13 @@ pub(super) fn operate(view: &NSView, window: &NSWindow, target: &str) -> bool {
 pub(super) fn glass_count(view: &NSView) -> usize {
     let glass = std::iter::successors(Some(view.class()), |class| class.superclass())
         .any(|class| class.name().to_bytes() == b"NSGlassEffectView");
+    if glass && env::var("PEER_NSH_CAPTURE_SUITE").is_ok_and(|suite| suite.starts_with("r24-")) {
+        eprintln!(
+            "NSGlassEffectView bounds={:?} alpha={}",
+            view.bounds(),
+            view.alphaValue()
+        );
+    }
     usize::from(glass)
         + view
             .subviews()
@@ -276,6 +283,6 @@ pub(super) fn prepare_actions(s: &mut crate::state::RuntimeSnapshot, dir: &Path)
             "id":"example","kind":"agent_reply","createdAt":"2026-12-21T07:16:22Z",
             "content":"我整理好了本次更新的发布说明，重点包括消息引用、代码复制和工作进度提示。",
             "meta":{"runtimeKind":"codex","modelId":"gpt-6.3-astra","effort":"high","durationMs":4193,"usage":{"inputTokens":1382,"outputTokens":137,"cacheReadTokens":512,"estimatedCost":"0.0082","currency":"USD"}}
-        }]})).messages,..Default::default()
+        }]})).messages.into(),..Default::default()
     });
 }

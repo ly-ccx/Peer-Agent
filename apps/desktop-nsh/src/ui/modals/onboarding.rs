@@ -78,6 +78,23 @@ pub fn bot_onboarding_modal_overlay(
             }
         });
 
+    let external = use_context::<crate::ui::runtime_fields::RuntimeFields>().and_then(|fields| {
+        fields.catalog.with(|c| {
+            c.engines
+                .iter()
+                .find(|e| e.kind != "peer" && e.admitted)
+                .map(|e| e.display_name.clone())
+        })
+    });
+    let provider_summary = if let Some(name) = external {
+        if zh {
+            format!("{name} 已就绪 · Peer Core：{provider_summary}")
+        } else {
+            format!("{name} ready · Peer Core: {provider_summary}")
+        }
+    } else {
+        provider_summary
+    };
     let modal_card = popover_card(theme)
         .w(px(540.0))
         .rounded(px(RADIUS_PANEL))
@@ -205,9 +222,9 @@ pub fn bot_onboarding_modal_overlay(
                 provider_summary,
                 Some(
                     if zh {
-                        "创建后可随时在对话底部三合一胶囊切换引擎与模型"
+                        "在输入框下方切换引擎和模型"
                     } else {
-                        "Switch engines and models anytime in the bottom capsule"
+                        "Switch engines and models below the input"
                     }
                     .to_owned(),
                 ),

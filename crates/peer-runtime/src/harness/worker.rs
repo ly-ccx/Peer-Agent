@@ -9,7 +9,7 @@ use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeFrozenIdentity, Runt
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const MAX_FACT_SUMMARY_BYTES: usize = 240;
@@ -57,6 +57,7 @@ pub struct WorkerTransport<'a> {
     pub permissions: RuntimePermissionTranslator,
     pub resume: Option<String>,
     pub unknown_outcome: bool,
+    pub attachment_root: Option<PathBuf>,
 }
 
 pub(crate) fn codex_open_resume(
@@ -175,7 +176,8 @@ impl WorkerTransport<'_> {
             || (episode.tools.is_none()
                 && (self.resume.is_some()
                     || self.permissions != RuntimePermissionTranslator::ReadOnly
-                    || super::launch_resources::control_endpoint().is_some()))
+                    || super::launch_resources::control_endpoint().is_some()
+                    || super::launch_resources::cli_active()))
         {
             return Err("runtime_authority_changed");
         }
@@ -340,6 +342,9 @@ impl WorkerTransport<'_> {
                 .await
             } => result?,
         };
+        if let Some(att_root) = self.attachment_root.clone() {
+            driver.set_attachment_read_root(att_root);
+        }
         apply_claude_binding(&mut episode.identity, self.binding);
         let task = episode.transcript.is_task();
         let mut collector = ClaudeWorkerCollector::new(task);

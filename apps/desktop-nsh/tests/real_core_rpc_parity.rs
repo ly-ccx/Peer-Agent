@@ -463,7 +463,13 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     assert_eq!(activity["activity"]["byChannel"][0]["key"], "grp-deepseek");
     use peer_desktop_nsh::rpc::usage::activity::{ActivityQuery, project};
     let base = project(&Default::default(), &activity, &query, "byModel");
-    assert_eq!((base.total_tokens, base.total_cost_usd_cents), (12801, 125));
+    assert_eq!(
+        (
+            base.total_tokens,
+            base.total_cost.0.get("USD").copied().unwrap_or_default()
+        ),
+        (12801, 125)
+    );
     for window in [
         Some("5h"),
         Some("daily"),
@@ -500,7 +506,12 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
             (
                 filtered.total_tokens,
                 filtered.total_calls,
-                filtered.total_cost_usd_cents,
+                filtered
+                    .total_cost
+                    .0
+                    .get("USD")
+                    .copied()
+                    .unwrap_or_default(),
                 filtered.cache_hit_rate_pct
             ),
             (0, 0, 0, 0),
@@ -796,7 +807,15 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
                 .any(|w| w.label.contains("$42") && w.remaining_pct == Some(100))
     }));
     assert_eq!(snap.usage_state.total_tokens, 12801);
-    assert_eq!(snap.usage_state.total_cost_usd_cents, 125);
+    assert_eq!(
+        snap.usage_state
+            .total_cost
+            .0
+            .get("USD")
+            .copied()
+            .unwrap_or_default(),
+        125
+    );
     assert!(!snap.security_state.sandbox_hooks.is_empty());
     assert!(
         snap.model_routing
@@ -835,6 +854,10 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         .iter()
         .find(|p| p.group_id == "grp-glm-cn")
         .expect("GLM Coding Plan grouped channel");
+    assert_eq!(
+        glm.budget_currency, "USD",
+        "Local budget and invoice currencies are independent"
+    );
     assert_eq!(glm.model_count, 2, "GLM Coding Plan must show 2 models");
     assert!(
         !glm.supports_oauth,
@@ -980,7 +1003,22 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         snap.settings_state.update_channel,
         UpdateChannelPreference::Beta
     );
-    assert!(!snap.security_state.sandbox_backend.is_empty());
+    let status = rpc.sandbox_status().await.unwrap();
+    let probe = &status["probe"];
+    if probe["availability"]["partial_or_unavailable"].is_object()
+        || probe["availability"]["unavailable"].is_object()
+    {
+        assert_eq!(snap.security_state.sandbox_enforced, Some(false));
+    } else {
+        assert_eq!(
+            snap.security_state.sandbox_enforced,
+            probe["enforced"].as_bool()
+        );
+    }
+    assert_eq!(
+        snap.security_state.sandbox_backend,
+        probe["backend"].as_str().unwrap_or_default()
+    );
     assert!(!snap.remote_access.enabled);
 
     // ── HARD ASSERTION 5: Headless UI render checks on the REAL hydrated RuntimeSnapshot ──
@@ -1179,7 +1217,6 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     use peer_desktop_nsh::{state::AppCommand, state_wave4::handle_wave4_worker_command};
     for cmd in [
         AppCommand::SetEmergencyStopHotkey("CmdOrCtrl+Shift+K".into()),
-        AppCommand::SetUsageCurrency("USD".into()),
         AppCommand::RefreshOsPermissions,
         AppCommand::ExportRedactedDiagnostics,
     ] {
@@ -1247,7 +1284,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     assert_eq!(raw["appearance"]["diffStyle"], "split");
     assert_eq!(raw["appearance"]["density"], "compact");
     assert_eq!(raw["emergencyStopHotkey"], "CmdOrCtrl+Shift+K");
-    assert_eq!(raw["usageCurrency"], "USD");
+    assert!(raw["usageCurrency"].is_null() || raw["usageCurrency"] == "USD");
     assert_eq!(raw["shortcuts"]["global_search"], "CmdOrCtrl+Shift+U");
     assert_eq!(raw["systemInstructions"], "以中文回复");
     assert_eq!(raw["git"]["branchPrefix"], "test/");
@@ -1375,7 +1412,7 @@ async fn configured_external_probe_round_trips_both_projections() {
     let cli = data.path().join("codex-offline");
     fs::write(
         &cli,
-        include_bytes!("../../../crates/peer-core-rpc/tests/fixtures/codex-direct.py"),
+        include_str!("../../../crates/peer-core-rpc/tests/fixtures/codex-direct.py").replace("args = sys.argv[1:]", "args = sys.argv[1:]\nif args == ['login', 'status']:\n    print('Logged in using ChatGPT')\n    sys.exit(0)"),
     )
     .unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();

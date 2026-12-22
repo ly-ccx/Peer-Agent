@@ -364,7 +364,7 @@ async fn claude_control_hook_allowlist_follows_mounted_tools_and_keeps_opencode_
                     ControlTool::MatterHandoffRun,
                 ]
                 .into(),
-                permission_tier: RuntimePermissionLevel::Ask,
+                permission_tier: RuntimePermissionLevel::Readonly,
                 allow_global_memory: false,
                 mail: None,
             },
@@ -390,11 +390,6 @@ async fn claude_control_hook_allowlist_follows_mounted_tools_and_keeps_opencode_
                 "mcp__peer_control__workspace_read",
                 "mcp__peer_control__matter_list",
                 "mcp__peer_control__matter_read",
-                "mcp__peer_control__matter_dispatch",
-                "mcp__peer_control__matter_post",
-                "mcp__peer_control__matter_cancel",
-                "mcp__peer_control__matter_resolve",
-                "mcp__peer_control__matter_handoff_run",
             ] {
                 assert!(
                     allows_control_tool(allowed),
@@ -402,6 +397,11 @@ async fn claude_control_hook_allowlist_follows_mounted_tools_and_keeps_opencode_
                 );
             }
             for denied in [
+                "mcp__peer_control__matter_dispatch",
+                "mcp__peer_control__matter_post",
+                "mcp__peer_control__matter_cancel",
+                "mcp__peer_control__matter_resolve",
+                "mcp__peer_control__matter_handoff_run",
                 "mcp__peer_control__memory_propose",
                 "mcp__peer_control__matter_submit",
                 "mcp__peer_control__unknown_tool",

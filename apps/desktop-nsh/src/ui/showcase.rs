@@ -67,6 +67,7 @@ pub fn showcase_view(theme: Signal<FrostTheme>) -> View {
         .bg(move || theme.get().palette().chrome_canvas)
         .p(px(14.0))
         .gap(px(10.0))
+        .child(super::tray::popover::sample_states(theme))
         .child(dynamic(move || {
             let t = theme.get();
             let p = t.palette();

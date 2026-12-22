@@ -183,43 +183,25 @@ pub(super) async fn refresh_changes(rpc: &PeerRpcClient, bridge: &RuntimeBridge,
     });
 }
 pub(super) async fn more_events(rpc: &PeerRpcClient, b: &RuntimeBridge, ws: &str, id: &str) {
-    let Some(cursor) = b
+    let Some((cursor, revision)) = b
         .snapshot()
         .matter_details
         .get(id)
-        .and_then(|d| d.next_activity_seq)
+        .filter(|d| d.workspace_id == ws && !d.activity_cursor.is_null())
+        .map(|d| (d.activity_cursor.clone(), d.revision))
     else {
         return;
     };
-    match rpc
-        .matter_get(&MatterGetRequest {
-            workspace_id: ws.into(),
-            matter_id: id.into(),
-            after_seq: Some(cursor),
-            activity_limit: 50,
-            run_limit: 20,
-        })
-        .await
-    {
-        Ok(Some(page)) => b.update_snapshot(|s| {
+    match rpc.older_activity(ws, id, &cursor, revision).await {
+        Ok((events, next)) => b.update_snapshot(|s| {
             if let Some(d) = s.matter_details.get_mut(id)
                 && d.workspace_id == ws
-                && d.next_activity_seq == Some(cursor)
+                && d.revision == revision
+                && d.activity_cursor == cursor
             {
-                let n = d.activities.len();
-                crate::rpc::matter::merge_matter_events(d, page.activities);
-                d.next_activity_seq = page.next_activity_seq.filter(|v| *v > cursor);
-                d.has_more_activities = d.next_activity_seq.is_some();
-                if n == d.activities.len() {
-                    s.command_error = Some(
-                        if s.locale.starts_with("zh") {
-                            "没有更多记录"
-                        } else {
-                            "No more records"
-                        }
-                        .into(),
-                    );
-                }
+                crate::rpc::matter::merge_matter_events(d, events);
+                d.has_more_activities = !next.is_null();
+                d.activity_cursor = next;
             }
         }),
         _ => b.update_snapshot(|s| {

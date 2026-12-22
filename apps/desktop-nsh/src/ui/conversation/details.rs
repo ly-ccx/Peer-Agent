@@ -16,11 +16,17 @@ impl ReplyDetails {
                 rows.push((if zh { cn } else { en }, v));
             }
         };
-        let engine = kind.and_then(|k| match k {
-            "peer" | "codex" | "claude_code" | "claude-code" | "acp" | "cursor" | "gemini"
-            | "opencode" => Some(runtime_brand_label(k)),
-            _ => None,
-        });
+        let engine = Some(
+            kind.filter(|k| !k.is_empty())
+                .map(runtime_brand_label)
+                .unwrap_or_else(|| {
+                    if zh {
+                        "未记录".into()
+                    } else {
+                        "Not recorded".into()
+                    }
+                }),
+        );
         push("执行引擎", "Engine", engine);
         push("模型", "Model", self.model.clone());
         push(

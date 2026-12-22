@@ -446,6 +446,11 @@ impl Host<'_> {
         crate::providers::canonical_matter_root(&self.home, id)
     }
 
+    fn bound_attachment_root(&self) -> Option<std::path::PathBuf> {
+        let ws = self.access.bot_workspace_id()?;
+        crate::providers::canonical_attachment_files_root(&self.home, &ws)
+    }
+
     pub(super) async fn authorize(
         &mut self,
         operation: PermissionCall<'_>,
@@ -552,11 +557,20 @@ impl Host<'_> {
         } else {
             (None, None, None)
         };
+        let in_attachment_root = permission == ProviderPermission::Read
+            && self.bound_attachment_root().is_some_and(|root| {
+                scope
+                    .as_ref()
+                    .is_some_and(|s| Path::new(&s.facts.path).starts_with(&root))
+            });
         if inside == Some(false)
             && permission == ProviderPermission::Read
-            && let Some(root) = self.bound_matter_root()
-            && let Some(scope) = &scope
-            && Path::new(&scope.facts.path).starts_with(&root)
+            && (in_attachment_root
+                || self.bound_matter_root().is_some_and(|root| {
+                    scope
+                        .as_ref()
+                        .is_some_and(|s| Path::new(&s.facts.path).starts_with(&root))
+                }))
         {
             inside = Some(true);
         }
@@ -630,6 +644,7 @@ impl Host<'_> {
         let global_local_read = self.direct_global
             && level == LocalAccessLevel::AskBeforeLocal
             && permission == ProviderPermission::Read
+            && !in_attachment_root
             && !matches!(capability, "local.web.search" | "local.web.fetch");
         let permitted = self.direct_reissue.is_none()
             && !force_approval
@@ -1390,7 +1405,10 @@ impl Host<'_> {
             self.workspace.clone(),
         )
         .await?;
-        let inside = root.covers(Path::new(&target.facts.path));
+        let inside = root.covers(Path::new(&target.facts.path))
+            || self
+                .bound_attachment_root()
+                .is_some_and(|att_root| Path::new(&target.facts.path).starts_with(&att_root));
         let scope = if inside { root } else { target };
         let level = self.access.snapshot()?.0;
         // A session delegated by a Bot decides the Git configuration sources of

@@ -248,6 +248,7 @@ impl ProjectAgentRunner {
         let run = async {
             let external_launch::ExternalLaunch { resources: launch, control, context_note } = launched?;
             let gateway_model = launch.model().map(str::to_owned);
+            content.gateway = gateway_model.is_some();
             launch.run(async {
                 if let Some(previous) = previous.as_ref()
                     && transcript.receipt(previous).map_err(ProjectError::code)?.is_some()
@@ -279,6 +280,16 @@ impl ProjectAgentRunner {
                     crate::runtime_binding::ExternalResumeMode::DispatchSession,
                 )?;
                 let has_initial_context = prepared.prompt != input.text;
+                let resume = prepared.resume_session_id;
+                let acquire = async |fresh, timeout: &mut Option<peer_runtime::harness::AcpTimeout>| {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err("CANCELLED"),
+                        result = AcpLease::acquire_observed(&self.data_home, &workspace, &selection.instance, &selection.binding, fresh, timeout) => result,
+                    }
+                };
+                let mut lease = Some(acquire(false, &mut content.acp_timeout).await.map_err(ProjectError::code)?);
+                let context_note=if lease.as_mut().is_some_and(|l|l.driver().has_managed_control()) {context_note}else{None};
                 let mut prompt = crate::attachments::append_external_text_attachments(
                     external_launch::with_context_note(context_note.as_deref(), prepared.prompt),
                     &prepared_attachments.text_blocks,
@@ -289,15 +300,6 @@ impl ProjectAgentRunner {
                         &prepared_attachments.text_blocks,
                     )
                 });
-                let resume = prepared.resume_session_id;
-                let acquire = async |fresh, timeout: &mut Option<peer_runtime::harness::AcpTimeout>| {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => Err("CANCELLED"),
-                        result = AcpLease::acquire_observed(&self.data_home, &workspace, &selection.instance, &selection.binding, fresh, timeout) => result,
-                    }
-                };
-                let mut lease = Some(acquire(false, &mut content.acp_timeout).await.map_err(ProjectError::code)?);
                 let validate = |lease: &mut AcpLease| {
                     check_open_authority(cancel, still_admitted)?;
                     let supports_images = lease.driver().supports_image_prompt();
@@ -307,7 +309,7 @@ impl ProjectAgentRunner {
                     }
                     Ok(())
                 };
-                let bridge = AcpApprovalBridge::default();
+                let bridge = AcpApprovalBridge::for_workspace(&self.data_home, opts.workspace_id);
                 let mut allowlist: Vec<String> = AcpApprovalBridge::capabilities().into();
                 let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![bridge.provider()];
                 external_launch::ControlProjection::include(control.as_ref(), &mut allowlist, &mut providers);
@@ -435,7 +437,7 @@ impl ProjectAgentRunner {
                             event = peer_runtime::harness::drive_managed_engine(host, driver.next()) => event?,
                             _ = tokio::time::sleep_until(wait_deadline) => return Err("runtime_turn_timeout"),
                         };
-                        last_observation=Some(std::time::Instant::now()); if driver.usage_fields().as_object().is_some_and(|m|!m.is_empty()) && content.reported_usage.as_ref()!=Some(driver.usage_fields()){
+                        last_observation=Some(std::time::Instant::now()); if !content.gateway && driver.usage_fields().as_object().is_some_and(|m|!m.is_empty()) && content.reported_usage.as_ref()!=Some(driver.usage_fields()){
                             content.reported_usage=Some(driver.usage_fields().clone());
                             content.turn_amounts=driver.observed_usage();
                             self.update_activity(opts.workspace_id,|a|{a.reported_usage.clone_from(&content.reported_usage);a.usage.clone_from(&content.turn_amounts);});
@@ -747,7 +749,8 @@ fn fold_acp_tool(
     let started_ms = slot.started_ms;
     let name = slot.name.clone();
     let input = slot.input.clone();
-    let error = if success { None } else { slot.error.clone() };
+    let success = success && slot.error.is_none();
+    let error = slot.error.clone();
     let ended_ms = now_ms.max(started_ms);
     let duration = ended_ms.saturating_sub(started_ms).max(0) as u64;
     let denied = !success
@@ -867,6 +870,64 @@ mod tests {
     }
 
     #[test]
+    fn stream_frame_copy_budget_for_ten_bursts() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(ws.path(), Some("ACP Bot")).unwrap();
+        let workspace = &entry.workspace_id;
+        let runner = host.runner();
+        runner.init_activity(ProjectAgentActivity {
+            runtime_context_usage: None,
+            reported_usage: None,
+            usage: None,
+            workspace_id: workspace.clone(),
+            conversation_id: profile.agent_conversation_id.unwrap(),
+            turn_id: "acp-trace".into(),
+            work_id: None,
+            revision: 1,
+            started_at: now_iso(),
+            prior_work_trace: None,
+            finished_at: None,
+            reply_to: Vec::new(),
+            phase: "thinking".into(),
+            reply_text: String::new(),
+            segments: Vec::new(),
+            model_spans: Vec::new(),
+        });
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let counted = bytes.clone();
+        runner.set_activity_listener(Some(Arc::new(move |activity, _| {
+            counted.fetch_add(activity.reply_text.len(), Ordering::Relaxed);
+        })));
+        let mut baseline = 0;
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            let mut content = TurnContent::default();
+            runner.begin_external_trace(workspace, &mut content);
+            for _ in 0..2000 {
+                runner.project_external_text(workspace, &mut content, "0123456789abcdef");
+                baseline += content.streamed.len();
+            }
+            runner.freeze_external_trace(workspace, &mut content);
+            assert_eq!(
+                runner.activity_for(workspace).unwrap().reply_text,
+                content.streamed
+            );
+        }
+        let actual = bytes.load(Ordering::Relaxed);
+        eprintln!(
+            "stream benchmark: eager={baseline} published={actual} elapsed={:?}",
+            start.elapsed()
+        );
+        assert!(actual * 10 < baseline);
+    }
+
+    #[test]
     fn acp_activity_projects_spans_without_private_thought() {
         let home = tempfile::tempdir().unwrap();
         let ws = tempfile::tempdir().unwrap();
@@ -957,6 +1018,25 @@ mod tests {
         assert_eq!(finished.model_spans, content.model_trace.settled_spans());
         assert_eq!(finished.model_spans[1].id, resumed.model_spans[1].id);
         assert!(!finished.model_spans[1].in_progress);
+    }
+
+    #[test]
+    fn completed_mcp_error_is_a_failed_step() {
+        let mut content = TurnContent::default();
+        let mut seen = std::collections::HashSet::new();
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            "mcp",
+            &json!({"title":"matter_dispatch","status":"completed","rawOutput":{"isError":true,"content":[{"type":"text","text":"Correct done_means"}],"structuredContent":{"ok":false,"error":"INVALID_INPUT"}}}),
+            1100,
+            None,
+        );
+        assert_eq!(content.steps[0]["effectStatus"], "failed");
+        assert_eq!(
+            content.steps[0]["trace"]["errorSummary"],
+            "Correct done_means"
+        );
     }
 
     #[test]
@@ -1244,6 +1324,7 @@ mod tests {
             ("eof", "STREAM_DISCONNECTED"),
             ("quiet", ""),
             ("window", ""),
+            ("neon", ""),
         ] {
             run_wire_case(mode, cause).await;
         }
@@ -1291,11 +1372,11 @@ for raw in sys.stdin:
         if mode=="eof":
             import os
             os.close(1);time.sleep(2)
-        if mode in ("quiet","window"):
+        if mode in ("quiet","window","neon"):
             update("usage_update",used=200,size=500)
             if mode=="quiet":time.sleep(36)
             update("agent_message_chunk", content={"type":"text","text":"ready"})
-            reply(id_,stopReason="end_turn",**({"usage":{"inputTokens":40,"outputTokens":6,"cachedReadTokens":60}} if mode=="quiet" else {}))
+            reply(id_,stopReason="end_turn",**({"usage":{"inputTokens":40,"outputTokens":6,"cachedReadTokens":60}} if mode=="quiet" else {"usage":{"inputTokens":600000,"outputTokens":72300,"cachedReadTokens":7500000,"cacheWriteTokens":0}} if mode=="neon" else {}))
             continue
         for i in range(200):
             update("agent_message_chunk", content={"type": "text", "text": f"chunk-{i} "})
@@ -1306,7 +1387,14 @@ for raw in sys.stdin:
         let instance_id = install_acp_fixture(
             home.path(),
             "acp-wall-timeout-fixture",
-            &script.replace("FIXTURE_MODE", mode),
+            &script.replace("FIXTURE_MODE", mode).replace(
+                "fixture-model",
+                if mode == "neon" {
+                    "gemini-4-neon-high"
+                } else {
+                    "fixture-model"
+                },
+            ),
         );
         let mut host = crate::NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
         host.short_input_lease = mode == "quiet";
@@ -1321,7 +1409,14 @@ for raw in sys.stdin:
                     kind: RuntimeKind::Acp,
                     instance_id: Some(instance_id),
                     acp_product_id: Some("opencode".into()),
-                    model: Some("fixture-model".into()),
+                    model: Some(
+                        if mode == "neon" {
+                            "gemini-4-neon-high"
+                        } else {
+                            "fixture-model"
+                        }
+                        .into(),
+                    ),
                     ..Default::default()
                 }),
             )
@@ -1360,8 +1455,29 @@ for raw in sys.stdin:
             assert_eq!(r["meta"]["runtimeContextUsage"]["used"], 200);
             if mode == "quiet" {
                 assert_eq!(r["meta"]["usage"]["cacheReadTokens"], 60)
+            } else if mode == "neon" {
+                let usage = &r["meta"]["usage"];
+                assert_eq!(usage["estimatedCost"], "4.0095", "{usage}");
+                assert_eq!(usage["costSource"], "subscription_equivalent");
+                assert_eq!(usage["currency"], "USD");
+                let reopened =
+                    crate::NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
+                let page = reopened
+                    .directory()
+                    .read_interactions(scope, 100, None)
+                    .unwrap();
+                assert_eq!(
+                    page.messages
+                        .iter()
+                        .find(|r| r["kind"] == "agent_reply")
+                        .unwrap()["meta"]["usage"],
+                    *usage
+                );
             } else {
-                assert!(r["meta"]["usage"].is_null())
+                assert_eq!(
+                    r["meta"]["usage"],
+                    json!({"costUnavailableReason":"missing_token_breakdown"})
+                );
             }
         }
         if mode != "timeout" {

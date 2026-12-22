@@ -142,7 +142,7 @@ async fn managed_cli_never_falls_back_to_owner_on_denial_or_revocation() {
         assert_eq!(result.status.code(), Some(4), "{args:?}");
         let wire: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(wire["code"], "PERMISSION_DENIED");
-        assert!(result.stderr.is_empty());
+        assert_eq!(result.stderr, result.stdout);
         assert!(!wire.to_string().contains(mount.bearer_token()));
         assert!(root.path().read_dir().unwrap().next().is_none());
     }

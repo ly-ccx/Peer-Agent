@@ -54,6 +54,15 @@
     "loginHint": "Use the agent’s native sign-in flow.",
     "windowsNpmEntry": "node_modules/@google/gemini-cli/dist/index.js"
   },
+  "authActions": {
+    "loginCommand": [
+      "gemini"
+    ],
+    "statusCommand": [],
+    "configDirEnv": "GEMINI_CLI_HOME",
+    "officialDocsUrl": "https://geminicli.com/docs/get-started/authentication/",
+    "interactiveHint": "/auth"
+  },
   "authModes": [
     {
       "id": "byos",
@@ -79,6 +88,7 @@
     "modelCatalog": true,
     "usageAccounting": true,
     "mcpInjection": true,
+    "managedCliControl": false,
     "nativeBrowser": false
   },
   "settingsSchema": [

@@ -19,8 +19,8 @@ use std::{
 
 use nsh_core::{
     element::{View, input},
+    file_dialog::OpenDialog,
     geometry::px,
-    picker::FilePickRequest,
     prelude::*,
 };
 
@@ -34,8 +34,10 @@ use crate::{
         airspace::{OVERLAY_RUNTIME_CAPSULE, OverlayAirspaceCoordinator},
         composer::{
             attachments::{
-                MAX_ATTACHMENT_BYTES, attachments_from_drop_uris, attachments_from_paste,
+                MAX_ATTACHMENT_BYTES, attachment_error_message, attachments_from_drop_uris_checked,
+                attachments_from_local_paths, attachments_from_paste,
                 attachments_from_picked_files, composer_attachments_strip, composer_quote_bar,
+                stage_local_attachments,
             },
             ime::{GhostPredictionState, ImeCompositionGuard},
             runtime_capsule::{unified_runtime_capsule_trigger, unified_runtime_popover_overlay},
@@ -54,7 +56,7 @@ pub mod runtime_capsule;
 mod telemetry;
 pub mod worktree_pill;
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -137,7 +139,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
 
     let ime_guard = signal(ImeCompositionGuard::new());
     let pred_state = signal(GhostPredictionState::default());
-    let oversize_notice = signal(false);
+    let attachment_notice: Signal<Option<&'static str>> = signal(None);
     let dragging_files = signal(false);
     let composer_instance_id = format!("composer:{workspace_id}");
 
@@ -169,10 +171,11 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
             cancel_pred(cid.clone());
             batch(|| {
                 on_send(text_val, q, atts);
+                // The bridge retains the sent revision until a matching receipt.
                 draft.set(String::new());
                 quote.set(None);
                 attachments.set(Vec::new());
-                oversize_notice.set(false);
+                attachment_notice.set(None);
             });
         })
     };
@@ -186,6 +189,9 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
 
     // One-shot debounced ADR 115 input prediction trigger (ZERO idle polling timers).
     let ws_for_pred = workspace_id.clone();
+    let ws_for_drop = workspace_id.clone();
+    let ws_for_paste = workspace_id.clone();
+    let ws_for_pick = workspace_id.clone();
     let conv_for_pred = conversation_id.clone();
     let cid_for_pred = composer_instance_id.clone();
     let req_pred_cb = Rc::clone(&callbacks.on_request_prediction);
@@ -193,7 +199,8 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let cancel_pred_key = Rc::clone(&callbacks.on_cancel_prediction);
     let cid_key = composer_instance_id.clone();
 
-    let card = super::surface_effects::island(theme.get(), 22., true)
+    let card = super::surface_effects::island(theme.get(), 22.)
+        .test_id("composer-card")
         .w_full()
         .pl(px(12.0))
         .pr(px(10.0))
@@ -222,14 +229,25 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         .on_file_drag_leave(move || dragging_files.set(false))
         .on_file_drop(move |ev: &FileDropEvent| {
             dragging_files.set(false);
-            let mut added = attachments_from_drop_uris(&ev.uris, "drop");
+            let (mut added, drop_err) = attachments_from_drop_uris_checked(&ev.uris, "drop");
             let (picked, too_big) = attachments_from_picked_files(ev.files.clone(), "dropf");
             attachments::merge_native_files(&mut added, picked);
-            if too_big {
-                oversize_notice.set(true);
+            if let Some(code) = drop_err {
+                attachment_notice.set(Some(attachment_error_message(code, strings)));
+            } else if too_big {
+                attachment_notice.set(Some(strings.composer_attachment_too_large));
+            } else if !added.is_empty() {
+                attachment_notice.set(None);
             }
             if !added.is_empty() {
-                attachments.update(|list| list.extend(added));
+                attachments.update(|list| list.extend(added.clone()));
+                stage_local_attachments(
+                    ws_for_drop.clone(),
+                    &added,
+                    attachments,
+                    attachment_notice,
+                    strings,
+                );
             }
         })
         // Optional QuoteChip strip
@@ -240,7 +258,10 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 strings,
                 &q,
                 Rc::clone(&callbacks.on_locate_quote),
-                Rc::new(move || quote.set(None)),
+                Rc::new(move || {
+                    quote.set(None);
+                    editor.focus();
+                }),
             ))
         }))
         // Optional Attachment chips strip
@@ -256,17 +277,16 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 )
             })
         }))
-        // Optional 48 MB overflow notice
-        .child(when(
-            move || oversize_notice.get(),
-            move || {
-                let pal = theme.get().palette();
-                text(strings.composer_attachment_too_large)
+        // Optional attachment validation / staging error notice
+        .child(dynamic(move || {
+            let message = attachment_notice.get()?;
+            let pal = theme.get().palette();
+            Some(
+                text(message)
                     .text_size(px(FONT_SIZE_MICRO))
-                    .text_color(pal.state_danger)
-                    .into_element()
-            },
-        ))
+                    .text_color(pal.state_danger),
+            )
+        }))
         // Multiline native editor with strict CJK IME guard & clipboard paste
         .child(
             input()
@@ -295,10 +315,19 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                         editor.insert_text(text);
                     }
                     if too_big {
-                        oversize_notice.set(true);
+                        attachment_notice.set(Some(strings.composer_attachment_too_large));
+                    } else if !pasted.is_empty() {
+                        attachment_notice.set(None);
                     }
                     if !pasted.is_empty() {
-                        attachments.update(|list| list.extend(pasted));
+                        attachments.update(|list| list.extend(pasted.clone()));
+                        stage_local_attachments(
+                            ws_for_paste.clone(),
+                            &pasted,
+                            attachments,
+                            attachment_notice,
+                            strings,
+                        );
                     }
                 })
                 .on_change(move |next: &str| {
@@ -420,17 +449,33 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                                 strings.composer_add_attachment,
                                 || false,
                                 move || {
+                                    let ws = ws_for_pick.clone();
                                     let _pick = spawn(async move {
-                                        let req = FilePickRequest::new(true, 10)
-                                            .max_size(MAX_ATTACHMENT_BYTES);
-                                        let files = pick_files(req).await;
-                                        let (picked, too_big) =
-                                            attachments_from_picked_files(files, "pick");
-                                        if too_big {
-                                            oversize_notice.set(true);
-                                        }
-                                        if !picked.is_empty() {
-                                            attachments.update(|list| list.extend(picked));
+                                        if let Ok(Some(paths)) =
+                                            pick_paths(OpenDialog::files().multiple(true)).await
+                                        {
+                                            let (picked, pick_err) =
+                                                attachments_from_local_paths(&paths, "pick");
+                                            if let Some(code) = pick_err {
+                                                let _ = attachment_notice.try_set(Some(
+                                                    attachment_error_message(code, strings),
+                                                ));
+                                            } else if !picked.is_empty() {
+                                                let _ = attachment_notice.try_set(None);
+                                            }
+                                            if !picked.is_empty() {
+                                                if let Some(mut list) = attachments.try_get() {
+                                                    list.extend(picked.clone());
+                                                    let _ = attachments.try_set(list);
+                                                }
+                                                stage_local_attachments(
+                                                    ws,
+                                                    &picked,
+                                                    attachments,
+                                                    attachment_notice,
+                                                    strings,
+                                                );
+                                            }
                                         }
                                     });
                                 },
@@ -571,7 +616,11 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         )
     };
 
-    view().w_full().flex_col().child(card).child(runtime_pop)
+    view()
+        .w_full()
+        .flex_col()
+        .child(card)
+        .child(view().absolute().w_full().h(px(0.)).child(runtime_pop))
 }
 
 #[cfg(test)]

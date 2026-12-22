@@ -120,6 +120,7 @@ async fn check(restart: bool, workbench: bool) {
         "models":[{"id":"fixture-native","groupId":"openai","model":"mock-gpt","isDefault":true,"enabled":true}],
     }).to_string()).unwrap();
     let binary = home.join("fixture-matter-acp");
+    peer_runtime::harness::pin_control_test_harness();
     fs::write(&binary, include_bytes!("../fixtures/matter-handoff-acp.py")).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let (endpoint, observed, stop) = dossier_model(respond).await;

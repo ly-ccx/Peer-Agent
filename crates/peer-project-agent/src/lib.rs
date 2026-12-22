@@ -81,12 +81,14 @@ pub use acceptance::{
     is_handoff_conflict, verdict_ref_for,
 };
 pub use attachments::{
-    INLINE_IMAGE_THRESHOLD_BYTES, INPUT_ATTACHMENT_LIMIT, MAX_IMAGE_ATTACHMENT_BYTES,
-    MAX_TEXT_ATTACHMENT_BYTES, attachments_from_messages, attachments_from_messages_persisted,
-    load_local_image_attachment, materialize_image_attachments,
-    materialize_image_attachments_in_workspace, normalize_input_attachments, normalize_user_upload,
-    persist_input_attachments, project_user_message_for_model,
-    project_user_message_for_model_in_workspace, resolve_workspace_image_data_url,
+    INLINE_IMAGE_THRESHOLD_BYTES, INPUT_ATTACHMENT_LIMIT, MAX_FILE_ATTACHMENT_BYTES,
+    MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, attachments_from_messages,
+    attachments_from_messages_persisted, load_local_image_attachment,
+    materialize_image_attachments, materialize_image_attachments_in_workspace,
+    normalize_input_attachments, normalize_user_upload, persist_input_attachments,
+    project_user_message_for_model, project_user_message_for_model_in_workspace,
+    resolve_workspace_file_attachment_path, resolve_workspace_image_data_url,
+    sanitize_attachment_filename,
 };
 pub use cards::{
     CardResolution, ConfirmCardInput, TaskQuestionDraft, append_card_resolution,

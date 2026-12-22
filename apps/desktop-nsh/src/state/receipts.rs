@@ -98,6 +98,34 @@ pub(super) fn reconcile_terminal(c: &mut ConversationThreadState, p: Option<&Pro
     });
 }
 
+pub(super) fn bot_binding<'a>(
+    bots: &'a [crate::rpc::BotListItem],
+    ws: &str,
+) -> Option<&'a crate::rpc::RuntimeBinding> {
+    let bot = bots.iter().find(|b| b.workspace_id == ws)?;
+    bot.active_runtime_binding
+        .as_ref()
+        .or(bot.profile.runtime_binding.as_ref())
+}
+pub(super) fn brand(
+    catalog: &crate::rpc::RuntimeCatalogState,
+    binding: Option<&crate::rpc::RuntimeBinding>,
+) -> (Option<String>, Option<String>) {
+    let kind = binding
+        .map(|b| b.kind.clone())
+        .unwrap_or_else(|| "peer".into());
+    let manifest = binding.and_then(|b| {
+        b.acp_product_id.clone().or_else(|| {
+            let instance = b.instance_id.as_deref()?;
+            catalog
+                .engines
+                .iter()
+                .find(|e| e.instance_id.as_deref() == Some(instance) || e.id == instance)
+                .and_then(|e| e.acp_product_id.clone())
+        })
+    });
+    (Some(kind), manifest)
+}
 pub(super) fn present(s: &mut RuntimeSnapshot) {
     for (ws, p) in &s.projections {
         let Some(c) = s.conversations.get_mut(ws) else {
@@ -143,15 +171,14 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
             let Some(id) = a["inputId"].as_str() else {
                 continue;
             };
-            let Some(row) = c
-                .messages
-                .iter_mut()
-                .find(|m| m.role == ConversationRole::User && m.input_id.as_deref() == Some(id))
-            else {
+            let Some(row) = c.messages.iter_mut().find(|m| {
+                m.role == ConversationRole::User
+                    && (m.input_id.as_deref() == Some(id) || m.id == id)
+            }) else {
                 if !committed.contains(id)
                     && matches!(a["state"].as_str(), Some("preparing" | "running"))
                 {
-                    pending = Some((id.to_owned(), id.to_owned()));
+                    pending = Some((id.to_owned(), id.to_owned(), a));
                 } else if committed.contains(id)
                     || matches!(
                         a["state"].as_str(),
@@ -178,7 +205,7 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
                     Replied | Stopped | Uncertain | NeedsRecovery
                 )
             {
-                pending = Some((id.to_owned(), row.id.clone()));
+                pending = Some((id.to_owned(), row.id.clone(), a));
             }
             if replied {
                 row.delivery_state = Replied;
@@ -191,17 +218,19 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
             }
             if !matches!(
                 row.delivery_state,
-                Sending | Received | Queued | WaitingForTurn | Responding
+                Sending | Received | Queued | WaitingForTurn | Responding | NeedsRecovery | Blocked
             ) {
                 continue;
             }
             row.delivery_state = match a["state"].as_str() {
                 Some("queued") => Queued,
                 Some("preparing" | "running") => Responding,
-                Some("effect_unknown") => Uncertain,
+                Some("effect_unknown" | "unknown_effect") => Uncertain,
                 Some("cancelled") => Stopped,
                 Some("answered" | "completed") => Replied,
-                Some("failed") => {
+                Some("failed" | "needs_recovery" | "paused" | "parked" | "suspended") => {
+                    row.cards
+                        .retain(|c| !matches!(c, ConversationCard::Failure(_)));
                     let diag = &a["failure"];
                     let zh = s.locale.starts_with("zh");
                     let code = diag["causeCode"].as_str().unwrap_or("UNKNOWN");
@@ -216,10 +245,20 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
                     row.cards
                         .push(ConversationCard::Failure(crate::rpc::FailureCardModel {
                             friendly_message: message.into(),
-                            stage_label: diag["failureStage"].as_str().unwrap_or_default().into(),
+                            stage_label: if matches!(
+                                a["state"].as_str(),
+                                Some("paused" | "suspended" | "parked")
+                            ) {
+                                "paused"
+                            } else {
+                                diag["failureStage"].as_str().unwrap_or_default()
+                            }
+                            .into(),
                             cause_code: code.into(),
                             diagnostic_id: diag["diagnosticId"].as_str().unwrap_or_default().into(),
-                            retryable: a["retryable"] == true && retry(p, a).is_some(),
+                            retryable: a["state"] == "failed"
+                                && a["retryable"] == true
+                                && retry(p, a).is_some(),
                             ..Default::default()
                         }));
                     NeedsRecovery
@@ -252,17 +291,63 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
         {
             c.live_turn = None;
         }
-        if let Some((input, row)) = pending
+        if let Some((input, row, attempt)) = pending
             && !c.messages.iter().any(|m| m.streaming)
             && !c.live_turn.as_ref().is_some_and(|t| !t.finished)
         {
+            let reported = crate::rpc::conversation::reported_runtime(attempt);
+            let (runtime_kind, runtime_manifest_id) = brand(
+                &s.runtime_catalog,
+                reported
+                    .as_ref()
+                    .or(c.active_runtime.as_ref())
+                    .or_else(|| bot_binding(&s.bots, ws)),
+            );
             c.messages.push(crate::rpc::ConversationMessage {
+                runtime_kind,
+                runtime_manifest_id,
                 id: format!("processing:{input}"),
                 role: ConversationRole::Assistant,
                 streaming: true,
                 reply_to: vec![row],
                 ..Default::default()
             });
+        }
+    }
+    // Also cover local submission failures, before a projection exists.
+    for c in s.conversations.values_mut() {
+        let covered: std::collections::HashSet<_> = c
+            .messages
+            .iter()
+            .filter(|m| {
+                m.role == ConversationRole::Assistant
+                    && m.cards
+                        .iter()
+                        .any(|card| matches!(card, ConversationCard::Failure(_)))
+            })
+            .flat_map(|m| m.reply_to.iter().cloned())
+            .collect();
+        for row in c
+            .messages
+            .iter_mut()
+            .filter(|m| m.role == ConversationRole::User)
+        {
+            let needs = row.delivery_state == DeliveryReceiptState::NeedsRecovery
+                && !covered.contains(&row.id)
+                && row.input_id.as_ref().is_none_or(|id| !covered.contains(id));
+            let mut kept = false;
+            row.cards.retain(|c| {
+                !matches!(c, ConversationCard::Failure(_))
+                    || (needs && !std::mem::replace(&mut kept, true))
+            });
+            if needs && !kept {
+                row.cards
+                    .push(ConversationCard::Failure(crate::rpc::FailureCardModel {
+                        cause_code: "UNKNOWN".into(),
+                        retryable: false,
+                        ..Default::default()
+                    }));
+            }
         }
     }
 }
@@ -332,5 +417,38 @@ mod tests {
         assert!(
             matches!(rows[2].cards.as_slice(),[ConversationCard::Failure(f)] if f.retryable && f.friendly_message=="缺少凭据")
         );
+    }
+}
+
+#[test]
+fn processing_uses_the_reported_engine_across_partial_frames() {
+    use crate::ui::icons::{PEER_EXECUTOR_SVG, resolve_runtime_brand_id, runtime_brand_svg};
+    for (kind, manifest, expected) in [
+        ("peer", None, "peer"),
+        ("acp", Some("antigravity_acp"), "antigravity-acp"),
+        ("codex", None, "codex-acp"),
+        ("claude_code", None, "claude-acp"),
+    ] {
+        let mut s = RuntimeSnapshot::default();
+        let c = s.conversations.entry("w".to_owned()).or_default();
+        c.active_runtime = Some(crate::rpc::RuntimeBinding {
+            kind: "pi".into(),
+            ..Default::default()
+        });
+        let activity = |rev, runtime| {
+            BotActivityNotification::from_params(&json!({"workspaceId":"w","turnId":"t","phase":"thinking","revision":rev,"runtime":runtime})).unwrap()
+        };
+        merge_bot_activity(
+            &mut s,
+            activity(1, json!({"kind":kind,"acpProductId":manifest})),
+        );
+        merge_bot_activity(&mut s, activity(2, Value::Null));
+        let row = &s.conversations["w"].messages[0];
+        let engine = row.runtime_kind.as_deref().unwrap();
+        let brand = resolve_runtime_brand_id(row.runtime_manifest_id.as_deref().or(Some(engine)))
+            .unwrap_or(engine);
+        assert_eq!(brand, expected);
+        let svg = runtime_brand_svg(brand).unwrap();
+        assert_eq!(svg == PEER_EXECUTOR_SVG, expected == "peer");
     }
 }

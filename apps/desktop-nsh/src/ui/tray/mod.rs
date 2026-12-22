@@ -229,7 +229,8 @@ pub fn project_tray_snapshot(snap: &RuntimeSnapshot) -> TraySnapshot {
     let automation_paused = !snap.automations.routines.is_empty() && automation_active_count == 0;
     let zh = !snap.locale.to_ascii_lowercase().starts_with("en");
     let updater_downloading = snap.updater_state.phase.is_downloading();
-    let updater_ready = snap.updater_state.phase.is_ready_to_restart();
+    let updater_ready =
+        crate::updater::restart_supported() && snap.updater_state.phase.is_ready_to_restart();
     let updater_status_label = if updater_downloading {
         Some(format!(
             "{} · {}",

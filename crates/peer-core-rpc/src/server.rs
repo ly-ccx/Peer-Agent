@@ -477,6 +477,9 @@ impl PeerHub {
                 .map(|slot| (slot.writer.clone(), Arc::clone(&slot.pending)))
         };
 
+        if method == "host.runtime.openLoginTerminal" {
+            return pick_slot(preferred_client_id?);
+        }
         if method.starts_with("host.browser.") {
             let id = preferred_client_id?;
             guard.get(&id)?.desktop_browser.as_ref()?;
@@ -635,6 +638,27 @@ impl RpcPeer {
             shutdown,
             reverse_timeout,
         }
+    }
+
+    pub(crate) async fn notify_caller(&self, method: &str, params: Value) -> io::Result<()> {
+        let writer = self
+            .client_id
+            .and_then(|id| {
+                self.hub
+                    .clients
+                    .lock()
+                    .ok()?
+                    .get(&id)
+                    .filter(|slot| slot.initialized)
+                    .map(|slot| slot.writer.clone())
+            })
+            .ok_or(io::ErrorKind::NotConnected)?;
+        tokio::time::timeout(
+            MULTI_CLIENT_NOTIFY_TIMEOUT,
+            writer.send_value(&json!({"jsonrpc":"2.0","method":method,"params":params})),
+        )
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> io::Result<()> {
@@ -2294,6 +2318,13 @@ impl ServerContext {
                 crate::settings_rpc::handle_runtime_projection_get(self, params),
             ),
             "runtime.manifests.list" => ready_rpc(crate::runtime_rpc::manifests(params)),
+            "runtime.loginPlan" | "runtime.openLoginTerminal" => {
+                Box::pin(crate::runtime_rpc::open_login_terminal(
+                    method == "runtime.loginPlan",
+                    self,
+                    params,
+                ))
+            }
             "runtime.install" => Box::pin(crate::runtime_rpc::install(self, params)),
             "runtime.list" => ready_rpc(crate::runtime_rpc::list(params)),
             "runtime.probe" => Box::pin(crate::runtime_rpc::probe(self, params)),
@@ -2901,11 +2932,12 @@ where
 
 fn format_reply(id: Value, result: Result<Value, RpcError>) -> Value {
     match result {
-        Ok(value) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": value,
-        }),
+        Ok(value) => {
+            // Move a potentially large window into the envelope without a serde round trip.
+            let mut reply = json!({"jsonrpc":"2.0","id":id});
+            reply["result"] = value;
+            reply
+        }
         Err(err) => err.to_response(id),
     }
 }

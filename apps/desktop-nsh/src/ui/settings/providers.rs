@@ -14,7 +14,7 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    element::{View, WebNavigation, scroll, web_view},
+    element::{View, scroll},
     geometry::px,
     prelude::*,
 };
@@ -26,15 +26,12 @@ use crate::{
     },
     state::RuntimeBridge,
     ui::{
-        airspace::{
-            OVERLAY_BILLING_CALIBRATION, OVERLAY_SETTINGS_CENTER, OverlayAirspaceCoordinator,
-        },
+        airspace::OverlayAirspaceCoordinator,
         controls::{
             OverflowMenuAction, neutral_badge, primary_button, raised_section_card, recessed_input,
-            secondary_button, segmented_control, settings_row, settings_section_card,
-            stat_summary_cell, status_dot,
+            secondary_button, settings_row, settings_section_card, stat_summary_cell, status_dot,
         },
-        icons::{PeerIconName, llm_provider_brand_icon, peer_icon},
+        icons::{PeerIconName, llm_provider_brand_icon},
         theme::{
             FONT_SIZE_BODY, FONT_SIZE_DISPLAY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE,
             FrostTheme, RADIUS_ROW, SETTINGS_MASTER_WIDTH, StatusTone,
@@ -148,7 +145,7 @@ pub fn providers_settings_view(
     oauth_session: Option<OAuthSessionState>,
     dirty: Signal<bool>,
     airspace: OverlayAirspaceCoordinator,
-    webview_available_override: Option<bool>,
+    _webview_available_override: Option<bool>,
     callbacks: ProvidersCallbacks,
 ) -> View {
     use super::session::ChannelDraft;
@@ -159,8 +156,6 @@ pub fn providers_settings_view(
         editing_key,
         new_model_draft,
         budget_draft,
-        budget_currency_idx,
-        calibration_consent,
         adding,
     } = use_context::<ChannelDraft>().unwrap_or_else(ChannelDraft::new);
     if adding.get_untracked().is_none()
@@ -174,7 +169,6 @@ pub fn providers_settings_view(
         editing_url.set(p.base_url.clone());
         editing_key.set(String::new());
         budget_draft.set(p.monthly_budget_limit.clone().unwrap_or_default());
-        budget_currency_idx.set(usize::from(p.budget_currency.eq_ignore_ascii_case("CNY")));
     }
     let fields = use_context::<crate::ui::runtime_fields::RuntimeFields>();
     let feedback = computed(move || {
@@ -189,18 +183,11 @@ pub fn providers_settings_view(
         {
             selected_group_id.set(gid.to_owned());
             editing_key.set(String::new());
+            new_model_draft.set(String::new());
+            budget_draft.set(String::new());
             adding.set(None);
         }
     });
-    let embedded_capture = RuntimeBridge::global().is_embedded_capture();
-    let wv_avail = signal(webview_available_override.unwrap_or(false));
-    if webview_available_override.is_none() && !embedded_capture {
-        let _probe = spawn(async move {
-            let avail = web_view_available().await;
-            let _ = wv_avail.try_set(avail);
-        });
-    }
-
     let p = theme.get().palette();
     let providers_for_add = providers.clone();
 
@@ -237,8 +224,6 @@ pub fn providers_settings_view(
                 })
                 .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
                 .on_press(move || {
-                    calibration_consent.set(false);
-                    airspace.set_open(OVERLAY_BILLING_CALIBRATION, false);
                     adding.set(None);
                     selected_group_id.set(snap.group_id.clone());
                     editing_name.set(snap.name.clone());
@@ -246,9 +231,6 @@ pub fn providers_settings_view(
                     editing_key.set(String::new());
                     new_model_draft.set(String::new());
                     budget_draft.set(snap.monthly_budget_limit.clone().unwrap_or_default());
-                    budget_currency_idx.set(usize::from(
-                        snap.budget_currency.eq_ignore_ascii_case("CNY"),
-                    ));
                     dirty.set(false);
                 })
                 .label(prov_clone.name.clone())
@@ -360,15 +342,15 @@ pub fn providers_settings_view(
                             id: crate::ui::shell::next_op_id("prov-custom"),
                             group_id: format!("grp-custom-{idx}"),
                             name: if zh {
-                                format!("自定义兼容接口 #{idx}")
+                                format!("OpenAI 兼容接口 #{idx}")
                             } else {
-                                format!("Custom Provider #{idx}")
+                                format!("OpenAI-compatible #{idx}")
                             },
                             channel_id: "openai-compatible".to_owned(),
                             service_template_id: None,
                             protocol: "openai".to_owned(),
                             auth_method: "api_key".to_owned(),
-                            base_url: "https://api.openai.com/v1".to_owned(),
+                            base_url: String::new(),
                             api_key_configured: false,
                             api_key_masked: String::new(),
                             is_default: false,
@@ -427,7 +409,7 @@ pub fn providers_settings_view(
                 },
                 Some(
                     if zh {
-                        "点击左侧「新增渠道」接入 DeepSeek / 智谱 GLM / OpenCode / Google Gemini / OpenAI 等模型服务。"
+                        "点击左侧「新增渠道」接入 OpenAI 兼容接口。"
                     } else {
                         "Click Add on the left to connect a model provider."
                     }
@@ -563,14 +545,14 @@ pub fn providers_settings_view(
                             save_cb(next);
                         },
                     ))
-                    .child(crate::ui::native_menu::overflow(
+                    .when(draft.is_none(), |v|v.child(crate::ui::native_menu::overflow(
                         theme,
                         airspace,
                         prov.id.clone(),
                         if zh { "更多操作" } else { "More actions" },
                         32.,
                         overflow_items.into_iter().map(Into::into).collect(),
-                    )),
+                    ))),
             );
 
         // 3-column full-width summary grid (100% human-readable values)
@@ -614,7 +596,7 @@ pub fn providers_settings_view(
                     }
                 }
             })
-            .or_else(|| prov.last_calibration_note.clone());
+            ;
 
         let summary_grid = view()
             .w_full()
@@ -711,7 +693,7 @@ pub fn providers_settings_view(
             view().w(px(300.0)).child(recessed_input(
                 theme,
                 move || editing_url.get(),
-                "https://api.openai.com/v1",
+                "https://example.com/v1",
                 "provider-url",
                 move |v| {
                     editing_url.set(v.to_owned());
@@ -755,10 +737,7 @@ pub fn providers_settings_view(
 
         // Channel Models management card (with Set Default / Test / Delete / Add Model / Fetch)
         let add_model_cb = Rc::clone(&detail_cbs.on_add_model);
-        let fetch_models_cb = Rc::clone(&detail_cbs.on_fetch_models);
         let gid_for_add = prov.group_id.clone();
-        let pid_for_fetch = prov.id.clone();
-        let gid_for_fetch = prov.group_id.clone();
 
         let mut models_card = settings_section_card(
             theme,
@@ -831,8 +810,6 @@ pub fn providers_settings_view(
                         .w_full()
                         .px(px(12.0))
                         .py(px(10.0))
-                        .rounded(px(RADIUS_ROW))
-                        .bg(pal.paper_sunken)
                         .flex_row()
                         .items_center()
                         .justify_between()
@@ -953,25 +930,19 @@ pub fn providers_settings_view(
                     theme,
                     move || new_model_draft.get(),
                     if zh {
-                        "输入模型标识（如 deepseek-chat、glm-5、gpt-5.4）…"
+                        "输入渠道提供的模型标识…"
                     } else {
-                        "Enter model ID (e.g. deepseek-chat, gpt-5.4)…"
+                        "Enter a model ID…"
                     },
                     "add-channel-model",
                     move |v| new_model_draft.set(v.to_owned()),||{},move|value|enter(value),
                 )))
-                .child(secondary_button(
+                .when(draft.is_none(),|v|v.child(secondary_button(
                     theme,
                     if zh { "添加模型" } else { "Add model" },
                     Some(PeerIconName::Plus),
                     move ||add(&new_model_draft.get_untracked()),
-                ).test_id("channel-add-model"))
-                .child(secondary_button(
-                    theme,
-                    if zh { "拉取目录" } else { "Fetch models" },
-                    Some(PeerIconName::Download),
-                    move || fetch_models_cb(pid_for_fetch.clone(), gid_for_fetch.clone()),
-                )),
+                ).test_id("channel-add-model")))
         );
 
         // Conditional OAuth subscription panel — ONLY mounted when `prov.supports_oauth == true`!
@@ -1131,211 +1102,15 @@ pub fn providers_settings_view(
             None
         };
 
-        // Channel Budget & Isolated Billing Calibration card
+        // Core accepts USD limits for API-key groups only.
         let budget_gid = prov.group_id.clone();
         let budget_save_cb = Rc::clone(&detail_cbs.on_save_budget);
-        let cal_gid = prov.group_id.clone();
-        let cal_save_cb = Rc::clone(&detail_cbs.on_save_budget);
-        let portal_url = prov
-            .billing_portal_url
-            .clone()
-            .unwrap_or_else(|| "https://platform.openai.com/usage".to_owned());
-        // Suspending the billing WebView must not remount the native menu's anchor.
-        let calibration_surface = dynamic(move || {
-            let cal_save_cb = Rc::clone(&cal_save_cb);
-            let cal_gid = cal_gid.clone();
-            let other_overlay_open = airspace
-                .has_overlay_other_than(&[OVERLAY_SETTINGS_CENTER, OVERLAY_BILLING_CALIBRATION]);
-            let cal_state = resolve_billing_calibration_state(
-                calibration_consent.get(),
-                other_overlay_open,
-                wv_avail.get(),
-                embedded_capture,
-            );
-
-            match cal_state {
-                BillingCalibrationRenderState::ConsentRequired => view()
-                    .w_full()
-                    .p(px(12.0))
-                    .rounded(px(RADIUS_ROW))
-                    .bg(pal.paper_sunken)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        text(if zh {
-                            "隔离账单校准默认关闭。确认后按需开启独立无痕视图，仅将校准结果同步到本地账本。"
-                        } else {
-                            "Isolated billing calibration opens an ephemeral incognito view only after explicit consent."
-                        })
-                        .text_size(px(FONT_SIZE_META))
-                        .flex_1()
-                        .text_color(pal.graphite_soft),
-                    )
-                    .child(secondary_button(
-                        theme,
-                        if zh {
-                            "确认并启动校准视图"
-                        } else {
-                            "Confirm & open"
-                        },
-                        Some(PeerIconName::ShieldCheck),
-                        move || {
-                            calibration_consent.set(true);
-                            airspace.set_open(OVERLAY_BILLING_CALIBRATION, true);
-                        },
-                    )),
-                BillingCalibrationRenderState::AirspaceSuspended => view()
-                    .w_full()
-                    .p(px(12.0))
-                    .rounded(px(RADIUS_ROW))
-                    .bg(pal.paper_sunken)
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(peer_icon(PeerIconName::Monitor, 14.0, pal.graphite_soft))
-                    .child(
-                        text(if zh {
-                            "浮层展开中 · 隔离账单视图已自动挂起避免遮挡"
-                        } else {
-                            "Overlay active · isolated billing view paused"
-                        })
-                        .text_size(px(FONT_SIZE_META))
-                        .text_color(pal.graphite_soft),
-                    ),
-                BillingCalibrationRenderState::WebViewUnavailableFallback => view()
-                    .w_full()
-                    .p(px(12.0))
-                    .rounded(px(RADIUS_ROW))
-                    .bg(pal.paper_sunken)
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        text(if zh {
-                            "当前环境未检测到可用内嵌浏览器组件，已切换为手动预算校准录入并安全写回本地账本。"
-                        } else {
-                            "Embedded browser component unavailable; switched cleanly to manual budget calibration."
-                        })
-                        .text_size(px(FONT_SIZE_META))
-                        .text_color(pal.graphite_base),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(primary_button(
-                                theme,
-                                if zh {
-                                    "写回校准基线"
-                                } else {
-                                    "Commit calibration"
-                                },
-                                Some(PeerIconName::Check),
-                                move || {
-                                    let cur_code = if budget_currency_idx.get_untracked() == 1 {
-                                        "CNY".to_owned()
-                                    } else {
-                                        "USD".to_owned()
-                                    };
-                                    cal_save_cb(
-                                        cal_gid.clone(),
-                                        budget_draft.get_untracked(),
-                                        cur_code,
-                                        Some("已完成本地账单基线校准".to_owned()),
-                                    );
-                                    calibration_consent.set(false);
-                                    airspace.set_open(OVERLAY_BILLING_CALIBRATION, false);
-                                },
-                            ))
-                            .child(secondary_button(
-                                theme,
-                                if zh { "关闭隔离会话" } else { "Close session" },
-                                None,
-                                move || {
-                                    calibration_consent.set(false);
-                                    airspace.set_open(OVERLAY_BILLING_CALIBRATION, false);
-                                },
-                            )),
-                    ),
-                BillingCalibrationRenderState::LiveIsolatedWebView => view()
-                    .w_full()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        view()
-                            .w_full()
-                            .h(px(220.0))
-                            .rounded(px(RADIUS_ROW))
-                            .overflow_hidden()
-                            .child(
-                                web_view(portal_url.clone())
-                                    .incognito(true)
-                                    .on_load(|_: &WebNavigation| {})
-                                    .on_error(|_: &str| {})
-                                    .flex_1(),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(primary_button(
-                                theme,
-                                if zh {
-                                    "同步校准结果"
-                                } else {
-                                    "Sync calibration"
-                                },
-                                Some(PeerIconName::Check),
-                                move || {
-                                    let cur_code = if budget_currency_idx.get_untracked() == 1 {
-                                        "CNY".to_owned()
-                                    } else {
-                                        "USD".to_owned()
-                                    };
-                                    cal_save_cb(
-                                        cal_gid.clone(),
-                                        budget_draft.get_untracked(),
-                                        cur_code,
-                                        Some("隔离账单校准已同步".to_owned()),
-                                    );
-                                    calibration_consent.set(false);
-                                    airspace.set_open(OVERLAY_BILLING_CALIBRATION, false);
-                                },
-                            ))
-                            .child(secondary_button(
-                                theme,
-                                if zh { "关闭隔离视图" } else { "Close view" },
-                                None,
-                                move || {
-                                    calibration_consent.set(false);
-                                    airspace.set_open(OVERLAY_BILLING_CALIBRATION, false);
-                                },
-                            )),
-                    ),
-            }
-        });
-
+        let editable=prov.auth_method=="api_key" && (prov.monthly_budget_limit.is_none() || prov.budget_currency=="USD");
         let budget_card = settings_section_card(
             theme,
-            if zh {
-                "渠道预算与隔离账单校准"
-            } else {
-                "Channel Budget & Isolated Calibration"
-            },
-            Some(
-                if zh {
-                    "按渠道设置月度预算上限（USD / CNY），账单核对严格运行在按需隔离会话内。"
-                } else {
-                    "Configure monthly USD/CNY spend budgets with isolated billing calibration."
-                }
-                .to_owned(),
-            ),
+            if zh {"月度预算（USD）"}else{"Monthly budget (USD)"},None,
         )
-        .child(settings_row(
+        .when(editable,|v|v.child(settings_row(
             theme,
             if zh {
                 "月度预算上限"
@@ -1347,11 +1122,7 @@ pub fn providers_settings_view(
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(segmented_control(
-                    theme,
-                    budget_currency_idx,
-                    vec![(0usize, "USD".to_owned()), (1usize, "CNY".to_owned())],
-                ))
+                .child(text("USD").text_color(pal.graphite_soft))
                 .child(view().w(px(110.0)).child(recessed_input(
                     theme,
                     move || budget_draft.get(),
@@ -1364,21 +1135,23 @@ pub fn providers_settings_view(
                     if zh { "保存预算" } else { "Save budget" },
                     None,
                     move || {
-                        let cur_code = if budget_currency_idx.get_untracked() == 1 {
-                            "CNY".to_owned()
-                        } else {
-                            "USD".to_owned()
-                        };
                         budget_save_cb(
                             budget_gid.clone(),
                             budget_draft.get_untracked(),
-                            cur_code,
+                            "USD".into(),
                             None,
                         );
                     },
                 )),
-        ))
-        .child(calibration_surface);
+        )))
+        .when(!editable,|v|v.child(text(match (zh,prov.auth_method=="api_key"){
+         (true,true)=>"原预算币种并非美元，已保留原值。",(true,false)=>"当前订阅不支持设置本机预算。",
+         (false,true)=>"The existing non-USD limit was preserved.",(false,false)=>"This subscription does not support local budgets."
+        }).text_color(pal.graphite_soft)))
+        .when_some(prov.billing_portal_url.clone().filter(|url|url.starts_with("https://")),|v,url|{
+            let open=crate::ui::action_feedback::link(RuntimeBridge::global());
+            v.child(secondary_button(theme,if zh{"账单链接"}else{"Billing link"},None,move || open(url.clone())))
+        });
 
         view()
             .w_full()
@@ -1389,7 +1162,7 @@ pub fn providers_settings_view(
             .child(form_card)
             .child(models_card)
             .when_some(oauth_section, |col, card| col.child(card))
-            .child(budget_card)
+            .when(draft.is_none(), |v|v.child(budget_card))
     }));
 
     view()

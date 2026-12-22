@@ -49,7 +49,7 @@ pub fn remote_settings_view(
         return settings_section_card(
             theme,
             if zh {
-                "远程访问暂不可用"
+                "本地远程服务未就绪"
             } else {
                 "Remote access unavailable"
             },
@@ -75,17 +75,26 @@ pub fn remote_settings_view(
     }
     let enabled_sig = signal(remote.enabled);
     let lan_sig = signal(remote.lan_discovery_enabled);
-    let relay_sig = signal(remote.relay_enabled);
+    let relay_sig = use_context::<super::session::OtherDraft>()
+        .map(|d| d.relay_enabled)
+        .unwrap_or_else(|| signal(remote.relay_enabled));
     let relay_url_sig = use_context::<super::session::OtherDraft>()
         .map(|d| d.relay)
         .unwrap_or_else(|| signal(remote.relay_url.clone()));
+    if dirty.get_untracked()
+        && remote.relay_enabled == relay_sig.get_untracked()
+        && (!remote.relay_enabled || remote.relay_url == relay_url_sig.get_untracked().trim())
+    {
+        dirty.set(false);
+    }
     if !dirty.get_untracked() {
+        relay_sig.set(remote.relay_enabled);
         relay_url_sig.set(remote.relay_url.clone());
     }
 
     let cfg_toggle_cb = Rc::clone(&callbacks.on_update_config);
     let cfg_lan_cb = Rc::clone(&callbacks.on_update_config);
-    let cfg_relay_cb = Rc::clone(&callbacks.on_update_config);
+
     let cfg_save_url_cb = Rc::clone(&callbacks.on_update_config);
     let pair_cb = Rc::clone(&callbacks.on_create_pairing);
 
@@ -109,6 +118,23 @@ pub fn remote_settings_view(
         );
 
         if let Some(ref pair) = remote.active_pairing {
+            if remote.expires.is_some()
+                && let Some(dispatch) = use_context::<crate::ui::shell_wave4::SettingsDispatch>()
+            {
+                let id = pair.pairing_id.clone();
+                let mounted = Rc::new(std::cell::Cell::new(true));
+                let stop = mounted.clone();
+                cleanup(move || stop.set(false));
+                spawn(async move {
+                    while mounted.get() {
+                        nsh_core::element::timer(std::time::Duration::from_millis(1200)).await;
+                        if !mounted.get() {
+                            break;
+                        }
+                        (dispatch.0)(crate::state::AppCommand::PairingRefresh(id.clone(), None));
+                    }
+                });
+            }
             let qr_block = match QrMatrix::encode(&pair.uri) {
                 Ok(mat) => qr_code_view(theme, &mat, ((mat.size + 8) as f32 * 2. + 16.).max(168.)),
                 Err(_) => view()
@@ -191,6 +217,29 @@ pub fn remote_settings_view(
                             )),
                     ),
             );
+            if let Some(cid) = remote.confirmation.clone()
+                && !pair.fingerprint_6digit.is_empty()
+                && let Some(dispatch) = use_context::<crate::ui::shell_wave4::SettingsDispatch>()
+            {
+                let id = pair.pairing_id.clone();
+                let fp = pair.fingerprint_6digit.clone();
+                let sent = signal(false);
+                let decide = move |approve| {
+                    let (id, cid, fp, send) =
+                        (id.clone(), cid.clone(), fp.clone(), dispatch.0.clone());
+                    move || {
+                        if !sent.get_untracked() {
+                            sent.set(true);
+                            send(crate::state::AppCommand::PairingRefresh(
+                                id.clone(),
+                                Some((cid.clone(), fp.clone(), approve)),
+                            ));
+                        }
+                    }
+                };
+                card=card.child(text(if zh{"请核对手机与本机的指纹。设备名称将在配对完成后显示。"}else{"Check that the phone and host fingerprints match. The device name appears after pairing."}).text_size(px(FONT_SIZE_META)).text_color(p.graphite_base))
+                    .child(view().flex_row().gap(px(8.)).child(primary_button(theme,if zh{"确认配对"}else{"Confirm pairing"},None,decide(true))).child(secondary_button(theme,if zh{"拒绝"}else{"Reject"},None,decide(false))));
+            }
         } else {
             card = card.child(settings_row(
                 theme,
@@ -346,7 +395,7 @@ pub fn remote_settings_view(
                     } else {
                         if zh{"已连接"}else{"Connected"}.to_owned()
                     },
-                    None,
+                    Some(if zh{format!("中继就绪 {} · 待清理 {}",remote.routes_ready,remote.cleanup_pending)}else{format!("Relay ready {} · cleanup pending {}",remote.routes_ready,remote.cleanup_pending)}),
                 ))
                 .child(stat_summary_cell(
                     theme,
@@ -449,12 +498,8 @@ pub fn remote_settings_view(
                     relay_sig,
                     if zh { "启用" } else { "Enable" },
                     Rc::new(move |next_relay| {
-                        cfg_relay_cb(
-                            enabled_sig.get_untracked(),
-                            lan_sig.get_untracked(),
-                            next_relay,
-                            relay_url_sig.get_untracked(),
-                        );
+                        relay_sig.set(next_relay);
+                        dirty.set(true);
                     }),
                 ),
             ))
@@ -481,7 +526,6 @@ pub fn remote_settings_view(
                         if zh { "保存中继" } else { "Save relay" },
                         Some(PeerIconName::Wifi),
                         move || {
-                            dirty.set(false);
                             cfg_save_url_cb(
                                 enabled_sig.get_untracked(),
                                 lan_sig.get_untracked(),

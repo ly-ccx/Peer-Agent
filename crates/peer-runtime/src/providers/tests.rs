@@ -524,3 +524,180 @@ fn managed_mount_confines_state_and_rejects_alias_writes_and_links() {
         );
     }
 }
+
+#[test]
+fn mounted_attachment_files_root_is_strictly_read_only_and_isolated() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join(".peer-agent");
+    let work = dir.path().join("workspace");
+    let digest = "a".repeat(64);
+    let att_root = home.join("project-runtime/ws-bot/attachment-files");
+    let digest_dir = att_root.join(&digest);
+    let other_ws_dir = home
+        .join("project-runtime/ws-other/attachment-files")
+        .join(&digest);
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&digest_dir).unwrap();
+    std::fs::create_dir_all(&other_ws_dir).unwrap();
+
+    let video_path = digest_dir.join("wzths.mp4");
+    let other_video = other_ws_dir.join("other.mp4");
+    let approvals_path = home.join("project-runtime/ws-bot/approvals.jsonl");
+    std::fs::write(&video_path, b"mp4-content").unwrap();
+    std::fs::write(&other_video, b"other-content").unwrap();
+    std::fs::write(&approvals_path, b"{}\n").unwrap();
+
+    let canonical_att_root = canonical_attachment_files_root(&home, "ws-bot").unwrap();
+    let canonical_video = std::fs::canonicalize(&video_path).unwrap();
+
+    let mut registry = ProviderRegistry::default();
+    registry.mount_attachment_reads(canonical_att_root.clone());
+    let projection = registry.project().unwrap();
+
+    // Read and list inside this workspace's attachment-files are permitted.
+    assert!(
+        registry
+            .prepare(
+                &projection,
+                "read_file",
+                json!({"path": canonical_video}),
+                &work,
+                &home
+            )
+            .is_ok()
+    );
+    assert!(
+        registry
+            .prepare(
+                &projection,
+                "list_files",
+                json!({"path": canonical_att_root}),
+                &work,
+                &home
+            )
+            .is_ok()
+    );
+    // Non-mutating shell inspection of this workspace's staged file is permitted.
+    for ok_cmd in [
+        format!("ffprobe '{}'", canonical_video.display()),
+        format!(
+            "mkdir -p frames && ffmpeg -i '{}' frames/out_%03d.png",
+            canonical_video.display()
+        ),
+        format!(
+            "python3 -c \"import cv2; cap = cv2.VideoCapture('{}'); print(cap.isOpened())\"",
+            canonical_video.display()
+        ),
+        format!("cp '{}' ./local_copy.mp4", canonical_video.display()),
+    ] {
+        assert!(
+            registry
+                .prepare(
+                    &projection,
+                    "bash",
+                    json!({"command": ok_cmd}),
+                    &work,
+                    &home
+                )
+                .is_ok(),
+            "read-only attachment shell command must be permitted: {ok_cmd}"
+        );
+    }
+
+    // Writes/edits to attachment-files are strictly denied.
+    assert_eq!(
+        registry
+            .prepare(
+                &projection,
+                "write_file",
+                json!({"path": canonical_video, "content": "overwrite"}),
+                &work,
+                &home
+            )
+            .err()
+            .map(|e| e.0),
+        Some("protected_tool_target_denied")
+    );
+    assert_eq!(
+        registry
+            .prepare(
+                &projection,
+                "edit_file",
+                json!({"path": canonical_video, "old_string": "mp4", "new_string": "bad"}),
+                &work,
+                &home
+            )
+            .err()
+            .map(|e| e.0),
+        Some("protected_tool_target_denied")
+    );
+
+    // Mutating shell commands and traversal out of attachment-files are denied.
+    for bad_cmd in [
+        format!("rm '{}'", canonical_video.display()),
+        format!("echo bad > '{}'", canonical_video.display()),
+        format!("bash -c \"rm '{}'\"", canonical_video.display()),
+        format!("echo $(rm '{}')", canonical_video.display()),
+        format!("echo `rm '{}'`", canonical_video.display()),
+        format!("xargs rm '{}'", canonical_video.display()),
+        format!(
+            "cat '{}/../../../credentials.vault.json'",
+            canonical_att_root.display()
+        ),
+        format!("cat '{}'", other_video.display()),
+    ] {
+        assert_eq!(
+            registry
+                .prepare(
+                    &projection,
+                    "bash",
+                    json!({"command": bad_cmd}),
+                    &work,
+                    &home
+                )
+                .err()
+                .map(|e| e.0),
+            Some("protected_command_denied"),
+            "mutating/escaped shell command must be denied: {bad_cmd}"
+        );
+    }
+
+    // Other workspace's attachment-files and sibling runtime state remain denied.
+    for forbidden in [other_video, approvals_path] {
+        assert_eq!(
+            registry
+                .prepare(
+                    &projection,
+                    "read_file",
+                    json!({"path": forbidden}),
+                    &work,
+                    &home
+                )
+                .err()
+                .map(|e| e.0),
+            Some("protected_tool_target_denied")
+        );
+    }
+
+    // Symlink inside attachment-files pointing outside must be denied.
+    #[cfg(unix)]
+    {
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+        let link = digest_dir.join("escape.mp4");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert_eq!(
+            registry
+                .prepare(
+                    &projection,
+                    "read_file",
+                    json!({"path": link}),
+                    &work,
+                    &home
+                )
+                .err()
+                .map(|e| e.0),
+            Some("protected_tool_target_denied")
+        );
+    }
+}

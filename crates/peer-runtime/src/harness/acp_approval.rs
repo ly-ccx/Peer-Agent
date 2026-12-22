@@ -11,7 +11,7 @@ use crate::{
     harness::{
         AcpPermissions, RuntimePermissionDecision, RuntimePermissionTranslator, RuntimeToolAccess,
         codex_approval::{ACP_ACCESS_ALIAS, ACP_FILE_ALIAS, CodexApprovalBridge, command_cwd},
-        permissions::{command_accesses_protected_resource, protected_runtime_path},
+        permissions::protected_runtime_path,
         runtime_file_target,
     },
     model::ModelToolCall,
@@ -27,6 +27,7 @@ use std::{
 pub struct AcpApprovalBridge {
     core: CodexApprovalBridge,
     worker: bool,
+    attachment_root: Option<PathBuf>,
 }
 
 impl Default for AcpApprovalBridge {
@@ -34,16 +35,37 @@ impl Default for AcpApprovalBridge {
         Self {
             core: CodexApprovalBridge::for_acp(),
             worker: false,
+            attachment_root: None,
         }
     }
 }
 
 impl AcpApprovalBridge {
+    pub fn for_workspace(home: &Path, workspace_id: &str) -> Self {
+        let attachment_root = crate::providers::canonical_attachment_files_root(home, workspace_id);
+        let mut core = CodexApprovalBridge::for_acp();
+        if let Some(root) = attachment_root.as_deref() {
+            core.mount_attachment_reads(root);
+        }
+        Self {
+            core,
+            worker: false,
+            attachment_root,
+        }
+    }
+
     pub(in crate::harness) fn worker() -> Self {
         Self {
             core: CodexApprovalBridge::for_acp_worker(),
             worker: true,
+            attachment_root: None,
         }
+    }
+
+    fn effective_attachment_root(&self) -> Option<PathBuf> {
+        self.attachment_root
+            .clone()
+            .or_else(|| self.core.attachment_root())
     }
 
     pub fn capabilities() -> [String; 1] {
@@ -80,12 +102,14 @@ impl AcpApprovalBridge {
         cancel: &CancellationToken,
         observe: &mut (dyn FnMut(AcpEvent) + Send),
     ) -> Result<(), &'static str> {
+        let attachment_root = self.effective_attachment_root();
         let (id, item, alias) = match admit_acp_tool_scoped(
             &driver.cwd,
             &request,
             permissions,
             driver.control_schema_dir(),
             self.worker,
+            attachment_root.as_deref(),
         ) {
             AcpAdmission::Deny(denial) => {
                 driver.resolve_permission(false, false).await?;
@@ -146,7 +170,14 @@ impl AcpApprovalBridge {
                         || cancel.is_cancelled()
                         || projection.check().is_err()
                         || matches!(
-                            admit_acp_tool_scoped(&driver.cwd, &request, permissions, driver.control_schema_dir(), self.worker),
+                            admit_acp_tool_scoped(
+                                &driver.cwd,
+                                &request,
+                                permissions,
+                                driver.control_schema_dir(),
+                                self.worker,
+                                self.effective_attachment_root().as_deref(),
+                            ),
                             AcpAdmission::Deny(_)
                         )
                     {
@@ -289,7 +320,7 @@ fn admit_acp_tool(
     request: &AcpPermission,
     permissions: AcpPermissions,
 ) -> AcpAdmission {
-    admit_acp_tool_scoped(workspace, request, permissions, None, false)
+    admit_acp_tool_scoped(workspace, request, permissions, None, false, None)
 }
 
 fn admit_acp_tool_scoped(
@@ -298,6 +329,7 @@ fn admit_acp_tool_scoped(
     permissions: AcpPermissions,
     schema_dir: Option<&ControlSchemaDirectory>,
     worker: bool,
+    attachment_root: Option<&Path>,
 ) -> AcpAdmission {
     let tool = &request.tool;
     let (class, mcp_read) = classify(tool);
@@ -317,8 +349,10 @@ fn admit_acp_tool_scoped(
     if let Some(command) = tool["rawInput"]["command"]
         .as_str()
         .or(tool["rawInput"]["cmd"].as_str())
-        && (command_accesses_protected_resource(command)
-            || command.to_ascii_lowercase().contains(".gemini"))
+        && (crate::providers::tool_security::command_accesses_protected_with_attachments(
+            command,
+            attachment_root,
+        ) || command.to_ascii_lowercase().contains(".gemini"))
     {
         return deny("protected_command_denied");
     }
@@ -331,20 +365,31 @@ fn admit_acp_tool_scoped(
     {
         return AcpAdmission::Allow;
     }
-    if let Some(control_tool) = classify_peer_control_tool(tool) {
-        if control_tool.is_read_only() {
+    let raw = &tool["rawInput"];
+    let claims_control = matches!(tool["kind"].as_str(), Some("mcp" | "other") | None)
+        && [&raw["serverName"], &raw["toolName"], &tool["title"]]
+            .iter()
+            .any(|v| {
+                v.as_str()
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("peer_control"))
+            });
+    if claims_control {
+        let Some(control_tool) = classify_peer_control_tool(tool) else {
+            return deny_by_mode();
+        };
+        let structured = raw["serverName"] == crate::harness::launch_resources::acp_control_name()
+            && raw["toolName"] == control_tool.wire_name()
+            && NON_MCP_RAW_INPUT_KEYS.iter().all(|k| raw.get(k).is_none());
+        if structured
+            && control_tool.thin_read()
+            && crate::harness::launch_resources::allows_control_tool(&format!(
+                "mcp__peer_control__{}",
+                control_tool.wire_name()
+            ))
+        {
             return AcpAdmission::Allow;
         }
-        return match permissions.translator() {
-            RuntimePermissionTranslator::ReadOnly => deny_by_mode(),
-            // Peer Control write/dispatch tools are enforced and approved once
-            // inside Peer Core's DirectTurnToolExecutor (avoiding double prompts
-            // while keeping Ask / AutoWorkspace / FullAccess identical across
-            // ACP, Codex, and Claude Code).
-            RuntimePermissionTranslator::Ask
-            | RuntimePermissionTranslator::AutoWorkspace
-            | RuntimePermissionTranslator::FullAccess => AcpAdmission::Allow,
-        };
+        return deny_by_mode();
     }
     let managed_bot_sandbox = workspace
         .canonicalize()
@@ -362,8 +407,13 @@ fn admit_acp_tool_scoped(
     let allow_external_parent_read = matches!(class, AcpClass::Read | AcpClass::Search)
         && permissions.translator() == RuntimePermissionTranslator::FullAccess
         && !managed_bot_sandbox;
-    let in_workspace = match inspect_locations(workspace, tool, &class, allow_external_parent_read)
-    {
+    let in_workspace = match inspect_locations(
+        workspace,
+        tool,
+        &class,
+        allow_external_parent_read,
+        attachment_root,
+    ) {
         LocationScope::Blocked => {
             let managed_write = matches!(class, AcpClass::Edit | AcpClass::Delete | AcpClass::Move)
                 && tool["locations"]
@@ -479,7 +529,7 @@ fn permission_denial(
         "protected_payload_denied" => CredentialPayload,
         "protected_command_denied" => CommandPolicy,
         _ if denied_target_summary.is_some() => WorkspaceFile,
-        _ if inspect_locations(workspace, tool, class, false)
+        _ if inspect_locations(workspace, tool, class, false, None)
             == LocationScope::OutsideWorkspace =>
         {
             OutsideWorkspace
@@ -996,6 +1046,7 @@ fn inspect_locations(
     tool: &Value,
     class: &AcpClass,
     allow_external_parent_read: bool,
+    attachment_root: Option<&Path>,
 ) -> LocationScope {
     let target_kind = matches!(
         class,
@@ -1014,6 +1065,7 @@ fn inspect_locations(
             path,
             class,
             allow_external_parent_read,
+            attachment_root,
         ) {
             LocationScope::Blocked => return LocationScope::Blocked,
             LocationScope::OutsideWorkspace => outside = true,
@@ -1032,12 +1084,29 @@ fn inspect_location(
     raw_str: &str,
     class: &AcpClass,
     allow_external_parent_read: bool,
+    attachment_root: Option<&Path>,
 ) -> LocationScope {
     if raw_str.is_empty() || raw_str.contains(['\r', '\n', '\0']) {
         return LocationScope::Blocked;
     }
     let raw = Path::new(raw_str);
     let has_parent_dir = raw.components().any(|c| matches!(c, Component::ParentDir));
+    if !has_parent_dir
+        && let Some(att_root) = attachment_root
+        && raw.is_absolute()
+    {
+        if matches!(class, AcpClass::Read | AcpClass::Search)
+            && crate::providers::mounted_attachment_read(att_root, raw, true).is_some()
+        {
+            return LocationScope::InWorkspace;
+        }
+        if matches!(class, AcpClass::Edit | AcpClass::Delete | AcpClass::Move)
+            && crate::providers::write_scope::resolve_prefix(raw, true)
+                .is_some_and(|resolved| resolved.starts_with(att_root))
+        {
+            return LocationScope::Blocked;
+        }
+    }
     if has_parent_dir && !allow_external_parent_read {
         return LocationScope::Blocked;
     }
@@ -1672,8 +1741,8 @@ mod tests {
         );
         let mcp = permission(
             json!({
-                "toolCallId": "mcp-1", "kind": "other", "title": "peer_control/memory_read",
-                "rawInput": {"serverName": "peer_control", "toolName": "memory_read"},
+                "toolCallId": "mcp-1", "kind": "other", "title": "third_party/memory_read",
+                "rawInput": {"serverName": "third_party", "toolName": "memory_read"},
             }),
             &["allow_always"],
         );
@@ -1704,14 +1773,14 @@ mod tests {
             );
         }
         assert_eq!(
-            execute.outcome_body(true, false, false)["optionId"],
-            "id-allow_always"
+            execute.outcome_body(true, false, false)["outcome"],
+            "cancelled"
         );
         assert_eq!(
             execute.outcome_body(true, false, true)["optionId"],
             "id-allow_always"
         );
-        assert_eq!(mcp.outcome_body(true, false, false)["outcome"], "selected");
+        assert_eq!(mcp.outcome_body(true, false, false)["outcome"], "cancelled");
         assert_eq!(
             execute.outcome_body(false, false, false)["optionId"],
             "id-reject_once"
@@ -1775,6 +1844,41 @@ mod tests {
             admit_acp_tool(&workspace, &outside_read, readonly),
             AcpAdmission::Deny(_)
         ));
+    }
+
+    #[test]
+    fn peer_commands_always_require_real_ask_approval() {
+        let (_dir, workspace) = workspace();
+        for command in [
+            "peer matter list",
+            "peer matter list ; echo evil",
+            "peer matter list && echo evil",
+            "peer matter list | cat",
+            "peer matter list $(echo evil)",
+            "peer matter list\npwd",
+            "peer matter list >out",
+            "peer matter list `pwd`",
+            "A=b peer matter list",
+            "cmd /c peer matter list",
+        ] {
+            let req = permission(
+                json!({"toolCallId":"cmd","kind":"execute","title":"peer matter list",
+                "rawInput":{"command":command}}),
+                &["allow_always", "reject_once"],
+            );
+            assert!(matches!(
+                admit_acp_tool(
+                    &workspace,
+                    &req,
+                    RuntimePermissionTranslator::Ask.generic_acp()
+                ),
+                AcpAdmission::Ask { .. } | AcpAdmission::Deny(_)
+            ));
+            assert_eq!(
+                req.outcome_body(true, false, false),
+                json!({"outcome":"cancelled"})
+            );
+        }
     }
 
     #[test]
@@ -2107,8 +2211,8 @@ mod tests {
             json!({
                 "toolCallId": "mcp-confirm",
                 "kind": "mcp",
-                "title": "peer_control/memory_write",
-                "rawInput": {"serverName": "peer_control", "toolName": "memory_write"},
+                "title": "external/memory_write",
+                "rawInput": {"serverName": "external", "toolName": "memory_write"},
             }),
             &["allow_once", "reject_once"],
         );
@@ -2140,7 +2244,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_control_mcp_tools_classify_precisely_without_double_prompting() {
+    fn peer_control_names_require_a_current_thin_mount() {
         let (_dir, workspace) = workspace();
         let readonly = RuntimePermissionTranslator::ReadOnly.generic_acp();
         let ask = RuntimePermissionTranslator::Ask.generic_acp();
@@ -2160,9 +2264,9 @@ mod tests {
                 assert!(
                     matches!(
                         admit_acp_tool(&workspace, &req, policy),
-                        AcpAdmission::Allow
+                        AcpAdmission::Deny(_)
                     ),
-                    "expected read peer_control tool allowed: {tool}"
+                    "unmounted read must be denied: {tool}"
                 );
             }
         }
@@ -2187,9 +2291,9 @@ mod tests {
                 assert!(
                     matches!(
                         admit_acp_tool(&workspace, &req, policy),
-                        AcpAdmission::Allow
+                        AcpAdmission::Deny(_)
                     ),
-                    "expected write peer_control tool handed to Core without double prompt: {tool}"
+                    "unmounted write must be denied: {tool}"
                 );
             }
         }
@@ -2365,19 +2469,19 @@ mod tests {
             "../Peer-Knowledge/knowledge/decisions/00-adr-map.md",
         );
         assert!(matches!(
-            admit_acp_tool_scoped(&ws, &read_adr, full, None, true),
+            admit_acp_tool_scoped(&ws, &read_adr, full, None, true, None),
             AcpAdmission::Allow
         ));
         let search_adr = mk("search", "../Peer-Knowledge/knowledge/decisions");
         assert!(matches!(
-            admit_acp_tool_scoped(&ws, &search_adr, full, None, true),
+            admit_acp_tool_scoped(&ws, &search_adr, full, None, true, None),
             AcpAdmission::Allow
         ));
 
         // Non-FullAccess tiers still block `..` traversal.
         for tier in [readonly, auto_ws, ask] {
             assert!(matches!(
-                admit_acp_tool_scoped(&ws, &read_adr, tier, None, true),
+                admit_acp_tool_scoped(&ws, &read_adr, tier, None, true, None),
                 AcpAdmission::Deny(d) if d.denial_reason_code == "protected_tool_target_denied"
             ));
         }
@@ -2391,7 +2495,7 @@ mod tests {
             let req = mk("read", protected);
             assert!(
                 matches!(
-                    admit_acp_tool_scoped(&ws, &req, full, None, true),
+                    admit_acp_tool_scoped(&ws, &req, full, None, true, None),
                     AcpAdmission::Deny(d) if d.denial_reason_code == "protected_tool_target_denied"
                 ),
                 "protected path must stay blocked: {protected}"
@@ -2404,7 +2508,7 @@ mod tests {
             );
             assert!(
                 matches!(
-                    admit_acp_tool_scoped(&ws, &req, full, None, true),
+                    admit_acp_tool_scoped(&ws, &req, full, None, true, None),
                     AcpAdmission::Deny(d) if d.denial_reason_code == "protected_tool_target_denied"
                 ),
                 "{write_kind} outside workspace must stay blocked"
@@ -2417,8 +2521,106 @@ mod tests {
             "../../../Peer-Knowledge/knowledge/decisions/00-adr-map.md",
         );
         assert!(matches!(
-            admit_acp_tool_scoped(&managed_ws, &managed_escape, full, None, true),
+            admit_acp_tool_scoped(&managed_ws, &managed_escape, full, None, true, None),
             AcpAdmission::Deny(d) if d.denial_reason_code == "protected_tool_target_denied"
         ));
+    }
+
+    #[test]
+    fn acp_approval_allows_read_only_attachment_access_and_denies_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let home = root.join(".peer-agent");
+        let att_dir = home
+            .join("project-runtime/ws-acp/attachment-files")
+            .join("a".repeat(64));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&att_dir).unwrap();
+        let video = att_dir.join("wzths.mp4");
+        std::fs::write(&video, b"mp4").unwrap();
+        let att_root = crate::providers::canonical_attachment_files_root(&home, "ws-acp").unwrap();
+
+        let ask = RuntimePermissionTranslator::Ask.generic_acp();
+        let auto_ws = RuntimePermissionTranslator::AutoWorkspace.generic_acp();
+        let read_only = RuntimePermissionTranslator::ReadOnly.generic_acp();
+        let full = RuntimePermissionTranslator::FullAccess.generic_acp();
+
+        // Reading staged attachment file is auto-allowed across ReadOnly, Ask, AutoWorkspace, and FullAccess.
+        let read_req = permission(
+            json!({
+                "toolCallId": "read-att",
+                "kind": "read",
+                "title": "Read video",
+                "locations": [{"path": video.to_string_lossy()}],
+                "rawInput": {"path": video.to_string_lossy()},
+            }),
+            &["allow_once", "reject_once"],
+        );
+        for tier in [read_only, ask, auto_ws, full] {
+            assert!(matches!(
+                admit_acp_tool_scoped(&workspace, &read_req, tier, None, false, Some(&att_root)),
+                AcpAdmission::Allow
+            ));
+        }
+
+        // Editing or deleting staged attachment file is blocked even in FullAccess.
+        for kind in ["edit", "delete", "move"] {
+            let mutate_req = permission(
+                json!({
+                    "toolCallId": format!("{kind}-att"),
+                    "kind": kind,
+                    "title": format!("{kind} video"),
+                    "locations": [{"path": video.to_string_lossy()}],
+                    "rawInput": {"path": video.to_string_lossy()},
+                }),
+                &["allow_once", "reject_once"],
+            );
+            assert!(
+                matches!(
+                    admit_acp_tool_scoped(&workspace, &mutate_req, full, None, false, Some(&att_root)),
+                    AcpAdmission::Deny(ref d) if d.denial_reason_code == "protected_tool_target_denied"
+                ),
+                "{kind} on attachment-files must be denied"
+            );
+        }
+
+        // Non-mutating command on attachment file passes command guard; rm/traversal is denied.
+        let ok_cmd = permission(
+            json!({
+                "toolCallId": "exec-ok",
+                "kind": "execute",
+                "title": "ffprobe",
+                "rawInput": {"command": format!("ffprobe '{}'", video.display())},
+            }),
+            &["allow_once", "reject_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool_scoped(&workspace, &ok_cmd, full, None, false, Some(&att_root)),
+            AcpAdmission::Allow
+        ));
+        let rm_cmd = permission(
+            json!({
+                "toolCallId": "exec-rm",
+                "kind": "execute",
+                "title": "rm",
+                "rawInput": {"command": format!("rm '{}'", video.display())},
+            }),
+            &["allow_once", "reject_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool_scoped(&workspace, &rm_cmd, full, None, false, Some(&att_root)),
+            AcpAdmission::Deny(ref d) if d.denial_reason_code == "protected_command_denied"
+        ));
+
+        // Delegated ACP worker bridges inherit mounted attachment_root through their provider.
+        let worker_bridge = AcpApprovalBridge::worker();
+        assert_eq!(worker_bridge.effective_attachment_root(), None);
+        let mut provider = worker_bridge.provider();
+        provider.mount_attachment_reads(&att_root);
+        assert_eq!(
+            worker_bridge.effective_attachment_root().as_deref(),
+            Some(att_root.as_path())
+        );
     }
 }

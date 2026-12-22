@@ -1525,8 +1525,10 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 spec.theme.is_dark()
             );
         }
-        if spec.key == "matterPaper" {
-            assert!(composer_capture::operate(&view, &window, "协作与决定"));
+        if spec.key == "matterPaper"
+            || (spec.key == "paper" && capture_suite == "r29-matter-narrow-spec-expanded")
+        {
+            assert!(composer_capture::operate(&view, &window, "任务说明"));
             pump_run_loop(&app, Duration::from_millis(320));
         }
         if matches!(
@@ -1597,6 +1599,15 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         );
         let trace_wide = capture_suite == "process-wide-canvas";
         if scenes {
+            if spec.key == "paper"
+                && matches!(
+                    capture_suite.as_str(),
+                    "r29-matter-wide-dual" | "r28-matter-detail-collab-wide"
+                )
+            {
+                assert!(composer_capture::operate(&view, &window, "展开为全宽"));
+                pump_run_loop(&app, Duration::from_millis(500));
+            }
             if capture_suite == "tahoe-fast-mode-routing" {
                 assert!(composer_capture::operate(&view, &window, "GPT-5.4 · 高"));
                 pump_run_loop(&app, Duration::from_millis(400));
@@ -1645,6 +1656,23 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                     assert!(composer_capture::operate(&view, &window, "read 1"));
                 }
             }
+            if capture_suite == "r25-usage" && spec.key == "paper" {
+                assert!(composer_capture::operate(&view, &window, "近 5 小时"));
+            }
+            if capture_suite == "r25-timeline" && spec.key == "paper" {
+                assert!(composer_capture::operate(
+                    &view,
+                    &window,
+                    "4 步 · 查看过程记录"
+                ));
+            }
+            if capture_suite == "r23-process" {
+                assert!(composer_capture::operate(
+                    &view,
+                    &window,
+                    "5 步 · 1 处异常 · 查看过程记录"
+                ));
+            }
             if capture_suite == "process-panel" {
                 for label in ["12 步 · 3.5s · 2 处异常 · 查看过程记录", "bash 1"] {
                     assert!(composer_capture::operate(&view, &window, label), "{label}");
@@ -1653,7 +1681,11 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
             }
             if matches!(
                 capture_suite.as_str(),
-                "quota-masonry" | "tahoe-usage-loading" | "tahoe-usage-antigravity-stats"
+                "r25-quota"
+                    | "quota-masonry"
+                    | "r23-quota-refresh"
+                    | "tahoe-usage-loading"
+                    | "tahoe-usage-antigravity-stats"
             ) {
                 bridge.send_ui_command(AppCommand::SetUsageModalOpen(true));
                 if capture_suite == "tahoe-usage-antigravity-stats" {
@@ -1668,14 +1700,26 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
             }
             if matches!(
                 capture_suite.as_str(),
-                "engines-add" | "composer-telemetry" | "composer-live-telemetry"
+                "r23-chat"
+                    | "r25-omp"
+                    | "r26-engine-install-live"
+                    | "engines-add"
+                    | "composer-telemetry"
+                    | "composer-live-telemetry"
             ) {
-                let label = if capture_suite == "engines-add" {
+                let label = if matches!(
+                    capture_suite.as_str(),
+                    "engines-add" | "r25-omp" | "r26-engine-install-live"
+                ) {
                     "添加"
                 } else {
                     "上下文用量"
                 };
                 assert!(composer_capture::operate(&view, &window, label), "{label}");
+                if capture_suite == "r26-engine-install-live" {
+                    pump_run_loop(&app, Duration::from_millis(300));
+                    composer_capture::operate(&view, &window, "安装日志");
+                }
             }
             pump_run_loop(&app, Duration::from_millis(400));
             eprintln!(
@@ -1747,13 +1791,20 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
             assert!(composer_capture::operate(&view, &window, "关闭引导浮窗"));
             pump_run_loop(&app, Duration::from_millis(140));
         }
-        if capture_suite == "engines-add" {
+        if matches!(
+            capture_suite.as_str(),
+            "engines-add" | "r25-omp" | "r26-engine-install-live"
+        ) {
             composer_capture::operate(&view, &window, "取消");
             pump_run_loop(&app, Duration::from_millis(150));
         }
         if matches!(
             capture_suite.as_str(),
-            "quota-masonry" | "tahoe-usage-loading" | "tahoe-usage-antigravity-stats"
+            "r25-quota"
+                | "quota-masonry"
+                | "r23-quota-refresh"
+                | "tahoe-usage-loading"
+                | "tahoe-usage-antigravity-stats"
         ) {
             bridge.send_ui_command(AppCommand::SetUsageModalOpen(false));
             pump_run_loop(&app, Duration::from_millis(150));

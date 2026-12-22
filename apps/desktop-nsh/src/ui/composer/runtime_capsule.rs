@@ -87,18 +87,27 @@ pub fn resolve_capsule_summary(
             })
         });
 
-    let model_label = engine
-        .and_then(|e| e.display_model_label(active_model_id))
-        .or_else(|| {
-            active_model_id
-                .filter(|mid| !looks_like_uuid(mid))
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| {
+    let model_label =
+        if engine.is_some_and(|e| e.kind == "acp" && e.admitted && e.models.is_empty()) {
+            if strings.locale.is_zh() {
+                "引擎自动选模".into()
+            } else {
+                "Automatic model selection".into()
+            }
+        } else {
             engine
-                .map(|e| e.display_name.clone())
-                .unwrap_or_else(|| runtime_brand_label(&kind))
-        });
+                .and_then(|e| e.display_model_label(active_model_id))
+                .or_else(|| {
+                    active_model_id
+                        .filter(|mid| !looks_like_uuid(mid))
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| {
+                    engine
+                        .map(|e| e.display_name.clone())
+                        .unwrap_or_else(|| runtime_brand_label(&kind))
+                })
+        };
 
     let raw_efforts = engine
         .map(|e| e.efforts_for_model(active_model_id))
@@ -192,6 +201,7 @@ pub fn unified_runtime_capsule_trigger(
                     popover_open.set(next);
                     airspace.set_open(OVERLAY_RUNTIME_CAPSULE, next);
                 })
+                .test_id("runtime-capsule")
                 .label(aria)
                 .child(executor_brand_icon(&kind, manifest.as_deref(), 14.0, dark))
                 .when(routing, |r| {
@@ -426,7 +436,12 @@ pub fn unified_runtime_popover_overlay(
                         })
                     });
                     if let Some(eng)=active_engine {
-                        if eng.models.is_empty() {
+                        if eng.models.is_empty() && eng.admitted && eng.kind=="acp" {
+ let commit=on_commit.clone();
+ let next=RuntimeBinding{kind:eng.kind.clone(),instance_id:eng.instance_id.clone(),acp_product_id:eng.acp_product_id.clone(),model:None,effort:None,fast_mode:None}.sanitized_for_rpc();
+ let label=if strings.locale.is_zh(){"引擎自动选模"}else{"Automatic model selection"};
+ right_col=right_col.child(view().w_full().p(px(8.)).rounded(px(RADIUS_ROW)).bg(p.control_fill).cursor_pointer().label(label).on_press(move||commit(next.clone())).child(text(label).text_size(px(FONT_SIZE_META)).text_color(p.graphite_base)));
+ } else if eng.models.is_empty() {
                             right_col = right_col.child(
                                 text(match (eng.diagnostic.as_deref(),strings.locale.is_zh()){
                                     (Some("runtime_account_unverified"),true)=>"请在设置的执行引擎中配置此账号，再检查可用模型。",
@@ -547,7 +562,7 @@ pub fn unified_runtime_popover_overlay(
                     let effort_bar=dynamic(move||{
                     let effective_model_for_engine=selected_model.get();
                     let active_engine=effort_engine.as_ref();
-                    let effort_segments=active_engine.map(|eng|unique_effort_segments(&eng.efforts_for_model(effective_model_for_engine.as_deref()),strings)).unwrap_or_default();
+                    let effort_segments=active_engine.filter(|eng|!eng.models.is_empty()).map(|eng|unique_effort_segments(&eng.efforts_for_model(effective_model_for_engine.as_deref()),strings)).unwrap_or_default();
                     let model=active_engine.and_then(|e|e.models.iter().find(|m|Some(&m.id)==effective_model_for_engine.as_ref()));
                     let supports_fast=model.is_some_and(|m|m.supports_fast_mode);
                     let mut footer=view().w_full().px(px(12.)).py(px(10.)).border_t_1().border_color(p.hairline).flex_row().items_center().gap(px(8.));

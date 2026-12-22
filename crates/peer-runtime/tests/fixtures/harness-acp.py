@@ -28,7 +28,10 @@ def check_session_scope(params):
 
 worker = "worktrees" in pathlib.Path.cwd().parts and "goal-plans" in pathlib.Path.cwd().parts
 assert "OPENAI_API_KEY" not in os.environ
-assert "OPENCODE_CONFIG_CONTENT" in os.environ
+if pathlib.Path(sys.argv[0]).name == "omp":
+    assert sys.argv[1:] == ["acp"] and "OPENCODE_CONFIG_CONTENT" not in os.environ
+else:
+    assert "OPENCODE_CONFIG_CONTENT" in os.environ
 child = None
 session = "ses-fixture"
 prompt = None

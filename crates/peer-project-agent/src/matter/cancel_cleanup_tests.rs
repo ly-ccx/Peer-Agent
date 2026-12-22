@@ -1328,10 +1328,7 @@ fn r22_missing_plan_and_migrated_legacy_run_allow_record_only_without_deleting_f
             .unwrap();
             db.execute(
                 "UPDATE worker_fences SET follow_up_epoch=1, run_id=?1 WHERE worktree_id=?2",
-                rusqlite::params![
-                    format!("{}-1-{}", key.session_id, key.attempt_id),
-                    id
-                ],
+                rusqlite::params![format!("{}-1-{}", key.session_id, key.attempt_id), id],
             )
             .unwrap();
             db.execute(

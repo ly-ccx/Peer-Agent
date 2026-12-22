@@ -107,6 +107,8 @@ struct ConfigPatch {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ConfirmPairing {
+    pairing_id: Option<Uuid>,
+    approve: Option<bool>,
     confirmation_id: Uuid,
     fingerprint: String,
 }
@@ -121,6 +123,21 @@ struct RevokeDevice {
 struct Sessions {
     pending: HashMap<Uuid, Pending>,
     active: HashMap<Uuid, Active>,
+}
+
+impl Sessions {
+    fn confirmations(&self) -> Vec<Value> {
+        self.pending
+            .iter()
+            .filter(|(_, pending)| pending.confirm.is_some())
+            .map(|(id, pending)| {
+                json!({
+                    "confirmationId": id, "pairingId": pending.pairing_id,
+                    "fingerprint": pending.fingerprint, "channel": pending.channel,
+                })
+            })
+            .collect()
+    }
 }
 
 struct Pending {
@@ -401,17 +418,7 @@ impl RemoteAccess {
     fn status(&self, network: &Network) -> Result<Value> {
         let state = self.store.read()?;
         let sessions = self.sessions.lock().map_err(|_| Error::Offline)?;
-        let pending: Vec<_> = sessions
-            .pending
-            .iter()
-            .filter(|(_, pending)| pending.confirm.is_some())
-            .map(|(id, pending)| {
-                json!({
-                    "confirmationId": id, "pairingId": pending.pairing_id,
-                    "fingerprint": pending.fingerprint, "channel": pending.channel,
-                })
-            })
-            .collect();
+        let pending = sessions.confirmations();
         Ok(json!({
             "ok": true, "enabled": state.config.enabled, "revision": state.revision,
             "lanDiscoveryEnabled": state.config.lan_discovery_enabled,
@@ -545,8 +552,14 @@ impl RemoteAccess {
             .pending
             .get_mut(&input.confirmation_id)
             .ok_or(Error::PairingUnavailable)?;
-        if input.fingerprint != pending.fingerprint {
+        if input.pairing_id.is_some_and(|id| id != pending.pairing_id)
+            || input.fingerprint != pending.fingerprint
+        {
             return Err(Error::Authentication);
+        }
+        if input.approve == Some(false) {
+            pending.confirm.take().ok_or(Error::PairingUnavailable)?;
+            return Ok(json!({"ok":true,"confirmationId":input.confirmation_id,"approved":false}));
         }
         pending
             .confirm
@@ -614,6 +627,13 @@ impl RemoteAccess {
     ) -> std::result::Result<Value, RpcError> {
         if self.shutdown.is_cancelled() {
             return Err(RpcError::shutting_down());
+        }
+        if method == "pendingConfirmations" {
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| rpc_error(Error::Offline))?;
+            return Ok(json!({"pendingConfirmations":sessions.confirmations()}));
         }
         if method == "confirmPairing" {
             return self.confirm(decode(params)?).map_err(rpc_error);

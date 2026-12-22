@@ -38,6 +38,7 @@
     "modelCatalog": true,
     "usageAccounting": true,
     "mcpInjection": true,
+    "managedCliControl": false,
     "nativeBrowser": true
   },
   "settingsSchema": [

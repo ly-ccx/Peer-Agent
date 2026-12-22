@@ -14,6 +14,8 @@ pub(super) struct Restore(pub Rc<dyn Fn(String)>, pub Signal<Option<String>>);
 
 pub(super) fn stage(value: &str, zh: bool) -> &'static str {
     let (cn, en) = match value {
+        "paused" => ("已暂停", "Paused"),
+        "submit" => ("提交消息", "Submitting message"),
         "frozen" => ("核对模型与绑定", "Checking model & binding"),
         "queued" => ("排队调度", "Scheduling"),
         "tool" => ("工具执行", "Running tools"),
@@ -36,7 +38,7 @@ pub(super) fn stage(value: &str, zh: bool) -> &'static str {
 
 pub(super) fn install(
     ws: String,
-    messages: Signal<Vec<ConversationMessage>>,
+    messages: Signal<crate::state::History<ConversationMessage>>,
     draft: Signal<String>,
     attachments: Signal<Vec<ComposerAttachmentPayload>>,
     editor: ElementRef,
@@ -100,6 +102,12 @@ pub(super) fn install(
                             continue;
                         }
                         a.blob_digest = None;
+                        a.text = None;
+                    } else if a.kind == AttachmentKind::File {
+                        if a.blob_digest.is_none() {
+                            continue;
+                        }
+                        a.data_url = None;
                         a.text = None;
                     } else if a.kind != AttachmentKind::Text || a.text.is_none() {
                         continue;

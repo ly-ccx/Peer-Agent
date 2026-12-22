@@ -177,7 +177,7 @@ pub fn workbench_pages_view(
                             format!("rev {}", detail.summary.revision),
                         )),
                 )
-                .child(rev_bar)
+                .when(!detail.revisions.is_empty(), |v| v.child(rev_bar))
                 .child(dynamic(move || {
                     if let Some(cmp_r) = compare_rev.get()
                         && let Some(old_rev) =

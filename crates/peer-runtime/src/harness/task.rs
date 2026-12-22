@@ -96,6 +96,7 @@ impl TaskRequest<'_> {
             permissions: permission,
             resume: None,
             unknown_outcome: false,
+            attachment_root: None,
         };
         let mut response = String::new();
         let mut invalid = false;

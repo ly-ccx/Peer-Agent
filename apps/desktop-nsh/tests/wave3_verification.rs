@@ -49,8 +49,8 @@ use peer_desktop_nsh::{
         airspace::{OVERLAY_RUNTIME_CAPSULE, OverlayAirspaceCoordinator},
         i18n::{Locale, UiStrings},
         matter::{
-            DeliveryReviewKind, FocusCardCallbacks, MatterDetailCallbacks, MatterDossierTab,
-            MatterFocusSlot, matter_detail_card, select_matter_focus_slot,
+            DeliveryReviewKind, FocusCardCallbacks, MatterDetailCallbacks, MatterFocusSlot,
+            matter_detail_card, select_matter_focus_slot,
         },
         multi_window_app_view,
         resource_window::{ResourceWindowManager, ResourceWindowTab},
@@ -131,7 +131,6 @@ fn noop_matter_callbacks(focus: FocusCardCallbacks) -> MatterDetailCallbacks {
         on_close_panel: Rc::new(|| {}),
         on_open_in_window: Rc::new(|_| {}),
         on_export_markdown: Rc::new(|_| {}),
-        on_handoff_runtime: Rc::new(|_| {}),
         on_select_run: Rc::new(|_| {}),
         on_open_evidence_file: Rc::new(|_| {}),
         on_load_more_events: Rc::new(|| {}),
@@ -284,7 +283,6 @@ fn focus_slot_five_tier_priority_matrix_renders_strictly_one_hero_card() {
     #[component]
     fn SingleFocusExclusivityRoot() -> impl IntoElement {
         let theme = signal(FrostTheme::Paper);
-        let tab = signal(MatterDossierTab::SpecAndDelivery);
         let airspace = OverlayAirspaceCoordinator::new();
         let d = MatterDetailSnapshot {
             workspace_id: "ws-global".to_owned(),
@@ -327,7 +325,6 @@ fn focus_slot_five_tier_priority_matrix_renders_strictly_one_hero_card() {
             theme,
             Locale::ZhCn,
             &d,
-            tab,
             airspace,
             noop_matter_callbacks(noop_focus_callbacks()),
         )
@@ -354,7 +351,6 @@ fn matter_delivery_conflict_merge_and_two_step_force_close_preserves_blockers_in
     #[component]
     fn MatterLifecycleRoot() -> impl IntoElement {
         let theme = signal(FrostTheme::Paper);
-        let tab = signal(MatterDossierTab::SpecAndDelivery);
         let airspace = OverlayAirspaceCoordinator::new();
 
         let mut snap = RuntimeSnapshot::default();
@@ -410,7 +406,6 @@ fn matter_delivery_conflict_merge_and_two_step_force_close_preserves_blockers_in
                 theme,
                 Locale::ZhCn,
                 detail,
-                tab,
                 airspace,
                 noop_matter_callbacks(focus),
             )
@@ -445,28 +440,36 @@ fn matter_delivery_conflict_merge_and_two_step_force_close_preserves_blockers_in
             app.wait(std::time::Duration::from_millis(16)).unwrap();
         }
         let items = app.menu().expect("native matter menu");
+        assert!(items.iter().all(|i| !i.label.contains("切换执行引擎")));
         assert!(items.iter().any(|i| i.label == "强制结案…" && !i.disabled));
         if dismiss {
             app.close_menu().expect("dismiss without choosing");
             app.settle();
-            assert!(!app.shows("确认强制结案任务书"));
+            assert!(!app.shows("确认强制结案"));
         }
     }
     app.choose_menu_item("强制结案…")
-        .expect("open force close confirmation modal");
-    app.wait_for("确认强制结案任务书")
-        .expect("two-step confirmation modal opens with blockers");
+        .expect("open confirmation strip");
+    app.wait_for("确认强制结案")
+        .expect("two-step confirmation strip opens with blockers");
 
-    // 3. Enter confirmation reason & confirm -> transitions to Settled while preserving blockers!
-    let reason_placeholder = "自由输入回复…";
-    app.type_text(reason_placeholder, "紧急发布窗口已到，转入后续跟进")
-        .expect("type force close reason");
-    app.press("确认保留阻塞项并强制结案")
-        .expect("confirm force close");
+    app.press("再看看").unwrap();
+    app.wait_for_gone("确认强制结案", std::time::Duration::from_secs(1))
+        .unwrap();
+    app.press("任务状态").unwrap();
+    for _ in 0..100 {
+        if app.menu().is_some() {
+            break;
+        }
+        app.wait(std::time::Duration::from_millis(16)).unwrap();
+    }
+    app.choose_menu_item("标记已完成").unwrap();
+    app.wait_for("确认强制结案").unwrap();
+    app.press("确认强制结案").expect("confirm force close");
     app.wait_for("已结案（强制终止）")
         .expect("settled terminal strip rendered");
     assert!(
-        app.shows("紧急发布窗口已到，转入后续跟进"),
+        app.shows("用户确认强制结案，保留阻塞记录。托管工作树尚有未提交变更等 2 项"),
         "Force Close reason must be recorded on the settled view"
     );
     assert!(
@@ -632,24 +635,9 @@ fn all_seven_workbench_tabs_lazy_terminal_controlled_preview_and_openui() {
         "Canvas full-width expansion banner visible in Pages tab"
     );
 
-    // 6. Lazy on-demand Terminal tab: 0 before mount -> 1 when mounted -> 0 immediately on tab switch!
-    app.press("终端").expect("switch to terminal tab");
-    assert_eq!(
-        active_terminal_instance_count(),
-        0,
-        "Terminal MUST NOT auto-spawn before user explicit mount"
-    );
-    app.wait_for("按需轻量终端")
-        .expect("lazy terminal placeholder rendered");
-    app.press("挂载终端视图").expect("mount on-demand terminal");
-    assert_eq!(
-        active_terminal_instance_count(),
-        1,
-        "Mounted terminal increments active terminal instance count to 1"
-    );
-
-    // Switching away immediately destroys and unmounts the terminal!
-    app.press("预览")
+    assert!(!app.shows("终端") && !app.shows("挂载终端视图"));
+    assert_eq!(active_terminal_instance_count(), 0);
+    app.press("预览 >> nth=0")
         .expect("switch to controlled preview & OpenUI tab");
     assert_eq!(
         active_terminal_instance_count(),
@@ -666,7 +654,7 @@ fn all_seven_workbench_tabs_lazy_terminal_controlled_preview_and_openui() {
     app.press("模拟浮层收起").expect("dismiss overlay");
     app.press("模拟无WebKitGTK")
         .expect("simulate Linux missing WebKitGTK");
-    app.wait_for("当前环境未检测到 WebKitGTK，已安全切换至只读摘要与结构化预览模式。")
+    app.wait_for("暂时无法显示完整预览。")
         .expect("graceful degradation message shown when WebKitGTK unavailable");
 
     // Native OpenUI cleanup receipt
@@ -899,10 +887,15 @@ fn resource_edit_conflict_rejection_selection_feedback_and_external_preview_gate
     let mut app =
         nsh_testing::Headless::start(desktop_config(root, Os::MacOs)).expect("start headless");
     app.first_render().expect("first render");
-    app.wait_for(
-        "对比：[diff_view.rs L14-L21] 审阅批注：保持 O(1) 虚拟滚动 — VIRTUAL_OVERSCAN_ROWS",
-    )
-    .expect("Selection Feedback quote chip rendered in main chat Composer");
+    app.press("id:matter-back")
+        .expect("return to chat from matter detail");
+    app.wait_for("id:composer-quote")
+        .expect("Selection Feedback quote chip rendered in main chat Composer");
+    let excerpt = "[diff_view.rs L14-L21] 审阅批注：保持 O(1) 虚拟滚动 — VIRTUAL_OVERSCAN_ROWS";
+    assert!(app.shows("正在回复") && app.shows("对比") && app.shows(excerpt));
+    app.press("移除引用").expect("remove feedback quote");
+    assert!(!app.shows(excerpt) && !app.shows("正在回复"));
+    assert!(app.shows("sandbox-audit.json"));
 }
 
 #[test]
@@ -1295,4 +1288,50 @@ async fn real_peer_native_stdio_wave3_matter_fs_git_pages_resource_edit_openui_e
     let _ = std::fs::remove_dir_all(&isolated_home);
     let _ = std::fs::remove_dir_all(&workspace_dir);
     let _ = std::fs::remove_dir_all(&outside_dir);
+}
+
+#[test]
+fn active_run_shortcut_selects_the_exact_run() {
+    #[component]
+    fn ActiveRunRoot() -> impl IntoElement {
+        let d = MatterDetailSnapshot {
+            workspace_id: "ws".into(),
+            matter_id: "m".into(),
+            title: "运行中任务".into(),
+            status: "active".into(),
+            runs: vec![
+                MatterRunItem {
+                    run_id: "finished".into(),
+                    state: "done".into(),
+                    ..Default::default()
+                },
+                MatterRunItem {
+                    run_id: "running-run".into(),
+                    session_id: "session".into(),
+                    state: "running".into(),
+                    role_label: "执行现场".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut cb = noop_matter_callbacks(noop_focus_callbacks());
+        let picked = signal(String::new());
+        cb.on_select_run = Rc::new(move |id| picked.set(id));
+        view()
+            .flex_col()
+            .child(nsh_core::element::text(move || picked.get()))
+            .child(matter_detail_card(
+                signal(FrostTheme::Paper),
+                Locale::ZhCn,
+                &d,
+                OverlayAirspaceCoordinator::new(),
+                cb,
+            ))
+    }
+    let root = nsh_testing::windowed_root::<ActiveRunRoot>();
+    let mut app = nsh_testing::Headless::start(desktop_config(root, Os::MacOs)).unwrap();
+    app.first_render().unwrap();
+    app.press("查看执行现场").unwrap();
+    app.wait_for(r#"["ws","session",0,"running-run"]"#).unwrap();
 }

@@ -44,8 +44,10 @@ pub struct ComposerAttachmentPayload {
     pub size_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_blob_digest: Option<String>,
     #[serde(default)]
     pub kind: AttachmentKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,11 +61,11 @@ pub struct ComposerAttachmentPayload {
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentKind {
     #[default]
-    #[serde(rename = "unsupported", alias = "file")]
     File,
     Text,
     Image,
     Folder,
+    Unsupported,
 }
 
 /// Quoted message metadata shown in `UserBubble` and Composer `QuoteChip`.
@@ -297,6 +299,8 @@ pub struct ReplyDetails {
     pub read: Option<u64>,
     pub write: Option<u64>,
     pub cost: Option<String>,
+    pub cost_source: Option<String>,
+    pub cost_unavailable_reason: Option<String>,
 }
 impl ReplyDetails {
     fn decode(row: &Value) -> Self {
@@ -365,6 +369,8 @@ impl ReplyDetails {
                 .as_u64()
                 .or_else(|| usage["cachedWriteTokens"].as_u64()),
             cost,
+            cost_source: usage["costSource"].as_str().map(str::to_owned),
+            cost_unavailable_reason: usage["costUnavailableReason"].as_str().map(str::to_owned),
         }
     }
 }
@@ -573,6 +579,7 @@ pub struct ReadInlineCanvasResponse {
 /// Decoded `project.bot.activity` push notification from Peer Core.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BotActivityNotification {
+    pub(crate) runtime: Option<RuntimeBinding>,
     pub(crate) timing: TraceTiming,
     pub telemetry: Option<ReplyDetails>,
     pub workspace_id: String,
@@ -646,6 +653,47 @@ pub(crate) fn process_steps(act: &Value) -> Vec<QuietStepItem> {
         .unwrap_or_default()
 }
 
+/// Engine identity is optional on deltas, and distinct from the model vendor.
+pub(crate) fn reported_runtime(act: &Value) -> Option<RuntimeBinding> {
+    let identity = &act["runtimeIdentity"];
+    let runtime = act
+        .get("runtime")
+        .or_else(|| act.get("runtimeBinding"))
+        .unwrap_or(&act["meta"]);
+    let first = |values: &[&Value]| {
+        values
+            .iter()
+            .filter_map(|v| v.as_str())
+            .find(|v| !v.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let product = first(&[
+        &identity["acpProductId"],
+        &identity["manifestId"],
+        &runtime["acpProductId"],
+        &runtime["manifestId"],
+        &act["acpProductId"],
+        &act["manifestId"],
+    ]);
+    let kind = first(&[
+        &identity["runRuntimeKind"],
+        &runtime["kind"],
+        &runtime["runtimeKind"],
+        &act["runtimeKind"],
+        runtime,
+    ])
+    .or_else(|| product.as_ref().map(|_| "acp".to_string()))?;
+    Some(RuntimeBinding {
+        kind,
+        acp_product_id: product,
+        instance_id: first(&[
+            &identity["runtimeInstanceId"],
+            &runtime["instanceId"],
+            &act["runtimeInstanceId"],
+        ]),
+        ..Default::default()
+    })
+}
 impl BotActivityNotification {
     pub fn from_params(params: &Value) -> Option<Self> {
         let act = params.get("activity").unwrap_or(params);
@@ -713,6 +761,7 @@ impl BotActivityNotification {
             details
         });
         Some(Self {
+            runtime: reported_runtime(act).or_else(|| reported_runtime(params)),
             timing: TraceTiming::read(act),
             telemetry,
             workspace_id,
@@ -917,7 +966,8 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
                             "text" => AttachmentKind::Text,
                             "image" => AttachmentKind::Image,
                             "folder" | "directory" => AttachmentKind::Folder,
-                            _ => AttachmentKind::File,
+                            "file" => AttachmentKind::File,
+                            _ => AttachmentKind::Unsupported,
                         };
                         ComposerAttachmentPayload {
                             id: a
@@ -943,6 +993,7 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
                                 .unwrap_or(0),
                             text: a["text"].as_str().map(str::to_owned),
                             blob_digest: a["blobDigest"].as_str().map(str::to_owned),
+                            draft_blob_digest: a["draftBlobDigest"].as_str().map(str::to_owned),
                             // A history record is never authority to open a local path.
                             local_path: None,
                             data_url: a.get("dataUrl").and_then(Value::as_str).map(str::to_owned),
@@ -951,16 +1002,42 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
                     .collect()
             })
             .unwrap_or_default();
-        let delivery_state = match item.get("pending").and_then(Value::as_str) {
+        let pending = item["pending"].as_str().or_else(|| item["state"].as_str());
+        let delivery_state = match pending {
             Some("sending") => DeliveryReceiptState::Sending,
             Some("received" | "queued") => DeliveryReceiptState::Queued,
-            Some("unknown" | "failed" | "rejected") => DeliveryReceiptState::NeedsRecovery,
+            Some("effect_unknown" | "unknown_effect") => DeliveryReceiptState::Uncertain,
+            Some(
+                "unknown" | "failed" | "rejected" | "needs_recovery" | "suspended" | "parked"
+                | "paused",
+            ) => DeliveryReceiptState::NeedsRecovery,
             _ if role == ConversationRole::User && input_id.is_some() => {
                 DeliveryReceiptState::Received
             }
             _ => DeliveryReceiptState::Replied,
         };
         let mut cards = Vec::new();
+        if role == ConversationRole::User && delivery_state == DeliveryReceiptState::NeedsRecovery {
+            let diag = &item["failure"];
+            let code = diag["causeCode"]
+                .as_str()
+                .or_else(|| item["errorCode"].as_str())
+                .unwrap_or("UNKNOWN");
+            let stage = if matches!(pending, Some("paused" | "suspended" | "parked")) {
+                "paused"
+            } else if pending == Some("rejected") {
+                "submit"
+            } else {
+                diag["failureStage"].as_str().unwrap_or_default()
+            };
+            cards.push(ConversationCard::Failure(FailureCardModel {
+                cause_code: code.into(),
+                stage_label: stage.into(),
+                friendly_message: diag["userSafeMessage"].as_str().unwrap_or_default().into(),
+                retryable: false,
+                ..Default::default()
+            }));
+        }
         if unavailable {
             let meta = item
                 .get("meta")
@@ -1056,7 +1133,7 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
                 .as_str()
                 .or_else(|| item["runtimeIdentity"]["runRuntimeKind"].as_str())
                 .map(str::to_owned),
-            runtime_manifest_id: None,
+            runtime_manifest_id: reported_runtime(item).and_then(|r| r.acp_product_id),
             reply_to,
         });
     }

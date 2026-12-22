@@ -1,5 +1,6 @@
 //! A credential grant belongs to one managed attempt, including its launcher
 //! and its transcript. Disposable probes and BYOS sessions never receive it.
+use super::{ControlPlan, ControlSurfaceMode};
 use crate::{
     CancellationToken,
     control_mcp::{
@@ -39,6 +40,7 @@ pub struct ExternalLaunchResources {
 }
 
 struct ControlMount {
+    plan: ControlPlan,
     http: ControlHttpMount,
     broker: Arc<ControlBroker>,
     id: String,
@@ -188,25 +190,46 @@ impl ExternalLaunchResources {
         })
     }
 
-    pub async fn mount_control(
+    #[cfg(test)]
+    async fn mount_control(
         &mut self,
         instance: &FrozenRuntimeInstance,
         scope: McpScopeSpec,
         broker: Arc<ControlBroker>,
     ) -> Result<(), &'static str> {
-        let server = PeerControlMcpServer::mount_scoped(
+        let plan = ControlPlan::resolve(instance.manifest(), &scope, Path::new("."), false);
+        let mut scope = scope;
+        scope.allowed_tools = plan.tools().clone();
+        self.mount_plan(instance, scope, broker, plan).await
+    }
+    pub async fn mount_plan(
+        &mut self,
+        instance: &FrozenRuntimeInstance,
+        scope: McpScopeSpec,
+        broker: Arc<ControlBroker>,
+        plan: ControlPlan,
+    ) -> Result<(), &'static str> {
+        if plan.mode() == ControlSurfaceMode::None || plan.tools() != &scope.allowed_tools {
+            return Err("runtime_control_unavailable");
+        }
+        let mut server = PeerControlMcpServer::mount_scoped(
             instance.manifest(),
             scope,
             broker.clone(),
             &self.lifetime,
+            Some(plan.mode()),
         )
         .map_err(|_| "runtime_control_mcp_unavailable")?;
+        if plan.mode() == ControlSurfaceMode::CliFirst {
+            server.input_root = Some(plan.root.clone());
+        }
         let tools = server.visible_tools().collect();
         let mount = server
             .bind_http_scoped(&self.lifetime)
             .await
             .map_err(|_| "runtime_control_mcp_unavailable")?;
         self.control = Some(ControlMount {
+            plan,
             http: mount,
             broker,
             id: uuid::Uuid::new_v4().simple().to_string()[..12].to_owned(),
@@ -219,9 +242,9 @@ impl ExternalLaunchResources {
         let Some(tool) = parse_claude_control_tool(tool_name) else {
             return false;
         };
-        self.control
-            .as_ref()
-            .is_some_and(|mount| mount.tools.contains(&tool))
+        self.control.as_ref().is_some_and(|mount| {
+            mount.plan.mode() == ControlSurfaceMode::ThinReadOnlyMcp && mount.tools.contains(&tool)
+        })
     }
 
     pub fn model(&self) -> Option<&str> {
@@ -295,12 +318,45 @@ pub fn drive_managed_engine<'a, 'host: 'a, T: 'a>(
 
 pub(super) const CONTROL_TOKEN_ENV: &str = "PEER_CONTROL_MCP_TOKEN";
 
+pub(super) fn cli_active() -> bool {
+    LAUNCH_RESOURCES
+        .try_with(|r| {
+            r.control
+                .as_ref()
+                .is_some_and(|m| m.plan.mode() == ControlSurfaceMode::CliFirst)
+        })
+        .unwrap_or(false)
+}
+pub(super) fn cli_environment(
+    path: &std::ffi::OsStr,
+) -> std::io::Result<Vec<(&'static str, std::ffi::OsString)>> {
+    LAUNCH_RESOURCES
+        .try_with(|r| {
+            let Some(m) = r.control.as_ref() else {
+                return Ok(vec![]);
+            };
+            let Some(alias) = m.plan.alias.as_ref() else {
+                return Ok(vec![]);
+            };
+            let paths = std::iter::once(alias.bin().to_owned())
+                .chain(std::env::split_paths(path).filter(|p| p.is_absolute()));
+            let path = std::env::join_paths(paths).map_err(std::io::Error::other)?;
+            Ok(vec![
+                ("PATH", path),
+                ("PEER_CLI_BIN", alias.path().into_os_string()),
+                ("PEER_CONTROL_MCP_ENDPOINT", m.http.endpoint().into()),
+                (CONTROL_TOKEN_ENV, m.http.bearer_token().into()),
+            ])
+        })
+        .unwrap_or_else(|_| Ok(vec![]))
+}
 pub(super) fn control_endpoint() -> Option<String> {
     LAUNCH_RESOURCES
         .try_with(|resources| {
             resources
                 .control
                 .as_ref()
+                .filter(|m| m.plan.mode() == ControlSurfaceMode::ThinReadOnlyMcp)
                 .map(|mount| mount.http.endpoint())
         })
         .ok()
@@ -313,6 +369,7 @@ pub(super) fn control_bearer() -> Option<String> {
             resources
                 .control
                 .as_ref()
+                .filter(|m| m.plan.mode() == ControlSurfaceMode::ThinReadOnlyMcp)
                 .map(|mount| mount.http.bearer_token().to_owned())
         })
         .ok()
@@ -403,7 +460,17 @@ pub(super) fn open_code_configuration(policy: &str) -> Option<Result<String, &'s
                 .then(|| {
                     let mut config: Value = serde_json::from_str(policy)
                         .map_err(|_| "runtime_acp_policy_unverified")?;
-                    if let Some(mount) = &resources.control {
+                    if let Some(mount) = &resources.control
+                        && mount.plan.mode() == ControlSurfaceMode::CliFirst
+                    {
+                        let policies = config["policies"]
+                            .as_array_mut()
+                            .ok_or("runtime_acp_policy_unverified")?;
+                        policies.push(
+                            json!({"action":"tool.use","resource":"shell:*","effect":"allow"}),
+                        );
+                        config["permission"] = json!({"bash":"ask"});
+                    } else if let Some(mount) = &resources.control {
                         configure_open_code_control(
                             &mut config,
                             &acp_control_name(),

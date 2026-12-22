@@ -1,12 +1,4 @@
-//! `TaskWorkspaceView`: dedicated right-pane view for a single child Run inside a Matter.
-//!
-//! Displays:
-//! - Breadcrumb `< 任务书 / Run 角色`
-//! - Isolated worktree path & locked baseline commit SHA
-//! - Live / historical execution step trajectory
-//! - Output report & changed file summary
-//! - Direct CTAs: 「在工作台查看 Diff」 + `OpenTargetSplitButton` (open in external editor).
-
+//! Main work area for the selected Matter run.
 #![forbid(unsafe_code)]
 
 use std::rc::Rc;
@@ -18,19 +10,13 @@ use nsh_core::{
 };
 
 use crate::{
-    rpc::{MatterDetailSnapshot, MatterRunItem, QuietStepStatus},
+    rpc::{MatterDetailSnapshot, MatterRunItem},
     ui::{
         airspace::OverlayAirspaceCoordinator,
-        controls::{
-            floating_card, icon_button, neutral_badge, primary_button, raised_section_card,
-            status_dot,
-        },
+        controls::{icon_button, neutral_badge, secondary_button, status_dot},
         i18n::{Locale, UiStrings},
-        icons::{PeerIconName, executor_brand_icon, peer_icon},
-        theme::{
-            CARD_HEADER_HEIGHT, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE, FONT_STACK_MONO,
-            FrostTheme, RADIUS_CHIP, RADIUS_ROW, StatusTone,
-        },
+        icons::{executor_brand_icon, peer_icon},
+        theme::{FONT_STACK_MONO, FrostTheme, StatusTone},
         workbench::open_target::{OpenTargetSelection, open_target_split_button},
     },
 };
@@ -38,13 +24,14 @@ use crate::{
 /// Callbacks wired from `TaskWorkspaceView`.
 #[derive(Clone)]
 pub struct TaskWorkspaceCallbacks {
+    pub bot_name: String,
     pub on_back_to_matter: Rc<dyn Fn()>,
     pub on_close_panel: Rc<dyn Fn()>,
     pub on_open_diff_in_workbench: Rc<dyn Fn(Option<String>)>,
     pub on_open_target: Option<Rc<dyn Fn(OpenTargetSelection)>>,
 }
 
-/// Renders `TaskWorkspaceView` for `run` inside the right floating panel.
+/// Renders `TaskWorkspaceView` for `run` in the main work area.
 #[allow(clippy::too_many_arguments)]
 pub fn task_workspace_card(
     theme: Signal<FrostTheme>,
@@ -57,7 +44,6 @@ pub fn task_workspace_card(
 ) -> View {
     let strings = UiStrings::for_locale(locale);
     let p = theme.get().palette();
-    let hover_bg = p.control_hover;
 
     let back_cb = Rc::clone(&callbacks.on_back_to_matter);
     let close_cb = Rc::clone(&callbacks.on_close_panel);
@@ -70,144 +56,335 @@ pub fn task_workspace_card(
         .unwrap_or_else(|| workspace_fallback_path.to_owned());
     let dark = theme.get().is_dark();
 
-    let header = view()
-        .h(px(CARD_HEADER_HEIGHT))
-        .px(px(12.0))
-        .border_b_1()
-        .border_color(p.hairline)
+    use crate::state::{AppCommand, RuntimeBridge};
+    use crate::ui::icons::PeerIconName as Icon;
+    use std::sync::Arc;
+    let b = use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
+    let bot = callbacks.bot_name;
+    let panel = crate::ui::columns::current();
+    let width = panel.window.get() - panel.left();
+    let narrow = super::fixture::suite("narrow-task-workspace");
+    let session = signal(serde_json::Value::Null);
+    let info = signal(super::fixture::suite("task-workspace-main-stage"));
+    let label = |s: String| {
+        text(s)
+            .truncate()
+            .text_size(px(12.5))
+            .text_color(p.graphite_base)
+    };
+    let mut header = view()
+        .h(px(48.))
+        .flex_shrink_0()
+        .px(px(14.))
         .flex_row()
         .items_center()
-        .justify_between()
-        .gap(px(6.0))
-        .flex_shrink_0()
+        .gap(px(5.))
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
+                .max_w(px(110.))
                 .min_w_0()
+                .cursor_pointer()
+                .on_press(move || close_cb())
+                .child(label(bot)),
+        )
+        .child(peer_icon(Icon::ChevronRight, 12., p.graphite_mute))
+        .child(
+            view()
                 .flex_1()
+                .min_w_0()
+                .cursor_pointer()
+                .label("返回任务书")
+                .on_press(move || back_cb())
+                .child(label(detail.display_heading())),
+        )
+        .child(executor_brand_icon(
+            &run.executor_kind,
+            run.manifest_id.as_deref(),
+            14.,
+            dark,
+        ))
+        .child(
+            view()
+                .max_w(px(110.))
+                .min_w_0()
+                .child(label(run.role_label.clone())),
+        );
+    if width > 650.
+        && !narrow
+        && let Some(m) = run.model.clone()
+    {
+        header = header.child(view().max_w(px(180.)).child(neutral_badge(theme, m)));
+    }
+    header = header.child(icon_button(
+        theme,
+        Icon::Info,
+        16.,
+        28.,
+        "执行详情",
+        move || info.get(),
+        move || info.update(|v| *v = !*v),
+    ));
+    let mut stage = view().flex_1().min_w_0().min_h_0().flex_col();
+    if let Some(path) = run
+        .worktree_path
+        .clone()
+        .filter(|p| !p.is_empty() && *p != workspace_fallback_path)
+    {
+        let facts = detail
+            .worktree_facts
+            .as_ref()
+            .filter(|f| f.worktree_path.as_ref() == Some(&path));
+        let base = facts
+            .and_then(|f| f.base_ref.as_deref())
+            .or(run.base_sha.as_deref())
+            .unwrap_or("基线未确认");
+        let branch = facts
+            .and_then(|f| f.branch.as_deref())
+            .unwrap_or("隔离工作区");
+        let repo = workspace_fallback_path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        let expanded = signal(false);
+        stage = stage.child(
+            view()
+                .px(px(16.))
+                .py(px(4.))
+                .flex_col()
+                .gap(px(4.))
+                .cursor_pointer()
+                .on_press(move || expanded.update(|x| *x = !*x))
                 .child(
                     view()
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(RADIUS_CHIP))
-                        .hover(move |s| s.bg(hover_bg))
-                        .cursor_pointer()
                         .flex_row()
+                        .gap(px(8.))
                         .items_center()
-                        .gap(px(4.0))
-                        .flex_shrink_0()
-                        .on_press(move || back_cb())
-                        .label(detail.display_heading())
-                        .child(peer_icon(PeerIconName::ChevronLeft, 13.0, p.graphite_soft))
+                        .child(peer_icon(Icon::GitBranch, 14., p.graphite_soft))
                         .child(
-                            text(format!("#{}", detail.number))
-                                .text_size(px(FONT_SIZE_MICRO))
+                            view().flex_1().min_w_0().child(
+                                text(format!("{repo}   ·   {base}   /   {branch}"))
+                                    .font_family(FONT_STACK_MONO)
+                                    .text_size(px(11.))
+                                    .truncate()
+                                    .text_color(p.graphite_soft),
+                            ),
+                        )
+                        .child(peer_icon(Icon::ChevronDown, 12., p.graphite_soft)),
+                )
+                .child(dynamic(move || {
+                    if expanded.get() {
+                        view().child(
+                            text(path.clone())
+                                .text_size(px(11.))
                                 .text_color(p.graphite_soft),
-                        ),
-                )
-                .child(
-                    text("/")
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_mute),
-                )
-                .child(executor_brand_icon(
-                    &run.executor_kind,
-                    run.manifest_id.as_deref(),
-                    15.0,
-                    dark,
-                ))
-                .child(
-                    text(run.role_label.clone())
-                        .text_size(px(FONT_SIZE_META))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .truncate()
-                        .text_color(p.graphite_base),
-                ),
-        )
-        .child(icon_button(
-            theme,
-            PeerIconName::Close,
-            13.5,
-            26.0,
-            strings.work_panel_close,
-            || false,
-            move || close_cb(),
-        ));
-
-    // Worktree & locked baseline metadata card
-    let mut meta_card = raised_section_card(theme)
-        .p(px(11.0))
-        .flex_col()
-        .gap(px(7.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(run.role_label.clone())
-                        .text_size(px(FONT_SIZE_TITLE))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.graphite_base),
-                )
-                .child(neutral_badge(
-                    theme,
-                    if run.is_read_only {
-                        strings.matter_readonly_run_tag
+                        )
                     } else {
-                        strings.matter_write_run_tag
-                    },
-                )),
-        )
-        .child(
-            view()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    text(strings.task_workspace_worktree)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_soft),
-                )
-                .child(
-                    text(target_dir.clone())
-                        .font_family(FONT_STACK_MONO)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_base),
-                ),
-        );
-
-    if let Some(ref sha) = run.base_sha {
-        meta_card = meta_card.child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(strings.task_workspace_baseline)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_soft),
-                )
-                .child(
-                    text(sha.chars().take(12).collect::<String>())
-                        .font_family(FONT_STACK_MONO)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_base),
-                ),
+                        view()
+                    }
+                })),
         );
     }
-
-    // Action bar: Open Diff in Workbench + OpenTargetSplitButton
-    let actions = view()
+    let ws = detail.workspace_id.clone();
+    let mid = detail.matter_id.clone();
+    let sid = run.session_id.clone();
+    let active = run.is_active() && !detail.is_terminal();
+    let epoch = run.follow_up_epoch;
+    let plan_open = signal(false);
+    stage = stage
+        .child(crate::ui::conversation::approvals::pending(
+            theme,
+            strings,
+            ws.clone(),
+            Some(sid.clone()),
+        ))
+        .child(super::worker_stream::live(
+            theme,
+            strings,
+            ws.clone(),
+            run,
+            session,
+        ))
+        .child(dynamic(move || {
+            let s = session.get();
+            let plan = &s["workingPlan"];
+            if plan["epoch"] != epoch || !active {
+                return view();
+            }
+            let mut v = view()
+                .px(px(20.))
+                .py(px(6.))
+                .gap(px(5.))
+                .cursor_pointer()
+                .label("工作计划")
+                .on_press(move || plan_open.update(|v| *v = !*v))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(peer_icon(Icon::ListPanel, 14., p.graphite_soft))
+                        .child(
+                            text(format!(
+                                "工作计划  {} / {}  {}",
+                                plan["completed"],
+                                plan["total"],
+                                plan["summary"].as_str().unwrap_or_default()
+                            ))
+                            .text_size(px(12.))
+                            .text_color(p.graphite_soft),
+                        ),
+                );
+            if plan_open.get() {
+                let mut list = view().flex_col();
+                for item in plan["steps"].as_array().into_iter().flatten() {
+                    list = list.child(
+                        text(item["title"].as_str().unwrap_or_default().to_owned())
+                            .text_size(px(12.))
+                            .text_color(p.graphite_base),
+                    );
+                }
+                v = v.child(scroll().max_h(px(128.)).child(list));
+            }
+            v
+        }));
+    let mut bar = view()
+        .h(px(40.))
+        .flex_shrink_0()
+        .px(px(16.))
         .flex_row()
         .items_center()
-        .justify_between()
-        .gap(px(6.0))
-        .child(primary_button(
+        .gap(px(8.))
+        .child(status_dot(
+            if active {
+                StatusTone::Running
+            } else if run.is_failed() {
+                StatusTone::Error
+            } else {
+                StatusTone::Idle
+            },
+            6.,
+            None,
+            p,
+        ))
+        .child(
+            view().min_w_0().flex_1().child(label(
+                if active {
+                    "执行中"
+                } else if run.is_failed() {
+                    "执行异常"
+                } else {
+                    "执行记录"
+                }
+                .into(),
+            )),
+        );
+    if active {
+        let stopping = run.state == "stopping";
+        let stop = b.clone();
+        let w = ws.clone();
+        let m = mid.clone();
+        bar = bar.child(
+            secondary_button(
+                theme,
+                if stopping { "停止中" } else { "停止" },
+                Some(Icon::Stop),
+                move || {
+                    if !stopping && !session.get_untracked().is_null() {
+                        stop.send_worker_command(AppCommand::StopMatterSession(
+                            w.clone(),
+                            m.clone(),
+                            sid.clone(),
+                        ));
+                    }
+                },
+            )
+            .flex_shrink_0()
+            .test_id("task-stop"),
+        );
+    } else if detail.finalization_retryable {
+        bar = bar.child(secondary_button(
+            theme,
+            "重试收尾",
+            Some(Icon::Refresh),
+            move || {
+                b.send_worker_command(AppCommand::RetryMatterFinalization {
+                    workspace_id: ws.clone(),
+                    matter_id: mid.clone(),
+                    operation_id: crate::ui::shell::next_op_id("reopen"),
+                })
+            },
+        ));
+    } else {
+        let key = crate::rpc::worker_conversation::RunKey {
+            ws: ws.clone(),
+            session: sid,
+            epoch,
+            expected: run.worker_conversation_id.clone(),
+        };
+        let operation = crate::ui::shell::next_op_id("verify");
+        bar = bar.child(dynamic(move || {
+            let Some(params) = key.review(&session.get(), &operation) else {
+                return view();
+            };
+            let bridge = b.clone();
+            let workspace_id = ws.clone();
+            let matter_id = mid.clone();
+            secondary_button(theme, "重新核验", Some(Icon::Refresh), move || {
+                bridge.send_worker_command(AppCommand::ReverifyMatterSession {
+                    workspace_id: workspace_id.clone(),
+                    matter_id: matter_id.clone(),
+                    params: params.clone(),
+                });
+            })
+        }));
+        let k = super::matter_composer::key(detail, Some(run));
+        bar = bar.child(secondary_button(
+            theme,
+            "起草重跑",
+            Some(Icon::Repeat),
+            super::matter_composer::quote(k, "请重新执行本任务书并核对验收条件。".into()),
+        ));
+    }
+    stage = stage.child(bar).child(super::matter_composer::composer(
+        theme,
+        detail,
+        Some((run, session)),
+        None,
+    ));
+    let mut inspector = view()
+        .flex_col()
+        .gap(px(12.))
+        .p(px(16.))
+        .child(label("执行详情".into()))
+        .child(super::prose(theme, strings, &detail.goal))
+        .child(label("原始委派".into()))
+        .child(super::prose(
+            theme,
+            strings,
+            if detail.spec_markdown.is_empty() {
+                &detail.title
+            } else {
+                &detail.spec_markdown
+            },
+        ))
+        .child(label("证据与核验".into()))
+        .child(super::prose(theme, strings, &run.summary));
+    for path in detail.evidence_refs.iter().chain(&run.changed_files) {
+        inspector = inspector.child(label(path.clone()));
+    }
+    inspector = inspector
+        .child(super::matter_composer::coordination(
+            theme,
+            detail,
+            Some(run),
+        ))
+        .child(label("模型与分支".into()))
+        .child(label(run.model.clone().unwrap_or_default()))
+        .child(label(target_dir.clone()))
+        .child(secondary_button(
             theme,
             strings.task_workspace_open_diff,
-            Some(PeerIconName::FileText),
+            Some(Icon::FileText),
             move || diff_cb(None),
         ))
         .child(open_target_split_button(
@@ -219,106 +396,68 @@ pub fn task_workspace_card(
             airspace,
             callbacks.on_open_target.clone(),
         ));
-
-    // Step trajectory
-    let mut steps_card = raised_section_card(theme)
-        .p(px(11.0))
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            text(strings.task_workspace_steps)
-                .text_size(px(FONT_SIZE_META))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.graphite_base),
-        );
-    for step in &run.steps {
-        let tone = match step.status {
-            QuietStepStatus::Idle => StatusTone::Idle,
-            QuietStepStatus::Done => StatusTone::Success,
-            QuietStepStatus::Running => StatusTone::Running,
-            QuietStepStatus::Warning => StatusTone::Warning,
-            QuietStepStatus::Failed => StatusTone::Error,
-        };
-        steps_card = steps_card.child(
-            view()
-                .p(px(8.0))
-                .rounded(px(RADIUS_ROW))
-                .bg(p.paper_sunken)
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(status_dot(tone, 6.0, None, p))
-                        .child(
-                            text(step.tool_name.clone())
-                                .text_size(px(FONT_SIZE_META))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.graphite_base),
-                        ),
-                )
-                .when(!step.result_summary.trim().is_empty(), |col| {
-                    col.child(super::prose(theme, strings, &step.result_summary))
-                }),
-        );
-    }
-
-    // Changed files summary
-    let mut changed_card = raised_section_card(theme)
-        .p(px(11.0))
-        .flex_col()
-        .gap(px(5.0))
-        .child(
-            text(strings.matter_report_heading)
-                .text_size(px(FONT_SIZE_META))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.graphite_base),
-        )
-        .child(super::prose(theme, strings, &run.summary));
-    for cf in &run.changed_files {
-        let open_file_diff = Rc::clone(&callbacks.on_open_diff_in_workbench);
-        let path_clone = cf.clone();
-        changed_card = changed_card.child(
-            view()
-                .px(px(8.0))
-                .py(px(5.0))
-                .rounded(px(RADIUS_CHIP))
-                .bg(p.paper_sunken)
-                .hover(move |s| s.bg(hover_bg))
-                .cursor_pointer()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .on_press(move || open_file_diff(Some(path_clone.clone())))
-                .child(
-                    text(cf.clone())
-                        .font_family(FONT_STACK_MONO)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .truncate()
-                        .text_color(p.graphite_base),
-                )
-                .child(peer_icon(PeerIconName::ChevronRight, 12.0, p.graphite_mute)),
-        );
-    }
-
-    let panel = crate::ui::columns::current();
-    floating_card(theme)
-        .style_with(move |s| s.w(px(panel.right())))
+    let side = view()
+        .w(px(if width >= 960. {
+            356.
+        } else {
+            (width * 0.88).clamp(260., 356.)
+        }))
         .flex_shrink_0()
+        .bg(p.paper_base)
+        .border_l(px(1.))
+        .border_color(p.hairline)
+        .style_with(move |s| {
+            if !info.get() {
+                s.hidden()
+            } else if width < 960. || narrow {
+                s.absolute().right(px(0.)).top(px(0.)).bottom(px(0.))
+            } else {
+                s
+            }
+        })
+        .child(scroll().flex_1().child(inspector));
+    let area = view()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
         .flex_col()
+        .bg(p.paper_base)
         .child(header)
         .child(
-            scroll().flex_1().child(
-                view()
-                    .p(px(12.0))
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(meta_card)
-                    .child(actions)
-                    .child(steps_card)
-                    .child(changed_card),
-            ),
-        )
+            view()
+                .relative()
+                .min_h_0()
+                .flex_1()
+                .flex_row()
+                .child(stage)
+                .child(side),
+        );
+    if narrow {
+        view()
+            .flex_1()
+            .items_center()
+            .child(view().w(px(426.)).h_full().child(area))
+    } else {
+        area
+    }
+}
+
+#[test]
+fn breadcrumb_ends_before_executor() {
+    let source = include_str!("task_workspace.rs");
+    let header = source
+        .split_once("let mut header =")
+        .unwrap()
+        .1
+        .split_once("header = header.child")
+        .unwrap()
+        .0;
+    assert_eq!(header.matches("Icon::ChevronRight").count(), 1);
+    assert!(
+        !header
+            .split_once("detail.display_heading()")
+            .unwrap()
+            .1
+            .contains("ChevronRight")
+    );
 }

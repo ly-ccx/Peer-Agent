@@ -261,7 +261,7 @@ pub(crate) fn open_directory_identity(path: &Path) -> io::Result<same_file::Hand
     same_file::Handle::from_file(file)
 }
 
-pub(crate) fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
+pub fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         let fd = rustix::fs::open(

@@ -117,6 +117,18 @@ fn row(id: &str, usage: &RuntimeTurnUsage, attribution: &Value) -> Result<Value>
     if attribution_cost_basis(attribution) == CostBasis::SubscriptionEquivalent {
         row["costBasis"] = json!(CostBasis::SubscriptionEquivalent);
     }
+    if usage.request_breakdown.is_empty()
+        && let Some(amount) = attribution["estimatedCost"]
+            .as_str()
+            .and_then(DecimalAmount::parse)
+        && let Some(unit) = attribution["currency"]
+            .as_str()
+            .filter(|s| peer_protocol::model_pricing::valid_currency(s))
+    {
+        row["estimatedCost"] = json!(amount);
+        row["currency"] = json!(unit);
+        row["catalogVersion"] = attribution["catalogVersion"].clone();
+    }
     if !usage.request_breakdown.is_empty() {
         use std::collections::BTreeMap;
         let mut totals = BTreeMap::<_, DecimalAmount>::new();

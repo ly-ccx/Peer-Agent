@@ -90,6 +90,7 @@ fn probe_failure(
         }
         Some(
             code @ ("runtime_model_catalog_timeout"
+            | "runtime_catalog_probe_timeout"
             | "runtime_catalog_invalid_cursor"
             | "runtime_catalog_cursor_loop"
             | "runtime_catalog_page_limit"
@@ -153,6 +154,10 @@ impl RuntimeCatalog {
         (probe, failure)
     }
 
+    /// Only for a targeted recheck, not background refreshes or setDefault.
+    pub fn recheck_account(instance: &crate::manifest::FrozenRuntimeInstance) {
+        super::instance::recheck_account(instance)
+    }
     pub async fn probe_configured(
         instance: &crate::manifest::FrozenRuntimeInstance,
     ) -> (
@@ -334,6 +339,11 @@ mod tests {
             (None, "runtime_probe_timeout", "version"),
             (Some("0.174.0"), "runtime_probe_timeout", "handshake"),
             (None, "runtime_spawn_failed", "version"),
+            (
+                Some("0.179.0"),
+                "runtime_catalog_probe_timeout",
+                "model_catalog",
+            ),
             (None, "runtime_probe_unavailable", "resolve"),
         ] {
             probe.version = version.map(str::to_owned);

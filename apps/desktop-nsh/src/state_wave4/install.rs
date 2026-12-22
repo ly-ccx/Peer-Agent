@@ -7,6 +7,38 @@ pub enum Installation {
     Failed(String, String),
     Installed(String, bool),
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstallLog {
+    pub phase: String,
+    pub login_target: Option<String>,
+    pub lines: std::collections::VecDeque<String>,
+    pub truncated: bool,
+}
+impl InstallLog {
+    fn record(&mut self, phase: &str, detail: Option<&str>) {
+        self.phase = phase.into();
+        if let Some(line) = detail.filter(|s| !s.trim().is_empty()) {
+            if self.lines.len() >= 32 {
+                self.truncated = true;
+                self.lines.pop_front();
+            }
+            let clean: String = line.chars().filter(|c| !c.is_control()).take(240).collect();
+            self.truncated |= line.chars().count() > 240;
+            self.lines.push_back(clean);
+        }
+    }
+}
+
+#[test]
+fn bounded_install_log_keeps_tail() {
+    let mut log = InstallLog::default();
+    for i in 0..35 {
+        log.record("downloading", Some(&i.to_string()));
+    }
+    assert!(log.truncated);
+    assert_eq!(log.lines.len(), 32);
+    assert_eq!(log.lines[0], "3");
+}
 pub(super) async fn run(
     rpc: &PeerRpcClient,
     b: &Arc<RuntimeBridge>,
@@ -23,7 +55,7 @@ pub(super) async fn run(
     }
     let operation = next_operation_id("install");
     let mut events = rpc.subscribe_events();
-    let request = rpc.runtime_install(&id, &operation);
+    let request = rpc.runtime_install(&id, &operation, target.is_some());
     tokio::pin!(request);
     let result = loop {
         tokio::select! {
@@ -31,8 +63,12 @@ pub(super) async fn run(
             event=events.recv()=>match event{
                 Ok(peer_core_rpc::LocalCoreEvent::Notification{method,params}) if method=="runtime.install.progress" && params["operationId"]==operation && params["manifestId"]==id=>{
                     let percent=params["percent"].as_u64().filter(|v|*v<=100);
-                    b.update_snapshot(|s|s.installation=Some(Installation::Running(id.clone(),target.clone(),percent)));
+                    b.update_snapshot(|s|{
+                        s.install_log.record(params["phase"].as_str().unwrap_or_default(),params["detail"].as_str());
+                        s.installation=Some(Installation::Running(id.clone(),target.clone(),percent));
+                    });
                 },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>b.update_snapshot(|s|s.install_log.truncated=true),
                 Err(_)=>break request.await,
                 _=>{}
             }
@@ -48,6 +84,10 @@ pub(super) async fn run(
             _ => "failed",
         });
     }
+    b.update_snapshot(|s| {
+        s.install_log.record("saving", None);
+        s.installation = Some(Installation::Running(id.clone(), target.clone(), None))
+    });
     let mut instance = if let Some(target) = target {
         let Some(config) = dir
             .configured
@@ -83,13 +123,28 @@ pub(super) async fn run(
     let Some(instance_id) = instance_id.as_str() else {
         return fail("save");
     };
+    b.update_snapshot(|s| {
+        s.install_log.record("probing", None);
+        s.runtime_directory
+            .entries
+            .retain(|e| e.instance_id != instance_id);
+    });
     hydrate_instance(rpc, b, instance_id).await;
     b.update_snapshot(|s| {
-        let ready = s
+        let entry = s
             .runtime_directory
             .entries
             .iter()
-            .any(|e| instance_id == e.instance_id && e.admitted);
-        s.installation = Some(Installation::Installed(id.clone(), ready));
+            .find(|e| e.instance_id == instance_id);
+        let ready = entry.is_some_and(|e| e.admitted);
+        let login = entry.is_some_and(|e| e.probe_state == "auth_required");
+        if login {
+            s.install_log.login_target = Some(instance_id.into());
+        }
+        s.installation = Some(if ready || login {
+            Installation::Installed(id.clone(), ready)
+        } else {
+            Installation::Failed(id.clone(), "probe".into())
+        });
     });
 }

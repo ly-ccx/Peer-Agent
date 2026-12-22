@@ -53,6 +53,7 @@ export interface RuntimeDeclaredCapabilities {
   readonly modelCatalog: boolean;
   readonly usageAccounting: boolean;
   readonly mcpInjection: boolean;
+  readonly managedCliControl?: boolean;
   readonly nativeBrowser: boolean;
 }
 
@@ -78,6 +79,13 @@ export interface RuntimeManifest {
   readonly acpPolicy?: {
     readonly verifiedVersion: string;
     readonly environment: Readonly<Record<string, string>>;
+  };
+  readonly authActions?: {
+    readonly loginCommand: readonly string[];
+    readonly statusCommand: readonly string[];
+    readonly configDirEnv: string | null;
+    readonly officialDocsUrl: string;
+    readonly interactiveHint: string | null;
   };
   readonly authModes: readonly RuntimeAuthModeSpec[];
   readonly permissionMapping: RuntimePermissionProjection;
@@ -124,6 +132,7 @@ export interface RuntimeInstanceStoreSnapshot {
   readonly revision: number;
   readonly defaultInstanceId: string;
   readonly instances: readonly RuntimeInstanceConfig[];
+  readonly dismissedManifests?: readonly string[];
 }
 
 export interface RuntimeInstanceList extends RuntimeInstanceStoreSnapshot {
@@ -158,6 +167,19 @@ export interface RuntimeInstanceProbeResult extends Omit<RuntimeProbeResult, 'ad
   readonly manifestId: string;
   readonly transport: RuntimeTransport;
   readonly installationPath: string | null;
+  readonly displayPath?: string | null;
+  readonly effectiveConfigDir?: string | null;
+  readonly configDirSource?: 'instance' | 'environment' | 'default' | null;
+  readonly resolvedPath?: string | null;
+  readonly installState?: 'uninstalled' | 'installed' | 'broken';
+  readonly protocolState?: 'unprobed' | 'passed' | 'failed';
+  readonly authState?: 'authenticated' | 'auth_required' | 'unknown' | 'anonymous_allowed' | 'not_applicable';
+  readonly catalogSource?: 'live_verified' | 'cli_reported_unverified' | 'empty';
+  readonly state?: 'uninstalled' | 'unconfigured' | 'auth_required' | 'error' | 'ready' | 'connected';
+  readonly configured?: boolean;
+  readonly statusDiagnostic?: string;
+  readonly rawModelCount?: number;
+  readonly visibleModelCount?: number;
   readonly elapsedMs?: number;
   readonly admitted: boolean;
   readonly admissionCode: string | null;
@@ -210,6 +232,10 @@ export interface RuntimeManifestRpc {
     params: RuntimeInstancesProbeInput;
     result: RuntimeInstancesProbeResult;
   };
+  'runtime.openLoginTerminal': {
+    params: { readonly instanceId: string; readonly expectedRevision: number };
+    result: { readonly revision: number; readonly opened: boolean; readonly requiresReprobe: true };
+  };
   'runtime.install': {
     params: RuntimeInstallInput;
     result: RuntimeInstallResult;
@@ -226,6 +252,9 @@ export type RuntimeInstallPhase =
   | 'preparing'
   | 'downloading'
   | 'verifying'
+  | 'installing'
+  | 'saving'
+  | 'probing'
   | 'extracting'
   | 'installing_package'
   | 'done'
@@ -248,6 +277,8 @@ export type RuntimeInstallResult =
     readonly installKind: ManagedInstallKind;
     readonly installedVersion: string;
     readonly binaryPath: string;
+    readonly displayPath?: string;
+    readonly resolvedPath?: string | null;
     readonly launchArgs: readonly string[];
     readonly env?: Readonly<Record<string, string>>;
     readonly managedDir: string;

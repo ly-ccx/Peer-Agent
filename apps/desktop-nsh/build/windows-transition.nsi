@@ -41,33 +41,79 @@ Function .onInit
   IfErrors +2 0
     StrCpy $IsUpdatedFlag "1"
 
-  ; Reuse prior per-user Electron InstallLocation unless /D=<dir> overrode $INSTDIR.
-  IfFileExists "$INSTDIR\Peer Agent.exe" init_done 0
-    ReadRegStr $R2 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" "InstallLocation"
-    StrCmp $R2 "" 0 apply_prev
-    ReadRegStr $R2 HKCU "Software\Peer Agent" "InstallLocation"
-    StrCmp $R2 "" init_done 0
-  apply_prev:
-    StrCpy $INSTDIR $R2
-  init_done:
+  ; NSIS applies /D after InstallDirRegKey. Never override it in .onInit.
 FunctionEnd
 
+!macro CloseInstalled
+  ; Pass the directory as data, never as PowerShell source.
+  System::Call 'kernel32::SetEnvironmentVariableW(w "PEER_INSTALL_ROOT", w "$INSTDIR") i.r0'
+  StrCmp $0 0 busy
+  nsExec::ExecToStack /TIMEOUT=20000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$ErrorActionPreference = $\'Stop$\'; $$targets = @([IO.Path]::Combine($$env:PEER_INSTALL_ROOT,$\'Peer Agent.exe$\'), [IO.Path]::Combine($$env:PEER_INSTALL_ROOT,$\'resources\bin\peer-native.exe$\')); $$apps = @(Get-Process | Where-Object { $$targets -contains $$_.Path }); foreach ($$app in $$apps) { [void]$$app.CloseMainWindow() }; foreach ($$app in $$apps) { if (-not $$app.WaitForExit(6000)) { exit 1 } }; exit 0"'
+  Pop $0
+  Pop $1
+  StrCmp $0 0 stopped
+  busy:
+    MessageBox MB_OK|MB_ICONSTOP "Close Peer Agent in $INSTDIR and retry." /SD IDOK
+    Abort
+  stopped:
+!macroend
+
 Section "Install"
-  ; 1. Stop running legacy or current processes quietly before replacing files.
-  nsExec::ExecToStack 'taskkill /F /IM "Peer Agent.exe" /T'
-  Pop $0
-  Pop $1
-  nsExec::ExecToStack 'taskkill /F /IM "peer-native.exe" /T'
-  Pop $0
-  Pop $1
-  Sleep 250
-
+  IfFileExists "$INSTDIR\.peer-stage" blocked
+  IfFileExists "$INSTDIR\.peer-backup" blocked
+  IfFileExists "$INSTDIR\resources\*.*" 0 stage
+  IfFileExists "$INSTDIR\Peer Agent.exe" stage blocked
+  blocked:
+    MessageBox MB_OK|MB_ICONSTOP "Check the existing installation and recovery files in $INSTDIR." /SD IDOK
+    Abort
+  stage:
+  !insertmacro CloseInstalled
+  ClearErrors
+  SetOutPath "$INSTDIR\.peer-stage"
+  File /r "${STAGE_DIR}\*.*"
+  WriteUninstaller "$INSTDIR\.peer-stage\unins000.exe"
   SetOutPath "$INSTDIR"
-
+  IfErrors failed
+  IfFileExists "$INSTDIR\.peer-stage\Peer Agent.exe" 0 failed
+  IfFileExists "$INSTDIR\.peer-stage\resources\bin\peer-native.exe" 0 failed
+  IfFileExists "$INSTDIR\.peer-stage\resources\bin\peer-credential-helper.exe" 0 failed
+  CreateDirectory "$INSTDIR\.peer-backup"
+  IfErrors failed
+  IfFileExists "$INSTDIR\Peer Agent.exe" 0 +3
+    Rename "$INSTDIR\Peer Agent.exe" "$INSTDIR\.peer-backup\Peer Agent.exe"
+    IfErrors rollback
+  IfFileExists "$INSTDIR\resources" 0 +3
+    Rename "$INSTDIR\resources" "$INSTDIR\.peer-backup\resources"
+    IfErrors rollback
+  IfFileExists "$INSTDIR\unins000.exe" 0 +3
+    Rename "$INSTDIR\unins000.exe" "$INSTDIR\.peer-backup\unins000.exe"
+    IfErrors rollback
+  Rename "$INSTDIR\.peer-stage\resources" "$INSTDIR\resources"
+  IfErrors rollback
+  Rename "$INSTDIR\.peer-stage\Peer Agent.exe" "$INSTDIR\Peer Agent.exe"
+  IfErrors undo_resources
+  Rename "$INSTDIR\.peer-stage\unins000.exe" "$INSTDIR\unins000.exe"
+  IfErrors undo_exe
+  RMDir /r "$INSTDIR\.peer-backup"
+  RMDir "$INSTDIR\.peer-stage"
+  Goto installed
+  undo_exe:
+    Rename "$INSTDIR\Peer Agent.exe" "$INSTDIR\.peer-stage\Peer Agent.exe"
+  undo_resources:
+    Rename "$INSTDIR\resources" "$INSTDIR\.peer-stage\resources"
+  rollback:
+    Rename "$INSTDIR\.peer-backup\resources" "$INSTDIR\resources"
+    Rename "$INSTDIR\.peer-backup\Peer Agent.exe" "$INSTDIR\Peer Agent.exe"
+    Rename "$INSTDIR\.peer-backup\unins000.exe" "$INSTDIR\unins000.exe"
+    RMDir "$INSTDIR\.peer-backup"
+  failed:
+    SetOutPath "$TEMP"
+    RMDir /r "$INSTDIR\.peer-stage"
+    MessageBox MB_OK|MB_ICONSTOP "Installation failed. Check $INSTDIR\.peer-backup before retrying." /SD IDOK
+    Abort
+  installed:
   ; 2. Clean legacy Electron runtime artifacts inside $INSTDIR ONLY (never touch user data).
-  Delete "$INSTDIR\resources\app.asar"
-  Delete "$INSTDIR\resources\elevate.exe"
-  RMDir /r "$INSTDIR\resources\app.asar.unpacked"
+  ; Legacy resources\app.asar was removed with the backed-up resources directory.
   Delete "$INSTDIR\chrome_100_percent.pak"
   Delete "$INSTDIR\chrome_200_percent.pak"
   Delete "$INSTDIR\resources.pak"
@@ -85,9 +131,6 @@ Section "Install"
   Delete "$INSTDIR\LICENSES.chromium.html"
   RMDir /r "$INSTDIR\locales"
 
-  ; 3. Copy pure-Rust NSH payload (Peer Agent.exe, resources\bin\*, capabilities, marketplace).
-  File /r "${STAGE_DIR}\*.*"
-
   ; 4. Register peer:// deep-link protocol handler and Start Menu / Desktop shortcuts.
   WriteRegStr HKCU "Software\Classes\peer" "" "URL:Peer Agent Protocol"
   WriteRegStr HKCU "Software\Classes\peer" "URL Protocol" ""
@@ -99,14 +142,14 @@ Section "Install"
   CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\Peer Agent.exe"
 
   ; 5. Write uninstaller and Add/Remove Programs metadata.
-  WriteUninstaller "$INSTDIR\Uninstall ${APP_NAME}.exe"
+  ; nsh-updater preserves uninsNNN.exe during native ZIP updates.
   WriteRegStr HKCU "Software\${APP_NAME}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "Peer Agent"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall ${APP_NAME}.exe"'
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall ${APP_NAME}.exe" /S'
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\unins000.exe"'
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\unins000.exe" /S'
 
   ; 6. Relaunch Peer Agent on silent upgrade (/S), --updated, or interactive completion.
   IfSilent launch_app 0
@@ -116,13 +159,7 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
-  nsExec::ExecToStack 'taskkill /F /IM "Peer Agent.exe" /T'
-  Pop $0
-  Pop $1
-  nsExec::ExecToStack 'taskkill /F /IM "peer-native.exe" /T'
-  Pop $0
-  Pop $1
-
+  !insertmacro CloseInstalled
   Delete "$DESKTOP\${APP_NAME}.lnk"
   RMDir /r "$SMPROGRAMS\${APP_NAME}"
   DeleteRegKey HKCU "Software\Classes\peer"
@@ -130,6 +167,6 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\${APP_NAME}"
   RMDir /r "$INSTDIR\resources"
   Delete "$INSTDIR\Peer Agent.exe"
-  Delete "$INSTDIR\Uninstall ${APP_NAME}.exe"
+  Delete "$INSTDIR\unins000.exe"
   RMDir "$INSTDIR"
 SectionEnd

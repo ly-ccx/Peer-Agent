@@ -428,6 +428,9 @@ pub(super) fn validate_override(path: &Path) -> Result<PathBuf, &'static str> {
     {
         return Err("runtime_invalid_binary_override");
     }
+    if let Some(entry) = super::managed_entry::resolve(path) {
+        return entry;
+    }
     checked_executable(path).map_err(|_| "runtime_invalid_binary_override")
 }
 
@@ -455,7 +458,23 @@ async fn resolve_in_spec(
     return tokio::task::spawn_blocking(move || {
         let path = context.fast_path(discovery);
         match override_path {
-            Some(program) => Ok(path.resolved(validate_override(&program)?)),
+            Some(program) => {
+                let entry = validate_override(&program)?;
+                if entry
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                {
+                    return Ok(path.resolved(entry));
+                }
+                let node = path
+                    .dirs
+                    .iter()
+                    .find_map(|dir| executable(&dir.join("node.exe")))
+                    .ok_or("runtime_not_installed")?;
+                let mut launch = path.resolved(node);
+                launch.script = Some(entry);
+                Ok(launch)
+            }
             None => path.resolve(discovery),
         }
     })
@@ -1102,6 +1121,29 @@ printf 'ignored banner\n__PEER_PATH_BEGIN__\n%s/project-bin:.\n__PEER_PATH_END__
             shell::login_path(&context, OsStr::new(FINDER_PATH))
                 .await
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn omp_finder_discovery() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap();
+        let spec = &crate::manifest::ManifestCatalog::get("omp")
+            .unwrap()
+            .discovery;
+        assert_eq!(spec.default_acp_args, ["acp"]);
+        assert!(
+            spec.static_dirs_win
+                .iter()
+                .any(|s| s == r"%LOCALAPPDATA%\omp")
+        );
+        let program = write(home.join(".local/bin/omp"), "#!/bin/sh", 0o700);
+        assert_eq!(
+            resolve_in_spec(spec, context(&home), None)
+                .await
+                .unwrap()
+                .program,
+            program
         );
     }
 

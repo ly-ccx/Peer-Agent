@@ -1,4 +1,5 @@
 //! Control exits never pass through the legacy CliExit interpretation.
+mod input;
 mod parse;
 pub(crate) mod session;
 use crate::{
@@ -46,22 +47,23 @@ pub fn run(argv: &[String]) -> Option<ControlExit> {
     if matches!(argv, [core, hook] if core == "core" && hook == "--claude-pre-tool-use") {
         return None;
     }
-    if session::managed()
-        && !matches!(argv, [arg] if matches!(arg.as_str(), "version" | "help" | "--version" | "-v" | "--help" | "-h"))
+    if session::managed() && !matches!(argv,[v] if matches!(v.as_str(),"version"|"--version"|"-v"))
     {
-        let args = if argv.first().is_some_and(|s| s == "--json") {
-            &argv[1..]
-        } else {
-            argv
-        };
-        if !CONTROL
-            .iter()
-            .any(|d| args.starts_with(&d.path.iter().map(|s| s.to_string()).collect::<Vec<_>>()))
-        {
-            let (reply, exit) = envelope(Err(failure("PERMISSION_DENIED")), None);
-            let _ = writeln!(io::stdout().lock(), "{reply}");
-            return Some(exit);
+        let mut op = None;
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| failure("INTERNAL"))
+            .and_then(|rt| rt.block_on(input::invoke(argv, &mut op)));
+        let (reply, exit) = envelope(result, op.as_deref());
+        if exit != ControlExit::Success {
+            let _ = writeln!(io::stderr().lock(), "{reply}");
         }
+        return Some(if writeln!(io::stdout().lock(), "{reply}").is_ok() {
+            exit
+        } else {
+            ControlExit::Failure
+        });
     }
     let args = if argv.first().is_some_and(|s| s == "--json") {
         &argv[1..]
@@ -147,9 +149,6 @@ async fn execute(
     mut p: Value,
     op: Option<&str>,
 ) -> Reply<Value> {
-    if session::managed() {
-        return session::request(d, ws, p).await;
-    }
     let home = peer_protocol::data_home().ok_or_else(|| failure("DAEMON_REQUIRED"))?;
     if d.path[0] == "matter" {
         crate::doctor::require_current(&home)?;

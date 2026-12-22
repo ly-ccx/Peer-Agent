@@ -69,6 +69,19 @@ pub fn workbench_preview_view(
     on_cleanup_openui: Rc<dyn Fn(String)>,
 ) -> View {
     let p = theme.get().palette();
+    let has_content = preview.is_some_and(|p| {
+        !p.html_content.trim().is_empty() || !p.summary_fallback.trim().is_empty()
+    });
+    if !has_content && openui_results.is_empty() {
+        return view().p(px(12.)).child(
+            text(if strings.locale.is_zh() {
+                "暂无可预览的内容"
+            } else {
+                "Nothing to preview"
+            })
+            .text_color(p.graphite_soft),
+        );
+    }
     let web_ref = element_ref();
     let embedded_capture = RuntimeBridge::global().is_embedded_capture();
     let wv_avail = signal(webview_available_override.unwrap_or(false));
@@ -137,7 +150,7 @@ pub fn workbench_preview_view(
                             .as_ref()
                             .map(|pr| pr.summary_fallback.clone())
                             .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| strings.wb_preview_linux_fallback.to_owned());
+                            .unwrap_or_default();
                         view()
                             .p(px(12.0))
                             .rounded(px(RADIUS_ROW))
@@ -167,9 +180,9 @@ pub fn workbench_preview_view(
                         let raw_html = preview_cloned
                             .as_ref()
                             .map(|pr| pr.html_content.as_str())
-                            .unwrap_or("<div>Ready</div>");
+                            .unwrap_or_default();
                         match build_inline_canvas_html(raw_html, dark) {
-                            Ok(html) => view().w_full().h(px(220.0)).child(
+                            Ok(html) => view().w_full().h(px(488.0)).child(
                                 web_view_html(html, None)
                                     .incognito(true)
                                     .allow_navigation(Vec::<String>::new())
@@ -212,8 +225,8 @@ pub fn workbench_preview_view(
             view()
                 .flex_col()
                 .gap(px(10.0))
-                .child(preview_card)
-                .child(openui_section),
+                .when(has_content, |v| v.child(preview_card))
+                .when(!openui_results.is_empty(), |v| v.child(openui_section)),
         ),
     )
 }

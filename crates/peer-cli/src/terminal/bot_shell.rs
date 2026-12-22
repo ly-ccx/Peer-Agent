@@ -4027,6 +4027,8 @@ mod tests {
     async fn background_tick_keeps_the_lease_until_queued_work_can_continue() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("llm-providers.json"),r#"{"version":2,"channels":[{"id":"openai","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],"models":[{"id":"mock-entry","model":"mock-e2e-model","groupId":"openai","enabled":true,"apiKeyConfigured":true}]}"#).unwrap();
         let a = dir.path().join("a");
         let b = dir.path().join("b");
         std::fs::create_dir(&a).unwrap();
@@ -4083,6 +4085,8 @@ mod tests {
     async fn yielding_tui_does_not_reacquire_before_the_requesting_host() {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("llm-providers.json"),r#"{"version":2,"channels":[{"id":"openai","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],"models":[{"id":"mock-entry","model":"mock-e2e-model","groupId":"openai","enabled":true,"apiKeyConfigured":true}]}"#).unwrap();
         let workspace = directory.path().join("project");
         std::fs::create_dir(&workspace).unwrap();
         let mut prefs = theme_store::load_preferences(&home);

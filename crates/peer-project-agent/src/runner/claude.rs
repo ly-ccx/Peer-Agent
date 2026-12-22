@@ -256,6 +256,7 @@ impl ProjectAgentRunner {
             context_note,
         } = launched;
         let gateway_model = launch.model().map(str::to_owned);
+        content.gateway = gateway_model.is_some();
         let turn = launch.run(async {
             if let Some(previous) = &previous
                 && transcript()
@@ -349,6 +350,12 @@ impl ProjectAgentRunner {
                         return Err(err);
                     }
                 };
+                if let Some(att_root) = peer_runtime::providers::canonical_attachment_files_root(
+                    &self.data_home,
+                    opts.workspace_id,
+                ) {
+                    driver.set_attachment_read_root(att_root);
+                }
                 let bridge = ClaudeApprovalBridge::default();
                 let mut allowlist: Vec<String> = ClaudeApprovalBridge::capabilities().into();
                 let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![Box::new(bridge.clone())];
@@ -437,11 +444,17 @@ impl ProjectAgentRunner {
                             frozen.model = Some(model.to_owned());
                         }
                         if let Some(usage) = driver.observed_usage() {
+                            if let Some(value)=driver.observed_reference {
+                                let mut fields=json!(usage);
+                                fields["estimatedCost"]=json!(value.to_string());
+                                fields["currency"]=json!("USD");
+                                content.reported_usage=Some(fields);
+                            }
                             if content.turn_amounts.as_ref()!=Some(&usage){
                                 content.turn_amounts=Some(usage.clone());
                                 self.update_activity(opts.workspace_id,|a|{
                                     a.runtime_context_usage=Some(super::ContextWindow{used:usage.total_tokens,size:None});
-                                    a.usage=Some(usage.clone());
+                                    if !content.gateway{a.usage=Some(usage.clone());}
                                 });
                             }
                             content.context_usage = Some(json!({

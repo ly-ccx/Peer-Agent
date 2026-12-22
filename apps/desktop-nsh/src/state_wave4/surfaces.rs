@@ -42,7 +42,7 @@ pub(super) async fn skills(rpc: &PeerRpcClient, b: &RuntimeBridge) {
         }),
     }
 }
-pub(super) async fn refresh_automations(rpc: &PeerRpcClient, b: &RuntimeBridge) {
+pub(crate) async fn refresh_automations(rpc: &PeerRpcClient, b: &RuntimeBridge) {
     let (items, proposals) = tokio::join!(rpc.routines_list(), rpc.proposal_metadata());
     let Ok(v) = items else {
         b.update_snapshot(|s| s.command_error = Some("无法读取自动化列表".into()));
@@ -79,8 +79,16 @@ pub(super) async fn refresh_automations(rpc: &PeerRpcClient, b: &RuntimeBridge) 
     });
     let mut runs = Vec::new();
     for item in routines.iter().take(20) {
-        if let Ok(v) = rpc.runs(&item.id).await {
-            for run in v["items"].as_array().into_iter().flatten() {
+        let Ok(v) = rpc.runs(&item.id).await else {
+            b.update_snapshot(|s| s.command_error = Some("运行记录刷新失败，请重试。".into()));
+            return;
+        };
+        let Some(rows) = v["items"].as_array() else {
+            b.update_snapshot(|s| s.command_error = Some("运行记录暂不可用，请重试。".into()));
+            return;
+        };
+        {
+            for run in rows {
                 let status = run["status"].as_str().unwrap_or_default();
                 runs.push(AutomationRunRecord {
                     run_id: run["id"].as_str().unwrap_or_default().into(),
@@ -96,6 +104,8 @@ pub(super) async fn refresh_automations(rpc: &PeerRpcClient, b: &RuntimeBridge) 
                         "failed" => "未完成",
                         "skipped" => "已跳过",
                         "cancelled" => "已取消",
+                        "waiting_permission" => "等待授权",
+                        "waiting_user" => "等待回复",
                         "blocked" => "受阻",
                         "timed_out" => "已超时",
                         _ => "等待处理",

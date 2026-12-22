@@ -40,6 +40,7 @@ const MANIFESTS: &[(&str, &str)] = manifests!(
     "gemini_cli",
     "qwen_code",
     "kimi_cli",
+    "omp",
     "pi",
     "kiro",
     "cursor_agent",

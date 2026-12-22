@@ -80,8 +80,62 @@ impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
     }
 }
 
+const SEGMENT: usize = 64 * 1024;
+enum Frame {
+    Shared(std::sync::Arc<Vec<u8>>),
+    Segmented(Vec<Vec<u8>>),
+}
+impl Frame {
+    fn chunks(&self) -> &[Vec<u8>] {
+        match self {
+            Self::Shared(v) => std::slice::from_ref(v.as_ref()),
+            Self::Segmented(v) => v,
+        }
+    }
+    fn len(&self) -> usize {
+        self.chunks().iter().map(Vec::len).sum()
+    }
+}
+#[derive(Default)]
+struct Encoder {
+    parts: Vec<Vec<u8>>,
+    len: usize,
+}
+impl io::Write for Encoder {
+    fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
+        let count = bytes.len();
+        if count > MAX_FRAME_BYTES - self.len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JSON-RPC output frame too large",
+            ));
+        }
+        self.len += count;
+        while !bytes.is_empty() {
+            if self.parts.last().is_none_or(|v| v.len() == SEGMENT) {
+                self.parts.push(Vec::new());
+            }
+            let current = self.parts.last_mut().expect("segment created");
+            let take = bytes.len().min(SEGMENT - current.len());
+            current.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+        }
+        Ok(count)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl Encoder {
+    fn frame(mut self, message: &Value) -> io::Result<Frame> {
+        serde_json::to_writer(&mut self, message)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.parts.last_mut().expect("JSON is nonempty").push(b'\n');
+        Ok(Frame::Segmented(self.parts))
+    }
+}
 enum WriterMsg {
-    Frame(std::sync::Arc<Vec<u8>>, tokio::sync::OwnedSemaphorePermit),
+    Frame(Frame, tokio::sync::OwnedSemaphorePermit),
     Close,
 }
 
@@ -93,6 +147,7 @@ pub(crate) enum WritePriority {
 
 #[derive(Clone)]
 pub(crate) struct FrameWriter {
+    encoding: [std::sync::Arc<tokio::sync::Mutex<()>>; 2],
     budget: std::sync::Arc<tokio::sync::Semaphore>,
     budget_cap: usize,
     priority_budget: std::sync::Arc<tokio::sync::Semaphore>,
@@ -191,7 +246,9 @@ impl FrameWriterHandle {
                 match msg {
                     WriterMsg::Frame(frame, _permit) => {
                         let write_res = tokio::time::timeout(WRITE_TIMEOUT, async {
-                            writer.write_all(&frame).await?;
+                            for part in frame.chunks() {
+                                writer.write_all(part).await?;
+                            }
                             writer.flush().await
                         })
                         .await
@@ -211,6 +268,7 @@ impl FrameWriterHandle {
         let priority_cap = priority_byte_budget.max(1);
         Self {
             writer: FrameWriter {
+                encoding: Default::default(),
                 tx,
                 priority_tx,
                 budget: std::sync::Arc::new(tokio::sync::Semaphore::new(normal_cap)),
@@ -269,6 +327,15 @@ impl FrameWriter {
         priority: WritePriority,
         enqueue_timeout: Option<Duration>,
     ) -> io::Result<()> {
+        self.enqueue(Frame::Shared(bytes), priority, enqueue_timeout)
+            .await
+    }
+    async fn enqueue(
+        &self,
+        bytes: Frame,
+        priority: WritePriority,
+        enqueue_timeout: Option<Duration>,
+    ) -> io::Result<()> {
         if bytes.len() > MAX_FRAME_BYTES + 1 {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -310,8 +377,8 @@ impl FrameWriter {
     }
 
     pub(crate) async fn send_value(&self, message: &Value) -> io::Result<()> {
-        let bytes = encode_frame(message)?;
-        self.send_preencoded(bytes.into()).await
+        self.send_value_with_priority(message, WritePriority::Normal, None)
+            .await
     }
 
     pub(crate) async fn send_value_with_priority(
@@ -320,9 +387,21 @@ impl FrameWriter {
         priority: WritePriority,
         enqueue_timeout: Option<Duration>,
     ) -> io::Result<()> {
-        let bytes = encode_frame(message)?;
-        self.send_preencoded_with_priority(bytes.into(), priority, enqueue_timeout)
-            .await
+        let send = async {
+            // At most one not-yet-budgeted frame per lane. Control never waits on normal encoding.
+            let _guard = self.encoding[priority as usize].lock().await;
+            self.enqueue(Encoder::default().frame(message)?, priority, None)
+                .await
+        };
+        match enqueue_timeout {
+            Some(limit) => tokio::time::timeout(limit, send).await.unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "outbound write queue full",
+                ))
+            }),
+            None => send.await,
+        }
     }
 }
 

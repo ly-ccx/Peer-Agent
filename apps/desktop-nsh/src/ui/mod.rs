@@ -4,6 +4,7 @@
 
 mod action_feedback;
 pub mod airspace;
+pub(crate) mod ambient;
 pub(crate) mod appearance;
 pub mod automations;
 pub mod bot_settings;
@@ -15,6 +16,7 @@ pub(crate) mod columns;
 pub mod composer;
 pub mod controls;
 pub mod conversation;
+mod drafts;
 pub mod fda_guide;
 pub mod group;
 pub mod i18n;
@@ -24,6 +26,7 @@ pub mod mermaid;
 pub mod modals;
 pub mod motion;
 pub mod native_menu;
+mod navigation;
 pub mod qr;
 pub mod resource_window;
 pub mod roster;
@@ -208,7 +211,7 @@ fn dispatch_tray_action(
         TrayAction::NewConversation => {
             on_hide();
             main_open.set(true);
-            bridge.send_ui_command(AppCommand::SetOnboardingModalOpen(true));
+            bridge.send_ui_command(AppCommand::StartCurrentConversation);
         }
         TrayAction::Dismiss => {
             on_hide();
@@ -415,7 +418,11 @@ pub fn multi_window_app_view(
                         main_open.set(true);
                         b.send_ui_command(AppCommand::SetSearchModalOpen(true));
                     }
-                    AppMenuAction::NewConversation | AppMenuAction::NewBot => {
+                    AppMenuAction::NewConversation => {
+                        main_open.set(true);
+                        b.send_ui_command(AppCommand::StartCurrentConversation);
+                    }
+                    AppMenuAction::NewBot => {
                         main_open.set(true);
                         b.send_ui_command(AppCommand::SetOnboardingModalOpen(true));
                     }
@@ -741,7 +748,6 @@ pub fn multi_window_app_view(
                                         snap.projections.get(&ws).cloned(),
                                         snapshot_sig,
                                         route,
-                                        signal(matter::MatterDossierTab::SpecAndDelivery),
                                         signal(WorkbenchTabId::Files),
                                         signal(DocumentViewMode::Preview),
                                         signal(DiffDisplayMode::from(
@@ -808,15 +814,7 @@ pub fn multi_window_app_view(
                                 }),
                                 on_new_tab: Rc::new(move || {
                                     let tab = ResourceWindowTab {
-                                        id: format!(
-                                            "tab-{}",
-                                            snapshot_sig
-                                                .get_untracked()
-                                                .resource_windows
-                                                .windows
-                                                .len()
-                                                + 100
-                                        ),
+                                        id: super::ui::shell::next_op_id("tab"),
                                         title: "工作区文件".to_owned(),
                                         kind: WorkbenchTabId::Files,
                                         file_path: None,

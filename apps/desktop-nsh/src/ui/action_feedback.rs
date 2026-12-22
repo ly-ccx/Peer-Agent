@@ -1,13 +1,7 @@
 //! Non-blocking feedback for native menus and workbench commands.
 use super::workbench::open_target::OpenTargetSelection;
 use crate::state::RuntimeBridge;
-use nsh_core::{
-    element::{
-        ClipboardWrite,
-        desktop::{MenuItem, popup_menu},
-    },
-    prelude::*,
-};
+use nsh_core::{element::ClipboardWrite, prelude::*};
 use std::{rc::Rc, sync::Arc};
 
 pub(super) fn notice(b: &RuntimeBridge, zh: &str, en: &str) {
@@ -30,24 +24,34 @@ pub(super) fn copy(b: Arc<RuntimeBridge>, value: String) {
         }
     });
 }
+#[derive(Clone)]
+pub(super) struct LocalLink(pub Rc<dyn Fn(String)>);
 pub(super) fn link(b: Arc<RuntimeBridge>) -> Rc<dyn Fn(String)> {
+    let local = use_context::<LocalLink>();
     Rc::new(move |url| {
-        let zh = b.snapshot().locale.starts_with("zh");
-        let Ok(link) = reqwest::Url::parse(&url) else {
-            return notice(&b, "无法识别链接", "Invalid link");
+        let Some(link) = reqwest::Url::parse(&url)
+            .ok()
+            .filter(|link| matches!(link.scheme(), "http" | "https") && link.host_str().is_some())
+        else {
+            if let Some(route) = &local {
+                return route.0(url);
+            }
+            return notice(
+                &b,
+                "当前对话未绑定工作区。",
+                "No workspace is bound to this conversation.",
+            );
         };
-        if !matches!(link.scheme(), "http" | "https") || link.host_str().is_none() {
-            return notice(&b, "不支持此类链接", "Unsupported link");
-        }
-        // Display the destination. Never grant the sandbox openURL access.
+        let open = nsh_core::element::open_url(link.to_string());
         let bridge = b.clone();
-        let label = if zh { "复制链接" } else { "Copy link" };
-        let entries = vec![
-            MenuItem::new(link.host_str().unwrap()).disabled(true),
-            MenuItem::new(label).on_select(move || copy(bridge.clone(), url.clone())),
-        ];
         let _job = spawn(async move {
-            popup_menu(entries).await;
+            if !open.await {
+                notice(
+                    &bridge,
+                    "无法打开浏览器，请检查默认浏览器设置。",
+                    "Cannot open the default browser.",
+                )
+            }
         });
     })
 }

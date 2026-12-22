@@ -125,6 +125,7 @@ async fn daemon_permissions_and_auth_enforcement() {
 #[tokio::test]
 async fn daemon_shared_project_host_capability_scoping_and_shutdown_if_last() {
     let home = tempdir().expect("temp home");
+    std::fs::write(home.path().join("llm-providers.json"),r#"{"version":2,"channels":[{"id":"openai","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],"models":[{"id":"mock-entry","model":"mock-e2e-model","groupId":"openai","enabled":true,"apiKeyConfigured":true}]}"#).unwrap();
     let ws_dir = tempdir().expect("temp ws");
     fs::write(ws_dir.path().join("README.md"), "# Shared Daemon Repo\n").unwrap();
 

@@ -495,8 +495,24 @@ export type ProjectInputAttachment = {
 } & (
   | { readonly kind: 'image'; readonly dataUrl: string }
   | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'file'; readonly blobDigest: string }
   | { readonly kind: 'unsupported' }
 );
+
+/** Managed staging receipt issued by local Core for binary/large file uploads. */
+export type StageProjectAttachmentFileResult =
+  | {
+      readonly ok: true;
+      readonly blobDigest: string;
+      readonly name: string;
+      readonly mimeType: string;
+      readonly size: number;
+    }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message?: string;
+    };
 
 export interface ProjectInput {
   readonly lockedRuntime?: import('./project.js').LockedConversationRuntime;

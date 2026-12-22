@@ -5,28 +5,29 @@
 #![forbid(unsafe_code)]
 
 mod install;
+mod pairing;
 mod surfaces;
 use crate::{
     rpc::{
         AppearanceDiffStyle, AutomationCenterState, AutomationProposalItem, AutomationRoutineItem,
         AutomationRunRecord, BotAvatarModel, BotMemoryCandidate, BotMemoryEntry, BotMemoryState,
-        CapabilityWorkbenchState, CurrencyRateCatalog, DailyActivityPoint, FullSettingsState,
-        InstalledSkillItem, LlmChannelModelEntry, LlmProviderRecord, MarketplaceSkillItem,
-        McpProjectedTool, McpServerRecord, ModelRoutingRoleEntry, ModelRoutingState,
-        OAuthSessionPhase, PeerRpcClient, QuotaChannelCard, QuotaHealth, QuotaWindowItem,
-        RemoteAccessState, RemotePairedDevice, RemotePairingSession, RuntimeBinding,
-        RuntimeDirectoryEntry, RuntimeDirectoryState, SecurityCenterState, SettingsAppearanceMode,
-        UnifiedUsageState, UpdateCenterState, UpdateChannelPreference, UsageAttributionRow,
-        UsageHeatmapCell, VaultApprovalRuleItem, VaultTemplateRecord,
-        apply_channel_budget_response, apply_settings_json, build_redacted_diagnostics_json,
-        decode_installed_skills, decode_mcp_servers, decode_model_routing, decode_providers_list,
+        CapabilityWorkbenchState, DailyActivityPoint, FullSettingsState, InstalledSkillItem,
+        LlmChannelModelEntry, LlmProviderRecord, MarketplaceSkillItem, McpProjectedTool,
+        McpServerRecord, ModelRoutingRoleEntry, ModelRoutingState, OAuthSessionPhase,
+        PeerRpcClient, QuotaChannelCard, QuotaHealth, QuotaWindowItem, RemoteAccessState,
+        RemotePairedDevice, RemotePairingSession, RuntimeBinding, RuntimeDirectoryEntry,
+        RuntimeDirectoryState, SecurityCenterState, SettingsAppearanceMode, UnifiedUsageState,
+        UpdateCenterState, UpdateChannelPreference, UsageAttributionRow, UsageHeatmapCell,
+        VaultApprovalRuleItem, VaultTemplateRecord, apply_channel_budget_response,
+        apply_settings_json, build_redacted_diagnostics_json, decode_installed_skills,
+        decode_mcp_servers, decode_model_routing, decode_providers_list,
         decode_remote_access_state, decode_routines_list, decode_runtime_catalog_with_llm,
         decode_runtime_directory, decode_sandbox_status, decode_security_center_extras,
         default_shortcut_bindings, merge_usage_snapshot, sort_quota_channels,
     },
     state::{AppCommand, RuntimeBridge, RuntimeSnapshot, apply_wave3_verification_fixture},
 };
-pub use install::Installation;
+pub use install::{InstallLog, Installation};
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -107,10 +108,14 @@ fn retain_observations(
         // Phase 2 can resolve a bare command to an absolute installationPath.
         // Identity comes from the configuration above, not that resolved path.
         row.binary_path.clone_from(&old.binary_path);
+        row.resolved_path.clone_from(&old.resolved_path);
+        row.effective_config.clone_from(&old.effective_config);
+        row.catalog_unverified = old.catalog_unverified;
         row.admitted = old.admitted;
         row.models.clone_from(&old.models);
         row.efforts.clone_from(&old.efforts);
         row.version_label.clone_from(&old.version_label);
+        row.probe_state.clone_from(&old.probe_state);
         row.status_label.clone_from(&old.status_label);
         row.diagnostic.clone_from(&old.diagnostic);
         row.cli_missing = old.cli_missing;
@@ -345,30 +350,32 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             usage_daily.ok().as_ref(),
         );
         crate::rpc::usage::reconcile_budget_cards(&mut s.usage_state, &s.providers);
-        if let Ok(val) = sandbox_res {
-            decode_sandbox_status(&val, &mut s.security_state);
-        }
+        decode_sandbox_status(&sandbox_res.unwrap_or_default(), &mut s.security_state);
         decode_security_center_extras(
             &mut s.security_state,
             vault_rules_res.ok().as_ref(),
             sandbox_hooks_res.ok().as_ref(),
             computer_use_res.ok().as_ref(),
         );
-        if let Some(raw) = preferences {
-            if let Some(key) = raw["emergencyStopHotkey"].as_str() {
-                s.security_state.emergency_stop_hotkey = key.into();
-            }
-            if let Some(currency) = raw["usageCurrency"].as_str() {
-                s.usage_state.currency_catalog.display_currency = currency.into();
-            }
+        if let Some(raw) = preferences
+            && let Some(key) = raw["emergencyStopHotkey"].as_str()
+        {
+            s.security_state.emergency_stop_hotkey = key.into();
         }
         match (&remote_st, &remote_dev) {
             (Ok(status), Ok(devices)) => {
                 let previous = s.remote_access.active_pairing.take();
+                let expires = s.remote_access.expires;
                 s.remote_access = decode_remote_access_state(Some(status), Some(devices));
                 if s.remote_access.enabled
                     && let Some(mut session) = previous
                 {
+                    s.remote_access.expires = expires;
+                    s.remote_access.confirmation = status["pendingConfirmations"]
+                        .as_array()
+                        .and_then(|rows| rows.iter().find(|r| r["pairingId"] == session.pairing_id))
+                        .and_then(|r| r["confirmationId"].as_str())
+                        .map(str::to_owned);
                     session.fingerprint_6digit = status["pendingConfirmations"]
                         .as_array()
                         .and_then(|rows| rows.iter().find(|r| r["pairingId"] == session.pairing_id))
@@ -492,6 +499,8 @@ async fn save_preferences(
     }
     if prior.appearance_mode != next.appearance_mode
         || prior.diff_style != next.diff_style
+        || prior.chat_ambient_style != next.chat_ambient_style
+        || prior.chat_ambient_flow != next.chat_ambient_flow
         || prior.glass_opacity != next.glass_opacity
         || prior.body_font_size != next.body_font_size
         || prior.code_font_size != next.code_font_size
@@ -500,6 +509,8 @@ async fn save_preferences(
             .appearance_patch(next.appearance_mode, Some(next.glass_opacity))
             .await
             .map_err(explain)?;
+        appearance["chatAmbientStyle"] = json!(crate::ui::ambient::STYLES[next.chat_ambient_style]);
+        appearance["chatAmbientFlow"] = json!(next.chat_ambient_flow);
         appearance["diffStyle"] = json!(next.diff_style.as_api_str());
         appearance["bodyFontSize"] = json!(next.body_font_size.clamp(12, 20));
         appearance["codeFontSize"] = json!(next.code_font_size.clamp(11, 18));
@@ -630,7 +641,7 @@ async fn refresh_servers(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
         Err(_) => s.command_error = Some("无法刷新服务 / Could not refresh servers".into()),
     });
 }
-use surfaces::refresh_automations;
+pub(crate) use surfaces::refresh_automations;
 /// Dispatches Wave 4 commands to the real in-process `PeerRpcClient` (called from the
 /// background Tokio worker loop in `state.rs`).
 pub async fn handle_wave4_worker_command(
@@ -751,19 +762,6 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 fail("快捷键未保存 / Shortcut was not saved")
             }
         }
-        AppCommand::SetUsageCurrency(currency) => {
-            if rpc
-                .update_settings_patch(json!({"usageCurrency":currency}))
-                .await
-                .is_ok_and(|raw| raw["usageCurrency"] == currency)
-            {
-                bridge.update_snapshot(|s| {
-                    s.usage_state.currency_catalog.display_currency = currency
-                });
-            } else {
-                fail("币种未保存 / Currency was not saved")
-            }
-        }
         AppCommand::RegisterMcpServer(record) => {
             if record.transport != "streamable_http"
                 || !rpc
@@ -855,6 +853,36 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 .await
                 .is_ok_and(|v| v["locale"] == locale);
             bridge.locale_saved(revision, locale, ok);
+        }
+        AppCommand::LoginRuntime {
+            id,
+            manifest,
+            revision,
+            copy,
+        } => {
+            let ok = bridge
+                .login
+                .run(rpc, bridge, &id, &manifest, revision, copy)
+                .await;
+            if !copy || !ok {
+                bridge.update_snapshot(|s| {
+                    s.runtime_directory.entries.retain(|e| e.instance_id != id);
+                    s.runtime_catalog.engines.retain(|e| e.id != id);
+                });
+                hydrate_instance(rpc, bridge, &id).await;
+            }
+            if !ok {
+                bridge.update_snapshot(|s| {
+                    s.command_error = Some(
+                        if s.locale.starts_with("zh") {
+                            "登录操作未完成，请检查实例路径和配置后重试"
+                        } else {
+                            "Login action unavailable. Check the instance path and settings."
+                        }
+                        .into(),
+                    )
+                });
+            }
         }
         AppCommand::ProbeInstance(id) => hydrate_instance(rpc, bridge, &id).await,
         AppCommand::SetDefaultRuntimeInstance(instance_id) => {
@@ -1091,32 +1119,49 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
         AppCommand::SaveChannelBudget {
             provider_id,
             monthly_limit,
+            currency,
             ..
         } => {
-            let (group_id, rev) = bridge
+            let Some((group_id, rev)) = bridge
                 .snapshot()
                 .providers
                 .iter()
                 .find(|p| p.id == provider_id || p.group_id == provider_id)
                 .map(|p| (p.group_id.clone(), p.budget_revision.clone()))
-                .unwrap_or_else(|| (provider_id.clone(), String::new()));
-            let trimmed = monthly_limit.trim();
-            if let Ok(limit_num) = trimmed.parse::<f64>()
-                && limit_num > 0.0
-            {
-                let limit_str = format!("{limit_num:.2}");
-                if let Ok(saved) = rpc
-                    .usage_save_channel_budget(
-                        &group_id,
-                        &rev,
-                        json!({
-                            "enabled": true,
-                            "monthlyLimitUsd": limit_str,
-                        }),
-                    )
-                    .await
-                {
-                    let refreshed = rpc.usage_channel_budget(&group_id).await.ok();
+            else {
+                fail("未找到渠道，请刷新后重试 / Provider unavailable. Refresh first.");
+                return;
+            };
+            let Some(limit_str) = usd_limit(&monthly_limit, &currency) else {
+                fail(
+                    "请输入大于零的美元金额，最多两位小数 / Enter a positive USD amount with at most two decimal places.",
+                );
+                return;
+            };
+            let Some(config) = rpc
+                .usage_channel_budget(&group_id)
+                .await
+                .ok()
+                .and_then(|prior| edit_budget(&prior, &rev, limit_str))
+            else {
+                fail(
+                    "未能核对原预算，未保存。请刷新后重试 / Could not verify current budget. Refresh first.",
+                );
+                return;
+            };
+            match rpc.usage_save_channel_budget(&group_id, &rev, config).await {
+                Ok(saved) if saved["revision"].as_str().is_some_and(|s| !s.is_empty()) => {
+                    let refreshed = rpc
+                        .usage_channel_budget(&group_id)
+                        .await
+                        .ok()
+                        .filter(|v| v["revision"] == saved["revision"]);
+                    if refreshed.is_none() {
+                        fail(
+                            "预算已保存，暂时无法回读，请刷新核对 / Budget saved. Refresh to verify.",
+                        );
+                        return;
+                    }
                     bridge.update_snapshot(|s| {
                         if let Some(p) = s
                             .providers
@@ -1130,6 +1175,9 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                         }
                     });
                 }
+                _ => fail(
+                    "预算保存未确认，请刷新核对后重试 / Budget save unconfirmed. Refresh and verify before retrying.",
+                ),
             }
         }
         AppCommand::UpdateModelRouting { slot_id, binding } => {
@@ -1250,7 +1298,11 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             relay_url,
         } => {
             let expected_rev = bridge.snapshot().remote_access.revision;
-            let clean_relay = if relay_enabled && !relay_url.trim().is_empty() {
+            if relay_enabled && relay_url.trim().is_empty() {
+                fail("请填写中继地址 / Enter a relay URL");
+                return;
+            }
+            let clean_relay = if relay_enabled {
                 json!(relay_url.trim())
             } else {
                 Value::Null
@@ -1265,14 +1317,17 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 .await
             {
                 bridge.update_snapshot(|s| {
-                    if let Some(rev) = updated.get("revision").and_then(Value::as_u64) {
-                        s.remote_access.revision = rev;
+                    if updated["ok"] == true && updated["revision"].is_u64() {
+                        let devices = std::mem::take(&mut s.remote_access.devices);
+                        s.remote_access = decode_remote_access_state(Some(&updated), None);
+                        s.remote_access.devices = devices;
                     }
                 });
             } else {
                 fail("远程访问设置未保存 / Remote access settings not saved")
             }
         }
+        AppCommand::PairingRefresh(id, choice) => pairing::refresh(rpc, bridge, id, choice).await,
         AppCommand::CreateRemotePairing => {
             if let Ok(val) = rpc.remote_access_create_pairing().await
                 && let Some(uri) = val.get("uri").and_then(Value::as_str)
@@ -1284,6 +1339,9 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 };
                 let pairing_id = id.to_owned();
                 bridge.update_snapshot(|s| {
+                    s.remote_access.confirmation = None;
+                    s.remote_access.expires = std::time::Instant::now()
+                        .checked_add(std::time::Duration::from_millis(ttl));
                     s.remote_access.active_pairing = Some(RemotePairingSession {
                         pairing_id,
                         uri: uri.to_owned(),
@@ -1583,6 +1641,8 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         reply_language: "auto".to_owned(),
         appearance_mode: SettingsAppearanceMode::Light,
         glass_opacity: 76,
+        chat_ambient_style: 0,
+        chat_ambient_flow: true,
         body_font_size: 14,
         code_font_size: 13,
         diff_style: AppearanceDiffStyle::Unified,
@@ -1611,18 +1671,22 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         last_install_status: None,
         entries: vec![
             RuntimeDirectoryEntry {
+                resolved_path: None,
+                catalog_unverified: false,
                 instance_id: "local:peer".to_owned(),
                 kind: "peer".to_owned(),
                 acp_product_id: None,
                 display_name: "Peer Core".to_owned(),
                 version_label: "v0.2.0-rc.1".to_owned(),
-                protocol_label: "内置引擎".to_owned(),
+                protocol_label: "Peer Core".to_owned(),
+                probe_state: "ready".into(),
                 status_label: "已就绪".to_owned(),
                 admitted: true,
                 is_builtin: true,
                 is_default: true,
                 auth_mode_label: "Peer Core · 订阅与账本".to_owned(),
                 binary_path: Some("peer-native (in-process)".to_owned()),
+                effective_config: None,
                 config_dir: Some("~/.peer-agent".to_owned()),
                 idle_release_minutes: 15,
                 managed_install_supported: false,
@@ -1642,18 +1706,22 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 ],
             },
             RuntimeDirectoryEntry {
+                resolved_path: None,
+                catalog_unverified: false,
                 instance_id: "local:codex".to_owned(),
                 kind: "codex".to_owned(),
                 acp_product_id: Some("codex-acp".to_owned()),
                 display_name: "Codex".to_owned(),
                 version_label: "v0.42.0".to_owned(),
                 protocol_label: "ACP".to_owned(),
+                probe_state: "connected".into(),
                 status_label: "已连接".to_owned(),
                 admitted: true,
                 is_builtin: false,
                 is_default: false,
                 auth_mode_label: "ChatGPT OAuth · 独立窗口配额".to_owned(),
                 binary_path: Some("/usr/local/bin/codex".to_owned()),
+                effective_config: None,
                 config_dir: Some("~/.codex".to_owned()),
                 idle_release_minutes: 10,
                 managed_install_supported: true,
@@ -1668,18 +1736,22 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 ],
             },
             RuntimeDirectoryEntry {
+                resolved_path: None,
+                catalog_unverified: false,
                 instance_id: "local:claude_code".to_owned(),
                 kind: "claude_code".to_owned(),
                 acp_product_id: Some("claude-acp".to_owned()),
                 display_name: "Claude Code".to_owned(),
                 version_label: "v1.0.88".to_owned(),
                 protocol_label: "ACP".to_owned(),
+                probe_state: "connected".into(),
                 status_label: "已连接".to_owned(),
                 admitted: true,
                 is_builtin: false,
                 is_default: false,
                 auth_mode_label: "Anthropic 订阅 · 5h + 周额度".to_owned(),
                 binary_path: Some("/usr/local/bin/claude".to_owned()),
+                effective_config: None,
                 config_dir: Some("~/.claude".to_owned()),
                 idle_release_minutes: 10,
                 managed_install_supported: true,
@@ -1689,18 +1761,22 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 efforts: vec!["medium".to_owned(), "high".to_owned(), "max".to_owned()],
             },
             RuntimeDirectoryEntry {
+                resolved_path: None,
+                catalog_unverified: false,
                 instance_id: "local:gemini".to_owned(),
                 kind: "acp".to_owned(),
                 acp_product_id: Some("gemini".to_owned()),
                 display_name: "Gemini CLI".to_owned(),
                 version_label: "v0.19.2".to_owned(),
                 protocol_label: "ACP".to_owned(),
+                probe_state: "uninstalled".into(),
                 status_label: "未安装".to_owned(),
                 admitted: false,
                 is_builtin: false,
                 is_default: false,
                 auth_mode_label: "Google OAuth".to_owned(),
                 binary_path: None,
+                effective_config: None,
                 config_dir: Some("~/.gemini".to_owned()),
                 idle_release_minutes: 10,
                 managed_install_supported: true,
@@ -1710,18 +1786,22 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 efforts: Vec::new(),
             },
             RuntimeDirectoryEntry {
+                resolved_path: None,
+                catalog_unverified: false,
                 instance_id: "local:qoder".to_owned(),
                 kind: "acp".to_owned(),
                 acp_product_id: Some("qoder".to_owned()),
                 display_name: "Qoder".to_owned(),
                 version_label: "v1.4.0".to_owned(),
                 protocol_label: "ACP".to_owned(),
+                probe_state: "connected".into(),
                 status_label: "已连接".to_owned(),
                 admitted: true,
                 is_builtin: false,
                 is_default: false,
                 auth_mode_label: "本机 CLI 凭据".to_owned(),
                 binary_path: Some("/usr/local/bin/qoder".to_owned()),
+                effective_config: None,
                 config_dir: Some("~/.qoder".to_owned()),
                 idle_release_minutes: 10,
                 managed_install_supported: true,
@@ -2028,7 +2108,8 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             input_tokens: 310_000,
             output_tokens: 110_000,
             cache_read_tokens: 215_000,
-            cost_usd_cents: 185,
+            priced: true,
+            cost: crate::rpc::usage::NativeCosts::usd(185),
             calls: 24,
             runtime_kind: "peer".to_owned(),
         },
@@ -2039,7 +2120,8 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             input_tokens: 520_000,
             output_tokens: 165_000,
             cache_read_tokens: 390_000,
-            cost_usd_cents: 294,
+            priced: true,
+            cost: crate::rpc::usage::NativeCosts::usd(294),
             calls: 39,
             runtime_kind: "codex".to_owned(),
         },
@@ -2050,7 +2132,8 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             input_tokens: 380_000,
             output_tokens: 130_000,
             cache_read_tokens: 270_000,
-            cost_usd_cents: 212,
+            priced: true,
+            cost: crate::rpc::usage::NativeCosts::usd(212),
             calls: 31,
             runtime_kind: "peer".to_owned(),
         },
@@ -2061,7 +2144,8 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             input_tokens: 720_000,
             output_tokens: 220_000,
             cache_read_tokens: 580_000,
-            cost_usd_cents: 418,
+            priced: true,
+            cost: crate::rpc::usage::NativeCosts::usd(418),
             calls: 54,
             runtime_kind: "codex".to_owned(),
         },
@@ -2072,7 +2156,8 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             input_tokens: 590_000,
             output_tokens: 170_000,
             cache_read_tokens: 460_000,
-            cost_usd_cents: 336,
+            priced: true,
+            cost: crate::rpc::usage::NativeCosts::usd(336),
             calls: 42,
             runtime_kind: "claude_code".to_owned(),
         },
@@ -2083,7 +2168,8 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             input_tokens: 860_000,
             output_tokens: 260_000,
             cache_read_tokens: 710_000,
-            cost_usd_cents: 495,
+            priced: true,
+            cost: crate::rpc::usage::NativeCosts::usd(495),
             calls: 63,
             runtime_kind: "peer".to_owned(),
         },
@@ -2094,7 +2180,8 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             input_tokens: 680_000,
             output_tokens: 210_000,
             cache_read_tokens: 540_000,
-            cost_usd_cents: 384,
+            priced: true,
+            cost: crate::rpc::usage::NativeCosts::usd(384),
             calls: 48,
             runtime_kind: "peer".to_owned(),
         },
@@ -2110,21 +2197,24 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 label: "claude-sonnet-4-5".to_owned(),
                 sub_label: "Peer Core · 主对话与规划".to_owned(),
                 tokens: 2_480_000,
-                cost_usd_cents: 1120,
+                priced: true,
+                cost: crate::rpc::usage::NativeCosts::usd(1120),
                 share_pct: 47,
             },
             UsageAttributionRow {
                 label: "gpt-5.4-codex".to_owned(),
                 sub_label: "Codex ACP · 隔离工作树实现".to_owned(),
                 tokens: 1_910_000,
-                cost_usd_cents: 860,
+                priced: true,
+                cost: crate::rpc::usage::NativeCosts::usd(860),
                 share_pct: 36,
             },
             UsageAttributionRow {
                 label: "glm-4.7-plus".to_owned(),
                 sub_label: "智谱编码套餐 · 检索与归档".to_owned(),
                 tokens: 935_000,
-                cost_usd_cents: 344,
+                priced: true,
+                cost: crate::rpc::usage::NativeCosts::usd(344),
                 share_pct: 17,
             },
         ],
@@ -2136,10 +2226,12 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             })
             .collect(),
         total_tokens: 5_325_000,
-        total_cost_usd_cents: 2_324,
+        priced: true,
+        hourly: false,
+        engines: Vec::new(),
+        total_cost: crate::rpc::usage::NativeCosts::usd(2_324),
         total_calls: 301,
         cache_hit_rate_pct: 64,
-        currency_catalog: CurrencyRateCatalog::default(),
         data_source_note: "四层本地账本（L1 原始调用 · L2 渠道窗口 · L3 归因汇总 · L4 预算校准）"
             .to_owned(),
     };
@@ -2193,6 +2285,10 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
 
     // ADR 155 default OFF & zero listening!
     snapshot.remote_access = RemoteAccessState {
+        confirmation: None,
+        expires: None,
+        routes_ready: 0,
+        cleanup_pending: 0,
         unavailable: false,
         enabled: false,
         listening: false,
@@ -2606,6 +2702,7 @@ pub(crate) fn catalog_fixture(dir: &mut RuntimeDirectoryState) {
         ("antigravity", "Google Antigravity", false),
         ("claude_code", "Claude Code", true),
         ("gemini", "Gemini CLI", false),
+        ("omp", "OMP", true),
     ]
     .map(|(id, name, managed)| (id.into(), name.into(), managed))
     .into();
@@ -2628,18 +2725,33 @@ pub(crate) fn catalog_fixture(dir: &mut RuntimeDirectoryState) {
         .into();
         dir.entries.push(e);
     }
-    for (id, cmd) in [
-        ("claude_code", "npm install -g @anthropic-ai/claude-code"),
-        ("gemini", "npm install -g @google/gemini-cli"),
+    for (id, desc, cmd) in [
+        (
+            "claude_code",
+            "Anthropic Claude Code CLI",
+            "npm install -g @anthropic-ai/claude-code",
+        ),
+        (
+            "gemini",
+            "Google Gemini CLI ACP agent",
+            "npm install -g @google/gemini-cli",
+        ),
     ] {
         dir.guides.insert(
             id.into(),
             crate::rpc::settings::InstallGuide {
+                description: Some(desc.into()),
                 command: Some(cmd.into()),
                 ..Default::default()
             },
         );
     }
+    let omp: Value = serde_json::from_str(include_str!(
+        "../../../packages/runtime-manifest/manifests/omp.json"
+    ))
+    .unwrap();
+    dir.guides
+        .extend(decode_runtime_directory(None, Some(&json!([omp])), None, None).guides);
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -2663,6 +2775,8 @@ pub(crate) fn unready_fixture(dir: &mut RuntimeDirectoryState) {
     );
     dir.configured.push(json!({"instanceId":"local:pi","manifestId":"pi","displayName":"Pi","enabled":true,"authMode":"byos"}));
     dir.entries.push(RuntimeDirectoryEntry {
+        resolved_path: None,
+        catalog_unverified: false,
         instance_id: "local:pi".into(),
         display_name: "Pi".into(),
         kind: "acp".into(),
@@ -2671,10 +2785,12 @@ pub(crate) fn unready_fixture(dir: &mut RuntimeDirectoryState) {
         models: vec![],
         efforts: vec![],
         version_label: "0.0.35".into(),
-        status_label: "未就绪".into(),
+        probe_state: "auth_required".into(),
+        status_label: "需登录".into(),
         auth_mode_label: "本机账号".into(),
         diagnostic: Some("session_new · runtime_acp_auth_required".into()),
         binary_path: None,
+        effective_config: None,
         config_dir: None,
         ..dir.entries[1].clone()
     });
@@ -2720,7 +2836,7 @@ mod observation_tests {
     #[test]
     fn runtime_pick_unversioned_and_repeated_probe_preserves_matching_accounts_only() {
         let list = json!({"revision":7,"instances":[{"instanceId":"peer-builtin","manifestId":"peer"},{"instanceId":"alpha","manifestId":"codex","kind":"codex"},{"instanceId":"beta","manifestId":"codex","kind":"codex"}]});
-        let mut probes = json!({"probes":[{"instanceId":"beta","manifestId":"codex","kind":"codex","admitted":true,"version":"1.5","installationPath":"/opt/codex","capabilities":{"models":["m"],"efforts":["high"]}}]});
+        let mut probes = json!({"probes":[{"instanceId":"beta","manifestId":"codex","kind":"codex","admitted":true,"state":"ready","authState":"authenticated","protocolState":"passed","installState":"installed","version":"1.5","installationPath":"/opt/codex","capabilities":{"models":["m"],"efforts":["high"]}}]});
         let catalog =
             |p: &[Value]| decode_runtime_catalog_with_llm(None, Some(&list), None, p, None, None);
         let directory = |p: Option<&Value>| decode_runtime_directory(Some(&list), None, p, None);
@@ -2751,4 +2867,54 @@ mod observation_tests {
         retain_observations(&snap, &mut changed, &mut dir);
         assert!(changed.engines[2].models.is_empty());
     }
+}
+
+// Core replaces the entire spendBudget. Retain the original revision,
+// reset timezone, thresholds, shared scope and any recorded anchor.
+fn edit_budget(current: &Value, revision: &str, limit: String) -> Option<Value> {
+    if revision.is_empty() || current["revision"] != revision {
+        return None;
+    }
+    let mut config = match &current["config"] {
+        Value::Null => json!({}),
+        v if v.is_object() => v.clone(),
+        _ => return None,
+    };
+    config["enabled"] = json!(true);
+    config["monthlyLimitUsd"] = json!(limit);
+    Some(config)
+}
+#[test]
+fn budget_changes_only_the_explicit_limit() {
+    let prior = json!({"revision":"rev1","config":{"monthlyLimitUsd":"33","resetTimezone":"UTC","anchor":{"amountUsd":"1"},"sharedProjectKey":"a"}});
+    assert!(edit_budget(&prior, "rev2", "20".into()).is_none());
+    let mut expected = prior["config"].clone();
+    expected["monthlyLimitUsd"] = json!("20");
+    expected["enabled"] = json!(true);
+    assert_eq!(edit_budget(&prior, "rev1", "20".into()), Some(expected));
+}
+fn usd_limit(input: &str, currency: &str) -> Option<String> {
+    let amount = input.trim();
+    let (whole, cents) = amount.split_once('.').unwrap_or((amount, ""));
+    if currency != "USD"
+        || whole.is_empty()
+        || amount.ends_with('.')
+        || cents.len() > 2
+        || !whole
+            .bytes()
+            .chain(cents.bytes())
+            .all(|c| c.is_ascii_digit())
+        || !amount.bytes().any(|b| matches!(b, b'1'..=b'9'))
+    {
+        return None;
+    }
+    Some(format!("{}.{:0<2}", whole.parse::<u64>().ok()?, cents))
+}
+#[test]
+fn budget_unit_and_precision() {
+    for raw in ["0", "1.", "0.001", "1.234", "NaN", "inf", "-2", "1e3", ""] {
+        assert!(usd_limit(raw, "USD").is_none());
+    }
+    assert_eq!(usd_limit("10", "CNY"), None);
+    assert_eq!(usd_limit("10.4", "USD").as_deref(), Some("10.40"));
 }

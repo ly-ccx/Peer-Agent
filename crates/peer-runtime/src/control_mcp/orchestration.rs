@@ -151,6 +151,15 @@ impl ControlTool {
 /// Client for a CLI launched by an already authenticated host. No redirects,
 /// proxy, discovery, disk credentials, or transport fallback.
 pub async fn request_managed(name: &str, arguments: Value) -> Result<Value, Value> {
+    managed_transport(Some((name, arguments)), None).await
+}
+pub async fn managed_discovery(help: Option<&str>) -> Result<Value, Value> {
+    managed_transport(None, help).await
+}
+async fn managed_transport(
+    call: Option<(&str, Value)>,
+    help: Option<&str>,
+) -> Result<Value, Value> {
     use peer_protocol::orchestration::failure;
     let denied = || failure("PERMISSION_DENIED");
     let endpoint = std::env::var("PEER_CONTROL_MCP_ENDPOINT").map_err(|_| denied())?;
@@ -167,17 +176,39 @@ pub async fn request_managed(name: &str, arguments: Value) -> Result<Value, Valu
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|_| denied())?;
     let mut result = Value::Null;
-    for frame in [
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+    let mut frames = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","peerHelp":help}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}}),
-    ] {
+    ];
+    if let Some((name, arguments)) = &call {
+        let frame = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        peer_protocol::decode_unique_json(
+            frame.to_string().as_bytes(),
+            peer_protocol::JsonLimits {
+                bytes: 65536,
+                depth: 24,
+                nodes: 8192,
+                string_bytes: 65536,
+            },
+        )
+        .map_err(|_| failure("INVALID_INPUT"))?;
+        frames.push(frame);
+    } else {
+        frames.truncate(1);
+    }
+    for frame in frames {
         let response = client
             .post(&endpoint)
+            .timeout(std::time::Duration::from_secs(if frame["id"] == 2 {
+                315
+            } else {
+                10
+            }))
             .bearer_auth(&token)
             .json(&frame)
             .send()
@@ -186,36 +217,60 @@ pub async fn request_managed(name: &str, arguments: Value) -> Result<Value, Valu
                 if e.is_timeout() {
                     failure("RPC_TIMEOUT")
                 } else {
-                    denied()
+                    failure("HOST_UNAVAILABLE")
                 }
             })?;
         if !response.status().is_success() {
-            return Err(denied());
+            return Err(if matches!(response.status().as_u16(), 401 | 403) {
+                denied()
+            } else {
+                failure("HOST_UNAVAILABLE")
+            });
         }
         if frame.get("id").is_none() {
             continue;
         }
-        result = response.json().await.map_err(|_| denied())?;
+        result = response
+            .json()
+            .await
+            .map_err(|_| failure("HOST_UNAVAILABLE"))?;
         if let Some(code) = result["error"]["message"].as_str() {
             return Err(match code {
                 "INVALID_ARGUMENTS" => failure("INVALID_INPUT"),
                 "FORBIDDEN" | "NOT_FOUND" | "UNSUPPORTED_METHOD" | "BUS_RATE_LIMITED"
                 | "OUTCOME_UNKNOWN" => failure(code),
-                _ => denied(),
+                _ => failure(code),
             });
         }
     }
+    if result["id"] == 1 {
+        return Ok(result["result"].take());
+    }
     let mut data = result["result"]["structuredContent"].take();
     if !data.is_object() {
-        return Err(denied());
+        return Err(failure("HOST_UNAVAILABLE"));
     }
-    if data["ok"] == false || data["output"]["ok"] == false {
-        return Err(failure(
+    if result["result"]["isError"] == true || data["ok"] == false || data["output"]["ok"] == false {
+        let mut error = failure(
             data["error"]
                 .as_str()
                 .or_else(|| data["output"]["code"].as_str())
                 .unwrap_or("PERMISSION_DENIED"),
-        ));
+        );
+        if data["error"] == "INVALID_INPUT"
+            && data["stage"] == "validation"
+            && data["effect"] == "not_dispatched"
+        {
+            for key in [
+                "tool", "stage", "field", "reason", "expected", "actual", "hint", "example",
+                "effect",
+            ] {
+                if let Some(value) = data.get(key) {
+                    error[key] = value.clone();
+                }
+            }
+        }
+        return Err(error);
     }
     if data["output"]["ok"] == true {
         let mut output = data["output"].take();
@@ -224,10 +279,11 @@ pub async fn request_managed(name: &str, arguments: Value) -> Result<Value, Valu
         }
         return Ok(output);
     }
-    if let Some(op) = arguments
-        .get("operation_id")
-        .or_else(|| arguments.get("idempotency_key"))
-    {
+    if let Some(op) = call.as_ref().and_then(|(_, arguments)| {
+        arguments
+            .get("operation_id")
+            .or_else(|| arguments.get("idempotency_key"))
+    }) {
         data["operationId"] = op.clone()
     }
     Ok(data)

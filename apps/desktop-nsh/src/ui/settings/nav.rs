@@ -52,7 +52,7 @@ pub fn filter_settings_groups(zh: bool, query: &str) -> Vec<SettingsNavGroup> {
                 ),
                 (
                     SettingsSection::Shortcuts,
-                    "shortcuts keyboard hotkey binding 快捷键 录音 绑定 冲突",
+                    "shortcuts keyboard hotkey binding 快捷键 绑定 冲突",
                 ),
             ],
         ),
@@ -62,7 +62,7 @@ pub fn filter_settings_groups(zh: bool, query: &str) -> Vec<SettingsNavGroup> {
             &[
                 (
                     SettingsSection::Runtimes,
-                    "runtimes engine codex claude gemini qoder acp peer 执行引擎 运行时 安装 进程池",
+                    "runtimes engine codex claude gemini peer 执行引擎 运行时 安装 进程池",
                 ),
                 (
                     SettingsSection::Providers,

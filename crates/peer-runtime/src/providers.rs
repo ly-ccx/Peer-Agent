@@ -19,6 +19,7 @@ mod file;
 pub(crate) use file::SCANNED_DIRECTORIES;
 pub(crate) use file::matches_reviewed_file;
 pub(crate) use file::matter_read_alias;
+pub(crate) use file::mounted_attachment_read;
 mod git;
 pub(crate) mod goal;
 mod mcp;
@@ -253,6 +254,8 @@ pub trait CapabilityProvider {
     }
 
     fn mount_matter_reads(&mut self, _root: &Path) {}
+
+    fn mount_attachment_reads(&mut self, _root: &Path) {}
 }
 pub struct ProjectedTool {
     pub alias: String,
@@ -270,6 +273,7 @@ pub struct ProviderRegistry {
     providers: Vec<Box<dyn CapabilityProvider>>,
     write_scope: Option<write_scope::WriteScope>,
     matter_reads: Option<PathBuf>,
+    attachment_reads: Option<PathBuf>,
     pub(crate) image: file::ImageSlot,
 }
 #[derive(Clone, Copy)]
@@ -318,6 +322,7 @@ impl ProviderRegistry {
             data_home: None,
             write_scope: None,
             matter_reads: None,
+            attachment_reads: None,
             image: Default::default(),
             providers: vec![
                 Box::<file::FileProvider>::default(),
@@ -343,6 +348,13 @@ impl ProviderRegistry {
         self.matter_reads = Some(root.clone());
         for provider in &mut self.providers {
             provider.mount_matter_reads(&root);
+        }
+    }
+
+    pub(crate) fn mount_attachment_reads(&mut self, root: PathBuf) {
+        self.attachment_reads = Some(root.clone());
+        for provider in &mut self.providers {
+            provider.mount_attachment_reads(&root);
         }
     }
     pub(crate) fn write_scope(&self) -> Option<&write_scope::WriteScope> {
@@ -406,12 +418,18 @@ impl ProviderRegistry {
 
     /// Register an additional governed capability provider into this registry.
     /// All tools still pass through `project_for_mode` before becoming model-visible.
-    pub fn register(&mut self, provider: Box<dyn CapabilityProvider>) {
+    pub fn register(&mut self, mut provider: Box<dyn CapabilityProvider>) {
         if let Some(manager) = provider.browser_manager() {
             if self.browser_targets.is_some() {
                 return;
             }
             self.browser_targets = Some(manager);
+        }
+        if let Some(root) = self.matter_reads.as_deref() {
+            provider.mount_matter_reads(root);
+        }
+        if let Some(root) = self.attachment_reads.as_deref() {
+            provider.mount_attachment_reads(root);
         }
         self.providers.push(provider);
     }
@@ -508,6 +526,7 @@ impl ProviderRegistry {
             workspace,
             home,
             self.matter_reads.as_deref(),
+            self.attachment_reads.as_deref(),
         )?;
         let provider = self
             .providers
@@ -585,6 +604,44 @@ pub(crate) fn canonical_matter_root(home: &Path, matter_id: &str) -> Option<Path
     let home = std::fs::canonicalize(home).ok()?;
     let root = home.join("project-runtime").join("matters").join(matter_id);
     (std::fs::canonicalize(&root).ok()? == root && root.is_dir()).then_some(root)
+}
+
+fn is_valid_attachment_workspace_id(workspace_id: &str) -> bool {
+    let bytes = workspace_id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+/// Canonical read-only root `<data_home>/project-runtime/<workspace_id>/attachment-files`
+/// for one Bot's staged file attachments. Rejects invalid workspace IDs and any symlink
+/// along `project-runtime/<workspace_id>/attachment-files`.
+pub fn canonical_attachment_files_root(home: &Path, workspace_id: &str) -> Option<PathBuf> {
+    if !is_valid_attachment_workspace_id(workspace_id) {
+        return None;
+    }
+    let home = std::fs::canonicalize(home).ok()?;
+    let runtime_dir = home.join("project-runtime");
+    let ws_dir = runtime_dir.join(workspace_id);
+    let root = ws_dir.join("attachment-files");
+    for ancestor in [&runtime_dir, &ws_dir, &root] {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+                if std::fs::canonicalize(ancestor).ok().as_deref() != Some(ancestor.as_path()) {
+                    return None;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return None,
+        }
+    }
+    Some(root)
 }
 
 pub(super) fn resolve(workspace: &Path, input: &str) -> Result<PathBuf, HostError> {

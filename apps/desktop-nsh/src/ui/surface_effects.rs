@@ -54,7 +54,19 @@ impl SurfaceEffectPolicy {
         let deterministic_capture = capture()
             && !matches!(
                 std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref(),
-                Ok("tahoe-chat"
+                Ok("r25-timeline"
+                    | "r25-work"
+                    | "r25-font"
+                    | "r25-quota"
+                    | "r24-scroll"
+                    | "r24-quote"
+                    | "r24-empty"
+                    | "r23-chat"
+                    | "r23-process"
+                    | "r23-peer"
+                    | "r23-research"
+                    | "r23-appearance"
+                    | "tahoe-chat"
                     | "tahoe-fast-mode-picker"
                     | "tahoe-fast-mode-routing"
                     | "tahoe-motion-surfaces"
@@ -366,51 +378,81 @@ pub fn popover(theme: Signal<FrostTheme>, panel: Panel) -> View {
     frame.overflow_hidden()
 }
 
-/// One native backing layer per island. Keep the input and its responders
-/// outside the backing view so material changes never remount the editor.
-pub(crate) fn island(theme: FrostTheme, radius: f32, dock: bool) -> View {
-    let native = SurfaceEffectPolicy::current(theme).glass();
-    let p = theme.palette();
-    let material = view()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Material {
+    Solid,
+    Regular,
+    WithinWindow,
+    Direct2D,
+}
+
+impl SurfaceEffectPolicy {
+    fn local_material(self, overlapping: bool) -> Material {
+        if self.backdrop(false) == Backdrop::None {
+            return Material::Solid;
+        }
+        match self.platform {
+            Platform::Mac((26.., _)) => Material::Regular,
+            Platform::Mac((14..=15, _)) if !overlapping => Material::WithinWindow,
+            // The main conversation stage draws directly into the window target.
+            Platform::Windows(22621..) if !overlapping => Material::Direct2D,
+            _ => Material::Solid,
+        }
+    }
+}
+
+// Subscribe only inside decorative leaves. Changes to accessibility preferences,
+// window geometry and menus must never remount an editor or a scrolling list.
+fn material(theme: FrostTheme) -> Material {
+    let window = window_state();
+    let policy = SurfaceEffectPolicy::current(theme);
+    let overlapping = !policy.glass()
+        && (window.is_some_and(|w| {
+            let size = w.content_bounds.size;
+            size.width.0 < 720. || size.height.0 < 480.
+        }) || use_context::<super::airspace::OverlayAirspaceCoordinator>()
+            .is_some_and(|a| a.is_active()));
+    policy.local_material(overlapping)
+}
+
+fn plate(radius: f32) -> View {
+    view()
         .absolute()
         .inset_0()
         .rounded(px(radius))
         .border_curve(super::theme::CURVE)
         .pointer_events(nsh_core::PointerEvents::None)
-        .when(native, |v| {
-            v.glass_effect(GlassEffect::Clear)
-                .glass_tint_color(None)
-                .opacity(0.20)
-        });
-    let tint = if theme.is_dark() {
-        p.control_composer.opacity(if dock { 0.98 } else { 0.96 })
-    } else {
-        white().opacity(if dock { 0.98 } else { 0.96 })
+}
+
+fn backing(theme: FrostTheme, radius: f32, kind: Material) -> View {
+    let base = theme.palette().control_composer;
+    let layer = plate(radius);
+    let layer = match kind {
+        Material::Regular => layer
+            .glass_effect(GlassEffect::Regular)
+            .glass_tint_color(None),
+        Material::WithinWindow => layer.macos_backdrop(Some(MacOsBackdrop::default())),
+        Material::Direct2D => layer.backdrop_blur(px(18.)),
+        Material::Solid => layer.bg(base),
     };
+    // Only the front veil is translucent. Keep the sampling surface at full strength.
+    plate(radius).child(layer.test_id("island-material")).child(
+        plate(radius)
+            .test_id("island-veil")
+            .bg(base.opacity(if theme.is_dark() { 0.22 } else { 0.18 }))
+            .border_t_1()
+            .border_color(white().opacity(if theme.is_dark() { 0.18 } else { 0.96 })),
+    )
+}
+
+pub(crate) fn island(theme: FrostTheme, radius: f32) -> View {
+    let kind = computed(move || material(theme));
     view()
         .relative()
         .rounded(px(radius))
         .border_curve(super::theme::CURVE)
         .shadow(super::theme::popover_shadow(theme))
-        .child(
-            view()
-                .absolute()
-                .inset_0()
-                .rounded(px(radius))
-                .border_curve(super::theme::CURVE)
-                .pointer_events(nsh_core::PointerEvents::None)
-                .bg(if native { tint } else { p.control_composer })
-                .child(material)
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(radius))
-                        .border_t_1()
-                        .border_color(white().opacity(if theme.is_dark() { 0.18 } else { 0.96 }))
-                        .pointer_events(nsh_core::PointerEvents::None),
-                ),
-        )
+        .child(dynamic(move || backing(theme, radius, kind.get())))
 }
 
 pub(crate) fn panel_fill(theme: FrostTheme, inspector: bool) -> Hsla {
@@ -425,24 +467,57 @@ pub(crate) fn panel_fill(theme: FrostTheme, inspector: bool) -> Hsla {
     }
 }
 pub(crate) fn inspector(theme: Signal<FrostTheme>) -> View {
+    // A standalone column needs a definite scroll height. The resize handle
+    // owns the only separator shared by the center and inspector.
     view()
+        .h_full()
         .overflow_hidden()
-        .bg(move || panel_fill(theme.get(), true))
+        .bg(move || panel_fill(theme.get(), false))
+        .relative()
 }
 pub(crate) fn sheet(theme: Signal<FrostTheme>) -> View {
-    view()
+    let t = theme.get();
+    let card = view()
+        .relative()
         .rounded(px(super::theme::RADIUS_SHEET))
         .border_curve(super::theme::CURVE)
-        .bg(move || white().opacity(if theme.get().is_dark() { 0.065 } else { 0.62 }))
-        .border_t(px(0.5))
-        .border_color(white().opacity(if theme.get().is_dark() { 0.12 } else { 0.85 }))
-        .overflow_hidden()
+        .overflow_hidden();
+    if !SurfaceEffectPolicy::current(t).glass() {
+        return card.bg(move || theme.get().palette().paper_raised);
+    }
+    card.bg(white().opacity(if t.is_dark() { 0.085 } else { 0.44 }))
+        .shadow(super::theme::rim(t))
+        .child(
+            view()
+                .absolute()
+                .inset_0()
+                .rounded(px(super::theme::RADIUS_SHEET))
+                .glass_effect(GlassEffect::Clear)
+                .glass_tint_color(None)
+                .opacity(0.22)
+                .pointer_events(nsh_core::PointerEvents::None),
+        )
+        .child(
+            view()
+                .absolute()
+                .inset_0()
+                .rounded(px(super::theme::RADIUS_SHEET))
+                .border_t_1()
+                .border_color(white().opacity(if t.is_dark() { 0.14 } else { 0.95 }))
+                .pointer_events(nsh_core::PointerEvents::None),
+        )
 }
-// The underlying scroll layer is sharp. End the transition *before* the
-// controls, then cover their whole footprint, including a growing IME editor.
+// Keep the insets even when native material makes the opaque guards unnecessary.
 pub(crate) const HEADER_FADE: f32 = 52.;
 pub(crate) const DOCK_FADE: f32 = 16.;
-pub(crate) fn edge(theme: FrostTheme, top: bool) -> View {
+pub(crate) fn edge(theme: FrostTheme, top: bool) -> impl IntoElement {
+    when(
+        move || material(theme) == Material::Solid,
+        move || opaque_edge(theme, top),
+    )
+}
+
+fn opaque_edge(theme: FrostTheme, top: bool) -> View {
     let color = if top {
         theme.palette().paper_sheet
     } else {
@@ -455,7 +530,7 @@ pub(crate) fn edge(theme: FrostTheme, top: bool) -> View {
             .right(px(0.))
             .pointer_events(nsh_core::PointerEvents::None)
     };
-    let backing = layer().bg(color);
+    let backing = layer().test_id("opaque-edge").bg(color);
     let ramp = layer()
         .h(px(if top { HEADER_FADE } else { DOCK_FADE }))
         .bg_linear_to_b();
@@ -507,6 +582,98 @@ mod tests {
             deterministic_capture: false,
         }
     }
+    #[test]
+    fn material_fallback_matrix_never_stacks_within_window() {
+        use Platform::*;
+        for (os, expected) in [
+            (Mac((26, 0)), Material::Regular),
+            (Mac((14, 0)), Material::WithinWindow),
+            (Mac((15, 0)), Material::WithinWindow),
+            (Windows(22621), Material::Direct2D),
+            (Windows(19045), Material::Solid),
+            (Linux, Material::Solid),
+        ] {
+            let mut p = policy(os);
+            assert_eq!(p.local_material(false), expected);
+            assert_eq!(
+                p.local_material(true),
+                if expected == Material::Regular {
+                    expected
+                } else {
+                    Material::Solid
+                }
+            );
+            p.reduce_transparency = true;
+            assert_eq!(p.local_material(false), Material::Solid);
+        }
+    }
+
+    #[test]
+    fn mounted_glass_is_full_strength_below_veil_with_no_opaque_guard() {
+        use nsh_core::MountItem;
+        use std::time::Duration;
+        #[component]
+        fn Islands() -> impl IntoElement {
+            let t = FrostTheme::Paper;
+            view()
+                .child(edge(t, true))
+                .child(island(t, 18.).h(px(36.)))
+                .child(edge(t, false))
+                .child(island(t, 22.).h(px(124.)).child(text("editor")))
+        }
+        for (version, native) in [(26, true), (13, false)] {
+            let mut cfg = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<Islands>());
+            cfg.environment.os = Os::MacOs;
+            cfg.environment.os_version = (version, 0);
+            let mut app = nsh_testing::Headless::start(cfg).unwrap();
+            let mut styles = std::collections::HashMap::new();
+            let mut batch = app.next_batch(Duration::from_secs(3));
+            while let Some(b) = batch {
+                for item in b.items {
+                    if let MountItem::ViewStyle { id, style } = item {
+                        if let Some(e) = &style.effects {
+                            assert!(e.mask_images.is_empty() || e.backdrop_filters.is_empty());
+                        }
+                        styles.insert(id, style);
+                    }
+                }
+                batch = app.next_batch(Duration::from_millis(50));
+            }
+            let nodes = app.screen().layout_nodes();
+            let named = |name: &str| {
+                nodes
+                    .iter()
+                    .filter(|n| n.test_id.as_deref() == Some(name))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(named("opaque-edge").len(), if native { 0 } else { 2 });
+            let layers = named("island-material");
+            assert_eq!(layers.len(), 2);
+            for (layer, radius) in layers.into_iter().zip([18., 22.]) {
+                let s = &styles[&layer.id];
+                assert_eq!(s.border_radius, px(radius));
+                assert_eq!(s.opacity, 1.);
+                assert_eq!(s.background_color.0 & 255, if native { 0 } else { 255 });
+                assert!(
+                    s.effects
+                        .as_ref()
+                        .is_none_or(|e| e.backdrop_filters.is_empty() && e.mask_images.is_empty())
+                );
+                if native {
+                    assert_eq!(s.glass_effect, GlassEffect::Regular);
+                }
+                assert_eq!(styles[&layer.parent].background_color.0 & 255, 0);
+                let siblings = nodes
+                    .iter()
+                    .filter(|n| n.parent == layer.parent)
+                    .collect::<Vec<_>>();
+                assert_eq!(siblings[0].id, layer.id);
+                assert_eq!(siblings[1].test_id.as_deref(), Some("island-veil"));
+                assert!((45..=47).contains(&(styles[&siblings[1].id].background_color.0 & 255)));
+            }
+        }
+    }
+
     #[test]
     fn composer_material_and_live_translucency() {
         assert!(matches!(

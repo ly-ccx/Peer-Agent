@@ -584,7 +584,22 @@ impl PreparedEffect for ControlEffect {
                         )
                     {
                         let mut outcome = EffectOutcome::not_dispatched(error.code);
-                        outcome.output = serde_json::from_str(&error.detail).unwrap_or_default();
+                        let details: Value =
+                            serde_json::from_str(&error.detail).unwrap_or_default();
+                        outcome.output = json!({"field":"target_repo","reasonCode":error.code,"effect":"not_dispatched"});
+                        if let Some(repos) = details["candidateRepos"].as_array() {
+                            outcome.output["candidateRepos"] = json!(
+                                repos
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .filter(|s| !s.is_empty()
+                                        && s.len() <= 128
+                                        && !s.contains(['/', '\\', ':'])
+                                        && !s.chars().any(char::is_control))
+                                    .take(32)
+                                    .collect::<Vec<_>>()
+                            );
+                        }
                         return outcome;
                     }
                     EffectOutcome::failed(error.code)
@@ -2999,6 +3014,16 @@ mod tests {
         ctx.close_fixture();
     }
 
+    fn assert_validation_error(reply: &Value) {
+        assert!(reply.get("error").is_none(), "{reply}");
+        let result = &reply["result"];
+        assert_eq!(result["isError"], true);
+        let error = &result["structuredContent"];
+        assert_eq!(error["error"], "INVALID_INPUT");
+        assert_eq!(error["effect"], "not_dispatched");
+        assert!(error.get("evidenceRef").is_none());
+    }
+
     #[tokio::test]
     async fn external_control_mcp_http_loopback_end_to_end_matter_lifecycle() {
         use peer_protocol::{LocalAccessLevel, runtime_manifest::RuntimePermissionLevel};
@@ -3594,7 +3619,7 @@ mod tests {
                 for offset in [json!(-1), json!(1.5), json!("0"), Value::Null] {
                     let invalid = mcp_rpc("tools/call", json!({"name":"matter_read","arguments":{
                         "matter_id":"#1","include_report":true,"report_offset":offset}})).await;
-                    assert_eq!(invalid["error"]["message"], "INVALID_ARGUMENTS");
+                    assert_validation_error(&invalid);
                 }
                 assert_eq!(prompts.lock().unwrap().len(), 0);
 
@@ -4396,11 +4421,11 @@ mod tests {
                 for command in commands{assert_eq!(command["mcpInputSchema"],tool["inputSchema"],"{name}");}
             }
             let missing=mcp_rpc("tools/call",json!({"name":"worktree_cleanup_preview","arguments":{}})).await;
-            assert_eq!(missing["error"]["message"],"INVALID_ARGUMENTS");
+            assert_validation_error(&missing);
             assert!(names.contains("matter_ask"));
             assert!(!names.contains("answer_gate") && !names.contains("matter_answer"));
             let forbidden=mcp_rpc("tools/call",json!({"name":"worktree_cleanup_run","arguments":{"worktree_id":"w","preview_id":"p","expected_version":1,"operation_id":"o","force":true}})).await;
-            assert_eq!(forbidden["error"]["message"],"INVALID_ARGUMENTS");
+            assert_validation_error(&forbidden);
             for ((name,args),original) in cases.iter().zip(expected){
                 let response=mcp_rpc("tools/call",json!({"name":name,"arguments":args})).await;
                 let receipt=parse_tool_payload(&response);
@@ -4410,7 +4435,7 @@ mod tests {
                 assert_eq!(actual,original,"{name}");
             }
             let denied=mcp_rpc("tools/call",json!({"name":"project_search","arguments":{"query":"q","workspace_id":ws_b.workspace_id}})).await;
-            assert_eq!(denied["error"]["message"],"INVALID_ARGUMENTS");
+            assert_validation_error(&denied);
             assert!(server.revoke_scope("run-direct-a","attempt-direct-a"));
             let revoked=mcp_rpc("tools/list",json!({})).await;
             assert_eq!(revoked["error"]["message"],"SCOPE_REVOKED");

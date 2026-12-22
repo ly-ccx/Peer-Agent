@@ -33,12 +33,12 @@ mod legacy_evidence_fixture;
 #[cfg(feature = "test-fixtures")]
 pub use legacy_evidence_fixture::EvidenceIndexStore;
 pub use model_config::{ModelConfigSnapshot, ModelConfigStore, ModelConfigTransaction};
-pub use platform::path_dev_ino;
 #[cfg(windows)]
 pub use platform::{
     WindowsProcessStart, windows_live_process_start, windows_process_creation_filetime,
     windows_system_directory,
 };
+pub use platform::{open_readonly_nofollow, path_dev_ino};
 mod interactive_result;
 mod resources;
 mod working_plan;

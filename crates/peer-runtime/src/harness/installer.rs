@@ -102,6 +102,8 @@ pub struct InstallSuccess {
     pub install_kind: ManagedInstallKind,
     pub installed_version: String,
     pub binary_path: String,
+    pub display_path: String,
+    pub resolved_path: Option<String>,
     pub launch_args: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -134,7 +136,11 @@ struct InstallMarker {
     env: BTreeMap<String, String>,
 }
 
-struct Flight(String);
+pub(crate) struct Flight(String);
+
+pub(crate) fn reserve_removal(id: &str) -> Option<Flight> {
+    safe_manifest_id(id).then(|| acquire(id).ok()).flatten()
+}
 
 impl Drop for Flight {
     fn drop(&mut self) {
@@ -420,6 +426,10 @@ fn success_from_marker(
         install_kind: plan.kind_name(),
         installed_version: plan.version.clone(),
         binary_path: marker.binary_path.clone(),
+        display_path: marker.binary_path.clone(),
+        resolved_path: super::cli_resolve::validate_override(Path::new(&marker.binary_path))
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned)),
         launch_args: marker.launch_args.clone(),
         env: marker.env.clone(),
         managed_dir: dest.to_string_lossy().into_owned(),
@@ -992,7 +1002,14 @@ where
         if tail.len() == 8 {
             tail.pop_front();
         }
-        let line: String = line.chars().take(240).collect();
+        // Never forward free-form package script output, even a token split across lines.
+        let line = match line.split_whitespace().next() {
+            Some("added") => "Packages added",
+            Some("updated") => "Packages updated",
+            Some("removed") => "Packages removed",
+            _ => "Package manager running",
+        }
+        .to_owned();
         tail.push_back(line.clone());
         emit(
             progress,
@@ -1072,7 +1089,7 @@ fn resolve_npm_bin(staging: &Path, package: &str, bin: Option<&str>) -> Result<P
     for name in names {
         for candidate in bin_filenames(&name) {
             let path = bin_dir.join(&candidate);
-            if path.is_file() {
+            if super::managed_entry::npm(staging, &path, package).is_some() {
                 return Ok(path);
             }
         }
@@ -1106,7 +1123,7 @@ fn package_bin_names(staging: &Path, package: &str) -> Vec<String> {
     }
 }
 
-fn package_dir(spec: &str) -> PathBuf {
+pub(super) fn package_dir(spec: &str) -> PathBuf {
     let name = spec.split_once("==").map(|(name, _)| name).unwrap_or(spec);
     let name = if let Some(rest) = name.strip_prefix('@') {
         match rest.split_once('@') {
@@ -1126,6 +1143,7 @@ fn bin_filenames(name: &str) -> Vec<String> {
     {
         vec![
             format!("{name}.cmd"),
+            format!("{name}.ps1"),
             format!("{name}.exe"),
             name.to_owned(),
         ]
@@ -1251,6 +1269,16 @@ fn cached_marker(dest: &Path, manifest_id: &str, version: &str) -> Option<Instal
         return None;
     }
     let path = PathBuf::from(&marker.binary_path);
+    if !path
+        .canonicalize()
+        .ok()?
+        .starts_with(dest.canonicalize().ok()?)
+    {
+        return None;
+    }
+    if let Some(launch) = super::managed_entry::resolve(&path) {
+        launch.ok()?;
+    }
     if !path.is_file() {
         return None;
     }
@@ -1817,7 +1845,7 @@ mod tests {
             fs::write(
                 &npm,
                 format!(
-                    "@echo off\r\nsetlocal EnableDelayedExpansion\r\n> \"{log_path}\" echo %*\r\nset \"prefix=\"\r\nset \"prev=\"\r\n:parse\r\nif \"%~1\"==\"\" goto write\r\nif /I \"!prev!\"==\"--prefix\" set \"prefix=%~1\"\r\nset \"prev=%~1\"\r\nshift\r\ngoto parse\r\n:write\r\nif \"%prefix%\"==\"\" exit /b 1\r\nmkdir \"%prefix%\\node_modules\\.bin\"\r\nmkdir \"%prefix%\\node_modules\\example\"\r\n> \"%prefix%\\node_modules\\example\\package.json\" echo {{\"name\":\"example\",\"bin\":{{\"example\":\"bin.js\"}}}}\r\n> \"%prefix%\\node_modules\\.bin\\example.cmd\" echo @echo example\r\nexit /b 0\r\n"
+                    "@echo off\r\nsetlocal EnableDelayedExpansion\r\n> \"{log_path}\" echo %*\r\nset \"prefix=\"\r\nset \"prev=\"\r\n:parse\r\nif \"%~1\"==\"\" goto write\r\nif /I \"!prev!\"==\"--prefix\" set \"prefix=%~1\"\r\nset \"prev=%~1\"\r\nshift\r\ngoto parse\r\n:write\r\nif \"%prefix%\"==\"\" exit /b 1\r\nmkdir \"%prefix%\\node_modules\\.bin\"\r\nmkdir \"%prefix%\\node_modules\\example\"\r\n> \"%prefix%\\node_modules\\example\\package.json\" echo {{\"name\":\"example\",\"bin\":{{\"example\":\"bin.js\"}}}}\r\n> \"%prefix%\\node_modules\\example\\bin.js\" echo console.log(1)\r\n> \"%prefix%\\node_modules\\.bin\\example.cmd\" echo @echo example\r\nexit /b 0\r\n"
                 ),
             )
             .unwrap();

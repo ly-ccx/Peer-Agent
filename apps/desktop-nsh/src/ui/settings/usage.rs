@@ -7,7 +7,7 @@
 //!   to inspect every window & independent reset countdown;
 //! - Daily Cost / Token toggleable activity bar chart with period & runtime filters and
 //!   click/hover day breakdown;
-//! - 4-layer attribution table, 28-day activity heatmap, and ADR 142 offline USD/CNY catalog.
+//! - 4-layer attribution table, 28-day activity heatmap, and original-currency totals.
 
 #![forbid(unsafe_code)]
 
@@ -19,13 +19,13 @@ use nsh_core::{element::View, geometry::px, prelude::*};
 
 use crate::{
     rpc::{
-        CurrencyRateCatalog, DailyActivityPoint, QuotaChannelCard, UnifiedUsageState,
-        format_compact_tokens, sort_quota_channels,
+        DailyActivityPoint, QuotaChannelCard, UnifiedUsageState, format_compact_tokens,
+        sort_quota_channels,
     },
     ui::{
         controls::{
             neutral_badge, quota_meter_bar, raised_section_card, segmented_control_on_change,
-            settings_row, settings_section_card, stat_summary_cell, status_dot,
+            settings_section_card, stat_summary_cell, status_dot,
         },
         icons::{PeerIconName, executor_brand_icon, peer_icon},
         theme::{
@@ -102,225 +102,289 @@ pub fn quota_channel_cards_view(
         })
         .collect();
 
-    if filtered.is_empty() {
-        return raised_section_card(theme).w_full().p(px(16.0)).child(
-            text(if zh {
-                "暂无可显示的额度。可在「模型提供商」中接入渠道或设置月度预算。"
-            } else {
-                "No quota channels match the current filter."
-            })
-            .text_size(px(FONT_SIZE_META))
-            .text_color(theme.get().palette().graphite_soft),
-        );
-    }
+    quota_board(
+        theme,
+        zh,
+        computed(move || filtered.clone()),
+        computed(move || refreshing),
+        expanded_ids,
+    )
+}
 
+// Preserve the initial tightest-first placement until the board closes. Freshness,
+// percentage changes and user collapses only update that channel's subtree.
+pub(crate) fn quota_board(
+    theme: Signal<FrostTheme>,
+    zh: bool,
+    channels: Memo<Vec<QuotaChannelCard>>,
+    refreshing: Memo<bool>,
+    expanded_ids: Signal<HashSet<String>>,
+) -> View {
+    let placements = std::cell::RefCell::new(Vec::<(String, bool, usize)>::new());
+    let layout = computed(move || {
+        let rows = channels.get();
+        let mut slots = placements.borrow_mut();
+        let mut heights = [0usize; 2];
+        for (_, left, height) in slots.iter() {
+            heights[usize::from(!*left)] += height;
+        }
+        for ch in &rows {
+            if !slots.iter().any(|(id, _, _)| *id == ch.id) {
+                let n = ch.windows.len();
+                slots.push((
+                    ch.id.clone(),
+                    masonry_left(&mut heights, n, true),
+                    68 + n * 52,
+                ));
+            }
+        }
+        slots
+            .iter()
+            .filter(|(id, _, _)| rows.iter().any(|r| r.id == *id))
+            .map(|(id, l, _)| (id.clone(), *l))
+            .collect::<Vec<_>>()
+    });
     view()
         .w_full()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(10.))
         .child(dynamic(move || {
-            let pal = theme.get().palette();
-            let dark = theme.get().is_dark();
-            let expanded = expanded_ids.get();
-            let wide = filtered.len() > 1 && nsh_core::element::window().width.0 >= 1040.;
+            let order = layout.get();
+            if order.is_empty() {
+                return raised_section_card(theme).w_full().p(px(16.0)).child(
+                    text(if zh {
+                        "暂无可显示的额度。可在「模型提供商」中接入渠道或设置月度预算。"
+                    } else {
+                        "No quota channels match the current filter."
+                    })
+                    .text_size(px(FONT_SIZE_META))
+                    .text_color(theme.get().palette().graphite_soft),
+                );
+            }
+
+            let wide = order.len() > 1 && nsh_core::element::window().width.0 >= 1040.;
             let col = || view().flex_1().min_w_0().flex_col().gap(px(12.));
             let (mut left, mut right) = (col(), col());
-            let mut heights = [0usize; 2];
-            for ch in &filtered {
-                let cid = ch.id.clone();
-                let is_expanded = !expanded.contains(&cid);
-                let cold = refreshing
-                    && ch.effective_availability_pct.is_none()
-                    && ch.balance_display.is_none()
-                    && ch.windows.is_empty();
-                let avail_text = ch
-                    .effective_availability_pct
-                    .map(|v| format!("{v}%"))
-                    .or_else(|| ch.balance_display.clone())
-                    .unwrap_or_else(|| "--".to_owned());
-                let tone = if cold {
-                    crate::ui::theme::StatusTone::Running
-                } else {
-                    ch.health.tone()
-                };
-                let cid_toggle = cid.clone();
-                let hover_bg = pal.paper_hover;
+            for (id, on_left) in order {
+                let key = id.clone();
+                let row = computed(move || {
+                    channels.with(|rows| rows.iter().find(|c| c.id == key).cloned())
+                });
+                let collapsed = computed(move || expanded_ids.with(|ids| ids.contains(&id)));
+                let slot = dynamic(move || {
+                    let item = row.get()?;
+                    let ch = &item;
+                    let pal = theme.get().palette();
+                    let dark = theme.get().is_dark();
+                    let cid = ch.id.clone();
+                    let is_expanded = !collapsed.get();
+                    let cold = !ch.has_reading() && refreshing.get();
+                    let avail_text = ch
+                        .effective_availability_pct
+                        .map(|v| format!("{v}%"))
+                        .or_else(|| ch.balance_display.clone())
+                        .unwrap_or_else(|| "--".to_owned());
+                    let tone = if cold {
+                        crate::ui::theme::StatusTone::Running
+                    } else {
+                        ch.health.tone()
+                    };
+                    let cid_toggle = cid.clone();
+                    let hover_bg = pal.paper_hover;
 
-                let mut card = raised_section_card(theme)
-                    .w_full()
-                    .p(px(10.0))
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.0))
-                            .cursor_pointer()
-                            .rounded(px(RADIUS_CHIP))
-                            .hover(move |s| s.bg(hover_bg))
-                            .on_press(move || {
-                                expanded_ids.update(|set| {
-                                    if !set.remove(&cid_toggle) {
-                                        set.insert(cid_toggle.clone());
-                                    }
-                                });
-                            })
-                            .label(ch.name.clone())
-                            .child(
+                    let mut card = raised_section_card(theme)
+                        .test_id(&format!("quota-card-{cid}"))
+                        .w_full()
+                        .p(px(10.0))
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .h(px(40.))
+                                .flex_shrink_0()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .when(!ch.windows.is_empty(), |v| {
+                                    v.cursor_pointer()
+                                        .rounded(px(RADIUS_CHIP))
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_press(move || {
+                                            expanded_ids.update(|set| {
+                                                if !set.remove(&cid_toggle) {
+                                                    set.insert(cid_toggle.clone());
+                                                }
+                                            });
+                                        })
+                                        .test_id(&format!("quota-toggle-{cid}"))
+                                        .label(ch.name.clone())
+                                })
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(9.0))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(channel_brand(ch, dark))
+                                        .child(
+                                            view()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            text(ch.name.clone())
+                                                                .text_size(px(FONT_SIZE_BODY))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .truncate()
+                                                                .text_color(pal.graphite_base),
+                                                        )
+                                                        .when_some(
+                                                            ch.plan_tier.clone(),
+                                                            |r, tier| {
+                                                                r.child(neutral_badge(theme, tier))
+                                                            },
+                                                        ),
+                                                )
+                                                .child(
+                                                    text(if cold {
+                                                        if zh {
+                                                            "正在读取额度…"
+                                                        } else {
+                                                            "Reading quota…"
+                                                        }
+                                                        .into()
+                                                    } else {
+                                                        if ch.effective_availability_pct.is_some()
+                                                            && ch.summary_line.contains('%')
+                                                        {
+                                                            "剩余额度".into()
+                                                        } else {
+                                                            ch.summary_line.clone()
+                                                        }
+                                                    })
+                                                    .text_size(px(FONT_SIZE_MICRO))
+                                                    .truncate()
+                                                    .text_color(pal.graphite_soft),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .flex_shrink_0()
+                                        .child(status_dot(tone, 7.0, None, pal))
+                                        .child(
+                                            text(if cold { String::new() } else { avail_text })
+                                                .text_size(px(FONT_SIZE_TITLE))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .whitespace_nowrap()
+                                                .text_color(pal.graphite_base),
+                                        )
+                                        .when(!ch.windows.is_empty(), |v| {
+                                            v.child(peer_icon(
+                                                if is_expanded {
+                                                    PeerIconName::ChevronUp
+                                                } else {
+                                                    PeerIconName::ChevronDown
+                                                },
+                                                13.0,
+                                                pal.graphite_mute,
+                                            ))
+                                        }),
+                                ),
+                        );
+
+                    if is_expanded && !ch.windows.is_empty() {
+                        let mut win_col = view().w_full().flex_col().gap(px(8.0));
+                        for w in &ch.windows {
+                            let rem = w.remaining_pct.unwrap_or(0);
+                            let w_tone = w.health.tone();
+                            win_col = win_col.child(
                                 view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(9.0))
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(channel_brand(ch, dark))
+                                    .w_full()
+                                    .p(px(7.0))
+                                    .flex_col()
+                                    .gap(px(6.0))
                                     .child(
                                         view()
-                                            .flex_col()
-                                            .min_w_0()
-                                            .gap(px(2.0))
+                                            .w_full()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
                                             .child(
                                                 view()
                                                     .flex_row()
                                                     .items_center()
                                                     .gap(px(6.0))
                                                     .child(
-                                                        text(ch.name.clone())
-                                                            .text_size(px(FONT_SIZE_BODY))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .truncate()
-                                                            .text_color(pal.graphite_base),
-                                                    )
-                                                    .when_some(ch.plan_tier.clone(), |r, tier| {
-                                                        r.child(neutral_badge(theme, tier))
-                                                    }),
-                                            )
-                                            .child(
-                                                text(if cold {
-                                                    if zh {
-                                                        "正在读取额度…"
-                                                    } else {
-                                                        "Reading quota…"
-                                                    }
-                                                    .into()
-                                                } else {
-                                                    ch.summary_line.clone()
-                                                })
-                                                .text_size(px(FONT_SIZE_MICRO))
-                                                .truncate()
-                                                .text_color(pal.graphite_soft),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .flex_shrink_0()
-                                    .child(status_dot(tone, 7.0, None, pal))
-                                    .child(
-                                        text(if cold { String::new() } else { avail_text })
-                                            .text_size(px(FONT_SIZE_TITLE))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .whitespace_nowrap()
-                                            .text_color(pal.graphite_base),
-                                    )
-                                    .child(peer_icon(
-                                        if is_expanded && !ch.windows.is_empty() {
-                                            PeerIconName::ChevronUp
-                                        } else {
-                                            PeerIconName::ChevronDown
-                                        },
-                                        13.0,
-                                        pal.graphite_mute,
-                                    )),
-                            ),
-                    );
-
-                if is_expanded && !ch.windows.is_empty() {
-                    let mut win_col = view().w_full().flex_col().gap(px(8.0));
-                    for w in &ch.windows {
-                        let rem = w.remaining_pct.unwrap_or(0);
-                        let w_tone = w.health.tone();
-                        win_col = win_col.child(
-                            view()
-                                .w_full()
-                                .p(px(7.0))
-                                .rounded(px(RADIUS_ROW))
-                                .bg(pal.paper_sunken)
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    text(w.label.clone())
+                                                        text(crate::rpc::usage::window_label(
+                                                            &w.label, zh,
+                                                        ))
                                                         .text_size(px(FONT_SIZE_META))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(pal.graphite_base),
-                                                )
-                                                .when(w.is_bottleneck, |r| {
-                                                    r.child(neutral_badge(
-                                                        theme,
-                                                        if zh {
-                                                            "剩余最少"
-                                                        } else {
-                                                            "Tightest"
-                                                        },
-                                                    ))
-                                                }),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(10.0))
-                                                .child(
-                                                    text(w.reset_countdown.clone())
-                                                        .text_size(px(FONT_SIZE_MICRO))
-                                                        .whitespace_nowrap()
-                                                        .text_color(pal.graphite_fade),
-                                                )
-                                                .child(
-                                                    text(
-                                                        w.remaining_pct
-                                                            .map(|pct| format!("{pct}%"))
-                                                            .unwrap_or_else(|| "—".into()),
                                                     )
-                                                    .text_size(px(FONT_SIZE_META))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .whitespace_nowrap()
-                                                    .text_color(pal.graphite_base),
-                                                ),
-                                        ),
-                                )
-                                .when(w.remaining_pct.is_some(), |r| {
-                                    r.child(quota_meter_bar(theme, f32::from(rem), w_tone))
-                                }),
-                        );
+                                                    .when(w.is_bottleneck, |r| {
+                                                        r.child(neutral_badge(
+                                                            theme,
+                                                            if zh {
+                                                                "剩余最少"
+                                                            } else {
+                                                                "Tightest"
+                                                            },
+                                                        ))
+                                                    }),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .child(
+                                                        text(w.reset_countdown.clone())
+                                                            .text_size(px(FONT_SIZE_MICRO))
+                                                            .whitespace_nowrap()
+                                                            .text_color(pal.graphite_fade),
+                                                    )
+                                                    .child(
+                                                        text(
+                                                            w.remaining_pct
+                                                                .map(|pct| format!("{pct}%"))
+                                                                .unwrap_or_else(|| "—".into()),
+                                                        )
+                                                        .text_size(px(FONT_SIZE_META))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .whitespace_nowrap()
+                                                        .text_color(pal.graphite_base),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(w.remaining_pct.is_some(), |r| {
+                                        r.child(quota_meter_bar(theme, f32::from(rem), w_tone))
+                                    }),
+                            );
+                        }
+                        card = card.child(win_col);
                     }
-                    card = card.child(win_col);
-                }
 
-                let count = if is_expanded { ch.windows.len() } else { 0 };
-                if masonry_left(&mut heights, count, wide) {
-                    left = left.child(card)
+                    Some(card)
+                });
+                if !wide || on_left {
+                    left = left.child(slot)
                 } else {
-                    right = right.child(card)
-                };
+                    right = right.child(slot)
+                }
             }
             view()
                 .w_full()
@@ -371,10 +435,16 @@ pub fn daily_activity_chart_view(
     theme: Signal<FrostTheme>,
     zh: bool,
     note: &str,
+    hourly: bool,
     points: Vec<DailyActivityPoint>,
-    currency_catalog: CurrencyRateCatalog,
     metric: Signal<UsageChartMetric>,
 ) -> View {
+    let trend = match (hourly, zh) {
+        (true, true) => "每小时活动趋势",
+        (true, false) => "Hourly activity",
+        (false, true) => "每日活动趋势",
+        (false, false) => "Daily activity",
+    };
     if matches!(note, "loading" | "unavailable") {
         let p = theme.get().palette();
         let card = raised_section_card(theme)
@@ -383,14 +453,10 @@ pub fn daily_activity_chart_view(
             .flex_col()
             .gap(px(12.))
             .child(
-                text(if zh {
-                    "每日活动趋势"
-                } else {
-                    "Daily activity"
-                })
-                .text_size(px(FONT_SIZE_TITLE))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.graphite_base),
+                text(trend)
+                    .text_size(px(FONT_SIZE_TITLE))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.graphite_base),
             );
         if note == "unavailable" {
             return card.child(
@@ -439,8 +505,15 @@ pub fn daily_activity_chart_view(
     );
     let calls_only =
         points.iter().all(|p| p.total_tokens == 0) && points.iter().any(|p| p.calls > 0);
-    let metric = if points.iter().all(|p| p.cost_usd_cents == 0)
-        && (calls_only || points.iter().any(|p| p.total_tokens > 0))
+    let mixed = points
+        .iter()
+        .flat_map(|p| p.cost.0.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        > 1;
+    let metric = if mixed
+        || points.iter().all(|p| p.cost.single() == 0)
+            && (calls_only || points.iter().any(|p| p.total_tokens > 0))
     {
         signal(UsageChartMetric::Tokens)
     } else {
@@ -451,11 +524,7 @@ pub fn daily_activity_chart_view(
     ));
 
     raised_section_card(theme)
-        .label(if zh {
-            "每日活动趋势"
-        } else {
-            "Daily Activity"
-        })
+        .label(trend)
         .w_full()
         .p(px(16.0))
         .flex_col()
@@ -471,18 +540,14 @@ pub fn daily_activity_chart_view(
                         .flex_col()
                         .gap(px(2.0))
                         .child(
-                            text(if zh {
-                                "每日活动趋势"
-                            } else {
-                                "Daily Activity"
-                            })
-                            .text_size(px(FONT_SIZE_TITLE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.get().palette().graphite_base),
+                            text(trend)
+                                .text_size(px(FONT_SIZE_TITLE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.get().palette().graphite_base),
                         )
                         .child(
                             text(if zh {
-                                "点击任意日期柱条查看当日调用次数、Token 与费用明细"
+                                "点击柱条查看该时段调用次数、Token 与费用明细"
                             } else {
                                 "Select any day bar to inspect calls, tokens, and spend"
                             })
@@ -490,29 +555,31 @@ pub fn daily_activity_chart_view(
                             .text_color(theme.get().palette().graphite_soft),
                         ),
                 )
-                .child(segmented_control_on_change(
-                    theme,
-                    metric_seg,
-                    vec![
-                        (0usize, if zh { "估算费用" } else { "Cost" }.to_owned()),
-                        (
-                            1usize,
-                            if calls_only {
-                                if zh { "调用次数" } else { "Calls" }
+                .when(!mixed, |v| {
+                    v.child(segmented_control_on_change(
+                        theme,
+                        metric_seg,
+                        vec![
+                            (0usize, if zh { "估算费用" } else { "Cost" }.to_owned()),
+                            (
+                                1usize,
+                                if calls_only {
+                                    if zh { "调用次数" } else { "Calls" }
+                                } else {
+                                    "Tokens"
+                                }
+                                .to_owned(),
+                            ),
+                        ],
+                        Rc::new(move |idx| {
+                            metric.set(if idx == 1 {
+                                UsageChartMetric::Tokens
                             } else {
-                                "Tokens"
-                            }
-                            .to_owned(),
-                        ),
-                    ],
-                    Rc::new(move |idx| {
-                        metric.set(if idx == 1 {
-                            UsageChartMetric::Tokens
-                        } else {
-                            UsageChartMetric::Cost
-                        });
-                    }),
-                )),
+                                UsageChartMetric::Cost
+                            });
+                        }),
+                    ))
+                }),
         )
         .child(dynamic(move || {
             let pal = theme.get().palette();
@@ -521,7 +588,7 @@ pub fn daily_activity_chart_view(
             let max_val = points
                 .iter()
                 .map(|pt| match cur_metric {
-                    UsageChartMetric::Cost => pt.cost_usd_cents,
+                    UsageChartMetric::Cost => pt.cost.single(),
                     UsageChartMetric::Tokens if calls_only => u64::from(pt.calls),
                     UsageChartMetric::Tokens => pt.total_tokens,
                 })
@@ -538,7 +605,7 @@ pub fn daily_activity_chart_view(
 
             for (idx, pt) in points.iter().enumerate() {
                 let raw = match cur_metric {
-                    UsageChartMetric::Cost => pt.cost_usd_cents,
+                    UsageChartMetric::Cost => pt.cost.single(),
                     UsageChartMetric::Tokens if calls_only => u64::from(pt.calls),
                     UsageChartMetric::Tokens => pt.total_tokens,
                 };
@@ -607,10 +674,10 @@ pub fn daily_activity_chart_view(
                             "{} Tokens · 缓存命中 {} · {}",
                             format_compact_tokens(pt.total_tokens),
                             format_compact_tokens(pt.cache_read_tokens),
-                            if pt.cost_usd_cents == 0 && pt.calls > 0 {
+                            if !pt.priced {
                                 "—".into()
                             } else {
-                                currency_catalog.format_usd_cents(pt.cost_usd_cents)
+                                pt.cost.label()
                             }
                         ))
                         .text_size(px(FONT_SIZE_META))
@@ -630,22 +697,28 @@ pub fn daily_activity_chart_view(
 }
 
 /// Full Settings Center `usage` page (3-col KPI grid + multi-window channel quota cards
-/// + daily cost/token chart + attribution + heatmap + ADR 142 currency catalog).
+/// + daily cost/token chart + attribution + heatmap + original-currency totals).
 pub fn usage_settings_view(
     theme: Signal<FrostTheme>,
     zh: bool,
     usage: Memo<UnifiedUsageState>,
     bots: Vec<(String, String)>,
-    on_set_currency: Rc<dyn Fn(String)>,
 ) -> View {
     let period = signal(2usize);
-    let engine = signal(None);
+    let engine = signal(None::<String>);
+    let runtime = use_context::<crate::ui::runtime_fields::RuntimeFields>();
     let group = signal(None);
     let bot = signal(None);
     let facet = signal(0usize);
     let refresh = signal(0u64);
     let logs = signal(Vec::<&'static str>::new());
 
+    let peer_scope = computed(move || engine.with(|v| v.as_deref().is_none_or(|k| k == "peer")));
+    effect(move || {
+        if !peer_scope.get() {
+            group.set(None)
+        }
+    });
     let query = computed(move || crate::rpc::usage::activity::ActivityQuery {
         window: [
             Some("5h"),
@@ -654,12 +727,21 @@ pub fn usage_settings_view(
             Some("monthly"),
             None,
         ][period.get()],
-        group: group.get(),
+        group: if peer_scope.get() { group.get() } else { None },
         engine: engine.get(),
         bot: bot.get(),
         logs: logs.get(),
     });
     let shown = usage_filters::activity(usage, query, facet, refresh);
+    let history = signal(Vec::<String>::new());
+    effect(move || {
+        if query.get().engine.is_none() && query.get().group.is_none() {
+            let ids = shown.with(|u| u.engines.clone());
+            if !ids.is_empty() {
+                history.set(ids)
+            }
+        }
+    });
     let names = if zh {
         ["近 5 小时", "今天", "本周", "本月", "全部"]
     } else {
@@ -716,26 +798,64 @@ pub fn usage_settings_view(
                         .collect(),
                 ))
                 .child(view().flex_1())
-                .child(usage_filters::selection(
-                    theme,
-                    [
-                        ("peer", "Peer"),
-                        ("codex", "Codex"),
-                        ("claude_code", "Claude"),
-                        ("acp", "ACP"),
-                    ]
-                    .map(|(k, n)| (k.into(), n.into()))
-                    .into(),
-                    engine,
-                    if zh { "全部引擎" } else { "Engines" },
-                ))
+                .child(dynamic(move || {
+                    let mut options = std::collections::BTreeMap::new();
+                    let mut add = |id: &str| {
+                        let id = peer_core_rpc::canonical_runtime(id);
+                        if !id.is_empty() {
+                            options
+                                .insert(id.to_string(), crate::ui::icons::runtime_brand_label(id));
+                        }
+                    };
+                    for id in history.get() {
+                        add(&id)
+                    }
+                    usage.with(|s| {
+                        for c in &s.channels {
+                            add(if c.runtime_kind == "peer" {
+                                "peer"
+                            } else {
+                                &c.channel_id
+                            })
+                        }
+                        for point in &s.daily_points {
+                            add(&point.runtime_kind)
+                        }
+                    });
+                    if let Some(fields) = runtime {
+                        fields.catalog.with(|c| {
+                            for e in &c.engines {
+                                let id = peer_core_rpc::canonical_runtime(
+                                    e.acp_product_id.as_deref().unwrap_or(&e.kind),
+                                );
+                                options.insert(
+                                    id.to_owned(),
+                                    if id == "peer" {
+                                        "Peer Core".into()
+                                    } else {
+                                        e.display_name.clone()
+                                    },
+                                );
+                            }
+                        });
+                    }
+                    usage_filters::selection(
+                        theme,
+                        options.into_iter().collect(),
+                        engine,
+                        if zh { "全部引擎" } else { "Engines" },
+                    )
+                }))
                 .child(usage_filters::selection(
                     theme,
                     bots,
                     bot,
-                    if zh { "全部同事" } else { "Bots" },
+                    if zh { "全部机器人" } else { "Bots" },
                 ))
                 .child(dynamic(move || {
+                    if !peer_scope.get() {
+                        return view();
+                    }
                     usage_filters::selection(
                         theme,
                         usage.with(|u| {
@@ -751,42 +871,27 @@ pub fn usage_settings_view(
                 })),
         )
         .child(dynamic(move || {
-            usage_details(theme, zh, shown.get(), on_set_currency.clone(), facet)
+            usage_details(theme, zh, shown.get(), facet)
         }))
 }
 fn usage_details(
     theme: Signal<FrostTheme>,
     zh: bool,
     usage: UnifiedUsageState,
-    on_set_currency: Rc<dyn Fn(String)>,
     facet: Signal<usize>,
 ) -> View {
     let p = theme.get().palette();
     let metric = signal(UsageChartMetric::Cost);
-    let currency_seg = signal(usize::from(
-        usage
-            .currency_catalog
-            .display_currency
-            .eq_ignore_ascii_case("CNY"),
-    ));
-    let currency_cb = Rc::clone(&on_set_currency);
 
     // Attribution rows
     let mut attr_card = settings_section_card(
         theme,
         if zh {
-            "模型与渠道归因"
+            ["模型归因", "渠道归因", "引擎归因", "角色归因"][facet.get()]
         } else {
-            "Model & Channel Attribution"
+            ["By model", "By channel", "By engine", "By role"][facet.get()]
         },
-        Some(
-            if zh {
-                "按模型与执行引擎统计 Token 消耗占比及估算费用。"
-            } else {
-                "Token share and estimated spend broken down by model and engine."
-            }
-            .to_owned(),
-        ),
+        None,
     );
     for row in &usage.attribution {
         attr_card = attr_card.child(
@@ -821,7 +926,7 @@ fn usage_details(
                             text(format!(
                                 "{} · {} ({}%)",
                                 format_compact_tokens(row.tokens),
-                                usage.currency_catalog.format_usd_cents(row.cost_usd_cents),
+                                row.cost.label(),
                                 row.share_pct
                             ))
                             .text_size(px(FONT_SIZE_META))
@@ -903,8 +1008,8 @@ fn usage_details(
             theme,
             zh,
             &usage.data_source_note,
+            usage.hourly,
             usage.daily_points,
-            usage.currency_catalog.clone(),
             metric,
         ))
         // Attribution card
@@ -926,22 +1031,6 @@ fn usage_details(
                     .enumerate()
                     .map(|(i, s)| (i, s.to_owned()))
                     .collect(),
-                ))
-                .child(segmented_control_on_change(
-                    theme,
-                    currency_seg,
-                    vec![
-                        (0usize, "USD ($)".to_owned()),
-                        (1usize, "CNY (¥)".to_owned()),
-                    ],
-                    Rc::new(move |idx| {
-                        let code = if idx == 1 {
-                            "CNY".to_owned()
-                        } else {
-                            "USD".to_owned()
-                        };
-                        currency_cb(code);
-                    }),
                 )),
         )
         .child(attr_card)
@@ -949,24 +1038,15 @@ fn usage_details(
         .child(
             settings_section_card(
                 theme,
-                if zh {
-                    "近 28 天活跃热力图与数据源"
-                } else {
-                    "28-Day Heatmap & Data Source"
+                match (usage.hourly, zh) {
+                    (true, true) => "每小时活跃热力图",
+                    (true, false) => "Hourly activity heatmap",
+                    (false, true) => "每日活跃热力图",
+                    (false, false) => "Daily activity heatmap",
                 },
-                Some(usage.currency_catalog.source_label),
+                None,
             )
-            .child(heat_cells)
-            .child(settings_row(
-                theme,
-                if zh {
-                    "显示币种"
-                } else {
-                    "Offline FX Catalog"
-                },
-                Some(usage.data_source_note),
-                neutral_badge(theme, usage.currency_catalog.display_currency),
-            )),
+            .child(heat_cells),
         )
 }
 
@@ -983,10 +1063,8 @@ pub fn usage_summary(theme: Signal<FrostTheme>, zh: bool, usage: &UnifiedUsageSt
             } else {
                 "Estimated spend"
             },
-            usage
-                .currency_catalog
-                .format_usd_cents(usage.total_cost_usd_cents),
-            Some(usage.currency_catalog.source_label.clone()),
+            usage.total_cost.label(),
+            None,
         ))
         .child(stat_summary_cell(
             theme,
@@ -1019,4 +1097,50 @@ pub fn usage_summary(theme: Signal<FrostTheme>, zh: bool, usage: &UnifiedUsageSt
                 .to_owned(),
             ),
         ))
+}
+
+pub(crate) fn quota_heading(theme: Signal<FrostTheme>, zh: bool, peer: bool) -> View {
+    let title = match (zh, peer) {
+        (true, false) => "执行引擎",
+        (true, true) => "模型提供商",
+        (false, false) => "Engines",
+        (false, true) => "Model providers",
+    };
+    view().pt(px(6.)).pb(px(3.)).child(
+        text(title)
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme.get().palette().graphite_soft),
+    )
+}
+pub(crate) fn grouped_board(
+    theme: Signal<FrostTheme>,
+    zh: bool,
+    cards: Memo<Vec<QuotaChannelCard>>,
+    loading: Memo<bool>,
+) -> View {
+    let expanded = signal(HashSet::new());
+    let mut board = view().flex_col().w_full().gap(px(10.));
+    for peer in [false, true] {
+        let subset = computed(move || {
+            cards.with(|v| {
+                v.iter()
+                    .filter(|c| (c.runtime_kind == "peer") == peer)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        });
+        let visible = computed(move || subset.with(|v| !v.is_empty()));
+        board = board.child(when(
+            move || visible.get(),
+            move || {
+                view()
+                    .flex_col()
+                    .gap(px(7.))
+                    .child(quota_heading(theme, zh, peer))
+                    .child(quota_board(theme, zh, subset, loading, expanded))
+            },
+        ));
+    }
+    board
 }

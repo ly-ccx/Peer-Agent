@@ -222,7 +222,9 @@ async fn configured_probe_and_profile_denial_preserve_version_and_catalog_failur
         assert_eq!(probe["stage"], stage, "{probe}");
         assert_eq!(probe["diagnosticCode"], code, "{probe}");
         assert_eq!(probe["admissionCode"], top_code, "{probe}");
-        assert!(probe["installationPath"].is_null(), "{probe}");
+        for field in ["installationPath", "displayPath", "resolvedPath"] {
+            assert!(probe[field].is_null(), "{probe}");
+        }
         let denied = client
             .call(
                 "project.profile.update",

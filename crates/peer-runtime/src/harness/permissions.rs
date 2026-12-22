@@ -173,9 +173,20 @@ impl ClaudePermissions {
     /// Bash under `FullAccess` still enforces the non-negotiable secret and
     /// protected-path red line across all modes.
     pub fn allows_bash_command(self, command: &str) -> bool {
+        self.allows_bash_command_with_attachments(command, None)
+    }
+
+    pub(crate) fn allows_bash_command_with_attachments(
+        self,
+        command: &str,
+        attachment_root: Option<&Path>,
+    ) -> bool {
         self.policy == RuntimePermissionTranslator::FullAccess
             && !command.trim().is_empty()
-            && !command_accesses_protected_resource(command)
+            && !crate::providers::tool_security::command_accesses_protected_with_attachments(
+                command,
+                attachment_root,
+            )
     }
 
     /// Bash under `Ask` / `AutoWorkspace` is admitted to the live Core approval
@@ -183,11 +194,22 @@ impl ClaudePermissions {
     /// only after passing the same non-negotiable secret and protected-path red
     /// line. `ReadOnly` never admits Bash.
     pub fn admits_bash_for_approval(self, command: &str) -> bool {
+        self.admits_bash_for_approval_with_attachments(command, None)
+    }
+
+    pub(crate) fn admits_bash_for_approval_with_attachments(
+        self,
+        command: &str,
+        attachment_root: Option<&Path>,
+    ) -> bool {
         matches!(
             self.policy,
             RuntimePermissionTranslator::Ask | RuntimePermissionTranslator::AutoWorkspace
         ) && !command.trim().is_empty()
-            && !command_accesses_protected_resource(command)
+            && !crate::providers::tool_security::command_accesses_protected_with_attachments(
+                command,
+                attachment_root,
+            )
     }
 }
 
@@ -579,6 +601,55 @@ mod tests {
         {
             std::os::unix::fs::symlink(&outside, workspace.join("symlink")).unwrap();
             assert_eq!(runtime_file_target(&workspace, Path::new("symlink")), None);
+        }
+    }
+
+    #[test]
+    fn claude_bash_attachment_read_only_guard_allows_inspect_and_blocks_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join(".peer-agent");
+        let att_dir = home
+            .join("project-runtime/ws-claude/attachment-files")
+            .join("a".repeat(64));
+        std::fs::create_dir_all(&att_dir).unwrap();
+        let video = att_dir.join("wzths.mp4");
+        std::fs::write(&video, b"mp4").unwrap();
+        let att_root =
+            crate::providers::canonical_attachment_files_root(&home, "ws-claude").unwrap();
+
+        let full = RuntimePermissionTranslator::FullAccess.claude();
+        let ask = RuntimePermissionTranslator::Ask.claude();
+        let auto = RuntimePermissionTranslator::AutoWorkspace.claude();
+        let read_only = RuntimePermissionTranslator::ReadOnly.claude();
+
+        let probe = format!("ffprobe '{}'", video.display());
+        assert!(full.allows_bash_command_with_attachments(&probe, Some(&att_root)));
+        assert!(!full.allows_bash_command_with_attachments(&probe, None));
+        assert!(!ask.allows_bash_command_with_attachments(&probe, Some(&att_root)));
+        assert!(ask.admits_bash_for_approval_with_attachments(&probe, Some(&att_root)));
+        assert!(auto.admits_bash_for_approval_with_attachments(&probe, Some(&att_root)));
+        assert!(!ask.admits_bash_for_approval_with_attachments(&probe, None));
+        assert!(!read_only.allows_bash_command_with_attachments(&probe, Some(&att_root)));
+        assert!(!read_only.admits_bash_for_approval_with_attachments(&probe, Some(&att_root)));
+
+        for bad in [
+            format!("rm '{}'", video.display()),
+            format!("echo bad > '{}'", video.display()),
+            format!("echo $(rm '{}')", video.display()),
+            format!(
+                "cat '{}/../../../credentials.vault.json'",
+                att_root.display()
+            ),
+        ] {
+            assert!(
+                !full.allows_bash_command_with_attachments(&bad, Some(&att_root)),
+                "claude bash must reject mutating/traversal attachment command: {bad}"
+            );
+            assert!(
+                !ask.admits_bash_for_approval_with_attachments(&bad, Some(&att_root)),
+                "claude ask bash must reject mutating/traversal attachment command: {bad}"
+            );
         }
     }
 }

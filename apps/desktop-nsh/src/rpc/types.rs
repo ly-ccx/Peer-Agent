@@ -586,6 +586,10 @@ impl GroupChatView {
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatListResponse {
     #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
     pub ok: bool,
     #[serde(default)]
     pub items: Vec<GroupChatView>,
@@ -685,6 +689,8 @@ pub struct MatterPresentationV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MatterProjectionItem {
+    #[serde(default)]
+    pub result_id: Option<String>,
     #[serde(default)]
     pub matter_id: String,
     #[serde(default)]

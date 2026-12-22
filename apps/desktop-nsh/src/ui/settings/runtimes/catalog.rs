@@ -43,6 +43,10 @@ pub(super) fn progress(theme: Signal<FrostTheme>, zh: bool) -> impl IntoElement 
                 id,
                 StatusTone::Error,
                 match code.as_str() {
+                    "probe" => tr(
+                        "已安装，探测失败，请重新检测",
+                        "Installed. Check failed. Try again.",
+                    ),
                     "checksum" => tr(
                         "安装文件校验失败，已停止安装",
                         "The download did not pass verification.",
@@ -109,6 +113,18 @@ impl EngineEditor {
         let expanded = draft
             .map(|d| d.expanded)
             .unwrap_or_else(|| signal(None::<String>));
+        let search = draft
+            .map(|d| d.catalog_search)
+            .unwrap_or_else(|| signal(String::new()));
+        let fields = use_context::<RuntimeFields>();
+        let running = computed(move || {
+            fields.and_then(|f| {
+                f.live.with(|s| match &s.installation {
+                    Some(Installation::Running(id, ..)) => Some(id.clone()),
+                    _ => None,
+                })
+            })
+        });
         let catalog_tab = draft.map(|d| d.catalog_tab).unwrap_or_else(|| signal(0));
         fn existing_entry<'a>(
             entries: &'a [RuntimeDirectoryEntry],
@@ -194,14 +210,37 @@ impl EngineEditor {
                         .test_id("add-cancel"),
                     ),
             )
-            .child(view().pb(px(4.)).child(catalog_tabs))
+            .child(
+                view()
+                    .pb(px(4.))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(catalog_tabs)
+                    .child(
+                        view()
+                            .w(px(176.))
+                            .child(crate::ui::controls::recessed_input(
+                                theme,
+                                move || search.get(),
+                                tr("搜索引擎", "Search engines"),
+                                tr("搜索执行引擎", "Search engines"),
+                                move |q| search.set(q.to_owned()),
+                            )),
+                    ),
+            )
             .child(dynamic(move || {
+                let query = search.get().trim().to_lowercase();
                 let show_added = catalog_tab.get() == 1;
                 let p = theme.get().palette();
                 let mut list = view().w_full().flex_col().gap(px(4.));
                 let filtered: Vec<_> = manifests
                     .iter()
-                    .filter(|(id, _, _)| existing_entry(&entries, id).is_some() == show_added)
+                    .filter(|(id, name, _)| {
+                        (name.to_lowercase().contains(&query) || id.to_lowercase().contains(&query))
+                            && existing_entry(&entries, id).is_some() == show_added
+                    })
                     .cloned()
                     .collect();
                 if filtered.is_empty() {
@@ -212,7 +251,9 @@ impl EngineEditor {
                             .items_center()
                             .justify_center()
                             .child(
-                                text(if show_added {
+                                text(if !query.is_empty() {
+                                    tr("没有匹配的执行引擎", "No matching engines")
+                                } else if show_added {
                                     tr("尚未添加任何执行引擎", "No engines added yet")
                                 } else {
                                     tr(
@@ -227,32 +268,46 @@ impl EngineEditor {
                 }
                 for (id, name, managed) in filtered {
                     let entry = existing_entry(&entries, &id);
+                    let busy = running.get().as_ref() == Some(&id);
+                    let guide = guides.get(&id).cloned().unwrap_or_default();
                     let (tone, status, desc) = match entry {
+                        _ if busy => (
+                            StatusTone::Running,
+                            tr("安装中", "Installing"),
+                            tr("正在下载并安装受管版本", "Installing managed runtime").into(),
+                        ),
                         Some(e) if e.admitted => (
                             StatusTone::Success,
-                            tr("已添加", "Added"),
-                            e.version_label.clone(),
+                            tr("已就绪", "Ready"),
+                            [tr("已添加", "Added"), e.version_label.trim()]
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" · "),
                         ),
-                        Some(_) => (
-                            StatusTone::Warning,
-                            tr("待配置", "Setup needed"),
+                        Some(e) => (
+                            super::entry_tone(e),
+                            if zh {
+                                e.status_label.as_str()
+                            } else {
+                                "Setup needed"
+                            },
                             tr("检查本机路径与登录状态", "Check local path and sign-in").into(),
                         ),
                         None => (
                             StatusTone::Idle,
                             tr("未安装", "Not installed"),
-                            if managed {
-                                tr(
-                                    "由应用安装并检测本机命令行工具",
-                                    "Install and detect the local command line tool",
-                                )
-                            } else {
-                                tr(
-                                    "使用本机命令行工具接入",
-                                    "Connect a local command line tool",
-                                )
-                            }
-                            .into(),
+                            guide.description.clone().unwrap_or_else(|| {
+                                if managed {
+                                    tr("支持一键安装", "One-click install available")
+                                } else {
+                                    tr(
+                                        "使用本机命令行工具接入",
+                                        "Connect a local command line tool",
+                                    )
+                                }
+                                .into()
+                            }),
                         ),
                     };
                     let mut row = view()
@@ -300,7 +355,7 @@ impl EngineEditor {
                                                 .bg(p.control_fill)
                                                 .child(status_dot(tone, 7., None, p))
                                                 .child(
-                                                    text(status)
+                                                    text(status.to_owned())
                                                         .text_size(px(FONT_SIZE_MICRO))
                                                         .text_color(p.graphite_soft),
                                                 ),
@@ -308,23 +363,57 @@ impl EngineEditor {
                                 )
                                 .child(
                                     text(desc)
+                                        .truncate()
                                         .text_size(px(FONT_SIZE_META))
-                                        .text_color(p.graphite_soft)
-                                        .whitespace_nowrap()
-                                        .overflow_hidden(),
+                                        .text_color(p.graphite_soft),
                                 ),
                         );
-                    let guide = guides.get(&id).cloned().unwrap_or_default();
-                    if let Some(e) = entry {
+                    if busy {
+                        row = row.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(super::super::usage::loading_motion(
+                                    view().child(crate::ui::icons::peer_icon(
+                                        PeerIconName::Refresh,
+                                        14.,
+                                        p.graphite_soft,
+                                    )),
+                                    true,
+                                ))
+                                .child(
+                                    text(tr("安装中…", "Installing…"))
+                                        .text_size(px(FONT_SIZE_META))
+                                        .text_color(p.graphite_base),
+                                ),
+                        );
+                    } else if let Some(e) = entry {
                         let key = e.instance_id.clone();
                         row = row.child(
-                            secondary_button(theme, tr("查看", "View"), None, move || {
-                                selected_id.set(key.clone());
-                                wizard_open.set(false);
-                            })
-                            .test_id(&format!("view-{id}")),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    text(tr("已添加", "Added"))
+                                        .text_size(px(FONT_SIZE_MICRO))
+                                        .text_color(p.graphite_soft),
+                                )
+                                .child(
+                                    secondary_button(
+                                        theme,
+                                        tr("查看", "View"),
+                                        None,
+                                        move || {
+                                            selected_id.set(key.clone());
+                                            wizard_open.set(false);
+                                        },
+                                    )
+                                    .test_id(&format!("view-{id}")),
+                                ),
                         );
-                    } else if managed || guide != Default::default() {
+                    } else if managed || guide.has_install_steps() {
                         let key = id.clone();
                         let install = on_install_managed.clone();
                         row = row.child(
@@ -360,10 +449,20 @@ impl EngineEditor {
                             .test_id(&format!("configure-{id}")),
                     );
                     let probe = on_probe.clone();
-                    list = list.child(row).child(dynamic(move || {
-                        (expanded.get().as_ref() == Some(&id))
-                            .then(|| guide_card(theme, zh, guide.clone(), probe.clone()))
-                    }));
+                    let target = entry
+                        .map(|e| e.instance_id.clone())
+                        .unwrap_or_else(|| format!("{}-default", id.replace('_', "-")));
+                    list = list
+                        .child(row)
+                        .child(install_details(theme, zh, id.clone()))
+                        .child(dynamic(move || {
+                            if busy {
+                                return None;
+                            }
+                            (expanded.get().as_ref() == Some(&id)).then(|| {
+                                guide_card(theme, zh, guide.clone(), probe.clone(), target.clone())
+                            })
+                        }));
                 }
                 list
             }))
@@ -374,6 +473,7 @@ fn guide_card(
     zh: bool,
     guide: InstallGuide,
     probe: Rc<dyn Fn(String)>,
+    target: String,
 ) -> View {
     let tr = move |c: &'static str, e: &'static str| if zh { c } else { e };
     let p = theme.get().palette();
@@ -383,7 +483,17 @@ fn guide_card(
         .gap(px(8.))
         .rounded(px(RADIUS_ROW))
         .bg(p.paper_sunken);
-    if let Some(command) = guide.command.or(guide.hint) {
+    let commands = guide
+        .hint
+        .clone()
+        .filter(|h| h.lines().count() > 1)
+        .or(guide.command)
+        .or(guide.hint);
+    for command in commands.iter().flat_map(|s| s.lines()).filter(|s| {
+        !commands.as_ref().is_some_and(|c| c.contains("Windows: "))
+            || s.starts_with("Windows: ") == cfg!(windows)
+    }) {
+        let command = command.trim_start_matches("Windows: ").to_owned();
         let strings = UiStrings::for_locale(if zh { Locale::ZhCn } else { Locale::En });
         card = card.child(
             view()
@@ -456,6 +566,87 @@ fn guide_card(
         theme,
         tr("安装后重新探测", "Check after installing"),
         None,
-        move || probe(String::new()),
+        move || probe(target.clone()),
     )))
+}
+
+pub(super) fn install_details(theme: Signal<FrostTheme>, zh: bool, id: String) -> impl IntoElement {
+    let fields = use_context::<RuntimeFields>();
+    let expanded = signal(false);
+    let data = computed(move || {
+        fields.and_then(|f| {
+            f.live.with(|s| match &s.installation {
+                Some(Installation::Running(m, _, percent)) if m == &id => {
+                    Some((s.install_log.clone(), *percent))
+                }
+                _ => None,
+            })
+        })
+    });
+    dynamic(move || {
+        let (log, percent) = data.get()?;
+        let p = theme.get().palette();
+        let tr = |c: &'static str, e: &'static str| if zh { c } else { e };
+        let phase = match log.phase.as_str() {
+            "downloading" => tr("下载中", "Downloading"),
+            "verifying" => tr("校验中", "Verifying"),
+            "extracting" | "installing_package" => tr("安装中", "Installing"),
+            "done" | "saving" => tr("保存配置", "Saving configuration"),
+            "probing" => tr("探测中", "Checking"),
+            _ => tr("准备中", "Preparing"),
+        };
+        let label = format!(
+            "{}{}",
+            phase,
+            percent.map(|v| format!(" {v}%")).unwrap_or_default()
+        );
+        let shown = expanded.get();
+        let mut card = view()
+            .flex_col()
+            .rounded(px(RADIUS_ROW))
+            .bg(p.paper_sunken)
+            .p(px(10.))
+            .gap(px(6.))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(label)
+                            .text_size(px(FONT_SIZE_META))
+                            .text_color(p.graphite_base),
+                    )
+                    .child(
+                        secondary_button(
+                            theme,
+                            if shown {
+                                tr("收起日志", "Hide log")
+                            } else {
+                                tr("安装日志", "Show log")
+                            },
+                            None,
+                            move || expanded.set(!shown),
+                        )
+                        .test_id("install-log-toggle"),
+                    ),
+            );
+        if shown {
+            if log.truncated || log.lines.len() > 6 {
+                card = card.child(
+                    text(tr("仅保留最近的安装日志", "Showing recent output only"))
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .text_color(p.graphite_soft),
+                );
+            }
+            for line in log.lines.into_iter().rev().take(6).rev() {
+                card = card.child(
+                    text(line)
+                        .text_size(px(FONT_SIZE_META))
+                        .text_color(p.graphite_base),
+                );
+            }
+        }
+        Some(card)
+    })
 }

@@ -6,7 +6,6 @@ use crate::{
     ui::{
         airspace::OverlayAirspaceCoordinator,
         controls::quota_meter_bar,
-        icons::{PeerIconName, peer_icon},
         runtime_fields::RuntimeFields,
         surface_effects::{self, Panel},
         theme::{FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, StatusTone},
@@ -21,11 +20,14 @@ const SLOT: &str = "composer_usage";
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Summary {
     last: ReplyDetails,
+    window: Option<(u64, u64)>,
     total_input: Option<u64>,
     total_output: Option<u64>,
     total_read: Option<u64>,
     cache_input: u64,
     costs: std::collections::BTreeMap<String, String>,
+    priced: usize,
+    turns: usize,
     partial: bool,
     live: bool,
 }
@@ -34,8 +36,9 @@ fn summary(c: &ConversationThreadState, older: Option<&[ReplyDetails]>) -> Optio
         partial: c.has_older && older.is_none(),
         ..Default::default()
     };
-    let mut costs = std::collections::BTreeMap::<String, f64>::new();
+    let mut costs = std::collections::BTreeMap::<String, rust_decimal::Decimal>::new();
     let mut any = false;
+    let blank = ReplyDetails::default();
     let live = c
         .live_turn
         .as_ref()
@@ -47,7 +50,7 @@ fn summary(c: &ConversationThreadState, older: Option<&[ReplyDetails]>) -> Optio
                         && m.turn_id.as_ref() == Some(&t.turn_id)
                 })
         })
-        .and_then(|t| t.telemetry.as_ref());
+        .map(|t| t.telemetry.as_ref().unwrap_or(&blank));
     for d in older
         .unwrap_or_default()
         .iter()
@@ -59,7 +62,15 @@ fn summary(c: &ConversationThreadState, older: Option<&[ReplyDetails]>) -> Optio
         )
         .chain(live)
     {
-        if d.context_used.is_none()
+        s.turns += 1;
+        s.last = d.clone();
+        // A new turn can report cost or throughput before it reports a window.
+        // Retain only a complete pair from this conversation. Never mix turns.
+        if let Some(pair) = d.context_used.zip(d.context_size.filter(|n| *n > 0)) {
+            s.window = Some(pair);
+        }
+        if d.cost_unavailable_reason.is_none()
+            && d.context_used.is_none()
             && d.input.is_none()
             && d.output.is_none()
             && d.read.is_none()
@@ -72,11 +83,10 @@ fn summary(c: &ConversationThreadState, older: Option<&[ReplyDetails]>) -> Optio
             continue;
         }
         any = true;
-        s.last = d.clone();
-        if let Some(read) = d.read {
-            s.cache_input = s
-                .cache_input
-                .saturating_add(total_input(d).unwrap_or_default());
+        if let Some(read) = d.read
+            && let Some(denom) = total_input(d).filter(|n| *n > 0)
+        {
+            s.cache_input = s.cache_input.saturating_add(denom);
             s.total_read = Some(s.total_read.unwrap_or_default().saturating_add(read));
         }
         if let Some(input) = total_input(d) {
@@ -86,19 +96,32 @@ fn summary(c: &ConversationThreadState, older: Option<&[ReplyDetails]>) -> Optio
             s.total_output = Some(s.total_output.unwrap_or_default().saturating_add(output));
         }
         if let Some((unit, amount)) = d.cost.as_deref().and_then(|v| v.split_once(' '))
-            && let Ok(v) = amount.parse::<f64>()
-            && v.is_finite()
+            && let Ok(v) = rust_decimal::Decimal::from_str_exact(amount)
+            && !v.is_sign_negative()
         {
-            *costs.entry(unit.to_owned()).or_default() += v;
+            let key = format!("{} {}", unit, d.cost_source.as_deref().unwrap_or(""));
+            let sum = costs.entry(key).or_default();
+            if let Some(total) = sum.checked_add(v) {
+                *sum = total;
+                s.priced += 1;
+            }
         }
     }
     s.live = live.is_some();
     s.costs = costs
         .into_iter()
-        .filter(|(_, v)| v.is_finite())
-        .map(|(k, v)| (k, format!("{v:.5}")))
+        .map(|(k, v)| {
+            (
+                k,
+                if v.scale() > 5 {
+                    v.to_string()
+                } else {
+                    format!("{v:.5}")
+                },
+            )
+        })
         .collect();
-    any.then_some(s)
+    (any || s.live).then_some(s)
 }
 fn total_input(d: &ReplyDetails) -> Option<u64> {
     d.input?
@@ -193,6 +216,11 @@ fn panel(theme: Signal<FrostTheme>, zh: bool, s: Summary) -> View {
                 ),
             ))
             .child(quota_meter_bar(theme, ratio as f32, tone(ratio)));
+    } else if let Some((used, size)) = s.window {
+        card = card.child(row(
+            tr("最近上报的上下文", "Last reported context"),
+            format!("{} / {}", short(used), short(size)),
+        ));
     } else if let Some(used) = d.context_used {
         card = card.child(row(tr("上下文已用", "Context used"), short(used)));
     }
@@ -215,7 +243,7 @@ fn panel(theme: Signal<FrostTheme>, zh: bool, s: Summary) -> View {
     if let Some(output) = d.output {
         card = card.child(row(tr("输出", "Output"), short(output)));
     }
-    let unavailable = tr("暂未上报（当前引擎未提供）", "Not reported by this engine");
+    let unavailable = missing_cache(s.live, zh);
     let rate = cache_rate(d.read, total_input(d), unavailable);
     card = card.child(row(tr("缓存命中率", "Cache hit rate"), rate));
     if let Some(write) = d.write {
@@ -260,10 +288,7 @@ fn panel(theme: Signal<FrostTheme>, zh: bool, s: Summary) -> View {
     if let Some(cost) = &d.cost {
         card = card.child(row(tr("估算费用", "Estimated cost"), cost.clone()));
     }
-    if s.total_input.is_some()
-        || s.total_output.is_some()
-        || s.total_read.is_some()
-        || !s.costs.is_empty()
+    if s.total_input.is_some() || s.total_output.is_some() || s.total_read.is_some() || s.turns > 0
     {
         card = card.child(
             title(if s.partial {
@@ -281,17 +306,46 @@ fn panel(theme: Signal<FrostTheme>, zh: bool, s: Summary) -> View {
         }
         card = card.child(row(
             tr("缓存命中率", "Cache hit rate"),
-            cache_rate(s.total_read, Some(s.cache_input), unavailable),
+            cache_rate(
+                s.total_read,
+                Some(s.cache_input),
+                tr("暂无缓存数据", "No cache data"),
+            ),
         ));
         if s.costs.is_empty() {
             card = card.child(row(
                 tr("估算费用", "Estimated cost"),
-                tr("暂未上报", "Not reported").into(),
+                match d.cost_unavailable_reason.as_deref() {
+                    _ if s.live && s.turns == 1 => tr("待本轮结算", "Pending settlement"),
+                    Some("unmatched_model") => tr("暂无公开参考价", "No reference price"),
+                    Some("missing_model_id") => tr("缺少模型标识", "Model ID missing"),
+                    Some("gateway_managed") => tr("以网关账本为准", "See gateway ledger"),
+                    _ => tr("用量明细不足", "Insufficient usage detail"),
+                }
+                .into(),
             ))
         }
-        for (unit, value) in s.costs {
+        if s.priced > 0 && s.priced < s.turns {
             card = card.child(row(
-                tr("估算费用", "Estimated cost"),
+                tr("估算覆盖", "Coverage"),
+                if zh {
+                    format!("已估算 {}/{} 回合", s.priced, s.turns)
+                } else {
+                    format!("{}/{} turns", s.priced, s.turns)
+                },
+            ));
+        }
+        for (key, value) in s.costs {
+            let (unit, source) = key.split_once(' ').unwrap();
+            card = card.child(row(
+                match source {
+                    "subscription_equivalent" => {
+                        tr("估算费用（订阅等值）", "Subscription equivalent")
+                    }
+                    "subscription_reference" => tr("订阅参考费用", "Subscription reference"),
+                    "engine_reported" => tr("引擎上报费用", "Engine reported"),
+                    _ => tr("估算费用", "Estimated cost"),
+                },
                 format!("{unit} {value}"),
             ));
         }
@@ -388,7 +442,8 @@ pub(super) fn indicator(
                 open.set(true);
                 air.set_open(SLOT, true);
             });
-        if let Some(n) = window_ratio(&s.last) {
+        if let Some((used, size)) = s.window {
+            let n = used as f64 * 100. / size as f64;
             let length = std::f64::consts::TAU * 8.;
             let arc = length * n.clamp(0., 100.) / 100.;
             let src = ImageSrc::svg_markup(&format!(
@@ -408,7 +463,28 @@ pub(super) fn indicator(
                         .whitespace_nowrap(),
                 );
         } else {
-            control = control.child(peer_icon(PeerIconName::UsageChart, 16., p.graphite_soft));
+            let hint = if zh {
+                "暂未上报上下文占用"
+            } else {
+                "Context usage not reported yet"
+            };
+            let ring = ImageSrc::svg_markup(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx="10" cy="10" r="8" opacity=".35"/></svg>"#,
+            );
+            control = control
+                .tooltip(
+                    view()
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(7.))
+                        .bg(p.paper_raised)
+                        .child(
+                            text(hint)
+                                .text_color(p.graphite_base)
+                                .text_size(px(FONT_SIZE_MICRO)),
+                        ),
+                )
+                .child(svg(ring).w(px(16.)).h(px(16.)).text_color(p.graphite_soft));
         }
         Some(control.child(when(
             move || presence.mounted.get(),
@@ -447,4 +523,78 @@ pub(super) fn indicator(
             },
         )))
     })
+}
+
+fn missing_cache(live: bool, zh: bool) -> &'static str {
+    match (live, zh) {
+        (true, true) => "本轮尚无缓存数据",
+        (false, true) => "本轮未上报",
+        (true, false) => "No cache data yet",
+        _ => "Not reported this turn",
+    }
+}
+#[test]
+fn currency_source_partial_cache_and_pending() {
+    let mut thread = ConversationThreadState::default();
+    for (unit, source, amount, input, read) in [
+        (
+            "USD",
+            "subscription_equivalent",
+            "4.0095",
+            Some(600000),
+            7500000,
+        ),
+        ("CNY", "engine_reported", "0.1", None, 888),
+        ("CNY", "engine_reported", "0.2", None, 0),
+    ] {
+        thread.messages.push(crate::rpc::ConversationMessage {
+            role: ConversationRole::Assistant,
+            details: ReplyDetails {
+                input,
+                read: Some(read),
+                cost: Some(format!("{unit} {amount}")),
+                cost_source: Some(source.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    thread.live_turn = Some(Default::default());
+    let s = summary(&thread, None).unwrap();
+    assert_eq!((s.turns, s.priced), (4, 3));
+    assert_eq!(s.costs["CNY engine_reported"], "0.30000");
+    assert_eq!(s.costs["USD subscription_equivalent"], "4.00950");
+    assert_eq!((s.total_read, s.cache_input), (Some(7500000), 8100000));
+    assert_eq!(
+        cache_rate(s.last.read, None, missing_cache(s.live, true)),
+        "本轮尚无缓存数据"
+    );
+    assert_eq!(missing_cache(false, true), "本轮未上报");
+}
+
+#[test]
+fn live_turn_keeps_last_complete_window_without_borrowing_usage() {
+    let mut c = ConversationThreadState::default();
+    assert!(summary(&c, None).is_none());
+    c.live_turn = Some(Default::default());
+    assert_eq!(summary(&c, None).unwrap().window, None);
+    c.messages.push(crate::rpc::ConversationMessage {
+        role: ConversationRole::Assistant,
+        details: ReplyDetails {
+            context_used: Some(9),
+            context_size: Some(100),
+            input: Some(17),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let s = summary(&c, None).unwrap();
+    assert_eq!(s.window, Some((9, 100)));
+    assert!(s.last.input.is_none());
+    c.live_turn.as_mut().unwrap().telemetry = Some(ReplyDetails {
+        context_used: Some(11),
+        context_size: Some(100),
+        ..Default::default()
+    });
+    assert_eq!(summary(&c, None).unwrap().window, Some((11, 100)));
 }

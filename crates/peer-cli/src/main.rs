@@ -28,6 +28,7 @@ fn stamp_help_version(template: &str) -> String {
 }
 
 fn main() -> ExitCode {
+    peer_runtime::harness::freeze_core_executable();
     let argv: Vec<_> = std::env::args().skip(1).collect();
     if let Some(exit) = peer_cli::control::run(&argv) {
         return ExitCode::from(exit as u8);

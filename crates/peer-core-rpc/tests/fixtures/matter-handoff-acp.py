@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -11,7 +12,7 @@ import traceback
 import urllib.request
 
 if sys.argv[1:] == ["--version"]:
-    print("fixture 2.4.5")
+    print("opencode v2.6.6")
     sys.exit(0)
 
 mount = None
@@ -65,11 +66,20 @@ for line in sys.stdin:
     rpc_id = frame.get("id")
     params = frame.get("params", {})
     if method == "initialize":
-        emit(id=rpc_id, result={"protocolVersion": 1, "agentInfo": {"version": "2.4.5"},
+        emit(id=rpc_id, result={"protocolVersion": 1, "agentInfo": {"version": "2.6.6"},
                                "agentCapabilities": {"mcpCapabilities": {"http": True}}})
     elif method == "session/new":
         assert pathlib.Path(params["cwd"]).resolve() == cwd
-        mount = next((m for m in params["mcpServers"] if m["type"] == "http"), None)
+        # No writable MCP registration. This in-process test implements the
+        # managed CLI wire client. The signed CLI is exercised separately.
+        assert not params["mcpServers"]
+        if "PEER_CLI_BIN" in os.environ:
+            alias = pathlib.Path(os.environ["PEER_CLI_BIN"])
+            assert alias.is_file() and alias.name == "peer"
+            assert pathlib.Path(os.environ["PATH"].split(os.pathsep)[0]) == alias.parent
+            mount = {"url": os.environ["PEER_CONTROL_MCP_ENDPOINT"],
+                     "headers": [{"name": "Authorization",
+                                  "value": "Bearer " + os.environ["PEER_CONTROL_MCP_TOKEN"]}]}
         emit(id=rpc_id, result={"sessionId": "fixture-matter"})
     elif method == "session/prompt":
         prompt = params["prompt"][0]["text"]
@@ -80,10 +90,12 @@ for line in sys.stdin:
             continue
         assert "Continue from the stored Matter files." not in prompt
         assert ".peer-agent" not in prompt and "absolutePath" not in prompt
-        assert "First call matter_read" in prompt
-        assert rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+        assert "peer matter read --include-spec --json" in prompt
+        projection = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                  "clientInfo": {"name": "fixture", "version": "1.0"}}, 1)["result"]
+        assert "matter_read" in projection["peerCommands"]
         rpc("notifications/initialized")
+        assert not rpc("tools/list", {}, 3)["result"]["tools"]
         response = tool("matter_read", include_spec=True)
         assert not response.get("isError"), response
         read = response["structuredContent"]["output"]

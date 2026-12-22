@@ -1907,6 +1907,7 @@ async fn decide_approval_plan_live_worker_and_policy_drift() {
     let home = temp.path().join("home");
     let ws_dir = temp.path().join("ws-approvals");
     fs::create_dir_all(&home).unwrap();
+    seed_live_catalog(&home, &Some(make_test_loader(String::new())));
     fs::create_dir_all(&ws_dir).unwrap();
 
     // Seed workspace and update access policy to AskBeforeLocal before starting server
@@ -4595,6 +4596,7 @@ async fn external_lease_preserves_pending_echo_and_obsolete_cursor_cannot_change
 #[tokio::test]
 async fn canonical_and_error_card_write_failure_remain_visible_in_diagnostics() {
     let home = TempDir::new().unwrap();
+    seed_live_catalog(home.path(), &Some(make_test_loader(String::new())));
     let workspace = TempDir::new().unwrap();
     let (mut client, handle) = spawn_live_server(home.path(), None).await;
     client
@@ -5984,6 +5986,7 @@ async fn adr160_restart_reconciles_reaped_worker_and_owner_review_replays_proof(
     let home = temp.path().join("home");
     let ws_dir = temp.path().join("ws-obligation");
     fs::create_dir_all(&home).unwrap();
+    seed_live_catalog(&home, &Some(make_test_loader(String::new())));
     fs::create_dir_all(&ws_dir).unwrap();
     init_committed_task_repo(&ws_dir);
 

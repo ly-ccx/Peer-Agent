@@ -199,13 +199,13 @@ fn every_external_engine_has_a_local_binary_and_official_acp_args() {
     let projected: BTreeSet<_> = PROJECTED.iter().map(|(id, _, _)| *id).collect();
     let listed: Vec<_> = ManifestCatalog::list().collect();
     let listed_ids: BTreeSet<_> = listed.iter().map(|manifest| manifest.id.as_str()).collect();
-    assert_eq!(handwritten.len(), 11);
+    assert_eq!(handwritten.len(), 12);
     assert_eq!(projected.len(), 37);
     assert!(projected.is_disjoint(&handwritten));
     let mut expected_ids = handwritten.clone();
     expected_ids.extend(projected.iter().copied());
     assert_eq!(listed_ids, expected_ids);
-    assert_eq!(listed_ids.len(), 48);
+    assert_eq!(listed_ids.len(), 49);
     const GENERIC: &[&str] = &[
         "npx", "uvx", "cli", "agent", "code", "mcp", "acp", "app", "bin", "run", "tool", "ai",
         "node", "python", "python3",
@@ -259,7 +259,7 @@ fn every_external_engine_has_a_local_binary_and_official_acp_args() {
             );
         }
     }
-    assert_eq!(external, 46);
+    assert_eq!(external, 47);
     for (id, binaries, args) in PROJECTED {
         let manifest = ManifestCatalog::get(id).unwrap();
         assert_eq!(
@@ -281,7 +281,7 @@ fn offline_catalog_loads_under_twenty_milliseconds() {
     let cold = build_catalog();
     let elapsed = started.elapsed();
     eprintln!("Cold embedded catalog: {elapsed:?}");
-    assert_eq!(cold.ordered.len(), 48);
+    assert_eq!(cold.ordered.len(), 49);
     assert!(
         elapsed < std::time::Duration::from_millis(20),
         "{elapsed:?}"

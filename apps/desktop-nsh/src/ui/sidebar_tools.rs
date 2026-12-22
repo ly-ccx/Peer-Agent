@@ -49,6 +49,7 @@ pub fn sidebar_top_utilbar(
 
     view()
         .h(px(TITLE_BAR_HEIGHT))
+        .test_id("left-header")
         .pl(px(TRAFFIC_LIGHTS_CLEARANCE))
         .pr(px(SIDEBAR_GUTTER))
         .flex_row()

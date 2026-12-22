@@ -873,6 +873,17 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn claude_connect_configured_passes_model_effort_and_preserves_failure_detail() {
+    configured_stream("normal").await;
+}
+
+#[tokio::test]
+async fn claude_21354_failure_streams() {
+    for case in ["auth", "eof", "wrong", "argument"] {
+        configured_stream(case).await;
+    }
+}
+
+async fn configured_stream(case: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let home = root.join("home");
@@ -903,6 +914,16 @@ for raw in sys.stdin:
         sys.stdout.flush()
     elif msg.get("type") == "user":
         sys.stdout.write(json.dumps({{"type": "system", "subtype": "init", "session_id": session, "model": "claude-sonnet-4-6"}}) + "\n")
+        if "{case}" != "normal":
+            if "{case}" == "argument":
+                print("unknown option --secret=untrusted",file=sys.stderr,flush=True)
+                print("non JSON",flush=True)
+                break
+            print(json.dumps({{"type":"system","subtype":"status","session_id":session}}))
+            print(json.dumps({{"type":"assistant","session_id":"foreign" if "{case}" == "wrong" else session,"is_api_error_message":True,"error":"authentication_failed","api_error":"no_credential","message":{{"content":[{{"type":"text","text":"do not render"}}]}}}}),flush=True)
+            if "{case}" != "eof":
+                print(json.dumps({{"type":"result","session_id":session,"subtype":"success","is_error":True,"terminal_reason":"api_error","result":"Not logged in · Please run /login"}}),flush=True)
+            break
         sys.stdout.write(json.dumps({{
             "type": "assistant",
             "session_id": session,
@@ -956,6 +977,30 @@ for raw in sys.stdin:
     let tr = super::HarnessTranscript::new(&home, &cid, "bot", None, super::HarnessRole::Direct);
     driver.start(id, tr, "hi", &[]).await.unwrap();
     let cancel = crate::CancellationToken::new();
+    if case != "normal" {
+        let result = driver.next(&cancel).await;
+        if case == "auth" {
+            assert!(matches!(
+                result,
+                Ok(super::ClaudeObservation::Completed {
+                    success: false,
+                    result: None
+                })
+            ));
+            assert_eq!(driver.last_error_detail(), Some("authentication failed"));
+        } else {
+            assert_eq!(
+                result.err(),
+                Some(match case {
+                    "wrong" => "runtime_scope_mismatch",
+                    "argument" => "runtime_cli_invalid_argument",
+                    _ => "claude_auth_result_unconfirmed",
+                })
+            );
+        }
+        driver.stop().await.unwrap();
+        return;
+    }
     let first = driver.next(&cancel).await.unwrap();
     assert!(matches!(
         first,
@@ -1484,4 +1529,49 @@ for raw in sys.stdin:
         vec![("read_rel".to_owned(), "Read", true)],
         "AutoWorkspace external Read must require forced approval"
     );
+}
+
+#[tokio::test]
+async fn claude_login_plan_and_preflight_use_the_same_explicit_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let config = root.join("account with spaces");
+    fs::create_dir(&config).unwrap();
+    let program = install(
+        &root,
+        "claude",
+        r#"#!/bin/sh
+test "$1" = auth && test "$2" = status || exit 3
+if test -f "$CLAUDE_CONFIG_DIR/empty"; then
+    echo '{"loggedIn":false}'
+    exit 1
+fi
+if test -f "$CLAUDE_CONFIG_DIR/active"; then
+    echo '{"loggedIn":true}'
+    exit 0
+fi
+echo 'unknown'
+exit 2
+"#,
+    );
+    let mut row =
+        crate::manifest::preset(crate::manifest::ManifestCatalog::get("claude_code").unwrap());
+    row.settings.binary_path = Some(program.display().to_string());
+    row.settings.config_dir = Some(config.display().to_string());
+    let instance = crate::manifest::FrozenRuntimeInstance {
+        revision: 31,
+        instance: row,
+    };
+    let plan = super::login_plan(&instance).await.unwrap();
+    assert_eq!(plan["program"], program.display().to_string());
+    assert_eq!(
+        plan["env"]["CLAUDE_CONFIG_DIR"],
+        config.display().to_string()
+    );
+    assert_eq!(plan["args"], serde_json::json!(["auth", "login"]));
+    assert!(!super::requires_login(&instance).await);
+    fs::write(config.join("empty"), []).unwrap();
+    assert!(super::requires_login(&instance).await);
+    fs::rename(config.join("empty"), config.join("active")).unwrap();
+    assert!(!super::requires_login(&instance).await);
 }

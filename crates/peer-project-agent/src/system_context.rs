@@ -53,6 +53,48 @@ fn section(id: &str, layer: &str, priority: i64, content: String, trust: &str) -
     })
 }
 
+pub(crate) fn external_control_context(plan: &peer_runtime::harness::ControlPlan) -> String {
+    use peer_runtime::harness::ControlSurfaceMode;
+    let names = plan
+        .tools()
+        .iter()
+        .map(|t| t.wire_name())
+        .collect::<Vec<_>>();
+    let content = match plan.mode() {
+        ControlSurfaceMode::None => return String::new(),
+        ControlSurfaceMode::ThinReadOnlyMcp => format!(
+            "Peer read-only tools for this turn: {}. Use only the listed tools. Return results in your final response.",
+            names.join(", ")
+        ),
+        ControlSurfaceMode::CliFirst => {
+            let paths = peer_protocol::orchestration::MANAGED
+                .iter()
+                .filter(|a| names.contains(&a.wire))
+                .flat_map(|a| a.paths.iter())
+                .map(|p| p.join(" "))
+                .collect::<Vec<_>>();
+            let mut text = format!(
+                "Use the managed peer CLI for Peer work. Available commands after peer: {}. Run peer agent-context --json to discover commands, or peer <command> --help for its accepted arguments. Use --json for one structured result. Pass a single UTF-8 arguments object through --json-stdin. Keep long text out of shell quoting. Use a single command per approval. Never access private Peer files or credentials. Use the returned operationId to reconcile unknown results before retrying. A submitted report still requires independent verification. Never edit another worker's checkout.",
+                paths.join(", ")
+            );
+            if names.contains(&"matter_dispatch") {
+                text.push_str(r#" Use peer matter dispatch --json-stdin --json with title, goal, done_means and spec_body. Include constraints and references in the specification. Choose access_mode and workspace_binding explicitly. Keep research read-only."#);
+            }
+            text
+        }
+    };
+    section(
+        "project-agent.external-control",
+        "L4_CAPABILITIES",
+        14,
+        content,
+        "runtime",
+    )["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
 /// Trusted capability source. Only static names admitted by this turn's
 /// projection participate. Never copy descriptions, input or CLI output.
 pub(crate) fn control_syntax(allowed: impl Fn(&str) -> bool) -> Option<String> {

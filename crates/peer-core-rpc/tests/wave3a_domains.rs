@@ -439,6 +439,33 @@ async fn wave3a_t1_file_fs_notify_git_and_security() {
         "unexpected git.diff: {diff}"
     );
 
+    // Desktop sends the exact task scope, never the open document.
+    let plans = home.join("goal-plans");
+    fs::create_dir_all(&plans).unwrap();
+    let oid = std::process::Command::new("git")
+        .current_dir(&ws_canon)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let baseline = String::from_utf8(oid.stdout).unwrap();
+    fs::write(plans.join("test-plan.json"),json!({"planId":"test-plan","delegationOrigin":{"workspaceId":workspace_id,"sessionId":"review"},"deliveryBinding":{"baselineCommit":baseline.trim(),"executionIsolation":"worktree","worktreePath":ws_canon}}).to_string()).unwrap();
+    let mut task_file = json!({"documentReference":{"workspaceId":workspace_id,"task":{"planId":"test-plan","sessionId":"review"},"path":ws_canon.join("README.md"),"kind":"file"}});
+    let exact = client.call("git.diff", task_file.clone()).await["result"].clone();
+    assert_eq!(
+        exact["resolvedPath"], task_file["documentReference"]["path"],
+        "{exact}"
+    );
+    assert!(
+        exact["diffText"]
+            .as_str()
+            .unwrap()
+            .contains("+updated line")
+    );
+    task_file["documentReference"]["task"]["sessionId"] = json!("different");
+    assert_ne!(
+        client.call("git.diff", task_file).await["result"]["ok"],
+        true
+    );
     // Commit change so git.diff_range HEAD~1..HEAD has real diff.
     run_git(&ws_canon, &["add", "README.md"]);
     run_git(&ws_canon, &["commit", "-m", "second commit"]);

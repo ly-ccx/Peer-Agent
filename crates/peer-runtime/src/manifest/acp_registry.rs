@@ -205,6 +205,13 @@ fn normalize(
             binary_acp_args,
             windows_npm_entry: None,
         },
+        auth_actions: (agent.id == "antigravity-acp").then(|| RuntimeAuthActions {
+            login_command: vec!["agy".into(), "login".into()],
+            status_command: vec!["agy".into(), "login".into(), "--status".into()],
+            config_dir_env: None,
+            official_docs_url: "https://antigravity.google/docs/cli".into(),
+            interactive_hint: None,
+        }),
         auth_modes: vec![RuntimeAuthModeSpec {
             id: RuntimeAuthMode::Byos,
             label: "Native account".into(),
@@ -232,6 +239,7 @@ fn normalize(
             model_catalog: true,
             usage_accounting: true,
             mcp_injection: true,
+            managed_cli_control: false,
             native_browser: false,
         },
         managed_install: None,

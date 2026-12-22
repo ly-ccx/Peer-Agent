@@ -397,7 +397,7 @@ pub fn group_editor_modal(
             let on_create = Rc::clone(&callbacks.on_create);
             let on_update = Rc::clone(&callbacks.on_update);
             let on_archive = Rc::clone(&callbacks.on_archive);
-            let on_close_save = Rc::clone(&callbacks.on_close);
+
             let on_close_del = Rc::clone(&callbacks.on_close);
             let cancel_cb = Rc::clone(&close_cancel);
             let edit_meta = editing_meta.clone();
@@ -462,7 +462,7 @@ pub fn group_editor_modal(
                         .or_else(|| members.first().cloned());
                     let submit = GroupEditorSubmit {
                         title: t,
-                        description: (!d.is_empty()).then_some(d),
+                        description: (edit_meta.is_some() || !d.is_empty()).then_some(d),
                         member_bot_ids: members,
                         coordinator_bot_id: coord,
                     };
@@ -471,7 +471,6 @@ pub fn group_editor_modal(
                     } else {
                         on_create(submit);
                     }
-                    on_close_save();
                 })
             } else {
                 view()

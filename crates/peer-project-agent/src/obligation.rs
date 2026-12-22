@@ -2678,6 +2678,7 @@ mod tests {
     #[tokio::test]
     async fn obligation_grant_lifecycle_and_unknown_reconciliation_work_end_to_end() {
         let home = tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let ws = tempdir().unwrap();
         let init = Command::new("git")
             .args(["init"])
@@ -2894,6 +2895,7 @@ mod tests {
     async fn read_persisted_obligation_grants_handles_absent_corrupt_scoping_titles_and_advisory_facts()
      {
         let home = tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
 
         // 1. Absent runtime dir -> empty ok
         let empty = list_persisted_obligation_grants_enriched(home.path(), "ws-none", None);

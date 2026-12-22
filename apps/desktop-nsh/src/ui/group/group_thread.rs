@@ -55,10 +55,12 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+type SendGroup = Rc<dyn Fn(String, Vec<GroupMentionSpan>, Vec<crate::rpc::group::GroupImage>)>;
+
 /// Callback bundle wired from `shell.rs` into [`group_thread_view`].
 #[derive(Clone)]
 pub struct GroupThreadCallbacks {
-    pub on_send_message: Rc<dyn Fn(String, Vec<GroupMentionSpan>)>,
+    pub on_send_message: SendGroup,
     pub on_stop_turn: Rc<dyn Fn(String)>,
     pub on_load_older: Rc<dyn Fn(Option<String>)>,
     pub on_open_link: Rc<dyn Fn(String)>,
@@ -140,7 +142,7 @@ pub fn group_thread_view(
         thread
             .events
             .iter()
-            .filter(|ev| !ev.text.trim().is_empty() || ev.streaming)
+            .filter(|ev| !ev.text.trim().is_empty() || ev.streaming || !ev.attachments.is_empty())
             .cloned()
             .collect::<Vec<_>>(),
     );
@@ -150,16 +152,24 @@ pub fn group_thread_view(
     } else {
         String::new()
     };
-    let draft = signal(initial_draft);
-    let mentions_sig = signal(Vec::<GroupMentionSpan>::new());
+    let key = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
+        .and_then(|b| Some(b.drafts.lock().ok()?.group(&group.meta.id)))
+        .unwrap_or_else(|| crate::state::drafts::Key::Group(group.meta.id.clone(), 0));
+    let stored = crate::ui::drafts::bind(
+        key,
+        crate::state::drafts::Draft {
+            text: initial_draft,
+            ..Default::default()
+        },
+    );
+    let (draft, mentions_sig, images) = (stored.text, stored.mentions, stored.images);
     let mention_index = signal(0usize);
     let mention_dismissed = signal(false);
     let ime_guard = signal(ImeCompositionGuard::new());
     let list_ref = element_ref();
 
-    let generating = thread.active_turn_id.is_some()
-        || !thread.streaming_bot_ids.is_empty()
-        || thread.events.iter().any(|e| e.streaming);
+    let generating = thread.active_turn_id.is_some();
+    let answering = thread.answer_target().is_some();
     let active_turn_id = thread.active_turn_id.clone().unwrap_or_else(|| {
         thread
             .events
@@ -233,7 +243,19 @@ pub fn group_thread_view(
     });
 
     // Multi-Bot streaming footer indicator when one or more member Bots are replying.
-    let streaming_bar = if !thread.streaming_bot_ids.is_empty() {
+    let streaming_bar = if answering {
+        Some(
+            view().child(
+                text(if strings.locale.is_zh() {
+                    "正在回复上方追问"
+                } else {
+                    "Replying to the question above"
+                })
+                .text_size(px(FONT_SIZE_MICRO))
+                .text_color(p.graphite_base),
+            ),
+        )
+    } else if !thread.streaming_bot_ids.is_empty() {
         let mut row = view()
             .w_full()
             .max_w(px(760.0))
@@ -273,7 +295,7 @@ pub fn group_thread_view(
     let send_action = {
         let on_send = Rc::clone(&callbacks.on_send_message);
         Rc::new(move || {
-            if generating {
+            if generating && !answering {
                 return;
             }
             let text_val = draft.get_untracked();
@@ -281,9 +303,12 @@ pub fn group_thread_view(
                 return;
             }
             let spans = mentions_sig.get_untracked();
-            on_send(text_val, spans);
-            draft.set(String::new());
-            mentions_sig.set(Vec::new());
+            on_send(text_val, spans, images.get_untracked());
+            batch(|| {
+                draft.set(String::new());
+                mentions_sig.set(Vec::new());
+                images.set(Vec::new());
+            });
             mention_index.set(0);
             mention_dismissed.set(false);
         })
@@ -332,7 +357,23 @@ pub fn group_thread_view(
         ))
     });
 
+    let picker = group_images(theme, &group.meta.member_bot_ids, images);
+    let editor = element_ref();
+    let paste_warning = signal(false);
     let group_composer = view()
+        .child(when(
+            move || paste_warning.get(),
+            move || {
+                text(if strings.locale.is_zh() {
+                    "群聊仅支持引用成员会话中的图片。"
+                } else {
+                    "Choose images from member conversations for this group."
+                })
+                .text_size(px(FONT_SIZE_META))
+                .text_color(p.state_danger)
+            },
+        ))
+        .child(picker)
         .w_full()
         .pl(px(12.0))
         .pr(px(10.0))
@@ -346,6 +387,19 @@ pub fn group_thread_view(
         .gap(px(8.0))
         .child(
             input()
+                .element_ref(&editor)
+                .paste_behavior(nsh_core::PasteBehavior::Report)
+                .paste_max_size(crate::ui::composer::attachments::MAX_ATTACHMENT_BYTES)
+                .on_paste(move |ev: &PasteEvent| {
+                    use crate::ui::composer::attachments::{attachments_from_paste, paste_text};
+                    // GroupImage requires an existing member/message binding.
+                    let (items, large) = attachments_from_paste(ev, "group");
+                    paste_warning.set(large || !items.is_empty());
+                    let text = paste_text(ev, &items);
+                    if !text.is_empty() {
+                        editor.insert_text(text);
+                    }
+                })
                 .w_full()
                 .min_h(px(36.0))
                 .max_h(px(130.0))
@@ -353,7 +407,15 @@ pub fn group_thread_view(
                 .submit_behavior(SubmitBehavior::Submit)
                 .text_size(px(FONT_SIZE_BODY))
                 .text_color(p.graphite_base)
-                .placeholder(strings.group_composer_placeholder)
+                .placeholder(if answering {
+                    if strings.locale.is_zh() {
+                        "回复上方追问"
+                    } else {
+                        "Reply to the question above"
+                    }
+                } else {
+                    strings.group_composer_placeholder
+                })
                 .placeholder_color(p.graphite_mute)
                 .caret_color(p.graphite_base)
                 .focus_visible(|s| s.outline(px(0.)))
@@ -362,6 +424,9 @@ pub fn group_thread_view(
                     ime_guard.update(|g| g.on_composition_change(comp, now_ms()));
                 })
                 .on_change(move |next: &str| {
+                    let prior = draft.get_untracked();
+                    mentions_sig
+                        .update(|spans| super::mention_picker::adjust_spans(spans, &prior, next));
                     draft.set(next.to_owned());
                     mention_dismissed.set(false);
                     mention_index.set(0);
@@ -449,32 +514,48 @@ pub fn group_thread_view(
                                 .text_color(p.graphite_soft),
                         ),
                 )
-                .child(if generating {
-                    view()
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .rounded(px(RADIUS_PILL))
-                        .bg(p.keycap_bg)
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_press(move || stop_cb(stop_turn_id.clone()))
-                        .label(strings.composer_stop)
-                        .child(peer_icon(PeerIconName::Stop, 12.0, p.keycap_fg))
-                } else {
-                    view()
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .rounded(px(RADIUS_PILL))
-                        .bg(p.keycap_bg)
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_press(move || send_on_button())
-                        .label(strings.composer_send)
-                        .child(peer_icon(PeerIconName::ArrowUp, 14.5, p.keycap_fg))
+                .when(generating, |row| {
+                    row.child(
+                        view()
+                            .flex_row()
+                            .gap(px(5.))
+                            .px(px(10.))
+                            .h(px(30.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(p.keycap_bg)
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_press(move || stop_cb(stop_turn_id.clone()))
+                            .label(strings.composer_stop)
+                            .child(peer_icon(PeerIconName::Stop, 12.0, p.keycap_fg))
+                            .child(
+                                text(if strings.composer_stop.is_ascii() {
+                                    "Stop"
+                                } else {
+                                    "停止"
+                                })
+                                .text_size(px(FONT_SIZE_META))
+                                .text_color(p.keycap_fg),
+                            ),
+                    )
+                })
+                .when(!generating || answering, |row| {
+                    row.child(
+                        view()
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(p.keycap_bg)
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_press(move || send_on_button())
+                            .label(strings.composer_send)
+                            .child(peer_icon(PeerIconName::ArrowUp, 14.5, p.keycap_fg)),
+                    )
                 }),
         );
 
@@ -509,6 +590,15 @@ pub fn group_thread_view(
         .min_h_0()
         .w_full()
         .flex_col()
+        .relative()
+        .child(crate::ui::ambient::stage(
+            theme,
+            crate::ui::cat_avatar::BotAvatarSpec::global_peer()
+                .theme
+                .color_key(),
+            thread.events.is_empty(),
+            signal(thread.events.iter().any(|e| e.streaming)),
+        ))
         .child(list_view)
         .child(bottom_dock)
 }
@@ -550,7 +640,7 @@ fn group_event_row(
         }
         GroupEventAuthorKind::User => {
             // Right-aligned human message bubble
-            let bubble = view()
+            let mut bubble = view()
                 .px(px(14.0))
                 .py(px(10.0))
                 .rounded(px(RADIUS_SHEET))
@@ -563,6 +653,46 @@ fn group_event_row(
                         .text_size(px(FONT_SIZE_BODY))
                         .text_color(p.graphite_base),
                 );
+            if let Some(fields) = use_context::<crate::ui::runtime_fields::RuntimeFields>() {
+                for image in &ev.attachments {
+                    if !bot_map.contains_key(&image.workspace_id) {
+                        continue;
+                    }
+                    let source = fields.live.with_untracked(|s| {
+                        s.conversations
+                            .get(&image.workspace_id)?
+                            .messages
+                            .iter()
+                            .find(|msg| {
+                                msg.id == image.message_id
+                                    && msg.role == crate::rpc::ConversationRole::User
+                            })?
+                            .attachments
+                            .iter()
+                            .find(|att| {
+                                att.id == image.attachment_id
+                                    && att.kind == crate::rpc::AttachmentKind::Image
+                            })
+                            .cloned()
+                    });
+                    if let Some(att) = source {
+                        provide_context(crate::ui::composer::attachments::ImageWorkspace(
+                            image.workspace_id.clone(),
+                        ));
+                        if let Some(v) =
+                            crate::ui::composer::attachments::thumbnail(theme, &att, None)
+                        {
+                            bubble = bubble.child(v);
+                        }
+                    } else {
+                        bubble = bubble.child(
+                            text("图片暂不可用")
+                                .text_size(px(FONT_SIZE_META))
+                                .text_color(p.graphite_soft),
+                        );
+                    }
+                }
+            }
             view()
                 .w_full()
                 .flex_col()
@@ -639,12 +769,14 @@ fn group_event_row(
             // Bot text bubble shrinks to fit short prose and expands up to 100% width for
             // long replies / code blocks / diagrams (`fit-content; max-width: 100%`).
             let bubble = view()
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(RADIUS_SHEET))
-                .bg(p.paper_raised)
-                .border_1()
-                .border_color(p.hairline)
+                .when(!ev.text.contains("```") && !ev.text.contains("~~~"), |v| {
+                    v.px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(RADIUS_SHEET))
+                        .bg(p.paper_raised)
+                        .border_1()
+                        .border_color(p.hairline)
+                })
                 .max_w(percentage(1.0))
                 .child(rich_body);
 
@@ -700,4 +832,107 @@ fn group_event_row(
                 .rounded(px(RADIUS_ROW))
                 .child(inner),
         )
+}
+
+// Group send accepts committed user-upload references only. Core verifies membership again.
+fn group_images(
+    theme: Signal<FrostTheme>,
+    members: &[String],
+    selected: Signal<Vec<crate::rpc::group::GroupImage>>,
+) -> View {
+    let Some(fields) = use_context::<crate::ui::runtime_fields::RuntimeFields>() else {
+        return view();
+    };
+    let mut choices = Vec::new();
+    fields.live.with_untracked(|s| {
+        for ws in members {
+            let Some(thread) = s.conversations.get(ws) else {
+                continue;
+            };
+            for msg in thread
+                .messages
+                .iter()
+                .rev()
+                .filter(|m| m.role == crate::rpc::ConversationRole::User)
+            {
+                for att in msg.attachments.iter().filter(|att| {
+                    att.kind == crate::rpc::AttachmentKind::Image && att.blob_digest.is_some()
+                }) {
+                    choices.push((
+                        att.name.clone(),
+                        crate::rpc::group::GroupImage {
+                            workspace_id: ws.clone(),
+                            message_id: msg.id.clone(),
+                            attachment_id: att.id.clone(),
+                        },
+                    ));
+                    if choices.len() >= 16 {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    let open = signal(false);
+    let p = theme.get().palette();
+    view()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .on_press(move || open.update(|o| *o = !*o))
+                .child(peer_icon(PeerIconName::Image, 14., p.graphite_soft))
+                .child(dynamic(move || {
+                    text(format!("成员会话图片 ({})", selected.with(Vec::len)))
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .text_color(p.graphite_soft)
+                })),
+        )
+        .child(dynamic(move || {
+            if !open.get() {
+                return view();
+            }
+            let mut list = view().flex_row().flex_wrap().gap(px(6.));
+            if choices.is_empty() {
+                return list.child(
+                    text("当前成员会话中没有可引用的图片")
+                        .text_size(px(FONT_SIZE_META))
+                        .text_color(p.graphite_soft),
+                );
+            }
+            for (name, image) in &choices {
+                let active = selected.with(|v| v.contains(image));
+                let key = image.clone();
+                list = list.child(
+                    view()
+                        .rounded(px(RADIUS_ROW))
+                        .p(px(6.))
+                        .bg(if active {
+                            p.control_fill
+                        } else {
+                            p.paper_sunken
+                        })
+                        .cursor_pointer()
+                        .on_press(move || {
+                            selected.update(|v| {
+                                if let Some(i) = v.iter().position(|r| r == &key) {
+                                    v.remove(i);
+                                } else if v.len() < 8 {
+                                    v.push(key.clone());
+                                }
+                            })
+                        })
+                        .child(
+                            text(name.clone())
+                                .text_size(px(FONT_SIZE_META))
+                                .text_color(p.graphite_base),
+                        ),
+                );
+            }
+            list
+        }))
 }

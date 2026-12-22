@@ -1,5 +1,6 @@
 //! Single-file CAS. Disk is authoritative between operations; dispatch owns an
 //! independent snapshot for the lifetime of a turn.
+mod removal;
 use super::ManifestCatalog;
 use peer_protocol::{
     runtime_harness::{RuntimeBinding, RuntimeKind, WorkerRuntimeSpec},
@@ -97,6 +98,7 @@ impl RuntimeInstanceStore {
                     schema_version: RUNTIME_INSTANCE_SCHEMA_VERSION,
                     revision: 0,
                     default_instance_id: BUILTIN_RUNTIME_INSTANCE_ID.into(),
+                    dismissed_manifests: Vec::new(),
                     instances: vec![preset(ManifestCatalog::get("peer").expect("Peer manifest"))],
                 });
             }
@@ -143,6 +145,9 @@ impl RuntimeInstanceStore {
     ) -> Result<RuntimeInstanceUpsertResult, InstanceStoreError> {
         let (instance, snapshot) = self.update(input.expected_revision, |snapshot| {
             let settings = input.instance;
+            snapshot
+                .dismissed_manifests
+                .retain(|m| m != &settings.manifest_id);
             validate_settings(&settings)?;
             validate_paths(&settings)?;
             let existing = snapshot
@@ -186,28 +191,55 @@ impl RuntimeInstanceStore {
         })
     }
 
+    /// Fence late observations and pooled sessions before an explicit login.
+    pub fn begin_login(&self, id: &str, expected: u64) -> Result<u64, InstanceStoreError> {
+        let (_, snapshot) = self.update(Some(expected), |snapshot| {
+            find_enabled(snapshot, id).map(|_| ())
+        })?;
+        Ok(snapshot.revision)
+    }
+
     pub fn delete(
         &self,
         input: RuntimeInstanceMutationInput,
     ) -> Result<RuntimeInstanceMutationResult, InstanceStoreError> {
-        let (default_changed, snapshot) = self.update(input.expected_revision, |snapshot| {
-            if input.instance_id == BUILTIN_RUNTIME_INSTANCE_ID {
-                return Err(InstanceStoreError::new(
-                    "RUNTIME_INSTANCE_BUILTIN_PROTECTED",
-                ));
-            }
-            let index = snapshot
-                .instances
-                .iter()
-                .position(|row| row.settings.instance_id == input.instance_id)
-                .ok_or(InstanceStoreError::new("RUNTIME_INSTANCE_NOT_FOUND"))?;
-            snapshot.instances.remove(index);
-            let default_changed = snapshot.default_instance_id == input.instance_id;
-            if default_changed {
-                snapshot.default_instance_id = BUILTIN_RUNTIME_INSTANCE_ID.into();
-            }
-            Ok(default_changed)
-        })?;
+        let ((default_changed, cleanup), snapshot) =
+            self.update(input.expected_revision, |snapshot| {
+                if input.instance_id == BUILTIN_RUNTIME_INSTANCE_ID {
+                    return Err(InstanceStoreError::new(
+                        "RUNTIME_INSTANCE_BUILTIN_PROTECTED",
+                    ));
+                }
+                let removed = if let Some(index) = snapshot
+                    .instances
+                    .iter()
+                    .position(|row| row.settings.instance_id == input.instance_id)
+                {
+                    snapshot.instances.remove(index)
+                } else {
+                    crate::harness::discovered_instances(snapshot)
+                        .into_iter()
+                        .find(|row| row.settings.instance_id == input.instance_id)
+                        .ok_or(InstanceStoreError::new("RUNTIME_INSTANCE_NOT_FOUND"))?
+                };
+                let cleanup = removal::prepare(
+                    self.path.parent().expect("store parent"),
+                    &removed.settings,
+                    snapshot,
+                )?;
+                let id = removed.settings.manifest_id;
+                if !snapshot.dismissed_manifests.contains(&id) {
+                    snapshot.dismissed_manifests.push(id);
+                }
+                let default_changed = snapshot.default_instance_id == input.instance_id;
+                if default_changed {
+                    snapshot.default_instance_id = BUILTIN_RUNTIME_INSTANCE_ID.into();
+                }
+                Ok((default_changed, cleanup))
+            })?;
+        if let Some(removal) = cleanup {
+            removal.finish()?;
+        }
         Ok(RuntimeInstanceMutationResult {
             revision: snapshot.revision,
             default_instance_id: snapshot.default_instance_id,

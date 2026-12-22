@@ -31,7 +31,6 @@ impl WorkbenchTabId {
         Self::Documents,
         Self::Changes,
         Self::Pages,
-        Self::Terminal,
         Self::Preview,
     ];
 

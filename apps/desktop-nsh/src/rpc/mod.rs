@@ -14,6 +14,7 @@ pub mod settings;
 pub mod types;
 pub mod usage;
 pub mod workbench;
+pub(crate) mod worker_conversation;
 
 pub use automations::{
     AutomationCenterState, AutomationProposalItem, AutomationRoutineItem, AutomationRunRecord,
@@ -37,9 +38,9 @@ pub use settings::{
     oauth_status_display_label, protocol_display_label, resolve_settings_section,
 };
 pub use usage::{
-    CurrencyRateCatalog, DailyActivityPoint, QuotaChannelCard, QuotaHealth, QuotaWindowItem,
-    UnifiedUsageState, UsageAttributionRow, UsageHeatmapCell, format_compact_tokens,
-    merge_usage_snapshot, sort_quota_channels,
+    DailyActivityPoint, QuotaChannelCard, QuotaHealth, QuotaWindowItem, UnifiedUsageState,
+    UsageAttributionRow, UsageHeatmapCell, format_compact_tokens, merge_usage_snapshot,
+    sort_quota_channels,
 };
 
 pub use conversation::{
@@ -374,7 +375,36 @@ impl PeerRpcClient {
     /// Lists multi-Bot group chats (`group.chat.list`), gracefully returning an
     /// empty list if the domain is empty or unavailable.
     pub async fn list_groups(&self) -> Result<GroupChatListResponse, LocalCoreError> {
-        self.call_typed("group.chat.list", json!({})).await
+        let mut result = GroupChatListResponse::default();
+        let mut cursors = std::collections::HashSet::new();
+        let mut restarted = false;
+        loop {
+            let mut request = json!({"archived":false,"limit":100});
+            if let Some(cursor) = result.next_cursor.take() {
+                request["cursor"] = json!(cursor);
+            }
+            let page: GroupChatListResponse = self.call_typed("group.chat.list", request).await?;
+            if !page.ok {
+                if !restarted && page.code.as_deref() == Some("STALE_CURSOR") {
+                    restarted = true;
+                    result.items.clear();
+                    cursors.clear();
+                    continue;
+                }
+                return Ok(page);
+            }
+            result
+                .items
+                .extend(page.items.into_iter().filter(|g| !g.meta.archived));
+            let Some(cursor) = page.next_cursor else {
+                result.ok = true;
+                return Ok(result);
+            };
+            if !cursors.insert(cursor.clone()) {
+                return Ok(GroupChatListResponse::default());
+            }
+            result.next_cursor = Some(cursor);
+        }
     }
 
     /// Reads an uploaded custom Bot photo avatar (`project.profile.readAvatar`).
@@ -556,6 +586,67 @@ impl PeerRpcClient {
         Ok(decode_read_conversation(&raw))
     }
 
+    /// Stream-stage a user-selected local file path through Core (`attachments.ingest_path`).
+    /// Core enforces symlink/path/size checks and returns canonical metadata + content digest.
+    pub async fn ingest_attachment_path(
+        &self,
+        ws: &str,
+        path: &str,
+        id: Option<&str>,
+        name: Option<&str>,
+        mime_type: Option<&str>,
+    ) -> Result<ComposerAttachmentPayload, String> {
+        let mut params = json!({"workspaceId": ws, "path": path});
+        if let Some(id) = id.filter(|s| !s.trim().is_empty()) {
+            params["id"] = json!(id);
+        }
+        if let Some(name) = name.filter(|s| !s.trim().is_empty()) {
+            params["name"] = json!(name);
+        }
+        if let Some(mime) = mime_type.filter(|s| !s.trim().is_empty()) {
+            params["mimeType"] = json!(mime);
+        }
+        let result = self
+            .inner
+            .request("attachments.ingest_path", params)
+            .await
+            .map_err(|_| "ATTACHMENT_INGEST_FAILED".to_owned())?;
+        if result["ok"] != true {
+            return Err(result["code"]
+                .as_str()
+                .unwrap_or("ATTACHMENT_INGEST_FAILED")
+                .to_owned());
+        }
+        let att = &result["attachment"];
+        let kind = match att["kind"].as_str().unwrap_or("file") {
+            "image" => AttachmentKind::Image,
+            "text" => AttachmentKind::Text,
+            "file" => AttachmentKind::File,
+            _ => AttachmentKind::Unsupported,
+        };
+        Ok(ComposerAttachmentPayload {
+            id: att["id"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| id.unwrap_or("attachment").to_owned()),
+            name: att["name"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| name.unwrap_or("attachment.bin").to_owned()),
+            mime_type: att["mimeType"]
+                .as_str()
+                .unwrap_or("application/octet-stream")
+                .to_owned(),
+            size_bytes: att["size"].as_u64().unwrap_or(0),
+            text: None,
+            blob_digest: att["blobDigest"].as_str().map(str::to_owned),
+            draft_blob_digest: att["draftBlobDigest"].as_str().map(str::to_owned),
+            kind,
+            local_path: None,
+            data_url: None,
+        })
+    }
+
     /// Import only the path from a native paste/drop. Core enforces path, type
     /// and size checks, then returns the digest used by the history reader.
     pub(crate) async fn ingest_selected_image(
@@ -654,32 +745,6 @@ impl PeerRpcClient {
             .request(
                 "project.bot.markRead",
                 json!({ "workspaceId": workspace_id }),
-            )
-            .await
-    }
-
-    /// Submits an answer (selected option or free text) for a 「需要你拍板」 decision gate.
-    pub async fn answer_decision_gate(
-        &self,
-        req: &AnswerDecisionRequest,
-    ) -> Result<Value, LocalCoreError> {
-        let mut answer = serde_json::Map::new();
-        answer.insert("questionId".to_owned(), json!(req.question_id));
-        if let Some(ref opt) = req.option_id {
-            answer.insert("optionId".to_owned(), json!(opt));
-        }
-        if let Some(ref txt) = req.text {
-            answer.insert("text".to_owned(), json!(txt));
-        }
-        self.inner
-            .request(
-                "project.matter.answer_decision",
-                json!({
-                    "workspaceId": req.workspace_id,
-                    "matterId": req.matter_id,
-                    "gateId": req.gate_id,
-                    "answers": [Value::Object(answer)],
-                }),
             )
             .await
     }
@@ -950,6 +1015,19 @@ impl PeerRpcClient {
             .await
     }
 
+    pub async fn new_group_conversation(
+        &self,
+        id: &str,
+        op: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "group.chat.newConversation",
+                json!({"groupChatId":id,"operationId":op}),
+            )
+            .await
+    }
+
     /// Reads paginated multi-Bot group chat events (`group.chat.window`).
     pub async fn read_group_window(
         &self,
@@ -1099,15 +1177,59 @@ impl PeerRpcClient {
             .await?;
         let mut detail = decode_matter_detail(&req.workspace_id, &raw);
         if let Some(d) = &mut detail {
+            let mut offset = raw["nextRunOffset"].as_u64();
+            let mut ids = d
+                .runs
+                .iter()
+                .map(|run| run.route_key(&req.workspace_id))
+                .collect::<std::collections::HashSet<_>>();
+            while let Some(next) = offset {
+                let mut params = req.to_params();
+                params["page"]["runOffset"] = json!(next);
+                params["page"]["runLimit"] = json!(100);
+                let page = self.inner.request("project.matter.get", params).await?;
+                let Some(more) = decode_matter_detail(&req.workspace_id, &page) else {
+                    break;
+                };
+                if more.revision != d.revision || more.runs.is_empty() {
+                    break;
+                }
+                d.run_times.extend(more.run_times);
+                d.runs.extend(
+                    more.runs
+                        .into_iter()
+                        .filter(|r| ids.insert(r.route_key(&req.workspace_id))),
+                );
+                offset = page["nextRunOffset"].as_u64().filter(|n| *n > next);
+            }
             let events = self
                 .matter_events(&req.workspace_id, &req.matter_id, 0, 200)
-                .await
-                .unwrap_or_default();
+                .await?;
             matter::merge_matter_events(d, events);
         }
         Ok(detail)
     }
 
+    pub(crate) async fn older_activity(
+        &self,
+        ws: &str,
+        id: &str,
+        cursor: &Value,
+        revision: u64,
+    ) -> Result<(Vec<MatterCollaborationEvent>, Value), LocalCoreError> {
+        let page=self.inner.request("project.matter.get",json!({"workspaceId":ws,"matterId":id,"version":1,"page":{"activityCursor":cursor,"activityLimit":50,"runLimit":1}})).await?;
+        let next = &page["activityPage"]["nextCursor"];
+        if page["ok"] != true
+            || !page["activityPage"]["items"].is_array()
+            || page["matter"]["revision"] != revision
+            || next == cursor
+        {
+            return Err(LocalCoreError::Protocol {
+                message: "stale activity cursor".into(),
+            });
+        }
+        Ok((decode_matter_events(&page), next.clone()))
+    }
     /// Reads a Matter collaboration artifact such as `spec.md`, `report.md`, or `diff.json`
     /// (`project.matter.read_artifact`).
     pub async fn matter_read_artifact(
@@ -1133,20 +1255,33 @@ impl PeerRpcClient {
         after_seq: i64,
         limit: u32,
     ) -> Result<Vec<MatterCollaborationEvent>, LocalCoreError> {
-        let raw = self
-            .inner
-            .request(
-                "project.matter.events",
-                json!({
-                    "workspaceId": workspace_id,
-                    "matterId": matter_id,
-                    "afterSeq": after_seq,
-                    "limit": limit,
-                    "version": 1,
-                }),
-            )
-            .await?;
-        Ok(decode_matter_events(&raw))
+        let mut after = after_seq;
+        let mut out = Vec::new();
+        loop {
+            let raw=self.inner.request("project.matter.events",json!({"workspaceId":workspace_id,"matterId":matter_id,"afterSeq":after,"limit":limit,"version":1})).await?;
+            let invalid = || LocalCoreError::Protocol {
+                message: "invalid matter event page".into(),
+            };
+            if raw["ok"] != true || raw["matterId"] != matter_id {
+                return Err(invalid());
+            }
+            let latest = raw["latestSeq"].as_i64().ok_or_else(invalid)?;
+            if latest <= after {
+                break;
+            }
+            let next = raw["events"]
+                .as_array()
+                .and_then(|a| a.last())
+                .and_then(|v| v["seq"].as_i64())
+                .filter(|n| *n > after)
+                .ok_or_else(invalid)?;
+            out.extend(decode_matter_events(&raw));
+            after = next;
+            if after >= latest {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// Exports a full Matter Markdown dossier (`project.matter.export_markdown`).
@@ -1326,12 +1461,21 @@ impl PeerRpcClient {
         params.insert("operationId".to_owned(), json!(req.operation_id));
         params.insert("targetRuntime".to_owned(), json!(req.target_runtime));
         params.insert("instruction".to_owned(), json!(req.instruction));
-        if let Some(ref token) = req.preview_token {
-            params.insert("previewToken".to_owned(), json!(token));
-        }
-        if let Some(rev) = req.revision {
-            params.insert("revision".to_owned(), json!(rev));
-        }
+        let preview=self.inner.request("project.matter.handoff_runtime_preview",json!({"workspaceId":req.workspace_id,"matterId":req.matter_id,"version":1,"targetRuntime":req.target_runtime})).await?;
+        let token = preview["previewToken"]
+            .as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| LocalCoreError::Protocol {
+                message: "handoff preview unavailable".into(),
+            })?;
+        params.insert("previewToken".into(), json!(token));
+        let rev = req
+            .revision
+            .filter(|n| *n > 0)
+            .ok_or_else(|| LocalCoreError::Protocol {
+                message: "stale handoff".into(),
+            })?;
+        params.insert("revision".into(), json!(rev));
         params.insert("version".to_owned(), json!(1));
         self.inner
             .request("project.matter.handoff_runtime", Value::Object(params))
@@ -1352,26 +1496,6 @@ impl PeerRpcClient {
                     "operationId": req.operation_id,
                     "action": req.action,
                     "cleanup_worktree": req.cleanup_worktree,
-                }),
-            )
-            .await
-    }
-
-    /// Retries Matter finalization follow-up (`project.matter.retry_finalization`).
-    pub async fn matter_retry_finalization(
-        &self,
-        workspace_id: &str,
-        matter_id: &str,
-        operation_id: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.matter.retry_finalization",
-                json!({
-                    "workspaceId": workspace_id,
-                    "matterId": matter_id,
-                    "operationId": operation_id,
-                    "version": 1,
                 }),
             )
             .await
@@ -1659,13 +1783,14 @@ impl PeerRpcClient {
         &self,
         manifest_id: &str,
         operation: &str,
+        force: bool,
     ) -> Result<Value, LocalCoreError> {
+        let mut payload = json!({ "manifestId": manifest_id,"operationId":operation });
+        if force {
+            payload["forceReinstall"] = json!(true);
+        }
         self.inner
-            .request_with_timeout(
-                "runtime.install",
-                json!({ "manifestId": manifest_id,"operationId":operation }),
-                Duration::from_secs(300),
-            )
+            .request_with_timeout("runtime.install", payload, Duration::from_secs(300))
             .await
     }
 
@@ -2836,7 +2961,7 @@ mod tests {
         bridge.attach_reader(&rpc);
         let mut events = rpc.subscribe_events();
         let receipt = rpc
-            .runtime_install("claude_code", "install-example")
+            .runtime_install("claude_code", "install-example", false)
             .await
             .unwrap();
         assert_eq!(receipt["binaryPath"], "/fixture/claude");

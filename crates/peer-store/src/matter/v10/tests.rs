@@ -3929,6 +3929,24 @@ fn external_exit_requires_prelaunch_proof_even_without_visible_tools() -> Result
             k.retry_attempt(op("retry"), &id, claim.version + 2)
                 .is_err()
         );
+        if expected == "failed" {
+            let next = k.admit_foreground(ForegroundSubmission {
+                workspace: "w",
+                bot: "bot",
+                logical: &l,
+                generation: 0,
+                input: "after-login",
+                text: "next message",
+                question: None,
+                admission: Some(&a),
+                now: F.now,
+            })?;
+            assert_ne!(next, id);
+            assert!(
+                k.claim_next_due_input(op("claim-after-login"), &l, 1000)?
+                    .is_some()
+            );
+        }
         if expected == "effect_unknown" {
             assert!(k.erase_workspace(F, false).is_err())
         }

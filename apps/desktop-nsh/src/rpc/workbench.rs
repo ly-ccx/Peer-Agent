@@ -345,6 +345,7 @@ pub struct ControlledPreviewState {
 /// Per-workspace Workbench aggregate hydrated into `RuntimeSnapshot`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkbenchWorkspaceState {
+    pub preview_path: Option<String>,
     pub workspace_root: String,
     pub plan_title: String,
     pub plan_goal: String,

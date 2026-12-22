@@ -1061,6 +1061,7 @@ pub const RUNTIME_BRAND_SVGS: &[(&str, &str)] = &[
         "opencode-v2",
         include_str!("../../assets/runtime-icons/opencode-v2.svg"),
     ),
+    ("omp", include_str!("../../assets/runtime-icons/omp.svg")),
     (
         "pi-acp",
         include_str!("../../assets/runtime-icons/pi-acp.svg"),
@@ -1091,9 +1092,19 @@ pub const RUNTIME_BRAND_SVGS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Peer Native Cat mark SVG (from `ExecutorIcon.tsx:120-124`, used in engine selectors/headers,
-/// NEVER placed on top of a Cat Avatar!).
-pub const PEER_EXECUTOR_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path fill-rule="evenodd" clip-rule="evenodd" d="M3.2 6.8 C2.9 4.7 3.5 2.5 4.6 2.4 C5.6 2.3 6.5 3.6 7.0 4.3 C7.6 4.1 8.4 4.1 9.0 4.3 C9.5 3.6 10.4 2.3 11.4 2.4 C12.5 2.5 13.1 4.7 12.8 6.8 C13.3 7.7 13.5 8.7 13.3 9.7 C12.9 12.1 10.9 13.6 8.0 13.6 C5.1 13.6 3.1 12.1 2.7 9.7 C2.5 8.7 2.7 7.7 3.2 6.8 Z M5.4 8.08 C5.4 7.76 5.66 7.5 5.98 7.5 C6.29 7.5 6.55 7.76 6.55 8.08 V8.92 C6.55 9.24 6.29 9.5 5.98 9.5 C5.66 9.5 5.4 9.24 5.4 8.92 Z M8.8 8.08 C8.8 7.76 9.06 7.5 9.38 7.5 C9.69 7.5 9.95 7.76 9.95 8.08 V8.92 C9.95 9.24 9.69 9.5 9.38 9.5 C9.06 9.5 8.8 9.24 8.8 8.92 Z" fill="currentColor"/></svg>"#;
+/// Small monochrome engine mark. The startup aperture has its own full-size artwork.
+pub const PEER_EXECUTOR_SVG: &str = super::tray::TRAY_IDLE_SVG;
+#[test]
+fn peer_engine_and_startup_use_distinct_original_assets() {
+    assert_eq!(
+        runtime_brand_svg("peer"),
+        Some(include_str!("../../assets/tray/trayTemplate.svg"))
+    );
+    let splash = include_str!("startup.rs");
+    assert!(splash.contains(r#"const CAT: &str = include_str!("brand_startup.d");"#));
+    assert!(splash.contains(".fill_svg(CAT)") && splash.contains(".stroke_svg(CAT)"));
+    assert!(!splash.contains("PEER_EXECUTOR_SVG") && !splash.contains("TRAY_IDLE_SVG"));
+}
 
 /// Neutral cube for a custom ACP engine with no official registry mark (`ExecutorIcon.tsx:69`).
 pub const NEUTRAL_ACP_CUBE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="m8 2 5 3v6l-5 3-5-3V5Zm-5 3 5 3 5-3M8 8v6" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>"#;
@@ -1122,6 +1133,7 @@ pub fn resolve_runtime_brand_id(raw: Option<&str>) -> Option<&'static str> {
             "gemini-cli" => Some("gemini"),
             "kimi-cli" => Some("kimi-code"),
             "qwen-code-cli" => Some("qwen-code"),
+            "oh-my-pi" => Some("omp"),
             "pi" => Some("pi-acp"),
             "copilot" | "github-copilot" => Some("github-copilot-cli"),
             "glm-acp" => Some("glm-acp-agent"),
@@ -1142,6 +1154,9 @@ pub fn resolve_runtime_brand_id(raw: Option<&str>) -> Option<&'static str> {
 
 /// Returns the raw vendored SVG markup for an official runtime brand ID.
 pub fn runtime_brand_svg(brand_id: &str) -> Option<&'static str> {
+    if brand_id.eq_ignore_ascii_case("peer") {
+        return Some(PEER_EXECUTOR_SVG);
+    }
     let resolved = resolve_runtime_brand_id(Some(brand_id))?;
     RUNTIME_BRAND_SVGS
         .iter()
@@ -1199,7 +1214,7 @@ pub fn runtime_brand_label(raw: &str) -> String {
         if raw.eq_ignore_ascii_case("peer") || raw.trim().is_empty() {
             return "Peer Core".to_owned();
         }
-        return "ACP".to_owned();
+        return "外部引擎".to_owned();
     };
     let known = match id {
         "claude-acp" => Some("Claude Code"),
@@ -1214,6 +1229,7 @@ pub fn runtime_brand_label(raw: &str) -> String {
         "qwen-code" => Some("Qwen"),
         "minimax-code" => Some("MiniMax"),
         "pi-acp" => Some("Pi"),
+        "omp" => Some("OMP"),
         "kiro" => Some("Kiro"),
         "cline" => Some("Cline"),
         "goose" => Some("Goose"),
@@ -1262,6 +1278,11 @@ pub fn executor_brand_icon(
         (NEUTRAL_ACP_CUBE_SVG, runtime_brand_ink_color("acp", dark))
     };
 
+    let raw_svg = if raw_svg == PEER_EXECUTOR_SVG {
+        raw_svg.replace("#000000", "currentColor")
+    } else {
+        raw_svg.to_owned()
+    };
     let colored = raw_svg.replace(
         "currentColor",
         brand_id
@@ -1694,7 +1715,10 @@ mod tests {
 
     #[test]
     fn vendored_runtime_icons_are_complete_and_byte_identical_to_baseline() {
-        assert_eq!(RUNTIME_BRAND_SVGS.len(), 47);
+        assert_eq!(RUNTIME_BRAND_SVGS.len(), 48);
+        let omp = runtime_brand_svg("OMP").unwrap();
+        assert_eq!(omp.matches("currentColor").count(), 3);
+        assert_eq!(omp.matches("#f97316").count(), 3);
         for &(id, markup) in RUNTIME_BRAND_SVGS {
             assert!(markup.contains("<svg"), "{id} missing <svg");
             assert!(markup.contains("viewBox="), "{id} missing viewBox");
@@ -1714,7 +1738,7 @@ mod tests {
                 .filter(|name| name.ends_with(".svg"))
                 .collect();
             baseline_svgs.sort();
-            assert_eq!(baseline_svgs.len(), RUNTIME_BRAND_SVGS.len());
+            assert_eq!(baseline_svgs.len() + 1, RUNTIME_BRAND_SVGS.len());
 
             for file in &baseline_svgs {
                 let expected = std::fs::read(baseline_dir.join(file)).expect("read baseline svg");

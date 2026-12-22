@@ -83,6 +83,57 @@ async fn assert_reaped(pid: u32, child: u32) {
 }
 
 #[tokio::test]
+async fn omp_stdio_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let binary = root.join("omp");
+    fs::write(
+        &binary,
+        include_bytes!("../../tests/fixtures/harness-acp.py"),
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let m = ManifestCatalog::get("omp").unwrap();
+    let mut driver = GenericAcpClientDriver::connect(
+        m,
+        &fixture_launch(&binary),
+        &[&m.discovery.default_acp_args[0]],
+        &root,
+        true,
+    )
+    .await
+    .unwrap();
+    let conv = conversation(&root);
+    let mut id = identity("omp-test");
+    id.runtime_instance_id = "omp-default".into();
+    id.manifest_id = Some("omp".into());
+    driver.open(None, None, None).await.unwrap();
+    driver
+        .start(
+            id,
+            HarnessTranscript::new(&root, &conv, "bot", None, HarnessRole::Direct),
+            "deny",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut replied = false;
+    loop {
+        match driver.next().await.unwrap() {
+            AcpEvent::Permission(_) => driver.resolve_permission(false, false).await.unwrap(),
+            AcpEvent::Text(s) => replied |= s == "Fixture reply",
+            AcpEvent::Completed { reason } => {
+                assert_eq!(reason, "end_turn");
+                break;
+            }
+            _ => {}
+        }
+    }
+    driver.stop().await.unwrap();
+    assert!(replied && !root.join("fixture-effect.txt").exists());
+}
+
+#[tokio::test]
 async fn duplex_approval_and_isolated_denial() {
     for (arg, wire, input, allowed) in [
         ("acp", 1, "deny", false),

@@ -1,4 +1,4 @@
-//! Right-column `MatterDetailView` three-zone single-focus architecture & `TaskWorkspaceView`.
+//! Right-column `MatterDetailView` chronological timeline & `TaskWorkspaceView`.
 
 #![forbid(unsafe_code)]
 
@@ -19,15 +19,20 @@ fn prose(theme: Signal<FrostTheme>, strings: UiStrings, body: &str) -> View {
     .flex_shrink_0()
 }
 
+mod associations;
 pub mod cards;
 pub mod detail_view;
-pub mod dossier;
 pub mod focus_slot;
-pub mod run_dock;
 pub mod task_workspace;
+mod timeline;
 
 pub use cards::FocusCardCallbacks;
 pub use detail_view::{MatterDetailCallbacks, matter_detail_card};
-pub use dossier::MatterDossierTab;
 pub use focus_slot::{DeliveryReviewKind, MatterFocusSlot, select_matter_focus_slot};
 pub use task_workspace::{TaskWorkspaceCallbacks, task_workspace_card};
+
+pub(crate) mod fixture;
+pub(crate) mod matter_composer;
+mod worker_stream;
+mod worker_tool;
+mod worker_transcript;

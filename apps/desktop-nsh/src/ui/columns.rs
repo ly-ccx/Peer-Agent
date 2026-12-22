@@ -65,9 +65,9 @@ pub(crate) fn handle(columns: Columns, theme: Signal<FrostTheme>, left: bool) ->
     };
     view()
         .w(px(SHELL_GAP))
-        .bg(move || super::surface_effects::panel_fill(theme.get(), !left))
+        .bg(move || super::surface_effects::panel_fill(theme.get(), false))
         .when(left, |v| v.border_r_1())
-        .when(!left, |v| v.border_l_1())
+        .when(!left, |v| v.border_l(px(0.5)))
         .border_color(move || theme.get().palette().hairline)
         .flex_shrink_0()
         .items_center()

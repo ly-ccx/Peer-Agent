@@ -11,7 +11,7 @@
 //! - Live `CatAvatarWorkshop` + `BotSettingsTab` slide-over drawer (valid SVG bytes,
 //!   8 coats/themes/5 moods/accessories/shuffle, `Peer Core` blank top-right vs Codex badge)
 //! - `UsageQuotaModal`: tightest-window sorting, Codex single-window, GLM 5h+weekly dual
-//!   dimensions, Grok weekly cycle, Cost/Tokens toggle, USD/CNY offline catalog
+//!   dimensions, Grok weekly cycle, Cost/Tokens toggle, original-currency usage
 //! - `Cmd+K` Global Search (cross-corpus hits + 3 aliases + Airspace), `BotOnboarding`,
 //!   `AutomationCenter` (pause/runNow/proposals), `CapabilityWorkbench` (Installed Skills,
 //!   SkillHub, ADR 136 Qoder Market, MCP OAuth & projected tools)
@@ -139,7 +139,7 @@ fn settings_center_all_11_sections_3_aliases_and_full_width_layout_invariants() 
         (SettingsSection::Instructions, "全局指示"),
         (SettingsSection::Shortcuts, "恢复默认"),
         (SettingsSection::Runtimes, "释放空闲进程"),
-        (SettingsSection::Providers, "渠道预算与隔离账单校准"),
+        (SettingsSection::Providers, "月度预算（USD）"),
         (SettingsSection::Routing, "引擎与模型分工"),
         (SettingsSection::Usage, "使用统计"),
         (SettingsSection::Rules, "本机执行沙箱"),
@@ -212,9 +212,12 @@ fn settings_center_all_11_sections_3_aliases_and_full_width_layout_invariants() 
                 .unwrap();
         }
         let menu = cross_app.menu().expect("native runtime actions");
-        for label in ["重新探测引擎", "释放空闲进程"] {
-            assert!(menu.iter().any(|i| i.label == label && !i.disabled));
-        }
+        assert!(cross_app.shows("重新探测"));
+        assert!(menu.iter().any(|i| i.label == "复制诊断" && !i.disabled));
+        assert!(
+            menu.iter()
+                .all(|i| i.label != "重新探测引擎" && i.label != "释放空闲进程")
+        );
         cross_app.close_menu().expect("cancel runtime menu");
         cross_app
             .press(SettingsSection::Providers.label(true))
@@ -292,7 +295,6 @@ fn preferences_flush_on_navigation_and_save_on_change() {
             on_cancel_oauth: Rc::new(|_| {}),
             on_save_budget: Rc::new(|_, _, _, _| {}),
             on_update_routing: Rc::new(|_, _| {}),
-            on_set_usage_currency: Rc::new(|_| {}),
             on_toggle_computer_use: Rc::new(|_| {}),
             on_set_emergency_hotkey: Rc::new(|_| {}),
             on_trigger_emergency_stop: Rc::new(|| {}),
@@ -355,7 +357,7 @@ fn preferences_flush_on_navigation_and_save_on_change() {
     app.press("玻璃通透度 +").unwrap();
     app.wait_for("glass 77").unwrap();
     assert_eq!(saved_count.load(Ordering::SeqCst), 2);
-    app.press("重置通透度").unwrap();
+    app.press("玻璃通透度 重置").unwrap();
     app.wait_for("glass 72").unwrap();
     assert_eq!(saved_count.load(Ordering::SeqCst), 3);
     app.press("分栏对比").unwrap();
@@ -492,18 +494,16 @@ fn oauth_prompt_loop_and_adr142_isolated_billing_calibration_gates() {
     let mut app =
         nsh_testing::Headless::start(desktop_config(root, Os::Linux)).expect("start Headless");
     app.first_render().expect("first render providers");
-    app.wait_for("确认并启动校准视图")
-        .expect("explicit billing calibration consent button rendered");
-    app.press("确认并启动校准视图")
-        .expect("confirm isolated calibration session");
-    app.wait_for("写回校准基线")
-        .expect("honest no-WebKitGTK fallback rendered");
-    assert!(
-        app.shows(
-            "当前环境未检测到可用内嵌浏览器组件，已切换为手动预算校准录入并安全写回本地账本。"
-        ),
-        "honest WebView fallback message rendered without leaking raw RPC method names"
-    );
+    app.wait_for("当前订阅不支持设置本机预算。").unwrap();
+    assert!(!app.shows("保存预算"));
+    app.press("智谱 GLM 编码套餐").unwrap();
+    app.wait_for("原预算币种并非美元，已保留原值。").unwrap();
+    assert!(!app.shows("保存预算"));
+    app.press("ChatGPT / Codex 订阅").unwrap();
+    assert!(!app.shows("确认并启动校准视图") && !app.shows("写回校准基线") && !app.shows("CNY"));
+    app.press("新增渠道").unwrap();
+    app.wait_for("请输入首个模型标识，再保存渠道。").unwrap();
+    assert!(!app.shows("添加模型") && !app.shows("拉取目录") && !app.shows("保存预算"));
 }
 
 #[test]
@@ -705,7 +705,7 @@ fn live_cat_avatar_workshop_and_bot_settings_drawer_svg_and_peer_core_blank_badg
 }
 
 #[test]
-fn usage_quota_modal_sorting_multi_window_resets_and_currency_toggle() {
+fn usage_quota_modal_sorting_multi_window_resets_and_original_currency() {
     // 1. Tightest remaining quota sorts first regardless of input order
     let mut channels = vec![
         QuotaChannelCard {
@@ -822,12 +822,27 @@ fn usage_quota_modal_sorting_multi_window_resets_and_currency_toggle() {
     app.first_render().expect("first render usage modal");
     app.wait_for("额度与用量")
         .expect("UsageQuotaModal rendered");
+    assert!(!app.shows("参考汇率") && !app.shows("7.24") && !app.shows("切换为 CNY"));
     assert!(
         app.shows("Codex (ChatGPT Plus)"),
         "Codex channel card rendered"
     );
     assert!(app.shows("智谱 GLM 编码套餐"), "GLM channel card rendered");
     assert!(app.shows("Grok Code"), "Grok channel card rendered");
+
+    assert!(app.shows("用量总览") && !app.shows("全部渠道"));
+    app.wait_for("id:usage-header-actions").unwrap();
+    assert!(app.shows("执行引擎") && app.shows("模型提供商"));
+    for period in ["7 天", "30 天", "14 天"] {
+        app.press(period).expect("select overview time window");
+        assert!(!app.shows("全部渠道"));
+    }
+    app.press("Grok Code · 查看").expect("select one channel");
+    app.press("7 天")
+        .expect("detail also has header period control");
+    app.press("用量总览 · 查看").expect("restore all channels");
+    assert!(app.shows("用量总览") && !app.shows("全部渠道"));
+    assert!(app.shows("Codex (ChatGPT Plus)") && app.shows("智谱 GLM 编码套餐"));
 
     // Jump into full Settings -> Usage
     app.press("查看完整统计")

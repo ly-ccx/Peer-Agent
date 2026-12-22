@@ -1750,6 +1750,7 @@ mod tests {
     #[test]
     fn reference_only_receipts_are_delivered_with_the_original_identity_and_references() {
         let home = tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let ws_dir = tempdir().unwrap();
         let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
         let (workspace, profile) = host

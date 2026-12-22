@@ -1946,6 +1946,13 @@ fn headless_wave5_tray_popover_sidebar_ring_and_updates_fda_across_three_oses() 
             "sidebar progress ring MB rendered on {os:?}"
         );
         assert!(
+            !app_tray
+                .screen()
+                .texts()
+                .windows(3)
+                .any(|labels| labels == ["空闲", "运行中", "需要你"])
+        );
+        assert!(
             app_tray.shows("需要你拍板"),
             "TrayPopover NeedsYou section rendered on {os:?}"
         );

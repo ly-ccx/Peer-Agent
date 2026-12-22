@@ -52,6 +52,15 @@
     "installHint": "npm install -g pi-acp, or use Peer one-click install for the managed pi-acp adapter.",
     "loginHint": "Use the agent\u2019s native sign-in flow."
   },
+  "authActions": {
+    "loginCommand": [
+      "pi"
+    ],
+    "statusCommand": [],
+    "configDirEnv": "PI_CODING_AGENT_DIR",
+    "officialDocsUrl": "https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent",
+    "interactiveHint": "/login"
+  },
   "authModes": [
     {
       "id": "byos",
@@ -77,6 +86,7 @@
     "modelCatalog": true,
     "usageAccounting": true,
     "mcpInjection": true,
+    "managedCliControl": false,
     "nativeBrowser": false
   },
   "settingsSchema": [

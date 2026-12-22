@@ -39,7 +39,7 @@ pub fn virtualized_message_list(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     bot_name: String,
-    messages: Signal<Vec<ConversationMessage>>,
+    messages: Signal<crate::state::History<ConversationMessage>>,
     busy: Signal<bool>,
     has_older: Signal<bool>,
     live_placeholder_chars: Signal<Option<usize>>,
@@ -50,30 +50,30 @@ pub fn virtualized_message_list(
     callbacks: MessageRowCallbacks,
 ) -> View {
     const ROW_INSET: f32 = 6.;
-    const END_GAP: f32 = 14.;
-    // The action strip and process pill include a larger hit area than the
-    // plain processing label. Count their bottom inset toward the optical gap.
-    let footer_inset = computed(move || {
-        messages.with(|rows| {
-            if rows.last().is_some_and(|m| {
-                m.role == ConversationRole::Assistant
-                    && (!m.content.trim().is_empty()
-                        || (!m.quiet_steps.is_empty() && m.cards.is_empty()))
-            }) {
-                4.
-            } else {
-                0.
-            }
-        })
-    });
+    const END_GAP: f32 = 16.;
+    const BOTTOM_MARGIN: f32 = 14.;
     let dock = use_context::<DockHeight>();
     // Exercise both scroll edges in the offscreen fixture, with real rows and list geometry.
     if crate::ui::surface_effects::capture()
-        && std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref() == Ok("tahoe-chat")
+        && matches!(
+            std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref(),
+            Ok("tahoe-chat" | "r24-scroll")
+        )
     {
-        let scroll = set_timeout(std::time::Duration::from_millis(220), move || {
-            list_ref.scroll_to_index(5, percentage(0.4), px(0.), false);
-        });
+        let fixture = std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref() == Ok("r24-scroll");
+        if fixture {
+            // Let the virtual list measure these same rows before moving upward.
+            let settle = set_timeout(std::time::Duration::from_millis(200), move || {
+                list_ref.scroll_to_index(5, percentage(0.2), px(0.), false);
+            });
+            cleanup(move || settle.cancel());
+        }
+        let scroll = set_timeout(
+            std::time::Duration::from_millis(if fixture { 480 } else { 220 }),
+            move || {
+                list_ref.scroll_to_index(5, percentage(0.4), px(0.), false);
+            },
+        );
         cleanup(move || scroll.cancel());
     }
     let scrolled_away = signal(false);
@@ -102,7 +102,7 @@ pub fn virtualized_message_list(
     let row_callbacks = wrapped_callbacks;
 
     let virtual_feed = list(
-        move || messages.with(Vec::len),
+        move || messages.with(crate::state::History::len),
         move |at: Position| {
             let bname = row_bot_name.clone();
             let cbs = row_callbacks.clone();
@@ -129,12 +129,24 @@ pub fn virtualized_message_list(
                 }
             });
             // Only the footer consumes the mutable receipt and server id.
+            let author = bname.clone();
             let user = computed(move || {
                 messages.with(|rows| {
                     let mut row = rows
                         .get(at.index())
                         .filter(|m| m.role == ConversationRole::User)
                         .cloned()?;
+                    // Legacy [id, excerpt] quotes carry no display name. Use only loaded anchors.
+                    if let Some(q) = &mut row.quote
+                        && q.sender_name.trim().is_empty()
+                        && let Some(source) = rows.iter().find(|m| m.id == q.message_id)
+                    {
+                        q.sender_name = match source.role {
+                            ConversationRole::User => strings.you_sender.to_owned(),
+                            ConversationRole::Assistant => author.clone(),
+                            ConversationRole::System => String::new(),
+                        };
+                    }
                     // A local worker has accepted this follow-up. Only project
                     // the queue label here until Core returns its own receipt.
                     if row.delivery_state == DeliveryReceiptState::Sending
@@ -236,14 +248,10 @@ pub fn virtualized_message_list(
     .content_padding_top(px(crate::ui::theme::CARD_HEADER_HEIGHT
         + crate::ui::surface_effects::HEADER_FADE
         + 4.))
-    // The measured dock already includes the fade. Share it with the last
-    // row's inset so growing the editor moves the end by exactly its delta.
+    // A row already owns ROW_INSET below the bubble. Reserve the current
+    // card stack once, measured independently of the list and floating menu.
     .content_padding_bottom(move || {
-        px(dock.map_or(12., |h| {
-            h.0.get() - crate::ui::surface_effects::DOCK_FADE + END_GAP
-                - ROW_INSET
-                - footer_inset.get()
-        }))
+        px(dock.map_or(12., |h| h.0.get() + BOTTOM_MARGIN + END_GAP - ROW_INSET))
     })
     .element_ref(&list_ref)
     .on_load_more_at_start(move || {
@@ -307,7 +315,7 @@ pub fn virtualized_message_list(
             let ring = p.focus_ring;
             view()
                 .absolute()
-                .bottom(move || px(dock.map_or(14., |h| h.0.get() + 10.)))
+                .bottom(move || px(dock.map_or(14., |h| h.0.get() + BOTTOM_MARGIN + 10.)))
                 .right(px(20.0))
                 .px(px(12.0))
                 .py(px(6.0))

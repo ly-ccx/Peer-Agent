@@ -754,6 +754,8 @@ pub fn frost_slider(
     theme: Signal<FrostTheme>,
     label_text: impl Into<String>,
     value: Signal<i32>,
+    reset: i32,
+    reset_label: &'static str,
     min_val: i32,
     max_val: i32,
     step: i32,
@@ -776,6 +778,8 @@ pub fn frost_slider(
         })
     };
     let dec = adjust.clone();
+    let restore = adjust.clone();
+    let aria = format!("{title} {reset_label}");
 
     view()
         .w_full()
@@ -844,11 +848,31 @@ pub fn frost_slider(
                 .child(dynamic(move || {
                     let cur = value.get();
                     text(format!("{cur}{unit_suffix}"))
-                        .w(px(44.0))
+                        .w(px(42.0))
                         .text_size(px(FONT_SIZE_META))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.get().palette().graphite_soft)
-                })),
+                }))
+                .child(
+                    view()
+                        .cursor_pointer()
+                        .label(aria)
+                        .h(px(26.))
+                        .w(px(48.))
+                        .rounded(px(8.))
+                        .justify_center()
+                        .items_center()
+                        .bg(move || theme.get().palette().control_fill)
+                        .on_press(move || restore(reset - value.get_untracked()))
+                        .child(text(reset_label).text_size(px(12.)).text_color(move || {
+                            if value.get() == reset {
+                                theme.get().palette().graphite_mute
+                            } else {
+                                theme.get().palette().graphite_base
+                            }
+                        })),
+                )
+                .pr(px(8.)),
         )
 }
 

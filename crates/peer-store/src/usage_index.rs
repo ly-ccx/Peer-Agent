@@ -2,6 +2,7 @@
 //! hashed source identities enter SQLite. A scan owns the cursor transaction.
 mod activity;
 mod facts;
+mod page_cache;
 pub use activity::{Activity, ActivityInterval};
 mod source;
 
@@ -323,6 +324,7 @@ impl UsageIndex {
                 [version],
             )?;
         }
+        page_cache::install(&tx)?;
         tx.commit()?;
         Ok(Self { db })
     }
@@ -604,43 +606,59 @@ impl UsageIndex {
         let from = parse_date(&q.from)?.map(format_date);
         let until = parse_date(&q.until)?.map(format_date);
         let tx = self.db.unchecked_transaction()?;
-        let filters = params![
-            kind.name(),
-            q.runtime_kind
-                .as_deref()
-                .map(crate::usage_queries::canonical_runtime),
-            q.bot_id,
-            q.matter_id,
-            q.workspace_id,
-            q.group_id,
-            q.account_scope,
-            q.account_usage_revision,
-            from,
-            until
-        ];
-        let totals: String=tx.query_row(&format!("{MATCHED} SELECT json_object(
+        let (aggregate_key, page_key) = page_cache::keys(&tx, kind, q, &from, &until)?;
+        if let Some(page) = page_cache::get(page_key) {
+            return Ok(page);
+        }
+        let totals = if let Some(hit) = page_cache::get(aggregate_key) {
+            hit
+        } else {
+            let filters = params![
+                kind.name(),
+                q.runtime_kind
+                    .as_deref()
+                    .map(crate::usage_queries::canonical_runtime),
+                q.bot_id,
+                q.matter_id,
+                q.workspace_id,
+                q.group_id,
+                q.account_scope,
+                q.account_usage_revision,
+                from,
+                until
+            ];
+            let totals: String=tx.query_row(&format!("{MATCHED} SELECT json_object(
             'observations',count(*),'turns',sum(fact->>'turns'),'providerRequestCount',sum(fact->>'providerRequestCount'),
             'unknownRequestCounts',count(*)-count(fact->>'providerRequestCount'),'detailCount',sum(fact->>'detailCount'),
             'missingPrices',sum(fact->>'missingPrices'),'inputTokens',sum(fact->>'inputTokens'),
             'outputTokens',sum(fact->>'outputTokens'),'cacheReadTokens',sum(fact->>'cacheReadTokens'),
             'cacheWriteTokens',sum(fact->>'cacheWriteTokens'),'from',min(fact->>'at'),'until',max(fact->>'at')
             ) FROM matched"),filters,|row|row.get(0))?;
-        let mut costs = CostTotals::default();
-        let mut statement = tx.prepare(&format!("{MATCHED}
+            let mut costs = CostTotals::default();
+            let mut statement = tx.prepare(&format!("{MATCHED}
             SELECT cost.value->>'basis', cost.value->>'currency', sum(CAST(cost.value->>'amount' AS REAL))
             FROM matched, json_each(matched.fact, '$.costs') AS cost GROUP BY 1,2
         "))?;
-        let mut rows = statement.query(filters)?;
-        while let Some(row) = rows.next()? {
-            let basis = match row.get::<_, String>(0)?.as_str() {
-                "api_actual" => CostBasis::ApiActual,
-                "subscription_equivalent" => CostBasis::SubscriptionEquivalent,
-                _ => continue,
-            };
-            costs.record(basis, &row.get::<_, String>(1)?, row.get(2)?);
-        }
-        drop(rows);
-        drop(statement);
+            let mut rows = statement.query(filters)?;
+            while let Some(row) = rows.next()? {
+                let basis = match row.get::<_, String>(0)?.as_str() {
+                    "api_actual" => CostBasis::ApiActual,
+                    "subscription_equivalent" => CostBasis::SubscriptionEquivalent,
+                    _ => continue,
+                };
+                costs.record(basis, &row.get::<_, String>(1)?, row.get(2)?);
+            }
+            drop(rows);
+            drop(statement);
+            let mut totals: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&totals)?;
+            let cost_fields: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_value(serde_json::to_value(costs)?)?;
+            totals.extend(cost_fields);
+            let totals = serde_json::Value::Object(totals);
+            page_cache::put(aggregate_key, &totals);
+            totals
+        };
         let mut stmt=tx.prepare(&format!("{MATCHED} SELECT fact FROM matched ORDER BY fact->>'at' DESC,stream,event LIMIT ?11 OFFSET ?12"))?;
         let mut result = Vec::new();
         for row in stmt.query_map(
@@ -666,15 +684,11 @@ impl UsageIndex {
         }
         drop(stmt);
         tx.commit()?;
-        let mut totals: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&totals)?;
-        let cost_fields: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_value(serde_json::to_value(costs)?)?;
-        totals.extend(cost_fields);
         let more = result.len() > limit as usize;
         result.truncate(limit as usize);
-        Ok(
-            serde_json::json!({"rows":result,"totals":totals,"nextOffset":more.then_some(u64::from(q.offset)+u64::from(limit))}),
-        )
+        let page = serde_json::json!({"rows":result,"totals":totals,"nextOffset":more.then_some(u64::from(q.offset)+u64::from(limit))});
+        page_cache::put(page_key, &page);
+        Ok(page)
     }
     /// Project the latest contiguous local days in the query, independently of
     /// its detail-page size and offset. Read all selected sources on one SQLite
@@ -832,6 +846,43 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         dir.join("01234567-89ab-4cde-a123-456789abcdef.jsonl")
     }
+    #[test]
+    fn cached_pages_follow_sql_revision_and_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = fixture(temp.path());
+        fs::write(&path, format!("{}{}", msg("one"), msg("two"))).unwrap();
+        let mut index = UsageIndex::open(temp.path()).unwrap();
+        index.refresh(temp.path(), Source::Claude).unwrap();
+        let mut q = Filter {
+            limit: Some(1),
+            ..Filter::default()
+        };
+        let first = index.page(Source::Claude, &q).unwrap();
+        assert_eq!(first, index.page(Source::Claude, &q).unwrap());
+        q.offset = 1;
+        let second = index.page(Source::Claude, &q).unwrap();
+        assert_eq!(first["totals"], second["totals"]);
+        assert_ne!(first["rows"], second["rows"]);
+        q.account_usage_revision = Some("rotated".into());
+        assert_eq!(
+            index.page(Source::Claude, &q).unwrap()["totals"]["observations"],
+            0
+        );
+        index.db.execute("DELETE FROM observations", []).unwrap();
+        assert_eq!(
+            index
+                .page(
+                    Source::Claude,
+                    &Filter {
+                        limit: Some(1),
+                        ..Filter::default()
+                    }
+                )
+                .unwrap()["totals"]["observations"],
+            0
+        );
+    }
+
     #[test]
     fn resumes_only_after_newline_rebuilds_and_reports_rotation() {
         let temp = tempfile::tempdir().unwrap();

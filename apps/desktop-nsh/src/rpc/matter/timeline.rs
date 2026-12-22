@@ -21,10 +21,18 @@ fn title(kind: &str, zh: bool) -> Option<&'static str> {
         "status_changed" => ("更新状态", "Status updated"),
         "run_dispatch_rejected" => ("未能派发执行", "Dispatch rejected"),
         "run_settled" => ("执行结束", "Run finished"),
+        "run_dispatched" => ("派发执行", "Dispatched"),
+        "run_retried" | "retry" => ("重试执行", "Retried"),
+        "worktree_created" | "worktree_attached" => ("挂载工作树", "Attached worktree"),
+        "wait_created" | "wait_armed" => ("开始守望", "Watching"),
+        "wait_fired" | "wait_completed" => ("守望结束", "Watch finished"),
+        "recovered" | "run_recovered" => ("恢复执行", "Resumed"),
         "run_started" => ("开始执行", "Run started"),
         "question" => ("提问", "Question"),
         "reply" => ("回复", "Reply"),
-        "needs_you" | "decision_requested" => ("需要你决定", "Decision requested"),
+        "decision_asked" | "needs_you" | "decision_requested" => {
+            ("需要你决定", "Decision requested")
+        }
         "owner_reply" | "decision_answered" => ("你的决定", "Your decision"),
         "submission" => ("提交结果", "Submission"),
         "revision_request" => ("提出修改", "Revision requested"),
@@ -145,18 +153,36 @@ pub fn decode_matter_events(raw: &Value) -> Vec<MatterCollaborationEvent> {
                 .or_else(|| ev.get("closingBlockers")),
         );
         if body.is_empty() {
-            if kind == "status_changed" && evidence_refs.is_empty() && closing_blockers.is_empty() {
-                continue;
-            }
             body = label.into();
         }
         out.push(MatterCollaborationEvent {
+            reply_to: ev["replyTo"].as_str().map(str::to_owned),
+            run_id: ev["runId"]
+                .as_str()
+                .or(payload["runId"].as_str())
+                .map(str::to_owned),
+            blocking: ev["blocking"] == true,
+            artifact_path: ev["artifactPath"]
+                .as_str()
+                .or(payload["reportPath"].as_str())
+                .map(str::to_owned),
+            must_fix: payload["mustFix"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
             seq,
             activity_id,
             kind: kind.into(),
             actor_label: actor(role, true).into(),
             body,
-            created_at: ev["createdAt"].as_str().unwrap_or_default().into(),
+            created_at: ev["createdAt"]
+                .as_str()
+                .or(ev["occurredAt"].as_str())
+                .unwrap_or_default()
+                .into(),
             evidence_refs,
             closing_blockers,
         });
@@ -174,7 +200,20 @@ pub(crate) fn merge(detail: &mut MatterDetailSnapshot, incoming: Vec<MatterColla
             if !ev.body.is_empty() {
                 existing.body = ev.body;
             }
+            if existing.created_at.is_empty() {
+                existing.created_at = ev.created_at;
+            }
             existing.kind = ev.kind;
+            existing.reply_to = ev.reply_to.or(existing.reply_to.take());
+            existing.artifact_path = ev.artifact_path.or(existing.artifact_path.take());
+            existing.run_id = ev.run_id.or(existing.run_id.take());
+            existing.blocking |= ev.blocking;
+            if !ev.must_fix.is_empty() {
+                existing.must_fix = ev.must_fix;
+            }
+            if !ev.closing_blockers.is_empty() {
+                existing.closing_blockers = ev.closing_blockers;
+            }
             existing.actor_label = ev.actor_label;
             for r in ev.evidence_refs {
                 if !existing.evidence_refs.contains(&r) {
@@ -190,4 +229,31 @@ pub(crate) fn merge(detail: &mut MatterDetailSnapshot, incoming: Vec<MatterColla
             .cmp(&a.created_at)
             .then_with(|| b.seq.cmp(&a.seq))
     });
+}
+
+#[test]
+fn older_activity_and_event_keep_decisions_and_handoff_metadata() {
+    use serde_json::json;
+    let mut d = MatterDetailSnapshot::default();
+    merge(
+        &mut d,
+        decode_matter_events(
+            &json!({"activityPage":{"items":[{"eventId":"a","seq":1,"kind":"decision_asked","body":"which?"}]}}),
+        ),
+    );
+    merge(
+        &mut d,
+        decode_matter_events(
+            &json!({"events":[{"eventId":"b","seq":2,"kind":"revision_request","replyTo":"a","blocking":true,"runId":"r","payload":{"mustFix":["fix"],"evidenceRefs":["proof"],"reportPath":"report.md"}}]}),
+        ),
+    );
+    assert_eq!(d.activities.len(), 2);
+    let e = &d.activities[0];
+    assert!(e.blocking);
+    assert_eq!(e.reply_to.as_deref(), Some("a"));
+    assert_eq!(e.run_id.as_deref(), Some("r"));
+    assert_eq!(e.artifact_path.as_deref(), Some("report.md"));
+    assert_eq!(e.must_fix, ["fix"]);
+    assert_eq!(e.evidence_refs, ["proof"]);
+    assert_eq!(d.activities[1].kind, "decision_asked");
 }

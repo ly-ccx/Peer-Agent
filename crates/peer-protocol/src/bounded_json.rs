@@ -27,6 +27,7 @@ pub struct DecodedJson {
     pub string_bytes: usize,
 }
 struct Budget {
+    strict: bool,
     remaining: JsonLimits,
     exhausted: bool,
     nodes: usize,
@@ -43,6 +44,15 @@ pub fn decode_json_bounded(
     bytes: &[u8],
     limits: JsonLimits,
 ) -> Result<DecodedJson, JsonDecodeError> {
+    decode(bytes, limits, false)
+}
+pub fn decode_unique_json(
+    bytes: &[u8],
+    limits: JsonLimits,
+) -> Result<DecodedJson, JsonDecodeError> {
+    decode(bytes, limits, true)
+}
+fn decode(bytes: &[u8], limits: JsonLimits, strict: bool) -> Result<DecodedJson, JsonDecodeError> {
     if bytes.len() > limits.bytes
         || limits.depth > 64
         || limits.nodes > 65_536
@@ -52,6 +62,7 @@ pub fn decode_json_bounded(
     }
     let mut budget = Budget {
         remaining: limits,
+        strict,
         exhausted: false,
         nodes: 0,
         strings: 0,
@@ -150,7 +161,9 @@ impl<'de> Visitor<'de> for Seed<'_> {
                 budget: self.budget,
                 depth: self.depth + 1,
             })?;
-            values.insert(key, value);
+            if values.insert(key, value).is_some() && self.budget.strict {
+                return Err(A::Error::custom("duplicate key"));
+            }
         }
         Ok(Value::Object(values))
     }

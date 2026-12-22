@@ -20,7 +20,8 @@ pub use claude::{
 mod checkout;
 pub use checkout::WorkerCheckout;
 pub(crate) mod cli_resolve;
-mod installer;
+pub(crate) mod installer;
+mod managed_entry;
 pub use installer::{
     ArchiveOverride, HostTools, InstallProgress, InstallReceipt, ManagedInstallRequest,
     install_managed_runtime,
@@ -33,8 +34,8 @@ mod instance;
 pub use instance::{
     AdmittedCodexLaunch, admit_acp_instance, admit_claude_instance, admit_codex_instance,
     admit_direct_instance, admit_direct_instance_with_probe, admit_worker_instance,
-    cached_image_input_support, discovered_instances, probe_instance, record_image_input_support,
-    validate_binary_override,
+    cached_image_input_support, discovered_instances, login_plan, probe_instance,
+    record_image_input_support, requires_login, validate_binary_override,
 };
 mod media;
 pub use media::{
@@ -49,13 +50,21 @@ pub use permissions::{
     RuntimePermissionTranslator, RuntimeToolAccess, runtime_file_target,
 };
 mod launch_resources;
+mod managed_cli;
+#[cfg(feature = "test-fixtures")]
+pub use managed_cli::pin_control_test_harness;
+pub use managed_cli::{freeze_core_executable, open_managed_input};
+mod control_surface;
+pub use control_surface::{ControlPlan, ControlSurfaceMode};
 pub use launch_resources::{
     ExternalGatewayRequest, ExternalLaunchResources, drive_managed_engine, revoke_managed_launch,
 };
 mod process;
 pub use process::{WorkerProcesses, worker_process_identity};
+mod external_price;
 pub mod task;
 mod transcript;
+pub use external_price::external_price;
 pub mod worker;
 use cli_resolve::EngineCli;
 pub use codex::{

@@ -773,6 +773,7 @@ fn submit_input_error_code(code: &'static str) -> &'static str {
         | "NOT_FOUND"
         | "WORKSPACE_NOT_FOUND"
         | "ATTACHMENT_LIMIT"
+        | "ATTACHMENT_EMPTY"
         | "ATTACHMENT_TOO_LARGE"
         | "PATH_DENIED"
         | "INVALID_ATTACHMENT"
@@ -1290,6 +1291,7 @@ pub async fn handle_verify_session(ctx: &ServerContext, params: Value) -> Result
             focus,
             params["operationId"].as_str(),
             params["expectedVersion"].as_i64(),
+            params["expectedResultId"].as_str(),
         )
         .await
     {

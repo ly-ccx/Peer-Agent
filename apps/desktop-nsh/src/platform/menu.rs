@@ -126,7 +126,7 @@ pub fn build_application_menu(
                 &mut active_custom_shortcuts,
             ),
             custom_action_item(
-                if zh { "偏好设置..." } else { "Settings..." },
+                if zh { "设置…" } else { "Settings..." },
                 &settings_acc,
                 spec,
                 AppMenuAction::OpenSettings,
@@ -266,7 +266,7 @@ pub fn build_application_menu(
     ];
     if !is_mac {
         // Avoid duplicating New Conversation / New Bot in File + Actions on non-macOS
-        actions_items.retain(|_| true);
+        actions_items.drain(1..3);
     }
     top_level.push(MenuItem::submenu(
         if zh { "操作" } else { "Actions" },

@@ -479,24 +479,24 @@ impl ControlTool {
             }
             Self::MatterDispatch => (
                 json!({
-                    "operation_id":{"type":"string","maxLength":160},
-                    "title":{"type":"string","maxLength":200},
-                    "goal":{"type":"string","maxLength":4000},
-                    "done_means":{"type":"array","items":{"type":"string","maxLength":500},"maxItems":16},
-                    "spec_body":{"type":"string","maxLength":32768},
-                    "constraints":{"type":"array","items":{"type":"string","maxLength":500},"maxItems":16},
-                    "instruction":{"type":"string","maxLength":8192},
+                    "operation_id":{"type":"string","pattern":"^[A-Za-z0-9_:.-]{1,160}$","maxLength":160,"maxBytes":160},
+                    "title":{"type":"string","minLength":1,"maxLength":240,"maxBytes":240,"description":"Nonblank, at most 240 UTF-8 bytes"},
+                    "goal":{"type":"string","maxLength":4000,"maxBytes":4000},
+                    "done_means":{"type":"array","minItems":1,"description":"Nonblank, 500 UTF-8 bytes each, 1000 bytes total including LF separators","items":{"type":"string","maxLength":500,"maxBytes":500},"maxItems":16},
+                    "spec_body":{"type":"string","maxLength":32768,"maxBytes":32768},
+                    "constraints":{"type":"array","items":{"type":"string","maxLength":500,"maxBytes":500},"maxItems":16},
+                    "instruction":{"type":"string","maxLength":8192,"maxBytes":8192},
                     "parallel_split":{"type":"boolean"},
-                    "subgoal_id":{"type":"string","maxLength":160},
+                    "subgoal_id":{"type":"string","maxLength":160,"maxBytes":160},
                     "task_kind":{"type":"string","enum":["general","research","code","ops"]},
                     "access_mode":{"type":"string","enum":["read_only","workspace_write"]},
-                    "workspace_binding":{"type":"string","enum":["in_place","git_worktree"]},
+                    "workspace_binding":{"type":"string","enum":["auto","in_place","git_worktree"]},
                     "delivery_contract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},
                     "workspace_mode":{"type":"string","enum":["worktree","git_worktree","in_place","shared_workspace","read_only"]},
                     "isolation":{"type":"string","enum":["auto","none","in_place","worktree","git_worktree","shared_workspace","read_only"],"description":"Use in_place (alias of none/shared_workspace) for direct authorized workspace execution, git_worktree (alias of worktree) for an isolated managed Git checkout, or read_only for research."},
-                    "target_repo":{"type":"string","maxLength":512,"description":"Authorized direct-child Git repository relative to the workspace. Required for git_worktree isolation when the workspace root is a multi-repository parent."},
-                    "base_ref":{"type":"string","maxLength":256},
-                    "base_sha":{"type":"string","maxLength":64},
+                    "target_repo":{"type":"string","maxLength":512,"maxBytes":512,"description":"Authorized direct-child Git repository relative to the workspace. Required for git_worktree isolation when the workspace root is a multi-repository parent."},
+                    "base_ref":{"type":"string","maxLength":256,"maxBytes":256},
+                    "base_sha":{"type":"string","maxLength":64,"maxBytes":64},
                     "runtime_spec":runtime_spec_schema()
                 }),
                 json!(["operation_id", "title", "goal", "done_means", "spec_body"]),
@@ -513,7 +513,7 @@ impl ControlTool {
                             "matter_id":{"type":"string","maxLength":128},
                             "kind":{"type":"string","enum":["progress","reply","needs_you","revision_request"]},
                             "body":{"type":"string","maxLength":8192},
-                            "operation_id":{"type":"string","maxLength":160},
+                            "operation_id":{"type":"string","pattern":"^[A-Za-z0-9_:.-]{1,160}$","maxLength":160},
                             "expected_revision":{"type":"integer","minimum":1},
                             "detail_markdown":{"type":"string","maxLength":16384},
                             "blocking":{"type":"boolean"},
@@ -530,7 +530,7 @@ impl ControlTool {
                             "matter_id":{"type":"string","maxLength":128},
                             "kind":{"type":"string","enum":["progress","question"]},
                             "body":{"type":"string","maxLength":8192},
-                            "operation_id":{"type":"string","maxLength":160},
+                            "operation_id":{"type":"string","pattern":"^[A-Za-z0-9_:.-]{1,160}$","maxLength":160},
                             "blocking":{"type":"boolean","description":"For questions, defaults to true."}
                         }),
                         json!(["kind", "body", "operation_id"]),
@@ -538,13 +538,13 @@ impl ControlTool {
                 }
             }
             Self::MatterSubmit => (
-                json!({"matter_id":{"type":"string","maxLength":128},"short_summary":{"type":"string","maxLength":1000},"report_body":{"type":"string"},"operation_id":{"type":"string","maxLength":160}}),
+                json!({"matter_id":{"type":"string","maxLength":128},"short_summary":{"type":"string","maxLength":1000},"report_body":{"type":"string"},"operation_id":{"type":"string","pattern":"^[A-Za-z0-9_:.-]{1,160}$","maxLength":160}}),
                 json!(["short_summary", "operation_id"]),
             ),
             Self::MatterCancel => (
                 json!({
                     "matter_id":{"type":"string","maxLength":128,"description":"Matter UUID or number (e.g. '4' or '#4')."},
-                    "operation_id":{"type":"string","maxLength":160},
+                    "operation_id":{"type":"string","pattern":"^[A-Za-z0-9_:.-]{1,160}$","maxLength":160},
                     "reason":{"type":"string","maxLength":2000},
                     "scope":{"type":"string","enum":["matter","run_only"],"description":"'matter' (default) stops active Run and cancels the Matter; 'run_only' stops only the active Run."},
                     "expected_revision":{"type":"integer","minimum":1},
@@ -556,7 +556,7 @@ impl ControlTool {
             Self::MatterResolve => (
                 json!({
                     "matter_id":{"type":"string","maxLength":128,"description":"Matter UUID or number (e.g. '4' or '#4')."},
-                    "operation_id":{"type":"string","maxLength":160},
+                    "operation_id":{"type":"string","pattern":"^[A-Za-z0-9_:.-]{1,160}$","maxLength":160},
                     "expected_revision":{"type":"integer","minimum":1},
                     "outcome":{"type":"string","enum":["done","cancelled"]},
                     "summary":{"type":"string","maxLength":4000},
@@ -582,8 +582,8 @@ impl ControlTool {
             Self::MatterHandoffRun => (
                 json!({
                     "matter_id":{"type":"string","maxLength":128,"description":"Matter UUID or number (e.g. '4' or '#4')."},
-                    "operation_id":{"type":"string","maxLength":160},
-                    "brief":{"type":"string","maxLength":16384},
+                    "operation_id":{"type":"string","pattern":"^[A-Za-z0-9_:.-]{1,160}$","maxLength":160},
+                    "brief":{"type":"string","maxLength":3500},
                     "delivery_contract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},
                     "upgrade_to_write":{"type":"object","additionalProperties":false,"properties":{"workspace_binding":{"type":"string","enum":["in_place","git_worktree"]},"isolation":{"type":"string","enum":["auto","none","in_place","shared_workspace","worktree","git_worktree"]},"target_repo":{"type":"string","maxLength":512},"base_ref":{"type":"string","maxLength":256}}},
                     "target_runtime":runtime_spec_schema()
@@ -1366,7 +1366,7 @@ pub(super) fn call(
             let operation_id = optional_text(&input, "operation_id", 160)?
                 .ok_or(ControlError::InvalidArguments)?;
             let title =
-                optional_text(&input, "title", 200)?.ok_or(ControlError::InvalidArguments)?;
+                optional_text(&input, "title", 240)?.ok_or(ControlError::InvalidArguments)?;
             let goal =
                 optional_text(&input, "goal", 4000)?.ok_or(ControlError::InvalidArguments)?;
             let spec_body =
@@ -1557,6 +1557,10 @@ pub(super) fn call(
             }
         }
         ControlTool::MatterSubmit => {
+            check_allowed_keys(
+                &input,
+                &["matter_id", "short_summary", "report_body", "operation_id"],
+            )?;
             let matter_id = bound_matter(scope)?;
             let short_summary = input["short_summary"].as_str().unwrap_or("");
             let operation_id = input["operation_id"].as_str().unwrap_or("");
@@ -1748,7 +1752,7 @@ pub(super) fn call(
             let operation_id = optional_text(&input, "operation_id", 160)?
                 .ok_or(ControlError::InvalidArguments)?;
             let brief =
-                optional_text(&input, "brief", 16384)?.ok_or(ControlError::InvalidArguments)?;
+                optional_text(&input, "brief", 3500)?.ok_or(ControlError::InvalidArguments)?;
             let upgrade_to_write = input
                 .get("upgrade_to_write")
                 .map(|v| {

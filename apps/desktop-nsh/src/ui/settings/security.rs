@@ -125,6 +125,27 @@ pub fn security_settings_view(
                 .child(
                     text(
                         match hook.as_str() {
+                            "workspace-write-jail" => {
+                                if zh {
+                                    "工作区写入限制"
+                                } else {
+                                    "Workspace write limits"
+                                }
+                            }
+                            "credential-path-deny" => {
+                                if zh {
+                                    "凭据路径保护"
+                                } else {
+                                    "Credential path protection"
+                                }
+                            }
+                            "network-egress-audit" => {
+                                if zh {
+                                    "网络外发审计"
+                                } else {
+                                    "Outbound network audit"
+                                }
+                            }
                             "dispatch_identity" => {
                                 if zh {
                                     "执行身份"
@@ -324,7 +345,7 @@ pub fn security_settings_view(
                 .child(stat_summary_cell(
                     theme,
                     if zh { "本机执行沙箱" } else { "OS Execution Sandbox" },
-                    if zh&&security.sandbox_platform.eq_ignore_ascii_case("macos"){"受限隔离".to_owned()}else{security.sandbox_backend.clone()},
+                    sandbox_label(security.sandbox_enforced,zh).to_owned(),
                     Some(if security.sandbox_platform.eq_ignore_ascii_case("macos"){"macOS".into()}else{security.sandbox_platform.clone()}),
                 ))
                 .child(stat_summary_cell(
@@ -337,7 +358,7 @@ pub fn security_settings_view(
                     } else {
                         "Disabled by default"
                     },
-                    Some(if security.computer_use_enabled && security.active_hotkey.is_none(){if zh{"急停快捷键未注册"}else{"Shortcut inactive"}}else if zh{"可在下方设置急停快捷键"}else{"Configure emergency stop below"}.to_owned()),
+                    Some(if security.active_hotkey.is_none(){if zh{"急停快捷键未注册"}else{"Shortcut inactive"}}else if zh{"可在下方设置急停快捷键"}else{"Configure emergency stop below"}.to_owned()),
                 ))
                 .child(stat_summary_cell(
                     theme,
@@ -362,9 +383,9 @@ pub fn security_settings_view(
                 },
                 Some(
                     if zh {
-                        "默认关闭；开启后仍受急停热键全局保护，按下急停瞬间立即切断全部自动化输入。"
+                        "可在此立即急停。快捷键仅在注册成功后可用。"
                     } else {
-                        "Disabled by default; protected by a global emergency stop hotkey when enabled."
+                        "Stop here at any time. Shortcuts require successful registration."
                     }
                     .to_owned(),
                 ),
@@ -453,18 +474,18 @@ pub fn security_settings_view(
                 } else {
                     "Local OS Execution Sandbox Baseline"
                 },
-                Some(security.sandbox_summary),
+                (!security.sandbox_summary.is_empty()).then_some(security.sandbox_summary),
             )
             .child(settings_row(
                 theme,
-                if zh&&security.sandbox_platform.eq_ignore_ascii_case("macos"){"macOS · 受限隔离".to_owned()}else{format!("{} · {}",security.sandbox_platform,security.sandbox_backend)},
+                security.sandbox_platform.clone(),
                 None,
                 view()
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
                     .child(status_dot(
-                        if security.sandbox_enforced {
+                        if security.sandbox_enforced==Some(true) {
                             StatusTone::Success
                         } else {
                             StatusTone::Warning
@@ -475,13 +496,7 @@ pub fn security_settings_view(
                     ))
                     .child(neutral_badge(
                         theme,
-                        if security.sandbox_enforced {
-                            if zh { "已生效" } else { "Enforced" }
-                        } else if zh {
-                            "受限隔离"
-                        } else {
-                            "Degraded"
-                        },
+                        sandbox_label(security.sandbox_enforced,zh),
                     )),
             ))
             .when(!security.sandbox_hooks.is_empty(), |card| {
@@ -490,4 +505,15 @@ pub fn security_settings_view(
         )
         // Embedded WorkspaceVault rules & templates card
         .child(rules_card)
+}
+
+fn sandbox_label(enforced: Option<bool>, zh: bool) -> &'static str {
+    match (enforced, zh) {
+        (Some(true), true) => "已生效",
+        (Some(false), true) => "受限降级",
+        (None, true) => "未确认（探测失败）",
+        (Some(true), false) => "Enforced",
+        (Some(false), false) => "Degraded",
+        (None, false) => "Unconfirmed",
+    }
 }

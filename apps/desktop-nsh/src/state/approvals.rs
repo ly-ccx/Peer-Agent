@@ -1,0 +1,212 @@
+//! Only Core-projected actionable rows enter this cache. Decisions bind to the
+//! displayed policy revision and are checked again against the live row.
+use super::*;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pending {
+    pub id: String,
+    pub session: String,
+    pub title: String,
+    pub review: String,
+    pub policy: Value,
+    pub actions: Vec<String>,
+    pub obligation: bool,
+    pub upload: bool,
+}
+fn decode(v: &Value, ws: &str, conversation: &str) -> Option<Pending> {
+    let direct = v["refs"].is_object();
+    let fields = if direct { &v["refs"] } else { v };
+    if direct {
+        if v["resolvedState"] != "open" || fields["conversationId"] != conversation {
+            return None;
+        }
+    } else if v["workspaceId"] != ws || v["state"] != "open" {
+        return None;
+    }
+    let id = fields["approvalId"].as_str()?.to_owned();
+    let session = fields["sessionId"].as_str().unwrap_or_default().to_owned();
+    let policy = v["policyRevision"].clone();
+    let review = v["approvalReview"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or_else(|| v["approvalReview"].clone());
+    let title = fields["capabilityId"].as_str()?.to_owned();
+    let upload = id.starts_with("approval-browser-v1-")
+        && (review["arguments"]["action"] == "upload"
+            || review["action"] == "upload"
+            || review.to_string().contains("\"upload\""));
+    let mut actions = Vec::new();
+    for action in v["allowedDecisions"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+    {
+        if action == "deny"
+            || (!policy.is_null()
+                && (action == "allow_once"
+                    || (action == "allow_always"
+                        && direct
+                        && !upload
+                        && v["suggestedRuleScope"].is_object()
+                        && v["persistentRuleBlockedReason"].is_null())))
+        {
+            actions.push(action.to_owned());
+        }
+    }
+    if id.is_empty() || actions.is_empty() {
+        return None;
+    }
+    let mut summary = if review.is_null() {
+        v["summary"].as_str().unwrap_or_default().into()
+    } else {
+        review.to_string()
+    };
+    if actions.iter().any(|a| a == "allow_always") {
+        summary.push_str(&format!("\n{}", v["suggestedRuleScope"]));
+    }
+    Some(Pending {
+        id,
+        session,
+        title,
+        review: summary,
+        policy,
+        actions,
+        obligation: false,
+        upload,
+    })
+}
+
+pub(super) async fn refresh(rpc: &PeerRpcClient, b: &RuntimeBridge, ws: &str) {
+    let conversation = b
+        .snapshot
+        .lock()
+        .ok()
+        .and_then(|s| {
+            s.conversations
+                .get(ws)
+                .map(|c| c.logical_conversation_id.clone())
+        })
+        .unwrap_or_default();
+    let (direct, workers, grants) = tokio::join!(
+        rpc.inner().request(
+            "project.bot.listApprovals",
+            json!({"workspaceId":ws,"conversationId":conversation,"directTurn":true})
+        ),
+        rpc.inner().request(
+            "project.bot.listApprovals",
+            json!({"workspaceId":ws,"state":"open"})
+        ),
+        rpc.inner().request(
+            "project.bot.listObligationGrants",
+            json!({"workspaceId":ws,"parentConversationId":conversation})
+        )
+    );
+    let (Ok(d), Ok(w), Ok(g)) = (direct, workers, grants) else {
+        return;
+    };
+    if d["ok"] != true || w["ok"] != true || g["ok"] != true {
+        return;
+    }
+    let mut rows = Vec::<Pending>::new();
+    for v in [&d["directCards"], &w["approvals"]]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+    {
+        if let Some(row) = decode(v, ws, &conversation)
+            && !rows.iter().any(|r| r.id == row.id)
+        {
+            rows.push(row);
+        }
+    }
+    for v in g["grants"].as_array().into_iter().flatten() {
+        if v["status"] == "pending"
+            && v["principal"]["parentConversationId"] == conversation
+            && let Some(id) = v["grantId"].as_str()
+        {
+            rows.push(Pending {
+                id: id.into(),
+                session: String::new(),
+                title: v["title"].as_str().unwrap_or_default().into(),
+                review: v["items"].to_string(),
+                actions: vec!["confirm".into(), "revoke".into()],
+                policy: Value::Null,
+                obligation: true,
+                upload: false,
+            });
+        }
+    }
+    b.update_snapshot(|s| {
+        if let Some(c) = s.conversations.get_mut(ws)
+            && c.logical_conversation_id == conversation
+        {
+            c.pending = Arc::new(rows);
+        }
+    });
+}
+pub(super) async fn decide(
+    rpc: &PeerRpcClient,
+    b: &RuntimeBridge,
+    ws: &str,
+    row: Pending,
+    action: String,
+    path: Option<String>,
+) {
+    if !row.actions.contains(&action)
+        || !b.snapshot.lock().ok().is_some_and(|s| {
+            s.conversations
+                .get(ws)
+                .is_some_and(|c| c.pending.contains(&row))
+        })
+    {
+        return;
+    }
+    let mut data = if row.obligation {
+        json!({"workspaceId":ws,"grantId":row.id,"decision":action})
+    } else {
+        json!({"workspaceId":ws,"approvalId":row.id,"decision":action,"expectedPolicyRevision":row.policy})
+    };
+    if row.upload && action == "allow_once" {
+        let Some(path) = path else {
+            return;
+        };
+        data["selectedUploadPath"] = json!(path);
+    }
+    data["operationId"] = json!(format!("nsh-{:x}", Sha256::digest(data.to_string())));
+    let method = if row.obligation {
+        "project.bot.decideObligation"
+    } else {
+        "project.bot.decideApproval"
+    };
+    let response = rpc.inner().request(method, data).await.map(|v| {
+        if v["ok"] == true {
+            v
+        } else {
+            json!({"ok":false,"code":v["code"]})
+        }
+    });
+    if delivery::Scope::bot(&b.snapshot(), ws).check(b, response) {
+        b.update_snapshot(|s| {
+            if let Some(c) = s.conversations.get_mut(ws) {
+                Arc::make_mut(&mut c.pending).retain(|r| r != &row);
+            }
+        });
+    }
+    refresh(rpc, b, ws).await;
+}
+
+#[test]
+fn policy_and_scope_bound_actions() {
+    let mut raw = json!({"refs":{"approvalId":"a","conversationId":"c","capabilityId":"read_file"},"resolvedState":"open","policyRevision":3,"allowedDecisions":["allow_once","allow_always","deny"]});
+    assert!(decode(&raw, "w", "other").is_none());
+    assert_eq!(
+        decode(&raw, "w", "c").unwrap().actions,
+        ["allow_once", "deny"]
+    );
+    raw["suggestedRuleScope"] = json!({"path":"/x"});
+    assert_eq!(decode(&raw, "w", "c").unwrap().actions.len(), 3);
+    raw["policyRevision"] = Value::Null;
+    assert_eq!(decode(&raw, "w", "c").unwrap().actions, ["deny"]);
+}

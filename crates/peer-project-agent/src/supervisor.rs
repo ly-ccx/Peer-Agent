@@ -4431,6 +4431,8 @@ impl SessionSupervisor {
             };
             let image_home = self.data_home.clone();
             let image_workspace = workspace_id.to_owned();
+            let file_home = self.data_home.clone();
+            let file_workspace = workspace_id.to_owned();
             let input_generation = plan["delegationOrigin"]["executionGeneration"].clone();
             let is_full_local = access
                 .snapshot()
@@ -4450,6 +4452,14 @@ impl SessionSupervisor {
                         &image_workspace,
                         attachment,
                     )
+                })
+                .with_delegated_file_resolver(move |attachment| {
+                    crate::attachments::resolve_workspace_file_attachment_path(
+                        &file_home,
+                        &file_workspace,
+                        attachment,
+                    )
+                    .map(|path| path.to_string_lossy().into_owned())
                 })
                 .with_delegated_inputs(move |after| {
                     let plan = read_inputs()?;

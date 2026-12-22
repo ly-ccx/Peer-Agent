@@ -888,6 +888,13 @@ fn read_goal_plan_json(data_home: &Path, plan_id: &str) -> Option<Value> {
     if !is_valid_id_token(plan_id) {
         return None;
     }
+    // ADR 163: Matter plans are authoritative only in the Worker checkpoint.
+    // A stale legacy file must never select a different worktree.
+    if plan_id.starts_with("plan-matter-") {
+        return peer_project_agent::SessionSupervisor::new(data_home, None)
+            .read_plan(plan_id)
+            .ok();
+    }
     let plan_path = data_home.join("goal-plans").join(format!("{plan_id}.json"));
     let text = fs::read_to_string(plan_path).ok()?;
     serde_json::from_str(&text).ok()
@@ -931,7 +938,7 @@ fn resolve_task_document(
 
     let binding = plan.get("deliveryBinding");
     let baseline = binding
-        .and_then(|b| b.get("baseCommit"))
+        .and_then(|b| b.get("baselineCommit").or_else(|| b.get("baseCommit")))
         .and_then(Value::as_str)
         .or_else(|| plan.get("baseCommit").and_then(Value::as_str))
         .unwrap_or("");
@@ -2401,4 +2408,23 @@ fn current_preview_context(
         task_root: None,
         task_from_path: false,
     })
+}
+
+#[test]
+fn matter_document_never_resolves_a_shadow_plan() {
+    let home = tempfile::tempdir().unwrap();
+    let plans = home.path().join("goal-plans");
+    std::fs::create_dir(&plans).unwrap();
+    for id in ["plan-ordinary", "plan-matter-stale"] {
+        std::fs::write(
+            plans.join(format!("{id}.json")),
+            json!({"planId":id}).to_string(),
+        )
+        .unwrap();
+    }
+    assert!(read_goal_plan_json(home.path(), "plan-matter-stale").is_none());
+    assert_eq!(
+        read_goal_plan_json(home.path(), "plan-ordinary").unwrap()["planId"],
+        "plan-ordinary"
+    );
 }

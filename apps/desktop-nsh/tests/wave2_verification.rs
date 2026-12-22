@@ -182,7 +182,8 @@ fn conversation_stream_markdown_katex_code_and_high_priority_control_stop() {
                 content: live_md.to_owned(),
                 streaming: true,
                 ..ConversationMessage::default()
-            }],
+            }]
+            .into(),
             ..ConversationThreadState::default()
         };
 
@@ -299,7 +300,8 @@ fn quiet_rail_opens_inspector_zero_english_enums_and_streaming_char_counter_fade
                 ],
                 quiet_elapsed_label: Some("0.1s".to_owned()),
                 ..ConversationMessage::default()
-            }],
+            }]
+            .into(),
             ..ConversationThreadState::default()
         };
 
@@ -355,7 +357,9 @@ fn virtualized_10k_message_list_maintains_o1_work_counts_and_prepend_anchor() {
     fn TenKListRoot() -> impl IntoElement {
         let theme = signal(FrostTheme::Paper);
         let strings = UiStrings::for_locale(Locale::ZhCn);
-        let messages = signal(build_synthetic_messages(10_000));
+        let messages = signal(peer_desktop_nsh::state::History::from(
+            build_synthetic_messages(10_000),
+        ));
         let has_older = signal(true);
         let placeholder = signal(Option::<usize>::None);
         let highlighted = signal(Option::<String>::None);
@@ -389,15 +393,15 @@ fn virtualized_10k_message_list_maintains_o1_work_counts_and_prepend_anchor() {
                         ..ConversationMessage::default()
                     })
                     .collect();
-                older.append(rows);
-                *rows = older;
+                older.append(&mut rows.take_rows());
+                rows.replace(older);
             });
             has_older.set(false);
         });
 
         let append_delta = move || {
             messages.update(|rows| {
-                if let Some(last) = rows.last_mut() {
+                if let Some(last) = rows.iter_mut().next_back() {
                     last.content.push_str(" [增量追加]");
                 }
             });
@@ -645,7 +649,7 @@ fn structured_cards_decision_gate_approval_failure_and_needs_you_bar() {
     assert_eq!(ANSWERED.load(Ordering::SeqCst), 1);
 
     // 2. Direct Tool Approval -> transitions cleanly to `已批准`.
-    app.press("允许一次").expect("approve tool once");
+    app.press("仅本次允许").expect("approve tool once");
     app.wait_for("运行仓库静态检查脚本 · 已批准")
         .expect("approval resolved");
     assert_eq!(APPROVED.load(Ordering::SeqCst), 1);
@@ -790,6 +794,7 @@ fn canvas_and_mermaid_offline_sandbox_airspace_occlusion_and_attack_matrix() {
 
 #[test]
 fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_prediction() {
+    static LOCATED: Mutex<Option<String>> = Mutex::new(None);
     assert!(validate_attachment_size(MAX_ATTACHMENT_BYTES));
     assert!(!validate_attachment_size(MAX_ATTACHMENT_BYTES + 1));
 
@@ -806,6 +811,7 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
         let attachments = signal(vec![ComposerAttachmentPayload {
             text: None,
             blob_digest: None,
+            draft_blob_digest: None,
             id: "a-1".to_owned(),
             name: "trace.json".to_owned(),
             mime_type: "application/json".to_owned(),
@@ -926,7 +932,7 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
                 callbacks: ComposerCallbacks {
                     on_send: Rc::new(|_, _, _| {}),
                     on_stop: Rc::new(|| {}),
-                    on_locate_quote: Rc::new(|_| {}),
+                    on_locate_quote: Rc::new(|id| *LOCATED.lock().unwrap() = Some(id)),
                     on_switch_runtime: Rc::new(move |b| {
                         active_binding.set(Some(b));
                     }),
@@ -945,8 +951,12 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
     app.first_render().expect("first render");
 
     // Quote chip, attachment chip, ghost prediction hint, and dynamic model capsule all visible.
-    app.wait_for("Peer：上一条引用内容")
+    app.wait_for("id:composer-quote")
         .expect("quote chip rendered");
+    assert!(app.shows("正在回复") && app.shows("Peer") && app.shows("上一条引用内容"));
+    app.press("定位引用来源").expect("locate quote");
+    assert_eq!(LOCATED.lock().unwrap().take().as_deref(), Some("m-1"));
+    assert!(app.shows("上一条引用内容"));
     assert!(app.shows("trace.json"), "attachment chip rendered");
     assert!(app.shows("Dynamic Core v9"), "dynamic model label rendered");
     assert!(
@@ -977,7 +987,9 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
     assert!(!app.shows("执行引擎"));
     // Remove quote chip cleanly.
     app.press("移除引用").expect("remove quote chip");
-    assert!(!app.shows("Peer：上一条引用内容"));
+    assert!(!app.shows("上一条引用内容") && !app.shows("正在回复"));
+    assert!(!app.screen().matches("id:composer-quote").unwrap());
+    assert!(app.shows("trace.json"));
 }
 
 #[test]
@@ -1109,7 +1121,8 @@ fn group_chat_thread_mention_picker_airspace_and_editor_2_to_6_validation() {
                 kind: GroupEventKind::BotMessage,
                 text: "大家好，请核验群聊流式回复与提及菜单。".to_owned(),
                 ..GroupChatEventItem::default()
-            }],
+            }]
+            .into(),
             ..GroupThreadState::default()
         };
         let airspace = OverlayAirspaceCoordinator::new();
@@ -1143,7 +1156,7 @@ fn group_chat_thread_mention_picker_airspace_and_editor_2_to_6_validation() {
                 false,
                 airspace,
                 GroupThreadCallbacks {
-                    on_send_message: Rc::new(|txt, spans: Vec<GroupMentionSpan>| {
+                    on_send_message: Rc::new(|txt, spans: Vec<GroupMentionSpan>, _| {
                         if txt.contains("@视觉巡检师") && !spans.is_empty() {
                             SENT_GROUP_MENTIONS.fetch_add(1, Ordering::SeqCst);
                         }
@@ -1245,7 +1258,7 @@ fn wave2_shell_renders_conversation_decision_card_mermaid_and_composer_in_both_t
 
         // Open Group Editor modal via sidebar create-group button (`新建群聊`).
         app.press("新建群聊").expect("open group editor");
-        app.wait_for("新建多 Bot 群聊")
+        app.wait_for("新建多人群聊")
             .expect("group editor modal opened");
         app.press("取消").expect("close group editor");
     }

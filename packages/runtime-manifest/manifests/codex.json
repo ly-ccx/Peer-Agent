@@ -52,6 +52,20 @@
     "loginHint": "Sign in with Codex, then save the BYOS instance to verify its account models.",
     "windowsNpmEntry": "node_modules/@openai/codex/bin/codex.js"
   },
+  "authActions": {
+    "loginCommand": [
+      "codex",
+      "login"
+    ],
+    "statusCommand": [
+      "codex",
+      "login",
+      "status"
+    ],
+    "configDirEnv": "CODEX_HOME",
+    "officialDocsUrl": "https://developers.openai.com/codex/auth/",
+    "interactiveHint": null
+  },
   "authModes": [
     {
       "id": "byos",
@@ -84,6 +98,7 @@
     "modelCatalog": true,
     "usageAccounting": true,
     "mcpInjection": true,
+    "managedCliControl": false,
     "nativeBrowser": false
   },
   "settingsSchema": [

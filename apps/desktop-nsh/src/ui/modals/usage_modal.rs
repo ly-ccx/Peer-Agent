@@ -1,6 +1,6 @@
 //! `UsageQuotaModal` opened from the sidebar footer trend icon (`UsageChart`):
 //! Shares the exact multi-window [`quota_channel_cards_view`] and [`daily_activity_chart_view`]
-//! components with Settings -> Usage, sorted tightest-first, with period/engine filters,
+//! components with Settings -> Usage, sorted tightest-first, with a period picker and channel navigation,
 //! cost/token switching, and a one-click jump into the full Settings -> Usage page.
 
 #![forbid(unsafe_code)]
@@ -16,11 +16,9 @@ use nsh_core::{
 use crate::{
     rpc::UnifiedUsageState,
     ui::{
-        controls::{
-            icon_button, popover_card, primary_button, secondary_button, segmented_control,
-        },
+        controls::{icon_button, popover_card, primary_button, segmented_control},
         icons::PeerIconName,
-        settings::usage::{UsageChartMetric, daily_activity_chart_view, quota_channel_cards_view},
+        settings::usage::{UsageChartMetric, daily_activity_chart_view, grouped_board},
         theme::{FONT_SIZE_META, FONT_SIZE_TITLE, FrostTheme, RADIUS_PANEL},
     },
 };
@@ -31,7 +29,6 @@ pub struct UsageModalCallbacks {
     pub on_refresh: Rc<dyn Fn()>,
     pub on_close: Rc<dyn Fn()>,
     pub on_open_full_settings: Rc<dyn Fn()>,
-    pub on_set_currency: Rc<dyn Fn(String)>,
 }
 
 /// Renders the Frost v2 `UsageQuotaModal` overlay.
@@ -43,7 +40,27 @@ pub fn usage_quota_modal_overlay(
     callbacks: UsageModalCallbacks,
 ) -> AnyElement {
     let p = theme.get().palette();
-    let runtime_filter_idx = signal(0usize); // 0 = all, 1 = peer, 2 = codex, 3 = claude_code
+    let initial_order = std::cell::RefCell::new(Vec::<String>::new());
+    let usage = computed(move || {
+        let mut data = usage.get();
+        let mut order = initial_order.borrow_mut();
+        data.channels
+            .sort_by_key(|c| (c.runtime_kind == "peer", !c.has_reading()));
+        for row in &data.channels {
+            if !order.contains(&row.id) {
+                order.push(row.id.clone())
+            }
+        }
+        data.channels.sort_by_key(|r| {
+            (
+                r.runtime_kind == "peer",
+                order.iter().position(|id| id == &r.id),
+            )
+        });
+        data
+    });
+    let loading = computed(move || usage.with(|s| s.quota_loading));
+    let status = computed(move || usage.with(|s| (s.quota_loading, s.quota_error)));
     let period_idx = signal(1usize); // 0 = 7d, 1 = 14d, 2 = 30d
     let metric_sig = signal(UsageChartMetric::Cost);
 
@@ -60,26 +77,12 @@ pub fn usage_quota_modal_overlay(
                 .find(|c| Some(&c.id) == picked.as_ref())
                 .cloned()
         });
-        let engine = match runtime_filter_idx.get() {
-            1 => Some("peer"),
-            2 => Some("codex"),
-            3 => Some("claude_code"),
-            4 => Some("acp"),
-            _ => None,
-        };
         crate::rpc::usage::activity::ActivityQuery {
             window: Some(["7d", "14d", "30d"][period_idx.get()]),
             engine: channel
                 .as_ref()
                 .filter(|c| c.runtime_kind != "peer")
-                .map(|c| peer_core_rpc::canonical_runtime(&c.channel_id).to_owned())
-                .or_else(|| {
-                    if channel.is_none() {
-                        engine.map(String::from)
-                    } else {
-                        None
-                    }
-                }),
+                .map(|c| peer_core_rpc::canonical_runtime(&c.channel_id).to_owned()),
             group: channel.filter(|c| c.runtime_kind == "peer").map(|c| c.id),
             ..Default::default()
         }
@@ -87,6 +90,16 @@ pub fn usage_quota_modal_overlay(
     let refresh = signal(0);
     let totals = crate::ui::settings::usage_filters::activity(usage, query, signal(0), refresh);
     let reload = callbacks.on_refresh;
+    let cards = computed(move || {
+        let mut rows = totals.with(|u| u.channels.clone());
+        if let Some(id) = selected.get() {
+            rows.retain(|r| r.id == id)
+        }
+        rows
+    });
+    let chart =
+        computed(move || totals.with(|u| (u.data_source_note.clone(), u.daily_points.clone())));
+    let nav_cards = computed(move || usage.with(|s| s.channels.clone()));
     let nav = view()
         .w(px(212.))
         .flex_shrink_0()
@@ -108,7 +121,16 @@ pub fn usage_quota_modal_overlay(
         .child(scroll().flex_1().w_full().child(dynamic(move || {
             let mut menu = view().flex_col().gap(px(4.)).w_full();
             let current = selected.get();
-            for row in std::iter::once(None).chain(usage.get().channels.into_iter().map(Some)) {
+            let mut previous = None;
+            for row in std::iter::once(None).chain(nav_cards.get().into_iter().map(Some)) {
+                if let Some(c) = &row {
+                    let peer = c.runtime_kind == "peer";
+                    if previous != Some(peer) {
+                        menu =
+                            menu.child(crate::ui::settings::usage::quota_heading(theme, zh, peer));
+                        previous = Some(peer);
+                    }
+                }
                 let id = row.as_ref().map(|r| r.id.clone());
                 let label = row
                     .as_ref()
@@ -137,7 +159,6 @@ pub fn usage_quota_modal_overlay(
                         .hover(move |r| if picked { r } else { r.bg(p.control_hover) })
                         .label(format!("{} · {}", label, if zh { "查看" } else { "View" }))
                         .on_press(move || {
-                            runtime_filter_idx.set(0);
                             selected.set(id.clone());
                         })
                         .child(icon)
@@ -179,13 +200,11 @@ pub fn usage_quota_modal_overlay(
                     .text_color(p.graphite_soft),
                 )
                 .child(
-                    text(
-                        if pending.is_some() || (u.total_calls > 0 && u.total_cost_usd_cents == 0) {
-                            "—".into()
-                        } else {
-                            u.currency_catalog.format_usd_cents(u.total_cost_usd_cents)
-                        },
-                    )
+                    text(if pending.is_some() || !u.priced {
+                        "—".into()
+                    } else {
+                        u.total_cost.label()
+                    })
                     .text_size(px(24.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.graphite_base),
@@ -193,8 +212,9 @@ pub fn usage_quota_modal_overlay(
                 .child(
                     text(pending.map(str::to_owned).unwrap_or_else(|| {
                         format!(
-                            "{} Tokens · {}%",
+                            "{} Tokens · {} {}%",
                             crate::rpc::format_compact_tokens(u.total_tokens),
+                            if zh { "缓存命中" } else { "Cache hits" },
                             u.cache_hit_rate_pct
                         )
                     }))
@@ -212,7 +232,6 @@ pub fn usage_quota_modal_overlay(
             Some(PeerIconName::ArrowRight),
             move || open_full(),
         ));
-    let cur_cb = callbacks.on_set_currency;
     let body = view()
         .flex_1()
         .min_w_0()
@@ -236,6 +255,9 @@ pub fn usage_quota_modal_overlay(
                         })
                         .unwrap_or_else(|| if zh { "用量总览" } else { "Overview" }.into());
                     text(label)
+                        .truncate()
+                        .flex_1()
+                        .min_w_0()
                         .text_size(px(FONT_SIZE_TITLE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.graphite_base)
@@ -245,20 +267,24 @@ pub fn usage_quota_modal_overlay(
                         .flex_row()
                         .items_center()
                         .gap(px(6.))
+                        .flex_shrink_0()
+                        .test_id("usage-header-actions")
                         .child(dynamic(move || {
-                            let label =
-                                usage.with(|u| match (u.quota_loading, u.quota_error, zh) {
-                                    (true, _, true) => "正在刷新额度…",
-                                    (true, _, false) => "Refreshing quotas…",
-                                    (_, true, true) => "部分额度未能刷新",
-                                    (_, true, false) => "Some quotas could not refresh",
-                                    _ => "",
-                                });
+                            let label = match (status.get(), zh) {
+                                ((true, _), true) => "正在刷新额度…",
+                                ((true, _), false) => "Refreshing quotas…",
+                                ((_, true), true) => "部分额度未能刷新",
+                                ((_, true), false) => "Some quotas could not refresh",
+                                _ => "",
+                            };
                             view()
+                                .w(px(if zh { 138. } else { 218. }))
+                                .h(px(30.))
+                                .justify_end()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.))
-                                .when(usage.with(|u| u.quota_loading), |v| {
+                                .when(loading.get(), |v| {
                                     v.child(crate::ui::controls::status_dot(
                                         crate::ui::theme::StatusTone::Running,
                                         7.,
@@ -272,6 +298,15 @@ pub fn usage_quota_modal_overlay(
                                         .text_size(px(FONT_SIZE_META)),
                                 )
                         }))
+                        .child(segmented_control(
+                            theme,
+                            period_idx,
+                            vec![
+                                (0, if zh { "7 天" } else { "7d" }.into()),
+                                (1, if zh { "14 天" } else { "14d" }.into()),
+                                (2, if zh { "30 天" } else { "30d" }.into()),
+                            ],
+                        ))
                         .child(dynamic(move || {
                             let reload = reload.clone();
                             let button = icon_button(
@@ -292,7 +327,7 @@ pub fn usage_quota_modal_overlay(
                                     }
                                 },
                             );
-                            if usage.with(|u| u.quota_loading) {
+                            if loading.get() {
                                 crate::ui::settings::usage::loading_motion(
                                     button.test_id("usage-refreshing"),
                                     true,
@@ -313,87 +348,18 @@ pub fn usage_quota_modal_overlay(
                 ),
         )
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(when(
-                    move || selected.get().is_none(),
-                    move || {
-                        crate::ui::controls::segmented_control_on_change(
-                            theme,
-                            runtime_filter_idx,
-                            vec![
-                                (0, if zh { "全部渠道" } else { "All" }.into()),
-                                (1, "Peer".into()),
-                                (2, "Codex".into()),
-                                (3, "Claude".into()),
-                                (4, "ACP".into()),
-                            ],
-                            Rc::new(move |_| selected.set(None)),
-                        )
-                    },
-                ))
-                .child(segmented_control(
-                    theme,
-                    period_idx,
-                    vec![
-                        (0, if zh { "7 天" } else { "7d" }.into()),
-                        (1, if zh { "14 天" } else { "14d" }.into()),
-                        (2, if zh { "30 天" } else { "30d" }.into()),
-                    ],
-                )),
-        )
-        .child(scroll().flex_1().w_full().child(dynamic(move || {
-            let mut shown = totals.get();
-            if let Some(id) = selected.get() {
-                shown.channels.retain(|c| c.id == id);
-            }
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(14.))
-                .pb(px(10.))
-                .child(quota_channel_cards_view(
-                    theme,
-                    zh,
-                    shown.channels,
-                    "all",
-                    shown.quota_loading,
-                ))
-                .child(daily_activity_chart_view(
-                    theme,
-                    zh,
-                    &shown.data_source_note,
-                    shown.daily_points,
-                    shown.currency_catalog,
-                    metric_sig,
-                ))
-        })))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(usage.get_untracked().currency_catalog.source_label)
-                        .text_size(px(FONT_SIZE_META))
-                        .text_color(p.graphite_fade),
-                )
-                .child(dynamic(move || {
-                    let cb = cur_cb.clone();
-                    let code = if usage.get().currency_catalog.display_currency == "CNY" {
-                        "USD"
-                    } else {
-                        "CNY"
-                    };
-                    secondary_button(
-                        theme,
-                        format!("{} {code}", if zh { "切换为" } else { "Switch to" }),
-                        None,
-                        move || cb(code.into()),
-                    )
-                })),
+            scroll().test_id("usage-scroll").flex_1().w_full().child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(14.))
+                    .pb(px(10.))
+                    .child(grouped_board(theme, zh, cards, loading))
+                    .child(dynamic(move || {
+                        let (note, points) = chart.get();
+                        daily_activity_chart_view(theme, zh, &note, false, points, metric_sig)
+                    })),
+            ),
         );
     let modal_card = popover_card(theme)
         .w(move || px((nsh_core::element::window().width.0 - 64.).clamp(400., 920.)))

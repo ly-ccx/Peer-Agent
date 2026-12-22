@@ -128,8 +128,8 @@ pub fn insert_mention(
     let prefix = &draft[..query.at_byte];
     let display = bot.display_name();
     let mention_token = format!("@{display}");
-    let start_chars = prefix.chars().count();
-    let end_chars = start_chars + mention_token.chars().count();
+    let start_chars = prefix.encode_utf16().count();
+    let end_chars = start_chars + mention_token.encode_utf16().count();
     let mut next = String::with_capacity(prefix.len() + mention_token.len() + 1);
     next.push_str(prefix);
     next.push_str(&mention_token);
@@ -345,4 +345,48 @@ mod tests {
         assert_eq!(span.start, 2);
         assert_eq!(span.end, 8);
     }
+}
+
+// An edit overlapping a mention invalidates the binding. Offsets on the
+// untouched suffix shift by the UTF-16 length change, including surrogates.
+pub(super) fn adjust_spans(spans: &mut Vec<GroupMentionSpan>, old: &str, new: &str) {
+    if spans.is_empty() || old == new {
+        return;
+    }
+    let a: Vec<_> = old.encode_utf16().collect();
+    let b: Vec<_> = new.encode_utf16().collect();
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    spans.retain_mut(|span| {
+        if span.end > a.len() || span.start >= span.end {
+            return false;
+        }
+        if span.end <= prefix {
+            return true;
+        }
+        if span.start < a.len() - suffix {
+            return false;
+        }
+        span.start = b.len() - (a.len() - span.start);
+        span.end = b.len() - (a.len() - span.end);
+        true
+    });
+}
+
+#[test]
+fn edits_before_and_through_utf16_mentions() {
+    let mut spans = vec![GroupMentionSpan {
+        bot_id: "A".into(),
+        start: 0,
+        end: 2,
+    }];
+    adjust_spans(&mut spans, "@A", "😀 @A");
+    assert_eq!((spans[0].start, spans[0].end), (3, 5));
+    adjust_spans(&mut spans, "😀 @A", "😀 @B");
+    assert!(spans.is_empty());
 }

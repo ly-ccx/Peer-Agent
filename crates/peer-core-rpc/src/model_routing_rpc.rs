@@ -73,6 +73,13 @@ impl RoutingProbeCache {
             let Some(id) = probe.get("instanceId").and_then(Value::as_str) else {
                 continue;
             };
+            if probe["state"]
+                .as_str()
+                .is_some_and(|state| state != "ready")
+            {
+                map.remove(id);
+                continue;
+            }
             let merged = if probe.get("admitted") != Some(&Value::Bool(true))
                 && probe
                     .get("capabilities")

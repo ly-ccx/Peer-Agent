@@ -4376,7 +4376,29 @@ async fn wave2b_t3_inline_canvas_attachments_ingest_path_input_image_and_memory_
     assert_eq!(denied_traversal["result"]["code"], "PATH_DENIED");
 
     let protected_file = home.path().join("llm-providers.json");
-    fs::write(&protected_file, "{\"version\":2,\"channels\":[]}").unwrap();
+    fs::write(
+        &protected_file,
+        serde_json::to_vec(&json!({
+            "version": 2,
+            "channels": [{
+                "id": "prov-1",
+                "groupId": "prov-1",
+                "name": "OpenAI",
+                "authMethod": "api_key",
+                "apiKeyConfigured": true,
+                "enabled": true
+            }],
+            "models": [{
+                "id": "prov-1::gpt-5",
+                "groupId": "prov-1",
+                "model": "gpt-5",
+                "modelLabel": "GPT 5",
+                "enabled": true
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let denied_internal = client
         .call(
             "attachments.ingest_path",
@@ -4389,12 +4411,43 @@ async fn wave2b_t3_inline_canvas_attachments_ingest_path_input_image_and_memory_
     assert_eq!(denied_internal["result"]["ok"], false);
     assert_eq!(denied_internal["result"]["code"], "PATH_DENIED");
 
-    let denied_huge = client
+    let staged_large_text = client
         .call(
             "attachments.ingest_path",
             json!({
                 "workspaceId": ws_id,
                 "path": huge_txt.to_string_lossy()
+            }),
+        )
+        .await;
+    assert_eq!(
+        staged_large_text["result"]["ok"], true,
+        "{staged_large_text}"
+    );
+    assert_eq!(staged_large_text["result"]["attachment"]["kind"], "file");
+    assert_eq!(
+        staged_large_text["result"]["attachment"]["mimeType"],
+        "text/plain"
+    );
+    assert_eq!(
+        staged_large_text["result"]["attachment"]["blobDigest"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+
+    let oversize_bin = outside_dir.path().join("oversize.mp4");
+    let f = fs::File::create(&oversize_bin).unwrap();
+    f.set_len(peer_project_agent::MAX_FILE_ATTACHMENT_BYTES + 1)
+        .unwrap();
+    drop(f);
+    let denied_huge = client
+        .call(
+            "attachments.ingest_path",
+            json!({
+                "workspaceId": ws_id,
+                "path": oversize_bin.to_string_lossy()
             }),
         )
         .await;
@@ -4456,6 +4509,55 @@ async fn wave2b_t3_inline_canvas_attachments_ingest_path_input_image_and_memory_
         .await;
     assert!(submit_res["error"].is_null(), "{submit_res}");
     assert_eq!(submit_res["result"]["ok"], true, "{submit_res}");
+
+    // 5b. project.bot.submitInput with pre-staged `kind: "file"` + `blobDigest` and forged paths:
+    // must pass through without re-ingesting `localPath` and strip forged `localPath`/`filePath`.
+    let video_mp4 = outside_dir.path().join("demo clip.mp4");
+    fs::write(&video_mp4, b"\x00\x00\x00\x18ftypmp42video-payload").unwrap();
+    let staged_video = client
+        .call(
+            "attachments.ingest_path",
+            json!({
+                "workspaceId": ws_id,
+                "path": video_mp4.to_string_lossy(),
+                "id": "att-mp4-1"
+            }),
+        )
+        .await;
+    assert_eq!(staged_video["result"]["ok"], true, "{staged_video}");
+    assert_eq!(staged_video["result"]["attachment"]["kind"], "file");
+    assert_eq!(
+        staged_video["result"]["attachment"]["mimeType"],
+        "video/mp4"
+    );
+    let video_digest = staged_video["result"]["attachment"]["blobDigest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let submit_video = client
+        .call(
+            "project.bot.submitInput",
+            json!({
+                "workspaceId": ws_id,
+                "inputId": "wave2b-video-input-1",
+                "surface": "desktop",
+                "text": "Inspect this staged video",
+                "attachments": [{
+                    "id": "att-mp4-1",
+                    "name": "demo_clip.mp4",
+                    "mimeType": "video/mp4",
+                    "size": 25,
+                    "sourceKind": "user_upload",
+                    "kind": "file",
+                    "blobDigest": video_digest,
+                    "localPath": "/etc/passwd",
+                    "filePath": "/etc/shadow"
+                }]
+            }),
+        )
+        .await;
+    assert!(submit_video["error"].is_null(), "{submit_video}");
+    assert_eq!(submit_video["result"]["ok"], true, "{submit_video}");
 
     // 6. project.memory.export: Markdown + JSON + atomic write to targetPath.
     let export_target = outside_dir.path().join("exported-memory.md");

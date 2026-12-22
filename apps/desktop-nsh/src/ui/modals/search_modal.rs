@@ -32,6 +32,7 @@ use crate::{
 /// Action emitted when the user presses `Enter` or clicks a search result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchJumpAction {
+    Message(String, String),
     Bot(String),
     Group(String),
     Matter {
@@ -163,6 +164,9 @@ pub fn build_global_search_hits(
     // Messages
     if !needle.is_empty() {
         for (ws_id, conv) in &snap.conversations {
+            if !snap.bots.iter().any(|b| b.workspace_id == *ws_id) {
+                continue;
+            }
             for msg in &conv.messages {
                 if msg.content.to_ascii_lowercase().contains(&needle) {
                     let excerpt: String = msg.content.chars().take(72).collect();
@@ -170,7 +174,15 @@ pub fn build_global_search_hits(
                         id: format!("msg:{ws_id}:{}", msg.id),
                         category: GlobalSearchCategory::Message,
                         title: excerpt,
-                        subtitle: format!("消息 · {}", msg.timestamp_label),
+                        subtitle: format!(
+                            "{} · {}",
+                            if zh {
+                                "已加载消息"
+                            } else {
+                                "Loaded messages"
+                            },
+                            msg.timestamp_label
+                        ),
                         target_workspace_id: Some(ws_id.clone()),
                         target_group_id: None,
                         target_matter_id: None,
@@ -250,6 +262,13 @@ pub fn build_global_search_hits(
 
 /// Converts a selected [`GlobalSearchHit`] into a concrete [`SearchJumpAction`].
 pub fn hit_to_jump_action(hit: &GlobalSearchHit) -> Option<SearchJumpAction> {
+    if hit.category == GlobalSearchCategory::Message {
+        let ws = hit.target_workspace_id.as_ref()?;
+        return Some(SearchJumpAction::Message(
+            ws.clone(),
+            hit.id.strip_prefix(&format!("msg:{ws}:"))?.into(),
+        ));
+    }
     if let Some(ref sec_raw) = hit.target_settings_section {
         let (section, locate_git) = resolve_settings_section(sec_raw);
         return Some(SearchJumpAction::Settings {
@@ -387,9 +406,9 @@ pub fn global_search_modal_overlay(
                         .text_size(px(FONT_SIZE_BODY))
                         .text_color(p.graphite_base)
                         .placeholder(if zh {
-                            "搜索机器人、群聊、任务书、消息、记忆、页面或设置项…"
+                            "搜索机器人、群聊、任务书、已加载消息、记忆、页面或设置项…"
                         } else {
-                            "Search bots, groups, matters, messages, memories, pages, or settings…"
+                            "Search bots, groups, matters, loaded messages, memories, pages, or settings…"
                         })
                         .placeholder_color(p.graphite_mute)
                         .caret_color(p.graphite_base)

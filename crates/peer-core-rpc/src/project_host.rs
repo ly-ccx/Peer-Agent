@@ -265,6 +265,7 @@ pub struct ProjectHostRuntime {
     active_maintenance: Mutex<HashMap<String, CancellationToken>>,
     candidate_reviews_changed: Arc<Notify>,
     due_work: Arc<Notify>,
+    changed_workspaces: Arc<Mutex<std::collections::BTreeSet<String>>>,
     live_approvals: Arc<Mutex<HashMap<String, LiveApprovalWaiter>>>,
     recovery_status: Mutex<HashMap<String, Value>>,
     input_delivery_blockers: Mutex<HashMap<String, InputDeliveryBlocker>>,
@@ -357,6 +358,7 @@ impl ProjectHostRuntime {
             active_maintenance: Mutex::new(HashMap::new()),
             candidate_reviews_changed: Arc::new(Notify::new()),
             due_work,
+            changed_workspaces: Default::default(),
             live_approvals,
             recovery_status: Mutex::new(HashMap::new()),
             input_delivery_blockers: Mutex::new(HashMap::new()),
@@ -769,12 +771,34 @@ impl ProjectHostRuntime {
             return;
         }
         let peer = self.peer.clone();
-        self.spawner.spawn_send(async move {
-            let mut event = json!({ "workspaceIds": workspace_ids });
-            if memory_policy_changed {
-                event["memoryPolicyChanged"] = json!(true);
+        if memory_policy_changed {
+            self.spawner.spawn_send(async move {
+                let _ = peer
+                    .notify(
+                        "project.bot.changed",
+                        json!({"workspaceIds":workspace_ids,"memoryPolicyChanged":true}),
+                    )
+                    .await;
+            });
+            return;
+        }
+        // A burst of invalidations needs a single directory refresh. Drain before
+        // sending so a concurrent write can always schedule the next refresh.
+        let pending = self.changed_workspaces.clone();
+        {
+            let mut ids = pending.lock().unwrap_or_else(|e| e.into_inner());
+            let schedule = ids.is_empty();
+            ids.extend(workspace_ids);
+            if !schedule {
+                return;
             }
-            let _ = peer.notify("project.bot.changed", event).await;
+        }
+        self.spawner.spawn_send(async move {
+            tokio::task::yield_now().await;
+            let ids = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+            let _ = peer
+                .notify("project.bot.changed", json!({"workspaceIds":ids}))
+                .await;
         });
     }
 
@@ -2072,6 +2096,7 @@ impl ProjectHostRuntime {
         focus: Option<&str>,
         operation: Option<&str>,
         version: Option<i64>,
+        expected_result: Option<&str>,
     ) -> Result<Value, peer_project_agent::ProjectError> {
         let notify = VerificationNotification {
             runtime: Arc::clone(self),
@@ -2091,6 +2116,9 @@ impl ProjectHostRuntime {
         else {
             return Err(peer_project_agent::ProjectError::code("NOT_FOUND"));
         };
+        if expected_result.is_some_and(|id| plan["resultId"] != id) {
+            return Err(ProjectError::code("candidate_changed"));
+        }
         let operation = operation.map(str::to_owned);
         if plan["delegationOrigin"]["matterId"].is_string()
             && (operation.is_none() || version.is_none())

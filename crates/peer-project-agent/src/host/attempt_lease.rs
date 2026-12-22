@@ -132,6 +132,7 @@ impl NativeProjectHost {
 fn cross_ttl_blocked_preparation_then_abandoned_claim_is_recovered_once() {
     use super::foreground::Foreground;
     let home = tempfile::tempdir().unwrap();
+    crate::test_model::seed_injected_model(home.path());
     let ws = tempfile::tempdir().unwrap();
     let mut host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     host.short_input_lease = true;

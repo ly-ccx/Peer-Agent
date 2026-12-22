@@ -54,6 +54,21 @@
     "loginHint": "Use the agent’s native sign-in flow.",
     "windowsNpmEntry": "node_modules/@anthropic-ai/claude-code/cli.js"
   },
+  "authActions": {
+    "loginCommand": [
+      "claude",
+      "auth",
+      "login"
+    ],
+    "statusCommand": [
+      "claude",
+      "auth",
+      "status"
+    ],
+    "configDirEnv": "CLAUDE_CONFIG_DIR",
+    "officialDocsUrl": "https://code.claude.com/docs/en/authentication",
+    "interactiveHint": null
+  },
   "authModes": [
     {
       "id": "byos",
@@ -86,6 +101,7 @@
     "modelCatalog": true,
     "usageAccounting": true,
     "mcpInjection": true,
+    "managedCliControl": true,
     "nativeBrowser": false
   },
   "settingsSchema": [

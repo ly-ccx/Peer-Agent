@@ -46,14 +46,18 @@ pub struct MessageRowCallbacks {
 
 /// Mounted only for an active, empty assistant row. Its reactive owner is
 /// disposed on the first text delta, a terminal update or a conversation switch.
-fn preparing_reply(theme: Signal<FrostTheme>, strings: UiStrings) -> View {
+fn preparing_reply(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    msg: &ConversationMessage,
+) -> View {
     let p = theme.get().palette();
     let alpha = signal(1_f32);
     if !nsh_core::element::reduce_motion() && !crate::ui::surface_effects::capture() {
         let start = std::time::Instant::now();
         let task = set_interval(std::time::Duration::from_millis(40), move || {
             let phase = start.elapsed().as_secs_f32() * std::f32::consts::TAU / 2.2;
-            alpha.set(0.7 + 0.3 * phase.cos());
+            alpha.set(0.7 + 0.25 * phase.cos());
         });
         cleanup(move || task.cancel());
     }
@@ -61,11 +65,16 @@ fn preparing_reply(theme: Signal<FrostTheme>, strings: UiStrings) -> View {
         .flex_row()
         .items_center()
         .gap(px(6.))
-        .child(view().opacity(move || alpha.get()).child(peer_icon(
-            PeerIconName::AgentSpark,
-            14.,
-            p.graphite_base,
-        )))
+        .child(
+            view()
+                .opacity(move || alpha.get())
+                .child(crate::ui::icons::executor_brand_icon(
+                    msg.runtime_kind.as_deref().unwrap_or("peer"),
+                    msg.runtime_manifest_id.as_deref(),
+                    14.,
+                    theme.get().is_dark(),
+                )),
+        )
         .child(
             text(if strings.locale.is_zh() {
                 "正在处理…"
@@ -110,7 +119,14 @@ pub(super) fn user_message_bubble(
                     } else {
                         None
                     };
-                    (a.id.clone(), a.kind, a.name.clone(), digest)
+                    (
+                        a.id.clone(),
+                        a.kind,
+                        a.name.clone(),
+                        a.mime_type.clone(),
+                        a.size_bytes,
+                        digest,
+                    )
                 })
                 .collect::<Vec<_>>()
         })
@@ -127,73 +143,73 @@ pub(super) fn user_message_bubble(
     if let Some(ref divider) = initial.time_divider {
         outer = outer.child(timeline_divider_view(divider, p));
     }
+    let quoted = initial.quote.is_some();
     let content_box = view()
         .self_end()
         .test_id(&format!("user-body-{id}"))
-        .max_w(percentage(0.78))
+        .max_w(move || {
+            percentage(if !quoted {
+                0.78
+            } else if nsh_core::element::desktop::window_state()
+                .is_some_and(|w| w.content_bounds.size.width.0 <= 1100.)
+            {
+                0.88
+            } else {
+                0.8
+            })
+        })
         .min_w_0()
-        .px(px(14.))
-        .py(px(10.))
-        .rounded(px(RADIUS_SHEET))
+        .px(px(if quoted { 16. } else { 14. }))
+        .py(px(if quoted { 12. } else { 10. }))
+        .rounded(px(if quoted {
+            crate::ui::theme::RADIUS_PANEL
+        } else {
+            RADIUS_SHEET
+        }))
         .bg(if highlighted {
             p.paper_active
         } else {
             p.paper_hover
         })
         .flex_col()
-        .gap(px(6.))
+        .gap(px(if quoted { 10. } else { 6. }))
         .child(dynamic(move || {
-            let (_, quote) = body.get()?;
+            let (reply, quote) = body.get()?;
             let quote = quote?;
             let jump_cb = jump.clone();
-            let target_id = quote.message_id.clone();
-            let excerpt = super::markdown::quote_preview(&quote.excerpt);
-            let heading = match (strings.locale.is_zh(), quote.sender_name.trim()) {
-                (true, "") => "引用消息".into(),
-                (false, "") => "Quoted message".into(),
-                (true, name) => format!("引用 {name}"),
-                (false, name) => format!("Quoting {name}"),
+            let author = match quote.sender_name.trim() {
+                "" if strings.locale.is_zh() => "引用",
+                "" => "Quote",
+                name => name,
             };
             Some(
-                view()
-                    .min_w_0()
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(10.))
-                    .bg(p.control_fill)
-                    .hover(move |s| s.bg(p.control_hover))
-                    .flex_row()
-                    .gap(px(8.))
+                super::quote::bar(p, author, &quote.excerpt, None)
+                    .test_id("user-quote")
+                    .self_start()
+                    .max_w(percentage(1.))
+                    .h(px(30.))
+                    .px(px(9.))
+                    .rounded(px(RADIUS_CHIP))
+                    .overflow_hidden()
+                    .bg(p.graphite_base.opacity(0.06))
+                    .hover(move |s| s.bg(p.graphite_base.opacity(0.10)))
+                    .focus_visible(move |s| {
+                        s.bg(p.graphite_base.opacity(0.10))
+                            .outline(px(2.))
+                            .outline_color(p.focus_ring)
+                    })
                     .cursor_pointer()
-                    .on_press(move || jump_cb(target_id.clone()))
-                    .label(excerpt.clone())
-                    .child(
+                    .label(format!("{} · {}", author, quote.excerpt))
+                    .on_press(move || jump_cb(quote.message_id.clone()))
+                    .child(peer_icon(PeerIconName::ArrowUpRight, 12., p.graphite_fade))
+                    // Cap the nowrap contribution without overriding the narrow column limit.
+                    .when(reply.trim().chars().count() <= 8, |bar| {
                         view()
-                            .w(px(2.5))
-                            .flex_shrink_0()
-                            .rounded(px(2.))
-                            .bg(p.graphite_fade),
-                    )
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w_0()
-                            .flex_col()
-                            .gap(px(3.))
-                            .child(
-                                text(heading)
-                                    .text_size(px(FONT_SIZE_MICRO))
-                                    .text_color(p.graphite_soft),
-                            )
-                            .child(
-                                text(excerpt)
-                                    .w_full()
-                                    .min_w_0()
-                                    .number_of_lines(2u32)
-                                    .text_size(px(crate::ui::theme::FONT_SIZE_META))
-                                    .text_color(p.graphite_soft),
-                            ),
-                    ),
+                            .flex_row()
+                            .self_start()
+                            .max_w(percentage(1.))
+                            .child(bar.max_w(px(260.)).flex_shrink(1.))
+                    }),
             )
         }))
         .child(dynamic(move || {
@@ -207,10 +223,11 @@ pub(super) fn user_message_bubble(
                     att_row = att_row.child(tile);
                     continue;
                 }
-                let icon = match att.kind {
-                    AttachmentKind::Image => PeerIconName::Image,
-                    AttachmentKind::Folder => PeerIconName::Folder,
-                    AttachmentKind::File | AttachmentKind::Text => PeerIconName::FileText,
+                let icon = crate::ui::composer::attachments::attachment_icon(att);
+                let size_str = if att.size_bytes > 0 {
+                    crate::ui::composer::attachments::format_attachment_size(att.size_bytes)
+                } else {
+                    String::new()
                 };
                 att_row = att_row.child(
                     view()
@@ -226,7 +243,14 @@ pub(super) fn user_message_bubble(
                             text(att.name.clone())
                                 .text_size(px(FONT_SIZE_MICRO))
                                 .text_color(p.graphite_base),
-                        ),
+                        )
+                        .when(!size_str.is_empty(), |r| {
+                            r.child(
+                                text(size_str)
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .text_color(p.graphite_mute),
+                            )
+                        }),
                 );
             }
 
@@ -235,10 +259,17 @@ pub(super) fn user_message_bubble(
         .child(dynamic(move || {
             let (content, _) = body.get()?;
             (!content.trim().is_empty()).then(|| {
+                let sizes = use_context::<super::markdown::ChatSizes>();
                 text(sanitize_visible_prose(&content))
                     .test_id("user-prose")
                     .min_w_0()
-                    .text_size(px(FONT_SIZE_BODY))
+                    .text_size(move || px(sizes.map_or(FONT_SIZE_BODY, |s| s.body())))
+                    .when(quoted, |v| {
+                        v.self_start()
+                            .text_size(move || px(sizes.map_or(14., |s| s.body()) + 1.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(move || px((sizes.map_or(14., |s| s.body()) + 1.) * 1.7))
+                    })
                     .text_color(p.graphite_base)
             })
         }));
@@ -314,7 +345,19 @@ fn user_footer(
                 "Waiting for the engine or conversation to recover"
             }
         }
-        DeliveryReceiptState::NeedsRecovery => strings.receipt_needs_recovery,
+        DeliveryReceiptState::NeedsRecovery => {
+            let stage = msg.cards.iter().find_map(|card| match card {
+                crate::rpc::ConversationCard::Failure(f) => Some(f.stage_label.as_str()),
+                _ => None,
+            });
+            match (stage, strings.locale.is_zh()) {
+                (Some("paused"), true) => "已暂停",
+                (Some("paused"), false) => "Paused",
+                (Some("submit"), true) => "未发出",
+                (Some("submit"), false) => "Not sent",
+                _ => strings.receipt_needs_recovery,
+            }
+        }
     };
 
     let copy_text = msg.content.clone();
@@ -369,9 +412,8 @@ fn user_footer(
             .child(actions::quote_button(theme, strings, quote_ref, quote_cb)),
     );
     for card in &msg.cards {
-        if let crate::rpc::ConversationCard::Failure(fail) = card
-            && let Some(id) = msg.input_id.clone()
-        {
+        if let crate::rpc::ConversationCard::Failure(fail) = card {
+            let id = msg.input_id.clone().unwrap_or_else(|| msg.id.clone());
             let retry = callbacks.on_retry_input.clone();
             result = result.child(super::cards::failure_card(
                 theme,
@@ -380,6 +422,7 @@ fn user_footer(
                 Rc::new(move |_| retry(id.clone())),
                 Some(msg.id.clone()),
             ));
+            break;
         }
     }
     result
@@ -466,7 +509,7 @@ pub(super) fn bot_message_bubble(
         };
         outer = outer.child(bubble);
     } else if msg.streaming && msg.cards.is_empty() {
-        outer = outer.child(preparing_reply(theme, strings));
+        outer = outer.child(preparing_reply(theme, strings, msg));
     }
 
     // ADR 162 quiet orchestration rail (collapsed by default, placeholder auto-hidden on live text).
@@ -480,23 +523,6 @@ pub(super) fn bot_message_bubble(
             theme,
             strings,
             msg,
-            {
-                use crate::ui::theme::StatusTone;
-                if msg
-                    .cards
-                    .iter()
-                    .any(|c| matches!(c, crate::rpc::ConversationCard::Failure(_)))
-                    || msg.delivery_state == DeliveryReceiptState::NeedsRecovery
-                {
-                    StatusTone::Error
-                } else if msg.delivery_state == DeliveryReceiptState::Uncertain {
-                    StatusTone::Warning
-                } else if msg.streaming {
-                    StatusTone::Running
-                } else {
-                    StatusTone::Idle
-                }
-            },
             effective_placeholder,
         ));
     }

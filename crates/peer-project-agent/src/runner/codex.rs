@@ -71,12 +71,14 @@ pub(super) const MAX_REPLY_BYTES: usize = 256 * 1024;
 pub(super) struct TurnContent {
     pub(super) reply: String,
     pub(super) streamed: String,
+    pub(super) last_stream_frame: Option<std::time::Instant>,
     pub(super) steps: Vec<Value>,
     pub(super) visible_count: usize,
     pub(super) interruption: Option<Value>,
     pub(super) resume_diagnostic: Option<&'static str>,
     pub(super) context_usage: Option<Value>,
     pub(super) reported_usage: Option<Value>,
+    pub(super) gateway: bool,
     pub(super) turn_amounts: Option<peer_protocol::UsageAmounts>,
     pub(super) engine_progress: bool,
     pub(super) permission_denied: bool,
@@ -440,6 +442,8 @@ impl ProjectAgentRunner {
         content.model_trace.settle(content.model_trace.now_ms());
         if let Some((_, ended)) = content.model_trace.bounds() {
             self.update_activity(workspace, |activity| {
+                activity.reply_text =
+                    clip_utf8_bytes(&content.streamed, MAX_STREAM_TEXT_BYTES).into();
                 activity.finished_at = Some(wall_time_iso(ended));
                 activity.model_spans = content.model_trace.live_spans();
             });
@@ -475,11 +479,7 @@ impl ProjectAgentRunner {
             .observe_output(OutputVisibility::Public, delta);
         let available = MAX_REPLY_BYTES.saturating_sub(content.streamed.len());
         content.streamed.push_str(clip_utf8_bytes(delta, available));
-        self.update_activity(workspace, |activity| {
-            activity.phase = "responding".into();
-            activity.reply_text = clip_utf8_bytes(&content.streamed, MAX_STREAM_TEXT_BYTES).into();
-            activity.model_spans = content.model_trace.live_spans();
-        });
+        self.publish_stream_frame(workspace, content);
     }
 
     pub(super) fn project_external_thought(
@@ -492,8 +492,26 @@ impl ProjectAgentRunner {
         content
             .model_trace
             .observe_output(OutputVisibility::Private, delta);
+        self.publish_stream_frame(workspace, content);
+    }
+
+    fn publish_stream_frame(&self, workspace: &str, content: &mut TurnContent) {
+        let now = std::time::Instant::now();
+        if content
+            .last_stream_frame
+            .is_some_and(|last| now.duration_since(last) < std::time::Duration::from_millis(32))
+        {
+            return;
+        }
+        content.last_stream_frame = Some(now);
+        let spans = content.model_trace.live_spans();
+        let reply = clip_utf8_bytes(&content.streamed, MAX_STREAM_TEXT_BYTES).to_owned();
         self.update_activity(workspace, |activity| {
-            activity.model_spans = content.model_trace.live_spans();
+            if !reply.is_empty() {
+                activity.phase = "responding".into();
+            }
+            activity.reply_text = reply;
+            activity.model_spans = spans;
         });
     }
 
@@ -785,6 +803,7 @@ impl ProjectAgentRunner {
             context_note,
         } = launched;
         let gateway_model = launch.model().map(str::to_owned);
+        content.gateway = gateway_model.is_some();
         let turn = launch.run(async {
             if let Some(previous) = previous.as_ref()
                 && transcript.receipt(previous).map_err(ProjectError::code)?.is_some() {
@@ -1052,7 +1071,9 @@ impl ProjectAgentRunner {
                     }
                     self.update_activity(workspace, |a| {
                         a.runtime_context_usage = serde_json::from_value(parsed.clone()).ok();
-                        a.usage = content.turn_amounts.clone();
+                        if !content.gateway {
+                            a.usage = content.turn_amounts.clone();
+                        }
                     });
                     content.context_usage = Some(parsed);
                 }
@@ -1158,6 +1179,7 @@ impl ProjectAgentRunner {
         let turn = &frozen.turn_id;
         let turn_kind = if prepared.is_wake { "wake" } else { "user" };
         let at = now_iso();
+        content.reported_usage = Some(super::reply_usage::external(frozen, content, &at));
         let allow_quiet = prepared.input.surface == "autonomous_wake";
         let reply = if content.reply.trim().is_empty() {
             &content.streamed

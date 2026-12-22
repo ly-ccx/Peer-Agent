@@ -504,7 +504,7 @@ pub fn tool_approval_card(
                 .when(!is_ob, |row| {
                     row.child(secondary_button(
                         theme,
-                        strings.approve_session,
+                        strings.approve_always,
                         None,
                         move || {
                             cb_session(id2.clone(), false, "allow_always".to_owned());
@@ -711,10 +711,26 @@ pub fn failure_card(
         }
         .into();
     }
+    let code = fail.cause_code.to_ascii_uppercase();
+    let tr = |cn: &str, en: &str| if zh { cn.to_owned() } else { en.to_owned() };
+    let unsupported = code.contains("ATTACHMENT_UNSUPPORTED");
+    if unsupported {
+        fail.retryable = false;
+    }
+    if let Some(text) = crate::state::delivery::translated(&code, zh) {
+        fail.friendly_message = text.into();
+    } else if fail.friendly_message.trim().is_empty() {
+        fail.friendly_message = tr(
+            "本次请求未完成，未收到具体原因。请核对引擎和输入内容。",
+            "This request did not complete. Check the engine and input.",
+        );
+    } else if fail.friendly_message.contains('_') {
+        fail.friendly_message = crate::state::delivery::human(&fail.friendly_message, zh);
+    }
     let diag_open = signal(false);
     let tid = fail.turn_id.clone();
     let recover = anchor
-        .filter(|_| !fail.retryable && fail.cause_code != "config_lock_busy")
+        .filter(|_| !fail.retryable)
         .zip(use_context::<super::recovery::Restore>());
     let settings = use_context::<super::recovery::EngineSettings>();
 
@@ -771,7 +787,9 @@ pub fn failure_card(
                     let mut row = view().flex_row().flex_wrap().gap(px(8.)).child(
                         primary_button(
                             theme,
-                            if zh {
+                            if zh && unsupported {
+                                "移除不支持附件并填回草稿"
+                            } else if zh {
                                 "填回输入框重发"
                             } else {
                                 "Restore draft"
@@ -890,7 +908,7 @@ pub fn needs_you_bottom_bar(
         .px(px(12.0))
         .py(px(7.0))
         .rounded(px(RADIUS_CONTROL))
-        .bg(p.state_warn_soft)
+        .bg(p.paper_raised.blend(p.state_warn_soft))
         .map(|card| crate::ui::surface_effects::floating(card, theme.get()))
         .flex_row()
         .items_center()

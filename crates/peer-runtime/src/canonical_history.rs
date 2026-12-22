@@ -269,7 +269,11 @@ fn folded(values: &[Value]) -> Vec<Value> {
     }
     out
 }
-fn user(m: &Value, workspace_images: bool) -> Result<Option<Value>, &'static str> {
+fn user(
+    m: &Value,
+    workspace_images: bool,
+    resolve_file: Option<&WorkspaceFileResolver>,
+) -> Result<Option<Value>, &'static str> {
     // Interactive material requires its governed transport adapter, never silent
     // omission or reinterpretation as project/system instructions.
     let mut blocks = Vec::<String>::new();
@@ -314,7 +318,7 @@ fn user(m: &Value, workspace_images: bool) -> Result<Option<Value>, &'static str
             return Err("history_resource_feedback_unsupported");
         }
         let kind = text(&a["kind"]);
-        if ["text", "unsupported"].contains(&kind) {
+        if ["text", "unsupported", "file"].contains(&kind) {
             let name = if text(&a["name"]).is_empty() {
                 "attachment"
             } else {
@@ -339,6 +343,17 @@ fn user(m: &Value, workspace_images: bool) -> Result<Option<Value>, &'static str
             };
             let tail = if kind == "text" {
                 format!("Content:\n```\n{}\n```", a["text"].as_str().unwrap_or(""))
+            } else if kind == "file" {
+                let resolved_path = resolve_file.and_then(|resolve| resolve(a)).or_else(|| {
+                    let p = text(&a["localPath"]);
+                    (!p.is_empty()).then(|| p.to_owned())
+                });
+                match resolved_path {
+                    Some(path) => format!(
+                        "Local path: {path}\nNote: This file is stored locally at the path above. Use your local tools/scripts to inspect or process it."
+                    ),
+                    None => "Local file is unavailable on disk.".into(),
+                }
             } else {
                 "Content is not included because this file type is not supported yet.".into()
             };
@@ -458,15 +473,27 @@ fn assistant(m: &Value, out: &mut Vec<Value>) -> Result<(), &'static str> {
     Ok(())
 }
 pub fn project_history(values: &[Value]) -> Result<Value, &'static str> {
-    project_history_with_workspace_images(values, None)
+    project_history_with_workspace_materials(values, None, None)
 }
 
 pub(crate) type WorkspaceImageResolver =
     std::sync::Arc<dyn Fn(&Value) -> Option<String> + Send + Sync>;
 
+pub(crate) type WorkspaceFileResolver =
+    std::sync::Arc<dyn Fn(&Value) -> Option<String> + Send + Sync>;
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn project_history_with_workspace_images(
     values: &[Value],
     resolve_image: Option<&WorkspaceImageResolver>,
+) -> Result<Value, &'static str> {
+    project_history_with_workspace_materials(values, resolve_image, None)
+}
+
+pub(crate) fn project_history_with_workspace_materials(
+    values: &[Value],
+    resolve_image: Option<&WorkspaceImageResolver>,
+    resolve_file: Option<&WorkspaceFileResolver>,
 ) -> Result<Value, &'static str> {
     // Bound before cloning/expanding; Runtime never holds the entire transcript.
     peer_protocol::javascript_json_array_string_with_limit(values, 8 * 1024 * 1024)
@@ -507,7 +534,7 @@ pub(crate) fn project_history_with_workspace_images(
         }
         match m["role"].as_str() {
             Some("user") => {
-                if let Some(v) = user(&m, resolve_image.is_some())? {
+                if let Some(v) = user(&m, resolve_image.is_some(), resolve_file)? {
                     messages.push(v)
                 }
             }
@@ -618,5 +645,45 @@ mod tests {
             .unwrap_err(),
             "history_resource_feedback_unsupported"
         );
+    }
+
+    #[test]
+    fn file_attachments_project_with_resolver_and_never_drop_empty_text_user_turn() {
+        let digest = "e".repeat(64);
+        let rows = [json!({
+            "id": "u-file-1",
+            "role": "user",
+            "kind": "user_input",
+            "content": "",
+            "attachments": [{
+                "id": "att-1",
+                "kind": "file",
+                "name": "wzths.mp4",
+                "mimeType": "video/mp4",
+                "size": 11_744_051,
+                "blobDigest": digest,
+            }],
+        })];
+
+        // Without resolver, the message is preserved with an honest unavailable note.
+        let unresolved = project_history(&rows).unwrap();
+        assert_eq!(unresolved["messages"].as_array().unwrap().len(), 1);
+        let unresolved_text = unresolved["messages"][0]["content"].as_str().unwrap();
+        assert!(unresolved_text.contains("Attached file: wzths.mp4"));
+        assert!(unresolved_text.contains("MIME: video/mp4"));
+        assert!(unresolved_text.contains("Local file is unavailable on disk."));
+
+        // With WorkspaceFileResolver, the verified local path and tool guidance are injected.
+        let resolver: WorkspaceFileResolver = std::sync::Arc::new(move |att| {
+            (att["blobDigest"] == digest)
+                .then(|| "/tmp/ws/attachment-files/eee/wzths.mp4".to_owned())
+        });
+        let resolved =
+            project_history_with_workspace_materials(&rows, None, Some(&resolver)).unwrap();
+        let resolved_text = resolved["messages"][0]["content"].as_str().unwrap();
+        assert!(resolved_text.contains("Local path: /tmp/ws/attachment-files/eee/wzths.mp4"));
+        assert!(resolved_text.contains(
+            "Note: This file is stored locally at the path above. Use your local tools/scripts to inspect or process it."
+        ));
     }
 }

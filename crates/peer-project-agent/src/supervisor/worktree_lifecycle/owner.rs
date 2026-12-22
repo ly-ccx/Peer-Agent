@@ -304,7 +304,8 @@ impl SessionSupervisor {
                             .as_str()
                             .ok_or_else(unmanaged)?,
                     );
-                    let common = Path::new(binding["repoCommonDir"].as_str().ok_or_else(unmanaged)?);
+                    let common =
+                        Path::new(binding["repoCommonDir"].as_str().ok_or_else(unmanaged)?);
                     active |= self.other_pending_operation(&plan, common)
                         || !plan["worktreeOperation"].is_null();
                     for source in [&binding["worktreePath"], &row.binding["path"]] {
@@ -394,8 +395,9 @@ impl SessionSupervisor {
                             .map_err(|_| ProjectError::code("RESOURCE_CHECK_FAILED"))?
                             .is_some();
                     }
-                    active |=
-                        row.active || stopping_now(row) || self.has_live_host_execution_key(&row.key);
+                    active |= row.active
+                        || stopping_now(row)
+                        || self.has_live_host_execution_key(&row.key);
                     if let Some(group) = self.process_group_key(&row.key).and_then(|g| g.members())
                     {
                         pids.extend(group.into_iter().map(|(pid, _)| pid));

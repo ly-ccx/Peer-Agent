@@ -221,6 +221,7 @@ async fn desktop_daemon_surfaces() {
     assert_eq!(reduced.meta.unwrap().member_bot_ids, meta.member_bot_ids);
     let sent = rpc
         .send_group_message(&SendGroupChatRequest {
+            attachments: vec![],
             group_chat_id: meta.id.clone(),
             operation_id: "send-team".into(),
             input_id: "input-team".into(),
@@ -230,6 +231,7 @@ async fn desktop_daemon_surfaces() {
                 start: 0,
                 end: 4,
             }],
+            answer_to: None,
             on_busy: "queue".into(),
         })
         .await

@@ -236,6 +236,10 @@ async fn claude_default_direct_approval_isolation_resume_and_stop() {
     fs::write(
         &bin,
         br#"#!/bin/sh
+if [ "$*" = "auth status" ] && [ -d "$CLAUDE_CONFIG_DIR" ]; then
+    echo '{"loggedIn":true}'
+    exit 0
+fi
 if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
     printf '%s\n' '2.1.335 (Claude Code)'
     exit 0

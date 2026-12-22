@@ -47,10 +47,26 @@ pub enum GroupEventKind {
     TurnState,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupImage {
+    pub workspace_id: String,
+    pub message_id: String,
+    pub attachment_id: String,
+}
+
 /// Single event entry rendered in a multi-Bot group conversation stream.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatEventItem {
+    #[serde(default)]
+    pub attachments: Vec<GroupImage>,
+    #[serde(default)]
+    pub turn_state: Option<String>,
+    #[serde(default)]
+    pub question_id: Option<String>,
+    #[serde(default)]
+    pub approval_id: Option<String>,
     #[serde(default)]
     pub group_id: String,
     #[serde(default)]
@@ -137,13 +153,24 @@ pub struct ArchiveGroupChatRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendGroupChatRequest {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<GroupImage>,
     pub group_chat_id: String,
     pub operation_id: String,
     pub input_id: String,
     pub text: String,
     #[serde(default)]
     pub mentions: Vec<GroupMentionSpan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer_to: Option<GroupAnswer>,
     pub on_busy: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupAnswer {
+    pub turn_id: String,
+    pub question_id: String,
 }
 
 /// Request payload for `group.chat.cancel` (high-priority stop).
@@ -220,8 +247,9 @@ pub fn decode_group_window(raw: &Value) -> GroupWindowResponse {
                         .and_then(|v| serde_json::from_value::<GroupEventKind>(v.clone()).ok())
                         .unwrap_or(GroupEventKind::BotMessage);
                     let payload = ev.get("payload").unwrap_or(&Value::Null);
-                    let text = payload
+                    let text = payload["question"]
                         .get("text")
+                        .or_else(|| payload.get("text"))
                         .or_else(|| payload.get("summary"))
                         .and_then(Value::as_str)
                         .unwrap_or_default()
@@ -237,6 +265,13 @@ pub fn decode_group_window(raw: &Value) -> GroupWindowResponse {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     GroupChatEventItem {
+                        attachments: serde_json::from_value(payload["attachments"].clone())
+                            .unwrap_or_default(),
+                        turn_state: payload["state"].as_str().map(str::to_owned),
+                        question_id: payload["question"]["questionId"]
+                            .as_str()
+                            .map(str::to_owned),
+                        approval_id: payload["approvalId"].as_str().map(str::to_owned),
                         group_id,
                         seq,
                         event_id,

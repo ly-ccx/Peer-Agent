@@ -51,6 +51,7 @@ impl AcpTimeout {
 }
 
 pub struct GenericAcpClientDriver {
+    account_key: Option<String>,
     session_budget: Duration,
     timeout: Option<AcpTimeout>,
     cli: ManagedCli,
@@ -109,6 +110,7 @@ pub struct AcpOpened {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct AcpCatalog {
+    pub raw_count: usize,
     pub models: Vec<String>,
     pub efforts: Vec<String>,
     pub default_effort: Option<String>,
@@ -231,7 +233,7 @@ impl AcpPermission {
         request
     }
 
-    /// A single approval prefers `allow_once` and falls back to `allow_always`.
+    /// A single approval requires `allow_once`.
     /// A durable approval prefers `allow_always`. Rejection prefers `reject_once`,
     /// then `reject_always`, and otherwise cancels instead of inventing a deny.
     pub(super) fn outcome_body(&self, allow: bool, cancelled: bool, permanent: bool) -> Value {
@@ -242,9 +244,7 @@ impl AcpPermission {
                 .as_deref()
                 .or(self.allowed_once.as_deref())
         } else if allow {
-            self.allowed_once
-                .as_deref()
-                .or(self.allow_always.as_deref())
+            self.allowed_once.as_deref()
         } else {
             self.denied.as_deref().or(self.reject_always.as_deref())
         };
@@ -366,6 +366,27 @@ fn acp_message(value: &Value) -> String {
 
 pub fn acp_tool_error(update: &Value) -> Option<String> {
     let nested = &update["toolCall"];
+    for output in [
+        &update["rawOutput"],
+        &nested["rawOutput"],
+        &update["rawOutput"]["result"],
+        &nested["rawOutput"]["result"],
+        update,
+        nested,
+    ] {
+        if output["isError"] == true || output["structuredContent"]["ok"] == false {
+            return Some(
+                output["content"][0]["text"]
+                    .as_str()
+                    .or_else(|| output["structuredContent"]["error"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Tool failed")
+                    .chars()
+                    .take(500)
+                    .collect(),
+            );
+        }
+    }
     let failed_update = update["status"]
         .as_str()
         .or_else(|| nested["status"].as_str())
@@ -482,6 +503,7 @@ impl GenericAcpClientDriver {
             .await
             .map_err(|_| "runtime_spawn_failed")?;
         let mut client = Self {
+            account_key: None,
             session_budget: SESSION_BUDGET,
             timeout: None,
             cli,
@@ -590,6 +612,21 @@ impl GenericAcpClientDriver {
             return AcpCatalogProbe::Failed("runtime_invalid_identity");
         };
         self.session = Some(session);
+        let raw_count = model_config(&options).map_or_else(
+            || {
+                options["models"]["availableModels"]
+                    .as_array()
+                    .map_or(0, Vec::len)
+            },
+            |c| {
+                c["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|v| v["options"].as_array().map_or(1, Vec::len))
+                    .sum()
+            },
+        );
         let models = offered_models(&options);
         let mut active = options;
         let switched = preferred_model.and_then(|target| {
@@ -647,6 +684,7 @@ impl GenericAcpClientDriver {
             self.forget_session();
         }
         AcpCatalogProbe::Ready(AcpCatalog {
+            raw_count,
             models,
             efforts,
             default_effort,
@@ -680,13 +718,15 @@ impl GenericAcpClientDriver {
         }
     }
 
-    pub(super) fn has_managed_control(&self) -> bool {
-        self.supports_http_mcp() && super::launch_resources::control_endpoint().is_some()
+    pub fn has_managed_control(&self) -> bool {
+        super::launch_resources::cli_active()
+            || self.supports_http_mcp() && super::launch_resources::control_endpoint().is_some()
     }
 
     fn control_schema_dir(&self) -> Option<&approval::ControlSchemaDirectory> {
         self.antigravity_schema_dir.as_ref().filter(|_| {
             self.session.is_some()
+                && super::launch_resources::control_endpoint().is_some()
                 && self.has_managed_control()
                 && super::launch_resources::acp_control_name() == "peer_control"
         })
@@ -843,7 +883,9 @@ impl GenericAcpClientDriver {
                 if frame["method"].is_string() {
                     self.reject_out_of_turn(&frame).await?;
                 } else if frame["id"] == id {
-                    return result(frame);
+                    return result(frame).inspect_err(|code| {
+                        super::instance::reject_account(self.account_key.as_deref(), code)
+                    });
                 } else {
                     return Err("runtime_invalid_frame");
                 }
@@ -1157,7 +1199,9 @@ impl GenericAcpClientDriver {
                 return Err("runtime_invalid_frame");
             }
             self.prompt_rpc_error_code = frame["error"]["code"].as_i64();
-            let reply = result(frame)?;
+            let reply = result(frame).inspect_err(|code| {
+                super::instance::reject_account(self.account_key.as_deref(), code)
+            })?;
             if !reply["error"].is_null() {
                 return Err("runtime_invalid_frame");
             }
@@ -1660,19 +1704,24 @@ fn merge_usage(out: &mut Value, frame: &Value) {
             }
         }
         let cost = &data["cost"];
-        if let Some(amount) = cost["amount"]
-            .as_f64()
-            .or_else(|| cost.as_f64())
-            .filter(|n| n.is_finite() && *n >= 0.)
-        {
-            out["cost"] = json!(amount);
-            if let Some(unit) = cost["currency"]
-                .as_str()
-                .or_else(|| data["currency"].as_str())
-                .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_uppercase()))
+        let raw = cost.get("amount").unwrap_or(cost);
+        if !cost.is_null() {
+            for key in ["estimatedCost", "currency", "cost", "costSource"] {
+                out.as_object_mut().unwrap().remove(key);
+            }
+            if let Some(amount) = raw
+                .as_number()
+                .and_then(peer_protocol::DecimalAmount::from_number)
+                .or_else(|| raw.as_str().and_then(peer_protocol::DecimalAmount::parse))
+                && let Some(unit) = cost
+                    .get("currency")
+                    .unwrap_or(&data["currency"])
+                    .as_str()
+                    .filter(|s| peer_protocol::model_pricing::valid_currency(s))
             {
-                out["estimatedCost"] = json!(amount.to_string());
+                out["estimatedCost"] = json!(amount);
                 out["currency"] = json!(unit);
+                out["costSource"] = json!("engine_reported");
             }
         }
     }
@@ -1696,7 +1745,7 @@ fn settle_observed(
             },
             request_breakdown: Vec::new(),
         };
-        return transcript.settle_usage(identity, session, None, &usage);
+        return transcript.settle_external(identity, session, None, &usage, fields);
     };
     let a = &mut usage.amounts;
     let Some(io) = a.input_tokens.checked_add(a.output_tokens) else {
@@ -1711,10 +1760,11 @@ fn settle_observed(
     } else if io.checked_add(cached) != Some(a.total_tokens) {
         return Ok(());
     }
-    if a.total_tokens == 0 && usage.provider_request_count == 0 {
+    if a.total_tokens == 0 && usage.provider_request_count == 0 && fields["estimatedCost"].is_null()
+    {
         return Ok(());
     }
-    transcript.settle_usage(identity, session, None, &usage)
+    transcript.settle_external(identity, session, None, &usage, fields)
 }
 
 fn reported_usage(usage: &Value) -> Option<RuntimeTurnUsage> {
@@ -1757,6 +1807,10 @@ fn acp_usage_snapshot_preserves_absence_and_aliases() {
     assert_eq!(d["cacheReadTokens"], 0);
     assert_eq!(d["totalTokens"], 51);
     assert_eq!(d["estimatedCost"], "0.02");
+    merge_usage(&mut d, &json!({"cost":"1.234"}));
+    assert!(d.get("currency").is_none() && d.get("estimatedCost").is_none());
+    merge_usage(&mut d, &json!({"cost":{"amount":"0","currency":"EUR"}}));
+    assert_eq!(d["estimatedCost"], "0");
 }
 
 /// The project host may return a lease to the pool only after a confirmed end.
@@ -1773,9 +1827,7 @@ impl AcpLease {
     pub async fn finish(mut self, reusable: bool) -> Result<(), &'static str> {
         let driver = self.driver();
         let reusable = reusable
-            && super::launch_resources::gateway_launch_id().is_none()
-            && !(driver.supports_http_mcp()
-                && super::launch_resources::control_endpoint().is_some())
+            && super::launch_resources::managed_launch_id().is_none()
             && driver.turn.is_none()
             && driver.session.is_some()
             && driver.pending.is_none()
@@ -1821,7 +1873,7 @@ impl AcpLease {
         let fingerprint = super::instance::launch_fingerprint(
             instance,
             &launch,
-            json!(super::launch_resources::gateway_launch_id()),
+            json!(super::launch_resources::managed_launch_id()),
         )?;
         let key = LaunchKey::new(home, instance, &cwd, fingerprint);
         let ttl = Duration::from_secs(u64::from(settings.idle_release_minutes) * 60);
@@ -1871,6 +1923,7 @@ impl AcpLease {
             })
             .await?;
         let mut client = Self(lease);
+        client.driver().account_key = super::instance::auth_key(instance);
         client.driver().fast_mode = binding.fast_mode.unwrap_or_default();
         Ok(client)
     }

@@ -1003,7 +1003,7 @@ async fn control_mcp_workspace_read_dispatches_valid_line_ranges_only() {
             json!({"path":"data.txt","start_line":value}),
         )
         .await;
-        assert_eq!(result["error"]["message"], "INVALID_ARGUMENTS");
+        assert_validation(&result);
     }
     let reversed = call(
         &client,
@@ -1012,7 +1012,7 @@ async fn control_mcp_workspace_read_dispatches_valid_line_ranges_only() {
         json!({"path":"data.txt","start_line":5,"end_line":3}),
     )
     .await;
-    assert_eq!(reversed["error"]["message"], "INVALID_ARGUMENTS");
+    assert_validation(&reversed);
     assert_eq!(host.calls.lock().unwrap().len(), 3);
 }
 
@@ -1129,10 +1129,12 @@ async fn control_mcp_accepts_client_metadata_and_reinitialization() {
             "INVALID_ARGUMENTS",
         ),
     ] {
-        assert_eq!(
-            exchange(&client, &http, "tools/call", params).await["error"]["message"],
-            "INVALID_ARGUMENTS"
-        );
+        let reply = exchange(&client, &http, "tools/call", params).await;
+        if diagnostic == "INVALID_ARGUMENTS" {
+            assert_validation(&reply);
+        } else {
+            assert_eq!(reply["error"]["message"], "INVALID_ARGUMENTS");
+        }
         assert_eq!(
             host.audit.lock().unwrap().last().unwrap()["code"],
             diagnostic
@@ -1155,10 +1157,7 @@ async fn control_mcp_accepts_client_metadata_and_reinitialization() {
         for value in [json!(-1), json!(1.5), json!("0"), Value::Null] {
             let mut args = json!({"matter_id":"#5","include_report":true,"include_spec":true});
             args[name] = value;
-            assert_eq!(
-                call(&client, &http, "matter_read", args).await["error"]["message"],
-                "INVALID_ARGUMENTS"
-            );
+            assert_validation(&call(&client, &http, "matter_read", args).await);
         }
     }
     assert_eq!(host.calls.lock().unwrap().len(), 4);
@@ -1244,7 +1243,6 @@ async fn mcp_real_http_prunes_and_rejects_scope_and_authority_injection() {
             "memory_read",
             "memory_propose",
             "matter_update",
-            "browser_use",
             "routine_manage"
         ]
     );
@@ -1330,7 +1328,7 @@ async fn mcp_real_http_prunes_and_rejects_scope_and_authority_injection() {
         (
             "browser_use",
             json!({"operation":"navigate","arguments":{"nested":{"userApproved":true}}}),
-            "INVALID_ARGUMENTS",
+            "TOOL_NOT_ALLOWED",
         ),
         (
             "routine_manage",
@@ -1340,7 +1338,7 @@ async fn mcp_real_http_prunes_and_rejects_scope_and_authority_injection() {
         (
             "browser_use",
             json!({"operation":"write_soul"}),
-            "INVALID_ARGUMENTS",
+            "TOOL_NOT_ALLOWED",
         ),
         (
             "routine_manage",
@@ -1350,7 +1348,7 @@ async fn mcp_real_http_prunes_and_rejects_scope_and_authority_injection() {
         (
             "browser_use",
             json!({"operation":"navigate","arguments":{"url":"https://example.invalid/"}}),
-            "APPROVAL_REQUIRED",
+            "TOOL_NOT_ALLOWED",
         ),
         (
             "routine_manage",
@@ -1359,15 +1357,21 @@ async fn mcp_real_http_prunes_and_rejects_scope_and_authority_injection() {
         ),
         ("inter_bot_mail", json!({}), "TOOL_NOT_ALLOWED"),
     ] {
-        assert_eq!(
-            call(&client, &http, name, args).await["error"]["message"],
-            code,
-            "{name}"
-        );
+        let reply = call(&client, &http, name, args).await;
+        if code == "INVALID_ARGUMENTS" {
+            assert_validation(&reply);
+        } else {
+            assert_eq!(reply["error"]["message"], code, "{name}");
+        }
     }
 
     let calls = host.calls.lock().unwrap();
-    assert_eq!(calls.len(), 6);
+    assert_eq!(calls.len(), 5);
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, ControlCall::BrowserUse { .. }))
+    );
     assert!(
         matches!(&calls[1], ControlCall::MemoryProposal { scope, source, .. }
         if scope.as_str() == "project:workspace" && source == &ExternalMemorySource::UntrustedExternalAgent { instance_id:"engine".into(), run_id:"run".into() })
@@ -1514,3 +1518,14 @@ async fn mcp_stdio_uses_same_scope_and_disallows_ineligible_mounts() {
 
 #[path = "../../peer-store/tests/support/pending.rs"]
 mod pending;
+
+fn assert_validation(reply: &serde_json::Value) {
+    assert!(reply.get("error").is_none(), "{reply}");
+    let result = &reply["result"];
+    assert_eq!(result["isError"], true);
+    let detail = &result["structuredContent"];
+    assert_eq!(detail["error"], "INVALID_INPUT");
+    assert_eq!(detail["effect"], "not_dispatched");
+    assert!(detail.get("evidenceRef").is_none());
+    assert!(result["content"][0]["text"].as_str().unwrap().len() <= 500);
+}

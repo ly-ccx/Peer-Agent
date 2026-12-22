@@ -280,6 +280,7 @@ mod tests {
     #[tokio::test]
     async fn reports_survive_settlement_write_failure_and_reconcile_without_a_second_reply() {
         let home = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(workspace.path().join("readme.md"), "fixture").unwrap();
         let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();

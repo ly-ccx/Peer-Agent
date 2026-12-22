@@ -4,6 +4,7 @@ mod cache;
 mod classic;
 mod official;
 mod runtime_quotas;
+pub use runtime_quotas::invalidate_runtime_quotas;
 pub(crate) mod transport;
 pub(crate) mod vendor;
 use crate::CancellationToken;

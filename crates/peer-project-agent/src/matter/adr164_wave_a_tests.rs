@@ -102,7 +102,10 @@ print(json.dumps({
     let opencode_script = acp_base.replace("fixture v2.4.5", "opencode 2.4.5");
     let acp_script = acp_base
         .replace("fixture v2.4.5", "antigravity 1.5.2")
-        .replace("assert \"OPENCODE_CONFIG_CONTENT\" in os.environ", "");
+        .replace(
+            "assert \"OPENCODE_CONFIG_CONTENT\" in os.environ",
+            "assert \"OPENCODE_CONFIG_CONTENT\" not in os.environ",
+        );
 
     let specs = [
         (

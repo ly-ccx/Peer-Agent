@@ -1100,9 +1100,7 @@ pub fn decode_runtime_catalog_with_llm(
         if let Some(i) = target {
             let target = &mut engines[i];
             target.diagnostic = probe["diagnostic"].as_str().map(str::to_owned);
-            target.admitted = probe["admitted"]
-                .as_bool()
-                .unwrap_or(!probe_models.is_empty());
+            target.admitted = selectable_probe(probe);
             if !probe_models.is_empty() {
                 target.models = probe_models;
             }
@@ -1135,9 +1133,7 @@ pub fn decode_runtime_catalog_with_llm(
                 ),
                 instance_id: clean_inst,
                 acp_product_id,
-                admitted: probe["admitted"]
-                    .as_bool()
-                    .unwrap_or(!probe_models.is_empty()),
+                admitted: selectable_probe(probe),
                 models: probe_models,
                 supported_efforts: probe_efforts,
             });
@@ -1270,4 +1266,28 @@ pub fn decode_input_prediction(
         text: text.to_owned(),
         draft_version,
     })
+}
+
+pub(super) fn selectable_probe(probe: &serde_json::Value) -> bool {
+    probe["admitted"] == true
+        && probe["protocolState"] == "passed"
+        && probe["installState"] == "installed"
+        && ((probe["state"] == "connected"
+            && probe["kind"] == "acp"
+            && probe["configured"] == true
+            && probe["authState"] == "unknown")
+            || (probe["state"] == "ready"
+                && matches!(
+                    probe["authState"].as_str(),
+                    Some("authenticated" | "not_applicable" | "anonymous_allowed")
+                )))
+}
+#[test]
+fn admission_does_not_prove_authentication() {
+    let mut probe = serde_json::json!({"admitted":true,"state":"ready","installState":"installed","protocolState":"passed","authState":"authenticated"});
+    assert!(selectable_probe(&probe));
+    for state in ["unknown", "auth_required"] {
+        probe["authState"] = state.into();
+        assert!(!selectable_probe(&probe));
+    }
 }

@@ -231,6 +231,12 @@ impl ConversationAccess {
     pub(super) fn follows_bot(&self) -> bool {
         self.0.lock().is_ok_and(|state| state.bot.is_some())
     }
+    pub(super) fn bot_workspace_id(&self) -> Option<String> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|state| state.bot.as_ref().map(|bot| bot.workspace_id.clone()))
+    }
 }
 pub struct ConversationOptions<'a> {
     pub workspace: &'a Path,
@@ -442,6 +448,7 @@ pub struct CapabilityOverrides {
 struct DelegatedMaterials {
     opening_attachments: Vec<Value>,
     resolve_image: crate::canonical_history::WorkspaceImageResolver,
+    resolve_file: Option<crate::canonical_history::WorkspaceFileResolver>,
 }
 
 type MemorySendGuard = Arc<dyn Fn() -> Result<Box<dyn Send>, ModelError> + Send + Sync>;
@@ -671,10 +678,34 @@ impl NativeConversationRuntime {
         opening_attachments: Vec<Value>,
         resolve_image: impl Fn(&Value) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
+        let resolve_file = self
+            .delegated_materials
+            .as_ref()
+            .and_then(|materials| materials.resolve_file.clone());
         self.delegated_materials = Some(DelegatedMaterials {
             opening_attachments,
             resolve_image: Arc::new(resolve_image),
+            resolve_file,
         });
+        self
+    }
+
+    /// Resolve staged `kind == "file"` attachments into verified workspace-local
+    /// paths inside `<data_home>/project-runtime/<workspace_id>/attachment-files`.
+    pub fn with_delegated_file_resolver(
+        mut self,
+        resolve_file: impl Fn(&Value) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        let resolver: crate::canonical_history::WorkspaceFileResolver = Arc::new(resolve_file);
+        if let Some(materials) = &mut self.delegated_materials {
+            materials.resolve_file = Some(resolver);
+        } else {
+            self.delegated_materials = Some(DelegatedMaterials {
+                opening_attachments: Vec::new(),
+                resolve_image: Arc::new(|_| None),
+                resolve_file: Some(resolver),
+            });
+        }
         self
     }
 
@@ -946,6 +977,7 @@ impl NativeConversationRuntime {
             delegated_action_gate: None,
             delegated_input_seq: 0,
             workspace_image_resolver: None,
+            workspace_file_resolver: None,
             worker: None,
             explorer_requests: BTreeSet::new(),
             runner: None,
@@ -1410,8 +1442,16 @@ impl NativeConversationRuntime {
         if self.access.follows_bot() {
             providers.add_managed_browser();
         }
+        let att_root = self
+            .access
+            .bot_workspace_id()
+            .and_then(|ws| crate::providers::canonical_attachment_files_root(&self.home, &ws));
         if let Some(scope) = scope {
-            providers.confine_writes(scope.clone());
+            let mut confined = scope.clone();
+            if let Some(root) = att_root.as_deref().filter(|root| root.is_dir()) {
+                let _ = confined.allow_read_root(root);
+            }
+            providers.confine_writes(confined);
         }
         providers.add_ordinary_tools(options.mode, interactive_user_input);
         if matches!(options.mode, RuntimeMode::Chat | RuntimeMode::Goal)
@@ -1440,6 +1480,9 @@ impl NativeConversationRuntime {
                 .and_then(|id| crate::providers::canonical_matter_root(&self.home, id))
         {
             providers.mount_matter_reads(root);
+        }
+        if let Some(root) = att_root {
+            providers.mount_attachment_reads(root);
         }
         let mut delegated_allowlist = None;
         if delegated {
@@ -1611,6 +1654,8 @@ impl NativeConversationRuntime {
             delegated_input_seq,
             workspace_image_resolver: delegated_materials
                 .map(|materials| Arc::clone(&materials.resolve_image)),
+            workspace_file_resolver: delegated_materials
+                .and_then(|materials| materials.resolve_file.clone()),
             worker: None,
             explorer_requests: BTreeSet::new(),
             runner: None,
@@ -2106,6 +2151,7 @@ impl NativeConversationRuntime {
             delegated_action_gate: None,
             delegated_input_seq: 0,
             workspace_image_resolver: None,
+            workspace_file_resolver: None,
             worker: None,
             explorer_requests: BTreeSet::new(),
             runner: None,
@@ -2431,6 +2477,7 @@ impl NativeConversationRuntime {
             delegated_action_gate: None,
             delegated_input_seq: 0,
             workspace_image_resolver: None,
+            workspace_file_resolver: None,
             worker: None,
             explorer_requests: BTreeSet::new(),
             runner: None,
@@ -2685,6 +2732,7 @@ struct Host<'a> {
     delegated_action_gate: Option<DelegatedActionGate>,
     delegated_input_seq: u64,
     workspace_image_resolver: Option<crate::canonical_history::WorkspaceImageResolver>,
+    workspace_file_resolver: Option<crate::canonical_history::WorkspaceFileResolver>,
     worker: Option<readonly_worker::Worker>,
     explorer_requests: BTreeSet<String>,
     runner: Option<runner::Runner>,
@@ -3166,6 +3214,9 @@ impl CognitionHost for Host<'_> {
     }
     fn workspace_image_resolver(&self) -> Option<crate::canonical_history::WorkspaceImageResolver> {
         self.workspace_image_resolver.clone()
+    }
+    fn workspace_file_resolver(&self) -> Option<crate::canonical_history::WorkspaceFileResolver> {
+        self.workspace_file_resolver.clone()
     }
     fn tool_image(&self, projected: &Value) -> Option<Value> {
         let slot = self.providers.image.lock().ok()?;

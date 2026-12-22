@@ -1345,6 +1345,7 @@ async fn project_bot_diagnostics_history_drafts_and_evidence_roundtrip() {
     let home = temp.path().join("home");
     let repo_dir = temp.path().join("repo-ops");
     fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("llm-providers.json"),r#"{"version":2,"channels":[{"id":"openai","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],"models":[{"id":"mock-entry","model":"mock-e2e-model","groupId":"openai","enabled":true,"apiKeyConfigured":true}]}"#).unwrap();
     fs::create_dir_all(&repo_dir).unwrap();
 
     let registry = ProjectRegistry::new(&home);

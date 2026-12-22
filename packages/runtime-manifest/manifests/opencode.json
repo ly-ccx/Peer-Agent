@@ -62,6 +62,17 @@
       "OPENCODE_CONFIG_CONTENT": "{\"policies\":[{\"action\":\"tool.use\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"tool.use\",\"resource\":\"edit:*\",\"effect\":\"allow\"},{\"action\":\"experimental.tool.auto\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"experimental.permission.save\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"plugin.use\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"mcp.use\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"skill.use\",\"resource\":\"*\",\"effect\":\"deny\"}]}"
     }
   },
+  "authActions": {
+    "loginCommand": [
+      "opencode",
+      "auth",
+      "login"
+    ],
+    "statusCommand": [],
+    "configDirEnv": "OPENCODE_CONFIG_DIR",
+    "officialDocsUrl": "https://opencode.ai/docs/providers/",
+    "interactiveHint": null
+  },
   "authModes": [
     {
       "id": "byos",
@@ -94,6 +105,7 @@
     "modelCatalog": true,
     "usageAccounting": true,
     "mcpInjection": true,
+    "managedCliControl": true,
     "nativeBrowser": false
   },
   "settingsSchema": [

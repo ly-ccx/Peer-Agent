@@ -1,7 +1,7 @@
 //! Only public tool previews enter this view. Keep arguments out of summary rows.
 use super::*;
 use crate::rpc::conversation::trace_timing::TraceTiming;
-use crate::ui::{controls::recessed_input, theme::segment_active_shadow};
+use crate::ui::controls::recessed_input;
 use serde_json::Value;
 use std::collections::BTreeSet;
 mod titles;
@@ -10,6 +10,7 @@ use titles::{preview, verb};
 
 #[derive(Clone, PartialEq)]
 pub(super) struct PanelData {
+    pub tone: StatusTone,
     pub timing: TraceTiming,
     pub steps: Vec<QuietStepItem>,
     pub running: bool,
@@ -367,22 +368,15 @@ fn readonly(s: &QuietStepItem) -> bool {
     s.status == QuietStepStatus::Done && matches!(verb(s).as_str(), "read" | "grep" | "glob")
 }
 fn sheet(theme: Signal<FrostTheme>) -> View {
-    view()
+    crate::ui::surface_effects::sheet(theme)
         .flex_col()
         .w_full()
         .min_w_0()
         .gap(px(8.))
         .rounded(px(16.))
-        .bg(move || theme.get().palette().paper_raised)
-        .border_1()
-        .border_color(move || theme.get().palette().hairline)
-        .style_with(move |s| {
-            if theme.get().is_dark() {
-                s
-            } else {
-                s.shadow(segment_active_shadow(theme.get()))
-            }
-        })
+}
+pub(super) fn show_steps(steps: &[QuietStepItem]) -> bool {
+    !steps.is_empty()
 }
 pub(super) fn body(
     theme: Signal<FrostTheme>,
@@ -419,7 +413,23 @@ pub(super) fn body(
             selected.set(Some(i));
         }
     };
+    let now = || chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let time = signal(now());
+    let live = computed(move || data.with(|d| d.as_ref().is_some_and(|d| d.running)));
+    effect(move || {
+        if live.get() {
+            let timer = set_interval(std::time::Duration::from_secs(1), move || time.set(now()));
+            cleanup(move || timer.cancel());
+        }
+    });
     let header = sheet(theme)
+        .style_with(move |s| {
+            if data.with(Option::is_some) {
+                s
+            } else {
+                s.hidden()
+            }
+        })
         .test_id("trace-overview")
         .px(px(14.))
         .py(px(12.))
@@ -432,14 +442,7 @@ pub(super) fn body(
                 .child(dynamic(move || {
                     let Some(d) = data.get() else { return view() };
                     let p = theme.get().palette();
-                    let tone = rail_tone(
-                        &d.steps,
-                        if d.running {
-                            StatusTone::Running
-                        } else {
-                            StatusTone::Success
-                        },
-                    );
+                    let tone = d.tone;
                     let state = match tone {
                         StatusTone::Error | StatusTone::Warning => tr("有异常", "Issues"),
                         StatusTone::Running => tr("运行中", "Running"),
@@ -490,7 +493,7 @@ pub(super) fn body(
         .child(dynamic(move || {
             let Some(d) = data.get() else { return view() };
             let mut desc = summary(strings, &d.steps);
-            if let Some(t) = d.elapsed {
+            if let Some(t) = waterfall::elapsed(&d, time.get()).or(d.elapsed) {
                 desc.push_str(&format!(" · {t}"))
             }
             if let Some(t) = d.context {
@@ -526,11 +529,18 @@ pub(super) fn body(
                         .text_size(px(12.))
                         .text_color(move || theme.get().palette().graphite_soft),
                 )
-                .child(waterfall::waterfall(theme, zh, data, select))
+                .child(waterfall::waterfall(theme, zh, data, time, select))
                 .child(chips)
         }));
     let tools = computed(move || data.with(|d| d.as_ref().is_some_and(|d| d.steps.len() >= 4)));
     let rows = sheet(theme)
+        .style_with(move |s| {
+            if data.with(|d| d.as_ref().is_some_and(|d| show_steps(&d.steps))) {
+                s
+            } else {
+                s.hidden()
+            }
+        })
         .p(px(10.))
         .child(when(
             move || tools.get(),
@@ -638,7 +648,7 @@ pub(super) fn body(
                 .w_full()
                 .flex_col()
                 .gap(px(10.))
-                .p(px(4.))
+                .pb(px(4.))
                 .child(header)
                 .child(rows),
         ),
@@ -783,7 +793,7 @@ mod waterfall {
             } else {
                 0
             };
-            let mut cursor = 0;
+            let mut cursor = 0u64;
             let mut bars = Vec::new();
             for (index, s) in items.into_iter().enumerate() {
                 let at = s
@@ -797,7 +807,7 @@ mod waterfall {
                 }
                 let start = at.unwrap_or_else(|| {
                     estimated = true;
-                    cursor + gap
+                    cursor.saturating_add(gap)
                 });
                 let finish = end.filter(|&e| e >= start).unwrap_or_else(|| {
                     let base = start.saturating_add(s.duration.unwrap_or(0));
@@ -911,9 +921,13 @@ mod waterfall {
             } else {
                 "trace-tool-track"
             });
-        let sum = bars
-            .iter()
-            .fold(0u64, |sum, b| sum.saturating_add(b.end - b.start));
+        // Concurrent calls occupy one interval on the wall clock.
+        let mut until = 0;
+        let mut sum = 0;
+        for b in bars {
+            sum += b.end.saturating_sub(b.start.max(until));
+            until = until.max(b.end);
+        }
         // Percentages resolve against this track's actual width, including in the wide canvas.
         // Overlapping short segments share a lane. Paint failures last for hit testing too.
         let is_error = |b: &&Bar| {
@@ -1007,22 +1021,16 @@ mod waterfall {
             )
             .child(track)
     }
+    pub(super) fn elapsed(d: &PanelData, now: u64) -> Option<String> {
+        chart(&d.timing, &d.steps, d.running, now).map(|c| axis_label(c.total))
+    }
     pub(super) fn waterfall(
         theme: Signal<FrostTheme>,
         zh: bool,
         data: Memo<Option<PanelData>>,
+        time: Signal<u64>,
         select: impl Fn(usize) + Copy + 'static,
     ) -> View {
-        let now = || chrono::Utc::now().timestamp_millis().max(0) as u64;
-        let time = signal(now());
-        let live = computed(move || data.with(|d| d.as_ref().is_some_and(|d| d.running)));
-        effect(move || {
-            if live.get() {
-                let timer =
-                    set_interval(std::time::Duration::from_secs(1), move || time.set(now()));
-                cleanup(move || timer.cancel());
-            }
-        });
         view().w_full().child(dynamic(move || {
             let Some(d) = data.get() else { return view() };
             let Some(c) = chart(&d.timing, &d.steps, d.running, time.get()) else {
@@ -1094,6 +1102,14 @@ mod waterfall {
             assert_eq!(c.tools[0].range(c.total), (0.2, 0.8));
             assert_eq!(c.model[0].end, 150);
             assert!(!c.waiting);
+            let mut clock = act.timing.clone();
+            clock.total = Some(57600);
+            let live = chart(&clock, &act.steps, true, 590300).unwrap();
+            assert_eq!(live.total, 589300);
+            assert_eq!(live.tools[0].end, live.total);
+            clock.tools.get_mut("a").unwrap().duration = Some(575400);
+            let done = chart(&clock, &act.steps, false, 999999).unwrap();
+            assert_eq!(done.total, 575600);
             let mut only = steps;
             for step in &mut only {
                 step.duration_ms = Some(25)

@@ -2248,6 +2248,7 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
         spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await
     };
     let binary = binaries.path().join("fixture-matter-acp");
+    peer_runtime::harness::pin_control_test_harness();
     fs::write(&binary, include_bytes!("../fixtures/matter-handoff-acp.py")).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let opencode_config = home.path().join("fixture-matter-acp-config");

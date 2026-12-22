@@ -792,6 +792,7 @@ impl crate::NativeProjectHost {
                     if matches!(
                         code.as_str(),
                         "invalid_workspace"
+                            | "runtime_login_before_launch"
                             | "runtime_scope_mismatch"
                             | "BOT_NOT_BOUND"
                             | "ADMISSION_DENIED"

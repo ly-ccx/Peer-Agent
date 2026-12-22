@@ -81,7 +81,12 @@ async fn pair(
     let (awaiting, proof) = confirmation.prove(&hardware, Some(&fingerprint)).unwrap();
     wire.send(proof).await.unwrap();
     let status = local(client, "remoteAccess.status", json!({})).await;
-    let confirmation = &status["pendingConfirmations"][0];
+    let pending = local(client, "remoteAccess.pendingConfirmations", json!({})).await;
+    assert_eq!(
+        pending["pendingConfirmations"],
+        status["pendingConfirmations"]
+    );
+    let confirmation = &pending["pendingConfirmations"][0];
     assert_eq!(confirmation["fingerprint"], fingerprint);
     let confirmed = local(
         client,
@@ -92,6 +97,8 @@ async fn pair(
     )
     .await;
     assert_eq!(confirmed["ok"], true);
+    let pending = local(client, "remoteAccess.pendingConfirmations", json!({})).await;
+    assert_eq!(pending, json!({"pendingConfirmations":[]}));
     let (grant, channel) = awaiting.finish(&wire.receive().await.unwrap()).unwrap();
     (grant, channel, wire)
 }

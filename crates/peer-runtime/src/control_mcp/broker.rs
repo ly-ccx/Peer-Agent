@@ -519,9 +519,28 @@ impl Request {
                         "error": code,
                         "evidenceRef": result.evidence_ref,
                     });
-                    if matches!(self.call, ControlCall::MatterDispatch { .. }) {
+                    failure["effect"] = json!(match result.result["evidence"]["dispatchOutcome"]
+                        .as_str()
+                    {
+                        Some("not_dispatched") => "not_dispatched",
+                        Some("unknown") => "outcome_unknown",
+                        _ => "failed",
+                    });
+                    if matches!(self.call, ControlCall::MatterDispatch { .. })
+                        && matches!(
+                            code,
+                            "TARGET_REPO_REQUIRED"
+                                | "WORKTREE_REQUIRES_GIT_REPO"
+                                | "INVALID_TARGET_REPO"
+                                | "WORKTREE_ADMISSION_REJECTED"
+                                | "WORKSPACE_WRITE_LOCKED"
+                        )
+                    {
                         let output = &result.result["output"];
-                        for field in ["message", "reasonCode", "candidateRepos"] {
+                        failure["message"] = json!(
+                            "Check the authorized repository and workspace isolation before retrying."
+                        );
+                        for field in ["field", "reasonCode", "candidateRepos", "effect"] {
                             if let Some(value) = output.get(field) {
                                 failure[field] = value.clone();
                             }

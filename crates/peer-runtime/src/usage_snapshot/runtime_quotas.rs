@@ -12,12 +12,18 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Command};
 use zeroize::Zeroizing;
 
-static CACHE: LazyLock<Cache<(), Vec<Value>>> = LazyLock::new(Cache::new);
+use std::sync::atomic::{AtomicU64, Ordering};
+static ACCOUNT_EPOCH: AtomicU64 = AtomicU64::new(0);
+pub fn invalidate_runtime_quotas() {
+    ACCOUNT_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+static CACHE: LazyLock<Cache<u64, Vec<Value>>> = LazyLock::new(Cache::new);
 
 pub(super) async fn collect(force: bool, cancel: &CancellationToken) -> (Vec<Value>, bool) {
+    let epoch = ACCOUNT_EPOCH.load(Ordering::Acquire);
     let cancel = cancel.clone();
     let Ok((cards, refreshing)) = CACHE
-        .read((), force, true, None, move |previous| async move {
+        .read(epoch, force, true, None, move |previous| async move {
             let cards = retain_stale(previous.as_deref(), gather(&cancel).await);
             (cards, Duration::from_secs(45))
         })
@@ -25,6 +31,9 @@ pub(super) async fn collect(force: bool, cancel: &CancellationToken) -> (Vec<Val
     else {
         return (Vec::new(), false);
     };
+    if ACCOUNT_EPOCH.load(Ordering::Acquire) != epoch {
+        return (Vec::new(), false);
+    }
     ((*cards).clone(), refreshing)
 }
 

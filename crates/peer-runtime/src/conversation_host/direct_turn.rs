@@ -288,10 +288,16 @@ impl NativeConversationRuntime {
         if self.access.follows_bot() {
             providers.add_managed_browser();
         }
+        let att_root =
+            crate::providers::canonical_attachment_files_root(&self.home, options.workspace_id);
         if external_worker.is_some()
             && let Some(scope) = &self.delegated_write_scope
         {
-            providers.confine_writes(scope.clone());
+            let mut confined = scope.clone();
+            if let Some(root) = att_root.as_deref().filter(|root| root.is_dir()) {
+                let _ = confined.allow_read_root(root);
+            }
+            providers.confine_writes(confined);
         }
         if let Some(root) = self
             .delegated_contract
@@ -303,6 +309,9 @@ impl NativeConversationRuntime {
         }
         for provider in extra_providers {
             providers.register(provider);
+        }
+        if let Some(root) = att_root {
+            providers.mount_attachment_reads(root);
         }
         let interactive_user_input =
             matches!(meta["role"].as_str(), Some("group_speaker" | "routine_run"))
@@ -481,6 +490,7 @@ impl NativeConversationRuntime {
                 delegated_inputs: None,
                 delegated_input_seq: 0,
                 workspace_image_resolver: None,
+                workspace_file_resolver: None,
                 worker: None,
                 explorer_requests: BTreeSet::new(),
                 runner: None,

@@ -114,6 +114,8 @@ test('macOS stages only the bundle icon and restricts exports on final binaries'
   const resources = path.join(dir, 'Peer Agent.app/Contents/Resources');
   assert.ok(existsSync(path.join(resources, 'icon.icns')));
   assert.ok(!existsSync(path.join(resources, 'app-icons')));
+  assert.ok(existsSync(path.join(resources, 'bin', 'peer-native')));
+  assert.ok(!existsSync(path.join(resources, 'bin', 'peer')), 'The attempt alias must stay outside the signed bundle');
   assert.deepEqual(builds.map(args => args[args.indexOf('--bin') + 1]),
     ['peer-desktop-nsh', 'peer-native', 'peer-credential-helper']);
   for (const args of builds) {
@@ -170,6 +172,11 @@ test('Windows transition NSIS template & cross-platform packaging cover /S, --up
     const nsi = readFileSync(receipt.renderedNsiPath, 'utf8');
     assert.match(nsi, /!define APP_VERSION "0\.2\.0-rc\.1"/);
     assert.match(nsi, /--updated/);
+    assert.doesNotMatch(nsi, /taskkill/i);
+    assert.match(nsi, /CloseMainWindow/);
+    assert.match(nsi, /IfErrors rollback/);
+    assert.match(nsi, /WriteUninstaller .*unins000\.exe/);
+    assert.match(nsi, /"UninstallString".*unins000\.exe/);
     assert.match(nsi, /IfSilent/);
     assert.match(nsi, /\$LOCALAPPDATA\\Programs\\\$\{APP_NAME\}/);
     assert.match(nsi, /resources\\app\.asar/);
@@ -234,7 +241,7 @@ test('Linux AppDir, .desktop, DEBIAN/control GTK4 dependencies, and tar.gz packa
     assert.equal(control, renderLinuxDebControl({ version: '0.2.0-rc.1', arch: 'x64' }));
     assert.equal(toDebianVersion('0.2.0-rc.1'), '0.2.0~rc.1');
     assert.match(control, /^Version: 0\.2\.0~rc\.1$/m);
-    assert.match(control, /libgtk-4-1 \(>= 4\.14\)/);
+    assert.match(control, /libgtk-4-1 \(>= 4\.14\),/);
     assert.match(control, /libpango-1\.0-0/);
     assert.match(control, /libdbus-1-3/);
     assert.match(control, /Recommends: libwebkitgtk-6\.0-4/);

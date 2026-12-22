@@ -25,20 +25,63 @@ fn tone_for_step(status: QuietStepStatus) -> StatusTone {
 }
 
 fn rail_tone(steps: &[QuietStepItem], turn: StatusTone) -> StatusTone {
-    for tone in [StatusTone::Error, StatusTone::Warning, StatusTone::Running] {
-        if turn == tone || steps.iter().any(|s| tone_for_step(s.status) == tone) {
-            return tone;
+    match turn {
+        StatusTone::Success
+            if steps.iter().any(|s| {
+                matches!(s.status, QuietStepStatus::Failed | QuietStepStatus::Warning)
+            }) =>
+        {
+            StatusTone::Warning
         }
+        _ => turn,
     }
-    if turn == StatusTone::Success
-        || (!steps.is_empty() && steps.iter().all(|s| s.status == QuietStepStatus::Done))
+}
+fn message_tone(msg: &crate::rpc::ConversationMessage) -> StatusTone {
+    use crate::rpc::DeliveryReceiptState as State;
+    let turn = if msg.streaming || msg.delivery_state == State::Responding {
+        StatusTone::Running
+    } else if msg
+        .cards
+        .iter()
+        .any(|c| matches!(c, crate::rpc::ConversationCard::Failure(_)))
+        || matches!(
+            msg.delivery_state,
+            State::NeedsRecovery | State::Stopped | State::ModelUnavailable | State::Blocked
+        )
+    {
+        StatusTone::Error
+    } else if msg.delivery_state == State::Uncertain {
+        StatusTone::Warning
+    } else if msg.delivery_state == State::Replied
+        && !msg.id.starts_with("live:")
+        && (!msg.content.is_empty() || !msg.quiet_steps.is_empty())
     {
         StatusTone::Success
     } else {
         StatusTone::Idle
-    }
+    };
+    rail_tone(&msg.quiet_steps, turn)
 }
-
+#[test]
+fn turn_status_owns_both_dots() {
+    use StatusTone::*;
+    let failed = vec![
+        QuietStepItem {
+            status: QuietStepStatus::Failed,
+            ..Default::default()
+        };
+        3
+    ];
+    for (turn, expected) in [
+        (Running, Running),
+        (Success, Warning),
+        (Error, Error),
+        (Idle, Idle),
+    ] {
+        assert_eq!(rail_tone(&failed, turn), expected);
+    }
+    assert_eq!(rail_tone(&[], Success), Success);
+}
 #[test]
 fn three_step_summary_and_children_use_five_states() {
     for (status, tone) in [
@@ -56,7 +99,7 @@ fn three_step_summary_and_children_use_five_states() {
             3
         ];
         assert_eq!(tone_for_step(status), tone);
-        assert_eq!(rail_tone(&steps, StatusTone::Idle), tone);
+        assert_eq!(rail_tone(&steps, StatusTone::Idle), StatusTone::Idle);
         if status == QuietStepStatus::Done {
             assert_eq!(rail_tone(&steps, StatusTone::Running), StatusTone::Running);
         }
@@ -79,6 +122,7 @@ pub(crate) struct Inspector {
     pub selected: Signal<Option<(String, Option<String>)>>,
     pub open: Signal<bool>,
     pub back: Signal<bool>,
+    follow: Signal<bool>,
 }
 impl Inspector {
     pub fn new(open: Signal<bool>) -> Self {
@@ -86,9 +130,10 @@ impl Inspector {
             selected: signal(None),
             open,
             back: signal(false),
+            follow: signal(false),
         }
     }
-    fn select(self, id: String, turn: Option<String>) {
+    fn select(self, id: String, turn: Option<String>, follow: bool) {
         if self.selected.with_untracked(|s| {
             s.as_ref()
                 .is_some_and(|(key, t)| *key == id || (turn.is_some() && *t == turn))
@@ -101,6 +146,7 @@ impl Inspector {
         if self.selected.get_untracked().is_none() {
             self.back.set(self.open.get_untracked())
         }
+        self.follow.set(follow);
         self.selected.set(Some((id, turn)));
         self.open.set(true);
     }
@@ -118,13 +164,13 @@ pub fn quiet_orchestration_rail(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     msg: &crate::rpc::ConversationMessage,
-    turn: StatusTone,
     live_placeholder_chars: Option<usize>,
 ) -> View {
     let p = theme.get().palette();
     let steps = &msg.quiet_steps;
     let id = msg.id.clone();
     let turn_id = msg.turn_id.clone();
+    let follow = msg.streaming;
     let mut label = summary(strings, steps);
     if let Some(elapsed) = msg.quiet_elapsed_label.clone().or_else(|| {
         msg.details
@@ -135,15 +181,7 @@ pub fn quiet_orchestration_rail(
         let head = strings.quiet_steps_summary(steps.len(), 0);
         label = label.replacen(&head, &format!("{head} · {elapsed}"), 1);
     }
-    let completed = !msg.streaming && !msg.content.is_empty() && !msg.id.starts_with("live:");
-    let tone = rail_tone(
-        steps,
-        if completed && turn == StatusTone::Idle {
-            StatusTone::Success
-        } else {
-            turn
-        },
-    );
+    let tone = message_tone(msg);
     let mut row = view().w_full().flex_col();
     if !steps.is_empty()
         && let Some(inspector) = use_context::<Inspector>()
@@ -173,7 +211,7 @@ pub fn quiet_orchestration_rail(
                     }
                 })
                 .hover(move |s| s.bg(p.control_hover))
-                .on_press(move || inspector.select(id.clone(), turn_id.clone()))
+                .on_press(move || inspector.select(id.clone(), turn_id.clone(), follow))
                 .child(status_dot(tone, 6., None, p))
                 .child(
                     text(label)
@@ -228,8 +266,42 @@ pub(crate) fn panel(
     );
     let bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>();
     let scope = ws.clone();
+    let identity = computed(move || {
+        live.with(|s| {
+            s.conversations
+                .get(&scope)
+                .map(|c| c.logical_conversation_id.clone())
+        })
+    });
+    let initial = identity.get_untracked();
+    effect(move || {
+        if identity.get() != initial {
+            inspector.selected.set(None);
+        }
+    });
+    let scope = ws.clone();
+    let target = computed(move || {
+        let key = inspector.selected.get()?;
+        let follow = inspector.follow.get();
+        live.with(|s| {
+            let c = s.conversations.get(&scope)?;
+            let m = resolve_turn(c, &key, follow)?;
+            Some((m.id.clone(), m.turn_id.clone()))
+        })
+    });
+    // Record the last resolved identity so completion of a followed turn
+    // cannot fall back to the turn that originally opened the inspector.
+    effect(move || {
+        if inspector.follow.get()
+            && let Some(next) = target.get()
+            && inspector.selected.get_untracked().as_ref() != Some(&next)
+        {
+            inspector.selected.set(Some(next));
+        }
+    });
+    let scope = ws.clone();
     let settled = computed(move || {
-        let (id, turn) = inspector.selected.get()?;
+        let (id, turn) = target.get()?;
         live.with(|s| {
             s.conversations
                 .get(&scope)?
@@ -258,14 +330,11 @@ pub(crate) fn panel(
         }
     });
     let data = computed(move || {
-        let (id, turn) = inspector.selected.get()?;
+        let (id, turn) = target.get()?;
         live.with(|s| {
             let c = s.conversations.get(&ws)?;
             let msg = c.messages.iter().find(|m| {
-                m.id == id
-                    || (turn.is_some()
-                        && m.turn_id == turn
-                        && m.role == crate::rpc::ConversationRole::Assistant)
+                m.id == id && m.turn_id == turn && m.role == crate::rpc::ConversationRole::Assistant
             })?;
             let elapsed = msg.quiet_elapsed_label.clone().or_else(|| {
                 msg.details
@@ -281,6 +350,9 @@ pub(crate) fn panel(
                     && key == &msg.id
                 {
                     timing.update(clock);
+                    if steps.is_empty() {
+                        steps.clone_from(rows)
+                    }
                     for step in &mut steps {
                         if let Some(row) = rows.iter().find(|r| r.id == step.id) {
                             step.tool_name.clone_from(&row.tool_name);
@@ -318,6 +390,7 @@ pub(crate) fn panel(
                 }
             }
             Some(PanelData {
+                tone: message_tone(msg),
                 timing,
                 steps,
                 running: msg.streaming,
@@ -457,5 +530,88 @@ pub(crate) fn panel(
                 .text_color(move || theme.get().palette().graphite_soft)
             },
         ))
-        .child(body(theme, strings, data, Some((wide, anchor))).p(px(10.)))
+        .child(
+            body(theme, strings, data, Some((wide, anchor)))
+                .px(px(12.))
+                .pb(px(10.)),
+        )
+}
+
+fn resolve_turn<'a>(
+    c: &'a crate::state::ConversationThreadState,
+    key: &(String, Option<String>),
+    follow: bool,
+) -> Option<&'a crate::rpc::ConversationMessage> {
+    let turn = if follow {
+        c.live_turn.as_ref().map(|t| &t.turn_id).or(key.1.as_ref())
+    } else {
+        key.1.as_ref()
+    };
+    let mut rows = c
+        .messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == crate::rpc::ConversationRole::Assistant);
+    if let Some(id) = turn
+        && let Some(row) = rows.clone().find(|m| m.turn_id.as_ref() == Some(id))
+    {
+        return Some(row);
+    }
+    // Some older activity rows have only a message id. Never treat another
+    // turn's history as the missing live row or borrow a different clock.
+    rows.find(|m| {
+        m.id == key.0 && (turn.is_none() || (key.1.is_none() && m.turn_id.is_none() && m.streaming))
+    })
+}
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+    fn snapshot(n: usize, follow: bool) -> crate::rpc::ConversationMessage {
+        let mut c = crate::state::ConversationThreadState::default();
+        for (id, count, ms) in [("A", 4, 699300), ("B", n, 1200)] {
+            let mut m = crate::rpc::ConversationMessage {
+                role: crate::rpc::ConversationRole::Assistant,
+                id: id.into(),
+                turn_id: Some(id.into()),
+                streaming: id == "B",
+                ..Default::default()
+            };
+            m.details.timing.total = Some(ms);
+            m.quiet_steps = (0..count)
+                .map(|i| QuietStepItem {
+                    id: format!("{id}-{i}"),
+                    duration_ms: Some(ms / 10),
+                    ..Default::default()
+                })
+                .collect();
+            c.messages.push(m);
+        }
+        c.live_turn = Some(Default::default());
+        c.live_turn.as_mut().unwrap().turn_id = "B".into();
+        resolve_turn(&c, &("A".into(), Some("A".into())), follow)
+            .unwrap()
+            .clone()
+    }
+    #[test]
+    fn follow_five() {
+        let m = snapshot(5, true);
+        assert!(m.streaming);
+        assert_eq!(m.quiet_steps.len(), 5);
+        assert_eq!(m.details.timing.total, Some(1200));
+        assert_eq!(m.quiet_steps[4].id, "B-4");
+    }
+    #[test]
+    fn pinned_four() {
+        let m = snapshot(5, false);
+        assert!(!m.streaming);
+        assert_eq!(m.quiet_steps.len(), 4);
+        assert_eq!(m.details.timing.total, Some(699300));
+        assert_eq!(m.quiet_steps[0].duration_ms, Some(69930));
+    }
+    #[test]
+    fn zero_steps_no_sheet() {
+        let m = snapshot(0, true);
+        assert!(!trace::show_steps(&m.quiet_steps));
+        assert_eq!(m.details.timing.total, Some(1200));
+    }
 }

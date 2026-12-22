@@ -673,6 +673,23 @@ fn reply_details(meta: &Value) -> Value {
     ) {
         out["usage"]["estimatedCost"] = json!(amount);
         out["usage"]["currency"] = json!(unit);
+        if let Some(
+            source @ ("subscription_reference"
+            | "subscription_equivalent"
+            | "catalog_estimate"
+            | "engine_reported"),
+        ) = usage["costSource"].as_str()
+        {
+            out["usage"]["costSource"] = json!(source);
+        }
+    } else if let Some(
+        reason @ ("missing_model_id"
+        | "missing_token_breakdown"
+        | "unmatched_model"
+        | "gateway_managed"),
+    ) = usage["costUnavailableReason"].as_str()
+    {
+        out["usage"]["costUnavailableReason"] = json!(reason);
     }
     out
 }

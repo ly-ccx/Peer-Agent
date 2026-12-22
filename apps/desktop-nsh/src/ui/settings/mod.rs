@@ -90,7 +90,6 @@ pub struct SettingsCenterCallbacks {
     pub on_cancel_oauth: Rc<dyn Fn(Option<String>)>,
     pub on_save_budget: Rc<dyn Fn(String, String, String, Option<String>)>,
     pub on_update_routing: Rc<dyn Fn(String, RuntimeBinding)>,
-    pub on_set_usage_currency: Rc<dyn Fn(String)>,
     pub on_toggle_computer_use: Rc<dyn Fn(bool)>,
     pub on_set_emergency_hotkey: Rc<dyn Fn(String)>,
     pub on_trigger_emergency_stop: Rc<dyn Fn()>,
@@ -208,6 +207,7 @@ pub fn settings_center_view(
     provide_context(session::EngineDraft::new());
     provide_context(session::ChannelDraft::new());
     provide_context(session::OtherDraft {
+        relay_enabled: signal(snapshot.with_untracked(|s| s.remote_access.relay_enabled)),
         relay: signal(snapshot.with_untracked(|s| s.remote_access.relay_url.clone())),
         recording: signal(false),
     });
@@ -405,12 +405,11 @@ pub fn settings_center_view(
                             SettingsSection::Usage => usage_settings_view(
                                 theme,
                                 zh,
-                                computed(move || snapshot.with(|s| s.usage_state.clone())),
+                                computed(move || fields.live.with(|s| s.usage_state.clone())),
                                 snap.bots
                                     .iter()
                                     .map(|b| (b.bot_id.clone(), b.profile.display_name.clone()))
                                     .collect(),
-                                Rc::clone(&cbs_content.on_set_usage_currency),
                             ),
                             SettingsSection::Rules => security_settings_view(
                                 theme,
