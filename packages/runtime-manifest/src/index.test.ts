@@ -50,6 +50,8 @@ test('the declarative catalog is closed, coherent, and embedded in Rust', () => 
   assert.deepEqual(discovery('antigravity_acp')?.binaryNames, ['agy', 'agy_acp_server.par']);
   assert.deepEqual(discovery('antigravity_acp')?.binaryAcpArgs, { agy: ['acp'] });
   assert.deepEqual(discovery('antigravity_acp')?.defaultAcpArgs, []);
+  assert.deepEqual(discovery('cursor_agent')?.defaultAcpArgs, ['--trust', 'acp']);
+  assert.deepEqual(discovery('gemini_cli')?.defaultAcpArgs, ['--acp']);
   assert.deepEqual(discovery('factory_droid')?.defaultAcpArgs, ['exec', '--output-format', 'acp-daemon']);
   assert.deepEqual(discovery('grok_build')?.defaultAcpArgs, ['agent', 'stdio']);
   assert.deepEqual(discovery('cortex_code')?.defaultAcpArgs, ['acp', 'serve']);

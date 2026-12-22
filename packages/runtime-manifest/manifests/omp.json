@@ -51,7 +51,7 @@
       "acp"
     ],
     "versionRegex": "(?:^|\\s)v?([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?)(?:\\s|$)",
-    "installHint": "curl -fsSL https://omp.sh/install | sh\nbrew install can1357/tap/omp\nbun install -g @oh-my-pi/pi-coding-agent\nWindows: irm https://omp.sh/install.ps1 | iex",
+    "installHint": "Download the verified standalone release from https://github.com/can1357/oh-my-pi/releases/tag/v19.8.9",
     "loginHint": "Use the agent’s native sign-in flow."
   },
   "authActions": {

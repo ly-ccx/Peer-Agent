@@ -47,7 +47,7 @@
       "--version"
     ],
     "defaultAcpArgs": [
-      "--experimental-acp"
+      "--acp"
     ],
     "versionRegex": "(?:^|\\s)v?([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?)(?:\\s|$)",
     "installHint": "Install Gemini CLI from its official distribution.",
