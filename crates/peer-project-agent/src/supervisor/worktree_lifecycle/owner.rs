@@ -271,6 +271,17 @@ impl SessionSupervisor {
         Ok((plan, h))
     }
 
+    fn has_live_host_execution_key(
+        &self,
+        key: &peer_store::matter::worktree_fences::WorkerKey,
+    ) -> bool {
+        self.has_live_episode_key(key)
+            || self
+                .verifying_sessions
+                .lock()
+                .map_or(true, |active| active.contains_key(&key.session_id))
+    }
+
     // Probe execution independently of delete eligibility. A changed directory
     // can never short-circuit the checks on the original session/lease.
     fn owner_activity(&self, ws: &str, rows: &[Row], card: &mut Value) -> Result<(), ProjectError> {
@@ -280,61 +291,114 @@ impl SessionSupervisor {
         let store = peer_store::ExecutionResourceStore::open_or_initialize(&self.data_home)
             .map_err(|_| ProjectError::code("RESOURCE_CHECK_FAILED"))?;
         for row in rows {
-            let mut plan = self
-                .read_plan(&row.plan)
-                .map_err(|_| ProjectError::code("PLAN_UNAVAILABLE"))?;
-            if plan["delegationOrigin"]["workspaceId"] != ws || plan["planId"] != row.plan {
-                return Err(ProjectError::code("PLAN_SCOPE_MISMATCH"));
-            }
-            self.load_worktree_state(&mut plan)
-                .map_err(|_| ProjectError::code("OPERATION_CHECK_FAILED"))?;
-            let binding = &plan["deliveryBinding"];
-            let repo = Path::new(
-                binding["targetWorkspacePath"]
-                    .as_str()
-                    .ok_or_else(unmanaged)?,
-            );
-            let common = Path::new(binding["repoCommonDir"].as_str().ok_or_else(unmanaged)?);
-            active |=
-                self.other_pending_operation(&plan, common) || !plan["worktreeOperation"].is_null();
-            for source in [&binding["worktreePath"], &row.binding["path"]] {
-                let path = Path::new(source.as_str().ok_or_else(unmanaged)?);
-                if !path.is_absolute() {
-                    return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
-                }
-                if path == repo || source == &plan["originWorkspacePath"] {
-                    return Err(ProjectError::code("PRIMARY_WORKTREE_FORBIDDEN"));
-                }
-                let observed = path.canonicalize().unwrap_or_else(|_| path.to_owned());
-                if paths.insert(observed.clone()) {
-                    active |= store
-                        .inspect_owner_cleanup(&observed, repo, common)
-                        .map_err(|_| ProjectError::code("RESOURCE_CHECK_FAILED"))?
-                        .is_some();
-                }
-            }
-            let mut episode = plan.clone();
-            episode["delegationOrigin"]["sessionId"] = json!(row.key.session_id);
-            episode["delegationOrigin"]["executionGeneration"] = json!(row.key.generation);
-            active |= row.active || stopping_now(row) || self.has_live_host_execution(&episode);
-            if let Some(group) = self.process_group(&episode).and_then(|g| g.members()) {
-                pids.extend(group.into_iter().map(|(pid, _)| pid));
-            }
-            for key in ["workerConversationId", "verifierConversationId"] {
-                if let Some(id) = plan["delegationOrigin"][key].as_str()
-                    && let Some(run) = self
-                        .conversations
-                        .read_conversation_execution(id)
-                        .map_err(|_| ProjectError::code("PROCESS_CHECK_FAILED"))?
-                {
-                    for handle in run.handles {
-                        if let Some(pid) = handle["child"]["pid"]
-                            .as_u64()
-                            .and_then(|v| u32::try_from(v).ok())
-                            && recorded_live(&handle)
-                        {
-                            pids.insert(pid);
+            match self.read_plan(&row.plan) {
+                Ok(mut plan) => {
+                    if plan["delegationOrigin"]["workspaceId"] != ws || plan["planId"] != row.plan {
+                        return Err(ProjectError::code("PLAN_SCOPE_MISMATCH"));
+                    }
+                    self.load_worktree_state(&mut plan)
+                        .map_err(|_| ProjectError::code("OPERATION_CHECK_FAILED"))?;
+                    let binding = &plan["deliveryBinding"];
+                    let repo = Path::new(
+                        binding["targetWorkspacePath"]
+                            .as_str()
+                            .ok_or_else(unmanaged)?,
+                    );
+                    let common = Path::new(binding["repoCommonDir"].as_str().ok_or_else(unmanaged)?);
+                    active |= self.other_pending_operation(&plan, common)
+                        || !plan["worktreeOperation"].is_null();
+                    for source in [&binding["worktreePath"], &row.binding["path"]] {
+                        let path = Path::new(source.as_str().ok_or_else(unmanaged)?);
+                        if !path.is_absolute() {
+                            return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
                         }
+                        if path == repo || source == &plan["originWorkspacePath"] {
+                            return Err(ProjectError::code("PRIMARY_WORKTREE_FORBIDDEN"));
+                        }
+                        let observed = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+                        if paths.insert(observed.clone()) {
+                            active |= store
+                                .inspect_owner_cleanup(&observed, repo, common)
+                                .map_err(|_| ProjectError::code("RESOURCE_CHECK_FAILED"))?
+                                .is_some();
+                        }
+                    }
+                    let mut episode = plan.clone();
+                    episode["delegationOrigin"]["sessionId"] = json!(row.key.session_id);
+                    episode["delegationOrigin"]["executionGeneration"] = json!(row.key.generation);
+                    active |=
+                        row.active || stopping_now(row) || self.has_live_host_execution(&episode);
+                    if let Some(group) = self.process_group(&episode).and_then(|g| g.members()) {
+                        pids.extend(group.into_iter().map(|(pid, _)| pid));
+                    }
+                    for key in ["workerConversationId", "verifierConversationId"] {
+                        if let Some(id) = plan["delegationOrigin"][key].as_str()
+                            && let Some(run) = self
+                                .conversations
+                                .read_conversation_execution(id)
+                                .map_err(|_| ProjectError::code("PROCESS_CHECK_FAILED"))?
+                        {
+                            for handle in run.handles {
+                                if let Some(pid) = handle["child"]["pid"]
+                                    .as_u64()
+                                    .and_then(|v| u32::try_from(v).ok())
+                                    && recorded_live(&handle)
+                                {
+                                    pids.insert(pid);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Missing historical Plan files still fail `owner_target` with
+                    // PLAN_UNAVAILABLE (blocking directory removal), but activity
+                    // probes can still validate whether `clear_record_only` is safe.
+                    if row.binding["scope"]
+                        .as_str()
+                        .is_some_and(|scope| !scope.is_empty() && scope != ws)
+                    {
+                        return Err(ProjectError::code("PLAN_SCOPE_MISMATCH"));
+                    }
+                    let common = row.binding["common"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(Path::new)
+                        .ok_or_else(|| ProjectError::code("PLAN_UNAVAILABLE"))?;
+                    if !common.is_absolute() {
+                        return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+                    }
+                    let repo = if common.file_name().is_some_and(|name| name == ".git") {
+                        common.parent().unwrap_or(common)
+                    } else {
+                        common
+                    };
+                    let path = row.binding["path"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(Path::new)
+                        .ok_or_else(|| ProjectError::code("PLAN_UNAVAILABLE"))?;
+                    if !path.is_absolute() {
+                        return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+                    }
+                    if path == repo
+                        || same_location(&row.binding["path"], &json!(repo.to_string_lossy()))
+                    {
+                        return Err(ProjectError::code("PRIMARY_WORKTREE_FORBIDDEN"));
+                    }
+                    active |= self.other_pending_operation(&json!({"planId": row.plan}), common);
+                    let observed = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+                    if paths.insert(observed.clone()) {
+                        active |= store
+                            .inspect_owner_cleanup(&observed, repo, common)
+                            .map_err(|_| ProjectError::code("RESOURCE_CHECK_FAILED"))?
+                            .is_some();
+                    }
+                    active |=
+                        row.active || stopping_now(row) || self.has_live_host_execution_key(&row.key);
+                    if let Some(group) = self.process_group_key(&row.key).and_then(|g| g.members())
+                    {
+                        pids.extend(group.into_iter().map(|(pid, _)| pid));
                     }
                 }
             }
@@ -605,6 +669,41 @@ mod tests {
             .unwrap();
         assert_eq!(record["code"], "ACTIVE_RUN_PRESENT", "{record}");
         assert_eq!(host.worker_view(&plan).unwrap()["fenced"], true);
+        drop(registration);
+    }
+    #[test]
+    fn r22_missing_plan_live_episode_still_blocks_manual_clear() {
+        use crate::supervisor::isolation_tests::{Fixture, init};
+        let fixture = Fixture::new();
+        init(fixture.workspace.path());
+        let (_, plan) = fixture.spawn("worktree", None, None);
+        let plan_id = plan["planId"].as_str().unwrap().to_owned();
+        let host = fixture.host.supervisor();
+        let registration = host
+            .register_episode(&plan, &CancellationToken::new())
+            .unwrap();
+        let key: peer_store::matter::worktree_fences::WorkerKey =
+            serde_json::from_value(host.worker_view(&plan).unwrap()).unwrap();
+        let id = key.worktree_id.as_deref().unwrap();
+        MatterStore::new(&host.data_home)
+            .write(&fixture.scope, |tx| {
+                tx.transition_worker(&key, 1, Stop::Abandon("outcome_unknown"))
+            })
+            .unwrap();
+        let plan_file = host
+            .data_home
+            .join("goal-plans")
+            .join(format!("{plan_id}.json"));
+        std::fs::remove_file(&plan_file).unwrap();
+        let list = host.fenced_cleanup_candidates(&fixture.scope).unwrap();
+        let card = &list["candidates"][0];
+        assert_eq!(card["clearMode"], "blocked", "{card}");
+        assert_eq!(card["canOwnerManualClear"], false, "{card}");
+        assert_eq!(card["blockedReason"], "ACTIVE_RUN_PRESENT", "{card}");
+        let record = host
+            .owner_clear_fence(&fixture.scope, id, true, false, false)
+            .unwrap();
+        assert_eq!(record["code"], "ACTIVE_RUN_PRESENT", "{record}");
         drop(registration);
     }
     #[tokio::test]

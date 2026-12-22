@@ -179,9 +179,10 @@ impl MatterWrite<'_> {
         key: &crate::matter::worktree_fences::WorkerKey,
     ) -> Stored<bool> {
         let fence = self.worker_fence(key)?.ok_or(E::Invalid)?;
+        let run_id = self.effective_fence_run_id(key)?;
         let Some(old) = self.db.query_row(
             "SELECT state FROM matter_runs WHERE scope=? AND matter_id=? AND session_id=? AND epoch=? AND run_id=?",
-            params![self.scope,id,key.session_id,key.follow_up_epoch,key.run_id], |r| r.get::<_,String>(0)
+            params![self.scope,id,key.session_id,key.follow_up_epoch,run_id], |r| r.get::<_,String>(0)
         ).optional()? else {
             if self.db.prepare("SELECT 1 FROM matter_runs WHERE scope=? AND session_id=? AND epoch=?")?
                 .exists(params![self.scope,key.session_id,key.follow_up_epoch])? {return Err(E::OperationConflict)}
@@ -200,7 +201,7 @@ impl MatterWrite<'_> {
             p.starts_with("worker-stop:")
                 || (fence.disposition == "abandoned"
                     && p.starts_with("owner_manual_attestation:")
-                    && p.ends_with(":no_live_process"))
+                    && (p.ends_with(":no_live_process") || p.ends_with(":record_only")))
         }) {
             "settled"
         } else {
@@ -208,11 +209,11 @@ impl MatterWrite<'_> {
         };
         if state != old {
             self.db.execute("UPDATE matter_runs SET state=?1,version=version+1,ended_at=CASE WHEN ?1='settled' THEN ?2 ELSE ended_at END WHERE run_id=?3 AND state=?4",
-                  params![state,self.fence.ok_or(E::Unavailable)?.now,key.run_id,old])?;
+                  params![state,self.fence.ok_or(E::Unavailable)?.now,run_id,old])?;
         }
         if state == "settled" {
             self.db.execute("UPDATE matters SET active_run_id=NULL WHERE scope=? AND matter_id=? AND active_run_id=? AND NOT EXISTS(SELECT 1 FROM frozen_review_pairs WHERE primary_run=matters.active_run_id)",
-                  params![self.scope,id,key.run_id])?;
+                  params![self.scope,id,run_id])?;
         }
         Ok(true)
     }

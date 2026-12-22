@@ -1800,20 +1800,24 @@ fn center_paper_card(
         )
     };
 
-    let compact = signal(false);
     let work_panel_toggle = dynamic(move || {
         let wp_open = work_panel_open.get();
+        let show_badge = !wp_open && active_matter_count > 0;
         let wp_hover = p.control_hover;
         let wp_ring = p.focus_ring;
 
-        // Work Panel toggle button with ADR 147 Item #228 neutral active count badge when collapsed.
+        // Work Panel toggle button: pure icon matching sibling header icon buttons,
+        // expanding to a pill only when the ADR 147 Item #228 active count badge is shown.
         view()
+            .test_id("work-panel-toggle")
             .h(px(28.0))
-            .px(px(9.0))
-            .rounded(px(14.))
+            .when(show_badge, |v| v.px(px(8.0)).gap(px(5.0)))
+            .when(!show_badge, |v| v.w(px(28.0)))
+            .rounded(px(if show_badge { 14.0 } else { RADIUS_CHIP }))
+            .flex_shrink_0()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .justify_center()
             .cursor_pointer()
             .bg(if wp_open {
                 p.control_fill
@@ -1830,25 +1834,14 @@ fn center_paper_card(
             .label(strings.work_panel_title)
             .child(peer_icon(
                 PeerIconName::ListPanel,
-                14.0,
+                15.0,
                 if wp_open {
                     p.graphite_base
                 } else {
                     p.graphite_soft
                 },
             ))
-            .child(
-                text(strings.work_panel_title)
-                    .style_with(move |s| if compact.get() { s.hidden() } else { s })
-                    .text_size(px(FONT_SIZE_META))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if wp_open {
-                        p.graphite_base
-                    } else {
-                        p.graphite_soft
-                    }),
-            )
-            .when(!wp_open && active_matter_count > 0, |v| {
+            .when(show_badge, |v| {
                 v.child(neutral_badge(theme, active_matter_count.to_string()))
             })
     });
@@ -1859,7 +1852,6 @@ fn center_paper_card(
         .test_id("conversation-header")
         .h(px(CARD_HEADER_HEIGHT))
         .px(px(16.0))
-        .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| compact.set(b.size.width.0 < 500.))
         .flex_row()
         .items_center()
         .justify_between()

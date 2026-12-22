@@ -1134,6 +1134,65 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn header_work_panel_toggle_is_icon_only_when_open_and_keeps_accessible_toggle() {
+        #[component]
+        fn ShellRoot() -> impl IntoElement {
+            let mut snap = RuntimeSnapshot {
+                ready: true,
+                ..Default::default()
+            };
+            apply_wave1_verification_fixture(&mut snap);
+            peer_shell(ShellProps {
+                initial_theme: FrostTheme::Paper,
+                initial_snapshot: Some(snap),
+                initial_view_mode: ShellViewMode::Main,
+                initial_work_panel_open: true,
+                subscribe_bridge: false,
+                ..ShellProps::default()
+            })
+        }
+
+        let mut config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<ShellRoot>());
+        config.viewport = Size::new(px(1280.0), px(860.0));
+        let mut app = nsh_testing::Headless::start(config).expect("start Headless");
+        app.first_render().expect("first render");
+        app.set_viewport(Size::new(px(1280.0), px(860.0)))
+            .expect("set desktop viewport");
+        app.wait_for("项目工作台").expect("work panel open");
+
+        let toggle_width = |app: &nsh_testing::Headless| {
+            app.screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.test_id.as_deref() == Some("work-panel-toggle"))
+                .expect("work-panel-toggle node")
+                .bounds
+                .size
+                .width
+                .0
+        };
+
+        let open_w = toggle_width(&app);
+        assert!(
+            (open_w - 28.0).abs() <= 1.0,
+            "open work-panel-toggle must be a 28x28 icon-only button, got width {open_w}"
+        );
+
+        // Collapse work panel -> accessible label "工作现场" still toggles it and shows active count pill.
+        app.press("工作现场").expect("collapse via icon toggle");
+        assert!(!app.shows("项目工作台"), "work panel collapsed");
+
+        let collapsed_w = toggle_width(&app);
+        assert!(
+            collapsed_w > 32.0,
+            "collapsed work-panel-toggle with active matters should expand for count badge, got width {collapsed_w}"
+        );
+
+        app.press("工作现场").expect("reopen via icon toggle");
+        app.wait_for("项目工作台").expect("work panel reopened");
+    }
 }
 
 #[cfg(test)]

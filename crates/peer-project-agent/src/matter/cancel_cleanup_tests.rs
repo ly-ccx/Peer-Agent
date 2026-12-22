@@ -1188,3 +1188,119 @@ fn r21_record_only_does_not_authorize_directory_removal() {
         assert!(db.prepare("SELECT 1 FROM worker_fences WHERE disposition='abandoned' AND fenced=0 AND proof_ref GLOB 'owner_manual_attestation:*:record_only'").unwrap().exists([]).unwrap());
     }
 }
+
+#[test]
+fn r22_missing_plan_and_migrated_legacy_run_allow_record_only_without_deleting_files() {
+    use peer_store::matter::{
+        MATTER_DATABASE,
+        worktree_fences::{Stop, WorkerKey},
+    };
+    for case in ["missing_plan", "missing_plan_migrated_run"] {
+        let f = Fixture::new(true);
+        let opened = f.dispatch("worktree", "worktree", None);
+        let (tree, _) = f.tree(&opened);
+        f.fail(&opened);
+        f.cancel(&opened, "cancel-missing-plan", false, false);
+        let host = f.host.supervisor();
+        let plan = f.plan(&opened);
+        let plan_id = plan["planId"].as_str().unwrap().to_owned();
+        let view = host.worker_view(&plan).unwrap();
+        let key: WorkerKey = serde_json::from_value(view.clone()).unwrap();
+        let id = key.worktree_id.as_deref().unwrap();
+        f.service
+            .transition_worker(
+                &f.scope,
+                &key,
+                view["version"].as_u64().unwrap(),
+                Stop::Abandon("outcome_unknown"),
+            )
+            .unwrap();
+        let db = rusqlite::Connection::open(f._home.path().join(MATTER_DATABASE)).unwrap();
+        db.execute("UPDATE matters SET number=11", []).unwrap();
+
+        // Simulate a legacy pre-v10 plan_id (`plan-<uuid>`) whose plan JSON is missing
+        // or rejected with UPGRADE_REQUIRED so `read_plan` fails with PLAN_UNAVAILABLE.
+        let legacy_plan_id = format!("plan-legacy-{}", plan_id.trim_start_matches("plan-matter-"));
+        db.execute(
+            "UPDATE managed_worktrees SET plan_id=?1 WHERE worktree_id=?2",
+            rusqlite::params![&legacy_plan_id, id],
+        )
+        .unwrap();
+        assert!(host.read_plan(&legacy_plan_id).is_err());
+
+        if case == "missing_plan_migrated_run" {
+            // Simulate a v10-upgraded legacy fence: `worker_fences.run_id` kept legacy session_id
+            // while `matter_runs` + `matters.active_run_id` use the migrated v10 run_id in `legacy_map`.
+            let v10_run_id: String = db
+                .query_row("SELECT run_id FROM matter_runs LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            db.execute(
+                "UPDATE worker_fences SET run_id=session_id WHERE worktree_id=?1",
+                [id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO legacy_map(workspace_id,kind,old_key,new_id,source_digest,proof_json,disposition)
+                 VALUES (?1,'run',json_array(?2,?3),?4,'digest','{}','mapped')",
+                rusqlite::params![&f.scope, &key.session_id, key.follow_up_epoch, &v10_run_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE matter_runs SET state='stopping' WHERE run_id=?1",
+                [&v10_run_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE matters SET active_run_id=?1,status='in_progress',cancel_json=json_set(coalesce(cancel_json,'{}'),'$.settling',json('true')),brief_json=json_set(brief_json,'$.cancelSettling',json('true'),'$.status','in_progress')",
+                [&v10_run_id],
+            )
+            .unwrap();
+        }
+
+        fs::write(tree.join("preserve"), "keep").unwrap();
+        f.refresh_lease();
+
+        let list = host.fenced_cleanup_candidates(&f.scope).unwrap();
+        let card = &list["candidates"][0];
+
+        assert_eq!(card["clearMode"], "clear_record_only", "{case} {card}");
+        assert_eq!(card["canOwnerManualClear"], true, "{case} {card}");
+        assert_eq!(card["activeRunPresent"], false, "{case} {card}");
+        assert_eq!(card["directoryBlockedReason"], "PLAN_UNAVAILABLE", "{case} {card}");
+
+        // Directory removal must remain strictly blocked when plan is missing.
+        assert_eq!(
+            host.owner_clear_fence(&f.scope, id, true, true, true)
+                .unwrap_err()
+                .code,
+            "PLAN_UNAVAILABLE"
+        );
+        // Record-only clearance succeeds without deleting files on disk.
+        let receipt = host
+            .owner_clear_fence(&f.scope, id, true, false, false)
+            .unwrap();
+        assert_eq!(receipt["ok"], true, "{case} {receipt}");
+        assert_eq!(receipt["recordCleared"], true, "{case} {receipt}");
+        assert_eq!(receipt["directoryRemoved"], false, "{case} {receipt}");
+        assert_eq!(fs::read(tree.join("preserve")).unwrap(), b"keep");
+        assert_eq!(
+            host.fenced_cleanup_candidates(&f.scope).unwrap()["candidates"],
+            json!([]),
+            "{case}"
+        );
+        if case == "missing_plan_migrated_run" {
+            assert!(
+                db.prepare("SELECT 1 FROM matter_runs WHERE state='settled'")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(
+                db.prepare("SELECT 1 FROM matters WHERE active_run_id IS NULL AND status='cancelled'")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+        }
+    }
+}

@@ -213,8 +213,24 @@ impl SessionSupervisor {
         })
     }
 
+    pub(super) fn has_live_episode_key(&self, key: &WorkerKey) -> bool {
+        let Ok(live) = self.worker_episodes.lock() else {
+            return true;
+        };
+        live.iter().any(|(episode_generation, episode)| {
+            let active = episode.done.0.lock().map_or(true, |done| !*done);
+            active
+                && (episode_generation == &key.generation
+                    || episode.key.session_id == key.session_id)
+        })
+    }
+
     pub(crate) fn process_group(&self, plan: &Value) -> Option<WorkerProcesses> {
         let k = worker_key(plan, None).ok()?;
+        self.process_group_key(&k)
+    }
+
+    pub(super) fn process_group_key(&self, k: &WorkerKey) -> Option<WorkerProcesses> {
         let live = self.worker_episodes.lock().ok()?;
         live.get(&k.generation)
             .filter(|e| {

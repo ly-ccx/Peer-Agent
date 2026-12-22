@@ -608,24 +608,48 @@ pub struct ProtectedCheckout {
 }
 
 impl MatterRead<'_> {
+    pub(crate) fn effective_fence_run_id(&self, k: &WorkerKey) -> MatterStoreResult<String> {
+        if self
+            .db
+            .prepare("SELECT 1 FROM matter_runs WHERE scope=?1 AND run_id=?2")?
+            .exists(params![self.scope, k.run_id])?
+        {
+            return Ok(k.run_id.clone());
+        }
+        let legacy: Option<String> = self
+            .db
+            .query_row(
+                "SELECT l.new_id FROM legacy_map l
+                 JOIN matter_runs r ON r.scope=l.workspace_id AND r.run_id=l.new_id
+                 WHERE l.workspace_id=?1 AND l.kind='run' AND l.old_key=json_array(?2,?3)
+                   AND r.session_id=?2 AND r.epoch=?3",
+                params![self.scope, k.session_id, k.follow_up_epoch],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(legacy.unwrap_or_else(|| k.run_id.clone()))
+    }
+
     pub fn protected_checkouts(&self) -> MatterStoreResult<Vec<ProtectedCheckout>> {
         self.require_fences()?;
         let mut q=self.db.prepare(
         "SELECT f.session_id,f.follow_up_epoch,f.attempt_id,f.run_id,f.generation,f.worktree_id,
          f.version,coalesce(t.plan_id,x.resource_json->>'planId',''),t.binding_key,o.matter_id,m.number,coalesce(v.title,json_extract(m.brief_json,'$.title')),m.status,
          (f.disposition NOT IN ('abandoned','stopping') OR
-          (m.active_run_id IS NOT NULL AND m.active_run_id!=f.run_id) OR
-          EXISTS(SELECT 1 FROM frozen_review_pairs WHERE primary_run=f.run_id) OR
-          EXISTS(SELECT 1 FROM matter_runs r WHERE r.scope=f.scope AND (r.session_id=f.session_id OR r.matter_id=o.matter_id)
-             AND r.state IN ('reserved','running','waiting','stopping')
-             AND (r.run_id!=f.run_id OR r.epoch!=f.follow_up_epoch OR r.session_id!=f.session_id)) OR
-          EXISTS(SELECT 1 FROM matter_run_leases l WHERE (l.matter_id=o.matter_id OR l.run_id IN (f.run_id,f.session_id))
+          (m.active_run_id IS NOT NULL AND m.active_run_id NOT IN (f.run_id,coalesce(r.run_id,f.run_id))) OR
+          EXISTS(SELECT 1 FROM frozen_review_pairs WHERE primary_run IN (f.run_id,coalesce(r.run_id,f.run_id))) OR
+          EXISTS(SELECT 1 FROM matter_runs r2 WHERE r2.scope=f.scope AND (r2.session_id=f.session_id OR r2.matter_id=o.matter_id)
+             AND r2.state IN ('reserved','running','waiting','stopping')
+             AND (r2.run_id NOT IN (f.run_id,coalesce(r.run_id,f.run_id)) OR r2.epoch!=f.follow_up_epoch OR r2.session_id!=f.session_id)) OR
+          EXISTS(SELECT 1 FROM matter_run_leases l WHERE (l.matter_id=o.matter_id OR l.run_id IN (f.run_id,f.session_id,coalesce(r.run_id,f.run_id)))
              AND l.state='active' AND l.heartbeat_at_ms+l.ttl_ms>?2
-             AND (l.run_id NOT IN (f.run_id,f.session_id) OR l.follow_up_epoch!=f.follow_up_epoch
+             AND (l.run_id NOT IN (f.run_id,f.session_id,coalesce(r.run_id,f.run_id)) OR l.follow_up_epoch!=f.follow_up_epoch
                 OR l.fencing_token>=f.fencing_token OR f.disposition!='abandoned'))),
           f.fenced,f.proof_ref,f.disposition='stopping',t.worktree_id IS NULL,x.resource_json->>'$.deliveryBinding.worktreePath'
          FROM worker_fences f LEFT JOIN managed_worktrees t ON f.worktree_id=t.worktree_id AND f.scope=t.scope
-         LEFT JOIN matter_runs r ON r.run_id=f.run_id AND r.session_id=f.session_id AND r.scope=f.scope AND r.epoch=f.follow_up_epoch
+         LEFT JOIN legacy_map lm ON lm.workspace_id=f.scope AND lm.kind='run' AND lm.old_key=json_array(f.session_id,f.follow_up_epoch)
+         LEFT JOIN matter_runs r ON r.scope=f.scope AND r.session_id=f.session_id AND r.epoch=f.follow_up_epoch
+           AND r.run_id=CASE WHEN EXISTS(SELECT 1 FROM matter_runs r0 WHERE r0.scope=f.scope AND r0.run_id=f.run_id) THEN f.run_id ELSE coalesce(lm.new_id,f.run_id) END
          LEFT JOIN run_resources x ON x.run_id=r.run_id
          LEFT JOIN matter_session_owners o ON f.scope=o.scope AND f.session_id=o.session_id
          LEFT JOIN matters m ON m.scope=f.scope AND m.matter_id=o.matter_id
@@ -699,7 +723,7 @@ impl MatterWrite<'_> {
         {
             return Err(MatterStoreError::OperationConflict);
         }
-        let run = &k.run_id;
+        let run = self.effective_fence_run_id(k)?;
         let now = chrono::Utc::now();
         let ms = now.timestamp_millis();
         let closing=self.db.prepare("SELECT 1 FROM matters m JOIN matter_runs r USING(matter_id,scope)
@@ -708,7 +732,7 @@ impl MatterWrite<'_> {
               AND (m.cancel_json->>'settling'=1 OR m.brief_json->>'cancelSettling'=1
                   OR (r.state='effect_unknown' AND (m.active_run_id=r.run_id OR m.status!='cancelled')))
               AND NOT EXISTS(SELECT 1 FROM frozen_review_pairs WHERE primary_run=r.run_id)")?
-            .exists(params![self.scope,id,run,k.session_id,k.follow_up_epoch])?;
+            .exists(params![self.scope,id,&run,k.session_id,k.follow_up_epoch])?;
         self.apply_worker_fence(id, k)?;
         if !closing || self.has_unreconciled_fence(id)? {
             return Ok(());
@@ -716,8 +740,8 @@ impl MatterWrite<'_> {
         // Preserve the historical unknown as a fact in the cancellation receipt.
         // Settled here closes the scheduling slot, never the effect itself.
         if self.db.prepare("SELECT 1 FROM matter_runs WHERE scope=? AND matter_id=? AND run_id!=? AND state!='settled'")?
-            .exists(params![self.scope,id,run])? {return Ok(())}
-        let unknown=self.db.execute("UPDATE matter_runs SET state='settled',ended_at=coalesce(ended_at,?1),version=version+1 WHERE scope=?2 AND matter_id=?3 AND run_id=?4 AND state='effect_unknown'",params![ms,self.scope,id,run])?;
+            .exists(params![self.scope,id,&run])? {return Ok(())}
+        let unknown=self.db.execute("UPDATE matter_runs SET state='settled',ended_at=coalesce(ended_at,?1),version=version+1 WHERE scope=?2 AND matter_id=?3 AND run_id=?4 AND state='effect_unknown'",params![ms,self.scope,id,&run])?;
         let stamp = now.to_rfc3339();
         self.db.execute("UPDATE matters SET active_run_id=NULL,status='cancelled',waiting_json=NULL,revision=revision+1,changed_at=?1,
           cancel_json=json_set(coalesce(cancel_json,'{}'),'$.settling',json('false'),'$.ownerAuditRef',?2,'$.previousUnknown',?3),
@@ -725,7 +749,7 @@ impl MatterWrite<'_> {
           '$.activeRunId',NULL,'$.cancelledRunId',?4,'$.needsYou',json('false'),'$.needsYouDecision',NULL,'$.otherHumanGate',json('false'),
           '$.waiting',NULL,'$.updatedAt',?5,'$.lastEffectiveChangeAt',?5,'$.ownerAuditRef',?2,'$.previousUnknown',?3)
           WHERE scope=?6 AND matter_id=?7 AND (active_run_id IS NULL OR active_run_id=?4)",
-          params![ms,audit,unknown,run,stamp,self.scope,id])?;
+          params![ms,audit,unknown,&run,stamp,self.scope,id])?;
         Ok(())
     }
 }

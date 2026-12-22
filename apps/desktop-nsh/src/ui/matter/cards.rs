@@ -501,10 +501,10 @@ fn delivery_review_focus_card(
             ..
         } => {
             if *total_checks > 0 {
-                card = card.child(neutral_badge(
-                    theme,
-                    format!("{verified_count}/{total_checks} verified"),
-                ));
+                card = card.child(
+                    neutral_badge(theme, format!("{verified_count}/{total_checks} verified"))
+                        .self_start(),
+                );
             }
             let accept_cb = Rc::clone(&callbacks.on_accept_delivery);
             let diff_cb = Rc::clone(&callbacks.on_open_diff);

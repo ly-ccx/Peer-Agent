@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct EngineDraft {
     pub selected_id: Signal<String>,
     pub detail_tab: Signal<usize>,
+    pub catalog_tab: Signal<usize>,
     pub wizard_open: Signal<bool>,
     pub editor: Signal<Option<serde_json::Value>>,
     pub custom_name: Signal<String>,
@@ -19,6 +20,7 @@ impl EngineDraft {
         Self {
             selected_id: signal(String::new()),
             detail_tab: signal(0),
+            catalog_tab: signal(0),
             wizard_open: signal(false),
             editor: signal(None),
             custom_name: signal(String::new()),

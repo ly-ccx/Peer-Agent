@@ -582,7 +582,7 @@ pub fn status_dot(
 pub fn neutral_badge(theme: Signal<FrostTheme>, label_text: impl Into<String>) -> View {
     let text_val = label_text.into();
     view()
-        .self_start()
+        .flex_shrink_0()
         .px(px(7.0))
         .py(px(2.0))
         .rounded(px(RADIUS_PILL))
@@ -993,4 +993,73 @@ pub fn quota_meter_bar(theme: Signal<FrostTheme>, percent: f32, tone: StatusTone
                 .rounded(px(RADIUS_PILL))
                 .bg(fill_color),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neutral_badge_centers_vertically_in_row_and_fits_content_when_self_start_in_col() {
+        #[component]
+        fn Harness() -> impl IntoElement {
+            let theme = signal(FrostTheme::Paper);
+            view()
+                .flex_col()
+                .w(px(240.0))
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .test_id("badge-row")
+                        .w(px(200.0))
+                        .h(px(40.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(text("Row title").text_size(px(FONT_SIZE_BODY)))
+                        .child(neutral_badge(theme, "3").test_id("row-badge")),
+                )
+                .child(
+                    view().test_id("badge-col").w(px(200.0)).flex_col().child(
+                        neutral_badge(theme, "2/3 verified")
+                            .self_start()
+                            .test_id("col-badge"),
+                    ),
+                )
+        }
+
+        let root = nsh_testing::windowed_root::<Harness>();
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(root)).unwrap();
+        app.wait_for("Row title").unwrap();
+
+        let screen = app.screen();
+        let nodes = screen.layout_nodes();
+        let find = |id: &str| {
+            nodes
+                .iter()
+                .find(|n| n.test_id.as_deref() == Some(id))
+                .unwrap_or_else(|| panic!("missing test_id {id}"))
+                .bounds
+        };
+
+        let row = find("badge-row");
+        let row_badge = find("row-badge");
+        let row_mid = row.origin.y.0 + row.size.height.0 / 2.0;
+        let badge_mid = row_badge.origin.y.0 + row_badge.size.height.0 / 2.0;
+        assert!(
+            (row_mid - badge_mid).abs() <= 1.5,
+            "neutral_badge must vertically center inside flex_row().items_center(): row={row:?} badge={row_badge:?}"
+        );
+        assert!(
+            row_badge.origin.y.0 > row.origin.y.0 + 4.0,
+            "neutral_badge must not stick to top edge of row: row={row:?} badge={row_badge:?}"
+        );
+
+        let col = find("badge-col");
+        let col_badge = find("col-badge");
+        assert!(
+            col_badge.size.width.0 < col.size.width.0 - 40.0,
+            "column badge with explicit .self_start() must stay fit-content: col={col:?} badge={col_badge:?}"
+        );
+    }
 }

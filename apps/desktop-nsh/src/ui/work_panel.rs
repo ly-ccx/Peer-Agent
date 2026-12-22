@@ -500,7 +500,7 @@ fn archive_section(
                             .text_color(p.graphite_fade),
                         ),
                 )
-                .child(neutral_badge(theme, archived_count.to_string()).self_center()),
+                .child(neutral_badge(theme, archived_count.to_string())),
         );
 
     if expanded && !archived.is_empty() {

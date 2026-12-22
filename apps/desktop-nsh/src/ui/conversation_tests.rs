@@ -635,10 +635,15 @@ fn engines_add_panel_marks_existing_and_dispatches_real_install() {
         app.wait(Duration::from_millis(80)).unwrap();
         assert!(has_node(&app, "add-cancel"));
     }
-    assert!(app.shows("已添加"));
+    assert!(has_node(&app, "catalog-tabs"));
     assert!(has_node(&app, "catalog-row-gemini"));
+    assert!(!has_node(&app, "view-codex"));
     assert!(app.press("id:catalog-row-gemini").is_err());
     assert!(has_node(&app, "add-cancel"));
+    app.press("已添加 (4)").unwrap();
+    app.wait_for("id:view-codex").unwrap();
+    assert!(app.shows("已添加"));
+    assert!(!has_node(&app, "catalog-row-gemini"));
     for id in ["codex", "cursor", "opencode", "antigravity"] {
         assert!(
             app.screen()
@@ -653,6 +658,14 @@ fn engines_add_panel_marks_existing_and_dispatches_real_install() {
                 .any(|n| n.test_id.as_deref() == Some(&format!("install-{id}")))
         );
     }
+    // Snapshot refresh keeps the active "已添加" tab selected.
+    b.update_snapshot(|s| {
+        s.runtime_directory.active_pool_processes = 6;
+        s.resync_count += 1;
+    });
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert!(has_node(&app, "view-codex"));
+    assert!(!has_node(&app, "catalog-row-gemini"));
     app.press("id:view-codex").unwrap();
     app.wait_for("id:engine-tabs").unwrap();
     app.press("权限与目录").unwrap();

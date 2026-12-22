@@ -81,6 +81,7 @@ pub fn runtimes_settings_view(
     let EngineDraft {
         selected_id,
         detail_tab,
+        catalog_tab,
         wizard_open,
         editor,
         custom_name,
@@ -254,6 +255,7 @@ pub fn runtimes_settings_view(
                         Some(PeerIconName::Plus),
                         move || {
                             editor.set(None);
+                            catalog_tab.set(0);
                             wizard_open.set(true);
                         },
                     )
