@@ -1199,6 +1199,7 @@ fn r22_missing_plan_and_migrated_legacy_run_allow_record_only_without_deleting_f
         "missing_plan",
         "missing_plan_migrated_run",
         "missing_plan_delivered_superseded_waiting_run",
+        "missing_plan_delivered_settled_active_run_followup_fence",
     ] {
         let f = Fixture::new(true);
         let opened = f.dispatch("worktree", "worktree", None);
@@ -1288,10 +1289,12 @@ fn r22_missing_plan_and_migrated_legacy_run_allow_record_only_without_deleting_f
             .unwrap();
             f.refresh_lease();
             let blocked = host.fenced_cleanup_candidates(&f.scope).unwrap();
-            assert_eq!(blocked["candidates"][0]["clearMode"], "blocked", "{blocked}");
             assert_eq!(
-                blocked["candidates"][0]["blockedReason"],
-                "ACTIVE_RUN_PRESENT",
+                blocked["candidates"][0]["clearMode"], "blocked",
+                "{blocked}"
+            );
+            assert_eq!(
+                blocked["candidates"][0]["blockedReason"], "ACTIVE_RUN_PRESENT",
                 "{blocked}"
             );
             // Once Matter is delivered with no active_run_id, the superseded waiting run
@@ -1299,6 +1302,75 @@ fn r22_missing_plan_and_migrated_legacy_run_allow_record_only_without_deleting_f
             db.execute(
                 "UPDATE matters SET status='delivered',active_run_id=NULL,delivery_json='{}' WHERE matter_id=?1",
                 [&matter_id],
+            )
+            .unwrap();
+        } else if case == "missing_plan_delivered_settled_active_run_followup_fence" {
+            // Simulate a delivered legacy Matter (#11) whose `matters.active_run_id` still points
+            // to the settled epoch-0 run while the abandoned fence belongs to follow_up_epoch=1
+            // (not present in `matter_runs` or `legacy_map`).
+            let (matter_id, settled_run_id, contract_json, contract_digest): (
+                String,
+                String,
+                String,
+                String,
+            ) = db
+                .query_row(
+                    "SELECT matter_id,run_id,contract_json,contract_digest FROM matter_runs LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO legacy_map(workspace_id,kind,old_key,new_id,source_digest,proof_json,disposition)
+                 VALUES (?1,'run',json_array(?2,0),?3,'digest','{}','archive')",
+                rusqlite::params![&f.scope, &key.session_id, &settled_run_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE worker_fences SET follow_up_epoch=1, run_id=?1 WHERE worktree_id=?2",
+                rusqlite::params![
+                    format!("{}-1-{}", key.session_id, key.attempt_id),
+                    id
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO matter_session_owners VALUES(?1,'superseded-session-11b',?2)",
+                rusqlite::params![&f.scope, &matter_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,execution_mode,isolation,delivery_contract,contract_json,contract_digest,state,version,started_at,ended_at)
+                 VALUES('superseded-run-11b',?1,?2,1,'superseded-session-11b',0,1,'write','worktree','code_patch',?3,?4,'waiting',1,1000,NULL)",
+                rusqlite::params![&f.scope, &matter_id, &contract_json, &contract_digest],
+            )
+            .unwrap();
+            // While `active_run_id` still points to a non-settled run, cleanup must remain blocked.
+            db.execute(
+                "UPDATE matter_runs SET state='running',ended_at=NULL WHERE run_id=?1",
+                [&settled_run_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE matters SET status='delivered',active_run_id=?2,delivery_json='{}' WHERE matter_id=?1",
+                rusqlite::params![&matter_id, &settled_run_id],
+            )
+            .unwrap();
+            f.refresh_lease();
+            let blocked = host.fenced_cleanup_candidates(&f.scope).unwrap();
+            assert_eq!(
+                blocked["candidates"][0]["clearMode"], "blocked",
+                "{blocked}"
+            );
+            assert_eq!(
+                blocked["candidates"][0]["blockedReason"], "ACTIVE_RUN_PRESENT",
+                "{blocked}"
+            );
+            // Once that `active_run_id` run is `settled`, keeping `matters.active_run_id`
+            // populated on the delivered Matter must no longer block clearance.
+            db.execute(
+                "UPDATE matter_runs SET state='settled',ended_at=2000 WHERE run_id=?1",
+                [&settled_run_id],
             )
             .unwrap();
         }

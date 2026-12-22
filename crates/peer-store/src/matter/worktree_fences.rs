@@ -636,10 +636,10 @@ impl MatterRead<'_> {
         "SELECT f.session_id,f.follow_up_epoch,f.attempt_id,f.run_id,f.generation,f.worktree_id,
          f.version,coalesce(t.plan_id,x.resource_json->>'planId',''),t.binding_key,o.matter_id,m.number,coalesce(v.title,json_extract(m.brief_json,'$.title')),m.status,
          (f.disposition NOT IN ('abandoned','stopping') OR
-          (m.active_run_id IS NOT NULL AND m.active_run_id NOT IN (f.run_id,coalesce(r.run_id,f.run_id))) OR
+          (m.active_run_id IS NOT NULL AND coalesce(ar.state,'')!='settled' AND m.active_run_id NOT IN (f.run_id,coalesce(r.run_id,f.run_id))) OR
           EXISTS(SELECT 1 FROM frozen_review_pairs WHERE primary_run IN (f.run_id,coalesce(r.run_id,f.run_id))) OR
           EXISTS(SELECT 1 FROM matter_runs r2 WHERE r2.scope=f.scope
-             AND (r2.session_id=f.session_id OR (r2.matter_id=o.matter_id AND (m.status!='delivered' OR m.active_run_id IS NOT NULL)))
+             AND (r2.session_id=f.session_id OR (r2.matter_id=o.matter_id AND (m.status!='delivered' OR (m.active_run_id IS NOT NULL AND coalesce(ar.state,'')!='settled'))))
              AND r2.state IN ('reserved','running','waiting','stopping')
              AND (r2.run_id NOT IN (f.run_id,coalesce(r.run_id,f.run_id)) OR r2.epoch!=f.follow_up_epoch OR r2.session_id!=f.session_id)) OR
           EXISTS(SELECT 1 FROM matter_run_leases l WHERE (l.matter_id=o.matter_id OR l.run_id IN (f.run_id,f.session_id,coalesce(r.run_id,f.run_id)))
@@ -654,6 +654,7 @@ impl MatterRead<'_> {
          LEFT JOIN run_resources x ON x.run_id=r.run_id
          LEFT JOIN matter_session_owners o ON f.scope=o.scope AND f.session_id=o.session_id
          LEFT JOIN matters m ON m.scope=f.scope AND m.matter_id=o.matter_id
+         LEFT JOIN matter_runs ar ON ar.scope=f.scope AND ar.run_id=m.active_run_id
          LEFT JOIN matter_view_meta v ON m.matter_id=v.matter_id
          WHERE f.scope=?1 AND (f.worktree_id IS NOT NULL OR x.resource_json->>'$.deliveryBinding.worktreePath' IS NOT NULL) AND (f.fenced OR f.proof_ref GLOB 'owner_manual_attestation:*:no_live_process' OR f.proof_ref GLOB 'owner_manual_attestation:*:record_only')
          ORDER BY f.fenced DESC,t.rowid DESC,f.rowid DESC")?;
