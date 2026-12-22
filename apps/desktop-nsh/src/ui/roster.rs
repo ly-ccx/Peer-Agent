@@ -11,7 +11,7 @@
 use std::{collections::HashSet, rc::Rc};
 
 use nsh_core::{
-    element::{View, scroll},
+    element::{ElementRef, View, scroll, spawn},
     geometry::{Point, Points, px},
     prelude::*,
 };
@@ -30,8 +30,7 @@ use crate::{
         },
         theme::{
             FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FrostPalette, FrostTheme, RADIUS_CHIP,
-            RADIUS_INSET, RADIUS_PANEL, RADIUS_PILL, RADIUS_ROW, SIDEBAR_GUTTER, SIDEBAR_WIDTH,
-            StatusTone,
+            RADIUS_INSET, RADIUS_PANEL, RADIUS_PILL, RADIUS_ROW, SIDEBAR_GUTTER, StatusTone,
         },
     },
 };
@@ -59,7 +58,7 @@ pub struct RosterCallbacks {
     pub on_select_group: Rc<dyn Fn(String)>,
     pub on_select_subtask: Rc<dyn Fn(String, Option<String>)>,
     pub on_pointer_down_item: Rc<dyn Fn()>,
-    pub on_hover_enter_item: Rc<dyn Fn(String)>,
+    pub on_hover_enter_item: Rc<dyn Fn(String, f32)>,
     pub on_hover_leave_item: Rc<dyn Fn()>,
     pub on_open_context_menu: Rc<dyn Fn(ContextMenuRequest)>,
     pub on_toggle_sidebar: Rc<dyn Fn()>,
@@ -71,6 +70,118 @@ pub struct RosterCallbacks {
     pub on_open_usage: Rc<dyn Fn()>,
     pub on_open_remote: Rc<dyn Fn()>,
     pub on_open_updates: Rc<dyn Fn()>,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    list: ElementRef,
+    area: ElementRef,
+    active: Signal<Option<(String, f32, f32)>>,
+}
+impl Drag {
+    fn new() -> Self {
+        Self {
+            list: element_ref(),
+            area: element_ref(),
+            active: signal(None),
+        }
+    }
+    fn dock(self, v: View, p: FrostPalette) -> View {
+        v.element_ref(&self.area)
+            .rounded(px(RADIUS_PANEL))
+            .bg(move || {
+                if self.active.get().is_some() {
+                    p.control_hover
+                } else {
+                    p.chrome_canvas.opacity(0.)
+                }
+            })
+    }
+    fn feedback(self, theme: Signal<FrostTheme>) -> View {
+        view()
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .w_full()
+            .h_full()
+            .pointer_events(nsh_core::PointerEvents::None)
+            .child(dynamic(move || {
+                let Some((label, x, y)) = self.active.get() else {
+                    return view();
+                };
+                let p = theme.get().palette();
+                view()
+                    .absolute()
+                    .left(px(x + 10.))
+                    .top(px(y + 6.))
+                    .rounded(px(RADIUS_ROW))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .bg(p.paper_raised)
+                    .child(text(label).text_color(p.graphite_base).whitespace_nowrap())
+            }))
+    }
+    fn bind(self, v: View, bot: &BotListItem, pins: &[String]) -> View {
+        if bot.is_global() {
+            return v;
+        }
+        let key = bot.roster_key();
+        let pins = pins.to_vec();
+        let name = bot.display_name().to_owned();
+        let dispatch = use_context::<super::shell_wave4::SettingsDispatch>();
+        let track = move |e: &ResponderEvent| {
+            self.active
+                .set(Some((name.clone(), e.page.x.0, e.page.y.0)))
+        };
+        v.claim_touches(TouchClaim::on_move().ask(|r: &ClaimRequest| {
+            let d = r.event.gesture.delta;
+            if d.x.0.hypot(d.y.0) >= 6. {
+                r.claim();
+            }
+        }))
+        .keep_touches(true)
+        .on_responder_grant(track.clone())
+        .on_responder_move(track)
+        .on_responder_terminate(move |_: &ResponderEvent| self.active.set(None))
+        .on_responder_release(move |e: &ResponderEvent| {
+            self.active.set(None);
+            let Some(dispatch) = dispatch.clone() else {
+                return;
+            };
+            let key = key.clone();
+            let pins = pins.clone();
+            let page = e.page;
+            spawn(async move {
+                let Some(list) = self.list.measure().await else {
+                    return;
+                };
+                let Some(area) = self.area.measure().await else {
+                    return;
+                };
+                let x = page.x.0 - list.page.x.0;
+                let y = page.y.0 - list.page.y.0;
+                if x < 0. || y < 0. || x > list.frame.size.width.0 || y > list.frame.size.height.0 {
+                    return;
+                }
+                let dx = (page.x.0 - area.page.x.0).max(0.);
+                let dy = (page.y.0 - area.page.y.0).max(0.);
+                let mut next = pins.clone();
+                if dy <= area.frame.size.height.0 + 4. {
+                    let cols = pins.len().clamp(1, 3);
+                    let width = (area.frame.size.width.0 - 20.).max(1.) / cols as f32;
+                    let rows = pins.len().div_ceil(cols).max(1);
+                    let row = (dy * rows as f32 / area.frame.size.height.0.max(1.)) as usize;
+                    let slot = row * cols + (((dx - 10.) / width + 0.5) as usize).min(cols);
+                    next = move_pin(&pins, &key, pins.get(slot.max(1)).map(String::as_str));
+                } else {
+                    next.retain(|id| *id != key);
+                }
+                if next != pins {
+                    (dispatch.0)(crate::state::AppCommand::SavePins(next));
+                }
+            });
+        })
+    }
 }
 
 /// Resolves visible pinned keys (`pinOrder.ts#visiblePins` 1:1):
@@ -93,8 +204,8 @@ pub fn visible_pins(
     if let Some(gid) = global_id
         && global_pinned
         && available.contains(gid)
-        && !pins.iter().any(|k| k == gid)
     {
+        pins.retain(|k| k != gid);
         pins.insert(0, gid.to_owned());
     }
     pins
@@ -136,6 +247,14 @@ pub fn bot_preview(bot: &BotListItem, strings: UiStrings) -> String {
         .is_some_and(|card| card.kind == "agent_unavailable")
         || (bot.last_preview_card.is_none() && bot.preview.trim() == "Agent unavailable")
     {
+        if bot.state.running > 0 {
+            return if strings.locale.is_zh() {
+                "正在处理…"
+            } else {
+                "Working…"
+            }
+            .into();
+        }
         return strings.agent_unavailable.to_owned();
     }
     strip_preview_markdown(&bot.preview)
@@ -239,11 +358,15 @@ pub fn workspace_roster(
     search_open: Signal<bool>,
     callbacks: RosterCallbacks,
 ) -> View {
+    let drag = Drag::new();
     let top_cb = callbacks.clone();
     let footer_cb = callbacks.clone();
 
+    let panel = super::columns::current();
     view()
-        .w(px(SIDEBAR_WIDTH))
+        .test_id("workspace-roster")
+        .bg(move || super::surface_effects::panel_fill(theme.get(), false))
+        .style_with(move |s| s.w(px(panel.left())))
         .flex_shrink_0()
         .flex_col()
         .child(dynamic(move || {
@@ -257,6 +380,7 @@ pub fn workspace_roster(
                 theme,
                 strings,
                 search_open,
+                snap.bots.len() + snap.groups.len() > 1,
                 SidebarTopActions {
                     on_toggle_sidebar: Box::new(move || c1()),
                     on_toggle_search: Box::new(move || search_open.update(|v| *v = !*v)),
@@ -267,7 +391,7 @@ pub fn workspace_roster(
             )
         }))
         .child(
-            scroll().flex_1().child(
+            scroll().flex_1().element_ref(&drag.list).child(
                 view()
                     .px(px(SIDEBAR_GUTTER))
                     .pb(px(8.0))
@@ -327,22 +451,28 @@ pub fn workspace_roster(
 
                         if !pinned_bots.is_empty() {
                             let is_single_hero = pinned_bots.len() == 1;
-                            let mut pin_block = view().flex_col().gap(px(4.0));
+                            let mut pin_block = view().w_full().flex_col().gap(px(4.0));
 
                             if is_single_hero {
                                 let bot = pinned_bots[0];
                                 let is_selected = current_sel
                                     == Some(RosterSelection::Bot(bot.workspace_id.clone()));
-                                pin_block = pin_block.child(pinned_hero_tile(
-                                    bot,
-                                    snap.custom_avatars
-                                        .get(&bot.workspace_id)
-                                        .map(String::as_str),
-                                    is_selected,
-                                    dark,
-                                    p,
-                                    &callbacks,
-                                ));
+                                pin_block = pin_block.child(
+                                    drag.bind(
+                                        pinned_hero_tile(
+                                            bot,
+                                            snap.custom_avatars
+                                                .get(&bot.workspace_id)
+                                                .map(String::as_str),
+                                            is_selected,
+                                            dark,
+                                            p,
+                                            &callbacks,
+                                        ),
+                                        bot,
+                                        &pins,
+                                    ),
+                                );
                                 // Show active subtasks for the pinned Global Peer bot cleanly below.
                                 if !bot.active_sessions.is_empty()
                                     && (is_selected || expanded_set.contains(&bot.workspace_id))
@@ -358,25 +488,36 @@ pub fn workspace_roster(
                                     ));
                                 }
                             } else {
-                                let mut grid = view().flex_row().flex_wrap().gap(px(6.0));
-                                for bot in &pinned_bots {
-                                    let is_selected = current_sel
-                                        == Some(RosterSelection::Bot(bot.workspace_id.clone()));
-                                    grid = grid.child(pinned_grid_tile(
-                                        bot,
-                                        snap.custom_avatars
-                                            .get(&bot.workspace_id)
-                                            .map(String::as_str),
-                                        is_selected,
-                                        dark,
-                                        p,
-                                        &callbacks,
-                                    ));
+                                let cols = pinned_bots.len().min(3);
+                                for line in pinned_bots.chunks(cols) {
+                                    let mut grid = view().w_full().flex_row().gap(px(4.0));
+                                    for bot in line {
+                                        let is_selected = current_sel
+                                            == Some(RosterSelection::Bot(bot.workspace_id.clone()));
+                                        let tile = pinned_grid_tile(
+                                            bot,
+                                            snap.custom_avatars
+                                                .get(&bot.workspace_id)
+                                                .map(String::as_str),
+                                            is_selected,
+                                            dark,
+                                            p,
+                                            &callbacks,
+                                        );
+                                        grid = grid.child(drag.bind(tile, bot, &pins));
+                                    }
+                                    for _ in line.len()..cols {
+                                        grid = grid.child(view().flex_1());
+                                    }
+                                    pin_block = pin_block.child(grid);
                                 }
-                                pin_block = pin_block.child(grid);
                             }
 
-                            container = container.child(pin_block);
+                            let plate =
+                                super::surface_effects::pinned_plate(pin_block, theme.get());
+                            container = container.child(drag.dock(view().w_full(), p).child(plate));
+                        } else {
+                            container = container.child(drag.dock(view().h(px(32.)), p));
                         }
 
                         // ── 2. Regular Unpinned Bot Rows + Active Subtask Trees ──
@@ -406,7 +547,7 @@ pub fn workspace_roster(
                                     p,
                                     &callbacks,
                                 );
-                                list = list.child(row_view);
+                                list = list.child(drag.bind(row_view, bot, &pins));
                                 if show_tasks {
                                     list = list.child(subtask_tree(
                                         bot,
@@ -436,6 +577,7 @@ pub fn workspace_roster(
                     })),
             ),
         )
+        .child(drag.feedback(theme))
         .child(dynamic(move || {
             let snap = snapshot.get();
             let loc = crate::ui::i18n::Locale::from_code(&snap.locale);
@@ -473,7 +615,9 @@ fn pinned_hero_tile(
     let roster_key = bot.roster_key();
     let hover_key = roster_key.clone();
     let title = bot.display_name().to_owned();
-    let (exec_kind, manifest_id) = bot.effective_runtime();
+    let badge = crate::ui::runtime_fields::RuntimeFields::badge(bot);
+    let avatar_bot = bot.clone();
+    let custom_avatar = custom_avatar.map(str::to_owned);
     let ring_color = if is_selected {
         if dark { p.control_fill } else { p.paper_raised }
     } else {
@@ -496,20 +640,13 @@ fn pinned_hero_tile(
         .items_center()
         .gap(px(7.0))
         .cursor_pointer()
-        .bg(if is_selected {
-            p.row_active_bg
-        } else {
-            p.chrome_canvas.opacity(0.0)
-        })
-        .when(
-            bot.is_global()
-                && crate::ui::surface_effects::backdrop(false) != nsh_core::desktop::Backdrop::None,
-            |card| crate::ui::surface_effects::pinned_peer(card, dark, is_selected),
-        )
+        .test_id("pinned-cat")
         .when(!is_selected, |v| v.hover(move |s| s.bg(hover_bg)))
         .on_press_down(move || on_down())
         .on_press(move || on_select(ws_id.clone()))
-        .on_mouse_enter(move |_: &nsh_core::MouseEvent| on_enter(hover_key.clone()))
+        .on_mouse_enter(move |ev: &nsh_core::MouseEvent| {
+            on_enter(hover_key.clone(), ev.page_position.y.0 - ev.position.y.0)
+        })
         .on_mouse_leave(move |_: &nsh_core::MouseEvent| on_leave())
         .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
             on_menu(ContextMenuRequest {
@@ -520,23 +657,27 @@ fn pinned_hero_tile(
             });
         })
         .label(title.clone())
-        .child(bot_avatar_view(
-            bot.avatar_spec(),
-            custom_avatar,
-            60.0,
-            16.0,
-            dark,
-            bot.mood(),
-            exec_kind,
-            manifest_id,
-            if bot.is_global() {
-                AvatarCornerMarker::GlobalStar
-            } else {
-                AvatarCornerMarker::StatusDot(bot.status_tone())
-            },
-            ring_color,
-            p,
-        ))
+        .child(dynamic(move || {
+            let (exec_kind, manifest_id) = badge.get();
+            let bot = &avatar_bot;
+            bot_avatar_view(
+                bot.avatar_spec(),
+                custom_avatar.as_deref(),
+                60.0,
+                16.0,
+                dark,
+                bot.mood(),
+                exec_kind.as_deref(),
+                manifest_id.as_deref(),
+                if bot.is_global() {
+                    AvatarCornerMarker::GlobalStar
+                } else {
+                    AvatarCornerMarker::StatusDot(bot.status_tone())
+                },
+                ring_color,
+                p,
+            )
+        }))
         .child(
             text(title)
                 .text_size(px(FONT_SIZE_BODY))
@@ -560,7 +701,9 @@ fn pinned_grid_tile(
     let roster_key = bot.roster_key();
     let hover_key = roster_key.clone();
     let title = bot.display_name().to_owned();
-    let (exec_kind, manifest_id) = bot.effective_runtime();
+    let badge = crate::ui::runtime_fields::RuntimeFields::badge(bot);
+    let avatar_bot = bot.clone();
+    let custom_avatar = custom_avatar.map(str::to_owned);
     let ring_color = if is_selected {
         if dark { p.control_fill } else { p.paper_raised }
     } else {
@@ -575,7 +718,8 @@ fn pinned_grid_tile(
     let hover_bg = p.chrome_glass_hover;
 
     view()
-        .w(px(76.0))
+        .flex_1()
+        .min_w_0()
         .py(px(8.0))
         .px(px(4.0))
         .rounded(px(RADIUS_INSET))
@@ -583,20 +727,14 @@ fn pinned_grid_tile(
         .items_center()
         .gap(px(5.0))
         .cursor_pointer()
-        .bg(if is_selected {
-            p.row_active_bg
-        } else {
-            p.chrome_canvas.opacity(0.0)
-        })
-        .when(
-            bot.is_global()
-                && crate::ui::surface_effects::backdrop(false) != nsh_core::desktop::Backdrop::None,
-            |card| crate::ui::surface_effects::pinned_peer(card, dark, is_selected),
-        )
+        .test_id("pinned-cat")
+        .bg(super::surface_effects::pin_highlight(dark, is_selected))
         .when(!is_selected, |v| v.hover(move |s| s.bg(hover_bg)))
         .on_press_down(move || on_down())
         .on_press(move || on_select(ws_id.clone()))
-        .on_mouse_enter(move |_: &nsh_core::MouseEvent| on_enter(hover_key.clone()))
+        .on_mouse_enter(move |ev: &nsh_core::MouseEvent| {
+            on_enter(hover_key.clone(), ev.page_position.y.0 - ev.position.y.0)
+        })
         .on_mouse_leave(move |_: &nsh_core::MouseEvent| on_leave())
         .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
             on_menu(ContextMenuRequest {
@@ -607,23 +745,27 @@ fn pinned_grid_tile(
             });
         })
         .label(title.clone())
-        .child(bot_avatar_view(
-            bot.avatar_spec(),
-            custom_avatar,
-            52.0,
-            14.0,
-            dark,
-            bot.mood(),
-            exec_kind,
-            manifest_id,
-            if bot.is_global() {
-                AvatarCornerMarker::GlobalStar
-            } else {
-                AvatarCornerMarker::StatusDot(bot.status_tone())
-            },
-            ring_color,
-            p,
-        ))
+        .child(dynamic(move || {
+            let (exec_kind, manifest_id) = badge.get();
+            let bot = &avatar_bot;
+            bot_avatar_view(
+                bot.avatar_spec(),
+                custom_avatar.as_deref(),
+                52.0,
+                14.0,
+                dark,
+                bot.mood(),
+                exec_kind.as_deref(),
+                manifest_id.as_deref(),
+                if bot.is_global() {
+                    AvatarCornerMarker::GlobalStar
+                } else {
+                    AvatarCornerMarker::StatusDot(bot.status_tone())
+                },
+                ring_color,
+                p,
+            )
+        }))
         .child(
             text(title)
                 .text_size(px(FONT_SIZE_MICRO))
@@ -649,7 +791,9 @@ fn regular_bot_row(
     let roster_key = bot.roster_key();
     let hover_key = roster_key.clone();
     let title = bot.display_name().to_owned();
-    let (exec_kind, manifest_id) = bot.effective_runtime();
+    let badge = crate::ui::runtime_fields::RuntimeFields::badge(bot);
+    let avatar_bot = bot.clone();
+    let custom_avatar = custom_avatar.map(str::to_owned);
 
     let preview_clean = bot_preview(bot, strings);
     let preview_text = if !preview_clean.is_empty() {
@@ -689,10 +833,18 @@ fn regular_bot_row(
     let hover_bg = p.chrome_glass_hover;
 
     view()
+        .test_id(&format!("roster-row-{hover_key}"))
         .w_full()
         .px(px(8.0))
         .py(px(7.0))
-        .rounded(px(RADIUS_ROW))
+        .rounded(px(11.))
+        .when(is_selected, |v| {
+            v.shadow(super::theme::rim(if dark {
+                FrostTheme::Obsidian
+            } else {
+                FrostTheme::Paper
+            }))
+        })
         .flex_row()
         .items_center()
         .gap(px(10.0))
@@ -705,7 +857,9 @@ fn regular_bot_row(
         .when(!is_selected, |v| v.hover(move |s| s.bg(hover_bg)))
         .on_press_down(move || on_down())
         .on_press(move || on_select(ws_id.clone()))
-        .on_mouse_enter(move |_: &nsh_core::MouseEvent| on_enter(hover_key.clone()))
+        .on_mouse_enter(move |ev: &nsh_core::MouseEvent| {
+            on_enter(hover_key.clone(), ev.page_position.y.0 - ev.position.y.0)
+        })
         .on_mouse_leave(move |_: &nsh_core::MouseEvent| on_leave())
         .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
             on_menu(ContextMenuRequest {
@@ -716,19 +870,23 @@ fn regular_bot_row(
             });
         })
         .label(title.clone())
-        .child(bot_avatar_view(
-            bot.avatar_spec(),
-            custom_avatar,
-            36.0,
-            RADIUS_ROW,
-            dark,
-            bot.mood(),
-            exec_kind,
-            manifest_id,
-            AvatarCornerMarker::StatusDot(bot.status_tone()),
-            ring_color,
-            p,
-        ))
+        .child(dynamic(move || {
+            let (exec_kind, manifest_id) = badge.get();
+            let bot = &avatar_bot;
+            bot_avatar_view(
+                bot.avatar_spec(),
+                custom_avatar.as_deref(),
+                36.0,
+                RADIUS_ROW,
+                dark,
+                bot.mood(),
+                exec_kind.as_deref(),
+                manifest_id.as_deref(),
+                AvatarCornerMarker::StatusDot(bot.status_tone()),
+                ring_color,
+                p,
+            )
+        }))
         .child(
             view()
                 .flex_1()
@@ -825,7 +983,7 @@ fn subtask_tree(
                         .text_size(px(FONT_SIZE_MICRO))
                         .truncate()
                         .flex_1()
-                        .text_color(if tone == StatusTone::Warn {
+                        .text_color(if tone == StatusTone::Warning {
                             p.graphite_base
                         } else {
                             p.graphite_soft
@@ -1090,6 +1248,9 @@ mod tests {
         let zh = UiStrings::for_locale(crate::ui::i18n::Locale::from_code("zh-CN"));
         let bot:BotListItem=serde_json::from_value(serde_json::json!({"preview":"Agent unavailable","lastPreviewCard":{"kind":"agent_unavailable","errorCode":"runtime_protocol_timeout"}})).unwrap();
         assert_eq!(bot_preview(&bot, zh), "助手暂不可用");
+        let mut bot = bot;
+        bot.state.running = 1;
+        assert_eq!(bot_preview(&bot, zh), "正在处理…");
     }
 
     #[test]
@@ -1102,5 +1263,100 @@ mod tests {
             strip_preview_markdown("> ```rs\nlet x = 1;\n```\n已通过核验"),
             "已通过核验"
         );
+    }
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+    use nsh_core::geometry::point;
+    #[component]
+    fn Harness() -> impl IntoElement {
+        let drag = Drag::new();
+        let order = signal(vec!["bot:peer".to_owned()]);
+        let clicks = signal(0);
+        provide_context(super::super::shell_wave4::SettingsDispatch(Rc::new(
+            move |cmd| {
+                if let crate::state::AppCommand::SavePins(next) = cmd {
+                    order.set(next);
+                }
+            },
+        )));
+        view()
+            .w(px(240.))
+            .h(px(480.))
+            .element_ref(&drag.list)
+            .child(dynamic(move || {
+                let pins = order.get();
+                let tile = drag.bind(
+                    view()
+                        .label("project bot")
+                        .w(px(74.))
+                        .h(px(70.))
+                        .on_press(move || clicks.update(|n| *n += 1)),
+                    &BotListItem {
+                        workspace_id: "a".into(),
+                        ..Default::default()
+                    },
+                    &pins,
+                );
+                let mut dock = view()
+                    .element_ref(&drag.area)
+                    .h(px(80.))
+                    .w_full()
+                    .flex_row()
+                    .child(view().w(px(82.)));
+                if pins.len() > 1 {
+                    if pins.get(1).is_some_and(|v| v == "bot:b") {
+                        dock = dock.child(view().w(px(82.)));
+                    }
+                    dock = dock.child(tile);
+                    view().child(dock)
+                } else {
+                    view().child(dock).child(tile)
+                }
+            }))
+            .child(text(move || {
+                format!("{} · {}", order.get().join(","), clicks.get())
+            }))
+            .child(
+                view()
+                    .label("add peer")
+                    .h(px(30.))
+                    .on_press(move || order.update(|v| v.insert(1, "bot:b".into()))),
+            )
+    }
+    #[test]
+    fn pointer_pins_unpins_and_preserves_click() {
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(
+            nsh_testing::windowed_root::<Harness>(),
+        ))
+        .unwrap();
+        app.wait_for("text:bot:peer · 0").unwrap();
+        app.press("label:project bot").unwrap();
+        app.wait_for("text:bot:peer · 1").unwrap();
+        app.drag(
+            "label:project bot",
+            point(px(90.), px(-75.)),
+            Default::default(),
+        )
+        .unwrap();
+        app.wait_for("text:bot:peer,bot:a · 1").unwrap();
+        app.press("label:add peer").unwrap();
+        app.wait_for("text:bot:peer,bot:b,bot:a · 1").unwrap();
+        app.drag(
+            "label:project bot",
+            point(px(-105.), px(0.)),
+            Default::default(),
+        )
+        .unwrap();
+        app.wait_for("text:bot:peer,bot:a,bot:b · 1").unwrap();
+        app.drag(
+            "label:project bot",
+            point(px(0.), px(100.)),
+            Default::default(),
+        )
+        .unwrap();
+        app.wait_for("text:bot:peer,bot:b · 1").unwrap();
     }
 }

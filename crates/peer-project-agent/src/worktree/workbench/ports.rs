@@ -37,6 +37,7 @@ fn budget(until: Instant) -> Probe<Duration> {
 #[cfg(any(target_os = "macos", windows, test))]
 fn command(mut cmd: std::process::Command, until: Instant) -> Probe<String> {
     use std::{io::Read, process::Stdio};
+    let directory_scan = cmd.get_args().any(|arg| arg == "+D");
     budget(until)?;
     let mut child = cmd
         .stdin(Stdio::null())
@@ -86,7 +87,7 @@ fn command(mut cmd: std::process::Command, until: Instant) -> Probe<String> {
     if !status.success()
         && !(cfg!(target_os = "macos")
             && status.code() == Some(1)
-            && stdout.is_empty()
+            && (stdout.is_empty() || directory_scan)
             && stderr.is_empty())
     {
         return Err("unavailable");
@@ -165,4 +166,41 @@ fn adr160_probe_bounds() {
         Err("timeout")
     );
     assert!(start.elapsed() < Duration::from_millis(1500));
+}
+
+/// A detached legacy child may have lost its supervisor group. Limit discovery
+/// to processes whose working directory is inside the specific checkout.
+pub(crate) fn checkout(path: &std::path::Path, mut pids: BTreeSet<u32>) -> Probe<(bool, Vec<u16>)> {
+    let until = Instant::now() + Duration::from_secs(4);
+    #[cfg(target_os = "macos")]
+    if path.is_dir() {
+        let mut cmd = std::process::Command::new("/usr/sbin/lsof");
+        cmd.args(["-nP", "-a", "-d", "cwd", "-Fp", "+D"]).arg(path);
+        for line in command(cmd, until)?.lines() {
+            if let Some(id) = line.strip_prefix('p') {
+                pids.insert(id.parse().map_err(|_| "unavailable")?);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    for entry in std::fs::read_dir("/proc").map_err(io)? {
+        budget(until)?;
+        let e = entry.map_err(io)?;
+        if let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>()
+            && std::fs::read_link(e.path().join("cwd")).is_ok_and(|p| p.starts_with(path))
+        {
+            pids.insert(pid);
+        }
+    }
+    #[cfg(windows)]
+    let _ = path;
+    if pids.is_empty() {
+        return Ok((false, vec![]));
+    }
+    // A failed socket scan cannot invalidate an already observed process.
+    let Ok(sockets) = platform::listen(&pids, until) else {
+        return Ok((true, vec![]));
+    };
+    let ports = sockets.into_values().flatten().collect::<BTreeSet<_>>();
+    Ok((true, ports.into_iter().collect()))
 }

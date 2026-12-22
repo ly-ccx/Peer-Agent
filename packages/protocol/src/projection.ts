@@ -21,10 +21,10 @@ function shape<A extends Fields, B extends Fields = {}>(required: A, optional?: 
 export const DELIVERY_CONTRACTS = ["research_report", "conditional_fix", "code_patch"] as const;
 export const isDeliveryContract = oneOf(DELIVERY_CONTRACTS);
 export type DeliveryContract = Infer<typeof isDeliveryContract>;
-export const FAILURE_STAGES = ["profile", "frozen", "admission", "selection", "config", "oauth", "helper_lookup", "helper_spawn", "helper_get", "model_load", "verification", "timeline"] as const;
+export const FAILURE_STAGES = ["profile", "frozen", "admission", "selection", "config", "oauth", "helper_lookup", "helper_spawn", "helper_get", "model_load", "codex_turn", "acp_turn", "claude_turn", "lease_recovery", "verification", "timeline"] as const;
 export const isFailureStage = oneOf(FAILURE_STAGES);
 export type FailureStage = Infer<typeof isFailureStage>;
-export const CAUSE_CODES = ["PROFILE_MISSING", "BINDING_INVALID", "ADMISSION_DENIED", "OAUTH_FAILED", "MODEL_LOAD_FAILED", "VERIFIER_UNAVAILABLE", "TIMELINE_FAILED", "HELPER_INVALID_REPLY", "HELPER_EXIT_FAILED", "CONFIG_READ_FAILED", "MODEL_MISMATCH", "HELPER_NOT_FOUND", "HELPER_DENIED", "HELPER_TIMEOUT", "CREDENTIAL_MISSING", "PREPARATION_TIMEOUT", "UNKNOWN"] as const;
+export const CAUSE_CODES = ["PROFILE_MISSING", "BINDING_INVALID", "ADMISSION_DENIED", "OAUTH_FAILED", "MODEL_LOAD_FAILED", "VERIFIER_UNAVAILABLE", "TIMELINE_FAILED", "HELPER_INVALID_REPLY", "HELPER_EXIT_FAILED", "CONFIG_READ_FAILED", "MODEL_MISMATCH", "HELPER_NOT_FOUND", "HELPER_DENIED", "HELPER_TIMEOUT", "CREDENTIAL_MISSING", "PREPARATION_TIMEOUT", "STREAM_DISCONNECTED", "PROCESS_EXITED", "PROTOCOL_TIMEOUT", "FRAME_LIMIT", "INVALID_FRAME", "ENGINE_ERROR", "APPROVAL_UNRECONCILED", "STOP_UNCONFIRMED", "LEASE_EXPIRED", "EXECUTION_INTERRUPTED",  "UNKNOWN"] as const;
 export const isCauseCode = oneOf(CAUSE_CODES);
 export type CauseCode = Infer<typeof isCauseCode>;
 export const HELPER_LOOKUP_SOURCES = ["bundle_sibling", "verified_override", "native_sibling", "none"] as const;
@@ -102,6 +102,8 @@ const isFailureFields = shape({
   userSafeMessage: str,
 }, {
   providerRef: ref,
+  lastObservationAgeMs: uint,
+  stopConfirmed: bool,
   durationMs: positiveUint,
 });
 type FailureFields = Infer<typeof isFailureFields>;
@@ -122,6 +124,16 @@ const messages: Record<CauseCode, [string,string]> = {
   HELPER_TIMEOUT: ["凭据助手超时", "Helper timeout."],
   CREDENTIAL_MISSING: ["缺少凭据", "Credential missing."],
   PREPARATION_TIMEOUT: ["准备超时", "Preparation timeout."],
+  STREAM_DISCONNECTED: ["连接意外断开", "Connection lost"],
+  PROCESS_EXITED: ["执行进程意外退出", "Process exited unexpectedly"],
+  PROTOCOL_TIMEOUT: ["等待响应超时", "Response timed out"],
+  FRAME_LIMIT: ["响应过大", "Response too large"],
+  INVALID_FRAME: ["响应格式异常", "Invalid response"],
+  ENGINE_ERROR: ["引擎报告错误", "Engine reported an error"],
+  APPROVAL_UNRECONCILED: ["操作结果未确认", "Operation result unconfirmed"],
+  STOP_UNCONFIRMED: ["未能确认停止", "Stop unconfirmed"],
+  LEASE_EXPIRED: ["后台执行租约已过期，未能确认最终结果", "Execution lease expired, outcome unconfirmed"],
+  EXECUTION_INTERRUPTED: ["执行中断", "Execution interrupted"],
   UNKNOWN: ["操作未完成", "Unknown."],
 };
 export type FailureV1 = Readonly<FailureFields>;
@@ -253,6 +265,7 @@ export const isTurnAttemptProjection = shape({
   retryable: bool,
   actionIds: list(str),
 }, {
+  createdAtMs: uint,
   parentAttemptId: str,
   supersededByAttemptId: str,
   replacementState: str,

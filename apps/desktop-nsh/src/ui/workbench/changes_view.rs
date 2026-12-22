@@ -51,80 +51,109 @@ pub fn workbench_changes_view(
     let short_base: String = snap.base_sha.chars().take(8).collect();
     let short_head: String = snap.head_sha.chars().take(8).collect();
 
-    let header = raised_section_card(theme)
-        .p(px(11.0))
-        .flex_col()
-        .gap(px(7.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(peer_icon(PeerIconName::GitBranch, 14.0, p.graphite_soft))
-                        .child(
-                            text(snap.branch.clone())
-                                .font_family(FONT_STACK_MONO)
-                                .text_size(px(FONT_SIZE_META))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.graphite_base),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            text(format!("+{total_ins}"))
-                                .font_family(FONT_STACK_MONO)
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .text_color(p.diff_add_fg),
-                        )
-                        .child(
-                            text(format!("-{total_del}"))
-                                .font_family(FONT_STACK_MONO)
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .text_color(p.diff_del_fg),
-                        ),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(format!(
-                        "{}: {} ({short_base} .. {short_head})",
-                        strings.wb_changes_baseline_label, snap.base_ref
-                    ))
+    let header = if snap.base_sha.is_empty() {
+        let count = snap.files.len();
+        let n = if strings.locale.is_zh() {
+            format!("{count} 个变更")
+        } else {
+            format!("{count} changes")
+        };
+        raised_section_card(theme)
+            .p(px(11.))
+            .flex_row()
+            .gap(px(6.))
+            .items_center()
+            .child(peer_icon(PeerIconName::GitBranch, 14., p.graphite_soft))
+            .child(
+                text(snap.branch.clone())
+                    .truncate()
+                    .flex_1()
+                    .text_size(px(FONT_SIZE_META))
+                    .text_color(p.graphite_base),
+            )
+            .child(
+                text(short_head.clone())
                     .font_family(FONT_STACK_MONO)
                     .text_size(px(FONT_SIZE_MICRO))
                     .text_color(p.graphite_soft),
-                )
-                .child(status_dot(
-                    if snap.pre_merge_ready {
-                        StatusTone::Good
-                    } else {
-                        StatusTone::Warn
-                    },
-                    7.0,
-                    None,
-                    p,
-                )),
-        )
-        .child(primary_button(
-            theme,
-            strings.wb_changes_pre_merge_check,
-            Some(PeerIconName::ShieldCheck),
-            move || on_pre_merge_check(),
-        ));
+            )
+            .child(neutral_badge(theme, n))
+    } else {
+        raised_section_card(theme)
+            .p(px(11.0))
+            .flex_col()
+            .gap(px(7.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(peer_icon(PeerIconName::GitBranch, 14.0, p.graphite_soft))
+                            .child(
+                                text(snap.branch.clone())
+                                    .font_family(FONT_STACK_MONO)
+                                    .text_size(px(FONT_SIZE_META))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.graphite_base),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                text(format!("+{total_ins}"))
+                                    .font_family(FONT_STACK_MONO)
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .text_color(p.diff_add_fg),
+                            )
+                            .child(
+                                text(format!("-{total_del}"))
+                                    .font_family(FONT_STACK_MONO)
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .text_color(p.diff_del_fg),
+                            ),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(format!(
+                            "{}: {} ({short_base} .. {short_head})",
+                            strings.wb_changes_baseline_label, snap.base_ref
+                        ))
+                        .font_family(FONT_STACK_MONO)
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .text_color(p.graphite_soft),
+                    )
+                    .child(status_dot(
+                        if snap.pre_merge_ready {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Warning
+                        },
+                        7.0,
+                        None,
+                        p,
+                    )),
+            )
+            .child(primary_button(
+                theme,
+                strings.wb_changes_pre_merge_check,
+                Some(PeerIconName::ShieldCheck),
+                move || on_pre_merge_check(),
+            ))
+    };
 
     let hover_bg = p.paper_hover;
     let mut file_rows = view().flex_col().gap(px(4.0));
@@ -167,17 +196,22 @@ pub fn workbench_changes_view(
                         .items_center()
                         .gap(px(5.0))
                         .flex_shrink_0()
-                        .child(
-                            text(format!("+{}", file.insertions))
-                                .font_family(FONT_STACK_MONO)
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .text_color(p.diff_add_fg),
-                        )
-                        .child(
-                            text(format!("-{}", file.deletions))
-                                .font_family(FONT_STACK_MONO)
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .text_color(p.diff_del_fg),
+                        .when(
+                            !snap.base_sha.is_empty() || file.insertions + file.deletions > 0,
+                            |v| {
+                                v.child(
+                                    text(format!("+{}", file.insertions))
+                                        .font_family(FONT_STACK_MONO)
+                                        .text_size(px(FONT_SIZE_MICRO))
+                                        .text_color(p.diff_add_fg),
+                                )
+                                .child(
+                                    text(format!("-{}", file.deletions))
+                                        .font_family(FONT_STACK_MONO)
+                                        .text_size(px(FONT_SIZE_MICRO))
+                                        .text_color(p.diff_del_fg),
+                                )
+                            },
                         )
                         .child(peer_icon(PeerIconName::ChevronRight, 12.0, p.graphite_mute)),
                 ),

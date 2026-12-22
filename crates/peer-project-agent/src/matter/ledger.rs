@@ -281,6 +281,7 @@ impl MatterService {
         let op = user_operation(scope, operation_id);
         self.mutate(&op, &json!(["close", id, versions.revision, versions.brief_revision, input]), |tx| {
             let mut doc = checked(tx, id, versions)?;
+            if *force && !*reconcile_unknown && (doc["status"]=="cancelled" || doc["cancelSettling"]==true){return Ok(cancel_ack(&doc))}
             if *reconcile_unknown {
                 if tx.is_workspace_quarantined()? {
                     return Err(MatterError::Rejected("WORKSPACE_QUARANTINED"));
@@ -331,15 +332,14 @@ impl MatterService {
                 } else {
                     tx.cancel_pending_notices(id)?;
                     tx.cancel_blocked_preparations(id)?;
-                    let settling = tx.has_unsettled_execution(id)?;
+                    let settling = tx.has_unsettled_execution(id)? || tx.has_unreconciled_fence(id)?;
+                    finalize_cancel(&mut doc)?;
                     doc["cancelReason"] = json!(reason);
                     doc["cancelSettling"] = json!(settling);
                     let audit = json!({"forceReason":reason, "closingBlockers":blockers, "cancelSettling":settling});
                     let activity = op.record(tx, &doc, "matter_force_closed", reason, audit)?;
                     if settling {
                         tx.request_stop(id, &activity.activity_id)?;
-                    } else {
-                        finalize_cancel(&mut doc)?;
                     }
                     activity
                 }

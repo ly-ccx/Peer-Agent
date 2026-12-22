@@ -106,8 +106,7 @@ pub fn resolve_capsule_summary(
     let effort_segments = unique_effort_segments(&raw_efforts, strings);
     let effort_raw = binding
         .and_then(|b| b.effort.as_deref())
-        .filter(|e| !e.trim().is_empty())
-        .or_else(|| effort_segments.first().map(|(wire, _)| wire.as_str()))
+        .filter(|e| *e != "default" && effort_segments.iter().any(|(wire, _)| wire == e))
         .unwrap_or("");
     let effort_label = if effort_raw.is_empty() {
         String::new()
@@ -125,85 +124,154 @@ pub fn unified_runtime_capsule_trigger(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     catalog: RuntimeCatalogState,
-    binding: Option<RuntimeBinding>,
+    binding: Memo<Option<RuntimeBinding>>,
+    anchor: Signal<nsh_core::element::ElementRef>,
     popover_open: Signal<bool>,
     airspace: OverlayAirspaceCoordinator,
     compact: bool,
+    slot: Option<(Signal<Option<String>>, String)>,
 ) -> View {
-    let p = theme.get().palette();
-    let dark = theme.get().is_dark();
-    let (kind, manifest, model_label, effort_label) =
-        resolve_capsule_summary(&catalog, binding.as_ref(), strings);
-    let hover_bg = p.control_hover;
-    let ring = p.focus_ring;
-    let aria = if effort_label.is_empty() {
-        model_label.clone()
+    let live = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    let button = if slot.is_some() {
+        nsh_core::element::element_ref()
     } else {
-        format!("{model_label} · {effort_label}")
+        anchor.get_untracked()
     };
-
     view()
-        .h(px(30.0))
-        .px(px(if compact { 8.0 } else { 10.0 }))
-        .rounded(px(RADIUS_PILL))
-        .bg(p.control_fill)
-        .hover(move |s| s.bg(hover_bg))
-        .focus_visible(move |s| {
-            s.outline(px(2.0))
-                .outline_offset(px(1.0))
-                .outline_color(ring)
-        })
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
         .min_w_0()
-        .cursor_pointer()
-        .on_press(move || {
-            let next = !popover_open.get_untracked();
-            popover_open.set(next);
-            airspace.set_open(OVERLAY_RUNTIME_CAPSULE, next);
-        })
-        .label(aria)
-        .child(executor_brand_icon(&kind, manifest.as_deref(), 14.0, dark))
-        .child(
-            text(model_label)
-                .text_size(px(FONT_SIZE_META))
-                .font_weight(FontWeight::MEDIUM)
-                .truncate()
-                .text_color(p.graphite_base),
-        )
-        .when(!effort_label.is_empty() && !compact, |r| {
-            r.child(
-                text(effort_label)
-                    .text_size(px(FONT_SIZE_MICRO))
-                    .whitespace_nowrap()
-                    .text_color(p.graphite_soft),
-            )
-        })
-        .child(peer_icon(
-            if popover_open.get() {
-                PeerIconName::ChevronUp
+        .element_ref(&button)
+        .child(dynamic(move || {
+            let slot = slot.clone();
+            let routing = slot.is_some();
+            let selected = slot
+                .as_ref()
+                .is_none_or(|(current, id)| current.get().as_ref() == Some(id));
+            let binding = binding.get();
+            let catalog = live
+                .map(|f| f.catalog.get())
+                .unwrap_or_else(|| catalog.clone());
+            let p = theme.get().palette();
+            let dark = theme.get().is_dark();
+            let (kind, manifest, model_label, effort_label) =
+                resolve_capsule_summary(&catalog, binding.as_ref(), strings);
+            let hover_bg = p.control_hover;
+            let ring = p.focus_ring;
+            let aria = if effort_label.is_empty() {
+                model_label.clone()
             } else {
-                PeerIconName::ChevronDown
-            },
-            12.0,
-            p.graphite_soft,
-        ))
+                format!("{model_label} · {effort_label}")
+            };
+
+            view()
+                .when(slot.is_some(), |v| v.w(px(284.)).justify_between())
+                .h(px(if slot.is_some() { 34. } else { 30. }))
+                .px(px(if compact { 8.0 } else { 10.0 }))
+                .rounded(px(if slot.is_some() {
+                    RADIUS_ROW
+                } else {
+                    RADIUS_PILL
+                }))
+                .bg(p.control_fill)
+                .hover(move |s| s.bg(hover_bg))
+                .focus_visible(move |s| {
+                    s.outline(px(2.0))
+                        .outline_offset(px(1.0))
+                        .outline_color(ring)
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .min_w_0()
+                .cursor_pointer()
+                .on_press(move || {
+                    if let Some((active, id)) = &slot {
+                        anchor.set(button);
+                        active.set(Some(id.clone()));
+                    }
+                    let next = !popover_open.get_untracked();
+                    popover_open.set(next);
+                    airspace.set_open(OVERLAY_RUNTIME_CAPSULE, next);
+                })
+                .label(aria)
+                .child(executor_brand_icon(&kind, manifest.as_deref(), 14.0, dark))
+                .when(routing, |r| {
+                    r.child(
+                        text(
+                            catalog
+                                .engine_for_binding(binding.as_ref())
+                                .map(|e| e.display_name.clone())
+                                .unwrap_or_else(|| kind.clone()),
+                        )
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .text_color(p.graphite_soft)
+                        .max_w(px(90.))
+                        .truncate(),
+                    )
+                    .child(view().w(px(1.)).h(px(12.)).bg(p.hairline))
+                })
+                .child(
+                    text(model_label)
+                        .when(routing, |t| t.flex_1())
+                        .text_size(px(FONT_SIZE_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .text_color(p.graphite_base),
+                )
+                .when(!effort_label.is_empty(), |r| {
+                    r.child(
+                        text(format!("· {effort_label}"))
+                            .text_size(px(FONT_SIZE_MICRO))
+                            .whitespace_nowrap()
+                            .text_color(p.graphite_soft),
+                    )
+                })
+                .when(
+                    binding.as_ref().is_some_and(|b| {
+                        b.fast_mode == Some(true)
+                            && catalog.engine_for_binding(Some(b)).is_some_and(|e| {
+                                e.models.iter().any(|m| {
+                                    m.supports_fast_mode
+                                        && b.model.as_deref().is_some_and(|id| m.matches_key(id))
+                                })
+                            })
+                    }),
+                    |v| {
+                        v.child(
+                            peer_icon(PeerIconName::Bolt, 14., p.graphite_base)
+                                .test_id("fast-indicator"),
+                        )
+                    },
+                )
+                .child(peer_icon(
+                    if selected && popover_open.get() {
+                        PeerIconName::ChevronUp
+                    } else {
+                        PeerIconName::ChevronDown
+                    },
+                    12.0,
+                    p.graphite_soft,
+                ))
+        }))
 }
 
 /// Renders the unified single floating popover (left engines, right dynamic models,
 /// bottom borderless reasoning-effort segmented control) anchored cleanly
-/// above the bottom-right composer toolbar.
+/// next to its measured trigger, flipping above it when needed.
 #[allow(clippy::too_many_arguments)]
 pub fn unified_runtime_popover_overlay(
+    presence: crate::ui::motion::Presence,
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     catalog: RuntimeCatalogState,
-    current_binding: Option<RuntimeBinding>,
+    choice: Memo<Option<RuntimeBinding>>,
+    anchor: Signal<nsh_core::element::ElementRef>,
     popover_open: Signal<bool>,
     airspace: OverlayAirspaceCoordinator,
     on_commit: Rc<dyn Fn(RuntimeBinding)>,
 ) -> AnyElement {
+    let live = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    let catalog = live.map(|f| f.catalog.get_untracked()).unwrap_or(catalog);
+    let current_binding = choice.get_untracked();
     let initial_engine_id = catalog
         .engine_for_binding(current_binding.as_ref())
         .map(|e| e.id.clone())
@@ -214,32 +282,65 @@ pub fn unified_runtime_popover_overlay(
         .as_ref()
         .and_then(|b| b.model.clone())
         .unwrap_or_default();
-    let active_effort_initial = current_binding
-        .as_ref()
-        .and_then(|b| b.effort.clone())
-        .unwrap_or_default();
     let active_model_sig = signal(active_model_initial);
     let selected_effort_idx = signal(0usize);
 
-    overlay()
-        .w_full()
-        .h_full()
-        .child(view().absolute().inset_0().on_press(move || {
-            popover_open.set(false);
-            airspace.set_open(OVERLAY_RUNTIME_CAPSULE, false);
-        }))
+    let dismiss = move || {
+        popover_open.set(false);
+        airspace.set_open(OVERLAY_RUNTIME_CAPSULE, false);
+    };
+    let catalog_for_choice = catalog.clone();
+    // Track confirmed and optimistic model changes, including rollback.
+    effect(move || {
+        if let Some(binding) = choice.get()
+            && let Some(engine) = catalog_for_choice.engine_for_binding(Some(&binding))
+        {
+            if browsing_engine_id.get_untracked() != engine.id {
+                browsing_engine_id.set(engine.id.clone());
+            }
+            let model = binding.model.unwrap_or_default();
+            if active_model_sig.get_untracked() != model {
+                active_model_sig.set(model);
+            }
+        }
+    });
+    // Anchored NSH overlays can create a separate AppKit panel outside the
+    // window. Keep the picker in the root and measure in scrolled page space.
+    let trigger = signal(None);
+    let height = signal(336_f32);
+    effect(move || {
+        let _viewport = nsh_core::element::window();
+        let button = anchor.get();
+        let _measure = spawn(async move {
+            let _ = trigger.try_set(button.measure().await);
+        });
+    });
+    overlay().w_full().h_full().pointer_events(move||presence.pointer()).accessibility_elements_hidden(move||!presence.interactive.get())
+        .on_cancel(dismiss)
+        .child(view().absolute().inset_0().on_press(dismiss))
         .child(
-            view()
-                .absolute()
-                .bottom(px(88.0))
-                .right(px(36.0))
-                .w(px(452.0))
+            presence.bind(view().absolute())
+                .w(move ||px(480_f32.min(nsh_core::element::window().width.0-20.)))
+                .on_layout(move |b:&nsh_core::Bounds<nsh_core::Points>|height.set(b.size.height.0))
+                .left(move || {
+                    let max = (nsh_core::element::window().width.0-490.).max(10.);
+                    px(trigger.get().map_or(max,|m|(m.page.x.0+m.frame.size.width.0-480.).clamp(10.,max)))
+                })
+                .top(move || {
+                    let limit=(nsh_core::element::window().height.0-height.get()-10.).max(10.);
+                    px(trigger.get().map_or(limit,|m|{
+                        let below=m.page.y.0+m.frame.size.height.0+6.;
+                        let above=m.page.y.0-height.get()-6.;
+                        if below<=limit {below.max(10.)} else {above.clamp(10.,limit)}
+                    }))
+                })
                 .child(dynamic(move || {
                     let p = crate::ui::surface_effects::panel_palette(
                         theme.get(),
                         crate::ui::surface_effects::Panel::Composer,
                     );
                     let dark = theme.get().is_dark();
+                    let catalog=live.map(|f|f.catalog.get()).unwrap_or_else(||catalog.clone());
                     let active_eid = browsing_engine_id.get();
                     let active_engine: Option<&RuntimeEngineOption> = catalog
                         .engines
@@ -248,23 +349,17 @@ pub fn unified_runtime_popover_overlay(
                         .or_else(|| catalog.engines.first());
 
                     let engines = &catalog.engines;
-                    let mut left_col = view()
-                        .w(px(146.0))
-                        .p(px(8.0))
-                        .bg(p.paper_sunken)
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            text(strings.runtime_engines_heading)
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.graphite_fade),
-                        );
-
+                    let heading = |title: &'static str| {
+                        text(title).px(px(16.)).pt(px(12.)).pb(px(7.))
+                            .text_size(px(FONT_SIZE_MICRO))
+                            .font_weight(FontWeight::MEDIUM).text_color(p.graphite_fade)
+                    };
+                    let rows = || view().w_full().px(px(8.)).pb(px(8.)).flex_col().gap(px(3.));
+                    let mut left_col = rows();
                     for eng in engines {
                         let eid = eng.id.clone();
+                        let kind=eng.kind.clone();
+                        let instance=eng.instance_id.clone();
                         let default_mid = eng
                             .models
                             .iter()
@@ -281,9 +376,9 @@ pub fn unified_runtime_popover_overlay(
                                 .py(px(6.0))
                                 .rounded(px(RADIUS_ROW))
                                 .bg(if selected {
-                                    p.paper_raised
+                                    p.control_fill
                                 } else {
-                                    p.paper_sunken.opacity(0.0)
+                                    p.control_fill.opacity(0.0)
                                 })
                                 .hover(move |s| s.bg(hover_bg))
                                 .flex_row()
@@ -291,11 +386,12 @@ pub fn unified_runtime_popover_overlay(
                                 .gap(px(7.0))
                                 .cursor_pointer()
                                 .on_press(move || {
-                                    browsing_engine_id.set(eid.clone());
-                                    if !default_mid.is_empty() {
+                                    if let Some(previous)=choice.get_untracked().filter(|binding|binding.kind==kind && binding.instance_id==instance){
+                                        active_model_sig.set(previous.model.unwrap_or_default());
+                                    }else if !default_mid.is_empty() {
                                         active_model_sig.set(default_mid.clone());
                                     }
-                                    selected_effort_idx.set(0);
+                                    browsing_engine_id.set(eid.clone());
                                 })
                                 .label(eng.display_name.clone())
                                 .child(executor_brand_icon(
@@ -319,41 +415,26 @@ pub fn unified_runtime_popover_overlay(
                         );
                     }
 
-                    let mut right_col = view()
-                        .flex_1()
-                        .min_w_0()
-                        .p(px(8.0))
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            text(strings.runtime_models_heading)
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.graphite_fade),
-                        );
-
-                    let current_model_id = active_model_sig.get();
-                    let effective_model_for_engine: Option<String> =
-                        active_engine.and_then(|eng| {
-                            eng.models
-                                .iter()
-                                .find(|m| m.matches_key(&current_model_id))
-                                .or_else(|| eng.models.iter().find(|m| m.is_default))
-                                .or_else(|| eng.models.first())
-                                .map(|m| m.id.clone())
-                        });
-
-                    let mut effort_segments: Vec<(String, String)> = Vec::new();
-                    if let Some(eng) = active_engine {
-                        let raw_efforts =
-                            eng.efforts_for_model(effective_model_for_engine.as_deref());
-                        effort_segments = unique_effort_segments(&raw_efforts, strings);
-
+                    let mut right_col = rows();
+                    let engine=active_engine.cloned();
+                    let selected_model=computed(move||{
+                        let current=active_model_sig.get();
+                        engine.as_ref().and_then(|eng|{
+                            eng.models.iter().find(|m|m.matches_key(&current))
+                            .or_else(||eng.models.iter().find(|m|m.is_default))
+                            .or_else(||eng.models.first()).map(|m|m.id.clone())
+                        })
+                    });
+                    if let Some(eng)=active_engine {
                         if eng.models.is_empty() {
                             right_col = right_col.child(
-                                text(strings.runtime_no_models)
+                                text(match (eng.diagnostic.as_deref(),strings.locale.is_zh()){
+                                    (Some("runtime_account_unverified"),true)=>"请在设置的执行引擎中配置此账号，再检查可用模型。",
+                                    (Some("runtime_account_unverified"),false)=>"Configure this account in the engine settings, then check for models.",
+                                    (Some(_),true)=>"未能获取模型，请在设置中检查此引擎。",
+                                    (Some(_),false)=>"Could not load models. Check this engine in Settings.",
+                                    _=>strings.runtime_no_models,
+                                })
                                     .px(px(8.0))
                                     .py(px(12.0))
                                     .text_size(px(FONT_SIZE_META))
@@ -361,12 +442,18 @@ pub fn unified_runtime_popover_overlay(
                             );
                         } else {
                             let is_peer = eng.kind.eq_ignore_ascii_case("peer");
-                            for model in &eng.models {
-                                let is_selected = effective_model_for_engine.as_deref()
-                                    == Some(model.id.as_str());
+                            let current=selected_model.get_untracked();
+                            let mut visible:Vec<_>=eng.models.iter().collect();
+                            if let Some(i)=visible.iter().position(|m|current.as_ref()==Some(&m.id)) && i>=5 {
+                                let chosen=visible.remove(i);
+                                visible.insert(0,chosen);
+                            }
+                            for model in visible {
+                                let mid=model.id.clone();
+                                let is_selected = computed(move||selected_model.with(|id|id.as_ref()==Some(&mid)));
                                 let hover_bg = p.menu_item_hover;
                                 let commit_cb = Rc::clone(&on_commit);
-                                let model_id_click = model.id.clone();
+
                                 let safe_label = if looks_like_uuid(&model.label) {
                                     model
                                         .model_slug
@@ -381,7 +468,7 @@ pub fn unified_runtime_popover_overlay(
                                 let chosen_effort = model.default_effort.clone().or_else(|| {
                                     model_efforts.first().map(|(wire, _)| wire.clone())
                                 });
-                                let next_binding = RuntimeBinding {
+                                let next_binding = RuntimeBinding {fast_mode: None,
                                     kind: eng.kind.clone(),
                                     instance_id: eng.instance_id.clone(),
                                     model: Some(model.id.clone()),
@@ -394,12 +481,12 @@ pub fn unified_runtime_popover_overlay(
                                     !prov.is_empty() && !safe_label.contains(prov.as_str())
                                 });
                                 right_col = right_col.child(
-                                    view()
+                                    view().when(subtitle_prov.is_none(),|r|r.h(px(27.)).flex_shrink_0())
                                         .w_full()
                                         .px(px(8.0))
-                                        .py(px(7.0))
+                                        .py(px(6.0))
                                         .rounded(px(RADIUS_ROW))
-                                        .bg(if is_selected {
+                                        .bg(move||if is_selected.get() {
                                             p.control_fill
                                         } else {
                                             p.paper_raised.opacity(0.0)
@@ -410,12 +497,7 @@ pub fn unified_runtime_popover_overlay(
                                         .justify_between()
                                         .gap(px(7.0))
                                         .cursor_pointer()
-                                        .on_press(move || {
-                                            active_model_sig.set(model_id_click.clone());
-                                            commit_cb(next_binding.clone());
-                                            popover_open.set(false);
-                                            airspace.set_open(OVERLAY_RUNTIME_CAPSULE, false);
-                                        })
+                                        .on_press(move || commit_cb(next_binding.clone()))
                                         .label(safe_label.clone())
                                         .when(is_peer, |r| {
                                             r.child(llm_provider_brand_icon(
@@ -449,35 +531,35 @@ pub fn unified_runtime_popover_overlay(
                                                     )
                                                 }),
                                         )
-                                        .when(is_selected, |r| {
-                                            r.child(peer_icon(
+                                        .child(when(move||is_selected.get(),move||peer_icon(
                                                 PeerIconName::Check,
                                                 13.0,
                                                 p.graphite_base,
-                                            ))
-                                        }),
+                                            ))),
                                 );
                             }
                         }
                     }
 
-                    // Sync initial effort segment index cleanly across aliases (e.g. "auto" == "default").
-                    let active_effort_label = if active_effort_initial.is_empty() {
-                        String::new()
-                    } else {
-                        strings.effort_display_label(&active_effort_initial)
-                    };
-                    if let Some(pos) = effort_segments.iter().position(|(wire, lbl)| {
-                        wire == &active_effort_initial
-                            || (!active_effort_label.is_empty() && lbl == &active_effort_label)
-                    }) && selected_effort_idx.get_untracked() != pos
-                    {
+                    // Follow confirmations and rollbacks without recreating either list.
+                    let effort_engine=active_engine.cloned();
+                    let on_commit=on_commit.clone();
+                    let effort_bar=dynamic(move||{
+                    let effective_model_for_engine=selected_model.get();
+                    let active_engine=effort_engine.as_ref();
+                    let effort_segments=active_engine.map(|eng|unique_effort_segments(&eng.efforts_for_model(effective_model_for_engine.as_deref()),strings)).unwrap_or_default();
+                    let model=active_engine.and_then(|e|e.models.iter().find(|m|Some(&m.id)==effective_model_for_engine.as_ref()));
+                    let supports_fast=model.is_some_and(|m|m.supports_fast_mode);
+                    let mut footer=view().w_full().px(px(12.)).py(px(10.)).border_t_1().border_color(p.hairline).flex_row().items_center().gap(px(8.));
+                    let segments=effort_segments.clone();
+                    effect(move || {
+                        let value=choice.get().and_then(|b| b.effort).unwrap_or_default();
+                        let label=strings.effort_display_label(&value);
+                        let pos=segments.iter().position(|(wire,lbl)| wire==&value || (!value.is_empty() && lbl==&label)).unwrap_or_default();
                         selected_effort_idx.set(pos);
-                    } else if selected_effort_idx.get_untracked() >= effort_segments.len() {
-                        selected_effort_idx.set(0);
-                    }
+                    });
 
-                    let effort_bar = if let Some(eng) = active_engine
+                    if let Some(eng) = active_engine
                         && !effort_segments.is_empty()
                     {
                         let opts: Vec<(usize, String)> = effort_segments
@@ -506,7 +588,7 @@ pub fn unified_runtime_popover_overlay(
                             opts,
                             Rc::new(move |idx: usize| {
                                 if let Some(eff) = wires.get(idx) {
-                                    let binding = RuntimeBinding {
+                                    let binding = RuntimeBinding {fast_mode: choice.get_untracked().and_then(|b|b.fast_mode).filter(|_|supports_fast),
                                         kind: eng_clone.kind.clone(),
                                         instance_id: eng_clone.instance_id.clone(),
                                         model: model_for_commit.clone().or_else(|| {
@@ -521,26 +603,30 @@ pub fn unified_runtime_popover_overlay(
                             }),
                         );
 
-                        view()
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(10.0))
-                            .bg(p.paper_sunken)
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.0))
-                            .child(
-                                text(strings.runtime_effort_heading)
-                                    .text_size(px(FONT_SIZE_MICRO))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .whitespace_nowrap()
-                                    .text_color(p.graphite_soft),
-                            )
-                            .child(effort_seg)
-                    } else {
-                        view()
-                    };
+                        if effort_segments.len()<5 {
+                            footer=footer.child(text(strings.runtime_effort_heading).text_size(px(FONT_SIZE_MICRO)).font_weight(FontWeight::MEDIUM).whitespace_nowrap().text_color(p.graphite_soft));
+                        }
+                        footer=footer.child(effort_seg);
+                    }
+                    if let (Some(eng),Some(model))=(active_engine, model.filter(|m|m.supports_fast_mode)) {
+                        let current=choice.get().filter(|b|b.kind==eng.kind && b.instance_id.as_ref().is_none_or(|id|Some(id)==eng.instance_id.as_ref()) && b.model.as_deref().is_some_and(|id|model.matches_key(id)));
+                        let enabled=current.as_ref().is_some_and(|b| b.fast_mode==Some(true));
+                        let next=RuntimeBinding{
+                            kind:eng.kind.clone(),instance_id:eng.instance_id.clone(),model:Some(model.id.clone()),
+                            effort:current.and_then(|b|b.effort).or_else(||model.default_effort.clone()),
+                            acp_product_id:eng.acp_product_id.clone(),fast_mode:Some(!enabled)
+                        }.sanitized_for_rpc();
+                        let commit=on_commit.clone();
+                        let label=if strings.locale.is_zh(){"快速"}else{"Fast"};
+                        let (bg,fg)=if enabled {(p.keycap_bg,p.keycap_fg)}else{(p.control_fill,p.graphite_soft)};
+                        footer=footer.child(view().flex_1()).child(view().test_id("fast-mode").flex_row().flex_shrink_0().items_center().gap(px(4.)).rounded(px(RADIUS_PILL)).px(px(10.)).h(px(28.)).bg(bg).cursor_pointer()
+                            .hover(move|s|s.bg(if enabled {bg.opacity(0.9)}else{p.control_hover})).active(|s|s.opacity(0.8))
+                            .label(label).project_checked(enabled).on_press(move||commit(next.clone()))
+                            .child(peer_icon(PeerIconName::Bolt,14.,fg))
+                            .child(text(label).text_color(fg).font_weight(FontWeight::MEDIUM).text_size(px(FONT_SIZE_META))));
+                    }
+                    if supports_fast || !effort_segments.is_empty(){footer}else{view()}
+                    });
 
                     popover(theme, Panel::Composer)
                         .w_full()
@@ -550,8 +636,14 @@ pub fn unified_runtime_popover_overlay(
                                 .w_full()
                                 .max_h(px(280.0))
                                 .flex_row()
-                                .child(left_col)
-                                .child(scroll().flex_1().child(right_col)),
+                                .items_stretch()
+                                .child(view().w(px(174.)).flex_shrink_0().flex_col()
+                                    .child(heading(strings.runtime_engines_heading))
+                                    .child(scroll().w_full().max_h(px(237.)).child(left_col)))
+                                .child(view().w(px(1.)).flex_shrink_0().bg(p.hairline))
+                                .child(view().flex_1().min_w_0().flex_col()
+                                    .child(heading(strings.runtime_models_heading))
+                                    .child(scroll().w_full().max_h(px(237.)).child(right_col))),
                         )
                         .child(effort_bar)
                 })),
@@ -565,6 +657,24 @@ mod tests {
     use crate::rpc::RuntimeModelOption;
     use crate::ui::i18n::Locale;
     use std::collections::HashSet;
+
+    #[test]
+    fn dynamic_efforts_keep_the_wire_value() {
+        let raw = ["ultra".to_owned(), "persistent".to_owned()];
+        for (locale, labels) in [
+            (Locale::ZhCn, ["超高", "持续"]),
+            (Locale::En, ["Ultra", "Persistent"]),
+        ] {
+            let segments = unique_effort_segments(&raw, UiStrings::for_locale(locale));
+            assert_eq!(
+                segments,
+                vec![
+                    (raw[0].clone(), labels[0].into()),
+                    (raw[1].clone(), labels[1].into())
+                ]
+            );
+        }
+    }
 
     #[test]
     fn unique_effort_segments_deduplicates_aliases_and_orders_canonically() {
@@ -598,6 +708,7 @@ mod tests {
         let catalog = RuntimeCatalogState {
             loaded: true,
             engines: vec![RuntimeEngineOption {
+                diagnostic: None,
                 id: "peer".to_owned(),
                 kind: "peer".to_owned(),
                 display_name: "Peer Core".to_owned(),
@@ -605,6 +716,7 @@ mod tests {
                 acp_product_id: None,
                 admitted: true,
                 models: vec![RuntimeModelOption {
+                    supports_fast_mode: false,
                     id: "grp-deepseek::deepseek-chat".to_owned(),
                     entry_id: Some(uuid.to_owned()),
                     label: "deepseek-chat".to_owned(),
@@ -641,5 +753,105 @@ mod tests {
         );
         assert!(!looks_like_uuid(&fallback_label));
         assert_eq!(fallback_label, "Peer Core");
+    }
+    #[component]
+    fn FastPicker() -> impl IntoElement {
+        let theme = signal(FrostTheme::Paper);
+        let strings = UiStrings::for_locale(Locale::En);
+        let open = signal(true);
+        let presence = crate::ui::motion::Presence::popover(move || open.get());
+        let airspace = OverlayAirspaceCoordinator::new();
+        let anchor = signal(nsh_core::element::element_ref());
+        let engines = ["peer", "codex", "acp"]
+            .into_iter()
+            .map(|name| RuntimeEngineOption {
+                id: name.into(),
+                kind: name.into(),
+                display_name: format!("engine-{name}"),
+                admitted: true,
+                instance_id: (name != "peer").then(|| format!("instance-{name}")),
+                acp_product_id: (name == "acp").then(|| "opencode".into()),
+                models: ["supported", "ordinary"]
+                    .into_iter()
+                    .map(|id| RuntimeModelOption {
+                        id: id.into(),
+                        label: id.into(),
+                        supports_fast_mode: id == "supported",
+                        is_default: id == "supported",
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        let catalog = RuntimeCatalogState {
+            loaded: true,
+            engines,
+        };
+        let picked = signal(Some(RuntimeBinding {
+            kind: "peer".into(),
+            model: Some("ordinary".into()),
+            ..Default::default()
+        }));
+        let binding = computed(move || picked.get());
+        view()
+            .w_full()
+            .h_full()
+            .child(unified_runtime_capsule_trigger(
+                theme,
+                strings,
+                catalog.clone(),
+                binding,
+                anchor,
+                open,
+                airspace,
+                false,
+                None,
+            ))
+            .child(text(move || {
+                picked.with(|p| {
+                    let b = p.as_ref().unwrap();
+                    format!("{} mode {}", b.kind, b.fast_mode.unwrap_or(false))
+                })
+            }))
+            .child(unified_runtime_popover_overlay(
+                presence,
+                theme,
+                strings,
+                catalog,
+                binding,
+                anchor,
+                open,
+                airspace,
+                Rc::new(move |b| picked.set(Some(b))),
+            ))
+    }
+
+    #[test]
+    fn fast_picker_follows_capabilities_and_resets_for_ordinary_model() {
+        let mut config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<FastPicker>());
+        config.clock = nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("engine-peer").unwrap();
+        for kind in ["peer", "codex", "acp"] {
+            app.press(&format!("engine-{kind}")).unwrap();
+            app.press("supported").unwrap();
+            app.wait_for("Fast").unwrap();
+            app.press("Fast").unwrap();
+            app.wait_for(&format!("{kind} mode true")).unwrap();
+            assert!(
+                app.screen()
+                    .layout_nodes()
+                    .iter()
+                    .any(|n| n.test_id.as_deref() == Some("fast-indicator")),
+                "{kind} missing indicator"
+            );
+            app.press("Fast").unwrap();
+            app.wait_for(&format!("{kind} mode false")).unwrap();
+            app.press("Fast").unwrap();
+            app.press("ordinary").unwrap();
+            app.wait_for(&format!("{kind} mode false")).unwrap();
+            assert!(!app.shows("Fast"));
+        }
     }
 }

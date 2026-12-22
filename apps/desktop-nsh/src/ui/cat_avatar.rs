@@ -1263,13 +1263,7 @@ pub fn bot_avatar_view(
                 .bg(surface_ring_color)
                 .items_center()
                 .justify_center()
-                .child(
-                    view()
-                        .w(px(dot_size))
-                        .h(px(dot_size))
-                        .rounded(px(RADIUS_PILL))
-                        .bg(palette.status_color(tone)),
-                );
+                .child(super::controls::status_dot(tone, dot_size, None, palette));
             host = host.child(dot_host);
         }
         AvatarCornerMarker::GlobalStar => {
@@ -1300,6 +1294,14 @@ pub fn bot_avatar_view(
     }
 
     host
+}
+
+pub fn welcome_cat(spec: BotAvatarSpec, dark: bool, size: f32) -> View {
+    view().items_center().justify_center().child(
+        svg(cached_cat_svg(spec, dark, CatMood::Smile))
+            .w(px(size))
+            .h(px(size)),
+    )
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 //! (`js` feature disabled, zero QuickJS, zero Electron) connected directly
 //! in-process to `peer_core_rpc::LocalCoreClient`.
 
+mod local_time;
 pub mod platform;
 pub mod rpc;
 pub mod state;

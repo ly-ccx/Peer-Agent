@@ -133,6 +133,9 @@ impl SessionSupervisor {
         let read_only = origin["readOnly"] == true;
         let access = ConversationAccess::for_bot(&self.data_home, workspace)?;
         let policy = access.snapshot()?;
+        if !read_only && policy.0 == peer_protocol::LocalAccessLevel::RestrictedLocal {
+            return Err(ProjectError::code("write_not_authorized"));
+        }
         let repair = plan["handoffRepair"]["targetTip"].is_string();
         let permissions = if read_only {
             RuntimePermissionTranslator::ReadOnly
@@ -158,6 +161,7 @@ impl SessionSupervisor {
             model_provider_id: None,
             model: selection.binding.model.clone(),
             effort: selection.binding.effort.clone(),
+            fast_mode: selection.binding.fast_mode,
             profile_revision: None,
             account_scope: None,
             account_usage_revision: None,
@@ -551,6 +555,10 @@ impl SessionSupervisor {
         let transport = WorkerTransport {
             home: &self.data_home,
             cwd,
+            primary: binding["repoRoot"]
+                .as_str()
+                .or_else(|| binding["targetWorkspacePath"].as_str())
+                .map(Path::new),
             instance: &instance,
             binding: &selection.binding,
             permissions,

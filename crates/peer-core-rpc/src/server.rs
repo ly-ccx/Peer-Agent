@@ -1494,7 +1494,11 @@ impl ServerContext {
         }
         if matches!(
             method,
-            "browser.control" | "project.memory.purge" | "memory.consolidate"
+            "browser.control"
+                | "project.memory.purge"
+                | "memory.consolidate"
+                | "project.worktree.ownerClearFenceAndRemove"
+                | "project.worktree.listFencedCleanupCandidates"
         ) || (method == "project.bot.submitInput" && params.get("browserSelection").is_some())
         {
             let interactive = match self.engine.hub.clients.lock() {
@@ -2547,6 +2551,12 @@ impl ServerContext {
             }
             "project.bot.decideObligation" => {
                 Box::pin(project_bot_live::handle_decide_obligation(self, params))
+            }
+            "project.worktree.listFencedCleanupCandidates" => {
+                ready_rpc(crate::project_worktree::handle(self, params, false))
+            }
+            "project.worktree.ownerClearFenceAndRemove" => {
+                ready_rpc(crate::project_worktree::handle(self, params, true))
             }
             "project.bot.requestClaimClosure" => {
                 Box::pin(project_bot_live::handle_request_claim_closure(self, params))

@@ -168,15 +168,11 @@ async fn local(home: PathBuf, query: Query, key: Option<String>) -> LocalResult 
     }
     let force = query.force_refresh;
     if let Some(key) = key {
-        let ledger = home.join("usage/requests.jsonl");
-        let version = tokio::task::spawn_blocking(move || {
-            ledger
-                .metadata()
-                .ok()
-                .map(|meta| peer_store::file_stat_token(&meta))
-        })
-        .await
-        .map_err(|_| "usage_index_unavailable")?;
+        let root = home.clone();
+        let version =
+            tokio::task::spawn_blocking(move || peer_store::usage_index::ledger_version(&root))
+                .await
+                .map_err(|_| "usage_index_unavailable")?;
         let key = (home.clone(), format!("{key}/{version:?}"));
         let (value, _) = LOCAL
             .read(key, force, false, None, move |_| async move {
@@ -291,7 +287,7 @@ pub async fn snapshot(
     let refresh_runtime = query.refresh_runtime;
     let force = query.force_refresh;
     let runtime_cancel = cancel.clone();
-    let (local, official, other, runtime) = tokio::join!(
+    let (local, official, other, (runtime, runtime_pending)) = tokio::join!(
         local(home.to_owned(), query, cache_key),
         async {
             if let (Some(channel), Some(identity)) = (&channel, &identity)
@@ -339,7 +335,7 @@ pub async fn snapshot(
         },
         async move {
             if !refresh_runtime {
-                return Vec::new();
+                return (Vec::new(), false);
             }
             runtime_quotas::collect(force, &runtime_cancel).await
         }
@@ -380,7 +376,7 @@ pub async fn snapshot(
         l3: official.l3,
         l4,
         interruptions,
-        refresh_in_progress,
+        refresh_in_progress: refresh_in_progress || runtime_pending,
         classic,
         quota_channels,
     })

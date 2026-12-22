@@ -14,9 +14,11 @@ use std::path::Path;
 )]
 pub enum ClassicProjection {
     Stats {
+        runtime_kind: Option<String>,
         generated_at: Option<String>,
     },
     Daily {
+        runtime_kind: Option<String>,
         range: Option<String>,
         now: Option<String>,
         #[serde(default)]
@@ -33,18 +35,25 @@ pub enum ClassicProjection {
 impl ClassicProjection {
     pub(super) fn collect(&self, home: &Path) -> Value {
         match self {
-            Self::Stats { generated_at } => {
-                usage_queries::collect_usage_stats(home, generated_at.as_deref())
-            }
+            Self::Stats {
+                generated_at,
+                runtime_kind,
+            } => usage_queries::stats_for_runtime(
+                home,
+                generated_at.as_deref(),
+                runtime_kind.as_deref(),
+            ),
             Self::Daily {
+                runtime_kind,
                 range,
                 now,
                 local_offset_minutes,
-            } => usage_queries::collect_usage_daily(
+            } => usage_queries::daily_for_runtime(
                 home,
                 range.as_deref(),
                 now.as_deref(),
                 *local_offset_minutes,
+                runtime_kind.as_deref(),
             ),
             Self::Day {
                 date,

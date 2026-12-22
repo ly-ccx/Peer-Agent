@@ -139,7 +139,7 @@ pub fn resolve_fda_drag_target(platform: &str, current_exe: Option<&Path>) -> Fd
     let bundle_path = if let Some(idx) = raw.rfind(marker) {
         PathBuf::from(&raw[..idx])
     } else {
-        exe.to_path_buf()
+        exe.parent().unwrap_or(exe).to_path_buf()
     };
 
     let file_name = bundle_path
@@ -355,37 +355,73 @@ pub fn probe_current_os_permissions(
     )
 }
 
-/// Opens macOS System Settings -> Privacy & Security -> Full Disk Access
-/// in response to an explicit user click.
-pub fn open_fda_system_settings() -> bool {
-    if !cfg!(target_os = "macos") {
-        return false;
-    }
-    if nsh_core::element::try_os().is_some() {
-        std::mem::drop(nsh_core::element::open_url(MACOS_FDA_SETTINGS_URL));
-        return true;
-    }
-    false
+use super::editors::{EditorPlatform, LaunchCommandSpec, plan_reveal_in_file_manager};
+#[derive(Clone, Debug)]
+pub(crate) enum GuideRequest {
+    Probe(PermissionState, bool),
+    Open(LaunchCommandSpec),
 }
-
-/// Opens any whitelisted `x-apple.systempreferences:` URL on explicit user click.
-pub fn open_whitelisted_system_settings(url: &str) -> bool {
-    if !cfg!(target_os = "macos") {
-        return false;
+pub(crate) fn settings_request(platform: &str) -> Result<GuideRequest, ()> {
+    if !matches!(platform, "macos" | "darwin") {
+        return Err(());
     }
-    if !matches!(
-        url,
-        MACOS_FDA_SETTINGS_URL
-            | MACOS_SCREEN_RECORDING_SETTINGS_URL
-            | MACOS_NOTIFICATIONS_SETTINGS_URL
-    ) {
-        return false;
+    Ok(GuideRequest::Open(LaunchCommandSpec {
+        program: "/usr/bin/open".into(),
+        args: vec![MACOS_FDA_SETTINGS_URL.into()],
+    }))
+}
+pub(crate) fn reveal_request(s: &OsPermissionSnapshot) -> Result<GuideRequest, ()> {
+    let platform = match s.platform.as_str() {
+        "macos" | "darwin" => EditorPlatform::MacOs,
+        "windows" => EditorPlatform::Windows,
+        "linux" => EditorPlatform::Linux,
+        _ => return Err(()),
+    };
+    let exe;
+    let path = if !s.drag_target.ok || s.drag_target.app_path.is_empty() {
+        exe = std::env::current_exe().map_err(|_| ())?;
+        exe.to_str().ok_or(())?
+    } else {
+        &s.drag_target.app_path
+    };
+    plan_reveal_in_file_manager(path, false, platform)
+        .map(GuideRequest::Open)
+        .map_err(|_| ())
+}
+pub(crate) fn run_guide_request(
+    request: GuideRequest,
+) -> Result<Option<OsPermissionSnapshot>, String> {
+    use std::process::{Command, Stdio};
+    match request {
+        GuideRequest::Probe(notifications, zh) => {
+            Ok(Some(probe_current_os_permissions(notifications, zh)))
+        }
+        GuideRequest::Open(spec) => {
+            let mut child = Command::new(spec.program)
+                .args(spec.args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                    return if status.success() {
+                        Ok(None)
+                    } else {
+                        Err(status.to_string())
+                    };
+                }
+                if start.elapsed() > std::time::Duration::from_secs(8) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("超时 / Timed out".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
     }
-    if nsh_core::element::try_os().is_some() {
-        std::mem::drop(nsh_core::element::open_url(url));
-        return true;
-    }
-    false
 }
 
 #[cfg(test)]

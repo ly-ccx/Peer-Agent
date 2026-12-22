@@ -16,6 +16,10 @@
       "helper_spawn",
       "helper_get",
       "model_load",
+      "codex_turn",
+      "acp_turn",
+      "claude_turn",
+      "lease_recovery",
       "verification",
       "timeline"
     ],
@@ -36,6 +40,16 @@
       "HELPER_TIMEOUT",
       "CREDENTIAL_MISSING",
       "PREPARATION_TIMEOUT",
+      "STREAM_DISCONNECTED",
+      "PROCESS_EXITED",
+      "PROTOCOL_TIMEOUT",
+      "FRAME_LIMIT",
+      "INVALID_FRAME",
+      "ENGINE_ERROR",
+      "APPROVAL_UNRECONCILED",
+      "STOP_UNCONFIRMED",
+      "LEASE_EXPIRED",
+      "EXECUTION_INTERRUPTED",
       "UNKNOWN"
     ],
     "HelperLookupSource": [
@@ -400,6 +414,46 @@
     "PREPARATION_TIMEOUT": [
       "准备超时",
       "Preparation timeout."
+    ],
+    "STREAM_DISCONNECTED": [
+      "连接意外断开",
+      "Connection lost"
+    ],
+    "PROCESS_EXITED": [
+      "执行进程意外退出",
+      "Process exited unexpectedly"
+    ],
+    "PROTOCOL_TIMEOUT": [
+      "等待响应超时",
+      "Response timed out"
+    ],
+    "FRAME_LIMIT": [
+      "响应过大",
+      "Response too large"
+    ],
+    "INVALID_FRAME": [
+      "响应格式异常",
+      "Invalid response"
+    ],
+    "ENGINE_ERROR": [
+      "引擎报告错误",
+      "Engine reported an error"
+    ],
+    "APPROVAL_UNRECONCILED": [
+      "操作结果未确认",
+      "Operation result unconfirmed"
+    ],
+    "STOP_UNCONFIRMED": [
+      "未能确认停止",
+      "Stop unconfirmed"
+    ],
+    "LEASE_EXPIRED": [
+      "后台执行租约已过期，未能确认最终结果",
+      "Execution lease expired, outcome unconfirmed"
+    ],
+    "EXECUTION_INTERRUPTED": [
+      "执行中断",
+      "Execution interrupted"
     ],
     "UNKNOWN": [
       "操作未完成",

@@ -7,6 +7,7 @@ mod claims;
 mod delivery;
 mod gc;
 mod legacy;
+mod owner;
 mod resources;
 pub(super) use resources::project_lifecycle;
 mod review;
@@ -941,8 +942,31 @@ impl SessionSupervisor {
             self.check_force_cleanup_target(handle)?;
         }
         self.recheck_legacy_cleanup(plan)?;
-        let result = self.worktrees.cleanup(handle, &cleanup);
+        let residue = plan["worktreeOperation"]["ownerResidue"] == true
+            && plan["worktreeOperation"]["ownerAuditRef"]
+                .as_str()
+                .is_some_and(|a| a.starts_with("owner_manual_attestation:"));
+        let result = if residue {
+            self.worktrees.remove_owner_residue(handle, &cleanup)
+        } else {
+            self.worktrees.cleanup(handle, &cleanup)
+        };
         if result != Ok(true) {
+            // A completed Git command that left the very same registered
+            // checkout intact can be retried only by a fresh owner decision.
+            if plan["worktreeOperation"]["ownerAuditRef"].is_string()
+                && (residue
+                    || worktree::verify_binding(&plan["deliveryBinding"])
+                        && handle.worktree_path.is_dir())
+            {
+                let code = result
+                    .err()
+                    .map_or("worktree_cleanup_reconciliation_required", |e| e.code);
+                let failure = json!({"status":"blocked","reason":code,"updatedAt":now_iso()});
+                plan["worktreeCleanup"] = failure.clone();
+                self.finish_worktree_operation(plan, &failure)?;
+                return Err(ProjectError::code(code));
+            }
             plan["worktreeCleanup"] = json!({"status":"reconciling", "reason":"worktree_cleanup_reconciliation_required", "updatedAt":now_iso()});
             self.persist_worktree_state(plan, None)?;
             self.protect_worktree_operation(plan)?;
@@ -1106,6 +1130,14 @@ impl SessionSupervisor {
                 WorktreeAction::Cleanup { .. } => {
                     // A still-present checkout may have changed after the
                     // original owner decision. Never repeat destructive work.
+                    if plan["worktreeOperation"]["ownerAuditRef"].is_string()
+                        && handle.worktree_path.try_exists().unwrap_or(true)
+                    {
+                        let result = json!({"status":"blocked","reason":"owner_confirmation_required","updatedAt":now_iso()});
+                        plan["worktreeCleanup"] = result.clone();
+                        self.finish_worktree_operation(plan, &result)?;
+                        return Ok(true);
+                    }
                     if (operation.operation_id.starts_with("workbench-")
                         || operation.operation_id.starts_with("auto-gc-")
                         || plan["externalClosure"].is_object())
@@ -1187,7 +1219,10 @@ impl SessionSupervisor {
 mod tests;
 
 impl SessionSupervisor {
-    pub(super) fn fence_closure_lock(&self, plan: &Value) -> Result<std::fs::File, ProjectError> {
+    pub(super) fn fence_closure_lock(
+        &self,
+        plan: &Value,
+    ) -> Result<Option<std::fs::File>, ProjectError> {
         if self.has_unsettled_conversation_write(plan)?
             || !plan["worktreeOperation"].is_null()
             || self.verifying_sessions.lock().map_or(true, |v| {
@@ -1199,6 +1234,12 @@ impl SessionSupervisor {
             })
         {
             return Err(ProjectError::code("OUTCOME_UNKNOWN"));
+        }
+        if plan["deliveryBinding"]["worktreePath"].is_null()
+            && self.index_binding(plan)?.is_none()
+            && !self.has_live_episode(plan)
+        {
+            return Ok(None);
         }
         let Some(handle) = self.worktree_handle_from_plan(plan, true)? else {
             return Err(ProjectError::code("OUTCOME_UNKNOWN"));
@@ -1221,7 +1262,7 @@ impl SessionSupervisor {
         if blocked.is_some() || self.other_pending_operation(plan, &common) {
             return Err(ProjectError::code("OUTCOME_UNKNOWN"));
         }
-        Ok(guard)
+        Ok(Some(guard))
     }
     #[cfg(test)]
     fn cleanup_snapshot(&self, plan: &Value) -> Result<Value, ProjectError> {

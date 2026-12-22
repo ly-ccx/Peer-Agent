@@ -63,7 +63,7 @@ pub fn build_global_search_hits(
             title: format!("{} ({})", sec.label(zh), needle),
             subtitle: if locate_git {
                 if zh {
-                    "设置中心 · 兼容别名定位"
+                    "设置中心 · Git 分支"
                 } else {
                     "Settings · alias match"
                 }
@@ -232,9 +232,9 @@ pub fn build_global_search_hits(
                 category: GlobalSearchCategory::Settings,
                 title: lbl.to_owned(),
                 subtitle: if zh {
-                    format!("设置中心 · {}", sec.id())
+                    "设置中心".to_owned()
                 } else {
-                    format!("Settings · {}", sec.id())
+                    "Settings".to_owned()
                 },
                 target_workspace_id: None,
                 target_group_id: None,
@@ -304,7 +304,7 @@ fn category_icon(cat: GlobalSearchCategory) -> PeerIconName {
 
 /// Renders the borderless Frost v2 `Cmd+K` Global Search Command Palette overlay.
 pub fn global_search_modal_overlay(
-    presence: crate::ui::surface_motion::Presence,
+    presence: crate::ui::motion::Presence,
     theme: Signal<FrostTheme>,
     snapshot: Signal<RuntimeSnapshot>,
     on_jump: Rc<dyn Fn(SearchJumpAction)>,
@@ -328,7 +328,7 @@ pub fn global_search_modal_overlay(
     use crate::ui::surface_effects::{Panel, popover};
     let palette_card = popover(theme, Panel::Search)
         .w(px(580.0))
-        .max_h(px(520.0))
+        .h(move || px(496_f32.min(nsh_core::element::window().height.0 - 100.)))
         .rounded(px(RADIUS_PANEL))
         .p(px(14.0))
         .flex_col()
@@ -393,6 +393,7 @@ pub fn global_search_modal_overlay(
                         })
                         .placeholder_color(p.graphite_mute)
                         .caret_color(p.graphite_base)
+                        .focus_visible(|s| s.outline(px(0.)))
                         .value(move || query_sig.get())
                         .on_change(move |v: &str| {
                             query_sig.set(v.to_owned());
@@ -536,7 +537,6 @@ pub fn global_search_modal_overlay(
         );
 
     overlay()
-        .bind_motion(&presence.animation)
         .pointer_events(move || presence.pointer())
         .accessibility_elements_hidden(move || !presence.interactive.get())
         .w_full()
@@ -545,11 +545,18 @@ pub fn global_search_modal_overlay(
             view()
                 .absolute()
                 .inset_0()
-                .bg(p.modal_scrim)
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .bg(p.modal_scrim)
+                        .bind_opacity(&presence.scrim)
+                        .pointer_events(nsh_core::PointerEvents::None),
+                )
                 .items_center()
                 .pt(px(96.0))
                 .on_press(move || close_bg())
-                .child(view().on_press(|| {}).child(palette_card)),
+                .child(presence.bind(view().on_press(|| {}).child(palette_card))),
         )
         .into_element()
 }

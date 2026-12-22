@@ -386,6 +386,7 @@ fn is_daemon_lock_held(data_home: &Path) -> bool {
 pub(super) async fn connect_raw_transport(
     endpoint: &str,
     transport: &str,
+    #[cfg(target_os = "macos")] expected_pid: Option<u32>,
     timeout: Duration,
 ) -> Result<(BoxedReadHalf, FrameWriterHandle), LocalCoreError> {
     let deadline = Instant::now() + timeout;
@@ -407,6 +408,21 @@ pub(super) async fn connect_raw_transport(
             .map_err(|err| LocalCoreError::Io {
                 message: format!("failed to connect to daemon socket {endpoint}: {err}"),
             })?;
+        #[cfg(target_os = "macos")]
+        if let Some(pid) = expected_pid {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            let valid = stream.peer_cred().ok().is_some_and(|cred| {
+                cred.pid().and_then(|p| u32::try_from(p).ok()) == Some(pid)
+                    && fs::symlink_metadata(endpoint).is_ok_and(|m| {
+                        m.file_type().is_socket() && m.uid() == cred.uid() && m.mode() & 0o077 == 0
+                    })
+            });
+            if !valid {
+                return Err(LocalCoreError::BundleBindingInvalid {
+                    message: "BundleIdentityMismatch: peer socket".into(),
+                });
+            }
+        }
         let (r, w) = tokio::io::split(stream);
         Ok((Box::pin(r), FrameWriterHandle::spawn(w)))
     }
@@ -920,6 +936,92 @@ fn verify_bundle_handshake(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+async fn retire_same_version(
+    d: &DaemonDescriptor,
+    config: &LocalCoreClientConfig,
+    bundle: &BundleIdentity,
+) -> Result<(), LocalCoreError> {
+    let mismatch = || LocalCoreError::BundleBindingInvalid {
+        message: "BundleIdentityMismatch: same-version handoff".into(),
+    };
+    let verify = || {
+        super::p01_bundle::verify_retiring_image(
+            d.pid,
+            &config.macos_team_ou,
+            &bundle.native_cdhash,
+        )
+    };
+    verify()?;
+    let timeout = config.daemon_ready_timeout.min(config.request_timeout);
+    let (read, writer) = connect_raw_transport(&d.endpoint, &d.transport, Some(d.pid), timeout)
+        .await
+        .map_err(|_| mismatch())?;
+    // No rebind or host capabilities on this channel. Never return it to the caller.
+    let mut shutdown_config = LocalCoreClientConfig::new(&config.data_home);
+    shutdown_config.client_name.clone_from(&config.client_name);
+    let handshake = handshake_initialize(
+        read,
+        writer,
+        &shutdown_config,
+        Some(d.auth_token.clone()),
+        None,
+        timeout,
+    )
+    .await
+    .map_err(|_| mismatch())?;
+    let current = read_daemon_descriptor(&config.data_home).ok().flatten();
+    if handshake.initialize_result.pid != d.pid
+        || handshake.initialize_result.server.version != d.server_version
+        || !same_daemon(current.as_ref(), d)
+        || !current
+            .is_some_and(|c| c.endpoint == d.endpoint && c.server_version == d.server_version)
+        || !unix_handoff::owns_unix_endpoint(d).await
+    {
+        return Err(mismatch());
+    }
+    verify()?;
+    if !send_authenticated_shutdown(handshake, config.handoff_timeout)
+        .await
+        .map_err(|_| mismatch())?
+        || !wait_for_daemon_exit(&config.data_home, d, config.handoff_timeout).await
+    {
+        return Err(LocalCoreError::DaemonHandoffFailed {
+            message: "Same-version daemon did not retire".into(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+#[ignore = "requires an isolated, signed peer-native fixture"]
+async fn signed_same_version_handoff() {
+    let home = tempfile::tempdir().unwrap();
+    let binary = PathBuf::from(std::env::var_os("PEER_TEST_SIGNED_CORE").unwrap());
+    let mut config = LocalCoreClientConfig::new(home.path());
+    config.expected_version = Some(env!("CARGO_PKG_VERSION").into());
+    let d = spawn_daemon_and_wait(&binary, &config, None).await.unwrap();
+    let bundle = BundleIdentity {
+        native_cdhash: "a".repeat(40),
+        resources: home.path().into(),
+        executable: binary,
+    };
+    config.macos_team_ou = "WRONGTEAM9".into();
+    assert!(matches!(
+        connect_and_validate_descriptor(&d, &config, Some(&bundle), true).await,
+        Err(LocalCoreError::BundleBindingInvalid { .. })
+    ));
+    config.macos_team_ou = super::p01_bundle::DEFAULT_MACOS_TEAM_OU.into();
+    assert!(
+        connect_and_validate_descriptor(&d, &config, Some(&bundle), true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(read_daemon_descriptor(home.path()).unwrap().is_none());
+}
+
 async fn connect_and_validate_descriptor(
     descriptor: &DaemonDescriptor,
     config: &LocalCoreClientConfig,
@@ -938,12 +1040,31 @@ async fn connect_and_validate_descriptor(
                 });
             }
         }
-        verify_loaded_process_cdhash(descriptor.pid, &bundle_id.native_cdhash)?;
+        if let Err(mismatch) =
+            verify_loaded_process_cdhash(descriptor.pid, &bundle_id.native_cdhash)
+        {
+            #[cfg(target_os = "macos")]
+            if allow_retire
+                && config.allow_version_handoff
+                && !descriptor.auth_token.is_empty()
+                && config.expected_version.as_deref() == Some(descriptor.server_version.as_str())
+            {
+                retire_same_version(descriptor, config, bundle_id).await?;
+                return Ok(None);
+            }
+            return Err(mismatch);
+        }
     }
 
     let connect_timeout = config.daemon_ready_timeout.min(Duration::from_secs(3));
-    let (read_half, writer_handle) =
-        connect_raw_transport(&descriptor.endpoint, &descriptor.transport, connect_timeout).await?;
+    let (read_half, writer_handle) = connect_raw_transport(
+        &descriptor.endpoint,
+        &descriptor.transport,
+        #[cfg(target_os = "macos")]
+        bundle.map(|_| descriptor.pid),
+        connect_timeout,
+    )
+    .await?;
 
     let handshake = handshake_initialize(
         read_half,

@@ -154,9 +154,28 @@ fn source_summary(activity: &mut Activity, source: Option<&Value>, key: &str) {
     if let Some(source) = source {
         let body = crate::redact_shell_output(source[key].as_str().unwrap_or_default());
         if crate::memory_secret_reason(&body).is_none() {
-            activity.body = body.chars().take(500).collect();
+            // This is the authorized detail page, not the compact list preview.
+            // Keep the admitted Markdown intact (including closing fences).
+            activity.body = body;
             return;
         }
     }
     activity.payload["sourceUnavailable"] = true.into();
+}
+
+#[test]
+fn detail_activity_retains_admitted_markdown_past_preview_limit() {
+    let text = format!("### 检查\n{}\n**核对完成**", "项目说明。".repeat(120));
+    let mut row = Activity {
+        activity_id: "a".into(),
+        seq: 1,
+        kind: "matter_thread_message".into(),
+        actor_kind: "assistant".into(),
+        body: String::new(),
+        payload: json!({}),
+        operation_id: "o".into(),
+        created_at: String::new(),
+    };
+    source_summary(&mut row, Some(&json!({"content":text})), "content");
+    assert_eq!(row.body, text);
 }

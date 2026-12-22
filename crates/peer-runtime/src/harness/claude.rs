@@ -109,6 +109,7 @@ pub(super) async fn handshake(
                 .filter(|effort| super::instance::safe_effort_id(effort))
                 .map(str::to_owned);
             Some(peer_protocol::model_routing::RoutingRuntimeModel {
+                supports_fast_mode: false,
                 id: id.to_owned(),
                 label: id.to_owned(),
                 family: "anthropic".into(),
@@ -645,8 +646,8 @@ impl ClaudeStreamJsonDriver {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err("CANCELLED"),
-                frame = self.cli.line(1024 * 1024) => {
-                    let value = serde_json::from_slice(&frame.map_err(|_| "runtime_disconnected")?)
+                frame = self.cli.observed_line(1024 * 1024) => {
+                    let value = serde_json::from_slice(&frame?)
                         .map_err(|_| "runtime_invalid_frame")?;
                     self.observe(&value).await?;
                 }
@@ -876,7 +877,7 @@ impl ClaudeStreamJsonDriver {
                 biased;
                 _ = cancel.cancelled() => return Ok(false),
                 _ = tokio::time::sleep_until(deadline) => return Ok(false),
-                frame = self.cli.line(1024 * 1024) => frame.map_err(|_| "runtime_disconnected")?,
+                frame = self.cli.observed_line(1024 * 1024) => frame?,
             };
             let event: Value =
                 serde_json::from_slice(&frame).map_err(|_| "runtime_invalid_frame")?;
@@ -1141,8 +1142,9 @@ impl ClaudeStreamJsonDriver {
 
     async fn wait_during_review(&mut self) -> &'static str {
         loop {
-            let Ok(frame) = self.cli.line(1024 * 1024).await else {
-                return "runtime_disconnected";
+            let frame = match self.cli.observed_line(1024 * 1024).await {
+                Ok(frame) => frame,
+                Err(code) => return code,
             };
             let Ok(event) = serde_json::from_slice::<Value>(&frame) else {
                 return "runtime_invalid_frame";

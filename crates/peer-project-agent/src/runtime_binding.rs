@@ -52,6 +52,7 @@ impl DirectRuntimeSelection {
             .then(|| identity.runtime_instance_id.clone()),
             model: identity.model.clone(),
             effort: identity.effort.clone(),
+            fast_mode: identity.fast_mode,
             ..RuntimeBinding::default()
         });
         let peer = RuntimeBinding::default();
@@ -147,6 +148,7 @@ pub(crate) fn freeze_direct(
         model_provider_id: Some(model.provider_id().into()),
         model: Some(model.model_id().into()),
         effort: model.reasoning_effort().map(str::to_owned),
+        fast_mode: model.fast_mode().then_some(true),
         profile_revision: profile.map(|p| crate::sha256_json(&json!(p))),
         account_scope: account.as_ref().map(|g| g.account_scope.clone()),
         account_usage_revision: account.map(|g| g.account_usage_revision),
@@ -495,13 +497,14 @@ impl DirectRuntimeSelection {
         locked: &peer_protocol::runtime_harness::LockedConversationRuntime,
         preference: Option<&RuntimeBinding>,
     ) -> Result<Self, ProjectError> {
-        let current = Self::explicit(
+        let mut current = Self::explicit(
             home,
             &locked.instance_id,
             preference.and_then(|b| b.model.clone()),
             preference.and_then(|b| b.effort.clone()),
         )
         .map_err(|error| ProjectError::new("CONVERSATION_RUNTIME_UNAVAILABLE", error.code))?;
+        current.binding.fast_mode = preference.and_then(|b| b.fast_mode);
         if current.instance.kind() != locked.kind
             || current.instance.manifest().id != locked.manifest_id
             || current.account_fingerprint(workspace_path) != locked.account_scope_fingerprint
@@ -556,6 +559,7 @@ impl DirectRuntimeSelection {
                         .then(|| frozen.manifest().id.clone()),
                     model: requested.model.clone(),
                     effort: requested.effort.clone(),
+                    fast_mode: requested.fast_mode,
                     ..Default::default()
                 };
                 binding.validate().map_err(ProjectError::code)?;
@@ -1021,6 +1025,7 @@ mod tests {
             )
             .unwrap();
         let identity = RuntimeFrozenIdentity {
+            fast_mode: None,
             run_runtime_kind: RuntimeKind::ClaudeCode,
             runtime_instance_id: "local:claude".into(),
             manifest_id: Some("claude_code".into()),

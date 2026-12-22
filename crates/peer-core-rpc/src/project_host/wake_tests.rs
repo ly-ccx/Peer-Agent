@@ -1751,7 +1751,8 @@ async fn logical_input_retry_rechecks_the_original_account_before_provider_io() 
     use peer_project_agent::{SubmitInputRequest, matter::MatterService};
     use peer_protocol::projection::FailureSubjectV1;
     use peer_store::matter::v10::*;
-    for revoke in [false, true] {
+    for mutation in ["unchanged", "vault", "catalog"] {
+        let revoke = mutation != "unchanged";
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1852,7 +1853,9 @@ async fn logical_input_retry_rechecks_the_original_account_before_provider_io() 
                 |_| true,
             )
             .unwrap();
-        if revoke {
+        if mutation == "catalog" {
+            std::fs::write(&providers, format!("{config}  ")).unwrap();
+        } else if revoke {
             std::fs::write(home.path().join("credentials.vault.json"), "{}").unwrap();
         }
         let stop = engine.shutdown.child_token();

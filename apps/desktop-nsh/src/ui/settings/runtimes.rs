@@ -11,6 +11,8 @@
 #![forbid(unsafe_code)]
 
 use std::rc::Rc;
+mod catalog;
+mod recovery;
 
 use nsh_core::{
     element::{View, scroll},
@@ -27,7 +29,7 @@ use crate::{
             secondary_button, segmented_control, settings_row, settings_section_card,
             stat_summary_cell, status_dot,
         },
-        icons::{PeerIconName, executor_brand_icon, peer_icon},
+        icons::{PeerIconName, executor_brand_icon},
         theme::{
             FONT_SIZE_BODY, FONT_SIZE_DISPLAY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE,
             FrostTheme, RADIUS_CHIP, RADIUS_INSET, RADIUS_PILL, RADIUS_ROW, SETTINGS_MASTER_WIDTH,
@@ -41,7 +43,7 @@ use crate::{
 pub struct RuntimesCallbacks {
     pub on_set_default: Rc<dyn Fn(String)>,
     pub on_probe: Rc<dyn Fn(String)>,
-    pub on_install_managed: Rc<dyn Fn(String)>,
+    pub on_install_managed: Rc<dyn Fn(String, Option<String>, u64)>,
     pub on_release_pool: Rc<dyn Fn()>,
     pub on_open_providers: Rc<dyn Fn()>,
 }
@@ -75,25 +77,27 @@ pub fn runtimes_settings_view(
         ));
     }
     let dispatch = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
-    let initial_id = directory
-        .entries
-        .first()
-        .map(|e| e.instance_id.clone())
-        .unwrap_or_else(|| "local:peer".to_owned());
-    let selected_id = signal(initial_id);
-    let detail_tab = signal(0usize);
-    let wizard_open = signal(false);
-    let editor = signal(None::<serde_json::Value>);
-    let custom_name = signal(String::new());
-    let custom_cmd = signal(String::new());
-
+    use super::session::EngineDraft;
+    let EngineDraft {
+        selected_id,
+        detail_tab,
+        wizard_open,
+        editor,
+        custom_name,
+        custom_cmd,
+        config_dir,
+        args,
+        ..
+    } = use_context::<EngineDraft>().unwrap_or_else(EngineDraft::new);
+    if selected_id.get_untracked().is_empty() {
+        selected_id.set(directory.entries[0].instance_id.clone());
+    }
     let p = theme.get().palette();
     let dark = theme.get().is_dark();
 
     let entries = directory.entries.clone();
     let pool_idle = directory.idle_pool_processes;
     let pool_active = directory.active_pool_processes;
-    let install_banner = directory.last_install_status.clone();
 
     let release_cb = Rc::clone(&callbacks.on_release_pool);
 
@@ -118,13 +122,7 @@ pub fn runtimes_settings_view(
         let kind = entry.kind.clone();
         let acp_id = entry.acp_product_id.clone();
         let is_default = entry.is_default;
-        let tone = if entry.cli_missing {
-            StatusTone::Warn
-        } else if entry.admitted {
-            StatusTone::Good
-        } else {
-            StatusTone::Neutral
-        };
+        let tone = entry_tone(entry);
         let hover_bg = p.paper_hover;
 
         master_list = master_list.child(dynamic(move || {
@@ -142,12 +140,14 @@ pub fn runtimes_settings_view(
                 .gap(px(10.0))
                 .cursor_pointer()
                 .bg(if is_sel {
-                    pal.paper_raised
+                    theme.get().selected_on_card()
                 } else {
                     pal.paper_sunken.opacity(0.0)
                 })
                 .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
                 .on_press(move || {
+                    wizard_open.set(false);
+                    editor.set(None);
                     selected_id.set(press_id.clone());
                 })
                 .label(entry_name.clone())
@@ -247,15 +247,18 @@ pub fn runtimes_settings_view(
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.graphite_base),
                 )
-                .child(secondary_button(
-                    theme,
-                    if zh { "添加" } else { "Add" },
-                    Some(PeerIconName::Plus),
-                    move || {
-                        editor.set(None);
-                        wizard_open.update(|v| *v = !*v);
-                    },
-                )),
+                .child(
+                    secondary_button(
+                        theme,
+                        if zh { "添加" } else { "Add" },
+                        Some(PeerIconName::Plus),
+                        move || {
+                            editor.set(None);
+                            wizard_open.set(true);
+                        },
+                    )
+                    .test_id("engine-add"),
+                ),
         )
         .child(
             raised_section_card(theme)
@@ -313,6 +316,7 @@ pub fn runtimes_settings_view(
     let detail_cbs = callbacks.clone();
     let retry = detail_cbs.on_probe.clone();
     let detail_column = view()
+        .bind_opacity(&crate::ui::motion::tab(move || detail_tab.get()))
         .when(directory.load_failed, |v| {
             v.child(settings_row(
                 theme,
@@ -325,6 +329,7 @@ pub fn runtimes_settings_view(
         .min_w_0()
         .flex_col()
         .gap(px(18.0))
+        .child(catalog::progress(theme, zh))
         .child(dynamic(move || {
             let pal = theme.get().palette();
             let is_dark = theme.get().is_dark();
@@ -344,11 +349,14 @@ pub fn runtimes_settings_view(
                 editor,
                 custom_name,
                 custom_cmd,
+                selected_id,
+                config_dir,
+                args,
             };
             if wizard_open.get() || editor.get().is_some() {
                 return controls.form(&directory, &detail_cbs, dispatch.clone());
             }
-            let wizard_block = controls.actions(&directory, entry, dispatch.clone(), revision);
+            let recovery = controls.recovery(&directory, entry, dispatch.clone());
             render_runtime_detail(
                 theme,
                 zh,
@@ -358,8 +366,8 @@ pub fn runtimes_settings_view(
                 detail_tab,
                 airspace,
                 detail_cbs.clone(),
-                wizard_block,
-                install_banner.clone(),
+                recovery,
+                revision,
                 pal,
             )
         }));
@@ -384,27 +392,38 @@ fn render_runtime_detail(
 
     airspace: OverlayAirspaceCoordinator,
     cbs: RuntimesCallbacks,
-    wizard_block: View,
-    install_banner: Option<String>,
+    recovery: recovery::Actions,
+    revision: u64,
     p: crate::ui::theme::FrostPalette,
 ) -> View {
     let eid_primary = entry.instance_id.clone();
     let eid_default = entry.instance_id.clone();
-    let eid_probe = entry.kind.clone();
-    let eid_install = entry
-        .acp_product_id
-        .clone()
-        .unwrap_or_else(|| entry.instance_id.clone());
-
-    let primary_action_btn = if entry.cli_missing && entry.managed_install_supported {
-        let install_cb = Rc::clone(&cbs.on_install_managed);
-        primary_button(
-            theme,
-            if zh { "一键安装" } else { "Install" },
-            Some(PeerIconName::Download),
-            move || install_cb(eid_install.clone()),
-        )
-    } else if !entry.is_default {
+    let eid_probe = entry.instance_id.clone();
+    let busy = recovery.installing || recovery.probing;
+    let primary_action_btn = if busy {
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(7.))
+            .child(super::usage::loading_motion(
+                view().child(crate::ui::icons::peer_icon(
+                    PeerIconName::Refresh,
+                    14.,
+                    p.graphite_soft,
+                )),
+                true,
+            ))
+            .child(
+                text(match (zh, recovery.installing) {
+                    (true, true) => "正在安装…",
+                    (false, true) => "Installing…",
+                    (true, false) => "正在探测…",
+                    _ => "Checking…",
+                })
+                .text_color(p.graphite_soft)
+                .text_size(px(FONT_SIZE_META)),
+            )
+    } else if entry.admitted && !entry.is_default {
         let def_cb = Rc::clone(&cbs.on_set_default);
         primary_button(
             theme,
@@ -428,7 +447,7 @@ fn render_runtime_detail(
 
     // Restrained header actions: STRICTLY 1 primary button + `···` borderless overflow menu!
     let probe_menu_cb = Rc::clone(&cbs.on_probe);
-    let probe_kind = entry.kind.clone();
+    let probe_kind = entry.instance_id.clone();
     let def_menu_cb = Rc::clone(&cbs.on_set_default);
     let rel_menu_cb = Rc::clone(&cbs.on_release_pool);
     let prov_menu_cb = Rc::clone(&cbs.on_open_providers);
@@ -458,7 +477,11 @@ fn render_runtime_detail(
             on_select: Rc::new(move || rel_menu_cb()),
         },
     ];
-    if !entry.is_default {
+    if busy {
+        overflow_items.remove(0);
+    }
+    overflow_items.extend(recovery.menu);
+    if entry.admitted && !entry.is_default && !busy {
         overflow_items.push(OverflowMenuAction {
             key: "default".to_owned(),
             label: if zh {
@@ -538,9 +561,17 @@ fn render_runtime_detail(
                                 .child(neutral_badge(theme, entry.version_label.clone())),
                         )
                         .child(
-                            text(entry.status_label.clone())
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(p.graphite_soft),
+                            view()
+                                .self_start()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(status_dot(entry_tone(entry), 6., None, p))
+                                .child(
+                                    text(entry.status_label.clone())
+                                        .text_size(px(FONT_SIZE_META))
+                                        .text_color(p.graphite_soft),
+                                ),
                         ),
                 ),
         )
@@ -688,6 +719,11 @@ fn render_runtime_detail(
                 .to_owned()
             }),
         )
+        .child(
+            text(recovery.diagnostic.clone())
+                .text_size(px(FONT_SIZE_META))
+                .text_color(p.graphite_soft),
+        )
         .child(settings_row(
             theme,
             if zh {
@@ -708,9 +744,9 @@ fn render_runtime_detail(
             neutral_badge(
                 theme,
                 if entry.admitted {
-                    "Admitted"
+                    if zh { "已就绪" } else { "Ready" }
                 } else {
-                    "Pending"
+                    if zh { "未就绪" } else { "Not ready" }
                 },
             ),
         )),
@@ -733,6 +769,12 @@ fn render_runtime_detail(
                             "当前全局默认"
                         } else {
                             "Current default"
+                        }
+                    } else if !entry.admitted || busy {
+                        if zh {
+                            "就绪后可设置"
+                        } else {
+                            "Available when ready"
                         }
                     } else if zh {
                         "可选按需切换"
@@ -763,7 +805,21 @@ fn render_runtime_detail(
                 ));
 
             let open_prov = Rc::clone(&cbs.on_open_providers);
-            let guidance_card = raised_section_card(theme)
+            let guidance_card = if !entry.is_builtin && (!entry.admitted || busy) {
+                recovery::guidance(
+                    theme,
+                    zh,
+                    entry,
+                    detail_tab,
+                    recovery.edit,
+                    recovery.guide,
+                    recovery.installing,
+                    recovery.probing,
+                    &cbs,
+                    revision,
+                )
+            } else {
+                raised_section_card(theme)
                 .w_full()
                 .p(px(16.0))
                 .flex_row()
@@ -827,7 +883,8 @@ fn render_runtime_detail(
                         Some(PeerIconName::ArrowRight),
                         move || open_prov(),
                     ))
-                });
+                })
+            };
 
             let mut model_chips = view().w_full().flex_row().flex_wrap().gap(px(8.0));
             for m in &entry.models {
@@ -882,7 +939,7 @@ fn render_runtime_detail(
                 .gap(px(16.0))
                 .child(stat_grid)
                 .child(guidance_card)
-                .child(models_card)
+                .when(entry.admitted && !busy, |v| v.child(models_card))
         }
     };
 
@@ -890,32 +947,32 @@ fn render_runtime_detail(
         .w_full()
         .flex_col()
         .gap(px(18.0))
-        .child(wizard_block)
-        .when_some(install_banner, |col, msg| {
-            col.child(
-                view()
-                    .w_full()
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(RADIUS_ROW))
-                    .bg(p.state_success_soft)
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(peer_icon(PeerIconName::Check, 14.0, p.state_success))
-                    .child(
-                        text(msg)
-                            .text_size(px(FONT_SIZE_META))
-                            .text_color(p.graphite_base),
-                    ),
-            )
-        })
+        .children(recovery.confirmation)
         .child(header)
-        .child(tabs_strip)
+        .child(tabs_strip.test_id("engine-tabs"))
         .child(tab_body)
 }
 
+fn entry_tone(entry: &RuntimeDirectoryEntry) -> StatusTone {
+    if entry.admitted {
+        StatusTone::Success
+    } else if entry.cli_missing {
+        StatusTone::Idle
+    } else if entry
+        .diagnostic
+        .as_deref()
+        .is_some_and(|d| !d.contains("auth") && !d.contains("account"))
+    {
+        StatusTone::Error
+    } else {
+        StatusTone::Warning
+    }
+}
+#[derive(Clone, Copy)]
 struct EngineEditor {
+    selected_id: Signal<String>,
+    config_dir: Signal<String>,
+    args: Signal<String>,
     theme: Signal<FrostTheme>,
     zh: bool,
     wizard_open: Signal<bool>,
@@ -937,44 +994,13 @@ impl EngineEditor {
             editor,
             custom_name,
             custom_cmd,
+            config_dir,
+            args,
+            ..
         } = self;
         let revision = directory.revision;
         if wizard_open.get() {
-            let mut card = settings_section_card(
-                theme,
-                if zh {
-                    "添加执行引擎"
-                } else {
-                    "Add an engine"
-                },
-                None,
-            )
-            .child(secondary_button(
-                theme,
-                if zh { "取消" } else { "Cancel" },
-                None,
-                move || wizard_open.set(false),
-            ));
-            for (id, name, managed) in &directory.manifests {
-                let (manifest, label) = (id.clone(), name.clone());
-                let mut actions=view().flex_row().gap(px(8.0)).child(secondary_button(theme,if zh{"配置"}else{"Configure"},None,move||{
-                        custom_name.set(label.clone());custom_cmd.set(String::new());
-                        editor.set(Some(serde_json::json!({"manifestId":manifest,"authMode":"byos","enabled":true})));
-                        wizard_open.set(false);
-                    }));
-                if *managed {
-                    let install = detail_cbs.on_install_managed.clone();
-                    let key = id.clone();
-                    actions = actions.child(secondary_button(
-                        theme,
-                        if zh { "安装" } else { "Install" },
-                        None,
-                        move || install(key.clone()),
-                    ));
-                }
-                card = card.child(settings_row(theme, name.clone(), None, actions));
-            }
-            return card;
+            return self.catalog(directory, detail_cbs);
         }
         if let Some(draft) = editor.get() {
             let send = dispatch.clone();
@@ -987,103 +1013,98 @@ impl EngineEditor {
                 },
                 None,
             )
+            .child(text(if zh {"环境变量与 API Key 请在引擎自己的登录或配置界面设置。请勿将密钥填入路径或启动参数。"}else{"Set environment variables and API keys in the engine’s own settings. Keep secrets out of paths and launch arguments."}).text_size(px(FONT_SIZE_META)).text_color(theme.get().palette().graphite_soft))
             .child(recessed_input(
                 theme,
                 move || custom_name.get(),
-                "名称",
+                if zh { "名称" } else { "Name" },
                 "runtime-name",
                 move |v| custom_name.set(v.to_owned()),
             ))
             .child(recessed_input(
                 theme,
                 move || custom_cmd.get(),
-                "可执行文件绝对路径（留空自动探测）",
+                if zh {
+                    "可执行文件绝对路径（留空自动探测）"
+                } else {
+                    "Executable path (blank for discovery)"
+                },
                 "runtime-cmd",
                 move |v| custom_cmd.set(v.to_owned()),
+            ))
+            .child(recessed_input(
+                theme,
+                move || config_dir.get(),
+                if zh {
+                    "配置目录（可选）"
+                } else {
+                    "Configuration directory"
+                },
+                "runtime-config-dir",
+                move |v| config_dir.set(v.to_owned()),
+            ))
+            .child(recessed_input(
+                theme,
+                move || args.get(),
+                if zh {
+                    "启动参数（每行一个）"
+                } else {
+                    "Launch arguments (one per line)"
+                },
+                "runtime-args",
+                move |v| args.set(v.to_owned()),
             ))
             .child(
                 view()
                     .flex_row()
                     .gap(px(8.0))
-                    .child(secondary_button(theme, "取消", None, move || {
-                        editor.set(None)
-                    }))
-                    .child(primary_button(theme, "保存", None, move || {
-                        let mut instance = draft.clone();
-                        instance["displayName"] =
-                            serde_json::json!(custom_name.get_untracked().trim());
-                        let path = custom_cmd.get_untracked();
-                        if let Some(obj) = instance.as_object_mut() {
-                            for key in ["createdAt", "updatedAt", "builtin", "binaryPath"] {
-                                obj.remove(key);
-                            }
-                            if !path.trim().is_empty() {
-                                obj.insert("binaryPath".into(), serde_json::json!(path.trim()));
-                            }
-                        }
-                        if let Some(send) = &send {
-                            (send.0)(crate::state::AppCommand::SaveRuntime { revision, instance });
-                        }
-                    })),
-            );
-        }
-        view()
-    }
-    fn actions(
-        self,
-        directory: &RuntimeDirectoryState,
-        entry: &RuntimeDirectoryEntry,
-        dispatch: Option<crate::ui::shell_wave4::SettingsDispatch>,
-        revision: u64,
-    ) -> View {
-        let Self {
-            theme,
-            custom_name,
-            custom_cmd,
-            editor,
-            ..
-        } = self;
-        let mut wizard_block = view().flex_row().gap(px(8.0));
-        if !entry.is_builtin
-            && let Some(row) = directory
-                .configured
-                .iter()
-                .find(|row| row["instanceId"] == entry.instance_id)
-                .cloned()
-        {
-            let id = entry.instance_id.clone();
-            let send = dispatch.clone();
-            let confirm = signal(false);
-            wizard_block = wizard_block
-                .child(secondary_button(theme, "编辑配置", None, move || {
-                    custom_name.set(row["displayName"].as_str().unwrap_or_default().into());
-                    custom_cmd.set(row["binaryPath"].as_str().unwrap_or_default().into());
-                    editor.set(Some(row.clone()));
-                }))
-                .child(dynamic(move || {
-                    let id = id.clone();
-                    let send = send.clone();
-                    secondary_button(
+                    .child(secondary_button(
                         theme,
-                        if confirm.get() {
-                            "确认删除"
-                        } else {
-                            "删除实例"
-                        },
+                        if zh { "取消" } else { "Cancel" },
+                        None,
+                        move || editor.set(None),
+                    ))
+                    .child(primary_button(
+                        theme,
+                        if zh { "保存" } else { "Save" },
                         None,
                         move || {
-                            if !confirm.get_untracked() {
-                                confirm.set(true);
-                            } else if let Some(send) = &send {
-                                (send.0)(crate::state::AppCommand::DeleteRuntime {
+                            let mut instance = draft.clone();
+                            instance["displayName"] =
+                                serde_json::json!(custom_name.get_untracked().trim());
+                            let path = custom_cmd.get_untracked();
+                            if let Some(obj) = instance.as_object_mut() {
+                                for key in ["createdAt", "updatedAt", "builtin", "binaryPath"] {
+                                    obj.remove(key);
+                                }
+                                obj.remove("configDir");
+                                let cfg = config_dir.get_untracked();
+                                if !cfg.trim().is_empty() {
+                                    obj.insert("configDir".into(), serde_json::json!(cfg.trim()));
+                                }
+                                obj.insert(
+                                    "launchArgs".into(),
+                                    serde_json::json!(
+                                        args.get_untracked()
+                                            .lines()
+                                            .filter(|s| !s.is_empty())
+                                            .collect::<Vec<_>>()
+                                    ),
+                                );
+                                if !path.trim().is_empty() {
+                                    obj.insert("binaryPath".into(), serde_json::json!(path.trim()));
+                                }
+                            }
+                            if let Some(send) = &send {
+                                (send.0)(crate::state::AppCommand::SaveRuntime {
                                     revision,
-                                    id: id.clone(),
+                                    instance,
                                 });
                             }
                         },
-                    )
-                }));
+                    )),
+            );
         }
-        wizard_block
+        view()
     }
 }

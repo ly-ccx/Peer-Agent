@@ -29,6 +29,7 @@
             "modelId": "gpt-4o-mini",
             "displayName": "gpt-4o-mini",
             "supportsTools": true,
+            "supportsFastMode": false,
             "supportedReasoningEfforts": [
               "off",
               "low",
@@ -60,6 +61,7 @@
             "modelId": "chosen-model",
             "displayName": "chosen-model",
             "supportsTools": true,
+            "supportsFastMode": false,
             "supportedReasoningEfforts": [
               "off",
               "low",
@@ -110,6 +112,7 @@
             "entryId": "model-row",
             "displayName": "Readable Model · Fixture Provider",
             "supportsTools": true,
+            "supportsFastMode": false,
             "supportedReasoningEfforts": [
               "off",
               "low",
@@ -163,6 +166,7 @@
             "modelId": "explicit-env",
             "displayName": "explicit-env",
             "supportsTools": true,
+            "supportsFastMode": false,
             "supportedReasoningEfforts": [
               "off",
               "low",
@@ -216,6 +220,7 @@
             "entryId": "model-row",
             "displayName": "Readable Model · Fixture Provider",
             "supportsTools": true,
+            "supportsFastMode": false,
             "supportedReasoningEfforts": [
               "off",
               "low",
@@ -258,6 +263,7 @@
             "entryId": "model-row",
             "displayName": "Readable Model · Fixture Provider",
             "supportsTools": true,
+            "supportsFastMode": false,
             "supportedReasoningEfforts": [
               "off",
               "low",
@@ -302,6 +308,7 @@
             "entryId": "model-row",
             "displayName": "Readable Model · Fixture Provider",
             "supportsTools": true,
+            "supportsFastMode": false,
             "supportedReasoningEfforts": [
               "off",
               "low",
@@ -428,6 +435,7 @@
             "entryId": "model-row",
             "displayName": "Readable Model · Fixture Provider",
             "supportsTools": true,
+            "supportsFastMode": false,
             "supportedReasoningEfforts": [
               "off",
               "low",
@@ -443,6 +451,7 @@
             "entryId": "second",
             "displayName": "A\tB\nC · Fixture Provider",
             "supportsTools": true,
+            "supportsFastMode": false,
             "supportedReasoningEfforts": [
               "off",
               "low",
@@ -494,6 +503,7 @@
             "entryId": "model-row",
             "displayName": "Readable Model · Fixture Provider",
             "supportsTools": true,
+            "supportsFastMode": true,
             "supportedReasoningEfforts": [
               "off",
               "low",

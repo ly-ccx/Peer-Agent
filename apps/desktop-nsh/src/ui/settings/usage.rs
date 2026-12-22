@@ -11,6 +11,8 @@
 
 #![forbid(unsafe_code)]
 
+use super::usage_filters;
+use crate::ui::controls::{secondary_button, segmented_control};
 use std::{collections::HashSet, rc::Rc};
 
 use nsh_core::{element::View, geometry::px, prelude::*};
@@ -41,6 +43,41 @@ pub enum UsageChartMetric {
     Tokens,
 }
 
+pub(crate) fn channel_brand(ch: &QuotaChannelCard, dark: bool) -> View {
+    if ch.runtime_kind == "peer" {
+        crate::ui::icons::llm_provider_brand_icon(
+            Some(&ch.channel_id),
+            Some(&ch.name),
+            None,
+            None,
+            None,
+            16.,
+            dark,
+        )
+    } else {
+        executor_brand_icon(&ch.runtime_kind, Some(&ch.channel_id), 16., dark)
+    }
+}
+
+// Header, outer gap, then a padded meter and its inter-row gap per visible window.
+fn masonry_left(heights: &mut [usize; 2], windows: usize, wide: bool) -> bool {
+    let col = usize::from(wide && heights[1] < heights[0]);
+    heights[col] += 68 + windows * 52;
+    col == 0
+}
+#[test]
+fn quota_masonry_reflows_short_and_collapsed_cards() {
+    let mut h = [0; 2];
+    let cols = [4, 3, 0, 1, 2, 1].map(|n| masonry_left(&mut h, n, true));
+    assert_eq!(cols, [true, false, false, true, false, true]);
+    assert!(h[0].abs_diff(h[1]) <= 68);
+    let mut h = [0; 2];
+    assert_eq!(
+        [0, 3, 0, 1].map(|n| masonry_left(&mut h, n, true)),
+        [true, false, true, true]
+    );
+}
+
 /// Renders the sorted channel quota cards shared between `UsageQuotaModal` and `Settings -> Usage`.
 /// Channels are strictly ordered tightest-first; each card expands cleanly to show every
 /// individual quota window and its independent reset countdown.
@@ -49,6 +86,7 @@ pub fn quota_channel_cards_view(
     zh: bool,
     mut channels: Vec<QuotaChannelCard>,
     runtime_filter: &str,
+    refreshing: bool,
 ) -> View {
     sort_quota_channels(&mut channels);
     let expanded_ids = signal(HashSet::<String>::new());
@@ -67,7 +105,7 @@ pub fn quota_channel_cards_view(
     if filtered.is_empty() {
         return raised_section_card(theme).w_full().p(px(16.0)).child(
             text(if zh {
-                "当前筛选条件下暂无渠道额度窗口。"
+                "暂无可显示的额度。可在「模型提供商」中接入渠道或设置月度预算。"
             } else {
                 "No quota channels match the current filter."
             })
@@ -84,23 +122,33 @@ pub fn quota_channel_cards_view(
             let pal = theme.get().palette();
             let dark = theme.get().is_dark();
             let expanded = expanded_ids.get();
-            let mut list = view().w_full().flex_col().gap(px(10.0));
-
+            let wide = filtered.len() > 1 && nsh_core::element::window().width.0 >= 1040.;
+            let col = || view().flex_1().min_w_0().flex_col().gap(px(12.));
+            let (mut left, mut right) = (col(), col());
+            let mut heights = [0usize; 2];
             for ch in &filtered {
                 let cid = ch.id.clone();
-                let is_expanded = expanded.contains(&cid) || ch.windows.len() <= 2;
+                let is_expanded = !expanded.contains(&cid);
+                let cold = refreshing
+                    && ch.effective_availability_pct.is_none()
+                    && ch.balance_display.is_none()
+                    && ch.windows.is_empty();
                 let avail_text = ch
                     .effective_availability_pct
                     .map(|v| format!("{v}%"))
                     .or_else(|| ch.balance_display.clone())
                     .unwrap_or_else(|| "--".to_owned());
-                let tone = ch.health.tone();
+                let tone = if cold {
+                    crate::ui::theme::StatusTone::Running
+                } else {
+                    ch.health.tone()
+                };
                 let cid_toggle = cid.clone();
                 let hover_bg = pal.paper_hover;
 
                 let mut card = raised_section_card(theme)
                     .w_full()
-                    .p(px(14.0))
+                    .p(px(10.0))
                     .flex_col()
                     .gap(px(10.0))
                     .child(
@@ -128,7 +176,7 @@ pub fn quota_channel_cards_view(
                                     .gap(px(9.0))
                                     .min_w_0()
                                     .flex_1()
-                                    .child(executor_brand_icon(&ch.runtime_kind, None, 16.0, dark))
+                                    .child(channel_brand(ch, dark))
                                     .child(
                                         view()
                                             .flex_col()
@@ -151,10 +199,19 @@ pub fn quota_channel_cards_view(
                                                     }),
                                             )
                                             .child(
-                                                text(ch.summary_line.clone())
-                                                    .text_size(px(FONT_SIZE_MICRO))
-                                                    .truncate()
-                                                    .text_color(pal.graphite_soft),
+                                                text(if cold {
+                                                    if zh {
+                                                        "正在读取额度…"
+                                                    } else {
+                                                        "Reading quota…"
+                                                    }
+                                                    .into()
+                                                } else {
+                                                    ch.summary_line.clone()
+                                                })
+                                                .text_size(px(FONT_SIZE_MICRO))
+                                                .truncate()
+                                                .text_color(pal.graphite_soft),
                                             ),
                                     ),
                             )
@@ -166,14 +223,14 @@ pub fn quota_channel_cards_view(
                                     .flex_shrink_0()
                                     .child(status_dot(tone, 7.0, None, pal))
                                     .child(
-                                        text(avail_text)
+                                        text(if cold { String::new() } else { avail_text })
                                             .text_size(px(FONT_SIZE_TITLE))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .whitespace_nowrap()
                                             .text_color(pal.graphite_base),
                                     )
                                     .child(peer_icon(
-                                        if is_expanded {
+                                        if is_expanded && !ch.windows.is_empty() {
                                             PeerIconName::ChevronUp
                                         } else {
                                             PeerIconName::ChevronDown
@@ -184,7 +241,7 @@ pub fn quota_channel_cards_view(
                             ),
                     );
 
-                if is_expanded {
+                if is_expanded && !ch.windows.is_empty() {
                     let mut win_col = view().w_full().flex_col().gap(px(8.0));
                     for w in &ch.windows {
                         let rem = w.remaining_pct.unwrap_or(0);
@@ -192,7 +249,7 @@ pub fn quota_channel_cards_view(
                         win_col = win_col.child(
                             view()
                                 .w_full()
-                                .p(px(10.0))
+                                .p(px(7.0))
                                 .rounded(px(RADIUS_ROW))
                                 .bg(pal.paper_sunken)
                                 .flex_col()
@@ -219,7 +276,7 @@ pub fn quota_channel_cards_view(
                                                     r.child(neutral_badge(
                                                         theme,
                                                         if zh {
-                                                            "当前最紧"
+                                                            "剩余最少"
                                                         } else {
                                                             "Tightest"
                                                         },
@@ -238,41 +295,167 @@ pub fn quota_channel_cards_view(
                                                         .text_color(pal.graphite_fade),
                                                 )
                                                 .child(
-                                                    text(format!("{rem}%"))
-                                                        .text_size(px(FONT_SIZE_META))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .whitespace_nowrap()
-                                                        .text_color(pal.graphite_base),
+                                                    text(
+                                                        w.remaining_pct
+                                                            .map(|pct| format!("{pct}%"))
+                                                            .unwrap_or_else(|| "—".into()),
+                                                    )
+                                                    .text_size(px(FONT_SIZE_META))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .whitespace_nowrap()
+                                                    .text_color(pal.graphite_base),
                                                 ),
                                         ),
                                 )
-                                .child(quota_meter_bar(theme, f32::from(rem), w_tone)),
+                                .when(w.remaining_pct.is_some(), |r| {
+                                    r.child(quota_meter_bar(theme, f32::from(rem), w_tone))
+                                }),
                         );
                     }
                     card = card.child(win_col);
                 }
 
-                list = list.child(card);
+                let count = if is_expanded { ch.windows.len() } else { 0 };
+                if masonry_left(&mut heights, count, wide) {
+                    left = left.child(card)
+                } else {
+                    right = right.child(card)
+                };
             }
-
-            list
+            view()
+                .w_full()
+                .flex_row()
+                .items_start()
+                .gap(px(12.))
+                .child(left)
+                .when(wide, |row| row.child(right))
         }))
+}
+
+#[cfg(test)]
+pub(crate) static USAGE_ANIMATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+// NSH animation handles belong to the mounted loading branch. No global ticker.
+pub(crate) fn loading_motion(node: View, rotate: bool) -> View {
+    use nsh_core::element::{Animation, Easing, Timing, animated_value};
+    if nsh_core::element::reduce_motion() {
+        return node;
+    }
+    let value = animated_value(if rotate { 0. } else { 1. });
+    let leg =
+        |to, easing| Animation::timing(&value, to, Timing::new(1000., easing).frame_rate(30.));
+    let anim = if rotate {
+        leg(360., Easing::Linear)
+    } else {
+        Animation::sequence([leg(0.48, Easing::EaseInOut), leg(1., Easing::EaseInOut)])
+    }
+    .looped(None);
+    drop(anim.start());
+    #[cfg(test)]
+    USAGE_ANIMATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    cleanup(move || {
+        anim.stop();
+        #[cfg(test)]
+        USAGE_ANIMATIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    if rotate {
+        node.bind_rotate(&value)
+    } else {
+        node.bind_opacity(&value)
+    }
 }
 
 /// Renders the shared Cost / Token daily activity bar chart with selectable day breakdown.
 pub fn daily_activity_chart_view(
     theme: Signal<FrostTheme>,
     zh: bool,
+    note: &str,
     points: Vec<DailyActivityPoint>,
     currency_catalog: CurrencyRateCatalog,
     metric: Signal<UsageChartMetric>,
 ) -> View {
-    let selected_idx = signal(points.len().saturating_sub(1));
+    if matches!(note, "loading" | "unavailable") {
+        let p = theme.get().palette();
+        let card = raised_section_card(theme)
+            .w_full()
+            .p(px(16.))
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                text(if zh {
+                    "每日活动趋势"
+                } else {
+                    "Daily activity"
+                })
+                .text_size(px(FONT_SIZE_TITLE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.graphite_base),
+            );
+        if note == "unavailable" {
+            return card.child(
+                text(if zh {
+                    "活动趋势暂不可用，请刷新重试。"
+                } else {
+                    "Activity unavailable. Refresh to retry."
+                })
+                .text_color(p.graphite_soft),
+            );
+        }
+        let mut bars = view()
+            .w_full()
+            .flex_row()
+            .items_end()
+            .gap(px(8.))
+            .test_id("usage-skeleton");
+        for height in [
+            24., 35., 28., 48., 44., 53., 34., 36., 51., 68., 46., 41., 57., 62.,
+        ] {
+            bars = bars.child(
+                view()
+                    .flex_1()
+                    .h(px(height))
+                    .rounded(px(5.))
+                    .bg(p.chart_bar_muted),
+            );
+        }
+        return card
+            .child(
+                text(if zh {
+                    "正在加载活动趋势…"
+                } else {
+                    "Loading activity…"
+                })
+                .text_color(p.graphite_soft)
+                .text_size(px(FONT_SIZE_META)),
+            )
+            .child(loading_motion(bars, false));
+    }
+    let selected_idx = signal(
+        points
+            .iter()
+            .rposition(|p| p.calls > 0 || p.total_tokens > 0)
+            .unwrap_or_else(|| points.len().saturating_sub(1)),
+    );
+    let calls_only =
+        points.iter().all(|p| p.total_tokens == 0) && points.iter().any(|p| p.calls > 0);
+    let metric = if points.iter().all(|p| p.cost_usd_cents == 0)
+        && (calls_only || points.iter().any(|p| p.total_tokens > 0))
+    {
+        signal(UsageChartMetric::Tokens)
+    } else {
+        metric
+    };
     let metric_seg = signal(usize::from(
         metric.get_untracked() == UsageChartMetric::Tokens,
     ));
 
     raised_section_card(theme)
+        .label(if zh {
+            "每日活动趋势"
+        } else {
+            "Daily Activity"
+        })
         .w_full()
         .p(px(16.0))
         .flex_col()
@@ -312,7 +495,15 @@ pub fn daily_activity_chart_view(
                     metric_seg,
                     vec![
                         (0usize, if zh { "估算费用" } else { "Cost" }.to_owned()),
-                        (1usize, "Tokens".to_owned()),
+                        (
+                            1usize,
+                            if calls_only {
+                                if zh { "调用次数" } else { "Calls" }
+                            } else {
+                                "Tokens"
+                            }
+                            .to_owned(),
+                        ),
                     ],
                     Rc::new(move |idx| {
                         metric.set(if idx == 1 {
@@ -331,6 +522,7 @@ pub fn daily_activity_chart_view(
                 .iter()
                 .map(|pt| match cur_metric {
                     UsageChartMetric::Cost => pt.cost_usd_cents,
+                    UsageChartMetric::Tokens if calls_only => u64::from(pt.calls),
                     UsageChartMetric::Tokens => pt.total_tokens,
                 })
                 .max()
@@ -342,20 +534,26 @@ pub fn daily_activity_chart_view(
                 .h(px(124.0))
                 .flex_row()
                 .items_end()
-                .gap(px(8.0));
+                .gap(px(4.0));
 
             for (idx, pt) in points.iter().enumerate() {
                 let raw = match cur_metric {
                     UsageChartMetric::Cost => pt.cost_usd_cents,
+                    UsageChartMetric::Tokens if calls_only => u64::from(pt.calls),
                     UsageChartMetric::Tokens => pt.total_tokens,
                 };
                 let bar_h = ((raw as f32 / max_val as f32) * 86.0).clamp(8.0, 86.0);
                 let active = idx == sel;
-                let date_lbl = pt.short_label.clone();
+                let date_lbl = if idx % points.len().div_ceil(6).max(1) == 0 {
+                    pt.short_label.clone()
+                } else {
+                    " ".to_owned()
+                };
 
                 bars_row = bars_row.child(
                     view()
                         .flex_1()
+                        .min_w_0()
                         .flex_col()
                         .items_center()
                         .justify_end()
@@ -365,8 +563,9 @@ pub fn daily_activity_chart_view(
                         .label(format!("{} bar", pt.date))
                         .child(
                             view()
-                                .w(px(26.0))
-                                .h(px(bar_h))
+                                .w_full()
+                                .max_w(px(26.0))
+                                .h(px(if raw == 0 { 1. } else { bar_h }))
                                 .rounded(px(RADIUS_DETAIL))
                                 .bg(if active {
                                     pal.chart_bar_active
@@ -408,7 +607,11 @@ pub fn daily_activity_chart_view(
                             "{} Tokens · 缓存命中 {} · {}",
                             format_compact_tokens(pt.total_tokens),
                             format_compact_tokens(pt.cache_read_tokens),
-                            currency_catalog.format_usd_cents(pt.cost_usd_cents)
+                            if pt.cost_usd_cents == 0 && pt.calls > 0 {
+                                "—".into()
+                            } else {
+                                currency_catalog.format_usd_cents(pt.cost_usd_cents)
+                            }
                         ))
                         .text_size(px(FONT_SIZE_META))
                         .text_color(pal.graphite_soft),
@@ -431,8 +634,132 @@ pub fn daily_activity_chart_view(
 pub fn usage_settings_view(
     theme: Signal<FrostTheme>,
     zh: bool,
+    usage: Memo<UnifiedUsageState>,
+    bots: Vec<(String, String)>,
+    on_set_currency: Rc<dyn Fn(String)>,
+) -> View {
+    let period = signal(2usize);
+    let engine = signal(None);
+    let group = signal(None);
+    let bot = signal(None);
+    let facet = signal(0usize);
+    let refresh = signal(0u64);
+    let logs = signal(Vec::<&'static str>::new());
+
+    let query = computed(move || crate::rpc::usage::activity::ActivityQuery {
+        window: [
+            Some("5h"),
+            Some("daily"),
+            Some("weekly"),
+            Some("monthly"),
+            None,
+        ][period.get()],
+        group: group.get(),
+        engine: engine.get(),
+        bot: bot.get(),
+        logs: logs.get(),
+    });
+    let shown = usage_filters::activity(usage, query, facet, refresh);
+    let names = if zh {
+        ["近 5 小时", "今天", "本周", "本月", "全部"]
+    } else {
+        ["5 hours", "Today", "Week", "Month", "All"]
+    };
+    let p = theme.get().palette();
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(16.))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    text(if zh {
+                        "使用统计"
+                    } else {
+                        "Usage Statistics"
+                    })
+                    .flex_1()
+                    .text_size(px(FONT_SIZE_DISPLAY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.graphite_base),
+                )
+                .child(usage_filters::sources(theme, zh, logs))
+                .child(secondary_button(
+                    theme,
+                    if zh { "刷新" } else { "Refresh" },
+                    Some(PeerIconName::Refresh),
+                    move || {
+                        refresh.update(|v| *v += 1);
+                        crate::state::RuntimeBridge::global().send_worker_command(
+                            crate::state::AppCommand::RefreshUsage { force: true },
+                        );
+                    },
+                )),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(segmented_control(
+                    theme,
+                    period,
+                    names
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, s)| (i, s.to_owned()))
+                        .collect(),
+                ))
+                .child(view().flex_1())
+                .child(usage_filters::selection(
+                    theme,
+                    [
+                        ("peer", "Peer"),
+                        ("codex", "Codex"),
+                        ("claude_code", "Claude"),
+                        ("acp", "ACP"),
+                    ]
+                    .map(|(k, n)| (k.into(), n.into()))
+                    .into(),
+                    engine,
+                    if zh { "全部引擎" } else { "Engines" },
+                ))
+                .child(usage_filters::selection(
+                    theme,
+                    bots,
+                    bot,
+                    if zh { "全部同事" } else { "Bots" },
+                ))
+                .child(dynamic(move || {
+                    usage_filters::selection(
+                        theme,
+                        usage.with(|u| {
+                            u.channels
+                                .iter()
+                                .filter(|c| c.runtime_kind == "peer")
+                                .map(|c| (c.id.clone(), c.name.clone()))
+                                .collect()
+                        }),
+                        group,
+                        if zh { "全部渠道" } else { "Channels" },
+                    )
+                })),
+        )
+        .child(dynamic(move || {
+            usage_details(theme, zh, shown.get(), on_set_currency.clone(), facet)
+        }))
+}
+fn usage_details(
+    theme: Signal<FrostTheme>,
+    zh: bool,
     usage: UnifiedUsageState,
     on_set_currency: Rc<dyn Fn(String)>,
+    facet: Signal<usize>,
 ) -> View {
     let p = theme.get().palette();
     let metric = signal(UsageChartMetric::Cost);
@@ -504,7 +831,7 @@ pub fn usage_settings_view(
                 .child(quota_meter_bar(
                     theme,
                     f32::from(row.share_pct),
-                    crate::ui::theme::StatusTone::Active,
+                    crate::ui::theme::StatusTone::Running,
                 )),
         );
     }
@@ -533,31 +860,73 @@ pub fn usage_settings_view(
         .flex_col()
         .gap(px(22.0))
         .child(
+            if matches!(usage.data_source_note.as_str(), "loading" | "unavailable") {
+                let label = match (zh, usage.data_source_note.as_str()) {
+                    (true, "loading") => "正在读取统计…",
+                    (false, "loading") => "Loading usage…",
+                    (true, _) => "当前筛选统计暂不可用，请刷新。",
+                    _ => "Usage unavailable for these filters. Refresh to retry.",
+                };
+                view()
+                    .py(px(12.))
+                    .child(text(label).text_color(p.graphite_soft))
+            } else {
+                usage_summary(theme, zh, &usage)
+            },
+        )
+        // Shared quota channel cards (tightest-first)
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    text(if zh {
+                        "渠道额度与月度预算"
+                    } else {
+                        "Channel Quota Windows (Tightest First)"
+                    })
+                    .text_size(px(FONT_SIZE_TITLE))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.graphite_base),
+                )
+                .child(quota_channel_cards_view(
+                    theme,
+                    zh,
+                    usage.channels,
+                    "all",
+                    usage.quota_loading,
+                )),
+        )
+        // Shared daily activity chart
+        .child(daily_activity_chart_view(
+            theme,
+            zh,
+            &usage.data_source_note,
+            usage.daily_points,
+            usage.currency_catalog.clone(),
+            metric,
+        ))
+        // Attribution card
+        .child(
             view()
                 .w_full()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            text(if zh {
-                                "使用统计"
-                            } else {
-                                "Usage Statistics"
-                            })
-                            .text_size(px(FONT_SIZE_DISPLAY))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.graphite_base),
-                        )
-                        .child(
-                            text(usage.data_source_note.clone())
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(p.graphite_soft),
-                        ),
-                )
+                .child(segmented_control(
+                    theme,
+                    facet,
+                    (if zh {
+                        ["模型", "渠道", "引擎", "角色"]
+                    } else {
+                        ["Models", "Channels", "Engines", "Roles"]
+                    })
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, s)| (i, s.to_owned()))
+                    .collect(),
+                ))
                 .child(segmented_control_on_change(
                     theme,
                     currency_seg,
@@ -575,84 +944,6 @@ pub fn usage_settings_view(
                     }),
                 )),
         )
-        // 3-column full-width KPI grid
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_stretch()
-                .gap(px(12.0))
-                .child(stat_summary_cell(
-                    theme,
-                    if zh {
-                        "累计估算费用"
-                    } else {
-                        "Estimated spend"
-                    },
-                    usage
-                        .currency_catalog
-                        .format_usd_cents(usage.total_cost_usd_cents),
-                    Some(usage.currency_catalog.source_label.clone()),
-                ))
-                .child(stat_summary_cell(
-                    theme,
-                    if zh {
-                        "总 Token 用量"
-                    } else {
-                        "Total tokens"
-                    },
-                    format_compact_tokens(usage.total_tokens),
-                    Some(if zh {
-                        format!("{} 次模型调用", usage.total_calls)
-                    } else {
-                        format!("{} model calls", usage.total_calls)
-                    }),
-                ))
-                .child(stat_summary_cell(
-                    theme,
-                    if zh {
-                        "提示词缓存命中率"
-                    } else {
-                        "Prompt cache hit rate"
-                    },
-                    format!("{}%", usage.cache_hit_rate_pct),
-                    Some(
-                        if zh {
-                            "来自本地四层账本实测"
-                        } else {
-                            "Measured from local 4-layer ledger"
-                        }
-                        .to_owned(),
-                    ),
-                )),
-        )
-        // Shared quota channel cards (tightest-first)
-        .child(
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    text(if zh {
-                        "渠道实时额度窗口（按最紧可用度排序）"
-                    } else {
-                        "Channel Quota Windows (Tightest First)"
-                    })
-                    .text_size(px(FONT_SIZE_TITLE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.graphite_base),
-                )
-                .child(quota_channel_cards_view(theme, zh, usage.channels, "all")),
-        )
-        // Shared daily activity chart
-        .child(daily_activity_chart_view(
-            theme,
-            zh,
-            usage.daily_points,
-            usage.currency_catalog.clone(),
-            metric,
-        ))
-        // Attribution card
         .child(attr_card)
         // Activity heatmap + data source card
         .child(
@@ -669,7 +960,7 @@ pub fn usage_settings_view(
             .child(settings_row(
                 theme,
                 if zh {
-                    "离线多币种参考目录"
+                    "显示币种"
                 } else {
                     "Offline FX Catalog"
                 },
@@ -677,4 +968,55 @@ pub fn usage_settings_view(
                 neutral_badge(theme, usage.currency_catalog.display_currency),
             )),
         )
+}
+
+pub fn usage_summary(theme: Signal<FrostTheme>, zh: bool, usage: &UnifiedUsageState) -> View {
+    view()
+        .w_full()
+        .flex_row()
+        .items_stretch()
+        .gap(px(12.0))
+        .child(stat_summary_cell(
+            theme,
+            if zh {
+                "累计估算费用"
+            } else {
+                "Estimated spend"
+            },
+            usage
+                .currency_catalog
+                .format_usd_cents(usage.total_cost_usd_cents),
+            Some(usage.currency_catalog.source_label.clone()),
+        ))
+        .child(stat_summary_cell(
+            theme,
+            if zh {
+                "总 Token 用量"
+            } else {
+                "Total tokens"
+            },
+            format_compact_tokens(usage.total_tokens),
+            Some(if zh {
+                format!("{} 次调用", usage.total_calls)
+            } else {
+                format!("{} calls", usage.total_calls)
+            }),
+        ))
+        .child(stat_summary_cell(
+            theme,
+            if zh {
+                "提示词缓存命中率"
+            } else {
+                "Prompt cache hit rate"
+            },
+            format!("{}%", usage.cache_hit_rate_pct),
+            Some(
+                if zh {
+                    "已缓存的输入占比"
+                } else {
+                    "Share of cached input"
+                }
+                .to_owned(),
+            ),
+        ))
 }

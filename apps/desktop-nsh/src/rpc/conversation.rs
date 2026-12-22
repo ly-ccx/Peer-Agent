@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub(crate) mod trace_timing;
+use trace_timing::TraceTiming;
 
 use crate::rpc::RuntimeBinding;
 
@@ -38,8 +40,12 @@ pub struct ComposerAttachmentPayload {
     pub name: String,
     #[serde(default)]
     pub mime_type: String,
-    #[serde(default)]
+    #[serde(default, rename = "size", alias = "sizeBytes")]
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub blob_digest: Option<String>,
     #[serde(default)]
     pub kind: AttachmentKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,7 +59,9 @@ pub struct ComposerAttachmentPayload {
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentKind {
     #[default]
+    #[serde(rename = "unsupported", alias = "file")]
     File,
+    Text,
     Image,
     Folder,
 }
@@ -75,6 +83,14 @@ pub enum DeliveryReceiptState {
     Replied,
     Sending,
     Queued,
+    Responding,
+    Received,
+    Uncertain,
+    Stopped,
+    WaitingForTurn,
+    Held,
+    ModelUnavailable,
+    Blocked,
     NeedsRecovery,
 }
 
@@ -82,6 +98,8 @@ pub enum DeliveryReceiptState {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuietStepItem {
+    #[serde(default)]
+    pub trace: Value,
     #[serde(default)]
     pub id: String,
     #[serde(default)]
@@ -101,10 +119,24 @@ pub struct QuietStepItem {
 #[serde(rename_all = "snake_case")]
 pub enum QuietStepStatus {
     #[default]
+    Idle,
     Running,
     Done,
     Warning,
     Failed,
+}
+
+impl QuietStepStatus {
+    pub fn from_status(status: &str) -> Self {
+        use crate::ui::theme::StatusTone;
+        match StatusTone::from_status(status) {
+            StatusTone::Running => Self::Running,
+            StatusTone::Success => Self::Done,
+            StatusTone::Warning => Self::Warning,
+            StatusTone::Error => Self::Failed,
+            StatusTone::Idle => Self::Idle,
+        }
+    }
 }
 
 /// Single option inside a 「需要你拍板」 decision gate card.
@@ -240,10 +272,109 @@ pub enum ConversationRole {
     System,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReplyDetails {
+    #[serde(skip)]
+    pub(crate) timing: TraceTiming,
+    #[serde(default)]
+    pub context_used: Option<u64>,
+    #[serde(default)]
+    pub context_read: Option<u64>,
+    #[serde(default)]
+    pub context_input: Option<u64>,
+    #[serde(default)]
+    pub context_output: Option<u64>,
+    #[serde(default)]
+    pub context_size: Option<u64>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    #[serde(skip)]
+    pub live_start_ms: Option<i64>,
+    pub duration: Option<u64>,
+    pub time: Option<String>,
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub read: Option<u64>,
+    pub write: Option<u64>,
+    pub cost: Option<String>,
+}
+impl ReplyDetails {
+    fn decode(row: &Value) -> Self {
+        let meta = &row["meta"];
+        let usage = &meta["usage"];
+        let context = &meta["runtimeContextUsage"];
+        let timing = &meta["diagnosticTiming"];
+        let date = row.get("createdAt").unwrap_or(&row["at"]);
+        let date = crate::local_time::instant(date.as_str().unwrap_or(&date.to_string()));
+        let duration = timing["durationMs"]
+            .as_u64()
+            .or_else(|| meta["durationMs"].as_u64())
+            .or_else(|| row["durationMs"].as_u64())
+            .or_else(|| {
+                let start = crate::local_time::instant(timing["startedAt"].as_str()?)?;
+                (date? - start).num_milliseconds().try_into().ok()
+            });
+        let cost = usage["estimatedCost"]
+            .as_str()
+            .zip(usage["currency"].as_str())
+            .filter(|(a, c)| {
+                a.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.)
+                    && c.len() == 3
+                    && c.bytes().all(|b| b.is_ascii_uppercase())
+            })
+            .map(|(a, c)| format!("{c} {a}"))
+            .or_else(|| {
+                usage["estimatedCostUsd"]
+                    .as_f64()
+                    .map(|n| format!("USD {n}"))
+            });
+        Self {
+            timing: TraceTiming::read(row),
+            model: meta["modelLabel"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| meta["modelId"].as_str())
+                .or_else(|| row["runtimeIdentity"]["model"].as_str())
+                .map(str::to_owned),
+            effort: meta["effort"]
+                .as_str()
+                .or_else(|| row["runtimeIdentity"]["effort"].as_str())
+                .map(str::to_owned),
+            live_start_ms: None,
+            duration,
+            time: date.map(|d| {
+                d.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            }),
+            context_used: context["used"].as_u64(),
+            context_read: context["cacheReadTokens"]
+                .as_u64()
+                .or_else(|| context["cachedReadTokens"].as_u64())
+                .or_else(|| context["cachedInputTokens"].as_u64()),
+            context_input: context["inputTokens"].as_u64(),
+            context_output: context["outputTokens"].as_u64(),
+            context_size: context["size"].as_u64().filter(|v| *v > 0),
+            input: usage["inputTokens"].as_u64(),
+            output: usage["outputTokens"].as_u64(),
+            read: usage["cacheReadTokens"]
+                .as_u64()
+                .or_else(|| usage["cachedReadTokens"].as_u64())
+                .or_else(|| usage["cachedInputTokens"].as_u64()),
+            write: usage["cacheWriteTokens"]
+                .as_u64()
+                .or_else(|| usage["cachedWriteTokens"].as_u64()),
+            cost,
+        }
+    }
+}
+
 /// Canonical conversation message row rendered by the virtualized message list.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationMessage {
+    #[serde(default)]
+    pub details: ReplyDetails,
     pub id: String,
     #[serde(default)]
     pub turn_id: Option<String>,
@@ -297,6 +428,8 @@ pub struct NeedsYouBanner {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveTurnStreamState {
+    #[serde(default)]
+    pub telemetry: Option<ReplyDetails>,
     pub turn_id: String,
     pub conversation_id: String,
     pub revision: u64,
@@ -304,6 +437,7 @@ pub struct LiveTurnStreamState {
     pub reply_text: String,
     pub received_placeholder_chars: usize,
     pub active_steps: Vec<QuietStepItem>,
+    pub reply_to: Vec<String>,
     pub elapsed_label: Option<String>,
     pub finished: bool,
 }
@@ -329,6 +463,8 @@ impl LiveTurnStreamState {
 /// Decoded response from `project.bot.readConversation`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReadConversationResponse {
+    pub delivery_blocker: Option<Value>,
+    pub pending_input_ids: Vec<String>,
     pub ok: bool,
     pub logical_conversation_id: Option<String>,
     pub source_version: Option<String>,
@@ -437,6 +573,8 @@ pub struct ReadInlineCanvasResponse {
 /// Decoded `project.bot.activity` push notification from Peer Core.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BotActivityNotification {
+    pub(crate) timing: TraceTiming,
+    pub telemetry: Option<ReplyDetails>,
     pub workspace_id: String,
     pub conversation_id: String,
     pub turn_id: String,
@@ -446,6 +584,66 @@ pub struct BotActivityNotification {
     pub finished: bool,
     pub reply_to: Vec<String>,
     pub steps: Vec<QuietStepItem>,
+}
+
+fn preview_text(v: &Value) -> Option<String> {
+    let value = v["text"].as_str()?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let mut text = value.to_owned();
+    if v["truncated"] == true {
+        text.push('…')
+    }
+    Some(text)
+}
+pub(crate) fn process_steps(act: &Value) -> Vec<QuietStepItem> {
+    act.get("segments")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .filter_map(|(idx, seg)| {
+                    let tool_name = seg
+                        .get("toolName")
+                        .or_else(|| seg.get("name"))
+                        .or_else(|| seg.get("label"))
+                        .and_then(Value::as_str)?;
+                    if matches!(tool_name, "post_reply" | "reasoning" | "thinking") {
+                        return None;
+                    }
+                    let args_summary = preview_text(&seg["input"]).unwrap_or_else(|| {
+                        seg.get("argsSummary")
+                            .or_else(|| seg.get("summary"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned()
+                    });
+                    let result_summary = preview_text(&seg["result"]).unwrap_or_else(|| {
+                        seg.get("resultSummary")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned()
+                    });
+                    let status =
+                        QuietStepStatus::from_status(seg["status"].as_str().unwrap_or_default());
+                    Some(QuietStepItem {
+                        trace: seg["trace"].clone(),
+                        id: seg
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("step-{idx}")),
+                        tool_name: tool_name.to_owned(),
+                        args_summary,
+                        result_summary,
+                        status,
+                        duration_ms: seg.get("durationMs").and_then(Value::as_u64),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl BotActivityNotification {
@@ -476,7 +674,14 @@ impl BotActivityNotification {
         let finished = act.get("finishedAt").is_some_and(|v| !v.is_null())
             || matches!(
                 phase.as_str(),
-                "done" | "error" | "stopped" | "disposed" | "cancelled" | "canceled"
+                "done"
+                    | "completed"
+                    | "turnCompleted"
+                    | "error"
+                    | "stopped"
+                    | "disposed"
+                    | "cancelled"
+                    | "canceled"
             );
         let reply_to = act
             .get("replyTo")
@@ -488,53 +693,28 @@ impl BotActivityNotification {
                     .collect()
             })
             .unwrap_or_default();
-        let steps = act
-            .get("segments")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .enumerate()
-                    .filter_map(|(idx, seg)| {
-                        let tool_name = seg
-                            .get("toolName")
-                            .or_else(|| seg.get("name"))
-                            .or_else(|| seg.get("label"))
-                            .and_then(Value::as_str)?;
-                        let args_summary = seg
-                            .get("argsSummary")
-                            .or_else(|| seg.get("summary"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
-                        let result_summary = seg
-                            .get("resultSummary")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
-                        let status = match seg.get("status").and_then(Value::as_str).unwrap_or("") {
-                            "done" | "ok" | "completed" => QuietStepStatus::Done,
-                            "error" | "failed" => QuietStepStatus::Failed,
-                            "warning" | "warn" => QuietStepStatus::Warning,
-                            _ => QuietStepStatus::Running,
-                        };
-                        Some(QuietStepItem {
-                            id: seg
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| format!("step-{idx}")),
-                            tool_name: tool_name.to_owned(),
-                            args_summary,
-                            result_summary,
-                            status,
-                            duration_ms: seg.get("durationMs").and_then(Value::as_u64),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
+        let steps = process_steps(act);
+        let has_usage = act["runtimeContextUsage"].is_object()
+            || act["usage"].is_object()
+            || act["reportedUsage"].is_object();
+        let telemetry = has_usage.then(|| {
+            let start = act["startedAtMs"].as_i64().or_else(|| {
+                crate::local_time::instant(act["startedAt"].as_str()?).map(|v|v.timestamp_millis())
+            });
+            let now=chrono::Utc::now().timestamp_millis();
+            let end=act["finishedAt"].as_str().and_then(crate::local_time::instant).map_or(now,|v|v.timestamp_millis());
+            let elapsed=act["elapsedMs"].as_u64().or_else(||end.checked_sub(start?)?.try_into().ok());
+            let mut details = ReplyDetails::decode(&serde_json::json!({"meta":{
+                "runtimeContextUsage":act["runtimeContextUsage"],"usage":act.get("reportedUsage").unwrap_or(&act["usage"]),"durationMs":elapsed
+            }}));
+            if !finished {
+                details.live_start_ms=start.or_else(|| (elapsed==Some(0)).then_some(now));
+            }
+            details
+        });
         Some(Self {
+            timing: TraceTiming::read(act),
+            telemetry,
             workspace_id,
             conversation_id,
             turn_id,
@@ -607,7 +787,13 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        if kind_str == "agent_turn" && content.trim().is_empty() {
+        let failure = item["cards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["kind"] == "agent_unavailable");
+        let unavailable = item["card"] == "agent_unavailable" || failure.is_some();
+        if !unavailable && kind_str == "agent_turn" && content.trim().is_empty() {
             let has_updates = item
                 .get("publicUpdates")
                 .and_then(Value::as_array)
@@ -636,29 +822,32 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| format!("msg-{idx}"));
-        let role =
-            if matches!(kind_str, "user" | "user_input" | "user_message") || role_str == "user" {
-                ConversationRole::User
-            } else if matches!(kind_str, "system" | "context_boundary") || role_str == "system" {
-                ConversationRole::System
-            } else {
-                ConversationRole::Assistant
-            };
+        let role = if unavailable {
+            ConversationRole::Assistant
+        } else if matches!(kind_str, "user" | "user_input" | "user_message") || role_str == "user" {
+            ConversationRole::User
+        } else if matches!(kind_str, "system" | "system_card" | "context_boundary")
+            || role_str == "system"
+        {
+            ConversationRole::System
+        } else {
+            ConversationRole::Assistant
+        };
         let timestamp_label = item
             .get("createdAt")
             .or_else(|| item.get("at"))
-            .and_then(Value::as_str)
-            .map(format_hhmm_from_iso)
+            .map(crate::local_time::value)
             .unwrap_or_default();
         let turn_id = item
             .get("turnId")
+            .or_else(|| failure?.get("refs")?.get("turnId"))
             .and_then(Value::as_str)
             .map(str::to_owned);
         let input_id = item
             .get("inputId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let reply_to = item
+        let reply_to: Vec<String> = item
             .get("replyTo")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -725,6 +914,7 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
                     .enumerate()
                     .map(|(a_idx, a)| {
                         let kind = match a.get("kind").and_then(Value::as_str).unwrap_or("file") {
+                            "text" => AttachmentKind::Text,
                             "image" => AttachmentKind::Image,
                             "folder" | "directory" => AttachmentKind::Folder,
                             _ => AttachmentKind::File,
@@ -746,12 +936,15 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
                                 .to_owned(),
-                            size_bytes: a.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0),
-                            local_path: a
-                                .get("path")
-                                .or_else(|| a.get("localPath"))
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
+                            size_bytes: a
+                                .get("size")
+                                .or_else(|| a.get("sizeBytes"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            text: a["text"].as_str().map(str::to_owned),
+                            blob_digest: a["blobDigest"].as_str().map(str::to_owned),
+                            // A history record is never authority to open a local path.
+                            local_path: None,
                             data_url: a.get("dataUrl").and_then(Value::as_str).map(str::to_owned),
                         }
                     })
@@ -762,8 +955,69 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
             Some("sending") => DeliveryReceiptState::Sending,
             Some("received" | "queued") => DeliveryReceiptState::Queued,
             Some("unknown" | "failed" | "rejected") => DeliveryReceiptState::NeedsRecovery,
+            _ if role == ConversationRole::User && input_id.is_some() => {
+                DeliveryReceiptState::Received
+            }
             _ => DeliveryReceiptState::Replied,
         };
+        let mut cards = Vec::new();
+        if unavailable {
+            let meta = item
+                .get("meta")
+                .or_else(|| failure?.get("meta"))
+                .unwrap_or(&Value::Null);
+            let diag = &meta["diagnostic"];
+            let code = diag["causeCode"]
+                .as_str()
+                .or_else(|| meta["errorCode"].as_str())
+                .unwrap_or("UNKNOWN");
+            let image = messages.iter().any(|m: &ConversationMessage| {
+                reply_to.contains(&m.id)
+                    && m.attachments
+                        .iter()
+                        .any(|a| a.kind == AttachmentKind::Image)
+            });
+            let friendly = match code {
+                "MODEL_MISMATCH" => "当前引擎绑定或凭据可能已变化，请核对引擎与模型后重新发送。",
+                "config_lock_busy" => "模型配置暂被占用，消息已保存。",
+                "model_auth_rejected" | "OAUTH_FAILED" => {
+                    "模型服务拒绝了身份验证，请检查账号或密钥。"
+                }
+                "model_http_rejected" if image => {
+                    "模型拒绝了请求，请检查图片格式或切换到支持图片的模型。"
+                }
+                "model_http_rejected" => "模型服务拒绝了请求，请检查模型与输入。",
+                "runtime_protocol_timeout" | "model_timeout" => "等待回复超时，请检查网络后重试。",
+                "UNKNOWN" if image => "未能生成回复，请确认模型支持图片，或移除图片后再试。",
+                "UNKNOWN" => "未能生成回复，请检查模型连接和账号后重试。",
+                _ => diag["userSafeMessage"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("暂时无法回复，请检查当前引擎。"),
+            };
+            let retryable = code != "MODEL_MISMATCH"
+                && diag["retryable"] != false
+                && item["cards"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|card| card["actions"].as_array().into_iter().flatten())
+                    .any(|action| {
+                        action["id"] == "retry"
+                            && action["payload"]["turnId"].as_str() == turn_id.as_deref()
+                            && turn_id.as_deref().is_some_and(|t| !t.trim().is_empty())
+                    });
+            cards.push(ConversationCard::Failure(FailureCardModel {
+                turn_id: turn_id.clone().unwrap_or_default(),
+                friendly_message: friendly.into(),
+                stage_label: diag["failureStage"].as_str().unwrap_or_default().into(),
+                cause_code: code.into(),
+                diagnostic_id: diag["diagnosticId"].as_str().unwrap_or_default().into(),
+                retryable,
+                duration_label: None,
+            }));
+            content.clear();
+        }
         messages.push(ConversationMessage {
             id,
             turn_id,
@@ -775,20 +1029,113 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
             quote,
             attachments,
             delivery_state,
-            quiet_steps: Vec::new(),
+            quiet_steps: item["directSteps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|step| {
+                    Some(QuietStepItem {
+                        trace: step["trace"].clone(),
+                        id: step["toolCallId"].as_str()?.to_owned(),
+                        tool_name: step["action"].as_str()?.into(),
+                        status: match QuietStepStatus::from_status(step["status"].as_str()?) {
+                            QuietStepStatus::Running => QuietStepStatus::Idle,
+                            status => status,
+                        },
+                        args_summary: step["target"].as_str().unwrap_or_default().into(),
+                        result_summary: step["resultSummary"].as_str().unwrap_or_default().into(),
+                        duration_ms: step["durationMs"].as_u64(),
+                    })
+                })
+                .collect(),
             quiet_elapsed_label: None,
-            cards: Vec::new(),
+            cards,
             streaming: false,
-            runtime_kind: None,
+            details: ReplyDetails::decode(item),
+            runtime_kind: item["meta"]["runtimeKind"]
+                .as_str()
+                .or_else(|| item["runtimeIdentity"]["runRuntimeKind"].as_str())
+                .map(str::to_owned),
             runtime_manifest_id: None,
             reply_to,
         });
     }
 
+    // The terminal card references the persisted message id, not the client input id.
+    let mut receipts = std::collections::HashMap::new();
+    for reply in messages
+        .iter()
+        .filter(|m| m.role == ConversationRole::Assistant)
+    {
+        let state = if reply
+            .cards
+            .iter()
+            .any(|c| matches!(c, ConversationCard::Failure(_)))
+        {
+            DeliveryReceiptState::NeedsRecovery
+        } else {
+            DeliveryReceiptState::Replied
+        };
+        for id in &reply.reply_to {
+            receipts.insert(id.clone(), state);
+        }
+    }
+    for user in messages
+        .iter_mut()
+        .filter(|m| m.role == ConversationRole::User)
+    {
+        if let Some(state) = receipts
+            .get(&user.id)
+            .or_else(|| user.input_id.as_ref().and_then(|id| receipts.get(id)))
+        {
+            user.delivery_state = *state;
+        }
+    }
+    for input in raw["pendingInputs"].as_array().into_iter().flatten() {
+        let Some(id) = input["inputId"].as_str() else {
+            continue;
+        };
+        let delivery_state = match &raw["deliveryBlocker"] {
+            b if b["heldByOtherHost"] == true => DeliveryReceiptState::Held,
+            b if b["stage"] == "model" => DeliveryReceiptState::ModelUnavailable,
+            b if b.is_object() => DeliveryReceiptState::Blocked,
+            _ => DeliveryReceiptState::Queued,
+        };
+        if let Some(existing) = messages
+            .iter_mut()
+            .find(|m| m.input_id.as_deref() == Some(id) || m.id == id)
+        {
+            if matches!(
+                existing.delivery_state,
+                DeliveryReceiptState::Received | DeliveryReceiptState::Queued
+            ) {
+                existing.delivery_state = delivery_state;
+            }
+            continue;
+        }
+        messages.push(ConversationMessage {
+            id: id.to_owned(),
+            input_id: Some(id.to_owned()),
+            role: ConversationRole::User,
+            content: input["text"].as_str().unwrap_or_default().into(),
+            timestamp_label: crate::local_time::value(&input["createdAt"]),
+            delivery_state,
+            ..Default::default()
+        });
+    }
     // PR #775 rule: strip dangling replyTo IDs not present in the timeline.
     prune_dangling_reply_refs(&mut messages);
 
     ReadConversationResponse {
+        delivery_blocker: raw["deliveryBlocker"]
+            .is_object()
+            .then(|| raw["deliveryBlocker"].clone()),
+        pending_input_ids: raw["pendingInputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i["inputId"].as_str().map(str::to_owned))
+            .collect(),
         ok,
         logical_conversation_id,
         source_version,
@@ -816,18 +1163,18 @@ pub fn prune_dangling_reply_refs(messages: &mut [ConversationMessage]) {
     }
 }
 
-fn format_hhmm_from_iso(iso: &str) -> String {
-    if let Some((_, time_part)) = iso.split_once('T')
-        && time_part.len() >= 5
-    {
-        return time_part[..5].to_owned();
-    }
-    if iso.len() <= 8 {
-        return iso.to_owned();
-    }
-    String::new()
-}
-
 fn default_true() -> bool {
     true
+}
+
+impl ConversationMessage {
+    pub(crate) fn render_key(&self) -> (bool, &str) {
+        if self.role == ConversationRole::User
+            && let Some(id) = self.input_id.as_deref().filter(|id| !id.is_empty())
+        {
+            (true, id)
+        } else {
+            (false, &self.id)
+        }
+    }
 }

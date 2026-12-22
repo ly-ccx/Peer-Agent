@@ -1,0 +1,2063 @@
+use crate::{
+    rpc::{BotActivityNotification, ConversationRole, decode_read_conversation},
+    state::{
+        ConversationThreadState, RuntimeBridge, apply_wave1_verification_fixture, default_bot,
+        merge_bot_activity, merge_conversation_page,
+    },
+    ui::shell::{ShellProps, peer_shell_with_bridge},
+};
+use nsh_core::{
+    geometry::{Size, px},
+    platform::Os,
+    prelude::*,
+};
+use nsh_testing::Headless;
+use serde_json::json;
+use std::{sync::Arc, time::Duration};
+
+static BRIDGE: std::sync::Mutex<Option<Arc<RuntimeBridge>>> = std::sync::Mutex::new(None);
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[component]
+fn ConversationHarness() -> impl IntoElement {
+    peer_shell_with_bridge(
+        ShellProps {
+            initial_work_panel_open: true,
+            ..Default::default()
+        },
+        BRIDGE.lock().unwrap().as_ref().unwrap().clone(),
+    )
+}
+fn mount(raw: serde_json::Value, height: f32) -> (Headless, Arc<RuntimeBridge>, String) {
+    mount_with(raw, height, RuntimeBridge::new_isolated())
+}
+fn mount_with(
+    raw: serde_json::Value,
+    height: f32,
+    b: Arc<RuntimeBridge>,
+) -> (Headless, Arc<RuntimeBridge>, String) {
+    mount_motion(raw, height, b, true)
+}
+fn mount_motion(
+    raw: serde_json::Value,
+    height: f32,
+    b: Arc<RuntimeBridge>,
+    reduced: bool,
+) -> (Headless, Arc<RuntimeBridge>, String) {
+    *BRIDGE.lock().unwrap() = Some(b.clone());
+    b.set_embedded_capture(true);
+    b.update_snapshot(|s| {
+        apply_wave1_verification_fixture(s);
+        s.ready = true;
+        s.connected = true;
+        let id = default_bot(&s.bots).unwrap().workspace_id.clone();
+        s.conversations.insert(
+            id,
+            ConversationThreadState {
+                loaded: true,
+                messages: decode_read_conversation(&raw).messages,
+                ..Default::default()
+            },
+        );
+    });
+    let ws = default_bot(&b.snapshot().bots)
+        .unwrap()
+        .workspace_id
+        .clone();
+    let mut config = nsh_engine::EngineConfig::new(
+        nsh_testing::windowed_root::<ConversationHarness>()
+            .capabilities_json(super::canvas::CANVAS_CAPABILITIES_JSON),
+    );
+    config.environment.os = Os::MacOs;
+    config.environment.clipboard_write_result = false;
+    config.clock = nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    config.environment.reduce_motion = reduced;
+    config.viewport = Size::new(px(1280.), px(height));
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app.wait_for("id:conversation-list").unwrap();
+    if !reduced {
+        std::thread::sleep(Duration::from_millis(1300));
+        app.wait(Duration::from_millis(80)).unwrap();
+    }
+    app.wait_for_gone("正在启动…", Duration::from_secs(3))
+        .unwrap();
+    (app, b, ws)
+}
+#[test]
+fn reply_copy_quote_code_and_details() {
+    let body = "示例代码\n\n```rust\nfn answer() {}\n```";
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"r","kind":"agent_reply","content":body,"createdAt":"2026-12-21T07:16:22Z","meta":{"modelId":"gpt-6.3-astra","runtimeKind":"codex","effort":"high","usage":{"inputTokens":1234,"outputTokens":36}}}]}),
+        860.,
+    );
+    app.press("复制").unwrap();
+    assert_eq!(app.screen().clipboard(), Some(body));
+    app.wait(Duration::from_millis(120)).unwrap();
+    app.wait_for("id:已复制").unwrap();
+    app.wait_for_gone("id:已复制", Duration::from_secs(2))
+        .unwrap();
+    app.press("引用回复").unwrap();
+    app.wait_for("id:已引用").unwrap();
+    app.wait_for("移除引用").unwrap();
+    app.press_key("x").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:message-editor").unwrap(),
+        Some("x")
+    );
+    app.press("移除引用").unwrap();
+    assert!(!app.screen().matches("移除引用").unwrap());
+    app.press("详情").unwrap();
+    app.wait_for("回复详情").unwrap();
+    for v in ["gpt-6.3-astra", "1234", "36", "本地时间"] {
+        assert!(app.shows(v), "{v}");
+    }
+    app.press_key("Escape").unwrap();
+    assert!(!app.shows("回复详情"));
+    app.press("详情").unwrap();
+    app.wait_for("回复详情").unwrap();
+    app.press("id:details-dismiss").unwrap();
+    assert!(!app.shows("回复详情"));
+    app.hover("fn answer() {}").unwrap();
+    app.press("复制代码").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("fn answer() {}"));
+    let mut worker = b.test_worker();
+    app.wait_for_gone("id:已引用", Duration::from_secs(2))
+        .unwrap();
+    app.press("引用回复").unwrap();
+    app.press("发送消息").unwrap();
+    let mut sent = false;
+    while let Ok(cmd) = worker.try_recv() {
+        if let crate::state::AppCommand::SendBotMessage {
+            workspace_id,
+            text,
+            quote,
+            ..
+        } = cmd
+        {
+            let quote = quote.unwrap();
+            assert_eq!(workspace_id, ws);
+            assert_eq!(text, "x");
+            assert_eq!(quote.message_id, "r");
+            assert!(quote.excerpt.contains("示例代码"));
+            sent = true;
+        }
+    }
+    assert!(sent);
+}
+#[test]
+fn user_copy_and_quote() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, _, _) = mount(
+        json!({"messages":[{"id":"u","role":"user","content":"原始消息"}]}),
+        860.,
+    );
+    app.press("复制").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("原始消息"));
+    app.wait(Duration::from_millis(120)).unwrap();
+    app.wait_for("id:已复制").unwrap();
+    app.press("引用回复").unwrap();
+    app.wait_for("移除引用").unwrap();
+}
+#[test]
+fn streaming_shell_preserves_scroll_and_history() {
+    let mut history: Vec<_> = (0..10)
+        .map(|i| json!({"id":format!("m{i}"),"role":"assistant","content":format!("历史消息 {i}")}))
+        .collect();
+    history[2]["content"] = json!("**长段落** 与 `Markdown` 交错。".repeat(24));
+    history[4]["role"] = json!("user");
+    history[4]["attachments"] = json!([{"kind":"image","id":"image","name":"test.png","mimeType":"image/png","dataUrl":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]);
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(json!({"messages":history}), 1220.);
+    let mut keys: Vec<_> = (0..10).map(|i| format!("bubble-m{i}")).collect();
+    keys.extend(["conversation-list", "workspace-roster", "work-panel"].map(String::from));
+    let inspect = |a: &Headless| {
+        let nodes = a.screen().layout_nodes();
+        let row = |k: &str| {
+            nodes
+                .iter()
+                .find(|n| n.test_id.as_deref() == Some(k))
+                .unwrap_or_else(|| panic!("missing {k}"))
+        };
+        let ids = keys.iter().map(|k| row(k).id).collect::<Vec<_>>();
+        let y = row("conversation-list").bounds.origin.y.0 - row("bubble-m0").bounds.origin.y.0;
+        (ids, y)
+    };
+    app.wait(Duration::from_millis(120)).unwrap();
+    let (ids, mut prev) = inspect(&app);
+    let initial = prev;
+    let mut live_id = None;
+    let mut text = String::new();
+    assert_eq!(
+        b.snapshot().conversations[&ws].messages[4]
+            .attachments
+            .len(),
+        1
+    );
+    for i in 1..=70 {
+        if i == 51 {
+            app.scroll("id:conversation-list", px(-160.)).unwrap();
+            app.wait_for("回到底部").unwrap();
+            prev = inspect(&app).1;
+        }
+        text.push_str("新的进展。");
+        b.update_snapshot(|s| {
+            s.bots[0].preview=format!("预览 {i}");
+            if let Some(p)=s.projections.get_mut(&ws){p.snapshot_seq+=1;}
+            let activity=|tool|BotActivityNotification::from_params(&json!({"workspaceId":ws,"turnId":"t","revision":i*2+i32::from(tool),"phase":if tool{"tool"}else{"responding"},"replyText":if tool{""}else{&text},"segments":[{"name":"list_files","status":"done"}]})).unwrap();
+            merge_bot_activity(s,activity(false));
+            if i % 5==0 {
+                merge_bot_activity(s,activity(true));
+                merge_conversation_page(s.conversations.get_mut(&ws).unwrap(),decode_read_conversation(&json!({"messages":history})),false);
+            }
+        });
+        app.wait(Duration::from_millis(55)).unwrap();
+        let (now, y) = inspect(&app);
+        let current = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("bubble-live:t"))
+            .unwrap()
+            .id;
+        assert_eq!(
+            *live_id.get_or_insert(current),
+            current,
+            "live bubble at {i}"
+        );
+        if i == 50 {
+            assert!(y > initial);
+        }
+        assert_eq!(
+            b.snapshot().conversations[&ws]
+                .messages
+                .last()
+                .unwrap()
+                .content,
+            text
+        );
+        assert_eq!(now, ids, "delta {i}");
+        assert!(
+            app.screen().matches("id:bubble-live:t").unwrap(),
+            "delta {i}"
+        );
+        if i <= 50 {
+            assert!(y + 0.5 >= prev, "delta {i} {prev} -> {y}");
+        } else {
+            assert!((y - prev).abs() < 1., "stole scroll {prev} -> {y}");
+        }
+        prev = y;
+    }
+    b.update_snapshot(|s| {
+        merge_bot_activity(
+            s,
+            BotActivityNotification::from_params(
+                &json!({"workspaceId":ws,"turnId":"t","phase":"turnCompleted","revision":200}),
+            )
+            .unwrap(),
+        );
+        merge_conversation_page(
+            s.conversations.get_mut(&ws).unwrap(),
+            decode_read_conversation(&json!({"messages":history})),
+            false,
+        );
+    });
+    app.wait(Duration::from_millis(75)).unwrap();
+    assert!(app.screen().matches("id:bubble-live:t").unwrap());
+    history.push(json!({"id":"answer","kind":"agent_reply","turnId":"t","content":text}));
+    b.update_snapshot(|s| {
+        merge_conversation_page(
+            s.conversations.get_mut(&ws).unwrap(),
+            decode_read_conversation(&json!({"messages":history})),
+            false,
+        )
+    });
+    app.wait_for("id:bubble-answer").unwrap();
+    assert!(!app.screen().matches("id:bubble-live:t").unwrap());
+    assert_eq!(inspect(&app).0, ids);
+    let rows = &b.snapshot().conversations[&ws].messages;
+    assert_eq!(rows.len(), 11);
+    assert_eq!(rows[10].content, text);
+    assert_eq!(rows[10].role, ConversationRole::Assistant);
+}
+
+#[test]
+fn expand_uses_the_clicked_canvas() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let svg = "<svg><title>本条消息</title></svg>";
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"art","kind":"agent_reply","content":format!("```svg\n{svg}\n```")}]}),
+        860.,
+    );
+    let mut worker = b.test_worker();
+    app.press("在工作现场展开").unwrap();
+    while let Ok(cmd) = worker.try_recv() {
+        if let crate::state::AppCommand::ExpandCanvasInWorkbench {
+            workspace_id,
+            artifact,
+        } = cmd
+        {
+            assert_eq!(workspace_id, ws);
+            assert!(artifact.is_svg);
+            assert_eq!(artifact.content, svg);
+            return;
+        }
+    }
+    panic!("missing canvas expansion");
+}
+
+const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+async fn image_client(counter: Arc<std::sync::atomic::AtomicUsize>) -> crate::rpc::PeerRpcClient {
+    use peer_core_rpc::{
+        CoreCapabilitiesSummary, InitializeResult, LocalCoreClientConfig, PROTOCOL_VERSION,
+        ServerInfo, TransportMode,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let tmp = tempfile::tempdir().unwrap();
+    let (client, server) = tokio::io::duplex(65536);
+    let (reader, mut writer) = tokio::io::split(server);
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let result = match req["method"].as_str().unwrap() {
+                "core.initialize" => {
+                    let init = InitializeResult {
+                        bound_cdhash: None,
+                        protocol_version: PROTOCOL_VERSION,
+                        server: ServerInfo {
+                            name: "peer-core".to_owned(),
+                            version: "0.1.0-rc.55".to_owned(),
+                        },
+                        pid: 4242,
+                        capabilities: CoreCapabilitiesSummary {
+                            project_session_coordination_version: Some(1),
+                            domains: vec!["core".to_owned(), "project".to_owned()],
+                            planned_domains: vec![],
+                            bidirectional_host_calls: true,
+                            registered_external_capabilities: vec![],
+                        },
+                        memory_writer_guard: None,
+                    };
+                    serde_json::to_value(init).expect("init")
+                }
+
+                crate::rpc::READ_INPUT_IMAGE => {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    json!({"ok":true,"dataUrl":PNG})
+                }
+                _ => json!({"ok":true}),
+            };
+            let response = json!({"jsonrpc":"2.0","id":req["id"],"result":result});
+            writer
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let (reader, writer) = tokio::io::split(client);
+    crate::rpc::PeerRpcClient::connect_io(
+        reader,
+        writer,
+        LocalCoreClientConfig::new(tmp.path())
+            .with_transport(TransportMode::Stdio)
+            .with_heartbeat_interval(None),
+    )
+    .await
+    .unwrap()
+}
+
+#[test]
+fn send_message_never_flashes_above_composer() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let b = RuntimeBridge::new_isolated();
+    rt.block_on(async {
+        b.attach_reader(&image_client(calls.clone()).await);
+    });
+    let mut history:Vec<_>=(0..2).map(|i|json!({"id":format!("m{i}"),"role":"user","content":"图片","attachments":[{"id":format!("a{i}"),"name":"image.png","mimeType":"image/png","kind":"image","blobDigest":format!("{i:064x}")}]})).collect();
+    let (mut app, b, ws) = mount_with(json!({"messages":history}), 1200., b);
+    app.wait_for("id:image-a0").unwrap();
+    app.wait_for("id:image-a1").unwrap();
+    let ids = |app: &Headless, count: usize| {
+        let nodes = app.screen().layout_nodes();
+        [
+            "conversation-list",
+            "bubble-m0",
+            "bubble-m1",
+            "image-a0",
+            "image-a1",
+            "bubble-inp",
+            "image-send",
+        ]
+        .into_iter()
+        .take(count)
+        .map(|id| {
+            nodes
+                .iter()
+                .find(|n| n.test_id.as_deref() == Some(id))
+                .unwrap_or_else(|| panic!("missing {id}"))
+                .id
+        })
+        .collect::<Vec<_>>()
+    };
+    let original = ids(&app, 5);
+    let cmd=crate::state::AppCommand::SendBotMessage{workspace_id:ws.clone(),input_id:"inp".into(),text:"新图片".into(),quote:None,attachments:vec![serde_json::from_value(json!({"id":"send","name":"sent.png","kind":"image","mimeType":"image/png","dataUrl":PNG})).unwrap()],runtime_override:None};
+    if let crate::state::AppCommand::SendBotMessage {
+        workspace_id,
+        input_id,
+        text,
+        quote,
+        attachments,
+        ..
+    } = cmd
+    {
+        b.update_snapshot(|s| {
+            crate::state::optimistic_input(s, &workspace_id, &input_id, &text, quote, &attachments)
+        });
+    }
+    app.wait_for("id:image-send").unwrap();
+    let sent = ids(&app, 7);
+    assert_eq!(original, sent[..5]);
+    history.push(json!({"id":"msg-1","inputId":"inp","role":"user","content":"新图片","attachments":[{"id":"send","name":"sent.png","kind":"image","mimeType":"image/png","blobDigest":super::composer::attachments::inline_key(PNG)}]}));
+    let mut placeholder_edges = vec![];
+    for i in 0..=26 {
+        b.update_snapshot(|s|{
+            if i<=1{
+                let c=s.conversations.get_mut(&ws).unwrap();
+                if i==1{c.messages[2].delivery_state=crate::rpc::DeliveryReceiptState::Queued;}
+                merge_conversation_page(c,decode_read_conversation(&json!({"messages":&history[..2]})),false);
+            }
+            else if i<=5{
+                s.bots[0].preview=format!("已更新 {i}");
+                let p=s.projections.entry(ws.clone()).or_default();p.snapshot_seq+=1;
+                s.last_notification=Some(if i==2{crate::rpc::CONVERSATION_CHANGED}else{crate::rpc::BOT_CHANGED}.into());
+                merge_conversation_page(s.conversations.get_mut(&ws).unwrap(),decode_read_conversation(&json!({"messages":history})),false);
+            }else{
+                merge_bot_activity(s,BotActivityNotification::from_params(&json!({"workspaceId":ws,"turnId":"t","revision":i,"phase":if i==26{"turnCompleted"}else{"responding"},"replyText":if i<8{String::new()}else{format!("更新 {i}")}})).unwrap());
+                if i==26{
+                    history.push(json!({"id":"answer","kind":"agent_reply","turnId":"t","content":"完成"}));
+                    merge_conversation_page(s.conversations.get_mut(&ws).unwrap(),decode_read_conversation(&json!({"messages":history})),false);
+                }
+            }
+        });
+        for frame in 0..6 {
+            app.wait(Duration::from_millis(16)).unwrap();
+            assert_eq!(ids(&app, 7), sent, "tick {i}, frame {frame}");
+            // Snapshot notifications are frame-coalesced. Detect every edge
+            // from the actual displayed state, including frames before delivery.
+            let visible = app.shows("正在处理…");
+            if placeholder_edges.last() != Some(&visible) {
+                placeholder_edges.push(visible);
+            }
+            if visible {
+                assert!((6..=8).contains(&i), "tick {i}, frame {frame}");
+            }
+            assert!(
+                !app.screen().layout_nodes().iter().any(|n| matches!(
+                    n.test_id.as_deref(),
+                    Some("delivery-banner" | "back-to-bottom")
+                )),
+                "tick {i}, frame {frame}"
+            );
+        }
+        let now = ids(&app, 7);
+        assert_eq!(now, sent, "frame {i}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+    assert_eq!(placeholder_edges, [false, true, false]);
+    let snap = b.snapshot();
+    let rows = &snap.conversations[&ws].messages;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[2].id, "msg-1");
+}
+
+#[test]
+fn unknown_has_one_versioned_action_then_separate_confirmation() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"m","role":"user","inputId":"input","content":"检查记录"}]}),
+        860.,
+    );
+    let mut worker = b.test_worker();
+    b.update_snapshot(|s|{
+        let logical=default_bot(&s.bots).unwrap().effective_conversation_id();
+        s.conversations.get_mut(&ws).unwrap().logical_conversation_id=logical.clone();
+        let p=s.projections.entry(ws.clone()).or_default();
+        p.logical_conversation_id=logical;
+        p.attempts=vec![json!({"inputId":"input","state":"effect_unknown","attemptId":"turn","version":4,"actionIds":["reconcile","confirm_skip_unknown"]})];
+        p.actions=["reconcile","confirm_skip_unknown"].map(|kind|json!({"actionId":kind,"kind":kind,"subject":{"attemptId":"turn"},"enabled":true,"version":4})).to_vec();
+    });
+    app.wait_for("核对前序回合").unwrap();
+    assert!(!app.shows("检查状态"));
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|s| s.contains("缺少中断详情，请先核对执行结果"))
+    );
+    b.update_snapshot(|s|s.projections.get_mut(&ws).unwrap().attempts[0]["failure"]=json!({"subject":{"attemptId":"turn"},"failureStage":"codex_turn","causeCode":"STREAM_DISCONNECTED","durationMs":98311,"retryable":false}));
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|s| s.contains("连接意外断开"))
+    );
+    assert!(app.screen().texts().iter().any(|s| s.contains("98 秒")));
+    for (stage, cause, expected) in [
+        (
+            "acp_turn",
+            "PROCESS_EXITED",
+            "ACP 回合中断（执行进程意外退出）",
+        ),
+        (
+            "claude_turn",
+            "INVALID_FRAME",
+            "Claude Code 回合中断（响应格式异常）",
+        ),
+        (
+            "lease_recovery",
+            "LEASE_EXPIRED",
+            "的回合中断（长时间未收到执行状态，暂时无法确认结果）",
+        ),
+    ] {
+        b.update_snapshot(|s|s.projections.get_mut(&ws).unwrap().attempts[0]["failure"]=json!({"subject":{"attemptId":"turn"},"failureStage":stage,"causeCode":cause,"retryable":false}));
+        app.wait(Duration::from_millis(100)).unwrap();
+        assert!(
+            app.screen().texts().iter().any(|s| s.contains(expected)),
+            "{expected}"
+        );
+    }
+    // A stale confirmation must not claim the in-flight slot, even if the
+    // server projects its action before the client has checked this version.
+    let projection = b.snapshot().projections[&ws].clone();
+    let premature = crate::state::delivery::Recovery::ConfirmSkip {
+        logical: projection.logical_conversation_id,
+        generation: projection.generation,
+        attempt: "turn".into(),
+        action: "confirm_skip_unknown".into(),
+        version: 4,
+    };
+    b.send_worker_command(crate::state::AppCommand::Recover(ws.clone(), premature));
+    assert!(worker.try_recv().is_err());
+    assert!(!b.snapshot().recovering.contains(&ws));
+    app.press("核对前序回合").unwrap();
+    let first = worker.try_recv().unwrap();
+    b.send_worker_command(first.clone());
+    assert!(worker.try_recv().is_err());
+    app.wait_for("正在核对…").unwrap();
+    let crate::state::AppCommand::Recover(_, action) = first else {
+        panic!()
+    };
+    b.update_snapshot(|s| {
+        s.recovering.clear();
+        s.checked_turns.insert(ws.clone(), action);
+    });
+    app.wait_for("确认忽略旧回合，继续后续消息").unwrap();
+    assert!(!app.shows("核对前序回合"));
+    assert!(worker.try_recv().is_err());
+}
+
+#[test]
+fn pinned_grid_shares_one_plate() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, _) = mount(
+        json!({"messages":[{"id":"m","role":"user","content":"hello"}]}),
+        1080.,
+    );
+    for n in 2..=4 {
+        b.update_snapshot(|s| {
+            s.global_pinned = true;
+            s.pin_order = s.bots.iter().take(n).map(|b| b.roster_key()).collect();
+        });
+        app.wait(Duration::from_millis(125)).unwrap();
+        let nodes = app.screen().layout_nodes();
+        let find = |key: &str| {
+            nodes
+                .iter()
+                .filter(|n| n.test_id.as_deref() == Some(key))
+                .map(|n| n.bounds)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(find("pinned-plate").len(), 1);
+        let cats = find("pinned-cat");
+        assert_eq!(cats.len(), n);
+        assert!((cats[0].size.width.0 - cats[1].size.width.0).abs() < 1.);
+        if n == 4 {
+            assert!(cats[3].origin.y > cats[0].origin.y);
+        }
+    }
+}
+
+#[test]
+fn engines_add_panel_marks_existing_and_dispatches_real_install() {
+    use crate::{
+        rpc::SettingsSection,
+        state::AppCommand,
+        state_wave4::{apply_wave4_verification_fixture, catalog_fixture},
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, _) = mount(
+        json!({"messages":[{"id":"m","kind":"agent_reply","content":"核对设置"}]}),
+        960.,
+    );
+    b.update_snapshot(|s| {
+        apply_wave4_verification_fixture(s);
+        catalog_fixture(&mut s.runtime_directory);
+    });
+    b.send_ui_command(AppCommand::OpenSettingsSection(SettingsSection::Runtimes));
+    app.wait_for("id:engine-tabs").unwrap();
+    let width = |app: &Headless, id: &str| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some(id))
+            .unwrap()
+            .bounds
+            .size
+            .width
+            .0
+    };
+    let w = width(&app, "engine-tabs");
+    assert!((190.0..420.0).contains(&w), "{w}");
+    app.press("添加").unwrap();
+    app.wait_for("id:add-cancel").unwrap();
+    assert!(width(&app, "add-cancel") < 110.);
+    for n in 2..6 {
+        b.update_snapshot(|s| {
+            s.runtime_directory.active_pool_processes = n;
+            s.resync_count += 1;
+            s.server_version = n.to_string();
+        });
+        app.wait(Duration::from_millis(80)).unwrap();
+        assert!(has_node(&app, "add-cancel"));
+    }
+    assert!(app.shows("已添加"));
+    assert!(has_node(&app, "catalog-row-gemini"));
+    assert!(app.press("id:catalog-row-gemini").is_err());
+    assert!(has_node(&app, "add-cancel"));
+    for id in ["codex", "cursor", "opencode", "antigravity"] {
+        assert!(
+            app.screen()
+                .layout_nodes()
+                .iter()
+                .any(|n| n.test_id.as_deref() == Some(&format!("view-{id}")))
+        );
+        assert!(
+            !app.screen()
+                .layout_nodes()
+                .iter()
+                .any(|n| n.test_id.as_deref() == Some(&format!("install-{id}")))
+        );
+    }
+    app.press("id:view-codex").unwrap();
+    app.wait_for("id:engine-tabs").unwrap();
+    app.press("权限与目录").unwrap();
+    app.wait_for("可执行路径与配置目录").unwrap();
+    for i in 0..4 {
+        b.update_snapshot(|s| {
+            s.runtime_directory.active_pool_processes = i;
+            s.server_version = i.to_string();
+        });
+        app.wait(Duration::from_millis(60)).unwrap();
+        assert!(app.shows("可执行路径与配置目录"));
+    }
+
+    app.press("添加").unwrap();
+    app.wait_for("id:add-cancel").unwrap();
+    app.press("id:add-cancel").unwrap();
+    app.wait_for("id:engine-tabs").unwrap();
+    app.press("添加").unwrap();
+    app.wait_for("id:configure-gemini").unwrap();
+    app.press("id:configure-gemini").unwrap();
+    app.wait_for("引擎配置").unwrap();
+    b.update_snapshot(|s| {
+        s.runtime_directory.active_pool_processes = 12;
+        s.server_version = "next".into();
+    });
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert!(app.shows("引擎配置"));
+    app.press("取消").unwrap();
+    app.wait_for("id:engine-tabs").unwrap();
+    app.press("添加").unwrap();
+    app.wait_for("id:install-gemini").unwrap();
+    let mut worker = b.test_worker();
+    app.press("id:install-gemini").unwrap();
+    app.wait_for("npm install -g @google/gemini-cli").unwrap();
+    assert!(worker.try_recv().is_err());
+    app.press("id:install-claude_code").unwrap();
+    app.wait_for("Claude Code · 正在安装").unwrap();
+    assert!(
+        matches!(worker.try_recv(),Ok(AppCommand::InstallManagedRuntime{manifest_id,instance_id:None,revision:1}) if manifest_id=="claude_code")
+    );
+    app.press("id:install-claude_code").unwrap();
+    assert!(worker.try_recv().is_err());
+    use crate::state_wave4::Installation;
+    b.update_snapshot(|s| {
+        s.installation = Some(Installation::Failed("claude_code".into(), "tool".into()));
+        s.runtime_directory.active_pool_processes = 7;
+    });
+    app.wait_for("Claude Code · 缺少安装工具，请按说明手动安装")
+        .unwrap();
+    assert!(has_node(&app, "add-cancel"));
+    b.update_snapshot(|s| {
+        s.installation = Some(Installation::Installed("claude_code".into(), true));
+        s.runtime_directory.active_pool_processes = 8;
+    });
+    app.wait_for("Claude Code · 已安装并就绪").unwrap();
+    assert!(has_node(&app, "add-cancel"));
+}
+
+#[test]
+fn context_ring_tracks_usage_without_remounting_history() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"m","role":"user","content":"一张图","attachments":[{"id":"a","kind":"image","mimeType":"image/png","name":"a.png","dataUrl":PNG}]},{"id":"r","kind":"agent_reply","content":"已核对","meta":{"durationMs":10000,"runtimeContextUsage":{"used":95780,"size":258400},"usage":{"inputTokens":32000,"cacheReadTokens":68000,"outputTokens":482,"estimatedCost":"0.082","currency":"USD"}}}]}),
+        960.,
+    );
+    app.wait_for("id:context-usage").unwrap();
+    let ids = |app: &Headless| {
+        ["bubble-m", "image-a", "conversation-list"].map(|key| {
+            app.screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.test_id.as_deref() == Some(key))
+                .unwrap()
+                .id
+        })
+    };
+    let first = ids(&app);
+    app.press("id:context-usage").unwrap();
+    app.wait_for("缓存命中率").unwrap();
+    for label in [
+        "37%",
+        "95.8K / 258.4K · 37%",
+        "68% · 68.0K",
+        "48.2 tok/s",
+        "USD 0.082",
+    ] {
+        assert!(app.shows(label), "{label}");
+    }
+    app.press_key("Escape").unwrap();
+    app.wait_for_gone("缓存命中率", Duration::from_secs(1))
+        .unwrap();
+    b.update_snapshot(|s|merge_bot_activity(s,BotActivityNotification::from_params(&json!({"workspaceId":ws,"turnId":"live","phase":"responding","revision":3,"runtimeContextUsage":{"used":80,"size":100}})).unwrap()));
+    app.wait_for("80%").unwrap();
+    app.press("id:context-usage").unwrap();
+    app.wait_for("暂未上报（当前引擎未提供）").unwrap();
+    assert!(app.shows("会话合计") && app.shows("68% · 68.0K") && !app.shows("耗时"));
+    for (revision, read, label) in [(4, 0, "0% · 0"), (5, 32, "40% · 32")] {
+        b.update_snapshot(|s|merge_bot_activity(s,BotActivityNotification::from_params(&json!({"workspaceId":ws,"turnId":"live","phase":"responding","revision":revision,"elapsedMs":2000,"runtimeContextUsage":{"used":80,"size":100},"usage":{"inputTokens":80-read,"cacheReadTokens":read,"outputTokens":18}})).unwrap()));
+        app.wait_for(label).unwrap();
+        for key in ["当前回合", "会话合计", "9.0 tok/s", "500"] {
+            assert!(app.shows(key), "{key}")
+        }
+        assert_eq!(ids(&app), first);
+    }
+    // A usage update delivered within the first millisecond can be the
+    // last live frame for seconds. The open panel keeps its own time.
+    b.update_snapshot(|s| {
+        merge_bot_activity(
+            s,
+            BotActivityNotification::from_params(&json!({
+                "workspaceId":ws,"turnId":"live","phase":"responding","revision":6,
+                "startedAtMs":chrono::Utc::now().timestamp_millis()-1500,
+                "elapsedMs":0,"runtimeContextUsage":{"used":17,"size":258400},
+                "usage":{"inputTokens":8,"cacheReadTokens":5,"outputTokens":4}
+            }))
+            .unwrap(),
+        )
+    });
+    app.wait_for("38% · 5").unwrap();
+    assert!(!app.shows("耗时") && app.screen().texts().iter().any(|t| t.contains("tok/s")));
+    assert_eq!(ids(&app), first);
+}
+
+#[test]
+fn quoted_user_reply_stays_right_aligned_with_stripped_preview_and_visible_body() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let body = "请先保留原始记录。";
+    let (app, _, _) = mount(
+        json!({"messages":[{"id":"q","role":"user","content":body,"quoteRefs":[{"messageId":"r","senderName":"大皮","excerpt":"### 标题 **加粗** `code`"}]}]}),
+        860.,
+    );
+    let bounds = |key: &str| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some(key))
+            .unwrap()
+            .bounds
+    };
+    let q = bounds("user-body-q");
+    let c = bounds("conversation-list");
+    assert!(
+        q.size.width.0 <= 0.78 * c.size.width.0
+            && (c.origin.x.0 + c.size.width.0 - q.origin.x.0 - q.size.width.0).abs() < 30.,
+        "{q:?} {c:?}"
+    );
+    assert!((60.0..160.0).contains(&q.size.height.0), "{q:?}");
+    assert!(
+        app.shows("引用 大皮") && app.shows(body),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|s| s.contains("标题 加粗 code"))
+    );
+}
+#[test]
+fn process_panel_and_working_matter_keep_history_mounted() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let command =
+        "cargo test --locked --manifest-path apps/desktop-nsh/Cargo.toml --lib conversation_tests";
+    let steps:Vec<_>=(0..12).map(|i|json!({"toolCallId":format!("t{i}"),"action":"run_command","target":command,"status":"succeeded","durationMs":if i==0{34}else{39}})).collect();
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"m","role":"user","content":"一张图","attachments":[{"id":"a","kind":"image","mimeType":"image/png","name":"a.png","dataUrl":PNG}]},{"id":"r","kind":"agent_reply","content":"已核对","directSteps":steps}]}),
+        960.,
+    );
+    let ids = |app: &Headless| {
+        ["bubble-m", "image-a", "conversation-list"].map(|key| {
+            app.screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.test_id.as_deref() == Some(key))
+                .unwrap()
+                .id
+        })
+    };
+    let first = ids(&app);
+    assert!(!app.shows("运行命令"));
+    app.press("id:inspect-r").unwrap();
+    app.wait_for("id:process-panel").unwrap();
+    assert!(
+        app.shows("34ms") && app.shows("39ms"),
+        "{:?}",
+        app.screen().texts()
+    );
+    app.press("id:process-step-0").unwrap();
+    app.press("复制参数").unwrap();
+    assert_eq!(app.screen().clipboard(), Some(command));
+    assert_eq!(ids(&app), first);
+    app.press("宽画布").unwrap();
+    app.wait_for("查看完整回复过程").unwrap();
+    app.press_key("Escape").unwrap();
+    app.wait_for_gone("查看完整回复过程", Duration::from_secs(1))
+        .unwrap();
+    app.press("返回工作现场").unwrap();
+    app.wait_for_gone("id:process-panel", Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(ids(&app), first);
+    b.update_snapshot(|s|{
+    let p=s.projections.entry(ws.clone()).or_default();
+    p.archived_total=65;
+    p.items=vec![serde_json::from_value(json!({"matterId":"fresh","title":"新派发的核对任务","presentation":{"phase":"running","badgeLabel":{"zh":"执行中","en":"Running"}}})).unwrap()];
+ });
+    app.wait_for("新派发的核对任务").unwrap();
+    assert!(
+        app.shows("执行中") && app.shows("65") && app.shows("1 项活跃"),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert_eq!(ids(&app), first);
+    for i in 1..=2 {
+        let segs:Vec<_>=(0..i).map(|j|json!({"id":format!("l{j}"),"toolName":"read_file","status":if j==i-1{"running"}else{"succeeded"}})).collect();
+        b.update_snapshot(|s|merge_bot_activity(s,BotActivityNotification::from_params(&json!({"workspaceId":ws,"turnId":"t","phase":"responding","revision":i,"replyText":"核对中","segments":segs})).unwrap()));
+        if i == 1 {
+            app.wait_for("id:inspect-live:t").unwrap();
+            app.press("id:inspect-live:t").unwrap();
+        }
+        app.wait_for(&format!("id:process-step-{}", i - 1)).unwrap();
+        assert_eq!(ids(&app), first);
+    }
+    app.press("关闭过程记录").unwrap();
+    app.wait_for_gone("id:process-panel", Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(ids(&app), first);
+}
+
+#[test]
+fn projection_only_attempt_reattaches_and_clears() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"u","role":"user","inputId":"i","content":"好"}]}),
+        900.,
+    );
+    let publish = |state: &str| {
+        b.update_snapshot(|s| {
+            let c = s.conversations.get_mut(&ws).unwrap();
+            c.logical_conversation_id = "logical".into();
+            assert!(c.live_turn.is_none());
+            let p = s.projections.entry(ws.clone()).or_default();
+            p.logical_conversation_id = "logical".into();
+            p.attempts = vec![json!({"inputId":"i","attemptId":"a","state":state})];
+            let bot = s.bots.iter_mut().find(|b| b.workspace_id == ws).unwrap();
+            bot.state.running = 0;
+            bot.state.needs_you = 1;
+        })
+    };
+    for end in ["answered", "effect_unknown", "failed", "cancelled"] {
+        publish("running");
+        app.wait_for("id:composer-stop").unwrap();
+        app.wait_for("正在处理…").unwrap();
+        let snap = b.presentation_snapshot();
+        assert!(
+            super::runtime_fields::roster_frame(&snap)
+                .bots
+                .iter()
+                .any(|b| b.workspace_id == ws && b.state.running > 0)
+        );
+        publish(end);
+        app.wait_for("id:composer-send").unwrap();
+        app.wait_for_gone("正在处理…", Duration::from_secs(1))
+            .unwrap();
+    }
+    publish("preparing");
+    app.wait_for("id:composer-stop").unwrap();
+    b.update_snapshot(|s| {
+        s.conversations
+            .get_mut(&ws)
+            .unwrap()
+            .messages
+            .push(crate::rpc::ConversationMessage {
+                id: "reply".into(),
+                role: ConversationRole::Assistant,
+                content: "完成".into(),
+                reply_to: vec!["i".into()],
+                ..Default::default()
+            })
+    });
+    app.wait_for("id:composer-send").unwrap();
+}
+
+fn trace_harness() -> (Headless, Arc<RuntimeBridge>, String) {
+    let steps:Vec<_>=(0..20).map(|i|json!({"toolCallId":format!("s{i}"),"action":if i==2{"MCP Tool worker_start".to_owned()}else if i==1{"rg -n query".into()}else{format!("File ../../../test/step-{i}.rs")},"target":"{}","status":if i==2{"failed"}else{"succeeded"},"offsetMs":100+i*500,"durationMs":25})).collect();
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"r","kind":"agent_reply","content":"已核对","meta":{"durationMs":10000},"directSteps":steps}]}),
+        860.,
+    );
+    app.press("id:inspect-r").unwrap();
+    app.wait_for("id:trace-waterfall").unwrap();
+    (app, b, ws)
+}
+#[test]
+fn frameless_process_header_aligns_with_conversation_across_themes() {
+    use crate::{
+        state::AppCommand,
+        ui::theme::{CARD_HEADER_HEIGHT, FrostTheme},
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, bridge, _) = trace_harness();
+    let mut colors = Vec::new();
+    for theme in [FrostTheme::Paper, FrostTheme::Obsidian, FrostTheme::Paper] {
+        bridge.send_ui_command(AppCommand::SetTheme(theme));
+        app.wait(Duration::from_millis(120)).unwrap();
+        let bounds = |id: &str| app.screen().layout(id).unwrap().unwrap().bounds;
+        let style = |id: &str| app.screen().view_style(id).unwrap().unwrap();
+        let line = |id: &str| {
+            let rect = bounds(id);
+            let header = style(id);
+            assert_eq!(rect.size.height, px(CARD_HEADER_HEIGHT));
+            assert_eq!(header.border_widths[2], px(0.));
+            (
+                rect.origin.y.0 + rect.size.height.0 - header.border_widths[2].0,
+                style("id:process-panel").background_color,
+            )
+        };
+        let process = line("id:process-header");
+        assert_eq!(process, line("id:conversation-header"));
+        colors.push(process.1);
+        let card = bounds("id:process-panel");
+        let header = bounds("id:process-header");
+        assert_eq!(header.origin.x.0, card.origin.x.0);
+        assert_eq!(header.size.width.0, card.size.width.0);
+    }
+    assert_ne!(colors[0], colors[1]);
+    assert_eq!(colors[0], colors[2]);
+}
+
+#[test]
+fn trace_panel_switches_theme_and_resizes() {
+    use crate::{state::AppCommand, ui::theme::FrostTheme};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, _) = trace_harness();
+    let mut colors = Vec::new();
+    for (theme, width) in [
+        (FrostTheme::Paper, 330),
+        (FrostTheme::Obsidian, 392),
+        (FrostTheme::Paper, 355),
+    ] {
+        b.send_ui_command(AppCommand::SetTheme(theme));
+        app.wait(Duration::from_millis(120)).unwrap();
+        b.update_snapshot(|s| s.column_widths = Some([240, width]));
+        app.wait(Duration::from_millis(160)).unwrap();
+        let card = app
+            .screen()
+            .view_style("id:process-panel")
+            .unwrap()
+            .unwrap();
+        let inner = app
+            .screen()
+            .view_style("id:trace-overview")
+            .unwrap()
+            .unwrap();
+        let bounds = app
+            .screen()
+            .layout("id:process-panel")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert_eq!(bounds.size.width.0, width as f32);
+        let bounds_of = |id: &str| app.screen().layout(id).unwrap().unwrap().bounds;
+        let chart = bounds_of("id:trace-waterfall");
+        assert!(chart.size.height.0 <= 68.);
+        for track in ["id:trace-model-track", "id:trace-tool-track"] {
+            assert_eq!(bounds_of(track).size.height.0, 8.);
+        }
+        assert_eq!(card.background_color.unwrap() & 255, 255);
+        assert_ne!(card.background_color, inner.background_color);
+        assert_eq!(card.corner_radii[0].0, 0.);
+        assert!(inner.corner_radii[0].0 > 0.);
+        colors.push((card.background_color, inner.background_color));
+    }
+    assert_ne!(colors[0], colors[1]);
+    assert_eq!(colors[0], colors[2]);
+}
+#[test]
+fn trace_bar_clears_filter_and_reveals_grouped_step() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, _, _) = trace_harness();
+    assert!(app.shows("0s") && app.shows("5.0s") && app.shows("10.0s"));
+    app.press("已查看 2 处文件或代码定义，未作修改").unwrap();
+    app.wait_for("id:process-step-1").unwrap();
+    app.press("1 处失败").unwrap();
+    assert!(!app.shows("id:process-step-1"));
+    app.press("id:trace-bar-19").unwrap();
+    app.wait_for("完整工具名").unwrap();
+    app.wait(Duration::from_millis(250)).unwrap();
+    assert!(app.shows("File ../../../test/step-19.rs"));
+    assert!(
+        !app.screen()
+            .layout("id:process-step-19")
+            .unwrap()
+            .unwrap()
+            .clipped
+    );
+}
+
+#[test]
+fn locale_picker_is_immediate_before_persistence() {
+    use crate::{rpc::SettingsSection, state::AppCommand};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, _) = mount(
+        json!({"messages":[{"id":"msg","kind":"agent_reply","content":"test"}]}),
+        860.,
+    );
+    let mut worker = b.test_worker();
+    b.send_ui_command(AppCommand::OpenSettingsSection(SettingsSection::General));
+    app.wait_for("界面语言").unwrap();
+    for (old, new, nav, title, field) in [
+        (
+            "中文",
+            "English",
+            "Appearance",
+            "General",
+            "Interface language",
+        ),
+        ("English", "中文", "外观", "通用", "界面语言"),
+    ] {
+        app.press(old).unwrap();
+        app.wait(Duration::from_millis(40)).unwrap();
+        app.choose_menu_item(new).unwrap();
+        app.wait(Duration::from_millis(60)).unwrap();
+        assert!(
+            app.shows(nav) && app.shows(title) && app.shows(field),
+            "{:?}",
+            app.screen().texts()
+        );
+    }
+    let mut revisions = Vec::new();
+    while let Ok(cmd) = worker.try_recv() {
+        if let AppCommand::SetLocale { revision, locale } = cmd {
+            revisions.push((revision, locale))
+        }
+    }
+    assert_eq!(
+        revisions,
+        [(1, "en-US".to_owned()), (2, "zh-CN".to_owned())]
+    );
+    b.locale_saved(1, "en-US".into(), true);
+    assert_eq!(b.snapshot().locale, "zh-CN");
+    b.locale_saved(2, "zh-CN".into(), false);
+    assert_eq!(b.snapshot().locale, "en-US");
+    assert!(b.snapshot().command_error.is_some());
+}
+
+#[test]
+fn bot_drawer_keeps_brain_during_refresh_and_applies_runtime_before_save() {
+    use crate::{
+        rpc::{RuntimeBinding, RuntimeEngineOption, RuntimeModelOption},
+        state::AppCommand,
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"msg","kind":"agent_reply","content":"hello"}]}),
+        860.,
+    );
+    let mut worker = b.test_worker();
+    b.update_snapshot(|s| {
+        let effort = vec!["low".to_owned(), "high".to_owned()];
+        s.runtime_catalog.loaded = true;
+        s.runtime_catalog.engines = vec![RuntimeEngineOption {
+            kind: "codex".into(),
+            id: "codex".into(),
+            display_name: "Codex".into(),
+            admitted: true,
+            instance_id: Some("codex-test".into()),
+            supported_efforts: effort.clone(),
+            models: ["First", "Second"]
+                .into_iter()
+                .map(|label| RuntimeModelOption {
+                    id: label.into(),
+                    label: label.into(),
+                    is_default: label == "First",
+                    supported_efforts: effort.clone(),
+                    default_effort: Some("low".into()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }];
+        let bot = s
+            .bots
+            .iter_mut()
+            .find(|bot| bot.workspace_id == ws)
+            .unwrap();
+        bot.profile.runtime_binding = Some(RuntimeBinding {
+            kind: "codex".into(),
+            instance_id: Some("codex-test".into()),
+            model: Some("First".into()),
+            effort: Some("low".into()),
+            ..Default::default()
+        });
+    });
+    app.wait(Duration::from_millis(40)).unwrap();
+    b.send_ui_command(AppCommand::SetBotDrawerOpen(true));
+    app.wait_for("随机搭配").unwrap();
+    assert!(!app.shows("角标对照 · Peer Core 留白") && !app.shows("保存"));
+    app.press("大脑").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("默认执行引擎与思考力度"));
+    app.press("id:bot-drawer >> First · 低").unwrap();
+    app.wait_for("Second").unwrap();
+    app.press("Second").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .windows(2)
+            .any(|w| w[0] == "Second" && w[1] == "· 低"),
+        "{:?}",
+        app.screen().texts()
+    );
+    app.press("高").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .windows(2)
+            .any(|w| w[0] == "Second" && w[1] == "· 高")
+            && app.shows("默认执行引擎与思考力度")
+    );
+    let mut revisions = vec![];
+    while let Ok(cmd) = worker.try_recv() {
+        if let AppCommand::UpdateBotProfile {
+            edit,
+            runtime_binding: Some(binding),
+            ..
+        } = cmd
+        {
+            revisions.push((edit, binding));
+        }
+    }
+    assert_eq!(revisions.len(), 2);
+    for (edit, binding) in revisions {
+        b.update_snapshot(|s| {
+            s.bots
+                .iter_mut()
+                .find(|bot| bot.workspace_id == ws)
+                .unwrap()
+                .profile
+                .runtime_binding = Some(binding);
+            s.profile_results.insert((ws.clone(), true), (edit, true));
+        });
+        app.wait(Duration::from_millis(60)).unwrap();
+        assert!(
+            app.screen()
+                .texts()
+                .windows(2)
+                .any(|w| w[0] == "Second" && w[1] == "· 高")
+                && app.shows("默认执行引擎与思考力度")
+                && !app.shows("随机搭配")
+        );
+    }
+}
+
+#[test]
+fn dense_waterfall_keeps_a_single_pair_of_tracks() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for count in [3, 29, 100] {
+        let steps:Vec<_>=(0..count).map(|i|json!({"toolCallId":format!("dense{i}"),"action":"read_file","status":if i==1{"failed"}else{"succeeded"},"offsetMs":100+i*25,"durationMs":15})).collect();
+        let (mut app, _, _) = mount(
+            json!({"messages":[{"id":"r","kind":"agent_reply","content":"完成","meta":{"durationMs":196400},"directSteps":steps}]}),
+            860.,
+        );
+        app.press("id:inspect-r").unwrap();
+        app.wait_for("id:trace-waterfall").unwrap();
+        let bounds = |id: &str| app.screen().layout(id).unwrap().unwrap().bounds;
+        let chart = bounds("id:trace-waterfall");
+        assert!(
+            (52.0..=68.).contains(&chart.size.height.0),
+            "{count} steps {chart:?}"
+        );
+        let models = bounds("id:trace-model-track");
+        let tools = bounds("id:trace-tool-track");
+        assert_eq!((models.size.height.0, tools.size.height.0), (8., 8.));
+        assert_eq!(models.origin.x, tools.origin.x);
+        assert!(
+            models.origin.y < tools.origin.y && tools.origin.y < bounds("id:trace-axis").origin.y
+        );
+        for i in 0..count {
+            assert_eq!(
+                bounds(&format!("id:trace-bar-{i}")).origin.y,
+                tools.origin.y
+            );
+        }
+        assert!(app.shows("98.2s") && app.shows("196.4s"));
+    }
+}
+
+#[test]
+fn bot_name_debounces_and_flushes_on_tab_change() {
+    use crate::state::AppCommand;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"msg","kind":"agent_reply","content":"hello"}]}),
+        860.,
+    );
+    let mut worker = b.test_worker();
+    b.send_ui_command(AppCommand::SetBotDrawerOpen(true));
+    app.wait_for("随机搭配").unwrap();
+    let mut names = || {
+        let mut names = vec![];
+        while let Ok(cmd) = worker.try_recv() {
+            if let AppCommand::UpdateBotProfile {
+                workspace_id,
+                display_name: Some(name),
+                avatar: None,
+                ..
+            } = cmd
+            {
+                assert_eq!(workspace_id, ws);
+                names.push(name);
+            }
+        }
+        names
+    };
+    app.type_text("bot-display-name", "ABC").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert!(names().is_empty());
+    app.wait(Duration::from_millis(300)).unwrap();
+    let saved = names();
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].contains("ABC"));
+    app.type_text("bot-display-name", "Z").unwrap();
+    app.press("大脑").unwrap();
+    app.wait(Duration::from_millis(60)).unwrap();
+    assert_eq!(names().len(), 1);
+    app.wait(Duration::from_millis(400)).unwrap();
+    assert!(names().is_empty());
+}
+
+fn busy_composer() -> (Headless, Arc<RuntimeBridge>, String) {
+    let (mut app, bridge, ws) = mount(
+        json!({"messages":[{"id":"first","role":"user","content":"第一条"}]}),
+        860.,
+    );
+    app.wait_for("id:composer-send").unwrap();
+    bridge.update_snapshot(|s| {
+        s.column_widths = Some([300, 550]);
+        merge_bot_activity(
+            s,
+            BotActivityNotification::from_params(&json!({
+                "workspaceId":ws, "turnId":"running", "revision":1, "phase":"responding"
+            }))
+            .unwrap(),
+        );
+    });
+    app.wait_for("id:composer-stop").unwrap();
+    assert!(!app.shows("id:composer-send"));
+    (app, bridge, ws)
+}
+
+fn paste_image(app: &mut Headless) {
+    let mut ev = nsh_core::PasteEvent::new("");
+    ev.files.push(nsh_core::PastedFile::new(
+        "clip.png",
+        "image/png",
+        nsh_core::image::rgba_png(1, 1, &[229, 57, 53, 255]),
+    ));
+    app.paste("id:message-editor", &ev).unwrap();
+    app.wait_for("id:composer-send").unwrap();
+    app.wait_for("id:composer-stop").unwrap();
+}
+
+#[test]
+fn busy_composer_queues_enter_then_click_without_stopping() {
+    use crate::state::AppCommand;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = busy_composer();
+    let mut worker = b.test_worker();
+    let mut ids = Vec::new();
+    for (i, body) in ["第二条", "第三条"].into_iter().enumerate() {
+        paste_image(&mut app);
+        app.type_text("id:message-editor", body).unwrap();
+        let bounds = |id: &str| app.screen().layout(id).unwrap().unwrap().bounds;
+        let stop = bounds("id:composer-stop");
+        let send = bounds("id:composer-send");
+        let editor = bounds("id:message-editor");
+        assert!(stop.origin.x.0 + stop.size.width.0 < send.origin.x.0);
+        assert!(
+            send.origin.x.0 + send.size.width.0 <= editor.origin.x.0 + editor.size.width.0 + 1.
+        );
+        if i == 0 {
+            app.press_key("Enter").unwrap();
+        } else {
+            app.press("id:composer-send").unwrap();
+        }
+        app.wait_for_gone("id:composer-send", Duration::from_secs(1))
+            .unwrap();
+        app.wait_for("排队中").unwrap();
+        app.wait_for("id:composer-stop").unwrap();
+        while let Ok(cmd) = worker.try_recv() {
+            match cmd {
+                AppCommand::SendBotMessage {
+                    workspace_id,
+                    input_id,
+                    text,
+                    attachments,
+                    ..
+                } => {
+                    assert_eq!(workspace_id, ws);
+                    assert_eq!(text, body);
+                    assert_eq!(attachments.len(), 1);
+                    assert_eq!(attachments[0].name, "clip.png");
+                    ids.push(input_id);
+                }
+                AppCommand::StopBotResponse { .. } => panic!("sending stopped the active reply"),
+                _ => {}
+            }
+        }
+        assert_eq!(ids.len(), i + 1);
+    }
+    assert_ne!(ids[0], ids[1]);
+    let snap = b.snapshot();
+    let thread = &snap.conversations[&ws];
+    assert_eq!(thread.live_turn.as_ref().unwrap().turn_id, "running");
+    for id in ids {
+        assert!(
+            thread.messages.iter().any(
+                |m| m.id == id && m.delivery_state == crate::rpc::DeliveryReceiptState::Sending
+            )
+        );
+    }
+}
+
+#[test]
+fn busy_composer_stop_targets_active_turn_and_keeps_draft() {
+    use crate::state::AppCommand;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = busy_composer();
+    let mut worker = b.test_worker();
+    app.type_text("id:message-editor", "保留草稿").unwrap();
+    app.wait_for("id:composer-send").unwrap();
+    paste_image(&mut app);
+    app.press("停止回复").unwrap();
+    let mut stops = vec![];
+    while let Ok(cmd) = worker.try_recv() {
+        match cmd {
+            AppCommand::StopBotResponse {
+                workspace_id,
+                turn_id,
+            } => stops.push((workspace_id, turn_id)),
+            AppCommand::SendBotMessage { .. } => panic!("stop submitted the draft"),
+            _ => {}
+        }
+    }
+    assert_eq!(stops, [(ws, Some("running".to_owned()))]);
+    assert_eq!(
+        app.screen().input_text("id:message-editor").unwrap(),
+        Some("保留草稿")
+    );
+    app.wait_for("id:composer-send").unwrap();
+}
+
+#[test]
+fn busy_composer_respects_newline_composition_and_empty_drafts() {
+    use crate::state::AppCommand;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, _) = busy_composer();
+    let mut worker = b.test_worker();
+    let editor = "id:message-editor";
+    app.type_text(editor, "  ").unwrap();
+    app.press_key("Enter").unwrap();
+    app.wait_for_gone("id:composer-send", Duration::from_secs(1))
+        .unwrap();
+    app.type_text(editor, "补充").unwrap();
+    app.press_key("Shift+Enter").unwrap();
+    assert!(
+        app.screen()
+            .input_text(editor)
+            .unwrap()
+            .unwrap()
+            .ends_with('\n')
+    );
+    app.compose(editor, "说明").unwrap();
+    app.press_key("Enter").unwrap();
+    app.wait_for("id:composer-send").unwrap();
+    while let Ok(cmd) = worker.try_recv() {
+        assert!(!matches!(
+            cmd,
+            AppCommand::SendBotMessage { .. } | AppCommand::StopBotResponse { .. }
+        ));
+    }
+}
+
+fn has_node(app: &Headless, id: &str) -> bool {
+    app.screen()
+        .layout_nodes()
+        .iter()
+        .any(|n| n.test_id.as_deref() == Some(id))
+}
+
+fn local_settings_core(home: &std::path::Path) -> crate::rpc::PeerRpcClient {
+    let cfg = peer_core_rpc::LocalCoreClientConfig::new(home)
+        .with_transport(peer_core_rpc::TransportMode::Stdio)
+        .with_binary_path(std::path::PathBuf::from(
+            std::env::var_os("PEER_CORE_BINARY_PATH").unwrap(),
+        ))
+        .with_client_info("peer-desktop", env!("CARGO_PKG_VERSION"))
+        .with_heartbeat_interval(None)
+        .with_reverse_host(crate::rpc::build_nsh_reverse_host_handler(
+            |_| Ok(()),
+            |_| {},
+        ));
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(crate::rpc::PeerRpcClient::connect(cfg))
+    })
+    .unwrap()
+}
+
+#[test]
+fn r19_real_model_actions() {
+    use crate::{
+        rpc::SettingsSection,
+        state::AppCommand,
+        state_wave4::{handle_wave4_worker_command, refresh_providers_and_catalog},
+    };
+    if std::env::var_os("PEER_CORE_BINARY_PATH").is_none() {
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("llm-providers.json");
+    let models=["deepseek-chat","qwen4-max","minimax-m4"].into_iter().enumerate().map(|(i,slug)|json!({"id":format!("model-{i}"),"model":slug,"modelLabel":(["DeepSeek","Qwen4 Max","MiniMax M4"][i]),"groupId":"grp-test","enabled":true,"isDefault":i==0,"createdAt":"2026-11-10T08:00:00.000Z"})).collect::<Vec<_>>();
+    std::fs::write(&file,json!({"version":2,"channels":[{"id":"grp-test","groupId":"grp-test","name":"Test channel","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","baseUrl":"http://127.0.0.1:1/v1","createdAt":"2026-11-10T08:00:00.000Z"}],"models":models}).to_string()).unwrap();
+    let rpc = rt.block_on(async { local_settings_core(dir.path()) });
+    let (mut app, b, _) = mount(
+        json!({"messages":[{"id":"r","kind":"agent_reply","content":"设置"}]}),
+        1280.,
+    );
+    rt.block_on(refresh_providers_and_catalog(&rpc, &b));
+    assert_eq!(b.snapshot().providers[0].model_count, 3);
+    b.send_ui_command(AppCommand::OpenSettingsSection(SettingsSection::Providers));
+    app.wait_for("Qwen4 Max").unwrap();
+    let mut worker = b.test_worker();
+    for (key, action) in [
+        ("id:remove-model-model-1", "remove"),
+        ("id:default-model-model-2", "default"),
+        ("id:channel-add-model", "add"),
+    ] {
+        if action == "add" {
+            app.type_text("add-channel-model", "local-extra").unwrap();
+        }
+        app.press(key).unwrap();
+        let cmd = worker.try_recv().unwrap();
+        if action == "remove" {
+            assert!(
+                matches!(&cmd,AppCommand::RemoveProviderModel{provider_id,..} if provider_id=="model-1")
+            );
+            app.wait_for_gone("Qwen4 Max", Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(
+                b.presentation_snapshot().providers[0].model_entries.len(),
+                2
+            );
+        }
+        rt.block_on(handle_wave4_worker_command(&rpc, &b, cmd));
+        if action != "add" {
+            b.settle_pick();
+        }
+        let snap = b.snapshot();
+        assert_eq!(snap.command_error, None, "{action}");
+        rt.block_on(refresh_providers_and_catalog(&rpc, &b));
+        let raw = std::fs::read_to_string(&file).unwrap();
+        assert!(!raw.contains("qwen4-max"), "{action}");
+        let rows = serde_json::from_str::<serde_json::Value>(&raw).unwrap()["models"].clone();
+        assert_eq!(
+            rows.as_array().unwrap().len(),
+            if action == "add" { 3 } else { 2 }
+        );
+        if action != "remove" {
+            assert!(
+                rows.as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["id"] == "model-2" && v["isDefault"] == true)
+            );
+        }
+        let snap = b.snapshot();
+        let peer = snap
+            .runtime_catalog
+            .engines
+            .iter()
+            .find(|e| e.kind == "peer")
+            .unwrap();
+        assert!(
+            peer.models
+                .iter()
+                .all(|m| m.model_slug.as_deref() != Some("qwen4-max"))
+        );
+        assert!(
+            snap.providers[0]
+                .model_entries
+                .iter()
+                .all(|m| m.model != "qwen4-max")
+        );
+        if action == "add" {
+            assert!(raw.contains("local-extra"));
+            app.wait_for("local-extra").unwrap();
+        }
+    }
+    // No vault or credentials are present. Both network actions must report the failure.
+    for (button, key) in [
+        ("id:test-model-model-2", "model-2"),
+        ("拉取目录", "grp-test"),
+    ] {
+        app.press(button).unwrap();
+        let command = worker.try_recv().unwrap();
+        rt.block_on(handle_wave4_worker_command(&rpc, &b, command));
+        assert_eq!(b.snapshot().model_feedback[key]["ok"], false);
+    }
+    app.wait_for("目录拉取失败，请检查渠道连接").unwrap();
+    app.type_text("add-channel-model", "model-by-enter")
+        .unwrap();
+    app.press_key("Enter").unwrap();
+    rt.block_on(handle_wave4_worker_command(
+        &rpc,
+        &b,
+        worker.try_recv().unwrap(),
+    ));
+    app.wait_for("model-by-enter").unwrap();
+    app.press("id:remove-model-model-2").unwrap();
+    rt.block_on(handle_wave4_worker_command(
+        &rpc,
+        &b,
+        worker.try_recv().unwrap(),
+    ));
+    b.settle_pick();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let after = saved["models"].as_array().unwrap();
+    assert!(after.iter().any(|m| m["model"] == "model-by-enter"));
+    assert!(
+        after
+            .iter()
+            .all(|m| m["id"] != "model-2" && m["id"] != "model-1")
+    );
+    assert_eq!(after.iter().filter(|m| m["isDefault"] == true).count(), 1);
+    app.press("执行引擎").unwrap();
+    app.wait_for("正在读取执行引擎…").unwrap();
+    app.press("模型提供商").unwrap();
+    app.wait_for("model-by-enter").unwrap();
+    assert!(!app.shows("Qwen4 Max"));
+    app.press("新增渠道").unwrap();
+    for n in 1..4 {
+        b.update_snapshot(|s| {
+            s.server_version = n.to_string();
+            s.providers[0].estimated_spend_usd = Some(n.to_string());
+        });
+        app.wait(Duration::from_millis(70)).unwrap();
+        assert!(app.shows("自定义兼容接口 #2"));
+    }
+    rt.block_on(rpc.shutdown(true)).unwrap();
+}
+
+#[test]
+fn r19_real_checkout_actions() {
+    use crate::state::{AppCommand, RightPanelRoute};
+    let Some(path) = std::env::var_os("PEER_TEST_CHECKOUT_FIXTURE") else {
+        return;
+    };
+    let seed: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ws = seed["workspaceId"].as_str().unwrap();
+    let rpc = rt.block_on(async {
+        local_settings_core(std::path::Path::new(seed["home"].as_str().unwrap()))
+    });
+    rt.block_on(rpc.activate_bot_host()).unwrap();
+    let list = rt.block_on(rpc.fenced_checkouts(ws)).unwrap();
+    let row = list["candidates"][0].clone();
+    assert_eq!(row["matterNumber"], 61, "{list}");
+    let mid = row["matterId"].as_str().unwrap();
+    let detail = rt
+        .block_on(rpc.matter_get(&crate::rpc::MatterGetRequest {
+            workspace_id: ws.into(),
+            matter_id: mid.into(),
+            after_seq: None,
+            activity_limit: 50,
+            run_limit: 20,
+        }))
+        .unwrap()
+        .unwrap();
+    assert!(detail.is_terminal());
+    let (mut app, b, old) = mount(
+        json!({"messages":[{"id":"m","role":"user","content":"检查目录"}]}),
+        1000.,
+    );
+    b.update_snapshot(|s| {
+        s.bots
+            .iter_mut()
+            .find(|b| b.workspace_id == old)
+            .unwrap()
+            .workspace_id = ws.into();
+        let thread = s.conversations.remove(&old).unwrap();
+        s.conversations.insert(ws.into(), thread);
+        s.matter_details.insert(mid.into(), detail);
+        s.fenced_checkouts.insert(ws.into(), vec![row.clone()]);
+    });
+    b.send_ui_command(AppCommand::SelectWorkspace(ws.into()));
+    app.wait_for("id:protected-checkouts").unwrap();
+    b.send_ui_command(AppCommand::SetRightPanelRoute(
+        RightPanelRoute::MatterDetail(mid.into()),
+    ));
+    app.wait_for("#61 Cleanup Matter").unwrap();
+    assert!(has_node(&app, "protected-checkouts"));
+    let node = |app: &Headless| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("conversation-list"))
+            .unwrap()
+            .id
+    };
+    let before = node(&app);
+    let mut worker = b.test_worker();
+    app.press("确认删除").unwrap();
+    app.wait_for("确认删除工作目录？").unwrap();
+    assert!(!has_node(&app, "owner-dirty"));
+    let tree = std::path::Path::new(row["worktreePath"].as_str().unwrap());
+    std::fs::write(tree.join("draft"), "unsaved").unwrap();
+    for dirty in [false, true] {
+        if dirty {
+            app.wait_for("id:owner-dirty").unwrap();
+            let _ = app.press("id:owner-confirm");
+            assert!(worker.try_recv().is_err());
+            app.press("id:owner-dirty").unwrap();
+        }
+        app.press("id:owner-confirm").unwrap();
+        let AppCommand::OwnerRemoveCheckout(w, id, confirmed, key) = worker
+            .try_recv()
+            .unwrap_or_else(|e| panic!("{e:?} dirty={dirty} {:?}", b.snapshot().checkout_reply))
+        else {
+            panic!("expected owner RPC")
+        };
+        assert_eq!(
+            confirmed,
+            crate::state::CheckoutAction::RemoveDirectory { allow_dirty: dirty }
+        );
+        rt.block_on(crate::state::remove_checkout(
+            &rpc, &b, &w, &id, confirmed, key,
+        ));
+        if !dirty {
+            assert!(tree.exists());
+        }
+    }
+    assert!(!tree.exists(), "{:?}", b.snapshot().checkout_reply);
+    app.wait_for_gone("id:owner-dialog", Duration::from_secs(2))
+        .unwrap();
+    assert!(!has_node(&app, "protected-checkouts"));
+    assert_eq!(node(&app), before);
+    b.send_ui_command(AppCommand::SetRightPanelRoute(RightPanelRoute::Overview));
+    app.wait_for("工作现场").unwrap();
+    assert!(!has_node(&app, "protected-checkouts"));
+    rt.block_on(rpc.shutdown(true)).unwrap();
+}
+
+#[test]
+fn r20_restores_failure_without_sending_or_overwriting() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let raw = json!({"messages":[{"role":"user","id":"u","inputId":"old","content":"原始输入"},{"kind":"system_card","id":"f","card":"agent_unavailable","replyTo":["u"],"meta":{"diagnostic":{"causeCode":"MODEL_MISMATCH","failureStage":"frozen","retryable":false}}}]});
+    let raw = std::env::var_os("PEER_TEST_FROZEN_FAILURE").map_or(raw, |path| {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    });
+    let (mut app, b, ws) = mount(raw, 860.);
+    b.update_snapshot(|s|{
+        s.conversations.get_mut(&ws).unwrap().logical_conversation_id="conversation".into();
+        let p=s.projections.entry(ws.clone()).or_default();
+        p.logical_conversation_id="conversation".into();
+        p.attempts=vec![json!({"attemptId":"a","inputId":"old","state":"failed","failure":{"failureStage":"frozen","causeCode":"MODEL_MISMATCH"}})];
+    });
+    // A logical conversation switch remounts the editor. Let that switch
+    // complete before pressing any controls on the new conversation.
+    app.wait(Duration::from_millis(100)).unwrap();
+    app.wait_for("核对模型与绑定").unwrap();
+    assert!(!app.shows("已回复"));
+    assert!(app.shows("检查引擎设置"));
+    app.press("检查引擎设置").unwrap();
+    app.wait_for("默认执行引擎与思考力度").unwrap();
+    app.press("关闭抽屉").unwrap();
+    app.wait_for_gone("id:bot-drawer", Duration::from_secs(1))
+        .unwrap();
+    let mut worker = b.test_worker();
+    app.press("填回输入框重发").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(
+        app.screen().input_text("id:message-editor").unwrap(),
+        Some("原始输入")
+    );
+    app.press("填回输入框重发").unwrap();
+    app.wait_for("请先保存或清空当前草稿。").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:message-editor").unwrap(),
+        Some("原始输入")
+    );
+    while let Ok(cmd) = worker.try_recv() {
+        assert!(!matches!(
+            cmd,
+            crate::state::AppCommand::SendBotMessage { .. }
+        ))
+    }
+    app.press("id:composer-send").unwrap();
+    let mut sent = false;
+    while let Ok(cmd) = worker.try_recv() {
+        if let crate::state::AppCommand::SendBotMessage { input_id, text, .. } = cmd {
+            assert_ne!(input_id, "old");
+            assert_eq!(text, "原始输入");
+            sent = true
+        }
+    }
+    assert!(sent);
+}
+
+#[test]
+fn r20_damaged_checkout_requires_a_separate_destructive_confirmation() {
+    use crate::state::AppCommand;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"m","role":"user","content":"检查目录"}]}),
+        1000.,
+    );
+    b.update_snapshot(|s|{
+        s.fenced_checkouts.insert(ws.clone(),vec![json!({"worktreeId":"ba648a86","shortId":"ba648a86","matterNumber":11,"worktreePath":"goal-plans/worktrees/legacy","canOwnerManualClear":true,"directoryExists":true,"gitStateUnknown":true,"portScanUnavailable":true})]);
+    });
+    app.wait_for("无法读取 Git 状态，删除后不可恢复").unwrap();
+    let mut worker = b.test_worker();
+    app.press("确认删除").unwrap();
+    app.wait_for("未能自动扫描本地端口，请确认无残留进程")
+        .unwrap();
+    app.wait_for("已知晓目录状态无法核验且删除后不可恢复")
+        .unwrap();
+    let _ = app.press("id:owner-confirm");
+    while let Ok(cmd) = worker.try_recv() {
+        assert!(!matches!(cmd, AppCommand::OwnerRemoveCheckout(..)))
+    }
+    app.press("id:owner-dirty").unwrap();
+    app.press("id:owner-confirm").unwrap();
+    assert!(
+        matches!(worker.try_recv(),Ok(AppCommand::OwnerRemoveCheckout(w,i,crate::state::CheckoutAction::RemoveDirectory{allow_dirty:true},_)) if w==ws && i=="ba648a86")
+    );
+}
+
+#[test]
+fn r21_full_width_process_and_overview_restore_the_split() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, _) = trace_harness();
+    b.update_snapshot(|s| s.column_widths = Some([240, 392]));
+    app.wait(Duration::from_millis(160)).unwrap();
+    let bounds = |app: &Headless, id: &str| app.screen().layout(id).unwrap().unwrap().bounds;
+    for (id, expand, restore) in [
+        ("id:process-panel", "展开过程记录", "关闭宽画布"),
+        ("id:process-panel", "宽画布", "关闭宽画布"),
+        ("id:work-panel", "展开为全宽", "还原分栏"),
+    ] {
+        if id == "id:work-panel" {
+            app.press("返回工作现场").unwrap();
+            app.wait_for(id).unwrap();
+        }
+        let before = bounds(&app, id);
+        let center = bounds(&app, "id:conversation-header");
+        assert_eq!(before.size.width.0, 392.);
+        app.press(expand).unwrap();
+        app.wait_for(restore).unwrap();
+        let full = bounds(&app, id);
+        let gap = (1280. - full.origin.x.0 - full.size.width.0).abs();
+        eprintln!("{id} {expand} {before:?} -> {full:?} gap={gap}");
+        assert!(
+            gap <= 1.
+                && full.size.width.0 > 950.
+                && (full.origin.x.0 - center.origin.x.0).abs() <= 1.
+        );
+        app.press(restore).unwrap();
+        app.wait_for(expand).unwrap();
+        assert_eq!(bounds(&app, id), before);
+        assert_eq!(bounds(&app, "id:conversation-header"), center);
+    }
+}
+
+#[test]
+fn r21_usage_cold_cache_and_cleanup() {
+    use super::settings::usage::USAGE_ANIMATIONS;
+    use crate::state::AppCommand;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, _) = mount_motion(
+        json!({"messages":[{"id":"u","role":"user","content":"核对"}]}),
+        860.,
+        RuntimeBridge::new_isolated(),
+        false,
+    );
+    b.update_snapshot(|s| {
+        s.usage_state = Default::default();
+        s.usage_state.channels.push(crate::rpc::QuotaChannelCard {
+            id: "ch".into(),
+            name: "test".into(),
+            summary_line: "暂无官方额度或月度预算".into(),
+            ..Default::default()
+        });
+        s.usage_state.quota_loading = true;
+    });
+    b.send_ui_command(AppCommand::SetUsageModalOpen(true));
+    app.wait_for("正在读取额度…").unwrap();
+    for label in ["正在统计…", "正在加载活动趋势…"] {
+        assert!(app.shows(label), "{label}");
+    }
+    assert!(!app.shows("$0.00") && !app.shows("暂无官方额度或月度预算"));
+    assert!(has_node(&app, "usage-skeleton") && has_node(&app, "usage-refreshing"));
+    assert_eq!(
+        USAGE_ANIMATIONS.load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    b.update_snapshot(|s| {
+        s.usage_state.quota_loading = false;
+        s.usage_state
+            .daily_points
+            .push(crate::rpc::DailyActivityPoint {
+                cost_usd_cents: 322,
+                total_tokens: 81,
+                ..Default::default()
+            });
+    });
+    app.wait_for("暂无官方额度或月度预算").unwrap();
+    app.wait_for("$3.22").unwrap();
+    assert_eq!(
+        USAGE_ANIMATIONS.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    b.update_snapshot(|s| s.usage_state.quota_loading = true);
+    app.wait_for("id:usage-refreshing").unwrap();
+    assert!(app.shows("$3.22") && !has_node(&app, "usage-skeleton"));
+    assert_eq!(
+        USAGE_ANIMATIONS.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    b.send_ui_command(AppCommand::SetUsageModalOpen(false));
+    app.wait_for_gone("id:usage-refreshing", Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(
+        USAGE_ANIMATIONS.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+#[test]
+fn r21_record_only_dispatch_never_requests_deletion() {
+    use crate::state::AppCommand;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"u","role":"user","content":"核对"}]}),
+        1000.,
+    );
+    b.update_snapshot(|s|{s.fenced_checkouts.insert(ws.clone(),vec![json!({"worktreeId":"ba648a86","shortId":"ba648a86","matterNumber":11,"worktreePath":"goal-plans/worktrees/legacy","canOwnerManualClear":true,"clearMode":"clear_record_only","directoryExists":true,"gitStateUnknown":true})]);});
+    app.wait_for("解除记录").unwrap();
+    let mut worker = b.test_worker();
+    app.press("解除记录").unwrap();
+    app.wait_for("仅解除历史保护记录？").unwrap();
+    assert!(!app.shows("确认删除"));
+    app.press("id:owner-confirm").unwrap();
+    assert!(
+        matches!(worker.try_recv(),Ok(AppCommand::OwnerRemoveCheckout(w,i,crate::state::CheckoutAction::ClearRecord,_)) if w==ws && i=="ba648a86")
+    );
+}
+
+#[test]
+fn r21_hover_follows_the_visible_row() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, _) = mount(
+        json!({"messages":[{"id":"m","role":"user","content":"核对"}]}),
+        860.,
+    );
+    b.update_snapshot(|s| s.column_widths = Some([285, 352]));
+    app.wait(Duration::from_millis(120)).unwrap();
+    let rows: Vec<_> = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter_map(|n| n.test_id.filter(|s| s.starts_with("roster-row-")))
+        .collect();
+    assert!(rows.len() >= 4, "{rows:?}");
+    for key in rows.iter().rev().take(2) {
+        let id = format!("id:{key}");
+        let row = app.screen().layout(&id).unwrap().unwrap().bounds;
+        app.hover(&id).unwrap();
+        app.wait(Duration::from_millis(340)).unwrap();
+        app.wait_for("id:roster-peek").unwrap();
+        let card = app
+            .screen()
+            .layout("id:roster-peek")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        eprintln!("hover {key} row={row:?} card={card:?}");
+        assert!((card.origin.x.0 - 293.).abs() < 1.);
+        assert!((card.origin.y.0 - row.origin.y.0).abs() <= 6.);
+        assert!(card.origin.y.0 + card.size.height.0 <= 844.);
+    }
+}
+
+#[test]
+fn r21_pi_recovery_and_targeted_probe() {
+    use crate::{rpc::SettingsSection, state::AppCommand, state_wave4::*};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, _) = mount(
+        json!({"messages":[{"id":"m","role":"user","content":"核对"}]}),
+        960.,
+    );
+    b.update_snapshot(|s| {
+        apply_wave4_verification_fixture(s);
+        catalog_fixture(&mut s.runtime_directory);
+        unready_fixture(&mut s.runtime_directory);
+    });
+    b.send_ui_command(AppCommand::OpenSettingsSection(SettingsSection::Runtimes));
+    app.wait_for("id:engine-tabs").unwrap();
+    app.press("Pi").unwrap();
+    app.wait_for("需要完成本机登录或配置").unwrap();
+    for label in [
+        "设为默认引擎",
+        "编辑配置",
+        "删除实例",
+        "本地引擎可用",
+        "在终端登录",
+    ] {
+        assert!(!app.shows(label));
+    }
+    let mut worker = b.test_worker();
+    app.press("id:probe-current").unwrap();
+    assert!(matches!(worker.try_recv(),Ok(AppCommand::ProbeInstance(id)) if id=="local:pi"));
+    app.press("查看探测诊断").unwrap();
+    app.wait_for("思考力度支持档位").unwrap();
+    app.press("总览与模型").unwrap();
+    app.press("配置路径与环境变量").unwrap();
+    app.wait_for("引擎配置").unwrap();
+    app.press("取消").unwrap();
+    b.send_worker_command(AppCommand::InstallManagedRuntime {
+        manifest_id: "pi".into(),
+        instance_id: Some("local:pi".into()),
+        revision: 1,
+    });
+    app.wait_for("正在安装本机执行引擎…").unwrap();
+    assert!(!app.shows("设为默认引擎") && !app.shows("本地引擎可用"));
+    for installing in [true, false] {
+        if !installing {
+            b.update_snapshot(|s| {
+                s.installation = Some(Installation::Installed("pi".into(), false))
+            });
+            app.wait_for("需要完成本机登录或配置").unwrap();
+        }
+        for label in ["0.179.0 · 9 模型", "1.6.1 · 8 模型"] {
+            assert!(app.shows(label), "{:?}", app.screen().texts());
+        }
+    }
+}
+
+#[test]
+fn r21_committed_reply_fences_late_activity_and_unfinished_tool() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"u","role":"user","inputId":"i","content":"核对"}]}),
+        900.,
+    );
+    let act = |rev| {
+        BotActivityNotification::from_params(&json!({"workspaceId":ws,"conversationId":"logical","turnId":"t","phase":"running","revision":rev,"replyTo":["u"],"segments":[{"kind":"tool","id":"miss","name":"bash","status":"running"},{"kind":"tool","id":"ok","name":"read","status":"done"}]})).unwrap()
+    };
+    b.update_snapshot(|s| {
+        s.conversations
+            .get_mut(&ws)
+            .unwrap()
+            .logical_conversation_id = "logical".into();
+        let p = s.projections.entry(ws.clone()).or_default();
+        // This bot has no independent background Matter in this scenario.
+        p.items.clear();
+        p.logical_conversation_id = "logical".into();
+        p.attempts = vec![json!({"attemptId":"a","inputId":"i","turnId":"t","state":"running"})];
+        merge_bot_activity(s, act(1));
+    });
+    app.wait_for("id:composer-stop").unwrap();
+    b.update_snapshot(|s| {
+        s.projections.get_mut(&ws).unwrap().attempts[0]["state"] = json!("answered");
+    });
+    app.wait_for_gone("id:composer-stop", Duration::from_secs(2))
+        .unwrap();
+    b.update_snapshot(|s|{
+        let page=decode_read_conversation(&json!({"messages":[{"id":"u","role":"user","inputId":"i","content":"核对"},{"id":"r","role":"assistant","kind":"agent_reply","turnId":"t","content":"已核对","replyTo":["u"],"meta":{"diagnosticTiming":{"durationMs":514300}},"directSteps":[{"toolCallId":"miss","action":"bash","status":"running"},{"toolCallId":"ok","action":"read","status":"done"}]}]}));
+        merge_conversation_page(s.conversations.get_mut(&ws).unwrap(),page,false);
+        merge_bot_activity(s,act(9));
+    });
+    app.wait_for("id:inspect-r").unwrap();
+    app.press("id:inspect-r").unwrap();
+    app.wait_for("已完成").unwrap();
+    app.wait_for("id:composer-send").unwrap();
+    assert!(!has_node(&app, "composer-stop") && !app.shows("运行中"));
+    assert!(app.screen().texts().iter().any(|t| t.contains("514.3s")));
+    let snap = b.presentation_snapshot();
+    let c = &snap.conversations[&ws];
+    assert!(c.live_turn.as_ref().is_none_or(|t| t.finished));
+    assert!(c.messages.iter().all(|m| {
+        !m.streaming
+            && !m
+                .quiet_steps
+                .iter()
+                .any(|step| step.status == crate::rpc::QuietStepStatus::Running)
+    }));
+    assert!(
+        super::runtime_fields::roster_frame(&snap)
+            .bots
+            .iter()
+            .any(|b| b.workspace_id == ws && b.state.running == 0)
+    );
+}

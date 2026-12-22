@@ -96,6 +96,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.bot.answerDecisionGate" => (Write, |ctx, p| {
             crate::vnext_projection::live::action(ctx, p, "decision_gate")
         }),
+        "project.bot.confirmSkipUnknown" => (Write, |ctx, p| {
+            crate::vnext_projection::live::action(ctx, p, "confirm_skip_unknown")
+        }),
         "project.bot.reconcileEffectUnknown" => (Write, |ctx, p| {
             crate::vnext_projection::live::action(ctx, p, "reconcile")
         }),

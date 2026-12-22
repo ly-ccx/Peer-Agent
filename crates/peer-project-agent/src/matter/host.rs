@@ -118,7 +118,8 @@ impl MatterService {
         let at = now_ms.to_string();
         if self
             .read(scope, |read| match read {
-                Some(read) => Ok(!read.pending_handoffs()?.is_empty()
+                Some(read) => Ok(!read.pending_worker_sessions(None, true)?.is_empty()
+                    || !read.pending_handoffs()?.is_empty()
                     || !read.waiting_for("timer", &at)?.is_empty()),
                 None => Ok(false),
             })
@@ -145,6 +146,7 @@ impl MatterService {
         supervisor: &SessionSupervisor,
         scope: &str,
     ) -> Result<Vec<Value>> {
+        supervisor.recover_worker_fences(scope);
         let mut changed = self.resume_handoffs(supervisor, scope)?;
         for intent in self.outbox(scope)? {
             match intent.kind.as_str() {
@@ -297,6 +299,23 @@ impl MatterService {
                 run["state"].as_str(),
                 Some("queued" | "running" | "waiting" | "blocked")
             ) {
+                if run["state"] != "queued"
+                    && let Some(plan) = supervisor.find_plan_by_session(scope, session)
+                    && let Ok(view) = supervisor.worker_view(&plan)
+                {
+                    if view["fenced"] != true && view["disposition"] == "active" {
+                        changed |= supervisor
+                            .stop_worker(
+                                scope,
+                                &view,
+                                view["version"].as_u64().unwrap_or_default(),
+                                "Matter cancelled",
+                                false,
+                            )
+                            .is_ok();
+                    }
+                    continue;
+                }
                 if supervisor
                     .control_session(scope, session, "cancel", "Matter cancelled", true)
                     .is_err()
@@ -319,7 +338,10 @@ impl MatterService {
         };
         self.store.write(scope, |tx| {
             let mut doc = tx.get(id)?;
-            if doc["cancelSettling"] != true || tx.has_unsettled_execution(id)? {
+            if doc["cancelSettling"] != true
+                || tx.has_unsettled_execution(id)?
+                || tx.has_unreconciled_fence(id)?
+            {
                 return Ok(None);
             }
             let versions = current_versions(&doc);

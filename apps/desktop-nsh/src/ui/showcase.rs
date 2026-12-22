@@ -608,11 +608,11 @@ pub fn showcase_view(theme: Signal<FrostTheme>) -> View {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(10.0))
-                                .child(status_label(StatusTone::Good, "已完成", p))
-                                .child(status_label(StatusTone::Active, "执行中", p))
-                                .child(status_label(StatusTone::Warn, "等你确认", p))
-                                .child(status_label(StatusTone::Danger, "已受阻", p))
-                                .child(status_label(StatusTone::Neutral, "空闲", p)),
+                                .child(status_label(StatusTone::Success, "已完成", p))
+                                .child(status_label(StatusTone::Running, "执行中", p))
+                                .child(status_label(StatusTone::Warning, "等你确认", p))
+                                .child(status_label(StatusTone::Error, "已受阻", p))
+                                .child(status_label(StatusTone::Idle, "空闲", p)),
                         ),
                 );
 

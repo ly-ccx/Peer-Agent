@@ -196,6 +196,9 @@ impl NativeModel {
             .map_err(|_| ModelError::new("model_request_invalid"))
     }
 
+    pub fn fast_mode(&self) -> bool {
+        self.generation.fast_mode
+    }
     pub fn reasoning_effort(&self) -> Option<&str> {
         self.generation
             .supports_reasoning
@@ -802,7 +805,13 @@ impl PreparedRequest<'_> {
                         .pricing
                         .quote(model, observation.as_ref(), &spend_facts, &at);
                     let cost_basis = pricing::RequestPricing::cost_basis(model, price.as_ref());
+                    let sent = adapted_body.as_ref().unwrap_or(&self.body);
+                    let service_tier = sent["service_tier"].as_str().map(str::to_owned);
                     Arc::new(peer_protocol::RequestSpend {
+                        fast_mode: (sent["speed"] == "fast"
+                            || service_tier.as_deref() == Some("priority"))
+                        .then_some(true),
+                        service_tier,
                         id,
                         at,
                         group_id: group_id.clone(),

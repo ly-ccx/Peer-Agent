@@ -141,9 +141,7 @@ pub fn resolve_desktop_model(
     } else {
         chosen.default_reasoning_effort.clone()
     };
-    let final_fast = fast
-        && row
-            .is_some_and(|r| matches!(text(r, "authMethod"), Some("oauth_chatgpt" | "oauth_grok")));
+    let final_fast = fast && row.is_some_and(crate::model_config::supports_fast_channel);
 
     Ok(finish_selection(chosen, row, &final_effort, final_fast))
 }
@@ -491,9 +489,7 @@ pub fn resolve_role_model(
     } else {
         chosen.default_reasoning_effort.clone()
     };
-    let final_fast = role_fast
-        && row
-            .is_some_and(|r| matches!(text(r, "authMethod"), Some("oauth_chatgpt" | "oauth_grok")));
+    let final_fast = role_fast && row.is_some_and(crate::model_config::supports_fast_channel);
 
     Ok(finish_selection(chosen, row, &final_effort, final_fast))
 }
@@ -527,13 +523,10 @@ fn build_selection(
         ));
     }
     let row = row_for_entry(&entry, &flat);
-    if fast
-        && !row
-            .is_some_and(|r| matches!(text(r, "authMethod"), Some("oauth_chatgpt" | "oauth_grok")))
-    {
+    if fast && !row.is_some_and(crate::model_config::supports_fast_channel) {
         return Err(error(
             "model_fast_unsupported",
-            "--fast requires a configured ChatGPT or Grok OAuth channel",
+            "--fast requires a supported channel and model",
         ));
     }
     Ok(finish_selection(entry, row, &effort, fast))
@@ -630,7 +623,8 @@ pub fn resolve_harness_model(
         .entry_id
         .as_ref()
         .unwrap_or(&candidate.entry.provider_id);
-    let mut fixed = json!({"mode":"fixed","modelProviderId":id});
+    let mut fixed =
+        json!({"mode":"fixed","modelProviderId":id, "fastMode":binding.fast_mode.unwrap_or(false)});
     if let Some(effort) = &binding.effort {
         if !candidate.entry.supported_reasoning_efforts.contains(effort) {
             return Err(error(
@@ -658,6 +652,7 @@ mod tests {
     use super::*;
     fn entry(v: &Value) -> ModelCatalogEntry {
         ModelCatalogEntry {
+            supports_fast_mode: false,
             provider_id: v["providerId"].as_str().unwrap().into(),
             model_id: v["modelId"].as_str().unwrap().into(),
             entry_id: v["entryId"].as_str().map(Into::into),

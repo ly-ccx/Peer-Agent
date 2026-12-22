@@ -1754,9 +1754,14 @@ fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
             Err(MatterError::Rejected("invalid_upgrade"))
         ));
         if matches!(level, RestrictedLocal | AskBeforeLocal) {
+            let expected_code = if level == RestrictedLocal {
+                "write_not_authorized"
+            } else {
+                "independent_approval_required"
+            };
             assert!(matches!(
                 call(&args),
-                Err(MatterError::Rejected("independent_approval_required"))
+                Err(MatterError::Rejected(code)) if code == expected_code
             ));
             assert_ne!(f.plan(old)["status"], "cancelled");
             continue;
@@ -2236,9 +2241,12 @@ fn migrated_legacy_settled_run_without_contract_or_plan_resumes_with_v10_contrac
         let turn = f.retry_turn();
 
         // Low-permission fence: AskBeforeLocal & RestrictedLocal must reject upgradeToWrite.
-        for level in [
-            LocalAccessLevel::RestrictedLocal,
-            LocalAccessLevel::AskBeforeLocal,
+        for (level, expected_code) in [
+            (LocalAccessLevel::RestrictedLocal, "write_not_authorized"),
+            (
+                LocalAccessLevel::AskBeforeLocal,
+                "independent_approval_required",
+            ),
         ] {
             let policy = crate::verifier::delegated_access(f.home.path(), &f.scope).unwrap();
             peer_store::PolicyStore::new(f.home.path())
@@ -2257,9 +2265,9 @@ fn migrated_legacy_settled_run_without_contract_or_plan_resumes_with_v10_contrac
             assert!(
                 matches!(
                     denied,
-                    Err(MatterError::Rejected("independent_approval_required"))
+                    Err(MatterError::Rejected(code)) if code == expected_code
                 ),
-                "expected independent_approval_required under {level:?}, got {denied:?}"
+                "expected {expected_code} under {level:?}, got {denied:?}"
             );
         }
 

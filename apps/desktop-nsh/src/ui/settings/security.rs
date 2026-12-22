@@ -16,8 +16,7 @@ use crate::{
     ui::{
         controls::{
             frost_switch_on_change, neutral_badge, primary_button, raised_section_card,
-            recessed_input, secondary_button, settings_row, settings_section_card,
-            stat_summary_cell, status_dot,
+            secondary_button, settings_row, settings_section_card, stat_summary_cell, status_dot,
         },
         icons::{PeerIconName, peer_icon},
         theme::{
@@ -27,9 +26,72 @@ use crate::{
     },
 };
 
+fn access_rows(theme: Signal<FrostTheme>, zh: bool) -> View {
+    use crate::ui::{
+        airspace::OverlayAirspaceCoordinator,
+        i18n::{Locale, UiStrings},
+        shell_wave4::{SettingsDispatch, SurfaceState},
+    };
+    let (Some(state), Some(dispatch)) = (
+        use_context::<SurfaceState>(),
+        use_context::<SettingsDispatch>(),
+    ) else {
+        return view();
+    };
+    let s = state.0.get();
+    let strings = UiStrings::for_locale(Locale::from_code(&s.locale));
+    let airspace = use_context::<OverlayAirspaceCoordinator>().unwrap_or_default();
+    let mut card = settings_section_card(
+        theme,
+        if zh {
+            "机器人权限模式"
+        } else {
+            "Bot permissions"
+        },
+        None,
+    );
+    for bot in &s.bots {
+        let id = bot.workspace_id.clone();
+        let send = dispatch.clone();
+        let revision = s.access_revisions.get(&id).copied();
+        let control = if let Some(level) = s.access_policies.get(&id) {
+            crate::ui::composer::worktree_pill::access_scope_trigger(
+                theme,
+                strings,
+                *level,
+                Rc::new(move |level| {
+                    (send.0)(crate::state::AppCommand::SetAccessLevel {
+                        workspace_id: id.clone(),
+                        revision,
+                        level,
+                    })
+                }),
+                airspace,
+                false,
+            )
+        } else {
+            neutral_badge(
+                theme,
+                if zh {
+                    "权限暂不可用"
+                } else {
+                    "Permission unavailable"
+                },
+            )
+        };
+        card = card.child(settings_row(
+            theme,
+            bot.display_name().to_owned(),
+            None,
+            control,
+        ));
+    }
+    card
+}
 /// Callback bundle for the Permissions & Security (`rules`) section.
 #[derive(Clone)]
 pub struct SecurityCallbacks {
+    pub guide: Option<Rc<dyn Fn() -> View>>,
     pub on_toggle_computer_use: Rc<dyn Fn(bool)>,
     pub on_set_emergency_hotkey: Rc<dyn Fn(String)>,
     pub on_trigger_emergency_stop: Rc<dyn Fn()>,
@@ -61,9 +123,69 @@ pub fn security_settings_view(
                 .rounded(px(RADIUS_PILL))
                 .bg(p.paper_sunken)
                 .child(
-                    text(hook.clone())
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_base),
+                    text(
+                        match hook.as_str() {
+                            "dispatch_identity" => {
+                                if zh {
+                                    "执行身份"
+                                } else {
+                                    "Identity"
+                                }
+                            }
+                            "file_read" | "sensitive_path_protection" => {
+                                if zh {
+                                    "敏感路径保护"
+                                } else {
+                                    "Sensitive paths"
+                                }
+                            }
+                            "checkpoint" | "checkpoint_strategy" => {
+                                if zh {
+                                    "检查点"
+                                } else {
+                                    "Checkpoints"
+                                }
+                            }
+                            "destructive_command" => {
+                                if zh {
+                                    "破坏性命令"
+                                } else {
+                                    "Destructive commands"
+                                }
+                            }
+                            "settled_output_scan" | "verified_output_scan" => {
+                                if zh {
+                                    "输出检查"
+                                } else {
+                                    "Output review"
+                                }
+                            }
+                            "commit_gate" | "commit_gate_and_scan" => {
+                                if zh {
+                                    "提交检查"
+                                } else {
+                                    "Commit review"
+                                }
+                            }
+                            "handoff_scan" => {
+                                if zh {
+                                    "交接检查"
+                                } else {
+                                    "Handoff review"
+                                }
+                            }
+                            _ => {
+                                if zh {
+                                    "执行检查"
+                                } else {
+                                    "Execution review"
+                                }
+                            }
+                        }
+                        .to_owned(),
+                    )
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .text_color(p.graphite_base),
                 ),
         );
     }
@@ -72,15 +194,15 @@ pub fn security_settings_view(
     let mut rules_card = settings_section_card(
         theme,
         if zh {
-            "WorkspaceVault 长期授权规则与模板"
+            "长期授权规则与模板"
         } else {
             "WorkspaceVault Standing Rules & Templates"
         },
         Some(
             if zh {
-                "所有本地能力执行必须通过 PermissionGrant 授权链，可随时一键吊销任意长期放行规则。"
+                "查看已授权的操作范围，随时撤销长期授权。"
             } else {
-                "All local capabilities flow through PermissionGrant; revoke standing grants anytime."
+                "Review and revoke standing grants at any time."
             }
             .to_owned(),
         ),
@@ -112,7 +234,9 @@ pub fn security_settings_view(
                 rule.capability.clone(),
                 Some(format!(
                     "{} · {} · {}",
-                    rule.scope_label, rule.decision, rule.created_at
+                    rule.scope_label,
+                    rule.decision,
+                    crate::local_time::date_time(&rule.created_at)
                 )),
                 secondary_button(
                     theme,
@@ -181,7 +305,7 @@ pub fn security_settings_view(
                 )
                 .child(
                     text(if zh {
-                        "本地执行沙箱基线、Computer Use 默认关闭护栏、急停热键与 WorkspaceVault 长期授权。"
+                        "查看本机隔离状态，管理电脑操控、急停快捷键和长期授权。"
                     } else {
                         "Local OS execution sandbox baseline, Computer Use safety gates, emergency stop, and Vault."
                     })
@@ -189,6 +313,7 @@ pub fn security_settings_view(
                     .text_color(p.graphite_soft),
                 ),
         )
+        .child(callbacks.guide.map_or_else(view,|g|g()))
         // 3-column summary grid
         .child(
             view()
@@ -199,8 +324,8 @@ pub fn security_settings_view(
                 .child(stat_summary_cell(
                     theme,
                     if zh { "本机执行沙箱" } else { "OS Execution Sandbox" },
-                    security.sandbox_backend.clone(),
-                    Some(security.sandbox_platform.clone()),
+                    if zh&&security.sandbox_platform.eq_ignore_ascii_case("macos"){"受限隔离".to_owned()}else{security.sandbox_backend.clone()},
+                    Some(if security.sandbox_platform.eq_ignore_ascii_case("macos"){"macOS".into()}else{security.sandbox_platform.clone()}),
                 ))
                 .child(stat_summary_cell(
                     theme,
@@ -212,7 +337,7 @@ pub fn security_settings_view(
                     } else {
                         "Disabled by default"
                     },
-                    Some(if security.computer_use_enabled {security.active_hotkey.clone().unwrap_or_else(||if zh{"急停快捷键未注册".into()}else{"Shortcut inactive".into()})}else{security.emergency_stop_hotkey.clone()}),
+                    Some(if security.computer_use_enabled && security.active_hotkey.is_none(){if zh{"急停快捷键未注册"}else{"Shortcut inactive"}}else if zh{"可在下方设置急停快捷键"}else{"Configure emergency stop below"}.to_owned()),
                 ))
                 .child(stat_summary_cell(
                     theme,
@@ -225,12 +350,13 @@ pub fn security_settings_view(
                     }),
                 )),
         )
+        .child(dynamic(move||access_rows(theme,zh)))
         // Computer Use card
         .child(
             settings_section_card(
                 theme,
                 if zh {
-                    "Computer Use 桌面操控与急停热键"
+                    "电脑操控与急停快捷键"
                 } else {
                     "Computer Use & Emergency Stop"
                 },
@@ -266,31 +392,27 @@ pub fn security_settings_view(
             .child(settings_row(
                 theme,
                 if zh { "急停热键" } else { "Emergency stop hotkey" },
-                Some(
-                    if zh {
-                        "默认 macOS ⌘⇧. / Windows & Linux Ctrl+Shift+."
-                    } else {
-                        "Default: ⌘⇧. on macOS, Ctrl+Shift+. on Windows/Linux"
-                    }
-                    .to_owned(),
-                ),
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(view().w(px(180.0)).child(recessed_input(
-                        theme,
-                        move || hotkey_sig.get(),
-                        "CmdOrCtrl+Shift+.",
-                        "emergency-stop-hotkey",
-                        move |v| hotkey_sig.set(v.to_owned()),
-                    )))
-                    .child(secondary_button(
-                        theme,
-                        if zh { "应用热键" } else { "Apply" },
-                        None,
-                        move || save_hotkey_cb(hotkey_sig.get_untracked()),
-                    ))
+                Some(if zh{"点击键帽录制新组合，按 Esc 取消。"}else{"Click the keys to record. Press Esc to cancel."}.into()),
+                view().flex_row().items_center().gap(px(8.)).child({
+                    let recording=use_context::<super::session::OtherDraft>().map(|d|d.recording).unwrap_or_else(||signal(false));
+                    view().flex_row().gap(px(4.)).cursor_pointer().focusable(true).label("emergency-stop-hotkey")
+                    .on_press(move||recording.set(!recording.get_untracked()))
+                    .on_key_down(move|ev:&KeyEvent|{
+                        if !recording.get_untracked(){return}
+                        if ev.key=="Escape"{recording.set(false);return}
+                        if let Some(key)=super::personal::format_recorded_shortcut(ev){
+                            recording.set(false);
+                            save_hotkey_cb(key);
+                        }
+                    })
+                    .child(dynamic(move||{
+                        let keys=if recording.get(){vec![if zh{"按下组合键"}else{"Press keys"}.to_owned()]}else{super::personal::key_names(&hotkey_sig.get(),cfg!(target_os="macos"))};
+                        view().flex_row().gap(px(4.)).children(keys.into_iter().map(move|key|
+                         view().h(px(26.)).min_w(px(26.)).px(px(6.)).rounded(px(6.)).border_1().border_color(p.hairline)
+                         .bg(if theme.get().is_dark(){p.control_fill}else{p.paper_raised}).items_center().justify_center()
+                         .child(text(key).text_color(p.graphite_base).text_size(px(FONT_SIZE_BODY)))))
+                    }))
+                })
                     .child(primary_button(
                         theme,
                         if zh { "立即急停" } else { "Emergency Stop" },
@@ -327,7 +449,7 @@ pub fn security_settings_view(
             settings_section_card(
                 theme,
                 if zh {
-                    "本机 OS 执行沙箱基线状态"
+                    "本机执行隔离"
                 } else {
                     "Local OS Execution Sandbox Baseline"
                 },
@@ -335,7 +457,7 @@ pub fn security_settings_view(
             )
             .child(settings_row(
                 theme,
-                format!("{} · {}", security.sandbox_platform, security.sandbox_backend),
+                if zh&&security.sandbox_platform.eq_ignore_ascii_case("macos"){"macOS · 受限隔离".to_owned()}else{format!("{} · {}",security.sandbox_platform,security.sandbox_backend)},
                 None,
                 view()
                     .flex_row()
@@ -343,9 +465,9 @@ pub fn security_settings_view(
                     .gap(px(6.0))
                     .child(status_dot(
                         if security.sandbox_enforced {
-                            StatusTone::Good
+                            StatusTone::Success
                         } else {
-                            StatusTone::Warn
+                            StatusTone::Warning
                         },
                         7.0,
                         None,
@@ -356,7 +478,7 @@ pub fn security_settings_view(
                         if security.sandbox_enforced {
                             if zh { "已生效" } else { "Enforced" }
                         } else if zh {
-                            "受限降级"
+                            "受限隔离"
                         } else {
                             "Degraded"
                         },

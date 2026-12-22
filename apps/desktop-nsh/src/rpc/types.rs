@@ -130,6 +130,8 @@ pub enum BotAvatarModel {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_mode: Option<bool>,
     #[serde(default)]
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +193,7 @@ impl RuntimeBinding {
             instance_id,
             model,
             effort,
+            fast_mode: self.fast_mode,
             acp_product_id,
         }
     }
@@ -249,15 +252,9 @@ pub struct BotListSession {
 impl BotListSession {
     pub fn status_tone(&self) -> StatusTone {
         if self.needs_you > 0 {
-            return StatusTone::Warn;
+            return StatusTone::Warning;
         }
-        match self.status.trim().to_ascii_lowercase().as_str() {
-            "running" | "working" | "active" | "in_progress" | "queued" => StatusTone::Active,
-            "done" | "completed" | "verified" => StatusTone::Good,
-            "blocked" | "needs_you" | "needs_user" | "waiting" => StatusTone::Warn,
-            "failed" | "error" => StatusTone::Danger,
-            _ => StatusTone::Neutral,
-        }
+        StatusTone::from_status(&self.status)
     }
 }
 
@@ -425,11 +422,21 @@ impl BotListItem {
     }
 
     pub fn status_tone(&self) -> StatusTone {
-        if self.state.needs_you > 0 {
-            return StatusTone::Warn;
+        if self.state.running > 0
+            || self
+                .active_sessions
+                .iter()
+                .any(|s| s.status_tone() == StatusTone::Running)
+        {
+            return StatusTone::Running;
         }
-        if self.state.running > 0 {
-            return StatusTone::Active;
+        if self.state.needs_you > 0
+            || self
+                .active_sessions
+                .iter()
+                .any(|s| s.status_tone() == StatusTone::Warning)
+        {
+            return StatusTone::Warning;
         }
         match self
             .state
@@ -440,11 +447,21 @@ impl BotListItem {
             .to_ascii_lowercase()
             .as_str()
         {
-            "error" | "failed" => StatusTone::Danger,
-            "blocked" | "waiting_provider" | "needs_you" => StatusTone::Warn,
-            "thinking" | "working" | "running" => StatusTone::Active,
-            "done_recent" | "done" => StatusTone::Good,
-            _ => StatusTone::Neutral,
+            "blocked" | "error" | "failed" | "unavailable" => StatusTone::Error,
+            "effect_unknown" | "waiting_provider" | "needs_you" | "waiting_user"
+            | "waiting_input" | "needs_user" => StatusTone::Warning,
+            "thinking" | "working" | "running" | "responding" | "streaming" | "in_progress" => {
+                StatusTone::Running
+            }
+            _ if self
+                .active_sessions
+                .iter()
+                .any(|s| s.status_tone() == StatusTone::Error) =>
+            {
+                StatusTone::Error
+            }
+            "done_recent" | "done" => StatusTone::Success,
+            _ => StatusTone::Idle,
         }
     }
 
@@ -637,11 +654,11 @@ pub enum MatterPresentationTone {
 impl From<MatterPresentationTone> for StatusTone {
     fn from(value: MatterPresentationTone) -> Self {
         match value {
-            MatterPresentationTone::Neutral => Self::Neutral,
-            MatterPresentationTone::Active => Self::Active,
-            MatterPresentationTone::Good => Self::Good,
-            MatterPresentationTone::Warn => Self::Warn,
-            MatterPresentationTone::Danger => Self::Danger,
+            MatterPresentationTone::Neutral => Self::Idle,
+            MatterPresentationTone::Active => Self::Running,
+            MatterPresentationTone::Good => Self::Success,
+            MatterPresentationTone::Warn => Self::Warning,
+            MatterPresentationTone::Danger => Self::Error,
         }
     }
 }
@@ -710,8 +727,20 @@ impl MatterProjectionItem {
     pub fn tone(&self) -> StatusTone {
         self.presentation
             .as_ref()
-            .map(|p| StatusTone::from(p.tone))
-            .unwrap_or(StatusTone::Neutral)
+            .map(|p| match p.phase {
+                MatterPresentationPhase::Running | MatterPresentationPhase::Settling => {
+                    StatusTone::Running
+                }
+                MatterPresentationPhase::NeedsUser | MatterPresentationPhase::EffectUnknown => {
+                    StatusTone::Warning
+                }
+                MatterPresentationPhase::Failed => StatusTone::Error,
+                MatterPresentationPhase::Queued | MatterPresentationPhase::Cancelled => {
+                    StatusTone::Idle
+                }
+                MatterPresentationPhase::Done => StatusTone::Success,
+            })
+            .unwrap_or(StatusTone::Idle)
     }
 
     pub fn formatted_duration(&self) -> String {
@@ -763,6 +792,10 @@ pub struct ReadProjectionRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectionSnapshot {
+    #[serde(default)]
+    pub attempts: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub actions: Vec<serde_json::Value>,
     #[serde(default)]
     pub schema_version: u32,
     #[serde(default)]

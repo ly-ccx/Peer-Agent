@@ -17,13 +17,11 @@ use crate::{
         set_preferred_editor_id,
     },
     ui::{
-        airspace::{OVERLAY_OPEN_TARGET_MENU, OverlayAirspaceCoordinator},
-        controls::popover_card,
+        airspace::OverlayAirspaceCoordinator,
         i18n::{Locale, UiStrings},
         icons::{PeerIconName, peer_icon},
-        theme::{
-            FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_CHIP, RADIUS_CONTROL, RADIUS_ROW,
-        },
+        native_menu::{self, Anchor, Item},
+        theme::{FONT_SIZE_MICRO, FrostTheme, RADIUS_CHIP, RADIUS_CONTROL},
     },
 };
 
@@ -46,7 +44,7 @@ pub fn open_target_split_button(
     airspace: OverlayAirspaceCoordinator,
     on_action: Option<Rc<dyn Fn(OpenTargetSelection)>>,
 ) -> View {
-    let menu_open = signal(false);
+    let button = nsh_core::element::element_ref();
     let editors_list = {
         let detected = detect_installed_editors();
         if detected.is_empty() {
@@ -63,10 +61,6 @@ pub fn open_target_split_button(
             .map(|e| e.name.clone())
             .unwrap_or_else(|| strings.wb_open_in_editor.to_owned()),
     );
-
-    effect(move || {
-        airspace.set_open(OVERLAY_OPEN_TARGET_MENU, menu_open.get());
-    });
 
     let p = theme.get().palette();
     let hover_bg = p.control_hover;
@@ -120,182 +114,82 @@ pub fn open_target_split_button(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .on_press(move || menu_open.update(|v| *v = !*v))
-        .label(strings.matter_more_actions)
-        .child(peer_icon(PeerIconName::ChevronDown, 12.0, p.graphite_soft));
-
-    let editors_for_menu = editors_list;
-    let path_for_menu = target_path;
-    let cb_for_menu = on_action;
-
-    let dropdown = when(
-        move || menu_open.get(),
-        move || {
-            let pal = theme.get().palette();
-            let item_hover = pal.menu_item_hover;
-            let cur_pref = preferred_id.get();
-            let mut card = popover_card(theme)
-                .w(px(220.0))
-                .p(px(5.0))
-                .flex_col()
-                .gap(px(2.0));
-
-            for ed in &editors_for_menu {
-                let is_sel = cur_pref.as_deref() == Some(ed.id.as_str());
-                let ed_id = ed.id.clone();
-                let ed_name = ed.name.clone();
-                let p_open = path_for_menu.clone();
-                let cb = cb_for_menu.clone();
-                card = card.child(
-                    view()
-                        .w_full()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(RADIUS_ROW))
-                        .hover(move |s| s.bg(item_hover))
-                        .cursor_pointer()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .on_press(move || {
-                            preferred_id.set(Some(ed_id.clone()));
-                            preferred_name.set(ed_name.clone());
-                            set_preferred_editor_id(&ed_id);
-                            menu_open.set(false);
-                            if let Some(ref f) = cb {
-                                f(OpenTargetSelection::OpenInEditor {
-                                    editor_id: ed_id.clone(),
-                                    path: p_open.clone(),
-                                });
-                            } else {
-                                let _ = launch_in_editor(Some(&ed_id), &p_open);
-                            }
-                        })
-                        .label(ed.name.clone())
-                        .child(
-                            text(ed.name.clone())
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(pal.graphite_base),
-                        )
-                        .when(is_sel, |r| {
-                            r.child(peer_icon(PeerIconName::Check, 12.0, pal.graphite_base))
-                        }),
-                );
+        .element_ref(&button)
+        .on_press(move || {
+            let mut entries = Vec::new();
+            let pref = preferred_id.get_untracked();
+            for ed in &editors_list {
+                let id = ed.id.clone();
+                let name = ed.name.clone();
+                let path = target_path.clone();
+                let cb = on_action.clone();
+                let mut item = Item::new(&ed.name, move || {
+                    preferred_id.set(Some(id.clone()));
+                    preferred_name.set(name.clone());
+                    set_preferred_editor_id(&id);
+                    if let Some(f) = &cb {
+                        f(OpenTargetSelection::OpenInEditor {
+                            editor_id: id.clone(),
+                            path: path.clone(),
+                        });
+                    } else {
+                        let _ = launch_in_editor(Some(&id), &path);
+                    }
+                });
+                item.checked = pref.as_ref() == Some(&ed.id);
+                entries.push(Some(item));
             }
-
-            // Open containing folder in preferred editor
-            if let Some(ref pref_id) = cur_pref {
-                let pid = pref_id.clone();
-                let parent_path =
-                    resolve_parent_dir(&path_for_menu, is_dir, EditorPlatform::current());
-                let cb = cb_for_menu.clone();
-                card = card.child(
-                    view()
-                        .w_full()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(RADIUS_ROW))
-                        .hover(move |s| s.bg(item_hover))
-                        .cursor_pointer()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .on_press(move || {
-                            menu_open.set(false);
-                            if let Some(ref f) = cb {
-                                f(OpenTargetSelection::OpenParentInEditor {
-                                    editor_id: pid.clone(),
-                                    path: parent_path.clone(),
-                                });
-                            } else {
-                                let _ = launch_in_editor(Some(&pid), &parent_path);
-                            }
-                        })
-                        .label(strings.wb_open_parent_in_editor)
-                        .child(peer_icon(PeerIconName::FolderOpen, 13.0, pal.graphite_soft))
-                        .child(
-                            text(strings.wb_open_parent_in_editor)
-                                .text_size(px(FONT_SIZE_META))
-                                .truncate()
-                                .text_color(pal.graphite_base),
-                        ),
-                );
+            if !entries.is_empty() {
+                entries.push(None);
             }
-
-            // Reveal in Finder / Explorer / File Manager
-            let reveal_label = EditorPlatform::current().reveal_label(locale.is_zh());
-            let p_rev = path_for_menu.clone();
-            let cb_rev = cb_for_menu.clone();
-            card = card.child(
-                view()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(RADIUS_ROW))
-                    .hover(move |s| s.bg(item_hover))
-                    .cursor_pointer()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .on_press(move || {
-                        menu_open.set(false);
-                        if let Some(ref f) = cb_rev {
-                            f(OpenTargetSelection::Reveal {
-                                path: p_rev.clone(),
+            if let Some(id) = pref {
+                let path = resolve_parent_dir(&target_path, is_dir, EditorPlatform::current());
+                let cb = on_action.clone();
+                entries.push(Some(Item::new(
+                    strings.wb_open_parent_in_editor,
+                    move || {
+                        if let Some(f) = &cb {
+                            f(OpenTargetSelection::OpenParentInEditor {
+                                editor_id: id.clone(),
+                                path: path.clone(),
                             });
                         } else {
-                            let _ = reveal_in_file_manager(&p_rev);
+                            let _ = launch_in_editor(Some(&id), &path);
                         }
-                    })
-                    .label(reveal_label)
-                    .child(peer_icon(PeerIconName::Folder, 13.0, pal.graphite_soft))
-                    .child(
-                        text(reveal_label)
-                            .text_size(px(FONT_SIZE_META))
-                            .text_color(pal.graphite_base),
-                    ),
+                    },
+                )));
+            }
+            let path = target_path.clone();
+            let cb = on_action.clone();
+            entries.push(Some(Item::new(
+                EditorPlatform::current().reveal_label(locale.is_zh()),
+                move || {
+                    if let Some(f) = &cb {
+                        f(OpenTargetSelection::Reveal { path: path.clone() });
+                    } else {
+                        let _ = reveal_in_file_manager(&path);
+                    }
+                },
+            )));
+            let path = target_path.clone();
+            let cb = on_action.clone();
+            entries.push(Some(Item::new(strings.wb_copy_full_path, move || {
+                if let Some(f) = &cb {
+                    f(OpenTargetSelection::CopyPath { path: path.clone() });
+                } else {
+                    drop(set_clipboard_text(path.clone()));
+                }
+            })));
+            native_menu::show(
+                airspace,
+                "open-target".into(),
+                Anchor::Button(button),
+                entries,
+                || {},
             );
-
-            // Copy full path
-            let p_copy = path_for_menu.clone();
-            let cb_copy = cb_for_menu.clone();
-            card = card.child(
-                view()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(RADIUS_ROW))
-                    .hover(move |s| s.bg(item_hover))
-                    .cursor_pointer()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .on_press(move || {
-                        menu_open.set(false);
-                        drop(set_clipboard_text(p_copy.clone()));
-                        if let Some(ref f) = cb_copy {
-                            f(OpenTargetSelection::CopyPath {
-                                path: p_copy.clone(),
-                            });
-                        }
-                    })
-                    .label(strings.wb_copy_full_path)
-                    .child(peer_icon(PeerIconName::Copy, 13.0, pal.graphite_soft))
-                    .child(
-                        text(strings.wb_copy_full_path)
-                            .text_size(px(FONT_SIZE_META))
-                            .text_color(pal.graphite_base),
-                    ),
-            );
-
-            view()
-                .absolute()
-                .top(px(32.0))
-                .right(px(0.0))
-                .child(card)
-                .into_element()
-        },
-    );
+        })
+        .label(strings.matter_more_actions)
+        .child(peer_icon(PeerIconName::ChevronDown, 12., p.graphite_soft));
 
     view()
         .relative()
@@ -305,7 +199,6 @@ pub fn open_target_split_button(
         .rounded(px(RADIUS_CHIP))
         .child(primary_half)
         .child(chevron_half)
-        .child(dropdown)
 }
 
 /// Helper to return editor options for unit tests without touching the filesystem.

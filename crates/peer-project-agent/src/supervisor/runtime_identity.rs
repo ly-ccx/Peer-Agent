@@ -34,6 +34,15 @@ impl WorkerSelection {
         read_only: bool,
         worktree: bool,
     ) -> Result<Self, ProjectError> {
+        let permissions = if read_only {
+            peer_runtime::harness::RuntimePermissionTranslator::ReadOnly
+        } else {
+            let (level, _) = crate::verifier::delegated_access(home, workspace)?.snapshot()?;
+            if level == peer_protocol::LocalAccessLevel::RestrictedLocal {
+                return Err(ProjectError::code("write_not_authorized"));
+            }
+            level.into()
+        };
         let bot_default = profile.and_then(|profile| profile.runtime_binding.as_ref());
         let routed = if requested.is_none() && bot_default.is_none() {
             resolve_worker_role_target(
@@ -79,14 +88,6 @@ impl WorkerSelection {
             }
         };
         if binding.kind != RuntimeKind::Peer {
-            let (level, _) =
-                peer_runtime::conversation_host::ConversationAccess::for_bot(home, workspace)
-                    .and_then(|access| access.snapshot())?;
-            let permissions = if read_only {
-                peer_runtime::harness::RuntimePermissionTranslator::ReadOnly
-            } else {
-                level.into()
-            };
             let probe_instance = instance.clone();
             let probe_binding = binding.clone();
             let checked = std::thread::Builder::new()

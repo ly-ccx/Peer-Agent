@@ -62,7 +62,7 @@ pub struct GroupThreadCallbacks {
     pub on_stop_turn: Rc<dyn Fn(String)>,
     pub on_load_older: Rc<dyn Fn(Option<String>)>,
     pub on_open_link: Rc<dyn Fn(String)>,
-    pub on_expand_canvas: Rc<dyn Fn()>,
+    pub on_expand_canvas: crate::ui::canvas::ExpandCanvas,
 }
 
 /// Renders the overlapping stacked member cat avatar cluster for the group chat header.
@@ -136,7 +136,14 @@ pub fn group_thread_view(
         .filter_map(|id| bot_map.get(id).cloned())
         .collect();
 
-    let events_sig = signal(thread.events.clone());
+    let events_sig = signal(
+        thread
+            .events
+            .iter()
+            .filter(|ev| !ev.text.trim().is_empty() || ev.streaming)
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
     let has_older_sig = signal(thread.has_older);
     let initial_draft = if initial_mention_open {
         "@".to_owned()
@@ -174,13 +181,12 @@ pub fn group_thread_view(
 
     let p = theme.get().palette();
     let dark = theme.get().is_dark();
-    let ring = p.focus_ring;
     let coordinator_id = group.meta.coordinator_bot_id.clone();
     let custom_avatars_list = custom_avatars.clone();
     let custom_avatars_picker = custom_avatars.clone();
     let bot_map_list = bot_map.clone();
     let on_open_link = Rc::clone(&callbacks.on_open_link);
-    let on_expand_canvas = Rc::clone(&callbacks.on_expand_canvas);
+    let on_expand_canvas = callbacks.on_expand_canvas.clone();
     let next_before = thread.next_before_cursor.clone();
     let on_load_older = Rc::clone(&callbacks.on_load_older);
 
@@ -201,7 +207,7 @@ pub fn group_thread_view(
                 &custom_avatars_list,
                 airspace,
                 Rc::clone(&on_open_link),
-                Rc::clone(&on_expand_canvas),
+                on_expand_canvas.clone(),
             )
             .into_element()
         },
@@ -328,18 +334,20 @@ pub fn group_thread_view(
 
     let group_composer = view()
         .w_full()
-        .px(px(12.0))
+        .pl(px(12.0))
+        .pr(px(10.0))
         .py(px(10.0))
         .rounded(px(RADIUS_PANEL))
         .bg(p.control_composer)
         .border_1()
         .border_color(p.hairline)
+        .focus_within(move |s| s.border_color(p.hairline_strong))
         .flex_col()
         .gap(px(8.0))
         .child(
             input()
                 .w_full()
-                .min_h(px(40.0))
+                .min_h(px(36.0))
                 .max_h(px(130.0))
                 .multiline(true)
                 .submit_behavior(SubmitBehavior::Submit)
@@ -348,11 +356,7 @@ pub fn group_thread_view(
                 .placeholder(strings.group_composer_placeholder)
                 .placeholder_color(p.graphite_mute)
                 .caret_color(p.graphite_base)
-                .focus_visible(move |s| {
-                    s.outline(px(2.0))
-                        .outline_offset(px(1.0))
-                        .outline_color(ring)
-                })
+                .focus_visible(|s| s.outline(px(0.)))
                 .value(move || draft.get())
                 .on_composition_change(move |comp: &Composition| {
                     ime_guard.update(|g| g.on_composition_change(comp, now_ms()));
@@ -488,8 +492,16 @@ pub fn group_thread_view(
                 .flex_col()
                 .gap(px(6.0))
                 .when_some(streaming_bar, |col, bar| col.child(bar))
-                .child(mention_popover)
-                .child(group_composer),
+                .child(
+                    view().w_full().relative().child(group_composer).child(
+                        view()
+                            .absolute()
+                            .bottom(nsh_core::geometry::relative(1.))
+                            .left(px(0.))
+                            .right(px(0.))
+                            .child(mention_popover),
+                    ),
+                ),
         );
 
     view()
@@ -511,7 +523,7 @@ fn group_event_row(
     custom_avatars: &HashMap<String, String>,
     airspace: OverlayAirspaceCoordinator,
     on_open_link: Rc<dyn Fn(String)>,
-    on_expand_canvas: Rc<dyn Fn()>,
+    on_expand_canvas: crate::ui::canvas::ExpandCanvas,
 ) -> View {
     let p = theme.get().palette();
     let dark = theme.get().is_dark();
@@ -569,7 +581,7 @@ fn group_event_row(
                         )
                         .when(!ev.at.is_empty(), |v| {
                             v.child(
-                                text(ev.at.clone())
+                                text(crate::local_time::date_time(&ev.at))
                                     .text_size(px(FONT_SIZE_MICRO))
                                     .text_color(p.graphite_mute),
                             )
@@ -582,7 +594,6 @@ fn group_event_row(
             let bot_opt = ev.author_bot_id.as_deref().and_then(|id| bot_map.get(id));
             let sender_name = bot_opt
                 .map(|b| b.display_name().to_owned())
-                .or_else(|| ev.author_bot_id.clone())
                 .unwrap_or_else(|| "Peer".to_owned());
             let is_coord = ev
                 .author_bot_id
@@ -666,7 +677,7 @@ fn group_event_row(
                                 })
                                 .when(!ev.at.is_empty(), |v| {
                                     v.child(
-                                        text(ev.at.clone())
+                                        text(crate::local_time::date_time(&ev.at))
                                             .text_size(px(FONT_SIZE_MICRO))
                                             .text_color(p.graphite_mute),
                                     )

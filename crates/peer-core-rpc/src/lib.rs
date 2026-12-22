@@ -8,6 +8,7 @@
 mod bot_bus_rpc;
 mod browser_control;
 pub mod classic;
+pub use peer_store::usage_queries::canonical_runtime;
 mod classic_conversations;
 mod classic_goal;
 mod classic_llm;
@@ -41,6 +42,7 @@ mod project_bot_read;
 mod project_host;
 mod project_io;
 mod project_matter;
+mod project_worktree;
 pub mod protocol;
 mod remote_access_rpc;
 mod resource_edit_rpc;

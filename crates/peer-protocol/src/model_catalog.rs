@@ -3,6 +3,7 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCatalogEntry {
+    pub supports_fast_mode: bool,
     pub provider_id: String,
     pub model_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]

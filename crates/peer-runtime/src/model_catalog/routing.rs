@@ -164,13 +164,6 @@ fn native_candidate(
             .reasoning_effort
             .as_ref()
             .is_some_and(|effort| !entry.supported_reasoning_efforts.contains(effort))
-        || (target.fast_mode == Some(true)
-            && !row.is_some_and(|row| {
-                matches!(
-                    text(row, "authMethod"),
-                    Some("oauth_chatgpt" | "oauth_grok")
-                )
-            }))
     {
         return None;
     }
@@ -183,7 +176,8 @@ fn native_candidate(
         entry,
         row,
         &effort,
-        target.fast_mode.unwrap_or(false),
+        target.fast_mode == Some(true)
+            && row.is_some_and(crate::model_config::supports_fast_channel),
     ))
 }
 
@@ -218,7 +212,6 @@ fn external_candidate(
     policy: Option<&Value>,
     target: &RoutingTargetBinding,
     vision: bool,
-    writable_worker: bool,
 ) -> Option<RoutedRoleTarget> {
     let store = RuntimeInstanceStore::new(home);
     let snapshot = store.list().ok()?;
@@ -237,16 +230,14 @@ fn external_candidate(
         .iter()
         .find(|row| row.settings.instance_id == id)
         .cloned()?;
-    if !instance.settings.enabled || target.fast_mode == Some(true) {
+    if !instance.settings.enabled {
         return None;
     }
     let frozen = FrozenRuntimeInstance {
         revision: snapshot.revision,
         instance,
     };
-    if frozen.kind() == RuntimeKind::Peer
-        || (writable_worker && frozen.kind() == RuntimeKind::Codex)
-    {
+    if frozen.kind() == RuntimeKind::Peer {
         return None;
     }
     let manifest = frozen.manifest();
@@ -272,7 +263,7 @@ fn external_candidate(
     ) {
         return None;
     }
-    let binding = RuntimeBinding {
+    let mut binding = RuntimeBinding {
         kind: frozen.kind(),
         instance_id: Some(id.to_owned()),
         acp_product_id: (manifest.transport == RuntimeTransport::AcpStdio)
@@ -311,6 +302,9 @@ fn external_candidate(
     {
         return None;
     }
+    binding.fast_mode = target
+        .fast_mode
+        .map(|fast| fast && descriptor.is_some_and(|m| m.supports_fast_mode));
     Some(RoutedRoleTarget::External {
         binding,
         family: family.to_owned(),
@@ -324,7 +318,6 @@ fn resolve(
     policy: Option<&Value>,
     external: bool,
     worker: Option<&Value>,
-    writable_worker: bool,
 ) -> Result<Option<RoutedRoleTarget>, ExecSelectionError> {
     let Some(route) = configured_route(home, role, policy) else {
         return Ok(None);
@@ -343,7 +336,7 @@ fn resolve(
         let candidate = if target.runtime_id() == PEER_ROUTING_RUNTIME {
             native_candidate(home, role, policy, target, route.vision).map(RoutedRoleTarget::Peer)
         } else if external && !background(role) {
-            external_candidate(home, role, policy, target, route.vision, writable_worker)
+            external_candidate(home, role, policy, target, route.vision)
         } else {
             None
         };
@@ -405,7 +398,7 @@ pub fn resolve_role_target(
     policy: Option<&Value>,
     worker: Option<&Value>,
 ) -> Result<Option<RoutedRoleTarget>, ExecSelectionError> {
-    resolve(home, role, policy, true, worker, false)
+    resolve(home, role, policy, true, worker)
 }
 
 /// The routed worker must fit the existing isolation and permission envelope.
@@ -413,10 +406,10 @@ pub fn resolve_worker_role_target(
     home: &Path,
     role: &str,
     policy: Option<&Value>,
-    read_only: bool,
+    _read_only: bool,
     _worktree: bool,
 ) -> Result<Option<RoutedRoleTarget>, ExecSelectionError> {
-    resolve(home, role, policy, true, None, !read_only)
+    resolve(home, role, policy, true, None)
 }
 
 pub(super) fn resolve_native_role_target(
@@ -424,7 +417,7 @@ pub(super) fn resolve_native_role_target(
     role: &str,
     policy: Option<&Value>,
 ) -> Result<Option<ExecSelection>, ExecSelectionError> {
-    match resolve(home, role, policy, false, None, false)? {
+    match resolve(home, role, policy, false, None)? {
         Some(RoutedRoleTarget::Peer(model)) => Ok(Some(model)),
         _ => Ok(None),
     }

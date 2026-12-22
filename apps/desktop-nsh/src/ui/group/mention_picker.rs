@@ -14,8 +14,8 @@ use crate::{
     rpc::{BotListItem, GroupMentionSpan},
     ui::{
         cat_avatar::{AvatarCornerMarker, bot_avatar_view},
-        controls::popover_card,
         i18n::UiStrings,
+        surface_effects::{Panel, popover},
         theme::{FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_ROW},
     },
 };
@@ -156,7 +156,7 @@ pub fn mention_picker_popover(
     let p = theme.get().palette();
     let dark = theme.get().is_dark();
 
-    let mut panel = popover_card(theme)
+    let mut panel = view()
         .w(px(300.0))
         .p(px(6.0))
         .flex_col()
@@ -178,7 +178,7 @@ pub fn mention_picker_popover(
                     .text_color(p.graphite_soft),
             ),
         );
-        return panel;
+        return popover(theme, Panel::Composer).child(panel);
     }
 
     let hover_bg = p.paper_hover;
@@ -277,7 +277,10 @@ pub fn mention_picker_popover(
         panel = panel.child(row);
     }
 
-    panel
+    popover(theme, Panel::Composer)
+        .w(px(300.))
+        .max_h(px(260.))
+        .child(nsh_core::element::scroll().max_h(px(260.)).child(panel))
 }
 
 #[cfg(test)]

@@ -1377,10 +1377,14 @@ impl MatterService {
             ]),
             |tx| {
                 let mut doc = checked(tx, id, versions)?;
+                if doc["status"] == "cancelled" || doc["cancelSettling"] == true {
+                    return Ok(cancel_ack(&doc));
+                }
                 require_active(&doc)?;
                 tx.cancel_pending_notices(id)?;
                 tx.cancel_blocked_preparations(id)?;
-                let settling = tx.has_unsettled_execution(id)?;
+                let settling = tx.has_unsettled_execution(id)? || tx.has_unreconciled_fence(id)?;
+                finalize_cancel(&mut doc)?;
                 decision_gate::clear_marker(&mut doc);
                 doc["cancelReason"] = json!(reason);
                 doc["cancelSettling"] = json!(settling);
@@ -1395,15 +1399,20 @@ impl MatterService {
                     tx.request_stop(id, &activity.activity_id)?;
                     activity
                 } else {
-                    finalize_cancel(&mut doc)?;
                     op.record(tx, &doc, "cancelled", reason, json!({}))?
                 };
                 bump(&mut doc, true);
                 tx.replace(id, versions, &doc)?;
-                Ok(receipt(&doc, &activity))
+                let mut result = receipt(&doc, &activity);
+                result["cancelSettling"] = json!(settling);
+                Ok(result)
             },
         )
     }
+}
+
+fn cancel_ack(doc: &Value) -> Value {
+    json!({"ok":true,"version":VERSION,"workspaceId":doc["workspaceId"],"matterId":doc["matterId"],"number":doc["number"],"revision":doc["revision"],"briefRevision":doc["briefRevision"],"status":"cancelled","cancelSettling":doc["cancelSettling"]})
 }
 
 fn finalize_cancel(doc: &mut Value) -> Result<()> {

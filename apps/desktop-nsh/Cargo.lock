@@ -3669,9 +3669,11 @@ dependencies = [
 name = "peer-desktop-nsh"
 version = "0.2.0-rc.1"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "crossbeam-channel",
  "getrandom 0.3.4",
+ "iana-time-zone",
  "nsh-base",
  "nsh-core",
  "nsh-engine",
@@ -3688,6 +3690,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",

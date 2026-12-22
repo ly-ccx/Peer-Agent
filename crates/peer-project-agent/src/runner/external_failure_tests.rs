@@ -37,6 +37,7 @@ fn persisted_acp_failure_without_a_reply_is_replayed_idempotently() {
             .unwrap();
         let turn = &prepared.turn_id;
         let identity = RuntimeFrozenIdentity {
+            fast_mode: None,
             run_runtime_kind: RuntimeKind::Acp,
             runtime_instance_id: "fixture-engine".into(),
             manifest_id: None,
@@ -108,7 +109,7 @@ fn persisted_acp_failure_without_a_reply_is_replayed_idempotently() {
                     .unwrap();
                 assert_eq!(out.tool_calls, 0);
                 assert!(matches!(out.end, TurnEndKind::Failed { .. }));
-                ExternalExit::Unconfirmed
+                ExternalExit::Unconfirmed(None)
             }
         };
         ctx.end_external(end).unwrap();
@@ -184,4 +185,149 @@ fn persisted_acp_failure_without_a_reply_is_replayed_idempotently() {
             assert_eq!(ctx.saved_fixture(), saved)
         }
     }
+}
+
+#[cfg(unix)]
+pub(super) fn assert_external_end(home: &std::path::Path, input: &str, stage: &str, cause: &str) {
+    use crate::vnext::projection::{Main, read};
+    let db = rusqlite::Connection::open_with_flags(
+        home.join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (workspace,bot,logical,state,count):(String,String,String,String,i64)=db.query_row("SELECT workspace_id,bot_id,logical_conversation_id,state,count(*) FROM turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE input_id=?",[input],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+    assert_eq!(count, 1);
+    if cause.is_empty() {
+        assert_eq!(state, "answered");
+        return;
+    }
+    assert_eq!(state, "effect_unknown");
+    assert!(db.prepare("SELECT 1 FROM turn_attempts WHERE input_id=? AND failure_stage=? AND failure_cause_code=? AND user_safe_message IS NOT NULL AND diagnostic_json IS NOT NULL AND retryable=0").unwrap().exists([input,stage,cause]).unwrap(),"{:?}",db.query_row("SELECT diagnostic_json FROM turn_attempts WHERE input_id=?",[input],|r|r.get::<_,String>(0)));
+    let k = peer_store::matter::v10::MatterKernelV10::open_live(home).unwrap();
+    let q = peer_protocol::projection::ReadProjectionV1Request {
+        workspace_id: workspace.clone(),
+        bot_id: bot.clone(),
+        logical_conversation_id: logical.clone(),
+        limit: 32,
+        after_seq: None,
+        cursor: None,
+        locale: "zh".into(),
+    };
+    let p = read(
+        &k,
+        Main {
+            workspace: &workspace,
+            bot: &bot,
+            logical: &logical,
+        },
+        &q,
+        vec![],
+    )
+    .unwrap();
+    let a = p
+        .attempts
+        .into_iter()
+        .find(|a| a.input_id == input)
+        .unwrap();
+    let f = serde_json::json!(a.failure);
+    assert_eq!(f["causeCode"], cause);
+    assert_eq!(f["failureStage"], stage);
+    assert!(f["lastObservationAgeMs"].is_u64(), "{f}");
+    assert!(f["stopConfirmed"].is_boolean(), "{f}");
+    assert!(!a.retryable && !f.to_string().contains("SECRET"));
+}
+
+#[cfg(unix)]
+pub(super) async fn with_reclaimer<T>(
+    host: &NativeProjectHost,
+    w: &str,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    if !host.short_input_lease {
+        return future.await;
+    }
+    use peer_store::matter::v10::{Fence, Operation};
+    let mut k = MatterKernelV10::open_live(host.data_home()).unwrap();
+    let generation = k.workspace_writer_state(w).unwrap().unwrap().generation;
+    let mut checks = 0;
+    let mut first = None;
+    let mut last = 0;
+    let db = rusqlite::Connection::open_with_flags(
+        host.data_home().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            done=&mut future=>{
+                assert!(checks>=20 && last-first.unwrap()>6000,"{checks} reclaim passes, {first:?} -> {last}");
+                eprintln!("cross-TTL checks={checks} extension={}ms",last-first.unwrap());
+                return done
+            }
+            _=tokio::time::sleep(std::time::Duration::from_millis(120))=>{
+                let fence=Fence{workspace:w,owner:host.host_id(),generation,now:chrono::Utc::now().timestamp_millis()};
+                let n=k.reclaim_expired_leases_batch(Operation{fence,key:&uuid::Uuid::new_v4().to_string()},32).unwrap();
+                assert_eq!(n.inputs,0);
+                if let Some(t)=db.query_row("SELECT max(lease_until) FROM turn_attempts WHERE state='running'",[],|r|r.get::<_,Option<i64>>(0)).unwrap(){
+                    assert!(t-fence.now<=2300);
+                    first.get_or_insert(t);
+                    last=t; checks+=1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_cross_ttl_zero_steps() {
+    use peer_protocol::{
+        runtime_harness::RuntimeBinding, runtime_manifest::RuntimeInstanceUpsertInput,
+    };
+    use peer_runtime::manifest::{ManifestCatalog, RuntimeInstanceStore, preset};
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let bin = home.path().join("codex-fixture");
+    let source=include_str!("../../../peer-core-rpc/tests/fixtures/codex-direct.py").replace("if prompt.startswith(\"interrupt-test-\"):","if True:\n            import time\n            time.sleep(8)\n            text_reply('done')\n            continue\n        if prompt.startswith(\"interrupt-test-\"):");
+    std::fs::write(&bin, source).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = RuntimeInstanceStore::new(home.path());
+    let mut settings = preset(ManifestCatalog::get("codex").unwrap()).settings;
+    settings.binary_path = Some(bin.to_string_lossy().into_owned());
+    let binding = RuntimeBinding {
+        kind: RuntimeKind::Codex,
+        instance_id: Some(settings.instance_id.clone()),
+        model: Some("gpt-5.5".into()),
+        ..Default::default()
+    };
+    store
+        .upsert(RuntimeInstanceUpsertInput {
+            expected_revision: Some(store.list().unwrap().revision),
+            instance: settings,
+        })
+        .unwrap();
+    let mut host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    host.short_input_lease = true;
+    let (entry, _) = host.bind_workspace(ws.path(), Some("Codex")).unwrap();
+    let w = &entry.workspace_id;
+    host.ensure_lease(w).unwrap();
+    host.set_direct_thread_runtime(w, None, &binding).unwrap();
+    host.submit_user_input(w, "codex-quiet", "Inspect project", None)
+        .unwrap();
+    with_reclaimer(
+        &host,
+        w,
+        host.tick_foreground_after_delivery(
+            w,
+            (None, None),
+            Value::Null,
+            &Default::default(),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_external_end(home.path(), "codex-quiet", "codex_turn", "");
 }

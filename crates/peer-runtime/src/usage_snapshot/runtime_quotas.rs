@@ -14,18 +14,18 @@ use zeroize::Zeroizing;
 
 static CACHE: LazyLock<Cache<(), Vec<Value>>> = LazyLock::new(Cache::new);
 
-pub(super) async fn collect(force: bool, cancel: &CancellationToken) -> Vec<Value> {
+pub(super) async fn collect(force: bool, cancel: &CancellationToken) -> (Vec<Value>, bool) {
     let cancel = cancel.clone();
-    let Ok((cards, _)) = CACHE
+    let Ok((cards, refreshing)) = CACHE
         .read((), force, true, None, move |previous| async move {
             let cards = retain_stale(previous.as_deref(), gather(&cancel).await);
             (cards, Duration::from_secs(45))
         })
         .await
     else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    (*cards).clone()
+    ((*cards).clone(), refreshing)
 }
 
 async fn gather(cancel: &CancellationToken) -> Vec<Value> {

@@ -64,7 +64,9 @@ pub fn tool_schema(name: &str) -> Value {
         "worker_list" => "matter_id cursor limit",
         "worker_show" => "!run_id",
         "worker_read" => "!run_id after_seq limit",
-        "worker_start" => "!matter_id !revision !spec_ref runtime_spec !operation_id",
+        "worker_start" => {
+            "!matter_id !revision !spec_ref runtime_spec access_mode workspace_binding delivery_contract !operation_id"
+        }
         "worker_stop" | "worker_abandon" => "!run_id !expected_version !reason !operation_id",
         "worktree_list" | "worktree_ps" => "cursor limit",
         "worktree_show" | "worktree_ports" => "!worktree_id",
@@ -88,6 +90,13 @@ pub fn tool_schema(name: &str) -> Value {
             required.push(k);
         }
         properties[k] = match k {
+            "access_mode" => json!({"type":"string","enum":["read_only","workspace_write"]}),
+            "workspace_binding" => {
+                json!({"type":"string","enum":["in_place","git_worktree","auto"]})
+            }
+            "delivery_contract" => {
+                json!({"type":"string","enum":["research_report","conditional_fix","code_patch"]})
+            }
             "action" => json!({"type":"string","enum":HANDOFF_ACTIONS}),
             "remote" => json!({"type":"string","enum":["origin"]}),
             "resource" => json!({"type":"string","enum":HOST_RESOURCES}),

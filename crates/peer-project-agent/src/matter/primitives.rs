@@ -2829,6 +2829,75 @@ impl MatterService {
             }
             if doc["status"] != "delivered"
                 && doc["lifecycleState"] != "done"
+                && self.store.read(scope, |r| {
+                    let tx = r.ok_or(MatterStoreError::NotFound)?;
+                    Ok::<_, MatterStoreError>(
+                        tx.has_unreconciled_fence(&id)?
+                            || tx.runs(&id, 0, 100, true)?.iter().any(|r| {
+                                matches!(
+                                    r["state"].as_str(),
+                                    Some("running" | "waiting" | "unknown" | "stopping")
+                                )
+                            }),
+                    )
+                })?
+            {
+                let op = Operation {
+                    scope,
+                    id: operation,
+                    actor: Actor::Host,
+                    memory_refs: &[],
+                };
+                let commit = self.store.mutate(
+                    scope,
+                    operation,
+                    &fingerprint,
+                    |tx| -> Result<_> {
+                        let mut doc = tx.get(&id)?;
+                        let versions = current_versions(&doc);
+                        if versions.revision != expected {
+                            return Err(MatterStoreError::RevisionConflict {
+                                revision: versions.revision,
+                                brief_revision: versions.brief_revision.unwrap_or_default(),
+                            }
+                            .into());
+                        }
+                        if doc["cancelSettling"] != true {
+                            tx.cancel_pending_notices(&id)?;
+                            tx.cancel_blocked_preparations(&id)?;
+                            doc["cancelledRunId"] = doc["activeRunId"].clone();
+                            doc["cancelReason"] = json!(summary);
+                            decision_gate::clear_marker(&mut doc);
+                            finalize_cancel(&mut doc)?;
+                            doc["cancelSettling"] = json!(true);
+                            let activity = op.record(
+                                tx,
+                                &doc,
+                                "status_changed",
+                                summary,
+                                json!({"cancelSettling":true}),
+                            )?;
+                            tx.request_stop(&id, &activity.activity_id)?;
+                            bump(&mut doc, true);
+                            tx.replace(&id, versions, &doc)?;
+                        }
+                        let mut response = cancel_ack(&doc);
+                        response["scope"] = json!("matter");
+                        response["lifecycleState"] = json!("cancelled");
+                        response["fenced"] = json!(tx.has_unreconciled_fence(&id)?);
+                        if cleanup {
+                            response["worktreeCleanup"] =
+                                json!({"cleaned":false,"reason":"worktree_cleanup_not_admitted"});
+                            response["worktree"] = response["worktreeCleanup"].clone();
+                        }
+                        Ok(response)
+                    },
+                )?;
+                let _ = self.reconcile_controls(supervisor, scope);
+                return Ok(commit.receipt);
+            }
+            if doc["status"] != "delivered"
+                && doc["lifecycleState"] != "done"
                 && let Some(run_id) = self.active_run_id(scope, &id)?
                 && self.stop_active_run_if_live(
                     supervisor,
@@ -3671,6 +3740,14 @@ impl MatterService {
         event: peer_store::matter::worktree_fences::Stop<'_>,
     ) -> Result<peer_store::matter::worktree_fences::Fence> {
         self.store.write(scope, |tx| -> Result<_> {
+            if let peer_store::matter::worktree_fences::Stop::Reaped(proof)
+            | peer_store::matter::worktree_fences::Stop::Reconciled(proof) = &event
+                && let Some(fence) = tx.worker_fence(k)?
+                && !fence.fenced
+                && fence.proof.as_deref() == Some(*proof)
+            {
+                return Ok(fence);
+            }
             let fence = tx.transition_worker(k, expected, event)?;
             let Some(id) = tx.session_owner(&k.session_id)? else {
                 return Ok(fence);
@@ -3681,33 +3758,10 @@ impl MatterService {
                 Err(error) => return Err(error.into()),
             };
             let versions = current_versions(&doc);
-            let mut run = match tx.run(&id, &k.session_id, k.follow_up_epoch) {
-                Ok(run) => run,
-                // A stale epoch may fence its own orphan, never another run's slot.
-                Err(MatterStoreError::NotFound) => return Ok(fence),
-                Err(error) => return Err(error.into()),
-            };
-            let state = match (fence.disposition.as_str(), fence.fenced) {
-                ("stopping", _) => "stopping",
-                ("abandoned", true) => "unknown",
-                _ => "cancelled",
-            };
-            run["state"] = json!(state);
-            run["hostStatus"] = json!(if state == "unknown" {
-                "awaiting_outcome"
-            } else {
-                state
-            });
-            run["updatedAt"] = json!(now());
-            if !fence.fenced {
-                run["endedAt"] = run["updatedAt"].clone();
-                if doc["activeRunId"] == k.session_id || doc["activeRunId"] == k.run_id {
-                    doc.as_object_mut()
-                        .ok_or_else(invalid)?
-                        .remove("activeRunId");
-                }
+            if !tx.apply_worker_fence(&id, k)? {
+                return Ok(fence);
             }
-            tx.link_run(&id, &k.session_id, k.follow_up_epoch, &run)?;
+            doc = tx.get(&id)?;
             let op_id = format!(
                 "worker-control-{}",
                 crate::sha256_json(&json!([k, fence.version]))

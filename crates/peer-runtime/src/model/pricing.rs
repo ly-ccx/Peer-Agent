@@ -331,7 +331,10 @@ pub(super) struct SpendFacts {
 impl SpendFacts {
     pub(super) fn request_tier(&mut self, body: &Value) {
         if self.service_tier.is_none() {
-            self.service_tier = body["service_tier"].as_str().map(str::to_owned);
+            self.service_tier = body["service_tier"]
+                .as_str()
+                .or_else(|| body["speed"].as_str())
+                .map(str::to_owned);
         }
     }
 
@@ -344,6 +347,9 @@ impl SpendFacts {
             self.service_tier = Some(value);
         }
         if let Some(usage) = observation.get("usage").filter(|u| u.is_object()) {
+            if let Some(speed) = copy(&usage["speed"]) {
+                self.service_tier = Some(speed);
+            }
             self.actual_cost = amount(&usage["cost"]);
             self.actual_currency =
                 copy(&usage["currency"]).or_else(|| copy(&usage["cost_currency"]));

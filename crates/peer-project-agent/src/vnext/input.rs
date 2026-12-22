@@ -450,7 +450,7 @@ impl NativeProjectHost {
         .map_err(|_| CauseCode::BindingInvalid)?;
         self.check_direct_target(&profile, &sel)
             .map_err(|_| CauseCode::AdmissionDenied)?;
-        if self.provider_identity(&profile, &a.binding)? != a.provider_digest {
+        if !identity_matches(self.data_home(), &profile, &a.binding, &a.provider_digest)? {
             return Err(CauseCode::ModelMismatch);
         }
         Ok(())
@@ -478,6 +478,38 @@ fn input_principal(
     Ok((profile, policy.revision))
 }
 fn provider_identity(
+    home: &std::path::Path,
+    p: &BotProfile,
+    binding: &RuntimeBinding,
+) -> Result<String, CauseCode> {
+    if binding.kind != RuntimeKind::Peer {
+        // for_locked separately validates the manifest, instance/account generation
+        // and workspace. External providers never consume the Peer catalog/vault.
+        return Ok(format!(
+            "external:v2:{}",
+            crate::sha256_json(&serde_json::json!(binding))
+        ));
+    }
+    catalog_identity(home, p, binding)
+}
+
+fn identity_matches(
+    home: &std::path::Path,
+    p: &BotProfile,
+    binding: &RuntimeBinding,
+    saved: &str,
+) -> Result<bool, CauseCode> {
+    // Never upgrade an unverified admission. Legacy external rows must still
+    // match their entire original freeze, including the old file revisions.
+    if saved.len() == 64 && saved.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(catalog_identity(home, p, binding)? == saved);
+    }
+    Ok(binding.kind != RuntimeKind::Peer
+        && saved.starts_with("external:v2:")
+        && provider_identity(home, p, binding)? == saved)
+}
+
+fn catalog_identity(
     home: &std::path::Path,
     p: &BotProfile,
     binding: &RuntimeBinding,
@@ -514,7 +546,7 @@ pub(crate) fn check_task_account(
     binding: &RuntimeBinding,
 ) -> Result<(), CauseCode> {
     let (profile, policy) = input_principal(home, w, bot)?;
-    if policy != revision || provider_identity(home, &profile, binding)? != digest {
+    if policy != revision || !identity_matches(home, &profile, binding, digest)? {
         return Err(CauseCode::AdmissionDenied);
     }
     Ok(())

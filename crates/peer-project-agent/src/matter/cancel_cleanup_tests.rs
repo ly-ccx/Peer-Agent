@@ -805,3 +805,386 @@ fn matter_cancel_leaves_a_foreign_branch_with_a_peer_task_prefix() {
     assert!(!git(repo, &["branch", "--list", foreign]).is_empty());
     assert!(!git(repo, &["branch", "--list", &original]).is_empty());
 }
+
+#[test]
+fn owner_legacy_fenced_checkout() {
+    use peer_store::matter::worktree_fences::{Stop, WorkerKey};
+    for mode in ["clean", "missing", "dirty", "listener", "ahead"] {
+        let f = Fixture::new(true);
+        if mode == "clean" {
+            for n in 0..60 {
+                f.refresh_lease();
+                let draft = f
+                    .service
+                    .create_user(
+                        &f.scope,
+                        &format!("draft-{n}"),
+                        Brief {
+                            title: format!("History {n}"),
+                            goal: "Never dispatched".into(),
+                            constraints: vec![],
+                            done_means: DoneMeans::Text("None.".into()),
+                        },
+                    )
+                    .unwrap();
+                f.cancel(&draft.receipt, &format!("cancel-{n}"), false, false);
+            }
+        }
+        let opened = f.dispatch("worktree", "worktree", None);
+        let (tree, branch) = f.tree(&opened);
+        f.fail(&opened);
+        f.cancel(&opened, "cancel-owner", false, false);
+        let supervisor = f.host.supervisor();
+        let plan = f.plan(&opened);
+        let view = supervisor.worker_view(&plan).unwrap();
+        let key: WorkerKey = serde_json::from_value(view.clone()).unwrap();
+        let id = key.worktree_id.as_deref().unwrap();
+        f.service
+            .transition_worker(
+                &f.scope,
+                &key,
+                view["version"].as_u64().unwrap(),
+                Stop::Abandon("outcome_unknown"),
+            )
+            .unwrap();
+        if mode == "clean" {
+            let list = supervisor.fenced_cleanup_candidates(&f.scope).unwrap();
+            assert_eq!(list["candidates"][0]["matterNumber"], 61, "{list}");
+            if let Ok(out) = std::env::var("PEER_TEST_EXPORT_CHECKOUT") {
+                f.host.release_all_leases();
+                let home = f._home.keep();
+                let repo = f.repo.keep();
+                std::fs::OpenOptions::new().create_new(true).write(true).open(out).and_then(|mut file|std::io::Write::write_all(&mut file,json!({"home":home,"repo":repo,"workspaceId":f.scope,"candidate":list["candidates"][0]}).to_string().as_bytes())).unwrap();
+                return;
+            }
+        }
+        if mode == "clean" {
+            let target = crate::worktree::workbench::Tree {
+                binding: supervisor.index_binding(&plan).unwrap().unwrap(),
+                plan: plan.clone(),
+            };
+            let preview = supervisor
+                .preview_tree(
+                    &f.scope,
+                    "bot",
+                    1,
+                    &target,
+                    peer_protocol::orchestration::SAFE,
+                )
+                .unwrap();
+            let blocked = &preview["targets"][0];
+            assert_eq!(blocked["decision"], "blocked", "{preview}");
+            assert!(
+                blocked["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("WORKTREE_FENCED")),
+                "{preview}"
+            );
+        }
+        let clear = |yes, dirty| supervisor.owner_clear_fence(&f.scope, id, yes, dirty, true);
+        assert_eq!(
+            supervisor.authorize_plan(&plan).unwrap_err().code,
+            "WORKTREE_FENCED"
+        );
+        assert_eq!(
+            clear(false, false).unwrap_err().code,
+            "OWNER_CONFIRMATION_REQUIRED"
+        );
+        assert_eq!(
+            supervisor
+                .owner_clear_fence(&f.scope, "primary", true, true, true)
+                .unwrap_err()
+                .code,
+            "PRIMARY_WORKTREE_FORBIDDEN"
+        );
+        match mode {
+            "dirty" => fs::write(tree.join("draft"), "keep").unwrap(),
+            "missing" => fs::remove_dir_all(&tree).unwrap(),
+            "ahead" => {
+                git(&tree, &["commit", "--allow-empty", "-m", "ahead"]);
+            }
+            "listener" => {
+                #[cfg(unix)]
+                {
+                    use std::{
+                        io::{BufRead, BufReader},
+                        process::{Command, Stdio},
+                    };
+                    let mut child=Command::new("python3").args(["-c","import socket,time;s=socket.socket();s.bind(('127.0.0.1',0));s.listen();print(s.getsockname()[1],flush=True);time.sleep(15)"]).current_dir(&tree).stdout(Stdio::piped()).spawn().unwrap();
+                    let port = BufReader::new(child.stdout.take().unwrap())
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .unwrap()
+                        .parse::<u16>()
+                        .unwrap();
+                    let blocked = clear(true, true);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let blocked = blocked.unwrap();
+                    assert_eq!(blocked["code"], "LIVE_PORT_PROCESS_DETECTED", "{blocked}");
+                    assert_eq!(blocked["listeningPorts"], json!([port]));
+                }
+            }
+            _ => {}
+        }
+        let list = supervisor.fenced_cleanup_candidates(&f.scope).unwrap();
+        assert_eq!(list["candidates"][0]["matterStatus"], "cancelled", "{list}");
+        assert_eq!(list["candidates"][0]["canOwnerManualClear"], true, "{list}");
+        if mode == "dirty" || mode == "ahead" {
+            let denied = clear(true, false).unwrap();
+            assert_eq!(
+                denied["code"], "WORKTREE_DIRTY_CONFIRMATION_REQUIRED",
+                "{denied}"
+            );
+            assert_eq!(denied["candidate"]["canOwnerManualClear"], true);
+            assert!(tree.exists());
+            assert_eq!(supervisor.worker_view(&plan).unwrap()["fenced"], true);
+        }
+        let receipt = clear(true, mode == "dirty" || mode == "ahead").unwrap();
+        assert_eq!(receipt["directoryRemoved"], true, "{mode} {receipt}");
+        f.assert_removed(&tree, &branch);
+        assert_eq!(clear(true, false).unwrap()["alreadyCleared"], true);
+        let rows = supervisor.fenced_cleanup_candidates(&f.scope).unwrap();
+        assert_eq!(rows["candidates"], json!([]), "{rows}");
+        let fence = f
+            .service
+            .store
+            .read(&f.scope, |r| r.unwrap().worker_fence(&key))
+            .unwrap()
+            .unwrap();
+        assert!(!fence.fenced);
+        assert_eq!(fence.disposition, "abandoned");
+        assert!(
+            fence
+                .proof
+                .unwrap()
+                .starts_with("owner_manual_attestation:")
+        );
+    }
+}
+
+#[test]
+fn r20_owner_reconciles_legacy_checkout_without_reopening_worker_admission() {
+    use peer_store::matter::{
+        MATTER_DATABASE,
+        worktree_fences::{Stop, WorkerKey},
+    };
+    for case in [
+        "settling",
+        "missing",
+        "broken",
+        "orphan",
+        "null-index",
+        "detached",
+        "boundary",
+    ] {
+        let f = Fixture::new(true);
+        let opened = f.dispatch("worktree", "worktree", None);
+        let (tree, _) = f.tree(&opened);
+        f.fail(&opened);
+        f.cancel(&opened, "cancel-legacy", false, false);
+        let host = f.host.supervisor();
+        let plan = f.plan(&opened);
+        let view = host.worker_view(&plan).unwrap();
+        let key: WorkerKey = serde_json::from_value(view.clone()).unwrap();
+        let db = rusqlite::Connection::open(f._home.path().join(MATTER_DATABASE)).unwrap();
+        if case == "settling" {
+            db.execute_batch("UPDATE matters SET number=61; INSERT INTO matter_run_leases SELECT run_id,matter_id,1,1,1200,'active','legacy',epoch FROM matter_runs;").unwrap();
+        } else {
+            db.execute_batch("UPDATE matters SET number=11").unwrap();
+        }
+        f.service
+            .transition_worker(
+                &f.scope,
+                &key,
+                view["version"].as_u64().unwrap(),
+                Stop::Abandon("outcome_unknown"),
+            )
+            .unwrap();
+        match case {
+            "settling"=>db.execute_batch("UPDATE matter_runs SET state='effect_unknown'; UPDATE matters SET active_run_id=(SELECT run_id FROM matter_runs),status='in_progress',cancel_json=json_set(cancel_json,'$.settling',json('true')),brief_json=json_set(brief_json,'$.cancelSettling',json('true'),'$.status','in_progress');").unwrap(),
+            "missing"=>fs::remove_dir_all(&tree).unwrap(),
+            "broken"=>fs::write(tree.join(".git"),"gitdir: invalid\n").unwrap(),
+            "detached"=>{
+                let marker=fs::read_to_string(tree.join(".git")).unwrap();
+                let registration=Path::new(marker.trim().strip_prefix("gitdir: ").unwrap());
+                assert!(registration.starts_with(f.repo.path().canonicalize().unwrap().join(".git/worktrees")));
+                fs::remove_dir_all(registration).unwrap();
+            },
+            "orphan"|"null-index"=>{
+                // Build a pre-index legacy fixture in the disposable database.
+                if case=="null-index"{db.execute_batch("UPDATE worker_fences SET worktree_id=NULL").unwrap();}
+                db.execute_batch("PRAGMA foreign_keys=OFF; DELETE FROM managed_worktrees; PRAGMA foreign_keys=ON").unwrap();
+            },
+            "boundary"=>{
+                db.execute("UPDATE managed_worktrees SET binding_key=json_set(binding_key,'$.path',?1)",[f.repo.path().to_str().unwrap()]).unwrap();
+                assert_eq!(host.fenced_cleanup_candidates(&f.scope).unwrap()["candidates"][0]["canOwnerManualClear"],false);
+                assert!(host.owner_clear_fence(&f.scope,key.worktree_id.as_deref().unwrap(),true,true,true).is_err());
+                assert!(tree.exists() && f.repo.path().join(".git").exists());
+                continue
+            },
+            _=>unreachable!()
+        }
+        f.refresh_lease();
+        let list = host.fenced_cleanup_candidates(&f.scope).unwrap();
+        let c = &list["candidates"][0];
+        assert_eq!(
+            c["matterNumber"],
+            if case == "settling" { 61 } else { 11 },
+            "{case} {list}"
+        );
+        assert_eq!(c["canOwnerManualClear"], true, "{case} {list}");
+        let id = c["worktreeId"].as_str().unwrap();
+        let dirty = matches!(case, "broken" | "detached");
+        if dirty {
+            assert_eq!(c["gitStateUnknown"], true);
+            assert_eq!(
+                host.owner_clear_fence(&f.scope, id, true, false, true)
+                    .unwrap()["code"],
+                "WORKTREE_DIRTY_CONFIRMATION_REQUIRED"
+            );
+            assert!(tree.exists());
+        }
+        let result = host
+            .owner_clear_fence(&f.scope, id, true, dirty, true)
+            .unwrap();
+        assert_eq!(result["directoryRemoved"], true, "{case} {result}");
+        assert!(!tree.exists());
+        assert_eq!(
+            host.fenced_cleanup_candidates(&f.scope).unwrap()["candidates"],
+            json!([]),
+            "{case}"
+        );
+        assert_eq!(
+            host.owner_clear_fence(&f.scope, id, true, false, true)
+                .unwrap()["alreadyCleared"],
+            true
+        );
+        assert!(db.prepare("SELECT 1 FROM worker_fences WHERE disposition='abandoned' AND fenced=0 AND proof_ref LIKE 'owner_manual_attestation:%'").unwrap().exists([]).unwrap());
+        assert!(db.prepare("SELECT 1 FROM matters WHERE active_run_id IS NULL AND status='cancelled' AND brief_json->>'cancelSettling'=0").unwrap().exists([]).unwrap());
+        if case == "settling" {
+            assert!(
+                db.prepare("SELECT 1 FROM matter_runs WHERE state='settled'")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(
+                db.prepare("SELECT 1 FROM matters WHERE cancel_json->>'previousUnknown'=1")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(
+                f.service
+                    .store
+                    .read(&f.scope, |r| r.unwrap().open_matters())
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn r21_record_only_does_not_authorize_directory_removal() {
+    use peer_store::matter::{
+        MATTER_DATABASE,
+        worktree_fences::{Stop, WorkerKey},
+    };
+    for case in ["identity", "unowned", "alias", "link", "lease"] {
+        let f = Fixture::new(true);
+        let opened = f.dispatch("worktree", "worktree", None);
+        let (tree, _) = f.tree(&opened);
+        f.fail(&opened);
+        f.cancel(&opened, "cancel-legacy", false, false);
+        let host = f.host.supervisor();
+        let plan = f.plan(&opened);
+        let view = host.worker_view(&plan).unwrap();
+        let key: WorkerKey = serde_json::from_value(view.clone()).unwrap();
+        let id = key.worktree_id.as_deref().unwrap();
+        f.service
+            .transition_worker(
+                &f.scope,
+                &key,
+                view["version"].as_u64().unwrap(),
+                Stop::Abandon("outcome_unknown"),
+            )
+            .unwrap();
+        let db = rusqlite::Connection::open(f._home.path().join(MATTER_DATABASE)).unwrap();
+        db.execute("UPDATE matters SET number=11", []).unwrap();
+        match case {
+            "link" => {
+                #[cfg(unix)]
+                {
+                    let other = tree.with_extension("old");
+                    fs::rename(&tree, &other).unwrap();
+                    std::os::unix::fs::symlink(other, &tree).unwrap();
+                }
+                #[cfg(not(unix))]
+                continue;
+            }
+            "identity" => {
+                fs::rename(&tree, tree.with_extension("original")).unwrap();
+                fs::create_dir(&tree).unwrap();
+            }
+            "alias" => {
+                let path = tree.to_string_lossy();
+                let alias = format!(
+                    "{}/",
+                    path.strip_prefix("/private/var/")
+                        .map(|v| format!("/var/{v}"))
+                        .unwrap_or_else(|| path.to_string())
+                );
+                db.execute(
+                    "UPDATE managed_worktrees SET binding_key=json_set(binding_key,'$.path',?1)",
+                    [alias],
+                )
+                .unwrap();
+            }
+            "lease" => {
+                // Recreate an imported lease that predates the admission trigger.
+                db.execute_batch("CREATE TEMP TABLE saved AS SELECT * FROM worker_fences; DELETE FROM worker_fences;").unwrap();
+                db.execute("INSERT INTO matter_run_leases SELECT run_id,matter_id,999,?1,180000,'active','leased',epoch FROM matter_runs",[chrono::Utc::now().timestamp_millis()]).unwrap();
+                db.execute_batch(
+                    "INSERT INTO worker_fences SELECT * FROM saved; DROP TABLE saved;",
+                )
+                .unwrap();
+            }
+            _ => {
+                db.execute("UPDATE managed_worktrees SET binding_key=json_set(binding_key,'$.branch','unverified')",[]).unwrap();
+            }
+        }
+        fs::write(tree.join("preserve"), "keep").unwrap();
+        f.refresh_lease();
+        let list = host.fenced_cleanup_candidates(&f.scope).unwrap();
+        let card = &list["candidates"][0];
+        let clear = |remove| host.owner_clear_fence(&f.scope, id, true, true, remove);
+        if case == "lease" {
+            assert_eq!(card["clearMode"], "blocked", "{card}");
+            assert_eq!(clear(false).unwrap()["code"], "ACTIVE_RUN_PRESENT");
+            continue;
+        }
+        assert_eq!(card["clearMode"], "clear_record_only", "{case} {card}");
+        assert!(clear(true).is_err());
+        assert!(
+            host.owner_clear_fence(&f.scope, id, false, false, false)
+                .is_err()
+        );
+        assert!(db.prepare("SELECT 1 FROM worker_fences WHERE fenced=1 AND disposition='abandoned' AND proof_ref IS NULL").unwrap().exists([]).unwrap());
+        let receipt = clear(false).unwrap();
+        assert_eq!(receipt["recordCleared"], true, "{case} {receipt}");
+        assert_eq!(receipt["directoryRemoved"], false);
+        assert_eq!(receipt["branchRemoved"], false);
+        assert_eq!(clear(false).unwrap()["alreadyCleared"], true);
+        assert!(clear(true).is_err());
+        assert_eq!(
+            host.fenced_cleanup_candidates(&f.scope).unwrap()["candidates"],
+            json!([])
+        );
+        assert_eq!(fs::read(tree.join("preserve")).unwrap(), b"keep");
+        assert!(db.prepare("SELECT 1 FROM worker_fences WHERE disposition='abandoned' AND fenced=0 AND proof_ref GLOB 'owner_manual_attestation:*:record_only'").unwrap().exists([]).unwrap());
+    }
+}

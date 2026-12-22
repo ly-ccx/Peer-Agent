@@ -76,7 +76,12 @@ pub fn remote_settings_view(
     let enabled_sig = signal(remote.enabled);
     let lan_sig = signal(remote.lan_discovery_enabled);
     let relay_sig = signal(remote.relay_enabled);
-    let relay_url_sig = signal(remote.relay_url.clone());
+    let relay_url_sig = use_context::<super::session::OtherDraft>()
+        .map(|d| d.relay)
+        .unwrap_or_else(|| signal(remote.relay_url.clone()));
+    if !dirty.get_untracked() {
+        relay_url_sig.set(remote.relay_url.clone());
+    }
 
     let cfg_toggle_cb = Rc::clone(&callbacks.on_update_config);
     let cfg_lan_cb = Rc::clone(&callbacks.on_update_config);
@@ -89,13 +94,13 @@ pub fn remote_settings_view(
         let mut card = settings_section_card(
             theme,
             if zh {
-                "原生移动端扫码配对（本地矢量 QR 码）"
+                "手机扫码配对"
             } else {
                 "Native Mobile QR Pairing (Local Vector QR)"
             },
             Some(
                 if zh {
-                    "二维码由纯 Rust 在本机离线生成，零外部二维码服务依赖。扫码后请务必在两端核对 6 位安全指纹。"
+                    "请使用手机扫码，并在两端核对 6 位安全指纹。"
                 } else {
                     "QR matrix is synthesized offline in pure Rust with zero third-party services. Verify the 6-digit fingerprint on both devices."
                 }
@@ -105,15 +110,19 @@ pub fn remote_settings_view(
 
         if let Some(ref pair) = remote.active_pairing {
             let qr_block = match QrMatrix::encode(&pair.uri) {
-                Ok(mat) => qr_code_view(theme, &mat, 168.0),
-                Err(err) => view()
+                Ok(mat) => qr_code_view(theme, &mat, ((mat.size + 8) as f32 * 2. + 16.).max(168.)),
+                Err(_) => view()
                     .p(px(12.0))
                     .rounded(px(RADIUS_ROW))
                     .bg(p.paper_sunken)
                     .child(
-                        text(err)
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .text_color(p.state_danger),
+                        text(if zh {
+                            "配对信息过长，请减少直连地址后重试。"
+                        } else {
+                            "Too many endpoints for a QR code. Reduce the list and retry."
+                        })
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .text_color(p.state_danger),
                     ),
             };
             card = card.child(
@@ -163,15 +172,9 @@ pub fn remote_settings_view(
                             )
                             .child(
                                 text(if zh {
-                                    format!(
-                                        "配对编号：{} · {} 秒内有效",
-                                        pair.pairing_id, pair.expires_in_secs
-                                    )
+                                    format!("二维码有效期为 {} 秒", pair.expires_in_secs)
                                 } else {
-                                    format!(
-                                        "Pairing {} · expires in {}s",
-                                        pair.pairing_id, pair.expires_in_secs
-                                    )
+                                    format!("QR code valid for {}s", pair.expires_in_secs)
                                 })
                                 .text_size(px(FONT_SIZE_MICRO))
                                 .text_color(p.graphite_fade),
@@ -337,13 +340,13 @@ pub fn remote_settings_view(
                 ))
                 .child(stat_summary_cell(
                     theme,
-                    if zh { "主机标识" } else { "Host ID" },
+                    if zh { "本机" } else { "Host ID" },
                     if remote.host_id.is_empty() {
-                        "peer-local".to_owned()
+                        if zh{"未连接"}else{"Disconnected"}.to_owned()
                     } else {
-                        remote.host_id.clone()
+                        if zh{"已连接"}else{"Connected"}.to_owned()
                     },
-                    Some(format!("rev {}", remote.revision)),
+                    None,
                 ))
                 .child(stat_summary_cell(
                     theme,
@@ -381,10 +384,11 @@ pub fn remote_settings_view(
                     .items_center()
                     .gap(px(10.0))
                     .child(status_dot(
-                        if remote.enabled {
-                            StatusTone::Good
+                        if remote.unavailable{StatusTone::Error}else if remote.listening {
+                            StatusTone::Success
+                        }else if remote.enabled{StatusTone::Warning
                         } else {
-                            StatusTone::Neutral
+                            StatusTone::Idle
                         },
                         7.0,
                         None,
@@ -465,7 +469,7 @@ pub fn remote_settings_view(
                     .child(view().w(px(260.0)).child(recessed_input(
                         theme,
                         move || relay_url_sig.get(),
-                        "wss://relay.peer-agent.local",
+                        "wss://example.com/relay",
                         "relay-url",
                         move |v| {
                             relay_url_sig.set(v.to_owned());

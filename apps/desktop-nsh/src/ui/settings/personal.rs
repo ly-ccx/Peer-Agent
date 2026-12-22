@@ -20,13 +20,13 @@ use crate::{
     },
     ui::{
         controls::{
-            frost_slider, frost_switch_on_change, neutral_badge, primary_button, recessed_input,
-            secondary_button, segmented_control_on_change, settings_row, settings_section_card,
+            frost_slider, frost_switch_on_change, neutral_badge, recessed_input, secondary_button,
+            segmented_control_on_change, settings_row, settings_section_card,
         },
         icons::{PeerIconName, peer_icon},
         theme::{
-            FONT_SIZE_BODY, FONT_SIZE_DISPLAY, FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme,
-            RADIUS_CHIP, RADIUS_CONTROL, RADIUS_ROW,
+            FONT_SIZE_BODY, FONT_SIZE_DISPLAY, FONT_SIZE_META, FrostTheme, RADIUS_CONTROL,
+            RADIUS_ROW,
         },
     },
 };
@@ -82,12 +82,12 @@ pub fn general_settings_view(
     draft: Signal<FullSettingsState>,
     dirty: Signal<bool>,
     locate_git: bool,
-    on_set_locale: Rc<dyn Fn(String)>,
+    locale_cb: Rc<dyn Fn(String)>,
     on_save: Rc<dyn Fn(FullSettingsState)>,
     on_open_archive: Rc<dyn Fn()>,
 ) -> View {
     let p = theme.get().palette();
-    let cur = draft.get();
+    let cur = draft.get_untracked();
     let lang_sig = signal(if cur.locale.to_ascii_lowercase().starts_with("en") {
         1usize
     } else {
@@ -99,7 +99,6 @@ pub fn general_settings_view(
         _ => 0usize,
     });
 
-    let locale_cb = Rc::clone(&on_set_locale);
     let save_cb = Rc::clone(&on_save);
     let archive_cb = Rc::clone(&on_open_archive);
 
@@ -114,40 +113,35 @@ pub fn general_settings_view(
                 .items_center()
                 .justify_between()
                 .child(
-                    view()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            text(if zh { "通用" } else { "General" })
-                                .text_size(px(FONT_SIZE_DISPLAY))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.graphite_base),
-                        )
-                        .child(
-                            text(if zh {
-                                "界面语言、默认工作树偏好与历史归档入口。"
-                            } else {
-                                "Interface language, default worktree preferences, and history archive."
-                            })
-                            .text_size(px(FONT_SIZE_META))
-                            .text_color(p.graphite_soft),
-                        ),
-                )
-                .child(primary_button(
-                    theme,
-                    if zh { "保存设置" } else { "Save changes" },
-                    Some(PeerIconName::Check),
-                    move || {
-                        save_cb(draft.get_untracked());
-                        dirty.set(false);
-                    },
-                )),
+                view()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        text(if zh { "通用" } else { "General" })
+                            .text_size(px(FONT_SIZE_DISPLAY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.graphite_base),
+                    )
+                    .child(
+                        text(if zh {
+                            "界面语言、默认工作树偏好与历史归档入口。"
+                        } else {
+                            "Interface language, default worktree preferences, and history archive."
+                        })
+                        .text_size(px(FONT_SIZE_META))
+                        .text_color(p.graphite_soft),
+                    ),
+            ),
         )
         // Language card
         .child(
             settings_section_card(
                 theme,
-                if zh { "语言与表达" } else { "Language & Reply" },
+                if zh {
+                    "语言与表达"
+                } else {
+                    "Language & Reply"
+                },
                 Some(
                     if zh {
                         "切换界面语言立即生效，无需重启应用。"
@@ -159,7 +153,11 @@ pub fn general_settings_view(
             )
             .child(settings_row(
                 theme,
-                if zh { "界面语言" } else { "Interface language" },
+                if zh {
+                    "界面语言"
+                } else {
+                    "Interface language"
+                },
                 Some(
                     if zh {
                         "决定设置中心、侧边栏与工作现场显示语言"
@@ -168,24 +166,27 @@ pub fn general_settings_view(
                     }
                     .to_owned(),
                 ),
-                segmented_control_on_change(
+                crate::ui::native_menu::picker(
                     theme,
                     lang_sig,
                     vec![(0usize, "中文".to_owned()), (1usize, "English".to_owned())],
                     Rc::new(move |idx| {
                         let code = if idx == 1 {
-                            "en".to_owned()
+                            "en-US".to_owned()
                         } else {
                             "zh-CN".to_owned()
                         };
-                        draft.update(|d| d.locale = code.clone());
                         locale_cb(code);
                     }),
                 ),
             ))
             .child(settings_row(
                 theme,
-                if zh { "默认回复语言" } else { "Default reply language" },
+                if zh {
+                    "默认回复语言"
+                } else {
+                    "Default reply language"
+                },
                 Some(
                     if zh {
                         "跟随提问语言或固定以中文/英文回复"
@@ -194,7 +195,7 @@ pub fn general_settings_view(
                     }
                     .to_owned(),
                 ),
-                segmented_control_on_change(
+                crate::ui::native_menu::picker(
                     theme,
                     reply_sig,
                     vec![
@@ -209,7 +210,7 @@ pub fn general_settings_view(
                             _ => "auto",
                         };
                         draft.update(|d| d.reply_language = val.to_owned());
-                        dirty.set(true);
+                        save_cb(draft.get_untracked());
                     }),
                 ),
             )),
@@ -226,9 +227,9 @@ pub fn general_settings_view(
                 Some(
                     if locate_git {
                         if zh {
-                            "已通过兼容路由 git 自动定位到此分区。"
+                            "设置新工作树的起点和分支命名规则。"
                         } else {
-                            "Located via compatibility alias 'git'."
+                            "Set the starting branch and naming convention for new worktrees."
                         }
                     } else if zh {
                         "控制新任务书隔离工作树的起点基线与分支命名规范。"
@@ -240,7 +241,11 @@ pub fn general_settings_view(
             )
             .child(settings_row(
                 theme,
-                if zh { "默认基线分支" } else { "Default base ref" },
+                if zh {
+                    "默认基线分支"
+                } else {
+                    "Default base ref"
+                },
                 Some(
                     if zh {
                         "仅作新工作树起点，不会改动主目录当前检出分支"
@@ -253,7 +258,11 @@ pub fn general_settings_view(
                     theme,
                     move || draft.with(|d| d.default_worktree_base.clone()),
                     "main",
-                    if zh { "默认基线分支" } else { "Default base ref" },
+                    if zh {
+                        "默认基线分支"
+                    } else {
+                        "Default base ref"
+                    },
                     move |v| {
                         draft.update(|d| d.default_worktree_base = v.to_owned());
                         dirty.set(true);
@@ -262,7 +271,11 @@ pub fn general_settings_view(
             ))
             .child(settings_row(
                 theme,
-                if zh { "分支名前缀" } else { "Branch prefix" },
+                if zh {
+                    "分支名前缀"
+                } else {
+                    "Branch prefix"
+                },
                 Some(
                     if zh {
                         "新建托管工作树分支时自动附加前缀"
@@ -275,7 +288,11 @@ pub fn general_settings_view(
                     theme,
                     move || draft.with(|d| d.git_branch_prefix.clone()),
                     "feat/",
-                    if zh { "分支名前缀" } else { "Branch prefix" },
+                    if zh {
+                        "分支名前缀"
+                    } else {
+                        "Branch prefix"
+                    },
                     move |v| {
                         draft.update(|d| d.git_branch_prefix = v.to_owned());
                         dirty.set(true);
@@ -287,7 +304,11 @@ pub fn general_settings_view(
         .child(
             settings_section_card(
                 theme,
-                if zh { "归档与历史记录" } else { "Archive & History" },
+                if zh {
+                    "归档与历史记录"
+                } else {
+                    "Archive & History"
+                },
                 Some(
                     if zh {
                         "随时回溯已结案任务书、历史对话与审计证据链。"
@@ -329,11 +350,11 @@ pub fn appearance_settings_view(
     theme: Signal<FrostTheme>,
     glass_opacity: Signal<u8>,
     slider_pending: Signal<bool>,
-    snapshot: Signal<crate::state::RuntimeSnapshot>,
+    _snapshot: Signal<crate::state::RuntimeSnapshot>,
     zh: bool,
     draft: Signal<FullSettingsState>,
-    dirty: Signal<bool>,
-    on_set_theme: Rc<dyn Fn(FrostTheme)>,
+    _dirty: Signal<bool>,
+    on_set_theme: Rc<dyn Fn(SettingsAppearanceMode)>,
     on_save: Rc<dyn Fn(FullSettingsState)>,
 ) -> View {
     let p = theme.get().palette();
@@ -349,22 +370,18 @@ pub fn appearance_settings_view(
     let code_sig = signal(cur.code_font_size);
     effect(move || {
         let state = draft.get();
+        mode_sig.set(match state.appearance_mode {
+            SettingsAppearanceMode::Light => 0,
+            SettingsAppearanceMode::Dark => 1,
+            SettingsAppearanceMode::System => 2,
+        });
         glass_sig.set(i32::from(state.glass_opacity));
         body_sig.set(state.body_font_size);
         code_sig.set(state.code_font_size);
     });
-    // Persist only the slider values. Other edits still belong to Save / Discard.
     let save_sliders: Rc<dyn Fn()> = {
         let save = on_save.clone();
-        Rc::new(move || {
-            let mut next = snapshot.with_untracked(|s| s.settings_state.clone());
-            draft.with_untracked(|d| {
-                next.glass_opacity = d.glass_opacity;
-                next.body_font_size = d.body_font_size;
-                next.code_font_size = d.code_font_size;
-            });
-            save(next);
-        })
+        Rc::new(move || save(draft.get_untracked()))
     };
     let reset = save_sliders.clone();
     let diff_sig = signal(match cur.diff_style {
@@ -397,23 +414,14 @@ pub fn appearance_settings_view(
                         )
                         .child(
                             text(if zh {
-                                "浅色 Paper / 深色 Obsidian 双主题、中性滑块与代码差异排版。"
+                                "调整主题、字号和代码对比方式。"
                             } else {
                                 "Paper / Obsidian matte surfaces, neutral sliders, and diff layout."
                             })
                             .text_size(px(FONT_SIZE_META))
                             .text_color(p.graphite_soft),
                         ),
-                )
-                .child(primary_button(
-                    theme,
-                    if zh { "保存外观" } else { "Save appearance" },
-                    Some(PeerIconName::Check),
-                    move || {
-                        save_cb(draft.get_untracked());
-                        dirty.set(false);
-                    },
-                )),
+                ),
         )
         .child(
             settings_section_card(
@@ -421,9 +429,9 @@ pub fn appearance_settings_view(
                 if zh { "主题模式" } else { "Color Mode" },
                 Some(
                     if zh {
-                        "Obsidian 严格采用哑光中性石墨色阶（RGB 通道差 <= 7），零偏蓝发紫。"
+                        "选择浅色、深色或随系统自动切换界面外观。"
                     } else {
-                        "Obsidian stays matte-neutral graphite (RGB channel spread <= 7) with zero blue cast."
+                        "Choose light, dark or follow your system appearance."
                     }
                     .to_owned(),
                 ),
@@ -444,23 +452,23 @@ pub fn appearance_settings_view(
                     mode_sig,
                     vec![
                         (0usize, if zh { "浅色 Paper" } else { "Paper" }.to_owned()),
-                        (1usize, if zh { "深色 Obsidian" } else { "Obsidian" }.to_owned()),
+                        (
+                            1usize,
+                            if zh { "深色 Obsidian" } else { "Obsidian" }.to_owned(),
+                        ),
                         (2usize, if zh { "跟随系统" } else { "System" }.to_owned()),
                     ],
                     Rc::new(move |m| {
                         let api_mode = match m {
-                            0 => {
-                                theme_cb(FrostTheme::Paper);
-                                SettingsAppearanceMode::Light
-                            }
-                            1 => {
-                                theme_cb(FrostTheme::Obsidian);
-                                SettingsAppearanceMode::Dark
-                            }
+                            0 => SettingsAppearanceMode::Light,
+                            1 => SettingsAppearanceMode::Dark,
                             _ => SettingsAppearanceMode::System,
                         };
-                        draft.update(|d| d.appearance_mode = api_mode);
-                        dirty.set(true);
+                        batch(|| {
+                            draft.update(|d| d.appearance_mode = api_mode);
+                            theme_cb(api_mode);
+                            save_cb(draft.get_untracked());
+                        });
                     }),
                 ),
             )),
@@ -468,19 +476,27 @@ pub fn appearance_settings_view(
         .child(
             settings_section_card(
                 theme,
-                if zh { "通透度与字号" } else { "Translucency & Type Scale" },
+                if zh {
+                    "通透度与字号"
+                } else {
+                    "Translucency & Type Scale"
+                },
                 Some(
                     if zh {
-                        "滑块严格采用中性石墨/柔白实心柄，调节后即时预览排版尺度。"
+                        "调节侧栏通透度与正文、代码字号，拖动即时预览。"
                     } else {
-                        "Strictly neutral graphite sliders adjusting glass opacity and typography."
+                        "Preview sidebar transparency and text size as you drag."
                     }
                     .to_owned(),
                 ),
             )
             .child(frost_slider(
                 theme,
-                if zh { "玻璃通透度" } else { "Glass translucency" },
+                if zh {
+                    "玻璃通透度"
+                } else {
+                    "Glass translucency"
+                },
                 glass_sig,
                 40,
                 100,
@@ -496,7 +512,11 @@ pub fn appearance_settings_view(
             ))
             .child(view().w_full().items_end().child(secondary_button(
                 theme,
-                if zh { "重置通透度" } else { "Reset translucency" },
+                if zh {
+                    "重置通透度"
+                } else {
+                    "Reset translucency"
+                },
                 None,
                 move || {
                     slider_pending.set(true);
@@ -538,10 +558,14 @@ pub fn appearance_settings_view(
         .child(
             settings_section_card(
                 theme,
-                if zh { "代码差异风格" } else { "Diff Style" },
+                if zh {
+                    "代码差异风格"
+                } else {
+                    "Diff Style"
+                },
                 Some(
                     if zh {
-                        "决定资源工作台与任务书 Diff 默认展示方式。"
+                        "选择查看代码改动时的默认布局。"
                     } else {
                         "Default layout for Workbench and Matter diff views."
                     }
@@ -550,7 +574,11 @@ pub fn appearance_settings_view(
             )
             .child(settings_row(
                 theme,
-                if zh { "默认差异视图" } else { "Default diff layout" },
+                if zh {
+                    "默认差异视图"
+                } else {
+                    "Default diff layout"
+                },
                 None,
                 segmented_control_on_change(
                     theme,
@@ -566,13 +594,150 @@ pub fn appearance_settings_view(
                             AppearanceDiffStyle::Unified
                         };
                         draft.update(|d| d.diff_style = style);
-                        dirty.set(true);
+                        on_save(draft.get_untracked());
                     }),
                 ),
-            )),
+            ))
+            .child(dynamic(move || {
+                let pal = theme.get().palette();
+                let size = code_sig.get() as f32;
+                let split = diff_sig.get() == 1;
+                let line = move |added: bool| {
+                    let (code, bg, ink) = if added {
+                        (
+                            "12  +  let limit = 20;",
+                            pal.state_success_soft,
+                            pal.state_success,
+                        )
+                    } else {
+                        (
+                            "12  -  let limit = 10;",
+                            pal.state_danger_soft,
+                            pal.state_danger,
+                        )
+                    };
+                    view()
+                        .flex_grow(1.)
+                        .min_w_0()
+                        .px(px(12.))
+                        .py(px(7.))
+                        .bg(bg)
+                        .child(
+                            text(code)
+                                .font_family(crate::ui::theme::FONT_STACK_MONO)
+                                .text_size(px(size))
+                                .text_color(ink),
+                        )
+                };
+                view()
+                    .rounded(px(RADIUS_ROW))
+                    .overflow_hidden()
+                    .bg(pal.paper_sunken)
+                    .flex_col()
+                    .child(
+                        text(if zh {
+                            "预览 · 调整每页显示条数"
+                        } else {
+                            "Preview · Adjust page size"
+                        })
+                        .px(px(12.))
+                        .py(px(7.))
+                        .text_size(px(body_sig.get() as f32))
+                        .text_color(pal.graphite_base),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .when(split, |r| r.flex_row())
+                            .when(!split, |r| r.flex_col())
+                            .items_stretch()
+                            .child(line(false))
+                            .child(line(true)),
+                    )
+            })),
         )
 }
 
+fn global_memory(theme: Signal<FrostTheme>, zh: bool) -> View {
+    use crate::state::AppCommand;
+    use crate::ui::shell_wave4::{SettingsDispatch, SurfaceState};
+    let Some(s) = use_context::<SurfaceState>() else {
+        return view();
+    };
+    let Some(send) = use_context::<SettingsDispatch>() else {
+        return view();
+    };
+    let Some(id) = s.0.with_untracked(|s| {
+        s.bots
+            .iter()
+            .find(|b| b.is_global())
+            .map(|b| b.workspace_id.clone())
+    }) else {
+        return view();
+    };
+    let Some(mem) = s.0.with(|s| s.bot_memories.get(&id).cloned()) else {
+        return view().child(secondary_button(
+            theme,
+            if zh {
+                "读取全局记忆"
+            } else {
+                "Load global memory"
+            },
+            None,
+            move || (send.0)(AppCommand::LoadBotMemory(id.clone())),
+        ));
+    };
+    let ws = id.clone();
+    let mut card =
+        settings_section_card(theme, if zh { "全局记忆" } else { "Global memory" }, None).child(
+            settings_row(
+                theme,
+                if zh {
+                    "允许使用全局记忆"
+                } else {
+                    "Use global memory"
+                },
+                None,
+                frost_switch_on_change(
+                    theme,
+                    signal(mem.global_memory_enabled),
+                    if zh { "启用" } else { "Enable" },
+                    Rc::new(move |enabled| {
+                        (send.0)(AppCommand::SetBotMemorySwitches {
+                            workspace_id: ws.clone(),
+                            global_enabled: enabled,
+                            project_enabled: mem.project_memory_enabled,
+                        })
+                    }),
+                ),
+            ),
+        );
+    if mem.items.is_empty() {
+        card = card.child(
+            text(if zh {
+                "暂无可见记忆"
+            } else {
+                "No visible memories"
+            })
+            .text_size(px(FONT_SIZE_META))
+            .text_color(theme.get().palette().graphite_soft),
+        )
+    }
+    for entry in mem.items {
+        card = card.child(settings_row(
+            theme,
+            entry.excerpt,
+            Some(entry.source_file),
+            crate::ui::controls::confirm_removal(
+                theme,
+                zh,
+                false,
+                AppCommand::ForgetMemory(id.clone(), entry.id),
+            ),
+        ))
+    }
+    card
+}
 /// Section 3: `instructions` (ADR 148 global instructions + Markdown memory directory & switches).
 pub fn instructions_settings_view(
     theme: Signal<FrostTheme>,
@@ -582,11 +747,10 @@ pub fn instructions_settings_view(
     on_save: Rc<dyn Fn(FullSettingsState)>,
 ) -> View {
     let p = theme.get().palette();
-    let cur = draft.get();
+    let cur = draft.get_untracked();
     let auto_org_sig = signal(cur.memory_auto_organize);
     let pref_learn_sig = signal(cur.memory_preference_learning);
     let save_cb = Rc::clone(&on_save);
-    let ring = p.focus_ring;
 
     view()
         .w_full()
@@ -621,20 +785,7 @@ pub fn instructions_settings_view(
                             .text_size(px(FONT_SIZE_META))
                             .text_color(p.graphite_soft),
                         ),
-                )
-                .child(primary_button(
-                    theme,
-                    if zh { "保存指示与记忆" } else { "Save instructions" },
-                    Some(PeerIconName::Check),
-                    move || {
-                        draft.update(|d| {
-                            d.memory_auto_organize = auto_org_sig.get_untracked();
-                            d.memory_preference_learning = pref_learn_sig.get_untracked();
-                        });
-                        save_cb(draft.get_untracked());
-                        dirty.set(false);
-                    },
-                )),
+                ),
         )
         .child(
             settings_section_card(
@@ -642,9 +793,9 @@ pub fn instructions_settings_view(
                 if zh { "全局工作指示" } else { "Global Instructions" },
                 Some(
                     if zh {
-                        "作为受控 System Context Source 注入全部机器人会话（编辑未保存时切换分区将触发保护拦截）。"
+                        "这些指示适用于所有机器人，与长期授权规则分开保存。"
                     } else {
-                        "Injected as an explicit System Context Source across bots (unsaved edits trigger Guarded Navigation)."
+                        "These instructions apply to all bots."
                     }
                     .to_owned(),
                 ),
@@ -666,11 +817,7 @@ pub fn instructions_settings_view(
                     })
                     .placeholder_color(p.graphite_mute)
                     .caret_color(p.graphite_base)
-                    .focus_visible(move |s| {
-                        s.outline(px(2.0))
-                            .outline_offset(px(1.0))
-                            .outline_color(ring)
-                    })
+                    .focus_visible(move |s| s.bg(theme.get().palette().control_hover))
                     .value(move || draft.with(|d| d.system_instructions.clone()))
                     .on_change(move |v: &str| {
                         draft.update(|d| d.system_instructions = v.to_owned());
@@ -679,11 +826,12 @@ pub fn instructions_settings_view(
                     .label(if zh { "全局指示" } else { "Global instructions" }),
             ),
         )
+        .child(dynamic(move||global_memory(theme,zh)))
         .child(
             settings_section_card(
                 theme,
                 if zh {
-                    "Markdown 记忆目录与整理策略"
+                    "记忆与自动整理"
                 } else {
                     "Markdown Memory & Curation"
                 },
@@ -719,7 +867,7 @@ pub fn instructions_settings_view(
                     if zh { "启用" } else { "Enabled" },
                     Rc::new(move |next| {
                         draft.update(|d| d.memory_auto_organize = next);
-                        dirty.set(true);
+                        save_cb(draft.get_untracked());
                     }),
                 ),
             ))
@@ -742,7 +890,7 @@ pub fn instructions_settings_view(
                         draft.update(|d| {
                             d.memory_preference_learning = next;
                         });
-                        dirty.set(true);
+                        on_save(draft.get_untracked());
                     }),
                 ),
             )),
@@ -752,11 +900,38 @@ pub fn instructions_settings_view(
 /// Section 4: `shortcuts` (Click-to-record binding with explicit `recording_shortcut` suspension,
 /// conflict warning, and Restore Defaults).
 #[allow(clippy::too_many_arguments)]
+pub(super) fn key_names(accel: &str, mac: bool) -> Vec<String> {
+    accel
+        .split('+')
+        .map(|key| match (key, mac) {
+            ("CmdOrCtrl" | "CommandOrControl" | "Command" | "Cmd" | "Meta", true) => "⌘".into(),
+            ("CmdOrCtrl" | "CommandOrControl" | "Control" | "Ctrl", false) => "Ctrl".into(),
+            ("Ctrl" | "Control", true) => "⌃".into(),
+            ("Shift", true) => "⇧".into(),
+            ("Alt" | "Option", true) => "⌥".into(),
+            ("Option", false) => "Alt".into(),
+            ("Comma", _) => ",".into(),
+            ("Period", _) => ".".into(),
+            (k, _) if k.len() == 1 => k.to_uppercase(),
+            _ => key.to_owned(),
+        })
+        .collect()
+}
+
+#[test]
+fn shortcut_labels_are_native() {
+    assert_eq!(key_names("CmdOrCtrl+Shift+n", true), ["⌘", "⇧", "N"]);
+    assert_eq!(
+        key_names("CmdOrCtrl+Shift+n", false),
+        ["Ctrl", "Shift", "N"]
+    );
+}
+
 pub fn shortcuts_settings_view(
     theme: Signal<FrostTheme>,
     zh: bool,
     draft: Signal<FullSettingsState>,
-    dirty: Signal<bool>,
+    _dirty: Signal<bool>,
     recording_shortcut: Signal<bool>,
     on_save: Rc<dyn Fn(FullSettingsState)>,
 ) -> View {
@@ -784,6 +959,7 @@ pub fn shortcuts_settings_view(
                     find_shortcut_conflict(&d.shortcuts, &active_id, &accel)
                 });
                 if let Some(other) = conflict {
+ let accel=key_names(&accel,cfg!(target_os="macos")).join(" ");
                     conflict_notice.set(Some(if zh {
                         format!("快捷键 {accel} 与「{other}」冲突，请换一个组合键。")
                     } else {
@@ -795,7 +971,7 @@ pub fn shortcuts_settings_view(
                             item.accelerator = accel.clone();
                         }
                     });
-                    dirty.set(true);
+                    save_cb(draft.get_untracked());
                     conflict_notice.set(None);
                 }
                 recording_id.set(None);
@@ -820,9 +996,9 @@ pub fn shortcuts_settings_view(
                         )
                         .child(
                             text(if zh {
-                                "点击任意组合键进入录音模式（录音期间自动挂起应用菜单快捷键拦截）。"
+                                "点击右侧键帽后直接按下新组合键即可修改，按 Esc 取消。"
                             } else {
-                                "Click any binding to record a new combo (app menu shortcuts suspend while recording)."
+                                "Click the keys and press a new shortcut. Press Esc to cancel."
                             })
                             .text_size(px(FONT_SIZE_META))
                             .text_color(p.graphite_soft),
@@ -842,18 +1018,7 @@ pub fn shortcuts_settings_view(
                                 recording_id.set(None);
                                 recording_shortcut.set(false);
                                 conflict_notice.set(None);
-                                dirty.set(true);
-                            },
-                        ))
-                        .child(primary_button(
-                            theme,
-                            if zh { "保存快捷键" } else { "Save shortcuts" },
-                            Some(PeerIconName::Check),
-                            move || {
-                                recording_id.set(None);
-                                recording_shortcut.set(false);
-                                dirty.set(false);
-                                save_cb(draft.get_untracked());
+                                on_save(draft.get_untracked());
                             },
                         )),
                 ),
@@ -889,9 +1054,9 @@ pub fn shortcuts_settings_view(
                 Some(
                     if active_rec.is_some() {
                         if zh {
-                            "正在录制组合键… 按 Esc 取消，菜单快捷键已临时挂起。"
+                            "请按下新组合键，按 Esc 取消。"
                         } else {
-                            "Recording shortcut… Press Esc to cancel (menu interception paused)."
+                            "Press a new shortcut or Esc to cancel."
                         }
                     } else if zh {
                         "所有快捷键在桌面端跨页面即时生效，修改冲突将自动拦截提示。"
@@ -913,7 +1078,7 @@ pub fn shortcuts_settings_view(
                         "Press keys…".to_owned()
                     }
                 } else {
-                    sc.accelerator.clone()
+                    key_names(&sc.accelerator,cfg!(target_os="macos")).join(" ")
                 };
                 let hover_bg = pal.control_hover;
                 let ring = pal.focus_ring;
@@ -922,19 +1087,13 @@ pub fn shortcuts_settings_view(
                     theme,
                     title,
                     Some(if zh {
-                        format!("默认：{}", sc.default_accelerator)
+                        format!("默认：{}", key_names(&sc.default_accelerator,cfg!(target_os="macos")).join(" "))
                     } else {
-                        format!("Default: {}", sc.default_accelerator)
+                        format!("Default: {}", key_names(&sc.default_accelerator,cfg!(target_os="macos")).join(" "))
                     }),
                     view()
-                        .h(px(30.0))
-                        .px(px(12.0))
-                        .rounded(px(RADIUS_CHIP))
-                        .bg(if is_rec {
-                            pal.keycap_bg
-                        } else {
-                            pal.control_fill
-                        })
+                        .flex_row().items_center().gap(px(4.)).p(px(4.)).rounded(px(9.))
+                        .bg(if is_rec {pal.control_fill} else {pal.control_fill.opacity(0.)})
                         .hover(move |s| if is_rec { s } else { s.bg(hover_bg) })
                         .focus_visible(move |s| {
                             s.outline(px(2.0))
@@ -955,16 +1114,13 @@ pub fn shortcuts_settings_view(
                             }
                         })
                         .label(btn_label.clone())
-                        .child(
-                            text(btn_label)
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_rec {
-                                    pal.keycap_fg
-                                } else {
-                                    pal.graphite_base
-                                }),
-                        ),
+                        .children(if is_rec {vec![btn_label]} else {key_names(&sc.accelerator,cfg!(target_os="macos"))}.into_iter().map(move |key|{
+                        view().h(px(24.)).min_w(px(24.)).px(px(5.)).rounded(px(6.)).border_1().border_color(pal.hairline)
+                        .bg(if theme.get().is_dark(){pal.control_fill}else{pal.paper_raised})
+                        .style_with(move |s|s.shadow(crate::ui::theme::segment_active_shadow(theme.get())))
+                        .items_center().justify_center()
+                        .child(text(key).text_size(px(FONT_SIZE_BODY)).font_weight(FontWeight::MEDIUM).text_color(pal.graphite_base))
+                        })),
                 ));
             }
             card
@@ -1107,7 +1263,8 @@ mod slider_tests {
         app.wait_for("text:preview=70 saves=12").unwrap();
         app.drop_held().unwrap();
         app.wait_for("text:preview=70 saves=13").unwrap();
-        for _ in 0..6 {
+        // The save button no longer precedes the theme controls.
+        for _ in 0..5 {
             app.press_key("tab").unwrap();
         }
         for (key, expected, count) in [

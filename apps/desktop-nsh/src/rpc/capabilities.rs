@@ -232,7 +232,7 @@ pub fn decode_mcp_servers(installed_raw: &Value, caps_raw: Option<&Value>) -> Ve
             let status_str = health_obj
                 .and_then(|h| h.get("status").and_then(Value::as_str))
                 .or_else(|| s.get("status").and_then(Value::as_str))
-                .unwrap_or("ready");
+                .unwrap_or("unknown");
             let connected = s
                 .get("connected")
                 .and_then(Value::as_bool)

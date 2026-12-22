@@ -142,6 +142,45 @@ impl Host<'_> {
         }
     }
 
+    pub(super) fn codex_checkout(
+        &self,
+        identity: &peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+        primary: Option<&Path>,
+    ) -> Result<crate::harness::WorkerCheckout, &'static str> {
+        use crate::harness::WorkerCheckout;
+        let error = "runtime_checkout_unverified";
+        self.authority().map_err(|_| error)?;
+        let token = self.claims.worker.as_ref().ok_or(error)?.token.clone();
+        let lease = &self.run.owner().host_id;
+        if identity.worktree_id.is_some() {
+            WorkerCheckout::bind(
+                &self.home,
+                &self.workspace,
+                primary.ok_or(error)?,
+                identity,
+                token,
+                lease,
+            )
+        } else {
+            // begin_external_worker_turn has already verified this root against the registration.
+            if self
+                .git_common_dir_for(&self.workspace)
+                .map_err(|_| error)?
+                .is_some()
+            {
+                return Err(error);
+            }
+            WorkerCheckout::bind_in_place(
+                &self.home,
+                &self.workspace,
+                &self.workspace,
+                identity,
+                Some(token),
+                lease,
+                false,
+            )
+        }
+    }
     pub(super) fn admit_worker_checkout(&self) -> Result<(), HostError> {
         if let Some(worker) = &self.claims.worker {
             worker.admit()?;

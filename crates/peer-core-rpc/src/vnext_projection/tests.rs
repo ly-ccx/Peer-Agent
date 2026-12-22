@@ -372,7 +372,42 @@ async fn read_projection_v1_live_route_and_registration_guard() {
         reconcile(&ctx, command).unwrap()["status"],
         "pending_reconciliation"
     );
-    assert_eq!(handler(&ctx, params).unwrap(), page);
+    assert_eq!(handler(&ctx, params.clone()).unwrap(), page);
+    let (_, skip) =
+        crate::project_io::operation("project.bot.confirmSkipUnknown", &params).unwrap();
+    let mut q = json!({"workspaceId":w.workspace_id,"botId":b,"logicalConversationId":l,
+        "actionId":format!("confirm_skip_unknown-{a}"),"attemptId":a,"expectedVersion":action["version"],"operationId":"skip"});
+    assert_eq!(skip(&ctx, q.clone()).unwrap_err().code, -32602);
+    q["confirmed"] = json!(true);
+    for (field, value) in [
+        ("confirmed", json!(false)),
+        ("attemptId", json!("other")),
+        ("expectedVersion", json!(1)),
+        ("botId", json!("other")),
+        ("actionId", action["actionId"].clone()),
+    ] {
+        let mut forged = q.clone();
+        forged[field] = value;
+        assert!(skip(&ctx, forged).is_err());
+    }
+    assert_eq!(handler(&ctx, params.clone()).unwrap(), page);
+    // A single confirmation survives takeover. The original expectedVersion
+    // remains mandatory even when rebuilding the projection under the new fence.
+    let receipt = skip(&ctx, q.clone()).unwrap();
+    let refreshed = handler(&ctx, params.clone()).unwrap();
+    assert_ne!(refreshed["generation"], page["generation"]);
+    assert_eq!(
+        refreshed["attempts"][0]["version"],
+        action["version"].as_u64().unwrap() + 1
+    );
+    assert_eq!(receipt, json!({"status":"committed","receipt":a}));
+    assert_eq!(skip(&ctx, q.clone()).unwrap(), receipt);
+    q["operationId"] = json!("new");
+    assert!(skip(&ctx, q).is_err());
+    let current = handler(&ctx, params).unwrap();
+    assert_eq!(current["attempts"][0]["state"], "cancelled");
+    assert_eq!(current["attempts"][0]["retryable"], false);
+    assert_eq!(current["attempts"][0]["actionIds"], json!([]));
 }
 
 #[tokio::test]

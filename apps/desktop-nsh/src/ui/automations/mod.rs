@@ -42,6 +42,7 @@ pub struct AutomationCallbacks {
 
 /// Renders the Frost v2 `AutomationCenter` modal overlay.
 pub fn automation_center_overlay(
+    presence: crate::ui::motion::Presence,
     theme: Signal<FrostTheme>,
     zh: bool,
     state: AutomationCenterState,
@@ -52,7 +53,7 @@ pub fn automation_center_overlay(
     let tab_sig = signal(0usize); // 0 = Routines & Watches, 1 = Recent Runs, 2 = Proposals
     let show_create = signal(false);
     let title_sig = signal(String::new());
-    let schedule_sig = signal("每日 09:00".to_owned());
+
     let cron_sig = signal("0 9 * * *".to_owned());
     let tz_sig = signal("Asia/Shanghai".to_owned());
     let prompt_sig = signal(String::new());
@@ -62,38 +63,26 @@ pub fn automation_center_overlay(
     let close_x = Rc::clone(&callbacks.on_close);
     let create_cb = Rc::clone(&callbacks.on_create);
 
-    let prop_count = state.proposals.len();
-    let tab_options = vec![
-        (
-            0usize,
-            if zh {
-                format!("例行与守望 ({})", state.routines.len())
-            } else {
-                format!("Routines ({})", state.routines.len())
-            },
-        ),
-        (
-            1usize,
-            if zh {
-                format!("运行记录 ({})", state.runs.len())
-            } else {
-                format!("Runs ({})", state.runs.len())
-            },
-        ),
-        (
-            2usize,
-            if zh {
-                format!("待审提议 ({prop_count})")
-            } else {
-                format!("Proposals ({prop_count})")
-            },
-        ),
-    ];
-
+    let submitted = signal(None::<(std::time::Instant, String, String)>);
+    let initial_counts = state.clone();
     let bots_for_create = bots.clone();
+    let surface = use_context::<crate::ui::shell_wave4::SurfaceState>();
+    effect(move || {
+        if let Some((start, title, prompt)) = submitted.get()
+            && let Some(s) = surface
+            && s.0
+                .with(|s| s.automation_created.is_some_and(|t| t >= start))
+        {
+            if title == title_sig.get_untracked() && prompt == prompt_sig.get_untracked() {
+                title_sig.set(String::new());
+                prompt_sig.set(String::new());
+                show_create.set(false);
+            }
+            submitted.set(None);
+        }
+    });
     let modal_card = popover_card(theme)
-        .w(px(760.0))
-        .max_h(px(680.0))
+        .w(move||px(760_f32.min(nsh_core::element::window().width.0-32.))).h(move||px(680_f32.min(nsh_core::element::window().height.0-36.)))
         .rounded(px(RADIUS_PANEL))
         .p(px(20.0))
         .flex_col()
@@ -148,6 +137,7 @@ pub fn automation_center_overlay(
                         )),
                 ),
         )
+        .child(crate::ui::shell_wave4::feedback(theme,zh))
         // Optional inline create form
         .child(dynamic(move || {
             if !show_create.get() {
@@ -157,7 +147,7 @@ pub fn automation_center_overlay(
             let bots_snap = bots_for_create.clone();
             let ws_opts: Vec<(usize, String)> = bots_snap
                 .iter()
-                .take(4)
+
                 .enumerate()
                 .map(|(i, b)| (i, b.display_name().to_owned()))
                 .collect();
@@ -187,13 +177,6 @@ pub fn automation_center_overlay(
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(view().w(px(120.0)).child(recessed_input(
-                        theme,
-                        move || schedule_sig.get(),
-                        "每日 09:00",
-                        "automation-schedule",
-                        move |v| schedule_sig.set(v.to_owned()),
-                    )))
                     .child(view().w(px(110.0)).child(recessed_input(
                         theme,
                         move || cron_sig.get(),
@@ -214,7 +197,7 @@ pub fn automation_center_overlay(
                     theme,
                     if zh { "绑定工作区" } else { "Bound workspace" },
                     None,
-                    segmented_control(theme, ws_idx_sig, ws_opts),
+                    crate::ui::native_menu::picker(theme,ws_idx_sig,ws_opts,Rc::new(|_|{})),
                 ))
             })
             .child(settings_row(
@@ -255,11 +238,12 @@ pub fn automation_center_overlay(
                             } else {
                                 raw_title.trim().to_owned()
                             };
+                            submitted.set(Some((std::time::Instant::now(),raw_title,prompt_sig.get_untracked())));
                             cb(AutomationRoutineItem {
                                 id: format!("rt-custom-{}", title.len()),
                                 title,
                                 kind: "routine".to_owned(),
-                                schedule_label: schedule_sig.get_untracked(),
+                                schedule_label:cron_sig.get_untracked(),
                                 cron_expr: cron_sig.get_untracked(),
                                 timezone: tz_sig.get_untracked(),
                                 workspace_id: chosen
@@ -274,27 +258,32 @@ pub fn automation_center_overlay(
                                 last_run_status: Some("scheduled".to_owned()),
                                 next_run_label: Some("待首次触发".to_owned()),
                             });
-                            title_sig.set(String::new());
-                            prompt_sig.set(String::new());
-                            show_create.set(false);
+
                         },
                     )),
             )
         }))
         // Borderless tabs
-        .child(segmented_control(theme, tab_sig, tab_options))
+        .child(dynamic(move || {
+            let counts=|state:&AutomationCenterState| (state.routines.len(),state.runs.len(),state.proposals.len());
+            let (routines,runs,proposals)=surface.map(|s|s.0.with(|s|counts(&s.automations))).unwrap_or_else(||counts(&initial_counts));
+            segmented_control(theme,tab_sig,vec![
+                (0usize, if zh { format!("例行与守望 ({routines})") } else { format!("Routines ({routines})") }),
+                (1usize, if zh { format!("运行记录 ({runs})") } else { format!("Runs ({runs})") }),
+                (2usize, if zh { format!("待审提议 ({proposals})") } else { format!("Proposals ({proposals})") }),
+            ])
+        }))
         // Tab body
         .child(scroll().flex_1().w_full().child(dynamic(move || {
             let pal = theme.get().palette();
+            let latest=surface.map(|s|s.0.with(|s|s.automations.clone()));
+            let state=latest.as_ref().unwrap_or(&state);
             match tab_sig.get() {
                 1 => {
                     let mut col = view().w_full().flex_col().gap(px(10.0));
+                    if state.runs.is_empty(){col=col.child(text(if zh{"暂无运行记录"}else{"No runs yet"}).text_color(pal.graphite_soft));}
                     for run in &state.runs {
-                        let tone = if run.status == "succeeded" {
-                            StatusTone::Good
-                        } else {
-                            StatusTone::Warn
-                        };
+                        let tone=StatusTone::from_status(&run.status);
                         col = col.child(
                             raised_section_card(theme)
                                 .w_full()
@@ -322,7 +311,7 @@ pub fn automation_center_overlay(
                                         )
                                         .child(neutral_badge(
                                             theme,
-                                            format!("{} · {}", run.started_at, run.duration_label),
+                                            format!("{} · {}", crate::local_time::date_time(&run.started_at), run.duration_label),
                                         )),
                                 )
                                 .child(
@@ -418,6 +407,7 @@ pub fn automation_center_overlay(
                 }
                 _ => {
                     let mut col = view().w_full().flex_col().gap(px(10.0));
+                    if state.routines.is_empty(){col=col.child(text(if zh{"暂无自动化，点击「新建自动化」设置时间与执行机器人。"}else{"Create a routine to schedule work."}).text_color(pal.graphite_soft));}
                     for rt in &state.routines {
                         let rid_pause = rt.id.clone();
                         let rid_run = rt.id.clone();
@@ -425,9 +415,9 @@ pub fn automation_center_overlay(
                         let pause_cb = Rc::clone(&callbacks.on_toggle_paused);
                         let run_cb = Rc::clone(&callbacks.on_run_now);
                         let tone = if rt.paused {
-                            StatusTone::Neutral
+                            StatusTone::Idle
                         } else {
-                            StatusTone::Good
+                            StatusTone::Success
                         };
 
                         col = col.child(
@@ -496,7 +486,7 @@ pub fn automation_center_overlay(
                                                     if zh { "立即运行" } else { "Run now" },
                                                     Some(PeerIconName::Play),
                                                     move || run_cb(rid_run.clone()),
-                                                )),
+                                                )).child(crate::ui::controls::confirm_removal(theme,zh,false,crate::state::AppCommand::DeleteAutomation(rt.id.clone(),rt.revision))),
                                         ),
                                 )
                                 .child(
@@ -516,9 +506,8 @@ pub fn automation_center_overlay(
                                         .justify_between()
                                         .child(
                                             text(format!(
-                                                "{} ({}) · {} · {}",
+                                                "{} · {} · {}",
                                                 rt.schedule_label,
-                                                rt.cron_expr,
                                                 rt.timezone,
                                                 rt.workspace_name
                                             ))
@@ -527,7 +516,7 @@ pub fn automation_center_overlay(
                                         )
                                         .when_some(rt.next_run_label.clone(), |r, nxt| {
                                             r.child(
-                                                text(nxt)
+                                                text(crate::local_time::date_time(&nxt))
                                                     .text_size(px(FONT_SIZE_MICRO))
                                                     .text_color(pal.graphite_soft),
                                             )
@@ -541,17 +530,27 @@ pub fn automation_center_overlay(
         })));
 
     overlay()
+        .pointer_events(move || presence.pointer())
+        .accessibility_elements_hidden(move || !presence.interactive.get())
+        .on_cancel(move || (callbacks.on_close)())
         .w_full()
         .h_full()
         .child(
             view()
                 .absolute()
                 .inset_0()
-                .bg(p.modal_scrim)
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .bg(p.modal_scrim)
+                        .bind_opacity(&presence.scrim)
+                        .pointer_events(nsh_core::PointerEvents::None),
+                )
                 .items_center()
                 .justify_center()
                 .on_press(move || close_bg())
-                .child(view().on_press(|| {}).child(modal_card)),
+                .child(presence.bind(view().on_press(|| {}).child(modal_card))),
         )
         .into_element()
 }

@@ -1974,11 +1974,30 @@ pub fn read(
                 )
             };
             ids.push(act.action_id.clone());
+            if st == AttemptState::EffectUnknown {
+                let skip = action(
+                    act.subject.clone(),
+                    id,
+                    a.version,
+                    "confirm_skip_unknown",
+                    2,
+                    "确认忽略旧回合，继续后续消息",
+                    "Skip this turn and continue",
+                );
+                ids.push(skip.action_id.clone());
+                actions.push(skip);
+            }
             actions.push(act)
         }
-        let failure_opt = (st == AttemptState::Failed)
-            .then(|| attempt_failure(a))
-            .transpose()?;
+        let failure_opt = match st {
+            AttemptState::Failed => Some(attempt_failure(a)?),
+            AttemptState::EffectUnknown => a
+                .diagnostic_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<FailureV1>(raw).ok())
+                .and_then(|f| f.for_unknown(id)),
+            _ => None,
+        };
         let duration_ms = failure_opt
             .as_ref()
             .and_then(FailureV1::duration_ms)
@@ -1987,6 +2006,7 @@ pub fn read(
                     .then_some((a.updated_at - a.created_at) as u64)
             });
         attempts.push(TurnAttemptProjection {
+            created_at_ms: u64::try_from(a.created_at).ok().filter(|t| *t > 0),
             input_id: a.input_id.clone(),
             attempt_id: id.clone(),
             parent_attempt_id: a.parent_attempt_id.clone(),
@@ -1999,7 +2019,7 @@ pub fn read(
             version: a.version as u64,
             failure: failure_opt,
             duration_ms,
-            retryable: a.retryable != 0,
+            retryable: st != AttemptState::EffectUnknown && a.retryable != 0,
             message_id: a.timeline_message_id.clone(),
             action_ids: ids,
         })

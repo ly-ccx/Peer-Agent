@@ -561,6 +561,49 @@ impl ExecutionResourceStore {
     }
 
     /// A removed checkout can still have a retained claim on its path or contents.
+    // The owner preview is read-only. Mirror the existing, scoped reaper
+    // used by reserve so an already abandoned claim cannot block admission
+    // to the very operation that would reconcile it.
+    pub fn inspect_owner_cleanup(
+        &self,
+        checkout: &Path,
+        target: &Path,
+        common: &Path,
+    ) -> Result<Option<ResourceBlocker>, ResourceError> {
+        let resources = [
+            scopes::directory_resource(checkout, true)?,
+            scopes::directory_resource(target, false)?,
+            scopes::git_common_resource(common.to_str().ok_or(ResourceError::Scope)?)?,
+        ];
+        self.read(|c| {
+            let abandoned = records(c, None)?
+                .into_iter()
+                .filter(|r| owned_reap_reason(r, &OwnerReapMode::Abandoned, "").is_some())
+                .map(|r| r.id)
+                .collect::<Vec<_>>();
+            let ignored = abandoned.iter().map(String::as_str).collect::<Vec<_>>();
+            if let Some(b) = find_owned_conflict(c, &resources, &ignored)? {
+                return Ok(Some(b));
+            }
+            for raw in claims::claims(c, None)? {
+                if super::reaper::reclaimable_on_reserve(&raw) {
+                    continue;
+                }
+                let held = scopes::ResourceIdentity {
+                    resource_ref: super::text(&raw["resourceRef"])?.into(),
+                    identity: super::text(&raw["identity"])?.into(),
+                };
+                if let Some(resource) = resources.iter().find(|r| conflicts(&held, r)) {
+                    return Ok(Some(ResourceBlocker::for_legacy(
+                        &raw,
+                        &resource.resource_ref,
+                    )?));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     pub fn inspect_worktree_cleanup(
         &self,
         checkout: &Path,

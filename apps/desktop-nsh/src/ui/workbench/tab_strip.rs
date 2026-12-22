@@ -68,6 +68,8 @@ pub fn workbench_tab_strip(
     on_select: impl Fn(WorkbenchTabId) + Copy + 'static,
 ) -> View {
     let mut track = view()
+        .self_start()
+        .max_w(percentage(1.0))
         .p(px(3.0))
         .rounded(px(RADIUS_CONTROL))
         .bg(move || theme.get().palette().segment_track)
@@ -134,4 +136,70 @@ pub fn workbench_tab_strip(
     }
 
     track
+}
+
+pub(super) fn compact(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    tab: Signal<WorkbenchTabId>,
+) -> View {
+    use crate::ui::native_menu::{Item, menu_button};
+    let zh = strings.locale.is_zh();
+    let main = [
+        WorkbenchTabId::Files,
+        WorkbenchTabId::Documents,
+        WorkbenchTabId::Changes,
+    ];
+    let mut row = view()
+        .flex_row()
+        .w_full()
+        .items_center()
+        .gap(px(4.))
+        .flex_shrink_0();
+    for t in main {
+        row = row.child(
+            view()
+                .px(px(10.))
+                .h(px(30.))
+                .rounded(px(RADIUS_CHIP))
+                .justify_center()
+                .bg(move || {
+                    if t == tab.get() {
+                        theme.get().selected_on_card()
+                    } else {
+                        theme.get().palette().paper_sheet.opacity(0.)
+                    }
+                })
+                .hover(move |s| s.bg(theme.get().palette().control_hover))
+                .cursor_pointer()
+                .label(t.label(strings))
+                .on_press(move || tab.set(t))
+                .child(
+                    text(t.label(strings))
+                        .text_size(px(13.))
+                        .text_color(move || theme.get().palette().graphite_base),
+                ),
+        );
+    }
+    row.child(view().flex_1()).child(dynamic(move || {
+        let current = tab.get();
+        let label = if !main.contains(&current) {
+            current.label(strings)
+        } else if zh {
+            "更多"
+        } else {
+            "More"
+        };
+        menu_button(theme, label.into(), move || {
+            WorkbenchTabId::ALL
+                .iter()
+                .filter(|t| !main.contains(t))
+                .map(|&t| {
+                    let mut item = Item::new(t.label(strings), move || tab.set(t));
+                    item.checked = t == current;
+                    Some(item)
+                })
+                .collect()
+        })
+    }))
 }

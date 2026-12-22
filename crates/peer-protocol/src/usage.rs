@@ -52,6 +52,11 @@ pub const MAX_REQUEST_BREAKDOWN_BYTES: usize = 128 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RequestSpend {
+    /// Sent request options. These do not assert fulfillment or pricing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     pub id: String,
     pub at: String,
     pub group_id: String,

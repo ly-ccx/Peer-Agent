@@ -23,11 +23,11 @@ use nsh_platform_macos::{
     self as platform,
     objc2::{AnyThread, MainThreadMarker, MainThreadOnly, rc::autoreleasepool, runtime::AnyObject},
     objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions,
-        NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey,
-        NSColor, NSDeviceRGBColorSpace, NSEventMask, NSImage, NSView, NSVisualEffectBlendingMode,
-        NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
-        NSWindowStyleMask, NSWindowTitleVisibility,
+        NSAppearanceCustomization, NSApplication, NSApplicationActivationPolicy,
+        NSAutoresizingMaskOptions, NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep,
+        NSBitmapImageRepPropertyKey, NSColor, NSDeviceRGBColorSpace, NSEventMask, NSImage, NSView,
+        NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+        NSVisualEffectView, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
     },
     objc2_foundation::{
         NSData, NSDate, NSDefaultRunLoopMode, NSDictionary, NSPoint, NSRect, NSSize,
@@ -41,6 +41,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) fn reduce_motion() -> bool {
+    platform::objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
 const WINDOW_WIDTH: i32 = 1280;
 const WINDOW_HEIGHT: i32 = 860;
 const RETINA_WIDTH: isize = 2560;
@@ -290,6 +293,28 @@ fn run_silent_perf_probe() -> ExitCode {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(0);
     if idle_hold_secs > 0 {
+        if env::var_os("PEER_NSH_MOTION_PROBE").is_some() {
+            bridge.send_ui_command(AppCommand::SetWorkPanelOpen(false));
+            pump_run_loop(&app, Duration::from_millis(550));
+            for cmd in [
+                AppCommand::SetUsageModalOpen(true),
+                AppCommand::SetUsageModalOpen(false),
+                AppCommand::SetWorkPanelOpen(true),
+                AppCommand::SetWorkPanelOpen(false),
+                AppCommand::SetCapturePopover(CapturePopoverMode::RuntimeCapsule),
+                AppCommand::SetCapturePopover(CapturePopoverMode::None),
+            ] {
+                let before = ui::motion::counters().0;
+                let label = format!("{cmd:?}");
+                bridge.send_ui_command(cmd);
+                pump_run_loop(&app, Duration::from_millis(450));
+                let (started, active) = ui::motion::counters();
+                eprintln!(
+                    "motion probe {label} started={} active={active}",
+                    started - before
+                );
+            }
+        }
         let snap_before = bridge.snapshot();
         println!(
             "PERF_PROBE_IDLE_START pid={} daemon_pid={}",
@@ -323,6 +348,7 @@ fn run_silent_perf_probe() -> ExitCode {
         "coreReadyMs": (core_ready_ms * 100.0).round() / 100.0,
         "firstFrameMs": (first_frame_ms * 100.0).round() / 100.0,
         "idleHoldSecs": idle_hold_secs,
+        "motionCounters":ui::motion::counters(),
         "lastError": snap.last_error,
     });
     if let Ok(text) = serde_json::to_string_pretty(&report) {
@@ -334,12 +360,18 @@ fn run_silent_perf_probe() -> ExitCode {
 
     surface.stop();
     bridge.shutdown_blocking(true, Duration::from_secs(5));
+    if env::var_os("PEER_NSH_MOTION_PROBE").is_some() {
+        eprintln!("motion after stop active={}", ui::motion::counters().1);
+    }
     if visible || focused || active || !snap.connected {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
     }
 }
+
+mod composer_capture;
+mod regression_capture;
 
 fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     if let Err(err) = fs::create_dir_all(capture_dir) {
@@ -357,7 +389,23 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
 
     let bridge = RuntimeBridge::global();
     bridge.set_embedded_capture(true);
-    bridge.start_core_worker();
+    let boot = matches!(
+        env::var("PEER_NSH_CAPTURE_SUITE").as_deref(),
+        Ok("startup"
+            | "startup-glass"
+            | "startup-glass-probe"
+            | "startup-glass-texture"
+            | "startup-error-centered")
+    );
+    if env::var("PEER_NSH_CAPTURE_SUITE").as_deref() == Ok("startup-error-centered") {
+        bridge.update_snapshot(|s| {
+            s.locale = "zh-CN".into();
+            s.last_error = Some("暂时无法连接本地服务，请稍后重试。".into());
+        });
+    }
+    if !boot {
+        bridge.start_core_worker();
+    }
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
@@ -396,7 +444,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
 
     // Wait up to 8s for LocalCoreClient bootstrap + initial render commit.
     let ready_deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < ready_deadline {
+    while !boot && Instant::now() < ready_deadline {
         pump_run_loop(&app, Duration::from_millis(60));
         if bridge.snapshot().ready {
             break;
@@ -404,15 +452,118 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     }
 
     let capture_suite = env::var("PEER_NSH_CAPTURE_SUITE").unwrap_or_default();
-    let is_real_parity = capture_suite.eq_ignore_ascii_case("real-parity");
-    let is_wave2 = capture_suite.eq_ignore_ascii_case("wave2");
+    let follow = capture_suite == "follow-system";
+    let privacy = capture_suite == "privacy-guide";
+    let regression = regression_capture::shots(&capture_suite);
+    let scenes = regression.is_some();
+    let actions = capture_suite == "message-actions";
+    let unlock = capture_suite == "queue-unlock";
+    let surfaces = capture_suite == "surfaces";
+    let wb = capture_suite == "workbench";
+    let proof = capture_suite == "settings-proof";
+    let usage_proof = capture_suite == "usage-proof";
+    let is_real_parity = usage_proof || capture_suite.eq_ignore_ascii_case("real-parity");
+    let glass_probe = capture_suite == "glass-probe";
+    let composer = capture_suite == "composer" || glass_probe;
+    let is_wave2 = composer || capture_suite.eq_ignore_ascii_case("wave2");
     let is_wave3 = capture_suite.eq_ignore_ascii_case("wave3");
-    let is_wave4 = capture_suite.eq_ignore_ascii_case("wave4");
+    let is_wave4 = proof || capture_suite.eq_ignore_ascii_case("wave4");
     let is_wave5 = capture_suite.eq_ignore_ascii_case("wave5");
     let is_wave6 = capture_suite.eq_ignore_ascii_case("wave6");
 
     // Hydrate rich verification scene (preserving live Core connection/generation/PID metadata).
-    if is_real_parity {
+    let mut capture_matter = None;
+    if follow {
+        surface.set_appearance(platform::Appearance::System);
+        bridge.send_ui_command(AppCommand::OpenSettingsSection(SettingsSection::Appearance));
+        pump_run_loop(&app, Duration::from_millis(300));
+    } else if privacy {
+        bridge.update_snapshot(apply_wave5_verification_fixture);
+        pump_run_loop(&app, Duration::from_millis(250));
+    } else if scenes {
+        let mut scene = bridge.snapshot();
+        assert!(scene.ready && scene.connected && bridge.is_embedded_capture());
+        regression_capture::prepare(&mut scene, capture_dir, &capture_suite);
+        assert!(bridge.capture_scene.set(Box::new(scene)).is_ok());
+        bridge.ui_wake().notify_waiters();
+        pump_run_loop(&app, Duration::from_millis(250));
+        bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
+    } else if actions {
+        bridge.update_snapshot(|s| composer_capture::prepare_actions(s, capture_dir));
+        pump_run_loop(&app, Duration::from_millis(250));
+        bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
+    } else if unlock {
+        let ws = bridge
+            .snapshot()
+            .bots
+            .iter()
+            .find(|b| !b.is_global())
+            .expect("isolated queue fixture")
+            .workspace_id
+            .clone();
+        bridge.send_ui_command(AppCommand::SelectWorkspace(ws.clone()));
+        bridge.send_worker_command(AppCommand::RequestConversation {
+            workspace_id: ws.clone(),
+            before: None,
+        });
+        bridge.send_worker_command(AppCommand::RequestProjection(ws));
+    } else if surfaces {
+        let until = Instant::now() + Duration::from_secs(14);
+        loop {
+            pump_run_loop(&app, Duration::from_millis(150));
+            let s = bridge.snapshot();
+            if s.ready
+                && !s.groups.is_empty()
+                && !s.automations.routines.is_empty()
+                && !s.capabilities.installed_skills.is_empty()
+                && !s.remote_access.unavailable
+            {
+                break;
+            }
+            assert!(Instant::now() < until, "Missing live surface seed");
+        }
+    } else if wb {
+        let snap = bridge.snapshot();
+        let bot = snap
+            .bots
+            .iter()
+            .find(|b| !b.is_global())
+            .expect("isolated project fixture");
+        bridge.send_ui_command(AppCommand::SelectWorkspace(bot.workspace_id.clone()));
+        bridge.send_worker_command(AppCommand::RequestProjection(bot.workspace_id.clone()));
+        bridge.send_ui_command(AppCommand::SetRightPanelRoute(RightPanelRoute::Workbench(
+            crate::ui::workbench::WorkbenchTabId::Files,
+        )));
+        let until = Instant::now() + Duration::from_secs(12);
+        loop {
+            pump_run_loop(&app, Duration::from_millis(100));
+            let s = bridge.snapshot();
+            if let Some(w) = s.workbench_workspaces.get(&bot.workspace_id) {
+                let files = w.dir_entries.len();
+                let changes = w.git_changes.as_ref().map_or(0, |g| g.files.len());
+                eprintln!("workbench files={files} changes={changes}");
+                assert!(files > 0 && changes > 0 && !w.pages.is_empty());
+                if let Some(m) = s
+                    .projections
+                    .get(&bot.workspace_id)
+                    .and_then(|p| p.items.first())
+                {
+                    if capture_matter.is_none() {
+                        capture_matter = Some(m.matter_id.clone());
+                        bridge.send_worker_command(AppCommand::LoadMatterDetail {
+                            workspace_id: bot.workspace_id.clone(),
+                            matter_id: m.matter_id.clone(),
+                        });
+                    }
+                    if let Some(detail) = s.matter_details.get(&m.matter_id) {
+                        assert!(detail.activities.len() >= 2 && !detail.spec_markdown.is_empty());
+                        break;
+                    }
+                }
+            }
+            assert!(Instant::now() < until, "workbench hydration timeout");
+        }
+    } else if is_real_parity {
         // Strictly live peer-native data (ZERO mock fixtures!): wait until sidecar hydration
         // populates grouped providers and the dynamic runtime catalog.
         let hydrate_deadline = Instant::now() + Duration::from_secs(20);
@@ -444,16 +595,280 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
         pump_run_loop(&app, Duration::from_millis(320));
     } else if is_wave2 {
-        bridge.update_snapshot(apply_wave2_verification_fixture);
+        if composer {
+            bridge.update_snapshot(|s| composer_capture::prepare(s, false, capture_dir));
+        } else {
+            bridge.update_snapshot(apply_wave2_verification_fixture);
+        }
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
         pump_run_loop(&app, Duration::from_millis(300));
-    } else if bridge.snapshot().bots.len() < 2 {
+    } else if !boot && bridge.snapshot().bots.len() < 2 {
         bridge.update_snapshot(apply_wave1_verification_fixture);
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
         pump_run_loop(&app, Duration::from_millis(250));
     }
 
-    let specs: Vec<ShotSpec> = if is_real_parity {
+    let specs: Vec<ShotSpec> = if follow {
+        [("explicit", "explicit-2x.png"), ("system", "system-2x.png")]
+            .into_iter()
+            .map(|(key, file)| ShotSpec {
+                key,
+                file,
+                theme: FrostTheme::Paper,
+                select_bot_idx: None,
+                mode: ShellViewMode::SettingsCenter,
+                settings_section: Some(SettingsSection::Appearance),
+                select_group: None,
+                popover: CapturePopoverMode::None,
+                right_route: None,
+                bot_drawer_open: false,
+            })
+            .collect()
+    } else if privacy {
+        [
+            ("recheckPaper", "recheck-paper-2x.png", FrostTheme::Paper),
+            ("guidePaper", "guide-paper-2x.png", FrostTheme::Paper),
+            (
+                "recheckDark",
+                "recheck-obsidian-2x.png",
+                FrostTheme::Obsidian,
+            ),
+            ("guideDark", "guide-obsidian-2x.png", FrostTheme::Obsidian),
+        ]
+        .into_iter()
+        .map(|(key, file, theme)| ShotSpec {
+            key,
+            file,
+            theme,
+            select_bot_idx: None,
+            mode: ShellViewMode::SettingsCenter,
+            settings_section: Some(SettingsSection::Rules),
+            select_group: None,
+            popover: CapturePopoverMode::None,
+            right_route: None,
+            bot_drawer_open: false,
+        })
+        .collect()
+    } else if let Some(shots) = regression {
+        shots
+    } else if actions {
+        [
+            ("actionsPaper", "actions-paper-2x.png", FrostTheme::Paper),
+            (
+                "actionsObsidian",
+                "actions-obsidian-2x.png",
+                FrostTheme::Obsidian,
+            ),
+        ]
+        .into_iter()
+        .map(|(key, file, theme)| ShotSpec {
+            key,
+            file,
+            theme,
+            select_bot_idx: Some(1),
+            mode: ShellViewMode::Main,
+            settings_section: None,
+            select_group: None,
+            popover: CapturePopoverMode::None,
+            right_route: None,
+            bot_drawer_open: false,
+        })
+        .collect()
+    } else if unlock {
+        let idx = bridge
+            .snapshot()
+            .bots
+            .iter()
+            .position(|b| !b.is_global())
+            .unwrap();
+        [
+            (
+                "blocked",
+                "queue-effect-unknown-blocked-paper-2x.png",
+                FrostTheme::Paper,
+            ),
+            (
+                "unlock",
+                "queue-effect-unknown-unlock-paper-2x.png",
+                FrostTheme::Paper,
+            ),
+            (
+                "unlockDark",
+                "queue-effect-unknown-unlock-obsidian-2x.png",
+                FrostTheme::Obsidian,
+            ),
+        ]
+        .into_iter()
+        .map(|(key, file, theme)| ShotSpec {
+            key,
+            file,
+            theme,
+            select_bot_idx: Some(idx),
+            mode: ShellViewMode::Main,
+            settings_section: None,
+            select_group: None,
+            popover: CapturePopoverMode::None,
+            right_route: None,
+            bot_drawer_open: false,
+        })
+        .collect()
+    } else if surfaces {
+        use SettingsSection::*;
+        let idx = bridge
+            .snapshot()
+            .bots
+            .iter()
+            .position(|b| !b.is_global())
+            .unwrap();
+        [
+            ("drawer", "bot-drawer-paper-2x.png", None),
+            ("drawerDark", "bot-drawer-obsidian-2x.png", None),
+            ("automations", "automations-paper-2x.png", None),
+            ("capabilities", "capabilities-paper-2x.png", None),
+            ("group", "group-chat-paper-2x.png", None),
+            ("onboarding", "onboarding-paper-2x.png", None),
+            ("search", "search-paper-2x.png", None),
+            ("tray", "tray-paper-2x.png", None),
+            (
+                "general",
+                "settings-general-autosave-paper-2x.png",
+                Some(General),
+            ),
+            (
+                "appearanceDark",
+                "settings-appearance-autosave-obsidian-2x.png",
+                Some(Appearance),
+            ),
+            (
+                "securityDark",
+                "settings-security-permissions-obsidian-2x.png",
+                Some(Rules),
+            ),
+            ("pins", "roster-pinned-grid-paper-2x.png", None),
+            ("pinsDark", "roster-pinned-grid-obsidian-2x.png", None),
+            ("queue", "queue-blocker-banner-paper-2x.png", None),
+            ("memory", "settings-memory-paper-2x.png", Some(Instructions)),
+            ("security", "settings-security-paper-2x.png", Some(Rules)),
+            ("remote", "settings-remote-paper-2x.png", Some(Remote)),
+            ("updates", "settings-updates-paper-2x.png", Some(Updates)),
+        ]
+        .into_iter()
+        .map(|(key, file, settings_section)| ShotSpec {
+            key,
+            file,
+            settings_section,
+            mode: ShellViewMode::Main,
+            theme: if key.ends_with("Dark") {
+                FrostTheme::Obsidian
+            } else {
+                FrostTheme::Paper
+            },
+            select_group: None,
+            select_bot_idx: (key != "group").then_some(idx),
+            popover: if key == "tray" {
+                CapturePopoverMode::TrayPopover
+            } else {
+                CapturePopoverMode::None
+            },
+            right_route: None,
+            bot_drawer_open: key.starts_with("drawer"),
+        })
+        .collect()
+    } else if wb {
+        use crate::ui::workbench::WorkbenchTabId::{Changes, Files};
+        use FrostTheme::{Obsidian, Paper};
+        [
+            ("filesPaper", "files-paper-2x.png", Paper, Files),
+            ("filesObsidian", "files-obsidian-2x.png", Obsidian, Files),
+            ("changesPaper", "changes-paper-2x.png", Paper, Changes),
+            ("widePaper", "wide-paper-2x.png", Paper, Files),
+            ("wideObsidian", "wide-obsidian-2x.png", Obsidian, Files),
+            ("restored", "restored-paper-2x.png", Paper, Files),
+            ("matterPaper", "matter-paper-2x.png", Paper, Files),
+            ("matterWide", "matter-wide-obsidian-2x.png", Obsidian, Files),
+            (
+                "matterRestore",
+                "matter-restored-obsidian-2x.png",
+                Obsidian,
+                Files,
+            ),
+        ]
+        .into_iter()
+        .map(|(key, file, theme, tab)| ShotSpec {
+            key,
+            file,
+            theme,
+            mode: ShellViewMode::Main,
+            select_group: None,
+            select_bot_idx: None,
+            popover: CapturePopoverMode::None,
+            right_route: Some(if key.starts_with("matter") {
+                RightPanelRoute::MatterDetail(capture_matter.clone().unwrap())
+            } else {
+                RightPanelRoute::Workbench(tab)
+            }),
+            settings_section: None,
+            bot_drawer_open: false,
+        })
+        .collect()
+    } else if boot {
+        [
+            ("startupPaper", "startup-paper-2x.png", FrostTheme::Paper),
+            (
+                "startupObsidian",
+                "startup-obsidian-2x.png",
+                FrostTheme::Obsidian,
+            ),
+        ]
+        .into_iter()
+        .map(|(key, file, theme)| ShotSpec {
+            key,
+            file,
+            theme,
+            mode: ShellViewMode::Main,
+            select_group: None,
+            select_bot_idx: None,
+            popover: CapturePopoverMode::None,
+            right_route: None,
+            settings_section: None,
+            bot_drawer_open: false,
+        })
+        .collect()
+    } else if proof || usage_proof {
+        composer_capture::settings_specs(usage_proof)
+    } else if composer {
+        use FrostTheme::{Obsidian, Paper};
+        [
+            ("focusPaper", "focus-paper-2x.png", Paper),
+            ("focusObsidian", "focus-obsidian-2x.png", Obsidian),
+            ("pickerPaper", "picker-paper-2x.png", Paper),
+            ("pickerObsidian", "picker-obsidian-2x.png", Obsidian),
+            ("groupPaper", "group-paper-2x.png", Paper),
+            ("groupObsidian", "group-obsidian-2x.png", Obsidian),
+            ("imagesPaper", "images-paper-2x.png", Paper),
+            ("previewPaper", "preview-paper-2x.png", Paper),
+            ("imagesObsidian", "images-obsidian-2x.png", Obsidian),
+            ("previewObsidian", "preview-obsidian-2x.png", Obsidian),
+        ]
+        .into_iter()
+        .map(|(key, file, theme)| ShotSpec {
+            key,
+            file,
+            theme,
+            mode: ShellViewMode::Main,
+            select_group: key.starts_with("group").then_some("grp-v020-train"),
+            select_bot_idx: Some(0),
+            popover: if key.starts_with("picker") {
+                CapturePopoverMode::RuntimeCapsule
+            } else {
+                CapturePopoverMode::None
+            },
+            right_route: None,
+            settings_section: None,
+            bot_drawer_open: false,
+        })
+        .collect()
+    } else if is_real_parity {
         vec![
             ShotSpec {
                 key: "runtimesPaper",
@@ -894,6 +1309,50 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     let mut shots_json = serde_json::Map::new();
 
     for spec in &specs {
+        if surfaces {
+            bridge.send_ui_command(AppCommand::SetAutomationsOpen(spec.key == "automations"));
+            bridge.send_ui_command(AppCommand::SetCapabilitiesOpen(spec.key == "capabilities"));
+            bridge.send_ui_command(AppCommand::SetSearchModalOpen(spec.key == "search"));
+            bridge.send_ui_command(AppCommand::SetOnboardingModalOpen(spec.key == "onboarding"));
+            if spec.key == "group" {
+                let id = bridge.snapshot().groups[0].meta.id.clone();
+                bridge.send_ui_command(AppCommand::SelectGroup(id.clone()));
+                bridge.send_worker_command(AppCommand::RequestGroupWindow {
+                    group_chat_id: id,
+                    before_cursor: None,
+                });
+            }
+        }
+        if glass_probe && !spec.key.starts_with("picker") {
+            continue;
+        }
+        if proof && spec.key.starts_with("routing") {
+            bridge.update_snapshot(|s| {
+                let mut demo = s.clone();
+                composer_capture::prepare(&mut demo, false, capture_dir);
+                s.runtime_catalog = demo.runtime_catalog;
+                s.model_routing.primary = crate::rpc::RuntimeBinding {
+                    kind: "codex".into(),
+                    instance_id: Some("local:codex".into()),
+                    model: Some("gpt-6.3-astra".into()),
+                    effort: Some("medium".into()),
+                    ..Default::default()
+                };
+            });
+            pump_run_loop(&app, Duration::from_millis(300));
+        }
+        if usage_proof {
+            bridge.send_ui_command(AppCommand::SetUsageModalOpen(
+                spec.settings_section.is_none(),
+            ));
+        }
+        if composer && spec.key.starts_with("picker") {
+            bridge.update_snapshot(|s| composer_capture::prepare(s, false, capture_dir));
+            pump_run_loop(&app, Duration::from_millis(300));
+        }
+        if composer && spec.key.starts_with("images") {
+            bridge.update_snapshot(|s| composer_capture::prepare(s, true, capture_dir));
+        }
         if is_wave5 {
             if spec.settings_section == Some(SettingsSection::Updates) {
                 bridge.update_snapshot(apply_wave5_verification_fixture);
@@ -901,29 +1360,341 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 bridge.update_snapshot(apply_wave5_downloading_fixture);
             }
         }
-        if let Some(sec) = spec.settings_section {
-            bridge.send_ui_command(AppCommand::OpenSettingsSection(sec));
-        } else {
-            bridge.send_ui_command(AppCommand::SetViewMode(spec.mode));
-            if let Some(gid) = spec.select_group {
-                bridge.send_ui_command(AppCommand::SelectGroup(gid.to_owned()));
-            } else if let Some(idx) = spec.select_bot_idx {
-                bridge.send_ui_command(AppCommand::SelectBot(idx));
+        if follow {
+            let system_dark = crate::platform::system_dark(false);
+            let explicit = spec.key == "explicit";
+            let want = if explicit { !system_dark } else { system_dark };
+            let label = if !explicit {
+                "跟随系统"
+            } else if want {
+                "深色 Obsidian"
+            } else {
+                "浅色 Paper"
+            };
+            assert!(composer_capture::operate(&view, &window, label), "{label}");
+            let before = Instant::now();
+            let dark = |v: &NSView| v.effectiveAppearance().name().to_string().contains("Dark");
+            // Wait solely for the first NSH transaction to cross the render thread.
+            let content = view.subviews().objectAtIndex(0);
+            while dark(&content) != want && before.elapsed() < Duration::from_secs(1) {
+                pump_run_loop(&app, Duration::from_millis(2));
             }
-            bridge.send_ui_command(AppCommand::SetBotDrawerOpen(spec.bot_drawer_open));
-        }
-        bridge.send_ui_command(AppCommand::SetCapturePopover(spec.popover));
-        if let Some(ref route) = spec.right_route {
-            bridge.send_ui_command(AppCommand::SetRightPanelRoute(route.clone()));
-        }
-        bridge.send_ui_command(AppCommand::SetTheme(spec.theme));
-        surface.set_appearance(if spec.theme.is_dark() {
-            platform::Appearance::Dark
+            let native = window.effectiveAppearance().name().to_string();
+            eprintln!(
+                "click={label} root={} systemDark={system_dark} host={native} material={} firstObservedMs={}",
+                content.effectiveAppearance().name(),
+                glass.effectiveAppearance().name(),
+                before.elapsed().as_millis()
+            );
+            assert_eq!(dark(&content), want);
+            if !explicit {
+                assert_eq!(native.contains("Dark"), want);
+                assert_eq!(dark(&glass), want);
+            }
         } else {
-            platform::Appearance::Light
-        });
+            if let Some(sec) = spec.settings_section {
+                bridge.send_ui_command(AppCommand::OpenSettingsSection(sec));
+            } else {
+                bridge.send_ui_command(AppCommand::SetViewMode(spec.mode));
+                if let Some(gid) = spec.select_group {
+                    bridge.send_ui_command(AppCommand::SelectGroup(gid.to_owned()));
+                } else if let Some(idx) = spec.select_bot_idx {
+                    bridge.send_ui_command(AppCommand::SelectBot(idx));
+                }
+                bridge.send_ui_command(AppCommand::SetBotDrawerOpen(spec.bot_drawer_open));
+            }
+            bridge.send_ui_command(AppCommand::SetCapturePopover(spec.popover));
+            if let Some(ref route) = spec.right_route {
+                bridge.send_ui_command(AppCommand::SetRightPanelRoute(route.clone()));
+            }
+            bridge.send_ui_command(AppCommand::SetTheme(spec.theme));
+            surface.set_appearance(if spec.theme.is_dark() {
+                platform::Appearance::Dark
+            } else {
+                platform::Appearance::Light
+            });
+        }
         pump_run_loop(&app, Duration::from_millis(550));
-
+        if follow {
+            assert_eq!(
+                view.subviews()
+                    .objectAtIndex(0)
+                    .effectiveAppearance()
+                    .name()
+                    .to_string()
+                    .contains("Dark"),
+                crate::platform::system_dark(false) != (spec.key == "explicit")
+            );
+        }
+        if unlock {
+            // Exercise the real verify button. Capture mode never confirms a skip.
+            if spec.key == "unlock" {
+                assert!(composer_capture::operate(&view, &window, "核对前序回合"));
+            }
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                pump_run_loop(&app, Duration::from_millis(150));
+                let s = bridge.presentation_snapshot();
+                let ws = &s.bots[spec.select_bot_idx.unwrap()].workspace_id;
+                let notice = s.conversations.get(ws).and_then(|c| c.delivery.as_ref());
+                if notice.is_some_and(|n| {
+                    matches!(
+                        n.action,
+                        Some(crate::state::delivery::Recovery::Reconcile { .. })
+                    ) && n.confirmation.is_some() == (spec.key != "blocked")
+                }) {
+                    eprintln!("{} {:?}", spec.key, notice);
+                    pump_run_loop(&app, Duration::from_millis(350));
+                    break;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "queue capture: {notice:?} {:?}",
+                    s.command_error
+                );
+            }
+        }
+        if surfaces {
+            for _ in 0..5 {
+                pump_run_loop(&app, Duration::from_millis(175));
+            }
+            if matches!(spec.key, "queue" | "pins" | "pinsDark" | "securityDark") {
+                let s = bridge.presentation_snapshot();
+                let bot = &s.bots[spec.select_bot_idx.unwrap()];
+                if spec.key == "queue" {
+                    let thread = &s.conversations[&bot.workspace_id];
+                    assert_eq!(
+                        thread.delivery.as_ref().and_then(|n| n.action.as_ref()),
+                        Some(&crate::state::delivery::Recovery::Activate),
+                        "missing disabled host reason: {:?}",
+                        thread.delivery
+                    );
+                }
+                if spec.key == "securityDark" {
+                    assert!(
+                        s.bots
+                            .iter()
+                            .all(|b| s.access_revisions.contains_key(&b.workspace_id))
+                    );
+                }
+                if spec.key.starts_with("pins") {
+                    assert!(s.pin_order.contains(&bot.roster_key()));
+                }
+            }
+            if spec.key == "memory" {
+                let until = Instant::now() + Duration::from_secs(12);
+                loop {
+                    let s = bridge.snapshot();
+                    if s.bots
+                        .iter()
+                        .any(|b| b.is_global() && s.bot_memories.contains_key(&b.workspace_id))
+                    {
+                        pump_run_loop(&app, Duration::from_millis(400));
+                        break;
+                    }
+                    assert!(Instant::now() < until, "Missing global memory readback");
+                    pump_run_loop(&app, Duration::from_millis(150));
+                }
+            }
+            eprintln!(
+                "{} glass={}",
+                spec.key,
+                composer_capture::glass_count(&view)
+            );
+        }
+        if boot || glass_probe || actions || privacy || scenes {
+            // Embedded AppView leaves its host window and app untouched. Match
+            // the standalone launcher's AppKit appearance for native materials.
+            let name = if spec.theme.is_dark() {
+                "NSAppearanceNameDarkAqua"
+            } else {
+                "NSAppearanceNameAqua"
+            };
+            let appearance = platform::objc2_app_kit::NSAppearance::appearanceNamed(
+                &platform::objc2_foundation::NSString::from_str(name),
+            )
+            .expect("AppKit Aqua appearance");
+            app.setAppearance(Some(&appearance));
+            window.setAppearance(Some(&appearance));
+            view.setAppearance(Some(&appearance));
+            pump_run_loop(&app, Duration::from_millis(350));
+            let appearance = view.effectiveAppearance();
+            eprintln!("{}: AppKit appearance={}", spec.key, appearance.name());
+            assert_eq!(
+                appearance.name().to_string().contains("Dark"),
+                spec.theme.is_dark()
+            );
+        }
+        if spec.key == "matterPaper" {
+            assert!(composer_capture::operate(&view, &window, "协作与决定"));
+            pump_run_loop(&app, Duration::from_millis(320));
+        }
+        if matches!(
+            spec.key,
+            "widePaper" | "restored" | "matterWide" | "matterRestore"
+        ) {
+            let label = if matches!(spec.key, "widePaper" | "matterWide") {
+                "展开为全宽"
+            } else {
+                "还原分栏"
+            };
+            assert!(composer_capture::operate(&view, &window, label));
+            pump_run_loop(&app, Duration::from_millis(480));
+        }
+        if usage_proof && spec.key.starts_with("trend") {
+            let selected = composer_capture::operate(&view, &window, "本月");
+            pump_run_loop(&app, Duration::from_millis(350));
+            assert!(selected);
+            eprintln!("{} month={selected}", spec.key);
+            pump_run_loop(&app, Duration::from_millis(260));
+        }
+        if proof && spec.key.starts_with("routing") {
+            let pressed = composer_capture::operate(&view, &window, "gpt-6.3-astra · 中");
+            eprintln!("{}: primary={pressed}", spec.key);
+            assert!(pressed);
+            pump_run_loop(&app, Duration::from_millis(500));
+        }
+        if composer && (spec.key.starts_with("focus") || spec.key.starts_with("preview")) {
+            let target = if spec.key.starts_with("focus") {
+                "focus"
+            } else if spec.theme.is_dark() {
+                "color file.png"
+            } else {
+                "bitmap.png"
+            };
+            let pressed = composer_capture::operate(&view, &window, target);
+            eprintln!("{}: {target}={pressed}", spec.key);
+            assert!(pressed);
+            pump_run_loop(&app, Duration::from_millis(550));
+        }
+        if glass_probe {
+            let count = composer_capture::glass_count(&view);
+            eprintln!("{}: NSGlassEffectView count={count}", spec.key);
+            assert!(count > 0);
+        }
+        if privacy {
+            let label = if spec.key.starts_with("guide") {
+                "浮窗引导"
+            } else {
+                "立即复检"
+            };
+            assert!(composer_capture::operate(&view, &window, label), "{label}");
+            pump_run_loop(&app, Duration::from_millis(430));
+            assert!(!bridge.snapshot().os_permissions.prompted_os_dialog);
+            eprintln!(
+                "{} {label} {:?}",
+                spec.key,
+                bridge.snapshot().os_permissions.fda_state
+            );
+        }
+        if boot {
+            let count = composer_capture::glass_count(&view);
+            eprintln!("{} startup glass={count}", spec.key);
+        }
+        let trace_scene = matches!(
+            capture_suite.as_str(),
+            "process-waterfall" | "process-wide-canvas"
+        );
+        let trace_wide = capture_suite == "process-wide-canvas";
+        if scenes {
+            if capture_suite == "tahoe-fast-mode-routing" {
+                assert!(composer_capture::operate(&view, &window, "GPT-5.4 · 高"));
+                pump_run_loop(&app, Duration::from_millis(400));
+            }
+            if capture_suite == "fenced-worktree-confirm-modal" {
+                assert!(composer_capture::operate(&view, &window, "解除记录"));
+                pump_run_loop(&app, Duration::from_millis(350));
+            }
+            if capture_suite == "tahoe-runtime-unready-guide" {
+                assert!(composer_capture::operate(&view, &window, "Pi"));
+            }
+            if capture_suite == "tahoe-workpanel-expanded" {
+                assert!(composer_capture::operate(&view, &window, "展开为全宽"));
+            }
+            if capture_suite == "tahoe-processing-multiline" {
+                assert!(composer_capture::operate(&view, &window, "multiline-draft"));
+            }
+            if capture_suite == "composer-busy-queue" {
+                assert!(composer_capture::operate(&view, &window, "queue-draft"));
+            }
+            if trace_scene {
+                let initial = spec.theme.toggle();
+                bridge.send_ui_command(AppCommand::SetTheme(initial));
+                bridge.update_snapshot(|s| s.column_widths = Some([240, 332]));
+                pump_run_loop(&app, Duration::from_millis(300));
+                assert!(composer_capture::operate(
+                    &view,
+                    &window,
+                    "29 步 · 196.4s · 2 处异常 · 查看过程记录"
+                ));
+                pump_run_loop(&app, Duration::from_millis(250));
+                bridge.send_ui_command(AppCommand::SetTheme(spec.theme));
+                pump_run_loop(&app, Duration::from_millis(300));
+                bridge.update_snapshot(|s| s.column_widths = Some([240, 392]));
+                pump_run_loop(&app, Duration::from_millis(350));
+                assert_eq!(bridge.snapshot().column_widths, Some([240, 392]));
+                eprintln!(
+                    "mounted trace wide={trace_wide} {:?} -> {:?} width 332 -> 392",
+                    initial, spec.theme
+                );
+                if trace_wide {
+                    assert!(composer_capture::operate(&view, &window, "展开过程记录"));
+                    pump_run_loop(&app, Duration::from_millis(220));
+                }
+                if trace_wide {
+                    assert!(composer_capture::operate(&view, &window, "read 1"));
+                }
+            }
+            if capture_suite == "process-panel" {
+                for label in ["12 步 · 3.5s · 2 处异常 · 查看过程记录", "bash 1"] {
+                    assert!(composer_capture::operate(&view, &window, label), "{label}");
+                    pump_run_loop(&app, Duration::from_millis(180));
+                }
+            }
+            if matches!(
+                capture_suite.as_str(),
+                "quota-masonry" | "tahoe-usage-loading" | "tahoe-usage-antigravity-stats"
+            ) {
+                bridge.send_ui_command(AppCommand::SetUsageModalOpen(true));
+                if capture_suite == "tahoe-usage-antigravity-stats" {
+                    pump_run_loop(&app, Duration::from_millis(850));
+                    assert!(composer_capture::operate(
+                        &view,
+                        &window,
+                        "Antigravity · 查看"
+                    ));
+                    pump_run_loop(&app, Duration::from_millis(750));
+                }
+            }
+            if matches!(
+                capture_suite.as_str(),
+                "engines-add" | "composer-telemetry" | "composer-live-telemetry"
+            ) {
+                let label = if capture_suite == "engines-add" {
+                    "添加"
+                } else {
+                    "上下文用量"
+                };
+                assert!(composer_capture::operate(&view, &window, label), "{label}");
+            }
+            pump_run_loop(&app, Duration::from_millis(400));
+            eprintln!(
+                "{} glass={}",
+                spec.key,
+                composer_capture::glass_count(&view)
+            );
+        }
+        if actions {
+            for label in ["引用回复", "复制", "详情"] {
+                assert!(composer_capture::operate(&view, &window, label), "{label}");
+                pump_run_loop(&app, Duration::from_millis(160));
+            }
+            eprintln!(
+                "{} glass={}",
+                spec.key,
+                composer_capture::glass_count(&view)
+            );
+        }
         let visible = window.isVisible();
         let focused = window.isKeyWindow();
         let active = app.isActive();
@@ -950,6 +1721,47 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        if capture_suite == "tahoe-workpanel-expanded" {
+            assert!(composer_capture::operate(&view, &window, "还原分栏"));
+            pump_run_loop(&app, Duration::from_millis(250));
+        }
+        if trace_scene {
+            if trace_wide {
+                assert!(composer_capture::operate(&view, &window, "关闭宽画布"));
+                pump_run_loop(&app, Duration::from_millis(220));
+            }
+            assert!(composer_capture::operate(&view, &window, "返回工作现场"));
+            pump_run_loop(&app, Duration::from_millis(200));
+        }
+        if capture_suite == "process-panel" {
+            for label in ["bash 1", "返回工作现场"] {
+                assert!(composer_capture::operate(&view, &window, label), "{label}");
+                pump_run_loop(&app, Duration::from_millis(180));
+            }
+        }
+        if composer && spec.key.starts_with("preview") {
+            assert!(composer_capture::operate(&view, &window, "关闭预览"));
+            pump_run_loop(&app, Duration::from_millis(150));
+        }
+        if privacy && spec.key.starts_with("guide") {
+            assert!(composer_capture::operate(&view, &window, "关闭引导浮窗"));
+            pump_run_loop(&app, Duration::from_millis(140));
+        }
+        if capture_suite == "engines-add" {
+            composer_capture::operate(&view, &window, "取消");
+            pump_run_loop(&app, Duration::from_millis(150));
+        }
+        if matches!(
+            capture_suite.as_str(),
+            "quota-masonry" | "tahoe-usage-loading" | "tahoe-usage-antigravity-stats"
+        ) {
+            bridge.send_ui_command(AppCommand::SetUsageModalOpen(false));
+            pump_run_loop(&app, Duration::from_millis(150));
+        }
+        if actions {
+            composer_capture::operate(&view, &window, "详情");
+            pump_run_loop(&app, Duration::from_millis(1650));
+        }
         shots_json.insert(
             spec.key.to_owned(),
             json!({

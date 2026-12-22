@@ -168,6 +168,7 @@ impl ProjectAgentRunner {
             return Ok(outcome);
         }
         let mut frozen = previous.clone().unwrap_or_else(|| RuntimeFrozenIdentity {
+            fast_mode: None,
             run_runtime_kind: RuntimeKind::ClaudeCode,
             runtime_instance_id: runtime_id.into(),
             manifest_id: Some(selection.instance.manifest().id.clone()),
@@ -185,6 +186,9 @@ impl ProjectAgentRunner {
         });
         self.init_activity_with_priority(
             ProjectAgentActivity {
+                runtime_context_usage: None,
+                reported_usage: None,
+                usage: None,
                 workspace_id: opts.workspace_id.into(),
                 conversation_id: opts.conversation_id.into(),
                 turn_id: turn_id.clone(),
@@ -210,6 +214,10 @@ impl ProjectAgentRunner {
         );
         let mut activity_guard = ExternalActivityGuard::new(self, opts.workspace_id, cancel);
         let mut content = TurnContent::default();
+        let mut last_observation = None;
+        let mut observation_age = None;
+        let mut interruption_code = None;
+        let mut stop_confirmed = None;
         let global_bot = profile.is_global();
         let remote_turn = opts
             .user_inputs
@@ -417,7 +425,7 @@ impl ProjectAgentRunner {
                             &prepared_attachments.images,
                         ) => res.map_err(ProjectError::code)?,
                     }
-                    self.begin_external_trace(opts.workspace_id, &mut content);
+                    self.begin_external_trace(opts.workspace_id, &mut content); last_observation=Some(std::time::Instant::now());
                     loop {
                         let observation = peer_runtime::harness::drive_managed_engine(
                             host.as_mut().expect("direct host opened"),
@@ -425,10 +433,17 @@ impl ProjectAgentRunner {
                         )
                         .await
                         .map_err(ProjectError::code)?;
-                        if let Some(model) = driver.observed_model() {
+                        last_observation=Some(std::time::Instant::now()); if let Some(model) = driver.observed_model() {
                             frozen.model = Some(model.to_owned());
                         }
                         if let Some(usage) = driver.observed_usage() {
+                            if content.turn_amounts.as_ref()!=Some(&usage){
+                                content.turn_amounts=Some(usage.clone());
+                                self.update_activity(opts.workspace_id,|a|{
+                                    a.runtime_context_usage=Some(super::ContextWindow{used:usage.total_tokens,size:None});
+                                    a.usage=Some(usage.clone());
+                                });
+                            }
                             content.context_usage = Some(json!({
                                 "used": usage.total_tokens,
                                 "inputTokens": usage.input_tokens,
@@ -494,7 +509,7 @@ impl ProjectAgentRunner {
                     }
                 };
                 let monitor = async {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(6 * 60 * 60);
                     let mut interval = tokio::time::interval(Duration::from_millis(100));
                     loop {
                         tokio::select! {
@@ -528,13 +543,15 @@ impl ProjectAgentRunner {
                     },
                     monitor
                 );
+                observation_age = last_observation.map(|t| t.elapsed().as_millis() as u64);
+                interruption_code = interrupted.or_else(|| result.as_ref().err().map(|e| e.code));
                 self.freeze_external_trace(opts.workspace_id, &mut content);
                 peer_runtime::harness::revoke_managed_launch();
                 let cancelled = cancel.is_cancelled()
                     || interrupted == Some("CANCELLED")
-                    || result.as_ref().is_err_and(|e| e.code == "CANCELLED");
+                    || (interrupted.is_none() && result.as_ref().is_err_and(|e| e.code == "CANCELLED"));
                 let stop_res = driver.stop().await;
-                drop(driver);
+                stop_confirmed=Some(stop_res.is_ok());drop(driver);
                 if let Some(host) = host {
                     let host_res = host.finish().await;
                     if !cancelled {
@@ -559,6 +576,21 @@ impl ProjectAgentRunner {
         })
         .await;
 
+        if let Some(code) = interruption_code
+            .or_else(|| turn.as_ref().err().map(|err| err.code))
+            .or_else(|| {
+                (content.reply.trim().is_empty() && content.streamed.trim().is_empty())
+                    .then_some("empty_model_response")
+            })
+        {
+            content.record_interruption(
+                opts.conversation_id,
+                "claude",
+                code,
+                observation_age,
+                stop_confirmed,
+            );
+        }
         let end = self.settle_external_turn(
             opts,
             &frozen,
@@ -738,6 +770,22 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_resume_fallback_never_replays_dispatched_input_and_stop_preserves_cancelled() {
+        run_wire_case("resume", "ENGINE_ERROR").await;
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_wire_interruption_and_silence() {
+        for (mode, cause) in [
+            ("bad", "INVALID_FRAME"),
+            ("exit", "PROCESS_EXITED"),
+            ("eof", "STREAM_DISCONNECTED"),
+            ("quiet", ""),
+        ] {
+            run_wire_case(mode, cause).await;
+        }
+    }
+    #[cfg(unix)]
+    async fn run_wire_case(mode: &str, cause: &str) {
         use peer_protocol::{
             runtime_harness::RuntimeBinding, runtime_manifest::RuntimeInstanceUpsertInput,
         };
@@ -793,6 +841,11 @@ for raw in sys.stdin:
         if isinstance(content, str) and "HANG_FOR_STOP" in content:
             time.sleep(30)
             sys.exit(0)
+        mode="{mode}"
+        if mode=="bad": print("SECRET /private",flush=True);time.sleep(2)
+        if mode=="exit":sys.exit(8)
+        if mode=="eof":os.close(1);time.sleep(2)
+        if mode=="quiet":time.sleep(36)
         if "--resume" in args:
             print(json.dumps({{
                 "type": "result",
@@ -845,7 +898,8 @@ for raw in sys.stdin:
             })
             .unwrap();
 
-        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let mut host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        host.short_input_lease = mode == "quiet";
         let (entry, profile) = host.bind_workspace(ws.path(), Some("Claude Bot")).unwrap();
         let workspace_id = entry.workspace_id;
         let conversation_id = host.logical_main(&profile).unwrap();
@@ -868,10 +922,22 @@ for raw in sys.stdin:
             None,
         )
         .unwrap();
-        let prior = host
-            .tick_foreground(&workspace_id, &model, json!({}), &cancel)
-            .await
-            .unwrap();
+        let prior = super::super::external_failure_tests::with_reclaimer(
+            &host,
+            &workspace_id,
+            host.tick_foreground(&workspace_id, &model, json!({}), &cancel),
+        )
+        .await
+        .unwrap();
+        super::super::external_failure_tests::assert_external_end(
+            home.path(),
+            "old",
+            "claude_turn",
+            if mode == "resume" { "" } else { cause },
+        );
+        if mode != "resume" {
+            return;
+        }
         assert!(
             matches!(
                 prior.last_turn.as_ref().map(|o| &o.end),
@@ -889,6 +955,12 @@ for raw in sys.stdin:
             .last_turn
             .unwrap();
         assert!(matches!(outcome.end, TurnEndKind::Failed { .. }));
+        super::super::external_failure_tests::assert_external_end(
+            home.path(),
+            "heal-1",
+            "claude_turn",
+            cause,
+        );
         let history = host
             .directory()
             .read_interactions(&workspace_id, 100, None)

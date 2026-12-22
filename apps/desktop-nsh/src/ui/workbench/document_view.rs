@@ -53,7 +53,7 @@ pub struct DocumentViewCallbacks {
     pub on_select_feedback: Rc<dyn Fn(ActiveSelectionDraft)>,
     pub on_open_in_window: Rc<dyn Fn()>,
     pub on_open_link: Rc<dyn Fn(String)>,
-    pub on_expand_canvas: Rc<dyn Fn()>,
+    pub on_expand_canvas: crate::ui::canvas::ExpandCanvas,
     pub on_open_target: Option<Rc<dyn Fn(OpenTargetSelection)>>,
 }
 
@@ -146,7 +146,7 @@ pub fn workbench_document_view(
                 ))
                 .child(icon_button(
                     theme,
-                    PeerIconName::Maximize,
+                    PeerIconName::ExternalLink,
                     13.5,
                     28.0,
                     strings.matter_open_in_window,
@@ -197,7 +197,7 @@ pub fn workbench_document_view(
                     false,
                     airspace,
                     Rc::clone(&cbs.on_open_link),
-                    Rc::clone(&cbs.on_expand_canvas),
+                    cbs.on_expand_canvas.clone(),
                 )
             } else {
                 view()

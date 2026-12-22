@@ -32,15 +32,21 @@ use crate::{
     },
 };
 
+pub(crate) mod actions;
 pub mod cards;
+mod details;
 pub mod markdown;
 pub mod message_list;
 pub mod quiet_rail;
+pub(crate) mod recovery;
 pub mod reply_bubble;
 
 /// Top-level callbacks connecting the conversation view back to `shell.rs` & `RuntimeBridge`.
 #[derive(Clone)]
 pub struct BotConversationCallbacks {
+    pub on_retry_delivery: Rc<dyn Fn()>,
+    pub on_check_status: Rc<dyn Fn()>,
+    pub on_retry_input: Rc<dyn Fn(String)>,
     pub on_send_message: SendMessageCallback,
     pub on_stop_response: Rc<dyn Fn(Option<String>)>,
     pub on_load_older: Rc<dyn Fn(Option<String>)>,
@@ -55,7 +61,7 @@ pub struct BotConversationCallbacks {
     pub on_request_prediction: Rc<dyn Fn(InputPredictionRequest)>,
     pub on_cancel_prediction: Rc<dyn Fn(String)>,
     pub on_open_link: Rc<dyn Fn(String)>,
-    pub on_expand_canvas: Rc<dyn Fn()>,
+    pub on_expand_canvas: crate::ui::canvas::ExpandCanvas,
 }
 
 /// Renders the live single-Bot conversation column inside the center floating paper card.
@@ -75,7 +81,13 @@ pub fn bot_conversation_view(
     callbacks: BotConversationCallbacks,
 ) -> View {
     provide_frost_text_view_theme(theme);
+    provide_context(crate::ui::composer::attachments::ImageWorkspace(
+        bot.workspace_id.clone(),
+    ));
 
+    provide_context(crate::ui::composer::attachments::ImageCache::default());
+    let live = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    let editor = element_ref();
     let messages_sig = signal(thread.messages.clone());
     let has_older_sig = signal(thread.has_older);
     let placeholder_sig = signal(
@@ -91,6 +103,13 @@ pub fn bot_conversation_view(
     let quote = signal(thread.draft_quote.clone());
     let attachments = signal(thread.draft_attachments.clone());
 
+    recovery::install(
+        bot.workspace_id.clone(),
+        messages_sig,
+        draft,
+        attachments,
+        editor,
+    );
     let generating = thread.live_turn.as_ref().is_some_and(|lt| !lt.finished)
         || thread.messages.iter().any(|m| m.streaming);
     let active_turn_id = thread
@@ -99,16 +118,44 @@ pub fn bot_conversation_view(
         .filter(|lt| !lt.finished)
         .map(|lt| lt.turn_id.clone());
 
+    let active = signal(active_turn_id);
+    let busy = signal(generating);
+    let next_before = signal(thread.next_before.clone());
+    let notice = signal(thread.delivery.clone());
+    if let Some(fields) = live {
+        let id = bot.workspace_id.clone();
+        effect(move || {
+            fields.live.with(|s| {
+                if let Some(t) = s.conversations.get(&id) {
+                    batch(|| {
+                        if messages_sig.with_untracked(|rows| rows != &t.messages) {
+                            messages_sig.set(t.messages.clone());
+                        }
+                        has_older_sig.set(t.has_older);
+                        next_before.set(t.next_before.clone());
+                        placeholder_sig.set(
+                            t.live_turn
+                                .as_ref()
+                                .and_then(|lt| lt.visible_placeholder_chars()),
+                        );
+                        let turn = t.live_turn.as_ref().filter(|lt| !lt.finished);
+                        active.set(turn.map(|t| t.turn_id.clone()));
+                        busy.set(turn.is_some() || t.messages.iter().any(|m| m.streaming));
+                        notice.set(t.delivery.clone());
+                    });
+                }
+            })
+        });
+    }
     let effective_runtime = thread
         .active_runtime
         .clone()
         .or_else(|| bot.active_runtime_binding.clone())
         .or_else(|| bot.profile.runtime_binding.clone());
 
-    let next_before = thread.next_before.clone();
     let on_load_older = {
         let cb = Rc::clone(&callbacks.on_load_older);
-        Rc::new(move || cb(next_before.clone()))
+        Rc::new(move || cb(next_before.get_untracked()))
     };
 
     let locate_quote: Rc<dyn Fn(String)> = {
@@ -127,10 +174,16 @@ pub fn bot_conversation_view(
     };
 
     let row_callbacks = MessageRowCallbacks {
-        on_quote: Rc::new(move |q: QuoteReference| quote.set(Some(q))),
+        on_retry_delivery: callbacks.on_retry_delivery.clone(),
+        on_check_status: callbacks.on_check_status.clone(),
+        on_retry_input: callbacks.on_retry_input.clone(),
+        on_quote: Rc::new(move |q: QuoteReference| {
+            quote.set(Some(q));
+            editor.focus();
+        }),
         on_jump_message: Rc::clone(&locate_quote),
         on_open_link: Rc::clone(&callbacks.on_open_link),
-        on_expand_canvas: Rc::clone(&callbacks.on_expand_canvas),
+        on_expand_canvas: callbacks.on_expand_canvas.clone(),
         cards: CardCallbacks {
             on_open_matter: Rc::clone(&callbacks.on_open_matter),
             on_answer_decision: Rc::clone(&callbacks.on_answer_decision),
@@ -140,7 +193,6 @@ pub fn bot_conversation_view(
         },
     };
 
-    let stop_turn_id = active_turn_id;
     let on_stop_cb = Rc::clone(&callbacks.on_stop_response);
 
     let composer = bot_composer_view(ComposerViewProps {
@@ -153,7 +205,8 @@ pub fn bot_conversation_view(
         quote,
         attachments,
         prediction_from_core: prediction,
-        generating,
+        generating: busy,
+        editor,
         narrow_three_pane,
         access_level,
         git_overview,
@@ -163,7 +216,7 @@ pub fn bot_conversation_view(
         airspace,
         callbacks: ComposerCallbacks {
             on_send: Rc::clone(&callbacks.on_send_message),
-            on_stop: Rc::new(move || on_stop_cb(stop_turn_id.clone())),
+            on_stop: Rc::new(move || on_stop_cb(active.get_untracked())),
             on_locate_quote: locate_quote,
             on_switch_runtime: Rc::clone(&callbacks.on_switch_runtime),
             on_set_access: Rc::clone(&callbacks.on_set_access),
@@ -173,19 +226,155 @@ pub fn bot_conversation_view(
         },
     });
 
+    let check = callbacks.on_check_status.clone();
+    let zh = strings.locale.is_zh();
+    let ws = bot.workspace_id.clone();
+    let empty = thread.loaded && thread.messages.is_empty() && !generating && !thread.has_older;
+    let dock_height = signal(140_f32);
+    provide_context(message_list::DockHeight(dock_height));
     let bottom_dock = view()
+        .when(!empty, |v| {
+            v.absolute()
+                .bottom(px(0.))
+                .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
+                    dock_height.set(b.size.height.0)
+                })
+                .child(crate::ui::surface_effects::edge(theme.get(), false))
+        })
         .w_full()
         .items_center()
         .px(px(16.0))
         .pb(px(14.0))
-        .pt(px(6.0))
+        .pt(px(if empty {
+            16.
+        } else {
+            super::surface_effects::DOCK_FADE
+        }))
         .flex_shrink_0()
         .child(
             view()
                 .w_full()
-                .max_w(px(760.0))
+                .max_w(px(680.0))
                 .flex_col()
                 .gap(px(8.0))
+                .child(dynamic(move || {
+                    let n = notice.get()?;
+                    let check = check.clone();
+                    let ws = ws.clone();
+                    use crate::state::delivery::Recovery;
+                    use crate::ui::controls::secondary_button;
+                    let p = theme.get().palette();
+                    let unknown = n.unknown;
+                    let mut row = view().flex_row().items_center().gap(px(8.));
+                    if n.busy {
+                        row = row.child(
+                            text(if zh { "正在核对…" } else { "Checking…" })
+                                .text_color(p.graphite_soft),
+                        );
+                    } else if n.refresh {
+                        row = row.child(secondary_button(
+                            theme,
+                            if unknown {
+                                if zh { "重新读取" } else { "Refresh" }
+                            } else if zh {
+                                "检查状态"
+                            } else {
+                                "Check status"
+                            },
+                            None,
+                            move || check(),
+                        ));
+                    }
+                    if !n.busy
+                        && let (Some(action), Some(dispatch)) = (
+                            n.action.clone(),
+                            use_context::<crate::ui::shell_wave4::SettingsDispatch>(),
+                        )
+                    {
+                        let label = match action {
+                            Recovery::Activate => {
+                                if zh {
+                                    "重新激活宿主"
+                                } else {
+                                    "Activate assistant"
+                                }
+                            }
+                            Recovery::Retry => {
+                                if zh {
+                                    "重试投递"
+                                } else {
+                                    "Retry delivery"
+                                }
+                            }
+                            Recovery::ConfirmSkip { .. } => unreachable!("separate confirmation"),
+                            Recovery::Reconcile { .. } => {
+                                if zh {
+                                    "核对前序回合"
+                                } else {
+                                    "Verify turn"
+                                }
+                            }
+                        };
+                        // Keep verification on the right. A double click must never confirm.
+                        if let Some(confirm) = n.confirmation.clone() {
+                            let send = dispatch.clone();
+                            let id = ws.clone();
+                            row = view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(crate::ui::controls::primary_button(
+                                    theme,
+                                    if zh {
+                                        "确认忽略旧回合，继续后续消息"
+                                    } else {
+                                        "Skip this turn and continue"
+                                    },
+                                    None,
+                                    move || {
+                                        (send.0)(crate::state::AppCommand::Recover(
+                                            id.clone(),
+                                            confirm.clone(),
+                                        ))
+                                    },
+                                ))
+                                .child(row);
+                        } else {
+                            let button = move || {
+                                (dispatch.0)(crate::state::AppCommand::Recover(
+                                    ws.clone(),
+                                    action.clone(),
+                                ))
+                            };
+                            row = row.child(if unknown {
+                                crate::ui::controls::primary_button(theme, label, None, button)
+                            } else {
+                                secondary_button(theme, label, None, button)
+                            });
+                        }
+                    }
+                    let message = text(n.reason.clone()).text_color(p.graphite_base);
+                    let panel = view()
+                        .test_id("delivery-banner")
+                        .w_full()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(9.))
+                        .rounded(px(14.))
+                        .bg(p.control_fill);
+                    Some(if unknown {
+                        panel
+                            .flex_col()
+                            .child(message)
+                            .child(view().w_full().flex_row().justify_end().child(row))
+                    } else {
+                        panel
+                            .flex_row()
+                            .items_center()
+                            .child(message.flex_1())
+                            .child(row)
+                    })
+                }))
                 .when_some(thread.needs_you_banner.as_ref(), |col, banner| {
                     col.child(needs_you_bottom_bar(
                         theme,
@@ -198,23 +387,74 @@ pub fn bot_conversation_view(
         );
 
     view()
+        .relative()
         .flex_1()
         .min_h_0()
         .w_full()
         .flex_col()
-        .child(virtualized_message_list(
-            theme,
-            strings,
-            bot.display_name().to_owned(),
-            messages_sig,
-            has_older_sig,
-            placeholder_sig,
-            highlighted_msg,
-            list_ref,
-            airspace,
-            on_load_older,
-            row_callbacks,
-        ))
+        .when(empty, |v| v.justify_center().pt(px(48.)))
+        .child(if empty {
+            let p = theme.get().palette();
+            view()
+                .items_center()
+                .flex_col()
+                .gap(px(14.))
+                .pb(px(8.))
+                .child(
+                    crate::ui::surface_effects::island(theme.get(), 52., false)
+                        .w(px(104.))
+                        .h(px(104.))
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            crate::ui::cat_avatar::welcome_cat(
+                                bot.avatar_spec(),
+                                theme.get().is_dark(),
+                                80.,
+                            )
+                            .rounded(px(40.))
+                            .overflow_hidden(),
+                        ),
+                )
+                .child(
+                    text(if zh {
+                        "今天想一起推进什么？"
+                    } else {
+                        "What shall we work on today?"
+                    })
+                    .text_size(px(24.))
+                    .text_color(p.graphite_base),
+                )
+                .child(
+                    view()
+                        .rounded(px(18.))
+                        .bg(p.control_fill)
+                        .px(px(12.))
+                        .py(px(5.))
+                        .child(
+                            text(bot.display_name().to_owned())
+                                .text_size(px(12.))
+                                .text_color(p.graphite_soft),
+                        ),
+                )
+                .into_element()
+        } else {
+            virtualized_message_list(
+                theme,
+                strings,
+                bot.display_name().to_owned(),
+                messages_sig,
+                busy,
+                has_older_sig,
+                placeholder_sig,
+                highlighted_msg,
+                list_ref,
+                airspace,
+                on_load_older,
+                row_callbacks,
+            )
+            .into_element()
+        })
         .child(bottom_dock)
 }
 

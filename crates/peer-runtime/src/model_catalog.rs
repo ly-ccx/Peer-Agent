@@ -160,6 +160,7 @@ pub(crate) fn project(value: &Value) -> Result<Vec<ModelCatalogEntry>, ModelErro
             .unwrap_or(&levels[0])
             .to_owned();
         out.push(ModelCatalogEntry {
+            supports_fast_mode: model_config::supports_fast_channel(&row),
             provider_id: id.into(),
             model_id: model.into(),
             entry_id: text(&row, "id").map(str::to_owned),
@@ -198,10 +199,7 @@ pub fn supports_fast_mode(home: &Path, provider_id: &str, model_id: &str) -> boo
         let row_model = text(row, "model");
         (row_group == Some(provider_id) || row_id == Some(provider_id))
             && row_model == Some(model_id)
-            && matches!(
-                text(row, "authMethod"),
-                Some("oauth_chatgpt" | "oauth_grok")
-            )
+            && model_config::supports_fast_channel(row)
     })
 }
 

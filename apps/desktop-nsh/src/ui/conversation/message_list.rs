@@ -13,7 +13,7 @@ use nsh_core::{
 };
 
 use crate::{
-    rpc::{ConversationMessage, ConversationRole},
+    rpc::{ConversationMessage, ConversationRole, DeliveryReceiptState},
     ui::{
         airspace::OverlayAirspaceCoordinator,
         conversation::reply_bubble::{
@@ -24,6 +24,9 @@ use crate::{
         theme::{FONT_SIZE_META, FrostTheme, RADIUS_PILL, RADIUS_ROW, popover_shadow},
     },
 };
+
+#[derive(Clone, Copy)]
+pub(super) struct DockHeight(pub Signal<f32>);
 
 /// Renders the virtualized message timeline (`nsh_core::prelude::list`) with:
 /// - `key_at` O(1) per-index key hashing (zero O(N) cloning across 10k rows);
@@ -37,6 +40,7 @@ pub fn virtualized_message_list(
     strings: UiStrings,
     bot_name: String,
     messages: Signal<Vec<ConversationMessage>>,
+    busy: Signal<bool>,
     has_older: Signal<bool>,
     live_placeholder_chars: Signal<Option<usize>>,
     highlighted_id: Signal<Option<String>>,
@@ -45,7 +49,35 @@ pub fn virtualized_message_list(
     on_load_older: Rc<dyn Fn()>,
     callbacks: MessageRowCallbacks,
 ) -> View {
+    const ROW_INSET: f32 = 6.;
+    const END_GAP: f32 = 14.;
+    // The action strip and process pill include a larger hit area than the
+    // plain processing label. Count their bottom inset toward the optical gap.
+    let footer_inset = computed(move || {
+        messages.with(|rows| {
+            if rows.last().is_some_and(|m| {
+                m.role == ConversationRole::Assistant
+                    && (!m.content.trim().is_empty()
+                        || (!m.quiet_steps.is_empty() && m.cards.is_empty()))
+            }) {
+                4.
+            } else {
+                0.
+            }
+        })
+    });
+    let dock = use_context::<DockHeight>();
+    // Exercise both scroll edges in the offscreen fixture, with real rows and list geometry.
+    if crate::ui::surface_effects::capture()
+        && std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref() == Ok("tahoe-chat")
+    {
+        let scroll = set_timeout(std::time::Duration::from_millis(220), move || {
+            list_ref.scroll_to_index(5, percentage(0.4), px(0.), false);
+        });
+        cleanup(move || scroll.cancel());
+    }
     let scrolled_away = signal(false);
+    let last_scroll = std::cell::Cell::new(None::<(f32, f32, f32)>);
     let load_older_scroll = Rc::clone(&on_load_older);
     let load_older_btn = Rc::clone(&on_load_older);
 
@@ -76,34 +108,93 @@ pub fn virtualized_message_list(
             let cbs = row_callbacks.clone();
             // Fine-grained per-row memo ensures streaming a single message delta only
             // invalidates THAT row rather than re-rendering every visible row in the viewport.
+            // Keep the TextView, copy acknowledgement and step expansion mounted
+            // while only the source of one Markdown segment changes.
+            let raw = computed(move || {
+                messages.with(|rows| {
+                    rows.get(at.index())
+                        .filter(|m| m.streaming)
+                        .map(|m| m.content.clone())
+                        .unwrap_or_default()
+                })
+            });
+            let source = computed(move || {
+                let mut parts = super::markdown::split_markdown_segments(&raw.get(), true);
+                if parts.len() == 1
+                    && let Some(super::markdown::MessageSegment::Markdown(text)) = parts.pop()
+                {
+                    Some(text)
+                } else {
+                    None
+                }
+            });
+            // Only the footer consumes the mutable receipt and server id.
+            let user = computed(move || {
+                messages.with(|rows| {
+                    let mut row = rows
+                        .get(at.index())
+                        .filter(|m| m.role == ConversationRole::User)
+                        .cloned()?;
+                    // A local worker has accepted this follow-up. Only project
+                    // the queue label here until Core returns its own receipt.
+                    if row.delivery_state == DeliveryReceiptState::Sending
+                        && row.input_id.as_deref() == Some(&row.id)
+                        && busy.get()
+                    {
+                        row.delivery_state = DeliveryReceiptState::Queued;
+                    }
+                    Some(row)
+                })
+            });
             let row_state = computed(move || {
                 let idx = at.index();
-                let (msg_opt, is_last) =
+                let (mut msg_opt, is_last) =
                     messages.with(|rows| (rows.get(idx).cloned(), idx + 1 == rows.len()));
                 let is_hl = msg_opt
                     .as_ref()
                     .is_some_and(|m| highlighted_id.with(|h| h.as_deref() == Some(m.id.as_str())));
-                let placeholder = if is_last {
+                if msg_opt
+                    .as_ref()
+                    .is_some_and(|m| m.role == ConversationRole::User)
+                {
+                    // The keyed user row owns its children independently.
+                    return (None, is_hl, None, None);
+                }
+                let placeholder = if is_last && msg_opt.as_ref().is_some_and(|m| m.streaming) {
                     live_placeholder_chars.get()
                 } else {
                     None
                 };
-                (msg_opt, is_hl, placeholder)
+                // Usage updates have their own leaves (inspector and composer).
+                // They must not remount the placeholder or streaming renderer.
+                if let Some(m) = msg_opt.as_mut().filter(|m| m.streaming) {
+                    m.details = Default::default();
+                }
+                let live_width = if let Some(m) = &mut msg_opt
+                    && m.streaming
+                    && !m.content.trim().is_empty()
+                    && source.with(Option::is_some)
+                {
+                    let wide = super::markdown::contains_wide_markdown_blocks(&m.content);
+                    m.content.clear();
+                    Some(wide)
+                } else {
+                    None
+                };
+                (msg_opt, is_hl, placeholder, live_width)
             });
             view().w_full().items_center().px(px(20.0)).child(
                 view()
                     .w_full()
                     .max_w(px(760.0))
-                    .py(px(6.0))
+                    .py(px(ROW_INSET))
                     .child(dynamic(move || {
-                        let (msg_opt, is_hl, placeholder) = row_state.get();
+                        let (msg_opt, is_hl, placeholder, live_width) = row_state.get();
                         let Some(msg) = msg_opt else {
-                            return view();
+                            return user_message_bubble(theme, strings, user, is_hl, &cbs);
                         };
                         match msg.role {
-                            ConversationRole::User => {
-                                user_message_bubble(theme, strings, &msg, is_hl, &cbs)
-                            }
+                            ConversationRole::User => unreachable!(),
                             ConversationRole::Assistant => bot_message_bubble(
                                 theme,
                                 strings,
@@ -111,6 +202,11 @@ pub fn virtualized_message_list(
                                 &msg,
                                 is_hl,
                                 placeholder,
+                                live_width.map(|wide| super::reply_bubble::LiveMarkdown {
+                                    wide,
+                                    raw,
+                                    source,
+                                }),
                                 airspace,
                                 &cbs,
                             ),
@@ -123,17 +219,32 @@ pub fn virtualized_message_list(
             )
         },
     )
+    .test_id("conversation-list")
     .key_at(move |idx| {
         messages.with(|rows| {
             rows.get(idx)
-                .map(|m| m.id.clone())
-                .unwrap_or_else(|| format!("row-{idx}"))
+                .map(|m| {
+                    let (input, id) = m.render_key();
+                    (input, id.to_owned())
+                })
+                .unwrap_or_else(|| (false, format!("row-{idx}")))
         })
     })
     .estimated_item_size(px(96.0))
     .alignment(ListAlignment::Bottom)
     .follow_end(px(48.0))
-    .content_padding_y(px(12.0))
+    .content_padding_top(px(crate::ui::theme::CARD_HEADER_HEIGHT
+        + crate::ui::surface_effects::HEADER_FADE
+        + 4.))
+    // The measured dock already includes the fade. Share it with the last
+    // row's inset so growing the editor moves the end by exactly its delta.
+    .content_padding_bottom(move || {
+        px(dock.map_or(12., |h| {
+            h.0.get() - crate::ui::surface_effects::DOCK_FADE + END_GAP
+                - ROW_INSET
+                - footer_inset.get()
+        }))
+    })
     .element_ref(&list_ref)
     .on_load_more_at_start(move || {
         if has_older.get_untracked() {
@@ -143,7 +254,11 @@ pub fn virtualized_message_list(
     .on_scroll(move |ev: &ScrollEvent| {
         let distance_from_bottom =
             (ev.content_size.height.0 - ev.size.height.0 - ev.offset.y.0).max(0.0);
-        let away = distance_from_bottom > 96.0;
+        let sample = (ev.offset.y.0, ev.content_size.height.0, ev.size.height.0);
+        let moved_up = last_scroll
+            .replace(Some(sample))
+            .is_some_and(|(y, h, v)| sample.0 < y && h == sample.1 && v == sample.2);
+        let away = distance_from_bottom > 48.0 && (scrolled_away.get_untracked() || moved_up);
         if scrolled_away.get_untracked() != away {
             scrolled_away.set(away);
         }
@@ -192,12 +307,13 @@ pub fn virtualized_message_list(
             let ring = p.focus_ring;
             view()
                 .absolute()
-                .bottom(px(14.0))
+                .bottom(move || px(dock.map_or(14., |h| h.0.get() + 10.)))
                 .right(px(20.0))
                 .px(px(12.0))
                 .py(px(6.0))
                 .rounded(px(RADIUS_PILL))
                 .bg(p.paper_raised)
+                .map(|card| crate::ui::surface_effects::floating(card, theme.get()))
                 .hover(move |s| s.bg(hover_bg))
                 .focus_visible(move |s| {
                     s.outline(px(2.0))
@@ -213,6 +329,7 @@ pub fn virtualized_message_list(
                     list_ref.scroll_to_end(true);
                     scrolled_away.set(false);
                 })
+                .test_id("back-to-bottom")
                 .label(strings.back_to_bottom)
                 .child(peer_icon(PeerIconName::ArrowDown, 13.0, p.graphite_base))
                 .child(

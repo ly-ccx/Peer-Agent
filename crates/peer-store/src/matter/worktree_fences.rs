@@ -43,6 +43,22 @@ impl MatterRead<'_> {
         }
         Ok(())
     }
+    pub fn pending_worker_sessions(
+        &self,
+        matter: Option<&str>,
+        proved_only: bool,
+    ) -> MatterStoreResult<Vec<String>> {
+        self.require_fences()?;
+        let mut stmt = self.db.prepare(
+            "SELECT DISTINCT f.session_id FROM worker_fences f
+          LEFT JOIN matter_session_owners o ON o.scope=f.scope AND o.session_id=f.session_id
+          WHERE f.scope=?1 AND f.fenced=1 AND (?2 IS NULL OR o.matter_id=?2)
+          AND (?3=0 OR f.proof_ref LIKE 'worker-stop:%') ORDER BY f.session_id",
+        )?;
+        Ok(stmt
+            .query_map(params![self.scope, matter, proved_only], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
     pub fn has_unreconciled_fence(&self, id: &str) -> MatterStoreResult<bool> {
         self.require_fences()?;
         Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM worker_fences f
@@ -569,5 +585,147 @@ mod tests {
                 Err(MatterStoreError::Schema { .. })
             ));
         }
+    }
+}
+
+/// Workspace-local recovery index. Never infer a checkout from a Matter alone:
+/// two attempts of the same Matter can own different directories.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProtectedCheckout {
+    pub key: WorkerKey,
+    pub version: u64,
+    pub plan: String,
+    pub binding: Value,
+    pub matter: Option<String>,
+    pub number: Option<u64>,
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub active: bool,
+    pub stopping: bool,
+    pub missing_index: bool,
+    pub fenced: bool,
+    pub proof: Option<String>,
+}
+
+impl MatterRead<'_> {
+    pub fn protected_checkouts(&self) -> MatterStoreResult<Vec<ProtectedCheckout>> {
+        self.require_fences()?;
+        let mut q=self.db.prepare(
+        "SELECT f.session_id,f.follow_up_epoch,f.attempt_id,f.run_id,f.generation,f.worktree_id,
+         f.version,coalesce(t.plan_id,x.resource_json->>'planId',''),t.binding_key,o.matter_id,m.number,coalesce(v.title,json_extract(m.brief_json,'$.title')),m.status,
+         (f.disposition NOT IN ('abandoned','stopping') OR
+          (m.active_run_id IS NOT NULL AND m.active_run_id!=f.run_id) OR
+          EXISTS(SELECT 1 FROM frozen_review_pairs WHERE primary_run=f.run_id) OR
+          EXISTS(SELECT 1 FROM matter_runs r WHERE r.scope=f.scope AND (r.session_id=f.session_id OR r.matter_id=o.matter_id)
+             AND r.state IN ('reserved','running','waiting','stopping')
+             AND (r.run_id!=f.run_id OR r.epoch!=f.follow_up_epoch OR r.session_id!=f.session_id)) OR
+          EXISTS(SELECT 1 FROM matter_run_leases l WHERE (l.matter_id=o.matter_id OR l.run_id IN (f.run_id,f.session_id))
+             AND l.state='active' AND l.heartbeat_at_ms+l.ttl_ms>?2
+             AND (l.run_id NOT IN (f.run_id,f.session_id) OR l.follow_up_epoch!=f.follow_up_epoch
+                OR l.fencing_token>=f.fencing_token OR f.disposition!='abandoned'))),
+          f.fenced,f.proof_ref,f.disposition='stopping',t.worktree_id IS NULL,x.resource_json->>'$.deliveryBinding.worktreePath'
+         FROM worker_fences f LEFT JOIN managed_worktrees t ON f.worktree_id=t.worktree_id AND f.scope=t.scope
+         LEFT JOIN matter_runs r ON r.run_id=f.run_id AND r.session_id=f.session_id AND r.scope=f.scope AND r.epoch=f.follow_up_epoch
+         LEFT JOIN run_resources x ON x.run_id=r.run_id
+         LEFT JOIN matter_session_owners o ON f.scope=o.scope AND f.session_id=o.session_id
+         LEFT JOIN matters m ON m.scope=f.scope AND m.matter_id=o.matter_id
+         LEFT JOIN matter_view_meta v ON m.matter_id=v.matter_id
+         WHERE f.scope=?1 AND (f.worktree_id IS NOT NULL OR x.resource_json->>'$.deliveryBinding.worktreePath' IS NOT NULL) AND (f.fenced OR f.proof_ref GLOB 'owner_manual_attestation:*:no_live_process' OR f.proof_ref GLOB 'owner_manual_attestation:*:record_only')
+         ORDER BY f.fenced DESC,t.rowid DESC,f.rowid DESC")?;
+        Ok(q.query_map(
+            params![self.scope, chrono::Utc::now().timestamp_millis()],
+            |r| {
+                Ok(ProtectedCheckout {
+                    key: WorkerKey {
+                        session_id: r.get(0)?,
+                        follow_up_epoch: r.get(1)?,
+                        attempt_id: r.get(2)?,
+                        run_id: r.get(3)?,
+                        generation: r.get(4)?,
+                        worktree_id: r.get(5)?,
+                    },
+                    version: r.get(6)?,
+                    plan: r.get(7)?,
+                    binding: match r.get::<_, Option<String>>(8)? {
+                        Some(key) => {
+                            serde_json::from_str(&key).map_err(|_| rusqlite::Error::InvalidQuery)?
+                        }
+                        None => json!({"path":r.get::<_,Option<String>>(18)?}),
+                    },
+                    stopping: r.get(16)?,
+                    missing_index: r.get(17)?,
+                    matter: r.get(9)?,
+                    number: r.get(10)?,
+                    title: r.get(11)?,
+                    status: r.get(12)?,
+                    active: r.get(13)?,
+                    fenced: r.get(14)?,
+                    proof: r.get(15)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+// The confirmation is scoped to a single historical execution. Never clear a
+// different run's pointer or reinterpret an independent unknown as success.
+impl MatterWrite<'_> {
+    pub fn restore_owner_index(&self, r: &ProtectedCheckout) -> MatterStoreResult<()> {
+        let id = r
+            .key
+            .worktree_id
+            .as_deref()
+            .ok_or(MatterStoreError::Invalid)?;
+        if self.index_worktree(&r.binding.to_string(), &r.plan, id)?.id != id {
+            return Err(MatterStoreError::SessionOwned);
+        }
+        self.db.execute("UPDATE worker_fences SET worktree_id=?1 WHERE scope=?2 AND session_id=?3 AND follow_up_epoch=?4 AND attempt_id=?5 AND worktree_id IS NULL AND version=?6 AND fenced=1",
+            params![id,self.scope,r.key.session_id,r.key.follow_up_epoch,r.key.attempt_id,r.version])?;
+        Ok(())
+    }
+
+    pub fn settle_owner_cancellation(
+        &self,
+        id: &str,
+        k: &WorkerKey,
+        audit: &str,
+    ) -> MatterStoreResult<()> {
+        let f = self.worker_fence(k)?.ok_or(MatterStoreError::NotFound)?;
+        if f.fenced
+            || f.disposition != "abandoned"
+            || f.proof.as_deref() != Some(audit)
+            || !audit.starts_with("owner_manual_attestation:")
+        {
+            return Err(MatterStoreError::OperationConflict);
+        }
+        let run = &k.run_id;
+        let now = chrono::Utc::now();
+        let ms = now.timestamp_millis();
+        let closing=self.db.prepare("SELECT 1 FROM matters m JOIN matter_runs r USING(matter_id,scope)
+            WHERE m.scope=?1 AND m.matter_id=?2 AND r.run_id=?3 AND r.session_id=?4 AND r.epoch=?5
+              AND m.status!='delivered' AND (m.active_run_id IS NULL OR m.active_run_id=r.run_id)
+              AND (m.cancel_json->>'settling'=1 OR m.brief_json->>'cancelSettling'=1
+                  OR (r.state='effect_unknown' AND (m.active_run_id=r.run_id OR m.status!='cancelled')))
+              AND NOT EXISTS(SELECT 1 FROM frozen_review_pairs WHERE primary_run=r.run_id)")?
+            .exists(params![self.scope,id,run,k.session_id,k.follow_up_epoch])?;
+        self.apply_worker_fence(id, k)?;
+        if !closing || self.has_unreconciled_fence(id)? {
+            return Ok(());
+        }
+        // Preserve the historical unknown as a fact in the cancellation receipt.
+        // Settled here closes the scheduling slot, never the effect itself.
+        if self.db.prepare("SELECT 1 FROM matter_runs WHERE scope=? AND matter_id=? AND run_id!=? AND state!='settled'")?
+            .exists(params![self.scope,id,run])? {return Ok(())}
+        let unknown=self.db.execute("UPDATE matter_runs SET state='settled',ended_at=coalesce(ended_at,?1),version=version+1 WHERE scope=?2 AND matter_id=?3 AND run_id=?4 AND state='effect_unknown'",params![ms,self.scope,id,run])?;
+        let stamp = now.to_rfc3339();
+        self.db.execute("UPDATE matters SET active_run_id=NULL,status='cancelled',waiting_json=NULL,revision=revision+1,changed_at=?1,
+          cancel_json=json_set(coalesce(cancel_json,'{}'),'$.settling',json('false'),'$.ownerAuditRef',?2,'$.previousUnknown',?3),
+          brief_json=json_set(json_remove(brief_json,'$.waitingOn'),'$.revision',revision+1,'$.status','cancelled','$.cancelSettling',json('false'),
+          '$.activeRunId',NULL,'$.cancelledRunId',?4,'$.needsYou',json('false'),'$.needsYouDecision',NULL,'$.otherHumanGate',json('false'),
+          '$.waiting',NULL,'$.updatedAt',?5,'$.lastEffectiveChangeAt',?5,'$.ownerAuditRef',?2,'$.previousUnknown',?3)
+          WHERE scope=?6 AND matter_id=?7 AND (active_run_id IS NULL OR active_run_id=?4)",
+          params![ms,audit,unknown,run,stamp,self.scope,id])?;
+        Ok(())
     }
 }

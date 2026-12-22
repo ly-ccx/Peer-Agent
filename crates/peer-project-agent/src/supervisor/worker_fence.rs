@@ -367,12 +367,31 @@ impl SessionSupervisor {
         }
         self.worker_view(&plan).map_err(|_| unknown())
     }
-    /// Called only through the owner's authenticated Claim closure request.
+    pub(crate) fn recover_worker_fences(&self, ws: &str) {
+        let sessions = MatterStore::new(&self.data_home).read(ws, |r| {
+            r.map_or(Ok(vec![]), |tx| tx.pending_worker_sessions(None, true))
+        });
+        if let Ok(sessions) = sessions {
+            for session in sessions {
+                // Missing plans, stale identities and unsafe resources stay isolated.
+                let _ = self.reconcile_worker_fence(ws, &session);
+            }
+        }
+    }
+    /// Used by lease recovery, the late-receipt pump and authorized closure requests.
     /// An interrupted host without a matching receipt retains protection.
     pub fn reconcile_worker_fence(
         &self,
         ws: &str,
         session: &str,
+    ) -> Result<Option<Value>, ProjectError> {
+        self.recheck_fence(ws, session, None)
+    }
+    pub(crate) fn recheck_fence(
+        &self,
+        ws: &str,
+        session: &str,
+        expected: Option<(&str, u64)>,
     ) -> Result<Option<Value>, ProjectError> {
         let _lock = self.transition_lock()?;
         let Some(mut plan) = self.find_plan_by_session(ws, session) else {
@@ -385,11 +404,29 @@ impl SessionSupervisor {
             })
             .map_err(store_error)?
         {
+            // Recovery can win the race with an explicit review. Return the same
+            // session-bound receipt instead of opening an unrelated legacy grant.
+            if expected.is_none()
+                && let Ok(view) = self.worker_view(&plan)
+                && view["fenced"] == false
+                && view["stopProofRef"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("worker-stop:"))
+            {
+                return Ok(Some(json!({"ok":true,"worker":view})));
+            }
             return Ok(None);
         }
         let unresolved = || ProjectError::code("OUTCOME_UNKNOWN");
         let view = self.worker_view(&plan)?;
         let k: WorkerKey = serde_json::from_value(view.clone()).map_err(|_| unresolved())?;
+        if expected.is_some_and(|(run, version)| view["runId"] != run || view["version"] != version)
+        {
+            return Err(ProjectError::code("VERSION_CONFLICT"));
+        }
+        if view["fenced"] != true || self.has_live_episode(&plan) {
+            return Err(unresolved());
+        }
         let proof = self
             .worker_episodes
             .lock()
@@ -974,5 +1011,86 @@ impl SessionSupervisor {
         self.worker_effects_settled(plan);
         drop(registration);
         self.worker_view(plan).unwrap()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn registered_run_exit_proof_reconciles_without_git_and_cancel_is_independent() {
+    use super::isolation_tests::Fixture;
+    let f = Fixture::new();
+    let ws = &f.scope;
+    let sup = f.host.supervisor();
+    let svc = crate::matter::MatterService::new(&sup.data_home);
+    let store = super::checkpoint::worker_store(&sup.data_home);
+    for (op, abandon) in [("reaped", false), ("reconciled", true)] {
+        let (matter, session) = crate::matter::tests::reserved(&f.host, ws, f.workspace.path(), op);
+        let plan = sup.find_plan_by_session(ws, &session).unwrap();
+        assert!(plan["deliveryBinding"]["worktreePath"].is_null());
+        let k = worker_key(&plan, None).unwrap();
+        let requested = svc
+            .transition_worker(ws, &k, 1, Stop::Request("test"))
+            .unwrap();
+        assert!(requested.fenced);
+        if abandon {
+            assert!(
+                svc.transition_worker(ws, &k, 2, Stop::Abandon("test"))
+                    .unwrap()
+                    .fenced
+            );
+        }
+        sup.recover_worker_fences(ws);
+        assert!(
+            store
+                .read(ws, |r| r.unwrap().has_unreconciled_fence(&matter))
+                .unwrap()
+        );
+        let reply=svc.cancel_supervised(sup,ws,true,&json!({"operationId":format!("cancel-{op}"),"scope":"matter","matterId":matter,"reason":"cancel","cleanupWorktree":true})).unwrap();
+        assert_eq!(reply["status"], "cancelled");
+        assert_eq!(reply["worktreeCleanup"]["cleaned"], false);
+        let ack = svc
+            .cancel(
+                ws,
+                &format!("again-{op}"),
+                &matter,
+                peer_store::matter::MatterVersions {
+                    revision: reply["revision"].as_u64().unwrap(),
+                    brief_revision: Some(1),
+                },
+                "again",
+            )
+            .unwrap();
+        assert_eq!(ack.receipt["cancelSettling"], true);
+        assert_eq!(
+            sup.authorize_plan(&plan).unwrap_err().code,
+            "WORKTREE_FENCED"
+        );
+        store
+            .write(ws, |tx| tx.record_reap(&k, "worker-stop:verified"))
+            .unwrap();
+        sup.recover_worker_fences(ws);
+        let fence = store
+            .read(ws, |r| r.unwrap().worker_fence(&k))
+            .unwrap()
+            .unwrap();
+        assert!(!fence.fenced, "{fence:?}");
+        let run = store
+            .read(ws, |r| r.unwrap().run(&matter, &session, 0))
+            .unwrap();
+        assert_eq!(run["state"], "settled");
+        assert_eq!(run["hostStatus"], "cancelled");
+        let same = svc
+            .transition_worker(
+                ws,
+                &k,
+                fence.version - 1,
+                if abandon {
+                    Stop::Reconciled("worker-stop:verified")
+                } else {
+                    Stop::Reaped("worker-stop:verified")
+                },
+            )
+            .unwrap();
+        assert_eq!(same.version, fence.version);
     }
 }

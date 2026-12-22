@@ -1,4 +1,4 @@
-//! Pure-Rust ISO/IEC 18004 Byte-mode QR code encoder (Versions 1–10, EC Level L)
+//! Pure-Rust ISO/IEC 18004 Byte-mode QR code encoder (Versions 1–40, EC Level L)
 //! and native vector SVG renderer for ADR 155 mobile remote-access pairing.
 //!
 //! Zero external crates, zero network calls, `#![forbid(unsafe_code)]`, zero
@@ -30,117 +30,69 @@ struct VersionSpec {
     alignments: &'static [usize],
 }
 
-const VERSION_SPECS: [VersionSpec; 10] = [
+// ISO/IEC 18004 level L. Long blocks carry one extra data codeword.
+const fn spec(
+    version: u8,
+    ec: usize,
+    short: usize,
+    data: usize,
+    long: usize,
+    alignments: &'static [usize],
+) -> VersionSpec {
     VersionSpec {
-        version: 1,
-        size: 21,
-        total_data_codewords: 19,
-        ec_per_block: 7,
-        blocks_group1: 1,
-        data_per_block_g1: 19,
-        blocks_group2: 0,
-        data_per_block_g2: 0,
-        alignments: &[],
-    },
-    VersionSpec {
-        version: 2,
-        size: 25,
-        total_data_codewords: 34,
-        ec_per_block: 10,
-        blocks_group1: 1,
-        data_per_block_g1: 34,
-        blocks_group2: 0,
-        data_per_block_g2: 0,
-        alignments: &[6, 18],
-    },
-    VersionSpec {
-        version: 3,
-        size: 29,
-        total_data_codewords: 55,
-        ec_per_block: 15,
-        blocks_group1: 1,
-        data_per_block_g1: 55,
-        blocks_group2: 0,
-        data_per_block_g2: 0,
-        alignments: &[6, 22],
-    },
-    VersionSpec {
-        version: 4,
-        size: 33,
-        total_data_codewords: 80,
-        ec_per_block: 20,
-        blocks_group1: 1,
-        data_per_block_g1: 80,
-        blocks_group2: 0,
-        data_per_block_g2: 0,
-        alignments: &[6, 26],
-    },
-    VersionSpec {
-        version: 5,
-        size: 37,
-        total_data_codewords: 108,
-        ec_per_block: 26,
-        blocks_group1: 1,
-        data_per_block_g1: 108,
-        blocks_group2: 0,
-        data_per_block_g2: 0,
-        alignments: &[6, 30],
-    },
-    VersionSpec {
-        version: 6,
-        size: 41,
-        total_data_codewords: 136,
-        ec_per_block: 18,
-        blocks_group1: 2,
-        data_per_block_g1: 68,
-        blocks_group2: 0,
-        data_per_block_g2: 0,
-        alignments: &[6, 34],
-    },
-    VersionSpec {
-        version: 7,
-        size: 45,
-        total_data_codewords: 156,
-        ec_per_block: 20,
-        blocks_group1: 2,
-        data_per_block_g1: 78,
-        blocks_group2: 0,
-        data_per_block_g2: 0,
-        alignments: &[6, 22, 38],
-    },
-    VersionSpec {
-        version: 8,
-        size: 49,
-        total_data_codewords: 194,
-        ec_per_block: 24,
-        blocks_group1: 2,
-        data_per_block_g1: 97,
-        blocks_group2: 0,
-        data_per_block_g2: 0,
-        alignments: &[6, 24, 42],
-    },
-    VersionSpec {
-        version: 9,
-        size: 53,
-        total_data_codewords: 232,
-        ec_per_block: 30,
-        blocks_group1: 2,
-        data_per_block_g1: 116,
-        blocks_group2: 0,
-        data_per_block_g2: 0,
-        alignments: &[6, 26, 46],
-    },
-    VersionSpec {
-        version: 10,
-        size: 57,
-        total_data_codewords: 274,
-        ec_per_block: 18,
-        blocks_group1: 2,
-        data_per_block_g1: 68,
-        blocks_group2: 2,
-        data_per_block_g2: 69,
-        alignments: &[6, 28, 50],
-    },
+        version,
+        size: 17 + 4 * version as usize,
+        total_data_codewords: (short + long) * data + long,
+        ec_per_block: ec,
+        blocks_group1: short,
+        data_per_block_g1: data,
+        blocks_group2: long,
+        data_per_block_g2: data + 1,
+        alignments,
+    }
+}
+
+const VERSION_SPECS: [VersionSpec; 40] = [
+    spec(1, 7, 1, 19, 0, &[]),
+    spec(2, 10, 1, 34, 0, &[6, 18]),
+    spec(3, 15, 1, 55, 0, &[6, 22]),
+    spec(4, 20, 1, 80, 0, &[6, 26]),
+    spec(5, 26, 1, 108, 0, &[6, 30]),
+    spec(6, 18, 2, 68, 0, &[6, 34]),
+    spec(7, 20, 2, 78, 0, &[6, 22, 38]),
+    spec(8, 24, 2, 97, 0, &[6, 24, 42]),
+    spec(9, 30, 2, 116, 0, &[6, 26, 46]),
+    spec(10, 18, 2, 68, 2, &[6, 28, 50]),
+    spec(11, 20, 4, 81, 0, &[6, 30, 54]),
+    spec(12, 24, 2, 92, 2, &[6, 32, 58]),
+    spec(13, 26, 4, 107, 0, &[6, 34, 62]),
+    spec(14, 30, 3, 115, 1, &[6, 26, 46, 66]),
+    spec(15, 22, 5, 87, 1, &[6, 26, 48, 70]),
+    spec(16, 24, 5, 98, 1, &[6, 26, 50, 74]),
+    spec(17, 28, 1, 107, 5, &[6, 30, 54, 78]),
+    spec(18, 30, 5, 120, 1, &[6, 30, 56, 82]),
+    spec(19, 28, 3, 113, 4, &[6, 30, 58, 86]),
+    spec(20, 28, 3, 107, 5, &[6, 34, 62, 90]),
+    spec(21, 28, 4, 116, 4, &[6, 28, 50, 72, 94]),
+    spec(22, 28, 2, 111, 7, &[6, 26, 50, 74, 98]),
+    spec(23, 30, 4, 121, 5, &[6, 30, 54, 78, 102]),
+    spec(24, 30, 6, 117, 4, &[6, 28, 54, 80, 106]),
+    spec(25, 26, 8, 106, 4, &[6, 32, 58, 84, 110]),
+    spec(26, 28, 10, 114, 2, &[6, 30, 58, 86, 114]),
+    spec(27, 30, 8, 122, 4, &[6, 34, 62, 90, 118]),
+    spec(28, 30, 3, 117, 10, &[6, 26, 50, 74, 98, 122]),
+    spec(29, 30, 7, 116, 7, &[6, 30, 54, 78, 102, 126]),
+    spec(30, 30, 5, 115, 10, &[6, 26, 52, 78, 104, 130]),
+    spec(31, 30, 13, 115, 3, &[6, 30, 56, 82, 108, 134]),
+    spec(32, 30, 17, 115, 0, &[6, 34, 60, 86, 112, 138]),
+    spec(33, 30, 17, 115, 1, &[6, 30, 58, 86, 114, 142]),
+    spec(34, 30, 13, 115, 6, &[6, 34, 62, 90, 118, 146]),
+    spec(35, 30, 12, 121, 7, &[6, 30, 54, 78, 102, 126, 150]),
+    spec(36, 30, 6, 121, 14, &[6, 24, 50, 76, 102, 128, 154]),
+    spec(37, 30, 17, 122, 4, &[6, 28, 54, 80, 106, 132, 158]),
+    spec(38, 30, 4, 122, 18, &[6, 32, 58, 84, 110, 136, 162]),
+    spec(39, 30, 20, 117, 4, &[6, 26, 54, 82, 110, 138, 166]),
+    spec(40, 30, 19, 118, 6, &[6, 30, 58, 86, 114, 142, 170]),
 ];
 
 /// Encoded square boolean QR code matrix (without quiet zone).
@@ -157,7 +109,7 @@ impl QrMatrix {
         let bytes = payload.as_bytes();
         let spec = select_version(bytes.len()).ok_or_else(|| {
             format!(
-                "QR payload length {} exceeds Version 10 EC-L capacity (271 bytes)",
+                "QR payload length {} exceeds Version 40 EC-L capacity (2953 bytes)",
                 bytes.len()
             )
         })?;
@@ -720,7 +672,11 @@ mod tests {
 
     #[test]
     fn qr_matrix_rejects_oversized_payload_cleanly_without_panic() {
-        let huge = "x".repeat(400);
+        for len in [400, 1014, 2953] {
+            let qr = QrMatrix::encode(&"x".repeat(len)).unwrap();
+            assert!(qr.version > 10 && qr.size == 17 + 4 * qr.version as usize);
+        }
+        let huge = "x".repeat(2954);
         assert!(QrMatrix::encode(&huge).is_err());
     }
 }

@@ -16,6 +16,8 @@ pub struct Command {
     pub operation_id: String,
     pub expected_version: i64,
     pub answers: Option<Value>,
+    pub attempt_id: Option<String>,
+    pub confirmed: Option<bool>,
 }
 
 fn pending(reason: &str) -> Value {
@@ -34,6 +36,29 @@ pub fn execute(
         || q.expected_version <= 0
         || (kind == "decision_gate") != q.answers.is_some()
     {
+        return Err(Error::Incompatible);
+    }
+    let skip = kind == "confirm_skip_unknown";
+    if skip {
+        let id = q
+            .attempt_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .ok_or(Error::Incompatible)?;
+        if q.confirmed != Some(true) || q.action_id != format!("confirm_skip_unknown-{id}") {
+            return Err(Error::Incompatible);
+        }
+        if k.has_skip_receipt(
+            main.workspace,
+            main.bot,
+            main.logical,
+            id,
+            q.expected_version,
+            &q.operation_id,
+        )? {
+            return Ok(json!({"status":"committed","receipt":id}));
+        }
+    } else if q.confirmed.is_some() || q.attempt_id.is_some() {
         return Err(Error::Incompatible);
     }
     let view = projection::read(
@@ -98,7 +123,7 @@ pub fn execute(
     let version = q.expected_version;
     let mut proof = None;
     let mut replay = None;
-    if kind == "reconcile" {
+    if kind == "reconcile" || skip {
         match &action.subject {
             ActionSubject::Attempt { attempt_id } => {
                 let a = snap
@@ -110,12 +135,16 @@ pub fn execute(
                             && a.state == "effect_unknown"
                     })
                     .ok_or(Error::Conflict)?;
-                let Some(message) = k.indexed_answer(w, main.bot, main.logical, a)? else {
+                if skip && q.attempt_id.as_ref() != Some(attempt_id) {
+                    return Err(Error::PermissionDenied);
+                }
+                let message = k.indexed_answer(w, main.bot, main.logical, a)?;
+                if message.is_none() && !skip {
                     return Ok(pending("execution_not_proven"));
-                };
+                }
                 proof = Some((a, message));
             }
-            ActionSubject::Result { result_id } => {
+            ActionSubject::Result { result_id } if !skip => {
                 let r = snap
                     .results
                     .iter()
@@ -198,27 +227,47 @@ pub fn execute(
                 version,
             )?
         }
-        (_, "reconcile") => {
+        (ActionSubject::Attempt { .. }, "reconcile" | "confirm_skip_unknown") => {
+            let (a, message) = proof.ok_or(Error::Conflict)?;
+            // The same evidence check applies even to direct owner confirmations.
+            // A newly provable indexed answer always takes precedence over a skip.
+            match message {
+                Some(message) if k.verify_all_segments(fence, main.logical).is_ok() => k
+                    .reconcile_effect_unknown(
+                        op,
+                        &a.attempt_id,
+                        version,
+                        db::Transition::Answered,
+                        db::Reconciliation {
+                            operation_ref: &a.idempotency_key,
+                            evidence_ref: &message,
+                            effect_confirmed: true,
+                        },
+                    )?,
+                unproven if skip => {
+                    let reason = if unproven.is_none() {
+                        "execution_not_proven"
+                    } else {
+                        "segment_integrity_unverified"
+                    };
+                    k.skip_unknown_foreground(
+                        op,
+                        main.bot,
+                        main.logical,
+                        a,
+                        snap.snapshot_seq,
+                        reason,
+                    )?
+                }
+                _ => return Ok(pending("segment_integrity_unverified")),
+            }
+        }
+        (ActionSubject::Result { .. }, "reconcile") => {
             if k.verify_all_segments(fence, main.logical).is_err() {
                 return Ok(pending("segment_integrity_unverified"));
             }
-            if let Some((a, message)) = proof {
-                k.reconcile_effect_unknown(
-                    op,
-                    &a.attempt_id,
-                    version,
-                    db::Transition::Answered,
-                    db::Reconciliation {
-                        operation_ref: &a.idempotency_key,
-                        evidence_ref: &message,
-                        effect_confirmed: true,
-                    },
-                )?
-            } else if let Some(t) = replay {
-                k.replay_dead_letter(op, &t.deterministic_message_id, t.version)?
-            } else {
-                return Err(Error::Conflict);
-            }
+            let t = replay.ok_or(Error::Conflict)?;
+            k.replay_dead_letter(op, &t.deterministic_message_id, t.version)?
         }
         _ => return Err(Error::PermissionDenied),
     };

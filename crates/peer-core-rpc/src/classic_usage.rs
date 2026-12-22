@@ -8,6 +8,7 @@ use serde_json::Value;
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StatsParams {
+    runtime_kind: Option<String>,
     #[serde(default)]
     generated_at: Option<String>,
 }
@@ -15,6 +16,7 @@ struct StatsParams {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DailyParams {
+    runtime_kind: Option<String>,
     #[serde(default)]
     range: Option<String>,
     #[serde(default)]
@@ -60,6 +62,7 @@ pub async fn handle_stats(ctx: &ServerContext, params_val: Value) -> Result<Valu
     project(
         ctx,
         ClassicProjection::Stats {
+            runtime_kind: params.runtime_kind,
             generated_at: params.generated_at,
         },
     )
@@ -76,6 +79,7 @@ pub async fn handle_daily(ctx: &ServerContext, params_val: Value) -> Result<Valu
     project(
         ctx,
         ClassicProjection::Daily {
+            runtime_kind: params.runtime_kind,
             range: params.range,
             now: params.now,
             local_offset_minutes: params.local_offset_minutes,

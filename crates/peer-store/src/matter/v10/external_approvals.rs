@@ -153,6 +153,11 @@ impl MatterKernelV10 {
             // A malformed/duplicate response cannot be redeemed later, even
             // if the driver is interrupted before reporting a terminal frame.
             one(tx.execute("UPDATE turn_attempts SET state='effect_unknown',retryable=0,lease_owner=NULL,lease_until=NULL,version=version+1,updated_at=? WHERE attempt_id=? AND state='running' AND model_turn_id=? AND lease_generation=? AND EXISTS(SELECT 1 FROM input_admissions i WHERE i.logical_conversation_id=turn_attempts.logical_conversation_id AND i.input_id=turn_attempts.input_id AND i.binding_json->>'$.binding.kind' IN ('acp','codex','claude_code'))",params![c.fence.now,c.attempt,c.turn,c.lease_generation])?)?;
+            external_exit::diagnose_unknown(
+                &tx,
+                c.attempt,
+                peer_protocol::projection::CauseCode::ApprovalUnreconciled,
+            )?;
         }
         tx.commit()?;
         result

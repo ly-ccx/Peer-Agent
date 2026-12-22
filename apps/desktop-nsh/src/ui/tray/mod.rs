@@ -65,6 +65,7 @@ pub struct TraySnapshot {
     pub locale: String,
     pub needs_you: Vec<TrayBotEntry>,
     pub working: Vec<TrayBotEntry>,
+    pub idle: Vec<TrayBotEntry>,
     pub needs_you_count: usize,
     pub working_count: usize,
     pub automation_active_count: usize,
@@ -196,6 +197,7 @@ fn build_tray_bot_entry(bot: &BotListItem, snap: &RuntimeSnapshot, working: bool
 pub fn project_tray_snapshot(snap: &RuntimeSnapshot) -> TraySnapshot {
     let mut needs_you = Vec::new();
     let mut working = Vec::new();
+    let mut idle = Vec::new();
     let mut needs_you_count = 0usize;
 
     for bot in &snap.bots {
@@ -212,6 +214,8 @@ pub fn project_tray_snapshot(snap: &RuntimeSnapshot) -> TraySnapshot {
         }
         if is_working {
             working.push(build_tray_bot_entry(bot, snap, true));
+        } else if bot.state.needs_you == 0 {
+            idle.push(build_tray_bot_entry(bot, snap, false))
         }
     }
 
@@ -250,6 +254,7 @@ pub fn project_tray_snapshot(snap: &RuntimeSnapshot) -> TraySnapshot {
         },
         needs_you,
         working,
+        idle,
         needs_you_count,
         working_count,
         automation_active_count,

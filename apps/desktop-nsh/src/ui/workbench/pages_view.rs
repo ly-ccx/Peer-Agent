@@ -84,7 +84,7 @@ pub fn workbench_pages_view(
                     canvas_art.is_svg,
                     true,
                     airspace,
-                    Rc::new(|| {}),
+                    None,
                 )),
         );
     }
@@ -212,7 +212,7 @@ pub fn workbench_pages_view(
                         false,
                         airspace,
                         Rc::clone(&link_cb),
-                        Rc::new(|| {}),
+                        None,
                     )
                 })),
         );

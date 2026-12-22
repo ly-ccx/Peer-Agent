@@ -161,6 +161,7 @@ impl RosterTarget {
                     Some(Item {
                         label: a.label.to_owned(),
                         disabled: a.disabled,
+                        checked: false,
                         action: Rc::new(move || invoke(a.id)),
                     })
                 }

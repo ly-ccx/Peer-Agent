@@ -64,10 +64,12 @@ pub struct GenericAcpClientDriver {
     /// Latest config options or legacy model catalog from the current session.
     /// A reused hot session does not send those options again.
     config_options: Option<Value>,
+    fast_mode: bool,
     turn: Option<Turn>,
     pending: Option<AcpPermission>,
     deferred: VecDeque<Value>,
     prompt_rpc_error_code: Option<i64>,
+    usage_fields: Value,
     antigravity_schema_dir: Option<approval::ControlSchemaDirectory>,
 }
 
@@ -83,6 +85,12 @@ struct Turn {
 }
 
 impl GenericAcpClientDriver {
+    pub fn observed_usage(&self) -> Option<UsageAmounts> {
+        reported_usage(&self.usage_fields).map(|u| u.amounts)
+    }
+    pub fn usage_fields(&self) -> &Value {
+        &self.usage_fields
+    }
     pub fn prompt_rpc_error_code(&self) -> Option<i64> {
         self.prompt_rpc_error_code
     }
@@ -133,6 +141,7 @@ pub enum AcpEvent {
         used: u64,
         size: u64,
     },
+    UsageChanged,
     Permission(AcpPermission),
     PermissionDenied {
         id: Option<String>,
@@ -270,15 +279,22 @@ pub fn acp_tool_name(update: &Value) -> String {
     } else {
         &nested["rawInput"]
     };
-    let server = acp_text(&raw["serverName"]);
-    let tool = acp_text(&raw["toolName"]);
+    let field = |key: &str| {
+        [raw, update, nested]
+            .into_iter()
+            .map(|source| acp_text(&source[key]))
+            .find(|text| !text.is_empty())
+            .unwrap_or_default()
+    };
+    let server = field("serverName");
+    let tool = field("toolName");
     if !server.is_empty() && !tool.is_empty() {
         return acp_clip(&format!("{server}/{tool}"), 160);
     }
     for candidate in [
+        tool,
         acp_text(&update["title"]),
         acp_text(&nested["title"]),
-        tool,
         acp_text(&raw["name"]),
         acp_text(&update["name"]),
         acp_text(&nested["name"]),
@@ -294,7 +310,7 @@ pub fn acp_tool_name(update: &Value) -> String {
         kind
     };
     if !kind.is_empty() {
-        return format!("acp.{kind}");
+        return acp_clip(&format!("acp.{kind}"), 160);
     }
     "acp.tool".into()
 }
@@ -477,10 +493,12 @@ impl GenericAcpClientDriver {
             model: None,
             effort: None,
             config_options: None,
+            fast_mode: false,
             turn: None,
             pending: None,
             deferred: VecDeque::new(),
             prompt_rpc_error_code: None,
+            usage_fields: json!({}),
             antigravity_schema_dir: (!probe && manifest.id == "antigravity_acp")
                 .then(|| approval::antigravity_schema_dir(args))
                 .flatten(),
@@ -612,6 +630,7 @@ impl GenericAcpClientDriver {
             .iter()
             .filter(|model| super::instance::safe_catalog_id(&model.id))
             .map(|model| RoutingRuntimeModel {
+                supports_fast_mode: speed_option(&active).is_some(),
                 id: model.id.clone(),
                 label: model.label.clone(),
                 family: String::new(),
@@ -730,11 +749,14 @@ impl GenericAcpClientDriver {
     }
 
     async fn frame(&mut self) -> Result<Value, &'static str> {
-        let line = self
-            .cli
-            .line(FRAME_LIMIT)
-            .await
-            .map_err(|_| "runtime_disconnected")?;
+        let line = if self.turn.is_some() {
+            self.cli.observed_line(FRAME_LIMIT).await?
+        } else {
+            self.cli
+                .line(FRAME_LIMIT)
+                .await
+                .map_err(|_| "runtime_disconnected")?
+        };
         let frame: Value = serde_json::from_slice(&line).map_err(|_| "runtime_invalid_frame")?;
         if frame["jsonrpc"] != "2.0" || !frame.is_object() {
             return Err("runtime_invalid_frame");
@@ -951,6 +973,7 @@ impl GenericAcpClientDriver {
         {
             self.apply_effort(requested).await?;
         }
+        self.apply_speed().await?;
         Ok(AcpOpened {
             model: self.model.clone(),
             effort: self.effort.clone(),
@@ -975,6 +998,32 @@ impl GenericAcpClientDriver {
         self.session = None;
         self.effort = None;
         self.config_options = None;
+    }
+
+    async fn apply_speed(&mut self) -> Result<(), &'static str> {
+        let Some(speed) = self.config_options.as_ref().and_then(speed_option) else {
+            return Ok(());
+        };
+        let desired = if self.fast_mode {
+            speed.fast
+        } else {
+            speed.standard
+        };
+        if speed.current == desired {
+            return Ok(());
+        }
+        let session = self.session.clone().ok_or("runtime_invalid_transition")?;
+        let result = self
+            .request(
+                "session/set_config_option",
+                json!({"sessionId":session,"configId":speed.id,"value":desired}),
+            )
+            .await?;
+        if speed_option(&result).is_none_or(|next| next.id != speed.id || next.current != desired) {
+            return Err("runtime_speed_unconfirmed");
+        }
+        self.adopt_session_options(&result);
+        Ok(())
     }
 
     async fn apply_effort(&mut self, requested: &str) -> Result<(), &'static str> {
@@ -1046,8 +1095,15 @@ impl GenericAcpClientDriver {
         if self.wire_version == 2 {
             params["idempotencyKey"] = json!(identity.attempt_id);
         }
+        let mut identity = identity;
+        identity.fast_mode = self
+            .config_options
+            .as_ref()
+            .and_then(speed_option)
+            .map(|s| s.current == s.fast);
         transcript.begin(&identity, session)?;
         self.prompt_rpc_error_code = None;
+        self.usage_fields = json!({});
         // Record dispatch before the interruptible write. A partially sent
         // prompt never returns this connection to the idle pool.
         self.turn = Some(Turn {
@@ -1105,11 +1161,8 @@ impl GenericAcpClientDriver {
             if !reply["error"].is_null() {
                 return Err("runtime_invalid_frame");
             }
+            merge_usage(&mut self.usage_fields, &reply);
             if self.wire_version == 1 {
-                if let Some(usage) = reported_usage(&reply["_meta"]["usage"]) {
-                    turn.transcript
-                        .settle_usage(&turn.identity, current, None, &usage)?;
-                }
                 turn.terminal = Some(
                     reply["stopReason"]
                         .as_str()
@@ -1139,6 +1192,9 @@ impl GenericAcpClientDriver {
             return Ok(None);
         }
         let update = &params["update"];
+        if update["sessionUpdate"] == "usage_update" {
+            merge_usage(&mut self.usage_fields, update);
+        }
         let event = match update["sessionUpdate"].as_str() {
             Some("agent_message_chunk") => text_update(update).map(AcpEvent::Text),
             Some("agent_thought_chunk") => text_update(update).map(AcpEvent::Thought),
@@ -1151,7 +1207,13 @@ impl GenericAcpClientDriver {
             Some("usage_update") => update["used"]
                 .as_u64()
                 .zip(update["size"].as_u64())
-                .map(|(used, size)| AcpEvent::Usage { used, size }),
+                .map(|(used, size)| AcpEvent::Usage { used, size })
+                .or_else(|| {
+                    self.usage_fields
+                        .as_object()
+                        .is_some_and(|m| !m.is_empty())
+                        .then_some(AcpEvent::UsageChanged)
+                }),
             Some("state_update") if self.wire_version == 2 => {
                 turn.keep_process &= !update["background"]
                     .as_array()
@@ -1197,6 +1259,12 @@ impl GenericAcpClientDriver {
             "cancelled" => "interrupted",
             _ => "failed",
         };
+        settle_observed(
+            &turn.transcript,
+            &turn.identity,
+            session,
+            &self.usage_fields,
+        )?;
         turn.transcript.finish(&turn.identity, status, session)?;
         if !turn.keep_process {
             self.forget_session();
@@ -1280,6 +1348,17 @@ impl GenericAcpClientDriver {
                     .session
                     .as_deref()
                     .ok_or("runtime_invalid_transition")?;
+                if turn.acknowledged
+                    || turn.running
+                    || self.usage_fields.as_object().is_some_and(|o| !o.is_empty())
+                {
+                    settle_observed(
+                        &turn.transcript,
+                        &turn.identity,
+                        session,
+                        &self.usage_fields,
+                    )?;
+                }
                 turn.transcript
                     .finish(&turn.identity, "interrupted", session)?;
             }
@@ -1317,6 +1396,63 @@ fn field_eq(option: &Value, field: &str, expected: &str) -> bool {
     option[field]
         .as_str()
         .is_some_and(|value| value.eq_ignore_ascii_case(expected))
+}
+
+struct SpeedOption {
+    id: String,
+    fast: String,
+    standard: String,
+    current: String,
+}
+
+fn speed_option(options: &Value) -> Option<SpeedOption> {
+    options["configOptions"]
+        .as_array()?
+        .iter()
+        .filter(|row| {
+            select_option(row)
+                && (field_eq(row, "category", "speed")
+                    || ["speed", "fast_mode", "service_tier"]
+                        .iter()
+                        .any(|key| field_eq(row, "id", key)))
+        })
+        .find_map(|row| {
+            let id = safe_id(&row["id"])?;
+            let current = safe_id(&row["currentValue"])?;
+            let values = row["options"]
+                .as_array()?
+                .iter()
+                .flat_map(|o| {
+                    o["options"]
+                        .as_array()
+                        .map_or_else(|| std::slice::from_ref(o), Vec::as_slice)
+                })
+                .filter_map(|v| safe_id(&v["value"]))
+                .collect::<Vec<_>>();
+            let find = |keys: &[&str]| {
+                values
+                    .iter()
+                    .find(|s| keys.iter().any(|k| s.eq_ignore_ascii_case(k)))
+                    .cloned()
+            };
+            let binary = field_eq(row, "id", "fast_mode");
+            let fast = find(if binary {
+                &["fast", "priority", "true", "on"]
+            } else {
+                &["fast", "priority"]
+            })?;
+            let standard = find(if binary {
+                &["default", "standard", "normal", "off", "false"]
+            } else {
+                &["default", "standard", "normal"]
+            })?;
+            (current == fast || current == standard).then_some(SpeedOption {
+                id,
+                fast,
+                standard,
+                current,
+            })
+        })
 }
 
 fn effort_config(options: &Value) -> Option<&Value> {
@@ -1493,19 +1629,134 @@ fn text_update(update: &Value) -> Option<String> {
     Some(update["content"]["text"].as_str()?.to_owned())
 }
 
+// These are successive snapshots, never deltas. Preserve absence in the
+// display record, especially for an engine which reports only window size.
+fn merge_usage(out: &mut Value, frame: &Value) {
+    for data in [frame, &frame["_meta"]["usage"], &frame["usage"]] {
+        for aliases in [
+            &["inputTokens", "input_tokens"][..],
+            &["outputTokens", "output_tokens"],
+            &[
+                "cacheReadTokens",
+                "cachedReadTokens",
+                "cached_read_tokens",
+                "cache_read_input_tokens",
+                "cachedInputTokens",
+                "cache_read_tokens",
+            ],
+            &[
+                "cacheWriteTokens",
+                "cachedWriteTokens",
+                "cached_write_tokens",
+                "cache_creation_input_tokens",
+                "cache_write_tokens",
+            ],
+            &["thoughtTokens", "thought_tokens"],
+            &["totalTokens", "total_tokens"],
+            &["providerRequestCount", "provider_request_count"],
+        ] {
+            if let Some(n) = aliases.iter().find_map(|k| data[*k].as_u64()) {
+                out[aliases[0]] = json!(n);
+            }
+        }
+        let cost = &data["cost"];
+        if let Some(amount) = cost["amount"]
+            .as_f64()
+            .or_else(|| cost.as_f64())
+            .filter(|n| n.is_finite() && *n >= 0.)
+        {
+            out["cost"] = json!(amount);
+            if let Some(unit) = cost["currency"]
+                .as_str()
+                .or_else(|| data["currency"].as_str())
+                .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_uppercase()))
+            {
+                out["estimatedCost"] = json!(amount.to_string());
+                out["currency"] = json!(unit);
+            }
+        }
+    }
+}
+// One terminal observation per prompt. Never convert context occupancy
+// (used/size) to spending or sum cumulative usage_update snapshots.
+fn settle_observed(
+    transcript: &HarnessTranscript,
+    identity: &RuntimeFrozenIdentity,
+    session: &str,
+    fields: &Value,
+) -> Result<(), &'static str> {
+    // An acknowledged prompt may carry a total only, or no token
+    // accounting at all. Preserve that distinction on the ledger.
+    let Some(mut usage) = reported_usage(fields) else {
+        let usage = RuntimeTurnUsage {
+            provider_request_count: fields["providerRequestCount"].as_u64().unwrap_or_default(),
+            amounts: UsageAmounts {
+                total_tokens: fields["totalTokens"].as_u64().unwrap_or_default(),
+                ..Default::default()
+            },
+            request_breakdown: Vec::new(),
+        };
+        return transcript.settle_usage(identity, session, None, &usage);
+    };
+    let a = &mut usage.amounts;
+    let Some(io) = a.input_tokens.checked_add(a.output_tokens) else {
+        return Ok(());
+    };
+    let Some(cached) = a.cache_read_tokens.checked_add(a.cache_write_tokens) else {
+        return Ok(());
+    };
+    if a.total_tokens == io && cached <= a.input_tokens {
+        // Explicit totals can report inclusive input. Store disjoint buckets.
+        a.input_tokens -= cached;
+    } else if io.checked_add(cached) != Some(a.total_tokens) {
+        return Ok(());
+    }
+    if a.total_tokens == 0 && usage.provider_request_count == 0 {
+        return Ok(());
+    }
+    transcript.settle_usage(identity, session, None, &usage)
+}
+
 fn reported_usage(usage: &Value) -> Option<RuntimeTurnUsage> {
     let input = usage["inputTokens"].as_u64()?;
     let output = usage["outputTokens"].as_u64()?;
+    let read = usage["cacheReadTokens"].as_u64().unwrap_or_default();
+    let write = usage["cacheWriteTokens"].as_u64().unwrap_or_default();
     Some(RuntimeTurnUsage {
         amounts: UsageAmounts {
             input_tokens: input,
             output_tokens: output,
-            total_tokens: input.checked_add(output)?,
-            ..UsageAmounts::default()
+            cache_read_tokens: read,
+            cache_write_tokens: write,
+            total_tokens: usage["totalTokens"].as_u64().unwrap_or(
+                input
+                    .checked_add(output)?
+                    .checked_add(read)?
+                    .checked_add(write)?,
+            ),
         },
-        provider_request_count: usage["providerRequestCount"].as_u64()?,
+        provider_request_count: usage["providerRequestCount"].as_u64().unwrap_or_default(),
         request_breakdown: Vec::new(),
     })
+}
+#[test]
+fn acp_usage_snapshot_preserves_absence_and_aliases() {
+    let mut d = json!({});
+    merge_usage(&mut d, &json!({"used":200,"size":500}));
+    assert_eq!(d, json!({}));
+    assert!(reported_usage(&d).is_none());
+    merge_usage(
+        &mut d,
+        &json!({"usage":{"inputTokens":40,"outputTokens":6,"cachedReadTokens":60}}),
+    );
+    assert_eq!(reported_usage(&d).unwrap().amounts.cache_read_tokens, 60);
+    merge_usage(
+        &mut d,
+        &json!({"_meta":{"usage":{"cached_read_tokens":0,"cachedWriteTokens":2,"thoughtTokens":3,"totalTokens":51,"cost":{"amount":0.02,"currency":"USD"}}}}),
+    );
+    assert_eq!(d["cacheReadTokens"], 0);
+    assert_eq!(d["totalTokens"], 51);
+    assert_eq!(d["estimatedCost"], "0.02");
 }
 
 /// The project host may return a lease to the pool only after a confirmed end.
@@ -1619,7 +1870,9 @@ impl AcpLease {
                 Ok(Process::Acp(Box::new(driver)))
             })
             .await?;
-        Ok(Self(lease))
+        let mut client = Self(lease);
+        client.driver().fast_mode = binding.fast_mode.unwrap_or_default();
+        Ok(client)
     }
 }
 

@@ -64,6 +64,11 @@ pub(super) fn prepared(
 
 fn revoke(db: &Connection, attempt: &str, now: i64) -> Result<()> {
     one(db.execute("UPDATE turn_attempts SET state='effect_unknown',retryable=0,lease_owner=NULL,lease_until=NULL,version=version+1,updated_at=? WHERE attempt_id=? AND state IN ('parked','running')",params![now,attempt])?)?;
+    external_exit::diagnose_unknown(
+        db,
+        attempt,
+        peer_protocol::projection::CauseCode::ApprovalUnreconciled,
+    )?;
     close_unknown(db, attempt)
 }
 fn close_unknown(db: &Connection, attempt: &str) -> Result<()> {
@@ -198,13 +203,27 @@ pub(super) fn transfer(db: &Connection, w: &str, owner: &str, now: i64) -> Resul
     secondary_reads::revoke(db, w, now)?;
     // Unclean takeover cannot establish non-dispatch. Only a deliberate
     // surrender can re-enter admission with the same attempt and model turn.
-    db.execute("UPDATE turn_attempts SET state='effect_unknown',version=version+1,updated_at=?2,retryable=0
+    let ids=db.prepare("UPDATE turn_attempts SET state='effect_unknown',version=version+1,updated_at=?2,retryable=0
         WHERE state='running' AND logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?1)
-        AND EXISTS(SELECT 1 FROM foreground_approvals p WHERE p.attempt_id=turn_attempts.attempt_id AND p.phase IN ('resumed','dispatched'))",params![w,now])?;
-    db.execute("UPDATE turn_attempts SET state=CASE WHEN lease_until IS NULL AND lease_owner<>?2 AND EXISTS(
+        AND EXISTS(SELECT 1 FROM foreground_approvals p WHERE p.attempt_id=turn_attempts.attempt_id AND p.phase IN ('resumed','dispatched')) RETURNING attempt_id")?.query_map(params![w,now],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        external_exit::diagnose_unknown(
+            db,
+            &id,
+            peer_protocol::projection::CauseCode::ApprovalUnreconciled,
+        )?;
+    }
+    let ids=db.prepare("UPDATE turn_attempts SET state=CASE WHEN lease_until IS NULL AND lease_owner<>?2 AND EXISTS(
         SELECT 1 FROM foreground_approvals p WHERE p.attempt_id=turn_attempts.attempt_id AND p.phase='yielded' AND p.reissuable=1) THEN 'queued' ELSE 'effect_unknown' END,
         lease_until=NULL,lease_owner=NULL,version=version+1,updated_at=?3 WHERE state='parked' AND logical_conversation_id IN
-        (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?1)",params![w,owner,now])?;
+        (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?1) RETURNING attempt_id")?.query_map(params![w,owner,now],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        external_exit::diagnose_unknown(
+            db,
+            &id,
+            peer_protocol::projection::CauseCode::ApprovalUnreconciled,
+        )?;
+    }
     let ids=db.prepare("SELECT DISTINCT a.attempt_id FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id) JOIN foreground_approvals p USING(attempt_id) WHERE l.workspace_id=? AND a.state='effect_unknown' AND p.phase NOT IN ('closed','unknown')")?.query_map([w],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for id in ids {
         close_unknown(db, &id)?;

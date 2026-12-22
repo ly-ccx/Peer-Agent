@@ -2,12 +2,16 @@
 
 #![forbid(unsafe_code)]
 
+mod action_feedback;
 pub mod airspace;
+pub(crate) mod appearance;
 pub mod automations;
 pub mod bot_settings;
 pub mod canvas;
 pub mod capabilities;
 pub mod cat_avatar;
+mod checkout;
+pub(crate) mod columns;
 pub mod composer;
 pub mod controls;
 pub mod conversation;
@@ -18,19 +22,21 @@ pub mod icons;
 pub mod matter;
 pub mod mermaid;
 pub mod modals;
+pub mod motion;
 pub mod native_menu;
 pub mod qr;
 pub mod resource_window;
 pub mod roster;
 pub mod roster_menu;
 pub mod roster_peek;
+mod runtime_fields;
 pub mod settings;
 pub mod shell;
 pub mod shell_wave4;
 pub mod showcase;
 pub mod sidebar_tools;
+mod startup;
 pub mod surface_effects;
-pub mod surface_motion;
 pub mod theme;
 pub mod tray;
 pub mod work_panel;
@@ -53,7 +59,7 @@ use crate::{
         hotkeys::EmergencyStopHotkeyController,
         menu::{AppMenuAction, AppMenuSpec, apply_application_menu},
         notifications::{NotificationCenter, NotificationTarget},
-        permissions::{PermissionState, open_fda_system_settings, probe_current_os_permissions},
+        permissions::{PermissionState, probe_current_os_permissions},
     },
     rpc::{SettingsSection, WorkbenchWorkspaceState},
     state::{AppCommand, RightPanelRoute, RuntimeBridge, RuntimeSnapshot},
@@ -109,6 +115,10 @@ pub fn main_window_attributes() -> WindowAttributes {
     let mut attrs = WindowAttributes::default();
     attrs.title_bar = Some(main_window_title_bar());
     attrs.backdrop = Some(crate::ui::surface_effects::backdrop(false));
+    #[cfg(target_os = "macos")]
+    {
+        attrs.transparent = Some(attrs.backdrop != Some(nsh_core::desktop::Backdrop::None));
+    }
     attrs.min_size = Some(Some(size(px(960.0), px(640.0))));
     attrs
 }
@@ -485,7 +495,7 @@ pub fn multi_window_app_view(
         let dock_ref = Rc::clone(&dock_ctrl);
         effect(move || {
             let snap = snapshot_sig.get();
-            let is_dark = dark() || shared_theme.get().is_dark();
+            let is_dark = shared_theme.get().is_dark();
             let needs_you: u32 = snap
                 .bots
                 .iter()
@@ -633,6 +643,8 @@ pub fn multi_window_app_view(
     } else {
         Some(snapshot_sig.get_untracked())
     };
+    let guide = fda_guide::Guide::new(fda_popup_open, embedded_capture);
+    let shared_guide = guide.clone();
     let main_win = window()
         .id("main")
         .kind(WindowKind::Normal)
@@ -644,6 +656,7 @@ pub fn multi_window_app_view(
             main_open.set(ev.open);
         })
         .content(move || {
+            provide_context(shared_guide.clone());
             peer_shell(ShellProps {
                 initial_theme: shared_theme.get_untracked(),
                 shared_theme: Some(shared_theme),
@@ -697,6 +710,54 @@ pub fn multi_window_app_view(
                     })
                     .content(move || {
                         let airspace = OverlayAirspaceCoordinator::new();
+                        if let Some(mid) = inst_cloned
+                            .active_tab()
+                            .and_then(|tab| tab.matter_id.clone())
+                        {
+                            let route = signal(crate::state::RightPanelRoute::MatterDetail(mid));
+                            let open = signal(true);
+                            let close_bridge = b_content.clone();
+                            let close_id = wid_content.clone();
+                            effect(move || {
+                                if !open.get() {
+                                    close_bridge.send_worker_command(
+                                        AppCommand::CloseResourceWindow(close_id.clone()),
+                                    )
+                                }
+                            });
+                            provide_context(work_panel::PanelWidth(signal(true)));
+                            provide_context(airspace);
+                            let b = b_content.clone();
+                            let ws = ws_id.clone();
+                            return view().flex_1().pt(px(TITLE_BAR_HEIGHT)).child(dynamic(
+                                move || {
+                                    let snap = snapshot_sig.get();
+                                    shell::right_panel_host(
+                                        shared_theme,
+                                        locale,
+                                        &snap,
+                                        &ws,
+                                        "",
+                                        snap.projections.get(&ws).cloned(),
+                                        snapshot_sig,
+                                        route,
+                                        signal(matter::MatterDossierTab::SpecAndDelivery),
+                                        signal(WorkbenchTabId::Files),
+                                        signal(DocumentViewMode::Preview),
+                                        signal(DiffDisplayMode::from(
+                                            snap.settings_state.diff_style,
+                                        )),
+                                        signal(None),
+                                        signal(false),
+                                        open,
+                                        signal(false),
+                                        signal(false),
+                                        airspace,
+                                        b.clone(),
+                                    )
+                                },
+                            ));
+                        }
                         let wid_a = wid_content.clone();
                         let wid_c = wid_content.clone();
                         let wid_n = wid_content.clone();
@@ -719,7 +780,9 @@ pub fn multi_window_app_view(
                             &inst_cloned,
                             &ws_state,
                             DocumentViewMode::Diff,
-                            DiffDisplayMode::Unified,
+                            snapshot_sig.with_untracked(|s| {
+                                DiffDisplayMode::from(s.settings_state.diff_style)
+                            }),
                             None,
                             airspace,
                             ResourceWindowCallbacks {
@@ -810,30 +873,12 @@ pub fn multi_window_app_view(
     // Optional on-demand macOS FDA drag-guide popup window.
     let fda_bridge = bridge;
     let fda_popup_layer = fda_guide_popup_window(
+        guide.clone(),
         fda_popup_open,
         shared_theme,
         os_perms_sig,
         zh_sig,
-        Rc::new(move |act: FdaGuideAction| match act {
-            FdaGuideAction::OpenSystemSettings => {
-                let _ = open_fda_system_settings();
-            }
-            FdaGuideAction::RevealAppInFinder => {
-                let path = os_perms_sig.get_untracked().drag_target.app_path;
-                if !path.trim().is_empty() {
-                    let _ = crate::platform::editors::reveal_in_file_manager(&path);
-                }
-            }
-            FdaGuideAction::RecheckPermissions => {
-                refresh_permissions(fda_bridge.clone());
-            }
-            FdaGuideAction::TogglePopup => {
-                fda_popup_open.update(|v| *v = !*v);
-            }
-            FdaGuideAction::Dismiss => {
-                fda_popup_open.set(false);
-            }
-        }),
+        Rc::new(move |act: FdaGuideAction| guide.dispatch(&fda_bridge, act)),
     );
 
     view()
@@ -848,12 +893,23 @@ pub fn PeerApp() -> impl IntoElement {
     let bridge = RuntimeBridge::global();
 
     if bridge.is_embedded_capture() {
-        return peer_shell(ShellProps {
+        let shell = peer_shell(ShellProps {
             initial_theme: FrostTheme::Paper,
             initial_snapshot: None,
             ..ShellProps::default()
-        })
-        .into_element();
+        });
+        // A controlled opaque backing lets reviewers inspect glass against
+        // the brightest desktop without relying on a PNG viewer's alpha mode.
+        // Default capture (including the transmission probes) remains RGBA.
+        if std::env::var("PEER_NSH_CAPTURE_BACKDROP").as_deref() == Ok("white") {
+            return view()
+                .flex_1()
+                .flex_col()
+                .bg(nsh_core::color::white())
+                .child(shell)
+                .into_element();
+        }
+        return shell.into_element();
     }
 
     let main_open = signal(true);
@@ -1004,10 +1060,15 @@ mod tests {
         app.press("工作现场").expect("reopen work panel");
         app.wait_for("工作现场").expect("work panel reopened");
 
-        // Click a subtask item beneath a Bot -> focuses Work Panel.
-        app.press("根治 RosterPeek 选行闪现回归测试")
+        // Only a projected Matter can open the panel from the roster.
+        assert!(!app.shows("根治 RosterPeek 选行闪现回归测试"));
+        app.press("收起工作现场").expect("isolate the sidebar");
+        app.wait_for_gone("项目工作台", std::time::Duration::from_secs(3))
+            .unwrap();
+        app.press("根治非置顶 Bot 点击后幽灵 RosterPeek 遮挡")
             .expect("press subtask row");
-        assert!(app.shows("工作现场"), "work panel active on subtask click");
+        app.wait_for("id:work-panel")
+            .expect("work panel active on subtask click");
     }
 
     #[test]
@@ -1016,7 +1077,10 @@ mod tests {
         fn ShowcaseRoot() -> impl IntoElement {
             peer_shell(ShellProps {
                 initial_theme: FrostTheme::Obsidian,
-                initial_snapshot: Some(RuntimeSnapshot::default()),
+                initial_snapshot: Some(RuntimeSnapshot {
+                    ready: true,
+                    ..Default::default()
+                }),
                 initial_view_mode: ShellViewMode::Showcase,
                 initial_work_panel_open: false,
                 subscribe_bridge: false,
@@ -1050,6 +1114,13 @@ mod tests {
             config.viewport = Size::new(px(1280.0), px(860.0));
             let mut app = nsh_testing::Headless::start(config).expect("start Headless");
             app.first_render().expect("first render");
+            if !app.shows("设置") {
+                app.wait_for("正在启动…").unwrap();
+                RuntimeBridge::global().update_snapshot(|s| {
+                    apply_wave1_verification_fixture(s);
+                    s.ready = true;
+                });
+            }
             app.wait_for("设置")
                 .unwrap_or_else(|e| panic!("Window Model v2 root must render on {os:?}: {e}"));
             let win_state = app
@@ -1064,3 +1135,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod conversation_tests;

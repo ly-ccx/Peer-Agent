@@ -232,7 +232,10 @@ pub(super) fn build(root: &Path, db: &mut Connection, generation: i64) -> Result
                             match kind {
                                 "goal" => expected.goals += tx.changes() as i64,
                                 "conversation" => expected.conversations += 1,
-                                "legacy" | "monthly" if row["usageScope"] == "runtime_turn" => {
+                                "legacy" | "monthly"
+                                    if row["usageScope"] == "runtime_turn"
+                                        && !monthly::unscoped_legacy(&row) =>
+                                {
                                     // A duplicate key can occur in several shards. Count only
                                     // its canonical physical position and require every key.
                                     let mut stmt = tx.prepare_cached("SELECT shard=? AND byte_offset=? FROM usage_dedup WHERE conversation_id=? AND turn_id=?").map_err(sql)?;

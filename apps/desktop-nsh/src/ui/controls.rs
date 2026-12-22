@@ -85,6 +85,7 @@ pub fn icon_button(
         .items_center()
         .justify_center()
         .cursor_pointer()
+        .active(|s| s.opacity(0.8))
         .bg(move || {
             let p = theme.get().palette();
             if active() {
@@ -133,6 +134,7 @@ pub fn chrome_icon_button(
         .items_center()
         .justify_center()
         .cursor_pointer()
+        .active(|s| s.opacity(0.8))
         .bg(move || {
             let p = theme.get().palette();
             if active() {
@@ -171,6 +173,7 @@ pub fn primary_button(
     let label_text = label.into();
     let ring = move || theme.get().palette().focus_ring;
     let mut btn = view()
+        .self_start()
         .h(px(32.0))
         .px(px(12.0))
         .rounded(px(RADIUS_CONTROL))
@@ -180,6 +183,7 @@ pub fn primary_button(
         .justify_center()
         .gap(px(6.0))
         .cursor_pointer()
+        .active(|s| s.opacity(0.8))
         .focus_visible(move |s| {
             s.outline(px(2.0))
                 .outline_offset(px(2.0))
@@ -213,6 +217,7 @@ pub fn secondary_button(
     let hover_bg = move || theme.get().palette().control_hover;
     let ring = move || theme.get().palette().focus_ring;
     let mut btn = view()
+        .self_start()
         .h(px(32.0))
         .px(px(12.0))
         .rounded(px(RADIUS_CONTROL))
@@ -223,6 +228,7 @@ pub fn secondary_button(
         .justify_center()
         .gap(px(6.0))
         .cursor_pointer()
+        .active(|s| s.opacity(0.8))
         .focus_visible(move |s| {
             s.outline(px(2.0))
                 .outline_offset(px(1.0))
@@ -275,6 +281,8 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
     on_change: Rc<dyn Fn(T)>,
 ) -> View {
     let mut track = view()
+        .self_start()
+        .max_w(percentage(1.0))
         .p(px(3.0))
         .rounded(px(RADIUS_CONTROL))
         .bg(move || palette(theme.get()).segment_track)
@@ -284,11 +292,21 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
 
     for (value, label_text) in options {
         let cb = Rc::clone(&on_change);
+        let highlight = super::motion::follow(
+            move || if selected.get() == value { 1. } else { 0. },
+            super::motion::DURATION_FAST,
+        );
         let chip = view()
-            .px(px(10.0))
+            .bind_opacity(&highlight.interpolate(&[0., 1.], &[0.86, 1.]))
+            .px(px(if label_text.chars().count() >= 5 {
+                14.
+            } else {
+                10.
+            }))
             .py(px(4.0))
             .rounded(px(RADIUS_CHIP))
             .cursor_pointer()
+            .active(|s| s.opacity(0.8))
             .bg(move || {
                 let p = palette(theme.get());
                 if selected.get() == value {
@@ -345,7 +363,12 @@ pub fn choice_strip_on_change<T: Copy + Eq + 'static>(
     options: Vec<(T, String)>,
     on_change: Rc<dyn Fn(T)>,
 ) -> View {
-    let mut row = view().flex_row().items_center().gap(px(6.0));
+    let mut row = view()
+        .self_start()
+        .max_w(percentage(1.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0));
     for (value, label_text) in options {
         let cb = Rc::clone(&on_change);
         let item = view()
@@ -353,6 +376,7 @@ pub fn choice_strip_on_change<T: Copy + Eq + 'static>(
             .py(px(5.0))
             .rounded(px(RADIUS_PILL))
             .cursor_pointer()
+            .active(|s| s.opacity(0.8))
             .bg(move || {
                 let p = theme.get().palette();
                 if selected.get() == value {
@@ -401,6 +425,8 @@ pub fn frost_switch_on_change(
     label_text: impl Into<String>,
     on_change: Rc<dyn Fn(bool)>,
 ) -> View {
+    let slide = super::motion::follow(move || if checked.get() { 1. } else { 0. }, 150.);
+    let palette = theme.get_untracked().palette();
     let title = label_text.into();
     let ring = move || theme.get().palette().focus_ring;
 
@@ -409,6 +435,7 @@ pub fn frost_switch_on_change(
         .items_center()
         .gap(px(8.0))
         .cursor_pointer()
+        .active(|s| s.opacity(0.8))
         .on_press(move || {
             let next = !checked.get_untracked();
             checked.set(next);
@@ -428,31 +455,18 @@ pub fn frost_switch_on_change(
                 .rounded(px(RADIUS_PILL))
                 .flex_row()
                 .items_center()
-                .bg(move || {
-                    let p = theme.get().palette();
-                    if checked.get() {
-                        p.switch_track_on
-                    } else {
-                        p.switch_track_off
-                    }
-                })
-                .child(dynamic(move || {
-                    let p = theme.get().palette();
-                    let on = checked.get();
+                .bind_background(&slide.interpolate_colors(
+                    &[0., 1.],
+                    &[palette.switch_track_off, palette.switch_track_on],
+                ))
+                .child(
                     view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .when(on, |v| v.justify_end())
-                        .when(!on, |v| v.justify_start())
-                        .child(
-                            view()
-                                .w(px(16.0))
-                                .h(px(16.0))
-                                .rounded(px(RADIUS_PILL))
-                                .bg(p.switch_thumb),
-                        )
-                })),
+                        .w(px(16.))
+                        .h(px(16.))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(move || theme.get().palette().switch_thumb)
+                        .bind_translate_x(&slide.interpolate(&[0., 1.], &[0., 16.])),
+                ),
         )
         .child(
             text(title)
@@ -476,6 +490,7 @@ pub fn frost_checkbox(
         .items_center()
         .gap(px(8.0))
         .cursor_pointer()
+        .active(|s| s.opacity(0.8))
         .on_press(move || checked.update(|v| *v = !*v))
         .focus_visible(move |s| {
             s.outline(px(2.0))
@@ -527,7 +542,27 @@ pub fn status_dot(
         .h(px(size_pt))
         .rounded(px(RADIUS_PILL))
         .flex_shrink_0()
-        .bg(palette.status_color(tone));
+        .bg(palette.dot_color(tone));
+    let dot = if tone == StatusTone::Running
+        && !nsh_core::element::reduce_motion()
+        && !crate::ui::surface_effects::capture()
+    {
+        use nsh_core::element::{Animation, Easing, Timing, animated_value};
+        let opacity = animated_value(1.);
+        let fade = |to| {
+            Animation::timing(
+                &opacity,
+                to,
+                Timing::new(1000., Easing::EaseInOut).frame_rate(24.),
+            )
+        };
+        let pulse = Animation::sequence([fade(0.68), fade(1.)]).looped(None);
+        drop(pulse.start());
+        cleanup(move || pulse.stop());
+        dot.bind_opacity(&opacity)
+    } else {
+        dot
+    };
 
     if let Some(ring) = ring_color {
         view()
@@ -547,6 +582,7 @@ pub fn status_dot(
 pub fn neutral_badge(theme: Signal<FrostTheme>, label_text: impl Into<String>) -> View {
     let text_val = label_text.into();
     view()
+        .self_start()
         .px(px(7.0))
         .py(px(2.0))
         .rounded(px(RADIUS_PILL))
@@ -556,6 +592,7 @@ pub fn neutral_badge(theme: Signal<FrostTheme>, label_text: impl Into<String>) -
         .child(
             text(text_val)
                 .text_size(px(FONT_SIZE_MICRO))
+                .line_height(px(14.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme.get().palette().badge_neutral_fg),
         )
@@ -563,6 +600,46 @@ pub fn neutral_badge(theme: Signal<FrostTheme>, label_text: impl Into<String>) -
 
 /// Centered empty state (`EmptyState.tsx`) with subtle recessed icon tile and
 /// two-line graphite hierarchy.
+pub(crate) fn confirm_removal(
+    theme: Signal<FrostTheme>,
+    zh: bool,
+    uninstall: bool,
+    cmd: crate::state::AppCommand,
+) -> View {
+    let dispatch = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
+    let pending = signal(false);
+    view().child(dynamic(move || {
+        let cmd = cmd.clone();
+        let dispatch = dispatch.clone();
+        let confirm = pending.get();
+        let label = match (zh, confirm, uninstall) {
+            (true, false, true) => "卸载",
+            (true, false, false) => "删除",
+            (true, true, true) => "确认卸载",
+            (true, true, false) => "确认删除",
+            (false, true, _) => "Confirm",
+            (false, false, true) => "Uninstall",
+            (false, false, false) => "Delete",
+        };
+        view()
+            .flex_row()
+            .gap(px(4.))
+            .when(confirm, |v| {
+                v.child(secondary_button(
+                    theme,
+                    if zh { "取消" } else { "Cancel" },
+                    None,
+                    move || pending.set(false),
+                ))
+            })
+            .child(secondary_button(theme, label, None, move || {
+                pending.set(!confirm);
+                if confirm && let Some(cb) = &dispatch {
+                    (cb.0)(cmd.clone())
+                }
+            }))
+    }))
+}
 pub fn empty_state(
     theme: Signal<FrostTheme>,
     icon: PeerIconName,
@@ -578,18 +655,23 @@ pub fn empty_state(
         .justify_center()
         .gap(px(8.0))
         .p(px(24.0))
-        .child(
+        .child(dynamic(move || {
+            if icon == PeerIconName::AgentOrbit {
+                return super::cat_avatar::welcome_cat(
+                    super::cat_avatar::BotAvatarSpec::generated_for_key("Peer"),
+                    theme.get().is_dark(),
+                    68.,
+                );
+            }
             view()
-                .w(px(40.0))
-                .h(px(40.0))
+                .w(px(40.))
+                .h(px(40.))
                 .rounded(px(RADIUS_ROW))
-                .bg(move || theme.get().palette().paper_sunken)
+                .bg(theme.get().palette().paper_sunken)
                 .items_center()
                 .justify_center()
-                .child(dynamic(move || {
-                    peer_icon(icon, 20.0, theme.get().palette().graphite_soft)
-                })),
-        )
+                .child(peer_icon(icon, 20., theme.get().palette().graphite_soft))
+        }))
         .child(
             text(heading)
                 .text_size(px(FONT_SIZE_TITLE))
@@ -612,9 +694,38 @@ pub fn recessed_input(
     aria_label: impl Into<String>,
     on_change: impl Fn(&str) + 'static,
 ) -> View {
+    recessed_input_with_blur(theme, value, placeholder_text, aria_label, on_change, || {})
+}
+
+pub(crate) fn recessed_input_with_blur(
+    theme: Signal<FrostTheme>,
+    value: impl Fn() -> String + Copy + 'static,
+    placeholder_text: impl Into<String>,
+    aria_label: impl Into<String>,
+    on_change: impl Fn(&str) + 'static,
+    on_blur: impl Fn() + 'static,
+) -> View {
+    recessed_input_action(
+        theme,
+        value,
+        placeholder_text,
+        aria_label,
+        on_change,
+        on_blur,
+        |_| {},
+    )
+}
+pub(crate) fn recessed_input_action(
+    theme: Signal<FrostTheme>,
+    value: impl Fn() -> String + Copy + 'static,
+    placeholder_text: impl Into<String>,
+    aria_label: impl Into<String>,
+    on_change: impl Fn(&str) + 'static,
+    on_blur: impl Fn() + 'static,
+    submit: impl Fn(&str) + 'static,
+) -> View {
     let ph = placeholder_text.into();
     let lbl = aria_label.into();
-    let ring = move || theme.get().palette().focus_ring;
     view().w_full().child(
         input()
             .w_full()
@@ -627,13 +738,11 @@ pub fn recessed_input(
             .placeholder(ph)
             .placeholder_color(move || theme.get().palette().graphite_mute)
             .caret_color(move || theme.get().palette().graphite_base)
-            .focus_visible(move |s| {
-                s.outline(px(2.0))
-                    .outline_offset(px(1.0))
-                    .outline_color(ring())
-            })
+            .focus_visible(move |s| s.bg(theme.get().palette().control_hover))
             .value(value)
             .on_change(on_change)
+            .on_submit(submit)
+            .on_blur(on_blur)
             .label(lbl),
     )
 }
@@ -753,93 +862,6 @@ pub struct OverflowMenuAction {
     pub on_select: Rc<dyn Fn()>,
 }
 
-/// Frost v2 restrained header `···` borderless overflow menu (zero borders on menu rows,
-/// hover `menu_item_hover` only).
-pub fn overflow_ellipsis_menu(
-    theme: Signal<FrostTheme>,
-    open: Signal<bool>,
-    aria_label: impl Into<String>,
-    items: Vec<OverflowMenuAction>,
-    on_toggle_open: Rc<dyn Fn(bool)>,
-) -> View {
-    let trigger_label = aria_label.into();
-    let toggle_cb = Rc::clone(&on_toggle_open);
-    let close_cb = Rc::clone(&on_toggle_open);
-
-    view()
-        .relative()
-        .flex_shrink_0()
-        .child(icon_button(
-            theme,
-            PeerIconName::Ellipsis,
-            15.0,
-            32.0,
-            trigger_label,
-            move || open.get(),
-            move || {
-                let next = !open.get_untracked();
-                open.set(next);
-                toggle_cb(next);
-            },
-        ))
-        .child(when(
-            move || open.get(),
-            move || {
-                let p = theme.get().palette();
-                let mut list = popover_card(theme)
-                    .w(px(196.0))
-                    .p(px(5.0))
-                    .flex_col()
-                    .gap(px(2.0));
-                for act in &items {
-                    let hover_bg = p.menu_item_hover;
-                    let cb = Rc::clone(&act.on_select);
-                    let close_inner = Rc::clone(&close_cb);
-                    let fg = if act.danger {
-                        p.state_danger
-                    } else {
-                        p.graphite_base
-                    };
-                    let mut row = view()
-                        .w_full()
-                        .h(px(30.0))
-                        .px(px(9.0))
-                        .rounded(px(RADIUS_CHIP))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_press(move || {
-                            open.set(false);
-                            close_inner(false);
-                            cb();
-                        })
-                        .label(act.label.clone());
-                    if let Some(ic) = act.icon {
-                        row = row.child(peer_icon(ic, 13.5, fg));
-                    }
-                    row = row.child(
-                        text(act.label.clone())
-                            .text_size(px(FONT_SIZE_META))
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .text_color(fg),
-                    );
-                    list = list.child(row);
-                }
-
-                view()
-                    .absolute()
-                    .top(px(36.0))
-                    .right(px(0.0))
-                    .z_index(40)
-                    .child(list)
-                    .into_element()
-            },
-        ))
-}
-
 /// Frost v2 paper-card section container for Settings Center & Bot Drawer
 /// (`raised_section_card`, generous breathing padding, zero horizontal divider rules).
 pub fn settings_section_card(
@@ -952,11 +974,11 @@ pub fn quota_meter_bar(theme: Signal<FrostTheme>, percent: f32, tone: StatusTone
     let p = theme.get().palette();
     let clamped = percent.clamp(0.0, 100.0);
     let fill_color = match tone {
-        StatusTone::Danger => p.state_danger,
-        StatusTone::Warn => p.state_warn,
-        StatusTone::Good => p.state_success,
-        StatusTone::Active => p.keycap_bg,
-        StatusTone::Neutral => p.graphite_soft,
+        StatusTone::Error => p.state_danger,
+        StatusTone::Warning => p.state_warn,
+        StatusTone::Success => p.state_success,
+        StatusTone::Running => p.keycap_bg,
+        StatusTone::Idle => p.graphite_soft,
     };
     view()
         .w_full()

@@ -167,6 +167,13 @@ impl MatterKernelV10 {
             drop(proof)
         }
         one(tx.execute("UPDATE turn_attempts SET state=?,version=version+1,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE attempt_id=? AND state='running' AND timeline_message_id IS NULL",params![if ok{"waiting_children"}else{"effect_unknown"},c.fence.now,c.attempt])?)?;
+        if !ok {
+            external_exit::diagnose_unknown(
+                &tx,
+                c.attempt,
+                peer_protocol::projection::CauseCode::ExecutionInterrupted,
+            )?;
+        }
         tx.commit()?;
         if ok { Ok(()) } else { Err(Error::Unknown) }
     }

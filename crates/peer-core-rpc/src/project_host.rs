@@ -3739,6 +3739,8 @@ mod image_approval_tests {
 
 #[cfg(test)]
 mod handoff_recovery_tests;
+#[cfg(test)]
+pub(crate) use handoff_recovery_tests::fixture::seed_injected_model;
 
 #[cfg(test)]
 mod autonomous_progression_tests;

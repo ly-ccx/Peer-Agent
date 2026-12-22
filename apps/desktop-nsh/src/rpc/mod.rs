@@ -227,9 +227,99 @@ impl PeerRpcClient {
         Ok(Value::Object(appearance))
     }
 
+    /// Desktop owns host activation. Core acquires leases and recovers queued work.
+    pub async fn activate_bot_host(&self) -> Result<(), LocalCoreError> {
+        let status = self
+            .inner
+            .request_with_timeout(
+                "project.bot.hostConfigure",
+                json!({"enabled":true}),
+                Duration::from_secs(60),
+            )
+            .await?;
+        if status["enabled"] == true && status["ok"] != false {
+            Ok(())
+        } else {
+            let message = ["errorCode", "code", "message", "error"]
+                .iter()
+                .filter_map(|key| status[key].as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Err(LocalCoreError::Protocol {
+                message: if message.is_empty() {
+                    "Bot host inactive".into()
+                } else {
+                    message
+                },
+            })
+        }
+    }
+
     /// Lists all configured Project Agent Bots (`project.bot.list`).
     pub async fn list_bots(&self) -> Result<BotListResponse, LocalCoreError> {
         self.call_typed("project.bot.list", json!({})).await
+    }
+
+    /// The project registry also owns folders that are absent from workspace.list.
+    pub async fn project_folder(&self, id: &str) -> Result<String, LocalCoreError> {
+        let detail = self
+            .inner
+            .request("project.bot.get", json!({"workspaceId":id}))
+            .await?;
+        detail["path"]
+            .as_str()
+            .filter(|p| {
+                !p.is_empty() && detail["ok"] == true && detail["item"]["workspaceId"] == id
+            })
+            .map(str::to_owned)
+            .ok_or_else(|| LocalCoreError::Protocol {
+                message: "Project folder unavailable".into(),
+            })
+    }
+
+    /// A list delta has no path field. Retain other known paths without probing every bot on each event.
+    pub async fn roster_with_paths(
+        &self,
+        prior: &[BotListItem],
+        changed: Option<&str>,
+    ) -> Result<Vec<BotListItem>, LocalCoreError> {
+        let mut items = Self::resolve_roster(self.list_bots().await?, &[])?;
+        for item in &mut items {
+            if changed == Some(item.workspace_id.as_str()) && !item.is_global() {
+                item.path = self.project_folder(&item.workspace_id).await?;
+            } else if item.path.is_empty()
+                && let Some(old) = prior.iter().find(|b| b.workspace_id == item.workspace_id)
+            {
+                item.path.clone_from(&old.path);
+            }
+        }
+        Ok(items)
+    }
+
+    fn resolve_roster(
+        roster: BotListResponse,
+        workspaces: &[WorkspaceSummary],
+    ) -> Result<Vec<BotListItem>, LocalCoreError> {
+        let ws_paths: HashMap<&str, &str> = workspaces
+            .iter()
+            .map(|w| (w.id.as_str(), w.path.as_str()))
+            .collect();
+
+        if !roster.ok {
+            return Err(LocalCoreError::Protocol {
+                message: "Roster unavailable".into(),
+            });
+        }
+        let mut bots = roster.items;
+        for bot in &mut bots {
+            if bot.path.trim().is_empty()
+                && let Some(path) = ws_paths.get(bot.workspace_id.as_str())
+            {
+                bot.path = (*path).to_owned();
+            }
+        }
+
+        Ok(bots)
     }
 
     /// Ensures the global `Peer` Bot exists (`project.bot.ensureGlobal`).
@@ -311,6 +401,71 @@ impl PeerRpcClient {
             .await
     }
 
+    /// Foreground attempts are newest first. A blocking turn can precede the
+    /// visible page. Continue through full Matter pages as well, without
+    /// combining results across a reset or a new snapshot.
+    pub(crate) async fn read_delivery_projection(
+        &self,
+        req: &ReadProjectionRequest,
+    ) -> Result<ProjectionSnapshot, LocalCoreError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Page {
+            next_cursor: Option<String>,
+            #[serde(default)]
+            reset_required: bool,
+            #[serde(flatten)]
+            snapshot: ProjectionSnapshot,
+        }
+        let mut params = serde_json::to_value(req).map_err(|e| LocalCoreError::Protocol {
+            message: e.to_string(),
+        })?;
+        let method = "project.bot.readProjectionV1";
+        let mut page: Page = self.call_typed(method, params.clone()).await?;
+        if page.snapshot.items.len() == req.limit as usize
+            || page
+                .snapshot
+                .attempts
+                .iter()
+                .any(|a| a["state"] == "queued")
+            || page
+                .snapshot
+                .actions
+                .iter()
+                .any(|a| a["kind"] == "reconcile" && a["subject"]["attemptId"].is_string())
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while let Some(cursor) = page.next_cursor.take() {
+                params["cursor"] = json!(cursor);
+                params["limit"] = json!(512);
+                let Ok(Ok(next)) = tokio::time::timeout_at(
+                    deadline,
+                    self.call_typed::<Page>(method, params.clone()),
+                )
+                .await
+                else {
+                    break;
+                };
+                if next.reset_required
+                    || next.snapshot.snapshot_seq != page.snapshot.snapshot_seq
+                    || next.snapshot.generation != page.snapshot.generation
+                    || next.snapshot.logical_conversation_id
+                        != page.snapshot.logical_conversation_id
+                {
+                    break;
+                }
+                let full = next.snapshot.attempts.len() == 512 || next.snapshot.items.len() == 512;
+                page.snapshot.items.extend(next.snapshot.items);
+                page.snapshot.attempts.extend(next.snapshot.attempts);
+                if !full || next.next_cursor.as_deref() == Some(&cursor) {
+                    break;
+                }
+                page.next_cursor = next.next_cursor;
+            }
+        }
+        Ok(page.snapshot)
+    }
+
     /// Lists registered workspaces (`workspace.list`).
     pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceSummary>, LocalCoreError> {
         let raw = self.inner.request("workspace.list", json!({})).await?;
@@ -390,14 +545,64 @@ impl PeerRpcClient {
         &self,
         req: &ReadConversationRequest,
     ) -> Result<ReadConversationResponse, LocalCoreError> {
-        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+        let mut params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
             message: format!("failed serializing ReadConversationRequest: {err}"),
         })?;
+        params["latest"] = json!(true);
         let raw = self
             .inner
             .request("project.bot.readConversation", params)
             .await?;
         Ok(decode_read_conversation(&raw))
+    }
+
+    /// Import only the path from a native paste/drop. Core enforces path, type
+    /// and size checks, then returns the digest used by the history reader.
+    pub(crate) async fn ingest_selected_image(
+        &self,
+        ws: &str,
+        path: &str,
+    ) -> Option<(String, String)> {
+        let result = self
+            .inner
+            .request(
+                "attachments.ingest_path",
+                json!({"workspaceId":ws,"path":path}),
+            )
+            .await
+            .ok()?;
+        let image = &result["attachment"];
+        if result["ok"] != true || image["kind"] != "image" {
+            return None;
+        }
+        Some((
+            image["blobDigest"].as_str()?.into(),
+            image["mimeType"].as_str()?.into(),
+        ))
+    }
+
+    /// Read only the verified blob of a visible history image.
+    pub async fn read_input_image(
+        &self,
+        workspace_id: &str,
+        digest: &str,
+        mime: &str,
+    ) -> Option<String> {
+        let result = self
+            .inner
+            .request(
+                crate::rpc::READ_INPUT_IMAGE,
+                json!({"workspaceId":workspace_id,"blobDigest":digest,"mimeType":mime}),
+            )
+            .await
+            .ok()?;
+        if result["ok"] != true {
+            return None;
+        }
+        result["dataUrl"]
+            .as_str()
+            .filter(|v| v.starts_with("data:image/"))
+            .map(str::to_owned)
     }
 
     /// Submits a human message with optional quote, attachments, or runtime override (`project.bot.submitInput`).
@@ -411,6 +616,14 @@ impl PeerRpcClient {
         self.call_typed("project.bot.submitInput", params).await
     }
 
+    pub async fn retry_delivery(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.bot.retry",
+                json!({"workspaceId":workspace_id,"delivery":true}),
+            )
+            .await
+    }
     /// Retries a failed turn in place (`project.bot.retry`).
     pub async fn retry_turn(
         &self,
@@ -596,37 +809,38 @@ impl PeerRpcClient {
         &self,
         workspace_id: &str,
     ) -> Result<WorkspaceAccessLevel, LocalCoreError> {
-        let raw = self
-            .inner
-            .request(
-                "project.access.read",
-                json!({ "workspaceId": workspace_id }),
-            )
-            .await?;
-        let level_str = raw
-            .get("accessLevel")
-            .or_else(|| raw.get("policy").and_then(|p| p.get("accessLevel")))
-            .or_else(|| raw.get("level"))
-            .and_then(Value::as_str)
-            .unwrap_or("session_only");
-        Ok(WorkspaceAccessLevel::from_api_str(level_str))
+        self.access_revision(workspace_id).await.map(|p| p.0)
     }
-
-    /// Updates workspace execution permission access level (`project.access.update`).
+    pub async fn access_revision(
+        &self,
+        id: &str,
+    ) -> Result<(WorkspaceAccessLevel, u64), LocalCoreError> {
+        let v = self
+            .inner
+            .request("project.access.read", json!({"workspaceId":id}))
+            .await?;
+        let policy = &v["policy"];
+        if v["ok"] == true
+            && policy["workspaceId"] == id
+            && let Some(revision) = policy["revision"].as_u64()
+            && let Some(raw) = policy["accessLevel"].as_str()
+        {
+            let level = WorkspaceAccessLevel::from_api_str(raw);
+            if level.as_api_str() == raw {
+                return Ok((level, revision));
+            }
+        }
+        Err(LocalCoreError::Protocol {
+            message: "Invalid project policy".into(),
+        })
+    }
     pub async fn update_access_policy(
         &self,
-        workspace_id: &str,
+        id: &str,
         level: WorkspaceAccessLevel,
+        revision: u64,
     ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.access.update",
-                json!({
-                    "workspaceId": workspace_id,
-                    "accessLevel": level.as_api_str(),
-                }),
-            )
-            .await
+        self.inner.request("project.access.update",json!({"workspaceId":id,"accessLevel":level.as_api_str(),"expectedRevision":revision})).await
     }
 
     /// Queries Git worktrees and default baseline branches (`project.git.overview`).
@@ -846,20 +1060,7 @@ impl PeerRpcClient {
 
         let settings = settings_res?;
         let workspaces = workspaces_res.unwrap_or_default();
-        let ws_paths: HashMap<&str, &str> = workspaces
-            .iter()
-            .map(|w| (w.id.as_str(), w.path.as_str()))
-            .collect();
-
-        let mut bots = bots_res?.items;
-        for bot in &mut bots {
-            if bot.path.trim().is_empty()
-                && let Some(path) = ws_paths.get(bot.workspace_id.as_str())
-            {
-                bot.path = (*path).to_owned();
-            }
-        }
-
+        let bots = Self::resolve_roster(bots_res?, &workspaces)?;
         let groups = groups_res.map(|r| r.items).unwrap_or_default();
         let global_preferences = prefs_res.unwrap_or_default();
 
@@ -896,7 +1097,15 @@ impl PeerRpcClient {
             .inner
             .request("project.matter.get", req.to_params())
             .await?;
-        Ok(decode_matter_detail(&req.workspace_id, &raw))
+        let mut detail = decode_matter_detail(&req.workspace_id, &raw);
+        if let Some(d) = &mut detail {
+            let events = self
+                .matter_events(&req.workspace_id, &req.matter_id, 0, 200)
+                .await
+                .unwrap_or_default();
+            matter::merge_matter_events(d, events);
+        }
+        Ok(detail)
     }
 
     /// Reads a Matter collaboration artifact such as `spec.md`, `report.md`, or `diff.json`
@@ -1000,6 +1209,40 @@ impl PeerRpcClient {
         params.insert("version".to_owned(), json!(1));
         self.inner
             .request("project.matter.close", Value::Object(params))
+            .await
+    }
+
+    pub async fn fenced_checkouts(&self, ws: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.worktree.listFencedCleanupCandidates",
+                json!({"workspaceId":ws}),
+            )
+            .await
+    }
+    pub async fn owner_remove_checkout(
+        &self,
+        ws: &str,
+        id: &str,
+        action: crate::state::CheckoutAction,
+    ) -> Result<Value, LocalCoreError> {
+        let (remove, allow_dirty) = match action {
+            crate::state::CheckoutAction::RemoveDirectory { allow_dirty } => (true, allow_dirty),
+            crate::state::CheckoutAction::ClearRecord => (false, false),
+        };
+        self.inner.request("project.worktree.ownerClearFenceAndRemove",json!({"workspaceId":ws,"worktreeId":id,"ownerConfirmedNoLiveProcess":true,"allowDirty":allow_dirty,"removeDirectory":remove})).await
+    }
+
+    pub async fn review_worker_exit(
+        &self,
+        workspace: &str,
+        session: &str,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.bot.requestClaimClosure",
+                json!({"workspaceId":workspace,"sessionId":session}),
+            )
             .await
     }
 
@@ -1266,7 +1509,7 @@ impl PeerRpcClient {
         owner_bot_id: Option<&str>,
     ) -> Result<Vec<WorkbenchPageSummary>, LocalCoreError> {
         let params = match owner_bot_id {
-            Some(owner) => json!({ "ownerBotId": owner }),
+            Some(owner) => json!({ "botId": owner, "kind":"document" }),
             None => json!({}),
         };
         let raw = self.inner.request("page.list", params).await?;
@@ -1394,6 +1637,11 @@ impl PeerRpcClient {
             .await
     }
 
+    pub async fn probe_instance(&self, id: &str) -> Result<Value, LocalCoreError> {
+        self.read_domain("runtime.instances.probe", json!({"instanceId":id}))
+            .await
+    }
+
     /// Reads runtime process pool status (`runtime.pool.status`).
     pub async fn runtime_pool_status(&self) -> Result<Value, LocalCoreError> {
         self.read_domain("runtime.pool.status", json!({})).await
@@ -1407,9 +1655,17 @@ impl PeerRpcClient {
     }
 
     /// Installs a managed runtime (`runtime.install`).
-    pub async fn runtime_install(&self, manifest_id: &str) -> Result<Value, LocalCoreError> {
+    pub async fn runtime_install(
+        &self,
+        manifest_id: &str,
+        operation: &str,
+    ) -> Result<Value, LocalCoreError> {
         self.inner
-            .request("runtime.install", json!({ "manifestId": manifest_id }))
+            .request_with_timeout(
+                "runtime.install",
+                json!({ "manifestId": manifest_id,"operationId":operation }),
+                Duration::from_secs(300),
+            )
             .await
     }
 
@@ -1553,6 +1809,24 @@ impl PeerRpcClient {
     /// Reads four-layer unified usage snapshot (`usage.snapshot`).
     pub async fn usage_snapshot(&self) -> Result<Value, LocalCoreError> {
         self.read_domain("usage.snapshot", json!({})).await
+    }
+
+    pub async fn usage_activity(
+        &self,
+        query: &usage::activity::ActivityQuery,
+    ) -> Result<Value, LocalCoreError> {
+        self.read_domain("usage.snapshot", query.params()).await
+    }
+    pub async fn usage_official(
+        &self,
+        group: Option<&str>,
+        force: bool,
+    ) -> Result<Value, LocalCoreError> {
+        let mut filters = json!({"limit":1});
+        if let Some(id) = group {
+            filters["groupId"] = json!(id);
+        }
+        self.read_domain("usage.snapshot",json!({"window":"30d","filters":filters,"includeLocalLedger":false,"refreshSubscription":group.is_some(),"refreshVendor":group.is_some(),"refreshRuntime":group.is_none(),"forceRefresh":force})).await
     }
 
     /// Reads classic usage summary stats (`classic.usage.stats`).
@@ -1727,7 +2001,7 @@ impl PeerRpcClient {
             json!({
                 "kind": "folder",
                 "displayName": display_name,
-                "folderPath": folder_path,
+                "workspacePath": folder_path,
             }),
         )
         .await
@@ -1930,6 +2204,7 @@ impl PeerRpcClient {
             .request(
                 "routine.delete",
                 json!({
+                    "confirmed": true,
                     "routineId": routine_id,
                     "expectedRevision": expected_revision,
                     "operationId": operation_id,
@@ -1964,6 +2239,48 @@ impl PeerRpcClient {
             .await
     }
 
+    pub async fn uninstall_skill(
+        &self,
+        id: &str,
+        path: Option<&str>,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "classic.skills.uninstall",
+                json!({"skillId":id,"workspacePath":path}),
+            )
+            .await
+    }
+    pub async fn uninstall_server(&self, id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("classic.mcp.uninstall", json!({"serverId":id}))
+            .await
+    }
+    pub async fn rebind_folder(&self, ws: &str, path: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request(
+                "project.bot.rebindFolder",
+                json!({"workspaceId":ws,"workspacePath":path}),
+            )
+            .await
+    }
+    pub async fn domain_skills(&self, paths: &[String]) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("classic.skills.list", json!({"workspacePaths":paths}))
+            .await
+    }
+    pub async fn upload_skill(
+        &self,
+        b64: String,
+        path: Option<String>,
+    ) -> Result<Value, LocalCoreError> {
+        self.inner.request("classic.skills.upload_zip",json!({"zipBase64":b64,"scope":if path.is_some(){"workspace"}else{"global"},"workspacePath":path})).await
+    }
+    pub async fn runs(&self, id: &str) -> Result<Value, LocalCoreError> {
+        self.inner
+            .request("routine.runs", json!({"routineId":id,"limit":10}))
+            .await
+    }
     /// Lists installed Skills (`classic.skills.list`).
     pub async fn skills_list(&self) -> Result<Value, LocalCoreError> {
         self.inner.request("classic.skills.list", json!({})).await
@@ -1973,6 +2290,7 @@ impl PeerRpcClient {
     pub async fn skill_set_enabled(
         &self,
         skill_id: &str,
+        path: Option<&str>,
         enabled: bool,
     ) -> Result<Value, LocalCoreError> {
         let method = if enabled {
@@ -1981,7 +2299,7 @@ impl PeerRpcClient {
             "classic.skills.disable"
         };
         self.inner
-            .request(method, json!({ "skillId": skill_id }))
+            .request(method, json!({ "skillId": skill_id,"workspacePath":path }))
             .await
     }
 
@@ -2019,12 +2337,22 @@ impl PeerRpcClient {
         slug: &str,
         workspace_id: Option<&str>,
     ) -> Result<Value, LocalCoreError> {
+        let parts: Vec<String> =
+            serde_json::from_str(slug).map_err(|_| LocalCoreError::Protocol {
+                message: "Missing skill identity".into(),
+            })?;
+        let [ns, name, version] = parts.as_slice() else {
+            return Err(LocalCoreError::Protocol {
+                message: "Incomplete skill identity".into(),
+            });
+        };
         let mut map = serde_json::Map::new();
-        map.insert("slug".to_owned(), json!(slug));
-        if let Some(ws) = workspace_id
-            && !ws.is_empty()
-        {
-            map.insert("workspaceId".to_owned(), json!(ws));
+        map.insert("namespace".into(), json!(ns));
+        map.insert("slug".into(), json!(name));
+        map.insert("version".into(), json!(version));
+        if let Some(ws) = workspace_id {
+            map.insert("scope".into(), json!("workspace"));
+            map.insert("workspaceId".into(), json!(ws));
         }
         self.inner
             .request("classic.skills.skillhub_install", Value::Object(map))
@@ -2038,10 +2366,11 @@ impl PeerRpcClient {
         workspace_id: Option<&str>,
     ) -> Result<Value, LocalCoreError> {
         let mut map = serde_json::Map::new();
-        map.insert("slug".to_owned(), json!(slug));
+        map.insert("skillId".to_owned(), json!(slug));
         if let Some(ws) = workspace_id
             && !ws.is_empty()
         {
+            map.insert("scope".into(), json!("workspace"));
             map.insert("workspaceId".to_owned(), json!(ws));
         }
         self.inner
@@ -2260,6 +2589,7 @@ pub fn build_client_config(
 
     let mut cfg = LocalCoreClientConfig::new(data_home)
         .with_transport(transport)
+        .with_expected_version(env!("CARGO_PKG_VERSION"))
         // Canonical desktop client identity recognized by `peer-core-rpc` for local-host
         // desktop capabilities (`computerUse.*`, `remoteAccess.*`), while the reverse host
         // surface continues identifying itself as `NSH_HOST_SURFACE` ("peer-desktop-nsh").
@@ -2275,6 +2605,12 @@ pub fn build_client_config(
 
     cfg
 }
+
+pub(crate) const READ_INPUT_IMAGE: &str = "project.bot.read_input_image";
+
+pub(crate) const CONVERSATION_CHANGED: &str = "project.bot.conversationChanged";
+
+pub(crate) const BOT_CHANGED: &str = "project.bot.changed";
 
 #[cfg(test)]
 mod tests {
@@ -2336,6 +2672,14 @@ mod tests {
                             memory_writer_guard: None,
                         };
                         serde_json::to_value(init).expect("init")
+                    }
+                    "runtime.install" => {
+                        assert_eq!(
+                            msg["params"],
+                            json!({"manifestId":"claude_code","operationId":"install-example"})
+                        );
+                        send_frame(&mut server_write,&json!({"jsonrpc":"2.0","method":"runtime.install.progress","params":{"operationId":"install-example","manifestId":"claude_code","phase":"downloading","percent":31}})).await;
+                        json!({"ok":true,"manifestId":"claude_code","installedVersion":"1.2.3","binaryPath":"/fixture/claude"})
                     }
                     "project.git.branches" => {
                         assert_eq!(
@@ -2490,6 +2834,19 @@ mod tests {
 
         let bridge = crate::state::RuntimeBridge::new_isolated();
         bridge.attach_reader(&rpc);
+        let mut events = rpc.subscribe_events();
+        let receipt = rpc
+            .runtime_install("claude_code", "install-example")
+            .await
+            .unwrap();
+        assert_eq!(receipt["binaryPath"], "/fixture/claude");
+        let progress = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(progress,peer_core_rpc::LocalCoreEvent::Notification{method,params} if method=="runtime.install.progress" && params["percent"]==31)
+        );
         let open = || {
             let mut initial = GitOverviewState::default();
             initial.repos.push(GitRepoSummary {

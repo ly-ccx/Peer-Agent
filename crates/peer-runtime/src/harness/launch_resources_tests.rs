@@ -221,7 +221,7 @@ while IFS= read -r message; do :; done
     resources.run(async {
         let launch = AdmittedCodexLaunch(ResolvedLaunch {
             program: cli, effective_path:"/usr/bin:/bin".into(), config_override:None,
-        });
+        },false);
         let mut driver = CodexAppServerHarness::connect_production(&root, LocalAccessLevel::RestrictedLocal, &binding, launch).await.unwrap();
         let observed = std::fs::read_to_string(env).unwrap();
         let args = std::fs::read_to_string(root.join("fixture-args")).unwrap();

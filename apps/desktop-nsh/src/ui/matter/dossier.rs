@@ -45,7 +45,7 @@ pub struct DossierCallbacks {
     pub on_open_evidence_file: Rc<dyn Fn(String)>,
     pub on_load_more_events: Rc<dyn Fn()>,
     pub on_open_external_url: Rc<dyn Fn(String)>,
-    pub on_expand_canvas: Rc<dyn Fn()>,
+    pub on_expand_canvas: crate::ui::canvas::ExpandCanvas,
 }
 
 /// Renders Zone 3 dossier segmented switch + active section body.
@@ -149,6 +149,7 @@ pub fn matter_dossier_view(
         .flex_col()
         .gap(px(10.0))
         .child(tab_bar)
+        .bind_opacity(&crate::ui::motion::tab(move || active_tab.get()))
         .child(dynamic(move || match active_tab.get() {
             MatterDossierTab::SpecAndDelivery => {
                 spec_and_delivery_body(theme, strings, &detail_cloned, airspace, &cbs)
@@ -206,7 +207,7 @@ fn spec_and_delivery_body(
                     false,
                     airspace,
                     Rc::clone(&callbacks.on_open_external_url),
-                    Rc::clone(&callbacks.on_expand_canvas),
+                    callbacks.on_expand_canvas.clone(),
                 )),
         );
     }
@@ -244,7 +245,7 @@ fn spec_and_delivery_body(
                     false,
                     airspace,
                     Rc::clone(&callbacks.on_open_external_url),
-                    Rc::clone(&callbacks.on_expand_canvas),
+                    callbacks.on_expand_canvas.clone(),
                 )),
         );
     }
@@ -315,6 +316,17 @@ fn collaboration_body(
     let p = theme.get().palette();
     let mut col = view().flex_col().gap(px(6.0));
 
+    if detail.activities.is_empty() {
+        return col.child(
+            text(if locale.is_zh() {
+                "暂无协作记录"
+            } else {
+                "No collaboration yet"
+            })
+            .text_size(px(FONT_SIZE_META))
+            .text_color(p.graphite_soft),
+        );
+    }
     for ev in &detail.activities {
         let is_force_close = ev.kind == "matter_force_closed";
         let mut item = view()
@@ -333,22 +345,18 @@ fn collaboration_body(
                     .items_center()
                     .justify_between()
                     .child(
-                        text(ev.actor_label.clone())
+                        text(ev.caption(locale.is_zh()))
                             .text_size(px(FONT_SIZE_MICRO))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.graphite_base),
                     )
                     .child(
-                        text(ev.created_at.clone())
+                        text(crate::local_time::date_time(&ev.created_at))
                             .text_size(px(FONT_SIZE_MICRO))
                             .text_color(p.graphite_mute),
                     ),
             )
-            .child(
-                text(ev.body.clone())
-                    .text_size(px(FONT_SIZE_META))
-                    .text_color(p.graphite_base),
-            );
+            .child(super::prose(theme, strings, ev.text(locale.is_zh())));
 
         if !ev.closing_blockers.is_empty() {
             for blocker in &ev.closing_blockers {
@@ -429,16 +437,23 @@ fn waits_and_links_body(
             MatterWaitKind::TimerOnce => PeerIconName::Clock,
         };
         let tone = match link.state {
-            MatterWaitState::Armed => StatusTone::Warn,
-            MatterWaitState::Fired => StatusTone::Good,
-            MatterWaitState::Failed => StatusTone::Danger,
-            MatterWaitState::Expired | MatterWaitState::Cancelled => StatusTone::Neutral,
+            MatterWaitState::Armed => StatusTone::Warning,
+            MatterWaitState::Fired => StatusTone::Success,
+            MatterWaitState::Failed => StatusTone::Error,
+            MatterWaitState::Expired | MatterWaitState::Cancelled => StatusTone::Idle,
         };
         let safe_url = link.safe_external_url().map(str::to_owned);
         let subtitle = link
             .deadline_at
-            .clone()
-            .unwrap_or_else(|| link.state.display_label(locale).to_owned());
+            .as_deref()
+            .map(|s| {
+                format!(
+                    "{} · {}",
+                    link.state.display_label(locale),
+                    crate::local_time::date_time(s)
+                )
+            })
+            .unwrap_or_else(|| link.state.display_label(locale).into());
         let hover_bg = p.paper_hover;
         let open_url = Rc::clone(&callbacks.on_open_external_url);
 
@@ -453,14 +468,7 @@ fn waits_and_links_body(
             .gap(px(7.0))
             .child(status_dot(tone, 6.0, None, p))
             .child(peer_icon(icon, 13.5, p.graphite_soft))
-            .child(
-                text(link.label.clone())
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(FONT_SIZE_META))
-                    .truncate()
-                    .text_color(p.graphite_base),
-            )
+            .child(super::prose(theme, strings, &link.label).flex_1())
             .child(
                 text(subtitle)
                     .text_size(px(FONT_SIZE_MICRO))

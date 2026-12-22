@@ -254,6 +254,63 @@ impl MatterKernelV10 {
     ) -> Result<String> {
         self.move_attempt(op, attempt, version, next, None)
     }
+    pub fn has_skip_receipt(
+        &self,
+        workspace: &str,
+        bot: &str,
+        logical: &str,
+        attempt: &str,
+        version: i64,
+        operation: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare(
+                "SELECT 1 FROM turn_attempts a
+            JOIN logical_conversations c USING(logical_conversation_id)
+            JOIN matter_idempotency i ON i.scope=c.workspace_id AND i.operation_id=?1
+            WHERE c.workspace_id=?2 AND c.bot_id=?3 AND c.logical_conversation_id=?4
+              AND a.attempt_id=?5 AND a.attempt_kind='foreground' AND a.state='cancelled'
+              AND a.diagnostic_json->>'$.manualResolution.operationId'=?1
+              AND a.diagnostic_json->>'$.manualResolution.expectedVersion'=?6
+              AND a.diagnostic_json->>'$.manualResolution.decision'='skip_unknown'
+              AND json_extract(i.receipt_json,'$')=a.attempt_id",
+            )?
+            .exists(params![
+                operation, workspace, bot, logical, attempt, version
+            ])?)
+    }
+
+    /// Cancel further handling only. Neither a negative effect proof nor a stop/retry grant.
+    pub fn skip_unknown_foreground(
+        &mut self,
+        op: Operation,
+        bot: &str,
+        logical: &str,
+        attempt: &AttemptRecord,
+        snapshot_seq: i64,
+        reason: &str,
+    ) -> Result<String> {
+        let id = &attempt.attempt_id;
+        let version = attempt.version;
+        let f = op.fence;
+        self.write_tx(op, "skip_unknown", None, (bot, logical, id, version), |db| {
+            let audit = json!({"decision":"skip_unknown","actor":"user_panel","confirmed":true,
+                "operationId":op.key,"attemptId":id,"expectedVersion":version,"confirmedAtMs":f.now,
+                "previousState":"effect_unknown","effect":"unknown","reason":reason});
+            one(db.execute("UPDATE turn_attempts SET state='cancelled',retryable=0,
+                diagnostic_json=json_object('previousDiagnostic',json(diagnostic_json),'manualResolution',json(?)),
+                lease_owner=NULL,lease_until=NULL,updated_at=?,version=version+1
+                WHERE attempt_id=? AND version=? AND logical_conversation_id=? AND attempt_kind='foreground'
+                AND state='effect_unknown' AND superseded_by_attempt_id IS NULL
+                AND EXISTS(SELECT 1 FROM logical_conversations c JOIN workspace_writer w USING(workspace_id)
+                    WHERE c.logical_conversation_id=turn_attempts.logical_conversation_id
+                    AND c.workspace_id=? AND c.bot_id=? AND w.projection_seq=?)",
+                params![audit.to_string(), f.now, id, version, logical, f.workspace, bot, snapshot_seq])?)?;
+            Ok(id.clone())
+        })
+    }
+
     pub fn reconcile_effect_unknown(
         &mut self,
         op: Operation,
@@ -360,6 +417,9 @@ impl MatterKernelV10 {
                     Transition::EffectUnknown => "effect_unknown",
                     _ => return Err(Error::Conflict),
                 };
+                if to=="effect_unknown" {
+                    diagnostic=external_exit::unknown_diagnostic(db,attempt,if let Transition::Interrupted(f,..)=next{Some(f)}else{None})?;
+                }
                 one(db.execute(
                     "UPDATE turn_attempts SET
                       state=?,lease_owner=CASE WHEN ?1 IN ('preparing','running') THEN lease_owner END,lease_until=CASE WHEN ?1 IN ('preparing','running') THEN lease_until END,model_turn_id=coalesce(?,model_turn_id),failure_stage=?,failure_cause_code=?,diagnostic_json=?,user_safe_message=?,retryable=CASE WHEN ?1='cancelled' THEN EXISTS(SELECT 1 FROM foreground_user_stops s WHERE s.attempt_id=turn_attempts.attempt_id) ELSE ? END,updated_at=?,version=version+1

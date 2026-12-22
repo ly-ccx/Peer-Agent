@@ -17,11 +17,12 @@ pub(crate) struct LogicalTurn {
     pub(super) isolated_wake: bool,
     pub task: Option<(String, u64)>,
     task_account: Option<(u64, String, peer_protocol::runtime_harness::RuntimeBinding)>,
-    attempt: String,
+    pub(super) attempt: String,
     generation: i64,
     lease: i64,
     pub(super) session: db::ForegroundSession,
     phase: Arc<AtomicU8>,
+    pub(super) interruption: Arc<Mutex<Option<peer_protocol::projection::FailureV1>>>,
     pub(super) model_rejected: Arc<AtomicBool>,
 }
 pub(crate) fn current(id: &str) -> Option<LogicalTurn> {
@@ -74,6 +75,7 @@ impl LogicalTurn {
             lease: 1,
             session,
             phase: Arc::new(AtomicU8::new(0)),
+            interruption: Default::default(),
             model_rejected: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -112,6 +114,7 @@ impl LogicalTurn {
             )
             .map_err(|_| denied())?,
             phase: Arc::new(AtomicU8::new(0)),
+            interruption: Default::default(),
             model_rejected: Arc::new(AtomicBool::new(false)),
         };
         Ok(ctx)
@@ -726,7 +729,8 @@ impl crate::NativeProjectHost {
                 &running,
             ),
         );
-        let result = self.drive_logical(&ctx, &running, runner).await;
+        // Both scheduler adapters retain AttemptLease from claim through settlement.
+        let result = runner.await;
         if a.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer {
             // No currently mounted external driver attests an exhaustive list of
             // effects. The kernel therefore requires a pre-launch refusal.
@@ -796,7 +800,10 @@ impl crate::NativeProjectHost {
                 {
                     ctx.end_external(db::ExternalExit::RejectedBeforeLaunch)?
                 }
-                _ => ctx.end_external(db::ExternalExit::Unconfirmed)?,
+                _ => {
+                    let failure = ctx.interruption.lock().ok().and_then(|slot| slot.clone());
+                    ctx.end_external(db::ExternalExit::Unconfirmed(failure.as_ref()))?
+                }
             }
             return Ok(out);
         }

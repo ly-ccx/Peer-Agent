@@ -188,6 +188,7 @@ pub struct UiStrings {
     pub composer_prediction_hint: &'static str,
     pub composer_remove_quote: &'static str,
     pub composer_attachment_too_large: &'static str,
+    pub access_ask: &'static str,
     pub access_full: &'static str,
     pub access_session: &'static str,
     pub access_readonly: &'static str,
@@ -452,9 +453,10 @@ impl UiStrings {
                 composer_stop: "停止生成",
                 composer_prediction_hint: "Tab 采纳 · Esc 清除",
                 composer_remove_quote: "移除引用",
-                composer_attachment_too_large: "单个图片或附件不能超过 48 MB",
+                composer_attachment_too_large: "单张图片上限 32 MB，其他附件上限 48 MB",
+                access_ask: "每次询问",
                 access_full: "完全访问",
-                access_session: "仅当前会话",
+                access_session: "会话内允许",
                 access_readonly: "只读",
                 access_title: "本地权限范围",
                 worktree_baseline_title: "工作树与基线",
@@ -465,7 +467,7 @@ impl UiStrings {
                 runtime_engines_heading: "执行引擎",
                 runtime_models_heading: "可用模型",
                 runtime_effort_heading: "思考力度",
-                runtime_no_models: "等待核心探测可用模型",
+                runtime_no_models: "暂无可用模型",
                 runtime_default_model: "默认模型",
 
                 group_composer_placeholder: "输入 @ 提及群内机器人，Enter 发送，Shift+Enter 换行…",
@@ -488,7 +490,7 @@ impl UiStrings {
 
                 matter_open_in_window: "在独立窗口打开",
                 matter_more_actions: "更多操作",
-                matter_export_md: "导出 Markdown",
+                matter_export_md: "复制 Markdown",
                 matter_handoff_runtime: "切换执行引擎交接",
                 matter_reopen: "重新打开任务书",
                 matter_force_close: "强制结案…",
@@ -710,7 +712,8 @@ impl UiStrings {
                 composer_stop: "Stop generation",
                 composer_prediction_hint: "Tab accept · Esc clear",
                 composer_remove_quote: "Remove quote",
-                composer_attachment_too_large: "Attachments must be 48 MB or smaller",
+                composer_attachment_too_large: "Images up to 32 MB, other files up to 48 MB",
+                access_ask: "Ask first",
                 access_full: "Full access",
                 access_session: "Session only",
                 access_readonly: "Read only",
@@ -723,7 +726,7 @@ impl UiStrings {
                 runtime_engines_heading: "Execution engine",
                 runtime_models_heading: "Available models",
                 runtime_effort_heading: "Reasoning effort",
-                runtime_no_models: "Waiting for Core model discovery",
+                runtime_no_models: "No models available",
                 runtime_default_model: "Default model",
 
                 group_composer_placeholder: "Type @ to mention a bot, Enter to send, Shift+Enter for newline…",
@@ -746,7 +749,7 @@ impl UiStrings {
 
                 matter_open_in_window: "Open in window",
                 matter_more_actions: "More actions",
-                matter_export_md: "Export Markdown",
+                matter_export_md: "Copy Markdown",
                 matter_handoff_runtime: "Handoff runtime",
                 matter_reopen: "Reopen matter",
                 matter_force_close: "Force close…",
@@ -926,6 +929,8 @@ impl UiStrings {
                 "medium" | "med" => "中".to_owned(),
                 "high" => "高".to_owned(),
                 "xhigh" | "max" | "extra_high" => "极高".to_owned(),
+                "ultra" => "超高".to_owned(),
+                "persistent" => "持续".to_owned(),
                 _ => raw.to_owned(),
             }
         } else {
@@ -936,6 +941,8 @@ impl UiStrings {
                 "medium" | "med" => "Medium".to_owned(),
                 "high" => "High".to_owned(),
                 "xhigh" | "max" | "extra_high" => "Max".to_owned(),
+                "ultra" => "Ultra".to_owned(),
+                "persistent" => "Persistent".to_owned(),
                 _ => raw.to_owned(),
             }
         }

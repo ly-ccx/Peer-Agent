@@ -41,6 +41,7 @@ pub struct OnboardingCallbacks {
 
 /// Renders the Frost v2 `BotOnboarding` wizard modal overlay.
 pub fn bot_onboarding_modal_overlay(
+    presence: crate::ui::motion::Presence,
     theme: Signal<FrostTheme>,
     zh: bool,
     providers: Vec<LlmProviderRecord>,
@@ -119,13 +120,14 @@ pub fn bot_onboarding_modal_overlay(
                     move || close_x(),
                 )),
         )
+        .child(crate::ui::shell_wave4::feedback(theme,zh))
         // Mode switch
         .child(segmented_control(
             theme,
             mode_idx,
             vec![
                 (0usize, if zh { "绑定已有项目目录" } else { "Bind local folder" }.to_owned()),
-                (1usize, if zh { "新建托管项目 Bot" } else { "Create managed bot" }.to_owned()),
+                (1usize, if zh { "新建托管机器人" } else { "Create managed bot" }.to_owned()),
             ],
         ))
         // Workspace & Name card
@@ -229,7 +231,7 @@ pub fn bot_onboarding_modal_overlay(
                         .w(px(22.0))
                         .h(px(22.0))
                         .rounded(px(RADIUS_PILL))
-                        .bg(bg.swatch_hsla())
+                        .border_1().border_color(if cur.theme==bg{pal.graphite_base}else{pal.hairline.opacity(0.)}).bg(bg.swatch_hsla())
                         .cursor_pointer()
                         .on_press(move || spec_sig.update(|s| s.theme = bg))
                         .label(bg.label(zh)),
@@ -323,7 +325,7 @@ pub fn bot_onboarding_modal_overlay(
                         };
                         let folder = if mode_idx.get_untracked() == 0 {
                             let p_str = folder_sig.get_untracked();
-                            (!p_str.trim().is_empty()).then(|| p_str.trim().to_owned())
+                            Some(p_str.trim().to_owned())
                         } else {
                             None
                         };
@@ -334,17 +336,27 @@ pub fn bot_onboarding_modal_overlay(
         );
 
     overlay()
+        .pointer_events(move || presence.pointer())
+        .accessibility_elements_hidden(move || !presence.interactive.get())
+        .on_cancel(move || (callbacks.on_close)())
         .w_full()
         .h_full()
         .child(
             view()
                 .absolute()
                 .inset_0()
-                .bg(p.modal_scrim)
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .bg(p.modal_scrim)
+                        .bind_opacity(&presence.scrim)
+                        .pointer_events(nsh_core::PointerEvents::None),
+                )
                 .items_center()
                 .justify_center()
                 .on_press(move || close_bg())
-                .child(view().on_press(|| {}).child(modal_card)),
+                .child(presence.bind(view().on_press(|| {}).child(modal_card))),
         )
         .into_element()
 }

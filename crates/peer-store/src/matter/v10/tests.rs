@@ -2672,10 +2672,23 @@ fn sealed_foreground_reply_has_one_effect_and_one_terminal_record() -> Result<()
             let later = Fence { now: 400, ..F };
             let op = |key| Operation { fence: later, key };
             assert_eq!(k.reclaim_expired_leases_batch(op("expire"), 10)?.inputs, 1);
+            assert_eq!(
+                count(
+                    &k.db,
+                    "SELECT count(*) FROM turn_attempts WHERE state='effect_unknown' AND failure_stage='lease_recovery' AND failure_cause_code='LEASE_EXPIRED' AND user_safe_message IS NOT NULL AND diagnostic_json IS NOT NULL"
+                ),
+                1
+            );
             assert!(k.claim_next_due_input(op("no-replay"), &l, 500)?.is_none());
             let snap = k.read_bot_projection_snapshot("w", "bot", &l, None, 32)?;
             let row = &snap.attempts[0];
             assert_eq!(row.state, "effect_unknown");
+            assert!(
+                row.diagnostic_json
+                    .as_deref()
+                    .unwrap()
+                    .contains("LEASE_EXPIRED")
+            );
             assert!(k.indexed_answer("w", "bot", &l, row)?.is_none());
             let proof = || Reconciliation {
                 operation_ref: &row.idempotency_key,
@@ -3851,7 +3864,7 @@ fn deferred_only_after_proven_readonly_background_yield() -> Result<()> {
 fn external_exit_requires_prelaunch_proof_even_without_visible_tools() -> Result<()> {
     use peer_protocol::runtime_harness::RuntimeKind;
     for (launched, end, expected) in [
-        (true, ExternalExit::Unconfirmed, "effect_unknown"),
+        (true, ExternalExit::Unconfirmed(None), "effect_unknown"),
         (true, ExternalExit::RejectedBeforeLaunch, "effect_unknown"),
         (true, ExternalExit::Stopped, "effect_unknown"),
         (false, ExternalExit::RejectedBeforeLaunch, "failed"),

@@ -24,7 +24,7 @@ use crate::{
             settings_row, settings_section_card, stat_summary_cell,
         },
         fda_guide::{FdaGuideAction, fda_drag_guide_card},
-        icons::{PeerIconName, peer_icon},
+        icons::PeerIconName,
         theme::{
             FONT_SIZE_BODY, FONT_SIZE_DISPLAY, FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme,
             RADIUS_PILL, RADIUS_ROW, StatusTone,
@@ -47,17 +47,15 @@ pub struct UpdatesCallbacks {
 
 fn updater_phase_tone(phase: UpdaterPhase) -> StatusTone {
     match phase {
-        UpdaterPhase::ReadyToRestart | UpdaterPhase::UpToDate => StatusTone::Good,
+        UpdaterPhase::ReadyToRestart | UpdaterPhase::UpToDate => StatusTone::Success,
         UpdaterPhase::DownloadingDelta
         | UpdaterPhase::FallbackFull
         | UpdaterPhase::DownloadingFull
         | UpdaterPhase::Verifying
-        | UpdaterPhase::Available => StatusTone::Active,
-        UpdaterPhase::Stalled => StatusTone::Warn,
-        UpdaterPhase::Error => StatusTone::Danger,
-        UpdaterPhase::Idle | UpdaterPhase::Checking | UpdaterPhase::Installing => {
-            StatusTone::Neutral
-        }
+        | UpdaterPhase::Available => StatusTone::Running,
+        UpdaterPhase::Stalled => StatusTone::Warning,
+        UpdaterPhase::Error => StatusTone::Error,
+        UpdaterPhase::Idle | UpdaterPhase::Checking | UpdaterPhase::Installing => StatusTone::Idle,
     }
 }
 
@@ -259,14 +257,14 @@ pub fn updates_settings_view(
             theme,
             channel_sig,
             vec![
-                (0usize, if zh { "自动 (auto)" } else { "Auto" }.to_owned()),
+                (0usize, if zh { "自动" } else { "Auto" }.to_owned()),
                 (
                     1usize,
-                    if zh { "预览版 (beta)" } else { "Beta" }.to_owned(),
+                    if zh { "预览版" } else { "Beta" }.to_owned(),
                 ),
                 (
                     2usize,
-                    if zh { "稳定版 (stable)" } else { "Stable" }.to_owned(),
+                    if zh { "稳定版" } else { "Stable" }.to_owned(),
                 ),
             ],
             Rc::new(move |idx| {
@@ -300,11 +298,7 @@ pub fn updates_settings_view(
                             .items_center()
                             .flex_wrap()
                             .gap(px(8.0))
-                            .child(peer_icon(
-                                PeerIconName::StatusDot,
-                                8.0,
-                                p.status_color(phase_tone),
-                            ))
+                            .child(crate::ui::controls::status_dot(phase_tone,8.,None,p))
                             .child(
                                 text(format!("v{target_version} · {stage_text}"))
                                     .text_size(px(FONT_SIZE_BODY))
@@ -465,7 +459,7 @@ pub fn updates_settings_view(
                 .child(stat_summary_cell(
                     theme,
                     if zh { "当前更新通道" } else { "Update channel" },
-                    updates.channel.as_api_str().to_uppercase(),
+                    match channel_sig.get_untracked(){1=>if zh{"预览版"}else{"Beta"},2=>if zh{"稳定版"}else{"Stable"},_=>if zh{"自动"}else{"Automatic"}},
                     Some(
                         if updater.graduated_to_stable {
                             if zh {

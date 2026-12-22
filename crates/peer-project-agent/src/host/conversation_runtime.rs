@@ -125,7 +125,28 @@ impl NativeProjectHost {
         let (profile, id, _) = self.direct_scope(workspace, conversation)?;
         let mut fg = Foreground::open(self, &profile)?;
         let workspace_path = self.direct_workspace_path(workspace)?;
-        let selection = DirectRuntimeSelection::resolve_or_discovered(&self.data_home, binding)?;
+        let mut selection =
+            DirectRuntimeSelection::resolve_or_discovered(&self.data_home, binding)?;
+        if selection.binding.fast_mode == Some(true) {
+            let supported = match selection.instance.kind() {
+                RuntimeKind::Peer => peer_runtime::model_catalog::resolve_harness_model(
+                    &self.data_home,
+                    "project_agent",
+                    profile.model_policy.as_ref(),
+                    &selection.binding,
+                )
+                .is_ok_and(|s| s.entry.supports_fast_mode),
+                RuntimeKind::ClaudeCode => false,
+                _ => self
+                    .admit_external_target_with_probe(&profile, &selection)?
+                    .routing_models
+                    .iter()
+                    .any(|m| {
+                        m.supports_fast_mode && Some(&m.id) == selection.binding.model.as_ref()
+                    }),
+            };
+            selection.binding.fast_mode = Some(supported);
+        }
         self.check_direct_target(&profile, &selection)?;
         if !fg.head.runtime.as_ref().is_some_and(|r| {
             r.binding == selection.exact_binding()
@@ -268,7 +289,7 @@ impl NativeProjectHost {
         let locked = selection.conversation_lock(&path, row.created_at.clone());
         let digest = self
             .provider_identity(&profile, &binding)
-            .unwrap_or_default();
+            .map_err(|_| ProjectError::code("CONFIG_READ_FAILED"))?;
         let admission = db::InputAdmission {
             bot: fg.bot.clone(),
             generation: fg.head.generation,
@@ -1037,6 +1058,7 @@ mod tests {
         BotProfile,
     ) {
         let data = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(data.path());
         let workspace = tempfile::tempdir().unwrap();
         let host = NativeProjectHost::new(data.path(), "test", Some(1)).unwrap();
         let (_, profile) = host
@@ -1113,6 +1135,28 @@ mod tests {
             instance_id: Some(instance_id),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn r20_unreadable_provider_rejects_before_admission() {
+        let (data, _ws, host, profile) = bind();
+        std::fs::write(data.path().join("llm-providers.json"), "{").unwrap();
+        let w = &profile.workspace_id;
+        let err = host
+            .submit_user_input_with_runtime(
+                &input(w, "broken", "no poison"),
+                Some(&RuntimeBinding::default()),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "CONFIG_READ_FAILED");
+        let fg = Foreground::open(&host, &profile).unwrap();
+        assert!(
+            fg.kernel
+                .foreground_submission(w, &fg.bot, &fg.logical, "broken")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1508,6 +1552,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _runtime = runtime.enter();
         let data = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(data.path());
         let host = NativeProjectHost::new(data.path(), "test", Some(1)).unwrap();
         let global = host.ensure_global_bot().unwrap();
         let binary = data.path().join("codex");

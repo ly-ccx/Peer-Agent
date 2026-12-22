@@ -4,19 +4,13 @@
 //!   bubble theme accent color), 5 live expressions (`CatMood::ALL`), 8 head & 7 neck accessories;
 //! - Randomize (`随机搭配`) shuffle button;
 //! - Custom static image upload via `nsh_core::element::pick_images` with honest static notice;
-//! - Live corner-badge comparison toggle showing an external execution engine badge (Codex)
-//!   vs `Peer Core` strictly blank top-right sky!
+//! - The corner badge reflects this bot's bound execution engine.
 
 #![forbid(unsafe_code)]
 
 use std::rc::Rc;
 
-use nsh_core::{
-    element::View,
-    geometry::px,
-    picker::{PickRequest, PickedStatus},
-    prelude::*,
-};
+use nsh_core::{element::View, file_dialog::OpenDialog, geometry::px, prelude::*};
 
 use crate::ui::{
     cat_avatar::{
@@ -25,7 +19,7 @@ use crate::ui::{
     },
     controls::{neutral_badge, raised_section_card, secondary_button, segmented_control},
     icons::{PeerIconName, peer_icon},
-    theme::{FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostTheme, RADIUS_INSET, RADIUS_PILL, RADIUS_ROW},
+    theme::{FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostTheme, RADIUS_INSET, RADIUS_PILL},
 };
 
 const BASE64_ALPHABET: &[u8; 64] =
@@ -71,7 +65,6 @@ pub fn cat_avatar_workshop_view(
     let part_tab = signal(0usize);
     let mood_sig = signal(CatMood::Idle);
     let shuffle_step = signal(1usize);
-    let badge_preview_mode = signal(0usize); // 0 = Bot's current engine, 1 = Peer Core (blank), 2 = External Codex
 
     let spec_cb_shuffle = Rc::clone(&on_spec_changed);
     let spec_cb_colors = Rc::clone(&on_spec_changed);
@@ -88,7 +81,7 @@ pub fn cat_avatar_workshop_view(
         .p(px(16.0))
         .flex_col()
         .gap(px(14.0))
-        // Hero live preview + shuffle + engine badge comparison
+        // Hero live preview + shuffle
         .child(dynamic(move || {
             let pal = theme.get().palette();
             let dark = theme.get().is_dark();
@@ -97,13 +90,6 @@ pub fn cat_avatar_workshop_view(
             let cur_mood = mood_sig.get();
             let is_photo = cur_img.is_some();
 
-            let (preview_kind, preview_manifest): (Option<&str>, Option<&str>) =
-                match badge_preview_mode.get() {
-                    1 => (Some("peer"), None),
-                    2 => (Some("codex"), Some("codex-acp")),
-                    _ => (exec_kind_hero.as_deref(), manifest_hero.as_deref()),
-                };
-
             let portrait = bot_avatar_view(
                 cur_spec,
                 cur_img.as_deref(),
@@ -111,8 +97,8 @@ pub fn cat_avatar_workshop_view(
                 16.0,
                 dark,
                 cur_mood,
-                preview_kind,
-                preview_manifest,
+                exec_kind_hero.as_deref(),
+                manifest_hero.as_deref(),
                 AvatarCornerMarker::None,
                 pal.paper_raised,
                 pal,
@@ -260,27 +246,17 @@ pub fn cat_avatar_workshop_view(
                                             move || {
                                                 let cb = Rc::clone(&upload_cb);
                                                 let _task = spawn(async move {
-                                                    let files =
-                                                        pick_images(PickRequest::new(false, 1))
-                                                            .await;
-                                                    if let Some(file) = files
-                                                        .into_iter()
-                                                        .find(|f| f.status == PickedStatus::Read)
+                                                    if let Ok(Some(paths)) =
+                                                        pick_paths(OpenDialog::files()).await
+                                                        && let Some(path) = paths.first()
                                                     {
-                                                        let bytes: &[u8] = file.data.as_ref();
-                                                        let mime =
-                                                            if file.mime.starts_with("image/") {
-                                                                file.mime
-                                                            } else {
-                                                                "image/png".to_owned()
-                                                            };
-                                                        let data_url = format!(
-                                                            "data:{mime};base64,{}",
-                                                            encode_base64(bytes)
-                                                        );
-                                                        custom_image_sig
-                                                            .set(Some(data_url.clone()));
-                                                        cb(Some(data_url));
+                                                        let path =
+                                                            path.to_string_lossy().into_owned();
+                                                        if custom_image_sig
+                                                            .try_set(Some(path.clone()))
+                                                        {
+                                                            cb(Some(path));
+                                                        }
                                                     }
                                                 });
                                             },
@@ -303,44 +279,17 @@ pub fn cat_avatar_workshop_view(
                                 ),
                         ),
                 )
-                // Honest static-photo note + engine badge / Peer Core blank corner toggle
-                .child(
-                    view()
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(RADIUS_ROW))
-                        .bg(pal.paper_sunken)
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            text(if is_photo {
-                                if zh {
-                                    "自定义上传图片保持静态显示，不参与表情眨眼动画。"
-                                } else {
-                                    "Uploaded photos stay static without mood animations."
-                                }
-                            } else if zh {
-                                "角标对照 · Peer Core 留白"
-                            } else {
-                                "Corner badge · Peer Core blank"
-                            })
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .flex_1()
-                            .text_color(pal.graphite_soft),
-                        )
-                        .child(segmented_control(
-                            theme,
-                            badge_preview_mode,
-                            vec![
-                                (0usize, if zh { "当前" } else { "Active" }.to_owned()),
-                                (1usize, "Peer Core".to_owned()),
-                                (2usize, "Codex".to_owned()),
-                            ],
-                        )),
-                )
+                .when(is_photo, |v| {
+                    v.child(
+                        text(if zh {
+                            "上传的照片保持静态显示。"
+                        } else {
+                            "Uploaded photos stay static."
+                        })
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .text_color(pal.graphite_soft),
+                    )
+                })
         }))
         // 8 Theme Background Color Swatches (syncs chat bubble theme accent)
         .child(dynamic(move || {
@@ -486,6 +435,12 @@ pub fn cat_avatar_workshop_view(
                                 .w(px(88.0))
                                 .p(px(8.0))
                                 .rounded(px(RADIUS_INSET))
+                                .border_1()
+                                .border_color(if selected {
+                                    pal.graphite_base
+                                } else {
+                                    pal.hairline.opacity(0.)
+                                })
                                 .bg(if selected {
                                     pal.control_fill
                                 } else {
@@ -540,6 +495,12 @@ pub fn cat_avatar_workshop_view(
                                 .w(px(88.0))
                                 .p(px(8.0))
                                 .rounded(px(RADIUS_INSET))
+                                .border_1()
+                                .border_color(if selected {
+                                    pal.graphite_base
+                                } else {
+                                    pal.hairline.opacity(0.)
+                                })
                                 .bg(if selected {
                                     pal.control_fill
                                 } else {
@@ -594,6 +555,12 @@ pub fn cat_avatar_workshop_view(
                                 .w(px(88.0))
                                 .p(px(8.0))
                                 .rounded(px(RADIUS_INSET))
+                                .border_1()
+                                .border_color(if selected {
+                                    pal.graphite_base
+                                } else {
+                                    pal.hairline.opacity(0.)
+                                })
                                 .bg(if selected {
                                     pal.control_fill
                                 } else {

@@ -48,6 +48,40 @@ pub enum MessageSegment {
 /// Sanitizes internal protocol tokens and untranslated English status enums out of
 /// user-visible prose so zero raw enums (`WAITING_FOR_USER`, `AWAITING_OWNER`,
 /// `Peer 内置引擎`) ever leak into rendered surfaces.
+pub fn quote_preview(raw: &str) -> String {
+    let mut value = sanitize_visible_prose(raw)
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.starts_with("```") {
+                return None;
+            }
+            Some(
+                line.trim_start_matches(['>', '#', ' ', '*'])
+                    .trim_start_matches("- "),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    while let Some(start) = value.find("](") {
+        let Some(end) = value[start + 2..].find(')') else {
+            break;
+        };
+        let Some(left) = value[..start].rfind('[') else {
+            break;
+        };
+        value.replace_range(start..start + 3 + end, "");
+        value.remove(left);
+    }
+    value
+        .replace(['`', '*'], "")
+        .replace("~~", "")
+        .replace("__", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn sanitize_visible_prose(raw: &str) -> String {
     raw.replace("WAITING_FOR_USER", "等待你确认")
         .replace("AWAITING_OWNER", "等你确认")
@@ -302,7 +336,7 @@ pub fn rich_markdown_view(
     streaming: bool,
     airspace: OverlayAirspaceCoordinator,
     on_open_link: Rc<dyn Fn(String)>,
-    on_expand_canvas: Rc<dyn Fn()>,
+    on_expand_canvas: crate::ui::canvas::ExpandCanvas,
 ) -> View {
     let segments = split_markdown_segments(content, streaming);
     let p = theme.get().palette();
@@ -313,29 +347,12 @@ pub fn rich_markdown_view(
         match seg {
             MessageSegment::Markdown(md) => {
                 let link_cb = Rc::clone(&on_open_link);
-                let opts = MarkdownOptions {
-                    math: true,
-                    html: false,
-                    alerts: true,
-                    links: true,
-                    images: true,
+                col = col.child(markdown_content(
+                    strings,
+                    move || md.clone(),
                     streaming,
-                    preserve_line_breaks: true,
-                    ..MarkdownOptions::default()
-                };
-                col = col.child(
-                    text_view()
-                        .markdown(md)
-                        .options(opts)
-                        .selectable(true)
-                        .code_block_language_label(true)
-                        .code_block_actions(vec![
-                            TextViewCodeAction::new("copy").with_label(strings.code_copy_label),
-                        ])
-                        .on_link_press(move |ev: &TextViewLinkPressEvent| {
-                            link_cb(ev.url.to_string());
-                        }),
-                );
+                    link_cb,
+                ));
             }
             MessageSegment::UnclosedMathSource(raw_tex) => {
                 col = col.child(
@@ -368,7 +385,7 @@ pub fn rich_markdown_view(
                     is_svg,
                     closed,
                     airspace,
-                    Rc::clone(&on_expand_canvas),
+                    on_expand_canvas.clone(),
                 ));
             }
             MessageSegment::CanvasFileDirective(directive) => {
@@ -389,7 +406,7 @@ pub fn rich_markdown_view(
                     false,
                     true,
                     airspace,
-                    Rc::clone(&on_expand_canvas),
+                    None,
                 ));
             }
             MessageSegment::MermaidBlock { source, closed } => {
@@ -401,6 +418,48 @@ pub fn rich_markdown_view(
     }
 
     col
+}
+
+fn markdown_content(
+    strings: UiStrings,
+    source: impl Fn() -> String + 'static,
+    streaming: bool,
+    link_cb: Rc<dyn Fn(String)>,
+) -> impl IntoElement {
+    let opts = MarkdownOptions {
+        math: true,
+        html: false,
+        alerts: true,
+        links: true,
+        images: true,
+        streaming,
+        preserve_line_breaks: true,
+        ..MarkdownOptions::default()
+    };
+
+    text_view()
+        .markdown(move || Some(nsh_core::element::SharedString::from(source())))
+        .options(opts)
+        .selectable(true)
+        .code_block_language_label(true)
+        .code_block_actions(vec![
+            TextViewCodeAction::new("copy").with_label(strings.code_copy_label),
+        ])
+        .on_link_press(move |ev: &TextViewLinkPressEvent| {
+            link_cb(ev.url.to_string());
+        })
+}
+pub(super) fn streaming_view(
+    strings: UiStrings,
+    source: Memo<Option<String>>,
+    link: Rc<dyn Fn(String)>,
+) -> View {
+    view().flex_col().min_w_0().child(markdown_content(
+        strings,
+        move || source.get().unwrap_or_default(),
+        true,
+        link,
+    ))
 }
 
 #[cfg(test)]

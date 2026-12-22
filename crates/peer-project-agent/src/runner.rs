@@ -99,8 +99,21 @@ const MAX_STREAM_TEXT_BYTES: usize = 32_000;
 const MAX_PUBLIC_UPDATES: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextWindow {
+    pub used: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectAgentActivity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_context_usage: Option<ContextWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_usage: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<peer_protocol::UsageAmounts>,
     pub workspace_id: String,
     pub conversation_id: String,
     pub turn_id: String,
@@ -631,6 +644,20 @@ impl ProjectAgentRunner {
         {
             act.revision += 1;
             update(act);
+            // A missing tool result is not evidence of success. End its live
+            // indicator before publishing the terminal activity revision.
+            if act.finished_at.is_some() {
+                for step in &mut act.segments {
+                    if step["kind"] == "tool"
+                        && matches!(
+                            step["status"].as_str(),
+                            Some("running" | "in_progress" | "pending")
+                        )
+                    {
+                        step["status"] = json!("unknown");
+                    }
+                }
+            }
             let act = act.clone();
             let primary_status = guard
                 .latest
@@ -1114,6 +1141,35 @@ fn should_settle_quiet_wake_empty_response(
             Some("report_available" | "session_completed")
         ) || (ev["kind"] == "session_ended" && ev["payload"]["status"] == "completed")
     })
+}
+
+/// Project only display-safe public tool fields, under the same per-turn
+/// budget as live activity. No reasoning, provider credentials or reply drafts.
+pub fn process_previews(rounds: &[Value]) -> Vec<Value> {
+    let mut budget = PreviewBudget::default();
+    rounds
+        .iter()
+        .flat_map(|round| round["toolCalls"].as_array().into_iter().flatten())
+        .filter_map(|call| {
+            let name = call["name"].as_str()?;
+            let id = call["toolCallId"].as_str()?;
+            if name == "post_reply" || id.is_empty() {
+                return None;
+            }
+            let mut trace = json!({});
+            for key in ["verb", "commandPreview", "targetSummary", "errorSummary"] {
+                if let Some(field) = call["trace"][key].as_str() {
+                    trace[key] =
+                        budget.project(&ToolPreview::new(&json!(field)), INPUT_LIMIT)["text"]
+                            .clone();
+                }
+            }
+            Some(json!({"kind":"tool","id":id,"name":name,"trace":trace,
+                "input":budget.project(&ToolPreview::new(&call["input"]),INPUT_LIMIT),
+                "result":budget.project(&ToolPreview::new(&call["result"]),RESULT_LIMIT)}))
+        })
+        .take(100)
+        .collect()
 }
 
 pub(crate) fn activity_tool_summary(name: &str, args: &Value) -> Option<String> {
@@ -2744,6 +2800,18 @@ impl ProjectAgentRunner {
                 continue;
             }
             record_attempt_usage(accounting, &result, true);
+            if let Ok(turn) = &result
+                && let Some(amounts) = turn.usage_amounts()
+            {
+                let total = accounting.snapshot().turn_total.amounts;
+                self.update_activity(workspace_id, |a| {
+                    a.runtime_context_usage = Some(ContextWindow {
+                        used: amounts.total_tokens,
+                        size: model.context_window(),
+                    });
+                    a.usage = Some(total);
+                });
+            }
             match result {
                 Ok(turn) => {
                     memory
@@ -3756,6 +3824,9 @@ impl ProjectAgentRunner {
             };
             self.init_activity_with_priority(
                 ProjectAgentActivity {
+                    runtime_context_usage: None,
+                    reported_usage: None,
+                    usage: None,
                     workspace_id: opts.workspace_id.to_owned(),
                     conversation_id: opts.conversation_id.to_owned(),
                     turn_id: turn_id.clone(),
@@ -6292,7 +6363,8 @@ impl ProjectAgentRunner {
         }
 
         // The immutable source remains available even after conversation deletion.
-        let turn_usage = accounting.snapshot().turn_total;
+        let usage_snapshot = accounting.snapshot();
+        let turn_usage = usage_snapshot.turn_total;
         let mut usage_ready = None;
         let mut usage_write_error = None;
         if accounting.has_known_usage() {
@@ -6509,6 +6581,26 @@ impl ProjectAgentRunner {
             "diagnosticTiming": diagnostic_timing,
             "runtimeIdentity": frozen_runtime,
         });
+        // Freeze only display facts for this turn, never request breakdowns or credentials.
+        if logical.is_some() {
+            if frozen_runtime.as_ref().is_some_and(|r| {
+                r.run_runtime_kind == peer_protocol::runtime_harness::RuntimeKind::Peer
+            }) {
+                meta["modelId"] = json!(model.model_id());
+            }
+            if accounting.has_known_usage() {
+                meta["usage"] = reply_usage::summary(&turn_usage);
+                if let Some(request) = usage_snapshot
+                    .last_request
+                    .filter(|r| r.request_purpose == UsagePurpose::Agent)
+                {
+                    meta["runtimeContextUsage"] = json!(ContextWindow {
+                        used: request.amounts.total_tokens,
+                        size: window
+                    });
+                }
+            }
+        }
         if let Some(prior) = prior_work_trace.as_ref() {
             meta["workTrace"] = json!(reply_trace::settle_work_slice(
                 Some(prior),
@@ -6914,6 +7006,9 @@ mod tests {
         })));
 
         runner.init_activity(ProjectAgentActivity {
+            runtime_context_usage: None,
+            reported_usage: None,
+            usage: None,
             workspace_id: "ws-a".into(),
             conversation_id: "conv-a".into(),
             turn_id: "turn-a".into(),
@@ -6933,6 +7028,9 @@ mod tests {
         assert_eq!(serialized_a["workId"], json!("work-a"));
 
         runner.init_activity(ProjectAgentActivity {
+            runtime_context_usage: None,
+            reported_usage: None,
+            usage: None,
             workspace_id: "ws-b".into(),
             conversation_id: "conv-b".into(),
             turn_id: "turn-b".into(),
@@ -7028,6 +7126,48 @@ mod tests {
     }
 
     #[test]
+    fn r21_terminal_activity_closes_unfinished_tools_without_claiming_success() {
+        let dir = tempdir().unwrap();
+        let sup = Arc::new(SessionSupervisor::new(dir.path(), None));
+        let runner = ProjectAgentRunner::new(dir.path(), sup);
+        let captured: Arc<StdMutex<Vec<(ProjectAgentActivity, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let cap_cb = Arc::clone(&captured);
+        runner.set_activity_listener(Some(Arc::new(move |act, st| {
+            cap_cb.lock().unwrap().push((act, st));
+        })));
+        runner.init_activity(ProjectAgentActivity {
+            runtime_context_usage: None,
+            reported_usage: None,
+            usage: None,
+            workspace_id: "ws-d".into(),
+            conversation_id: "conv-d".into(),
+            turn_id: "turn-d".into(),
+            work_id: Some("work-d".into()),
+            revision: 1,
+            started_at: "2026-11-22T00:00:00.000Z".into(),
+            prior_work_trace: None,
+            finished_at: None,
+            reply_to: vec![],
+            phase: "responding".into(),
+            reply_text: "draft".into(),
+            segments: vec![
+                json!({"kind":"tool","id":"missing","status":"running"}),
+                json!({ "kind": "tool", "id": "tc-1", "name": "read_file", "status": "done" }),
+            ],
+            model_spans: vec![],
+        });
+        runner.set_activity_phase("ws-d", "done", Some("committed"), true);
+        let frames = captured.lock().unwrap();
+        let (last, status) = frames.last().unwrap();
+        assert_eq!(status, "idle");
+        assert!(last.finished_at.is_some());
+        assert_eq!(last.segments[0]["status"], "unknown");
+        assert_eq!(last.segments[1]["status"], "done");
+        assert!(last.segments[0].get("result").is_none());
+    }
+
+    #[test]
     fn dispose_activity_emits_disposed_snapshot_with_empty_payloads() {
         let dir = tempdir().unwrap();
         let sup = Arc::new(SessionSupervisor::new(dir.path(), None));
@@ -7039,6 +7179,9 @@ mod tests {
             cap_cb.lock().unwrap().push((act, st));
         })));
         runner.init_activity(ProjectAgentActivity {
+            runtime_context_usage: None,
+            reported_usage: None,
+            usage: None,
             workspace_id: "ws-d".into(),
             conversation_id: "conv-d".into(),
             turn_id: "turn-d".into(),
@@ -7075,6 +7218,9 @@ mod tests {
 
         let mk = |ws: &str, conv: &str, turn: &str, phase: &str, started_at: &str| {
             ProjectAgentActivity {
+                runtime_context_usage: None,
+                reported_usage: None,
+                usage: None,
                 workspace_id: ws.into(),
                 conversation_id: conv.into(),
                 turn_id: turn.into(),
@@ -8368,3 +8514,5 @@ mod circuit_whitelist_tests {
         );
     }
 }
+
+mod reply_usage;

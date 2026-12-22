@@ -109,7 +109,7 @@ def text_reply(text):
     notify("item/agentMessage/delta", {**identity, "itemId": "reply", "delta": text[5:]})
     notify("item/completed", {**identity, "item": {"id": "reply", "type": "agentMessage", "text": text}})
     counts = {"inputTokens": 13, "cachedInputTokens": 5, "outputTokens": 4}
-    notify("thread/tokenUsage/updated", {**identity, "tokenUsage": {"last": counts, "total": counts}})
+    notify("thread/tokenUsage/updated", {**identity, "tokenUsage": {"modelContextWindow": 258400, "last": counts, "total": counts}})
     finish("completed")
 
 thread = None
@@ -155,6 +155,28 @@ for line in sys.stdin:
             bridge, end, _ = prompt.partition("[/Previous conversation context]")
             Path("fixture-422-bridge").write_text(bridge + end)
         reply(request, {"turn": {"id": turn}})
+        if prompt.startswith("interrupt-test-"):
+            import time
+            with Path("starts").open("a") as log:
+                print(turn, file=log)
+            secret = "/private/sk-CANARY"
+            print(secret, file=sys.stderr)
+            if prompt.endswith("exit"):
+                os._exit(17)
+            if prompt.endswith("disconnect"):
+                os.close(1)
+                time.sleep(5)
+            elif prompt.endswith("limit"):
+                print("x" * 140000, flush=True)
+            elif prompt.endswith("invalid"):
+                print("{bad", flush=True)
+            else:
+                retry = prompt.endswith("slow")
+                notify("error", {**identity, "willRetry": retry, "error": {"message": secret}})
+                if retry:
+                    time.sleep(36)
+                    text_reply("Long observation completed")
+            continue
         if worker and "wait for stop" in prompt:
             notify("item/agentMessage/delta", {**identity, "itemId": "reply", "delta": "STARTED"})
         elif worker and "disconnect the worker" in prompt:

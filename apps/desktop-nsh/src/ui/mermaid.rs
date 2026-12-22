@@ -32,7 +32,7 @@ use crate::{
             CanvasCardMode, CanvasSandboxError, MAX_CANVAS_HTML_BYTES, format_kb,
             generate_csp_nonce, parse_canvas_message, validate_offline_html_budget,
         },
-        controls::{icon_button, raised_section_card, segmented_control},
+        controls::{raised_section_card, segmented_control},
         i18n::UiStrings,
         icons::{CraftedObjectKind, PeerIconName, crafted_object_icon, peer_icon},
         theme::{FONT_SIZE_META, FONT_SIZE_MICRO, FONT_STACK_MONO, FrostTheme},
@@ -888,16 +888,11 @@ pub fn inline_mermaid_card(
                                 ],
                             ))
                         })
-                        .child(icon_button(
+                        .child(super::conversation::actions::copy_button(
                             theme,
-                            PeerIconName::Copy,
-                            13.0,
-                            26.0,
+                            strings,
+                            copy_text,
                             strings.code_copy_label,
-                            || false,
-                            move || {
-                                drop(set_clipboard_text(copy_text.clone()));
-                            },
                         )),
                 )
         }))

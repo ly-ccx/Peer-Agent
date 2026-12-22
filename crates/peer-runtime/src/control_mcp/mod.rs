@@ -502,6 +502,20 @@ mod visibility_tests {
             RuntimePermissionLevel::FullAccess,
             &all_matter,
         );
+        for name in [
+            "project.worktree.ownerClearFenceAndRemove",
+            "owner_clear_fence_and_remove",
+            "worktree_owner_clear_fence_and_remove",
+        ] {
+            assert!(ControlTool::from_wire_name(name).is_none());
+            assert!(!worker.list().to_string().contains(name));
+        }
+        assert!(
+            !worker
+                .list()
+                .to_string()
+                .contains("ownerConfirmedNoLiveProcess")
+        );
         let visible: BTreeSet<_> = worker.visible_tools().collect();
         for tool in [
             ControlTool::BusListBots,

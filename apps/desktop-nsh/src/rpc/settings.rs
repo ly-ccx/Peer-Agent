@@ -310,6 +310,7 @@ pub struct RuntimeDirectoryEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeDirectoryState {
     pub manifests: Vec<(String, String, bool)>,
+    pub guides: std::collections::BTreeMap<String, InstallGuide>,
     pub configured: Vec<Value>,
     pub load_failed: bool,
     pub entries: Vec<RuntimeDirectoryEntry>,
@@ -318,6 +319,15 @@ pub struct RuntimeDirectoryState {
     pub active_pool_processes: usize,
     pub idle_pool_processes: usize,
     pub last_install_status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InstallGuide {
+    pub login_hint: Option<String>,
+    pub executable: Option<String>,
+    pub command: Option<String>,
+    pub website: Option<String>,
+    pub hint: Option<String>,
 }
 
 /// Single configured model entry nested inside one grouped [`LlmProviderRecord`] channel.
@@ -1127,7 +1137,11 @@ pub fn apply_channel_budget_response(target: &mut LlmProviderRecord, raw: &Value
             target.billing_portal_url = Some(url.to_owned());
         }
     }
-    if let Some(snapshot) = raw.get("snapshot").filter(|v| v.is_object()) {
+    if let Some(snapshot) = raw
+        .get("localBudget")
+        .or_else(|| raw.get("snapshot"))
+        .filter(|v| v.is_object())
+    {
         if let Some(spend) = snapshot
             .get("estimatedSpendUsd")
             .or_else(|| snapshot.get("spendUsd"))
@@ -1205,15 +1219,10 @@ pub fn apply_settings_json(
                 .get("defaultWorktreeBase")
                 .or_else(|| git.get("defaultBaseBranch"))
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
             {
                 target.default_worktree_base = base.to_owned();
             }
-            if let Some(prefix) = git
-                .get("branchPrefix")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
+            if let Some(prefix) = git.get("branchPrefix").and_then(Value::as_str) {
                 target.git_branch_prefix = prefix.to_owned();
             }
         }
@@ -1293,11 +1302,34 @@ pub fn decode_runtime_directory(
                     if id != "peer"
                         && let Some(label) = m["displayName"].as_str()
                     {
-                        state.manifests.push((
+                        let spec = &m["managedInstall"];
+                        let clean = |v: &Value| {
+                            v.as_str()
+                                .filter(|v| {
+                                    !v.is_empty() && v.len() < 512 && !v.contains(char::is_control)
+                                })
+                                .map(str::to_owned)
+                        };
+                        state.guides.insert(
                             id.into(),
-                            label.into(),
-                            m["managedInstall"].is_object(),
-                        ));
+                            InstallGuide {
+                                login_hint: clean(&m["discovery"]["loginHint"]),
+                                executable: clean(&m["discovery"]["binaryNames"][0]),
+                                command: clean(&spec["manualCommand"]),
+                                website: clean(&spec["website"]).filter(|v| {
+                                    reqwest::Url::parse(v).is_ok_and(|url| {
+                                        url.scheme() == "https"
+                                            && url.has_host()
+                                            && url.username().is_empty()
+                                            && url.password().is_none()
+                                    })
+                                }),
+                                hint: clean(&m["discovery"]["installHint"]),
+                            },
+                        );
+                        state
+                            .manifests
+                            .push((id.into(), label.into(), spec["supported"] == true));
                     }
                     manifest_map.insert(id.to_owned(), m);
                 }
@@ -1305,24 +1337,15 @@ pub fn decode_runtime_directory(
         }
     }
 
-    let mut probe_map: std::collections::HashMap<String, &Value> = std::collections::HashMap::new();
-    if let Some(pr_root) = probes_val {
-        let arr = pr_root
-            .as_array()
-            .or_else(|| pr_root.get("probes").and_then(Value::as_array));
-        if let Some(items) = arr {
-            for p in items {
-                if let Some(id) = p
-                    .get("instanceId")
-                    .or_else(|| p.get("kind"))
-                    .and_then(Value::as_str)
-                {
-                    probe_map.insert(id.to_owned(), p);
-                }
-            }
-        }
-    }
-
+    let probes = probes_val
+        .filter(|v| super::runtime::probe_current(instances_val, v))
+        .map(|v| {
+            v.as_array()
+                .or_else(|| v["probes"].as_array())
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(v))
+        })
+        .unwrap_or_default();
     if let Some(inst_root) = instances_val {
         state.revision = inst_root
             .get("revision")
@@ -1363,10 +1386,25 @@ pub fn decode_runtime_directory(
             let manifest = acp_product_id
                 .as_deref()
                 .and_then(|mid| manifest_map.get(mid).copied());
-            let probe = probe_map
-                .get(&instance_id)
-                .or_else(|| probe_map.get(kind))
-                .copied();
+            let probe = probes.iter().find(|p| {
+                super::runtime::probe_matches(p, &instance_id, kind, acp_product_id.as_deref())
+                    && (p["instanceId"].is_string()
+                        || ["instances", "discoveredInstances"]
+                            .iter()
+                            .filter_map(|key| inst_root[key].as_array())
+                            .flatten()
+                            .filter(|e| {
+                                super::runtime::probe_matches(
+                                    p,
+                                    e["instanceId"].as_str().unwrap_or_default(),
+                                    super::runtime::instance_kind(e, manifests_val)
+                                        .unwrap_or_default(),
+                                    e["manifestId"].as_str(),
+                                )
+                            })
+                            .count()
+                            == 1)
+            });
             let display_name = item
                 .get("displayName")
                 .or_else(|| item.get("name"))
@@ -1385,7 +1423,6 @@ pub fn decode_runtime_directory(
             let admitted = probe
                 .and_then(|p| p.get("admitted").and_then(Value::as_bool))
                 .or_else(|| item.get("admitted").and_then(Value::as_bool))
-                .or_else(|| item.get("enabled").and_then(Value::as_bool))
                 .unwrap_or(kind.eq_ignore_ascii_case("peer"));
             let is_builtin = kind.eq_ignore_ascii_case("peer")
                 || item
@@ -1396,17 +1433,50 @@ pub fn decode_runtime_directory(
             let is_default = (!state.default_instance_id.is_empty()
                 && state.default_instance_id == instance_id)
                 || (state.default_instance_id.is_empty() && is_builtin);
-            let diagnostic = probe
-                .and_then(|p| p.get("diagnostic").and_then(Value::as_str))
-                .map(str::to_owned);
+            // Core exposes symbolic diagnostics, never raw process output. Only
+            // project bounded identifiers, including the exact failure stage.
+            let diagnostic = probe.and_then(|p| {
+                let mut parts = Vec::new();
+                for v in [
+                    &p["stage"],
+                    &p["diagnosticCode"],
+                    &p["diagnostic"],
+                    &p["admissionCode"],
+                ]
+                .into_iter()
+                .chain(
+                    p["admissionBlockers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|b| &b["code"]),
+                ) {
+                    if let Some(code) = v.as_str().filter(|v| {
+                        !v.is_empty()
+                            && v.len() <= 96
+                            && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    }) && !parts.contains(&code)
+                    {
+                        parts.push(code)
+                    }
+                }
+                (!parts.is_empty()).then(|| parts.join(" · "))
+            });
             let models: Vec<String> = probe
-                .and_then(|p| p.get("routingModels").and_then(Value::as_array))
+                .and_then(|p| {
+                    p["routingModels"]
+                        .as_array()
+                        .filter(|a| !a.is_empty())
+                        .or_else(|| p["capabilities"]["models"].as_array())
+                })
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|m| {
                             m.get("label")
                                 .or_else(|| m.get("displayName"))
                                 .or_else(|| m.get("id"))
+                                .or_else(|| m.get("modelId"))
+                                .or(Some(m))
                                 .and_then(Value::as_str)
                                 .filter(|s| !crate::rpc::runtime::looks_like_uuid(s))
                                 .map(str::to_owned)
@@ -1480,9 +1550,10 @@ pub fn decode_runtime_directory(
                     .and_then(Value::as_u64)
                     .unwrap_or(15) as u32,
                 managed_install_supported: manifest
-                    .and_then(|m| m.get("installSpec").or_else(|| m.get("managedInstall")))
-                    .is_some(),
-                cli_missing: !admitted && !is_builtin,
+                    .is_some_and(|m| m["managedInstall"]["supported"] == true),
+                cli_missing: !admitted
+                    && !is_builtin
+                    && probe.is_some_and(|p| p["admissionCode"] == "runtime_not_installed"),
                 diagnostic,
                 models,
                 efforts: crate::rpc::runtime::normalize_and_dedup_efforts(&raw_efforts),
@@ -1552,6 +1623,10 @@ pub fn decode_model_routing(raw: &Value, existing: &ModelRoutingState) -> ModelR
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             return Some(RuntimeBinding {
+                fast_mode: obj
+                    .get("fastMode")
+                    .or_else(|| v.get("fastMode"))
+                    .and_then(Value::as_bool),
                 kind,
                 instance_id,
                 model,
@@ -1566,6 +1641,7 @@ pub fn decode_model_routing(raw: &Value, existing: &ModelRoutingState) -> ModelR
             .filter(|s| !s.trim().is_empty())
         {
             return Some(RuntimeBinding {
+                fast_mode: None,
                 kind: "peer".to_owned(),
                 instance_id: None,
                 model: Some(primary_id.to_owned()),
@@ -1589,6 +1665,7 @@ pub fn decode_model_routing(raw: &Value, existing: &ModelRoutingState) -> ModelR
             .filter(|s| !s.trim().is_empty())
         {
             out.fallback = Some(RuntimeBinding {
+                fast_mode: None,
                 kind: "peer".to_owned(),
                 instance_id: None,
                 model: Some(fb.to_owned()),

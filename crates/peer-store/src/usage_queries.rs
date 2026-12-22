@@ -21,6 +21,28 @@ const UNBOUND_PROVIDER_KEY: &str = "unbound";
 const UNBOUND_PROVIDER_LABEL: &str = "未绑定 Provider";
 const UNBOUND_MODEL_LABEL: &str = "未绑定模型";
 
+pub(crate) fn unsplit_tokens(row: &Value) -> u64 {
+    if row["runtimeKind"] == "acp"
+        && row["source"] == "runtime_protocol"
+        && row["tokenCoverage"] == "total_only"
+        && row["totalTokens"] == 0
+        && [
+            "inputTokens",
+            "outputTokens",
+            "cacheReadTokens",
+            "cacheWriteTokens",
+        ]
+        .iter()
+        .all(|k| row[*k] == 0)
+    {
+        return row["reportedTotalTokens"]
+            .as_u64()
+            .filter(|n| *n <= 9_007_199_254_740_991)
+            .unwrap_or_default();
+    }
+    0
+}
+
 fn finite_f64(value: &Value) -> f64 {
     value.as_f64().filter(|n| n.is_finite()).unwrap_or(0.0)
 }
@@ -392,7 +414,11 @@ impl FullTokenBucket {
         let total_tokens = if explicit_total != 0.0 {
             explicit_total
         } else {
-            input_tokens + output_tokens + cache_read_tokens + cache_write_tokens
+            input_tokens
+                + output_tokens
+                + cache_read_tokens
+                + cache_write_tokens
+                + unsplit_tokens(row) as f64
         };
         Self {
             input_tokens,
@@ -517,16 +543,94 @@ fn sort_group_rows(mut rows: Vec<GroupRow>) -> Vec<Value> {
 }
 
 pub fn collect_usage_stats(data_home: &Path, generated_at: Option<&str>) -> Value {
+    stats_for_runtime(data_home, generated_at, None)
+}
+
+/// Protocol kind and product are separate axes. Never assign anonymous ACP
+/// history to an arbitrary currently installed engine.
+pub fn canonical_runtime(id: &str) -> &str {
+    match id {
+        "antigravity_acp" | "google_antigravity" | "antigravity" => "antigravity",
+        "cursor_agent" | "cursor-agent" | "cursor" => "cursor",
+        "open_code" | "opencode_acp" => "opencode",
+        "claude-code" | "claude" => "claude_code",
+        "codex_cli" => "codex",
+        id => id,
+    }
+}
+/// Normalize only the validation copy of a historical v2 receipt. Keep
+/// the original bytes for deduplication, channel selection and replay.
+pub(crate) fn legacy_acp_receipt(v: &Value) -> Option<Value> {
+    if v["schemaVersion"] != 2
+        || v["source"] != "runtime_protocol"
+        || !matches!(
+            canonical_runtime(v["runtimeKind"].as_str()?),
+            "antigravity" | "cursor" | "opencode" | "pi"
+        )
+    {
+        return None;
+    }
+    let mut legacy = v.clone();
+    legacy["runtimeKind"] = Value::from("acp");
+    Some(legacy)
+}
+
+pub(crate) fn runtime_channel(v: &Value) -> Option<&str> {
+    let kind = v["runtimeKind"].as_str()?;
+    if kind != "acp" {
+        return Some(canonical_runtime(kind));
+    }
+    for key in [
+        "runtimeChannel",
+        "manifestId",
+        "acpProductId",
+        "channelId",
+        "runtimeInstanceId",
+        "modelProviderId",
+        "providerName",
+    ] {
+        if let Some(raw) = v[key].as_str() {
+            let id = canonical_runtime(raw.strip_prefix("local:").unwrap_or(raw));
+            if (matches!(
+                key,
+                "runtimeChannel" | "manifestId" | "acpProductId" | "channelId"
+            ) && !matches!(id, "peer" | "codex" | "claude_code"))
+                || matches!(
+                    id,
+                    "antigravity" | "cursor" | "opencode" | "pi" | "gemini_cli"
+                )
+            {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+fn runtime_match(v: &Value, filter: Option<&str>) -> bool {
+    filter.is_none_or(|id| {
+        let kind = canonical_runtime(v["runtimeKind"].as_str().unwrap_or("peer"));
+        let id = canonical_runtime(id);
+        id == kind
+            || runtime_channel(v) == Some(id)
+            || (id == "acp" && matches!(kind, "antigravity" | "cursor" | "opencode" | "pi"))
+    })
+}
+pub fn stats_for_runtime(
+    data_home: &Path,
+    generated_at: Option<&str>,
+    runtime: Option<&str>,
+) -> Value {
     let providers = load_flattened_providers(data_home);
     let provider_index = ProviderIndex::from_providers(&providers);
-    let requests = read_usage_request_tail(data_home, MAX_READ_LIMIT);
+    let mut requests = read_usage_request_tail(data_home, MAX_READ_LIMIT);
+    requests.retain(|r| runtime_match(r, runtime));
     let generated_at = generated_at.map(str::to_owned).unwrap_or_else(|| {
         OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .unwrap_or_default()
     });
 
-    if !requests.is_empty() {
+    if runtime.is_some() || !requests.is_empty() {
         let mut totals = FullTokenBucket::default();
         let mut by_provider: HashMap<String, GroupRow> = HashMap::new();
         let mut by_model: HashMap<String, GroupRow> = HashMap::new();
@@ -537,7 +641,8 @@ pub fn collect_usage_stats(data_home: &Path, generated_at: Option<&str>) -> Valu
 
         for row in &requests {
             let bucket = FullTokenBucket::from_row(row);
-            if bucket.is_zero_io() {
+            if bucket.is_zero_io() && row["providerRequestCount"].as_u64().unwrap_or_default() == 0
+            {
                 continue;
             }
             request_count += 1;
@@ -943,7 +1048,17 @@ pub fn collect_usage_daily(
     now: Option<&str>,
     local_offset_minutes: i32,
 ) -> Value {
-    let rows = read_usage_request_tail(data_home, MAX_READ_LIMIT);
+    daily_for_runtime(data_home, range, now, local_offset_minutes, None)
+}
+pub fn daily_for_runtime(
+    data_home: &Path,
+    range: Option<&str>,
+    now: Option<&str>,
+    local_offset_minutes: i32,
+    runtime: Option<&str>,
+) -> Value {
+    let mut rows = read_usage_request_tail(data_home, MAX_READ_LIMIT);
+    rows.retain(|r| runtime_match(r, runtime));
     let resolved_range = match range {
         Some("7d" | "1m" | "3m" | "6m" | "1y") => range.unwrap(),
         _ => "1m",
@@ -993,7 +1108,7 @@ pub fn collect_usage_daily(
         let out = finite_f64(&row["outputTokens"]);
         let cr = finite_f64(&row["cacheReadTokens"]);
         let cw = finite_f64(&row["cacheWriteTokens"]);
-        let tot = inp + out + cr + cw;
+        let tot = inp + out + cr + cw + unsplit_tokens(row) as f64;
         let weight = finite_f64(&row["providerRequestCount"]).floor().max(1.0) as u64;
 
         bucket.input += inp;
@@ -1138,7 +1253,7 @@ pub fn collect_usage_day(
             let out = finite_f64(&row["outputTokens"]);
             let cr = finite_f64(&row["cacheReadTokens"]);
             let cw = finite_f64(&row["cacheWriteTokens"]);
-            let tot = inp + out + cr + cw;
+            let tot = inp + out + cr + cw + unsplit_tokens(row) as f64;
             let weight = finite_f64(&row["providerRequestCount"]).floor().max(1.0) as u64;
             let cost = optional_f64(&row["estimatedCostUsd"]);
 

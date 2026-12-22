@@ -404,6 +404,7 @@ impl CodexLease {
             access,
             binding.model,
             binding.effort,
+            binding.fast_mode.unwrap_or_default(),
             super::launch_resources::managed_launch_id()
         ]);
         let fingerprint =

@@ -92,6 +92,14 @@ impl FrostTheme {
         }
     }
 
+    pub fn selected_on_card(self) -> Hsla {
+        let pal = self.palette();
+        if self.is_dark() {
+            pal.row_active_bg
+        } else {
+            pal.control_fill
+        }
+    }
     pub fn material_tint(self) -> Hsla {
         c(if self.is_dark() {
             0x18181C
@@ -112,17 +120,36 @@ impl FrostTheme {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StatusTone {
     #[default]
-    Neutral,
-    Active,
-    Good,
-    Warn,
-    Danger,
+    Idle,
+    Running,
+    Success,
+    Warning,
+    Error,
+}
+
+impl StatusTone {
+    pub fn from_status(status: &str) -> Self {
+        match status.trim().to_ascii_lowercase().as_str() {
+            "running" | "working" | "active" | "in_progress" | "starting" | "verifying"
+            | "thinking" | "streaming" | "responding" | "stopping" | "settling" | "checking"
+            | "preparing" => StatusTone::Running,
+            "done" | "ok" | "success" | "succeeded" | "completed" | "verified" | "passed"
+            | "ready" | "connected" | "granted" => StatusTone::Success,
+            "failed" | "error" | "blocked" | "denied" | "unavailable" => StatusTone::Error,
+            "warn" | "warning" | "needs_you" | "needs_user" | "waiting" | "waiting_input"
+            | "waiting_user" | "waiting_approval" | "pending_approval" | "effect_unknown" => {
+                StatusTone::Warning
+            }
+            _ => StatusTone::Idle,
+        }
+    }
 }
 
 /// Exact RGB/RGBA semantic tokens for Frost v2 surfaces, text, controls, and
 /// neutral focus rings (zero blue focus rings, zero blue CTA fills).
 #[derive(Debug, Clone, Copy)]
 pub struct FrostPalette {
+    dark: bool,
     pub chrome_ink: Hsla,
     // ── Chrome layer ──
     pub chrome_canvas: Hsla,
@@ -216,23 +243,46 @@ pub struct FrostPalette {
 }
 
 impl FrostPalette {
+    /// Five-state indicators only. Never use these for focus, CTA or sliders.
+    pub fn dot_color(self, tone: StatusTone) -> Hsla {
+        c(match (self.dark, tone) {
+            (false, StatusTone::Success) => 0x05805A,
+            (true, StatusTone::Success) => 0x34D399,
+            (false, StatusTone::Running) => 0x2563EB,
+            (true, StatusTone::Running) => 0x60A5FA,
+            (false, StatusTone::Error) => 0xDC2626,
+            (true, StatusTone::Error) => 0xF87171,
+            (false, StatusTone::Warning) => 0xB95805,
+            (true, StatusTone::Warning) => 0xFBBF24,
+            (false, StatusTone::Idle) => 0x727782,
+            (true, StatusTone::Idle) => 0x9298A2,
+        })
+    }
+    /// Small status text over recessed paper needs more contrast than a dot.
+    pub(crate) fn recessed_status_ink(self, tone: StatusTone) -> Hsla {
+        match (self.dark, tone) {
+            (false, StatusTone::Success) => c(0x296556),
+            (false, StatusTone::Warning) => c(0x914A04),
+            _ => self.status_color(tone),
+        }
+    }
     pub fn status_color(self, tone: StatusTone) -> Hsla {
         match tone {
-            StatusTone::Neutral => self.graphite_fade,
-            StatusTone::Active => self.state_info,
-            StatusTone::Good => self.state_success,
-            StatusTone::Warn => self.state_warn,
-            StatusTone::Danger => self.state_danger,
+            StatusTone::Idle => self.graphite_fade,
+            StatusTone::Running => self.state_info,
+            StatusTone::Success => self.state_success,
+            StatusTone::Warning => self.state_warn,
+            StatusTone::Error => self.state_danger,
         }
     }
 
     pub fn status_soft_bg(self, tone: StatusTone) -> Hsla {
         match tone {
-            StatusTone::Neutral => self.badge_neutral_bg,
-            StatusTone::Active => self.state_info_soft,
-            StatusTone::Good => self.state_success_soft,
-            StatusTone::Warn => self.state_warn_soft,
-            StatusTone::Danger => self.state_danger_soft,
+            StatusTone::Idle => self.badge_neutral_bg,
+            StatusTone::Running => self.state_info_soft,
+            StatusTone::Success => self.state_success_soft,
+            StatusTone::Warning => self.state_warn_soft,
+            StatusTone::Error => self.state_danger_soft,
         }
     }
 }
@@ -292,12 +342,12 @@ impl FrostTheme {
             Self::Obsidian => "#323238",
         };
         let stroke = match (self, tone) {
-            (Self::Paper, StatusTone::Good) => "#3E7A6B",
-            (Self::Obsidian, StatusTone::Good) => "#6BC28F",
-            (Self::Paper, StatusTone::Warn) => "#B4690E",
-            (Self::Obsidian, StatusTone::Warn) => "#D99B4E",
-            (Self::Paper, StatusTone::Danger) => "#7A3E50",
-            (Self::Obsidian, StatusTone::Danger) => "#D493A7",
+            (Self::Paper, StatusTone::Success) => "#3E7A6B",
+            (Self::Obsidian, StatusTone::Success) => "#6BC28F",
+            (Self::Paper, StatusTone::Warning) => "#B4690E",
+            (Self::Obsidian, StatusTone::Warning) => "#D99B4E",
+            (Self::Paper, StatusTone::Error) => "#7A3E50",
+            (Self::Obsidian, StatusTone::Error) => "#D493A7",
             (Self::Paper, _) => "#1A1B1E",
             (Self::Obsidian, _) => "#E6E8EC",
         };
@@ -331,6 +381,7 @@ pub const OBSIDIAN_DIFF_DEL_BG_HEX: u32 = 0x2B1D21;
 pub const OBSIDIAN_DIFF_DEL_FG_HEX: u32 = 0xE6B0BE;
 
 pub const CURVE: nsh_core::element::BorderCurve = nsh_core::element::BorderCurve::Continuous;
+
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
@@ -342,6 +393,7 @@ fn ca(hex: u32) -> Hsla {
 impl FrostPalette {
     pub fn paper() -> Self {
         Self {
+            dark: false,
             chrome_ink: c(0x303136),
             chrome_canvas: c(PAPER_CHROME_CANVAS_HEX),
             chrome_sunken: c(0xE4E4E8),
@@ -426,6 +478,7 @@ impl FrostPalette {
 
     pub fn obsidian() -> Self {
         Self {
+            dark: true,
             chrome_ink: c(0xE6E8EC),
             chrome_canvas: c(OBSIDIAN_CHROME_CANVAS_HEX),
             chrome_sunken: c(0x101012),
@@ -611,6 +664,26 @@ pub fn segment_active_shadow(theme: FrostTheme) -> [BoxShadow; 1] {
         spread: px(0.0),
         inset: false,
     }]
+}
+
+pub(crate) fn rim(theme: FrostTheme) -> [BoxShadow; 1] {
+    [BoxShadow {
+        color: c(0xffffff)
+            .opacity(if theme.is_dark() { 0.22 } else { 0.94 })
+            .into(),
+        offset_x: px(0.),
+        offset_y: px(1.),
+        blur: px(0.),
+        spread: px(0.),
+        inset: true,
+    }]
+}
+pub(crate) fn stage(theme: FrostTheme) -> Hsla {
+    if theme.is_dark() {
+        c(0x14161b)
+    } else {
+        c(0xf7f9fe)
+    }
 }
 
 #[cfg(test)]

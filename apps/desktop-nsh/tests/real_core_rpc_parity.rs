@@ -356,7 +356,7 @@ fn contains_any_uuid(text: &str) -> bool {
     false
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     let Some(binary_path) = locate_peer_native_binary() else {
         eprintln!(
@@ -395,7 +395,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     assert!(rpc.runtime_delete(0, "open-work").await.is_err());
     let stats = rpc.usage_stats().await.unwrap();
     fs::create_dir_all(data_home.join("usage")).unwrap();
-    fs::write(data_home.join("usage/requests.jsonl"),format!("{}\n",json!({"at":stats["generatedAt"],"model":"deepseek-chat","providerId":DEEPSEEK_UUID,"inputTokens":12345,"outputTokens":456,"estimatedCostUsd":1.25}))).unwrap();
+    fs::write(data_home.join("usage/requests.jsonl"),format!("{}\n",json!({"id":"legacy-ledger-event","conversationId":"legacy-conversation","at":stats["generatedAt"],"model":"deepseek-chat","modelProviderId":DEEPSEEK_UUID,"groupId":"grp-deepseek","inputTokens":12345,"outputTokens":456,"estimatedCostUsd":1.25}))).unwrap();
     // Seed real Bots, cat avatar parts, group chat, and channel budget via real Core RPCs!
     let _ = rpc.ensure_global_bot().await.expect("ensure global bot");
     let created_bot = rpc
@@ -449,6 +449,77 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         "channel budget save must return updated revision: {budget_save}"
     );
 
+    let usage = rpc.usage_snapshot().await.unwrap();
+    assert!(usage["l1"]["page"]["totals"].is_object() && usage["l2"].is_array());
+    assert_eq!(usage["l3"]["missingReason"], "refresh_not_requested");
+    assert_eq!(usage["l4"]["missingReason"], "channel_required");
+    let query = peer_desktop_nsh::rpc::usage::activity::ActivityQuery {
+        window: Some("30d"),
+        ..Default::default()
+    };
+    let activity = rpc.usage_activity(&query).await.expect("scoped activity");
+    assert_eq!(activity["activity"]["totals"]["totalTokens"], 12801);
+    assert_eq!(activity["activity"]["byModel"][0]["key"], "deepseek-chat");
+    assert_eq!(activity["activity"]["byChannel"][0]["key"], "grp-deepseek");
+    use peer_desktop_nsh::rpc::usage::activity::{ActivityQuery, project};
+    let base = project(&Default::default(), &activity, &query, "byModel");
+    assert_eq!((base.total_tokens, base.total_cost_usd_cents), (12801, 125));
+    for window in [
+        Some("5h"),
+        Some("daily"),
+        Some("weekly"),
+        Some("monthly"),
+        None,
+    ] {
+        let q = ActivityQuery {
+            window,
+            group: Some("grp-deepseek".into()),
+            ..Default::default()
+        };
+        let filtered = project(&base, &rpc.usage_activity(&q).await.unwrap(), &q, "byModel");
+        assert_eq!(filtered.total_tokens, 12801, "{window:?}");
+        assert_eq!(filtered.attribution[0].tokens, 12801);
+        assert!(!filtered.daily_points.is_empty());
+    }
+    for q in [
+        ActivityQuery {
+            engine: Some("codex".into()),
+            ..Default::default()
+        },
+        ActivityQuery {
+            group: Some("grp-glm-cn".into()),
+            ..Default::default()
+        },
+        ActivityQuery {
+            bot: Some("other-bot".into()),
+            ..Default::default()
+        },
+    ] {
+        let filtered = project(&base, &rpc.usage_activity(&q).await.unwrap(), &q, "byModel");
+        assert_eq!(
+            (
+                filtered.total_tokens,
+                filtered.total_calls,
+                filtered.total_cost_usd_cents,
+                filtered.cache_hit_rate_pct
+            ),
+            (0, 0, 0, 0),
+            "{q:?}"
+        );
+        assert!(filtered.attribution.is_empty());
+    }
+    let budget = rpc.usage_channel_budget("grp-glm-cn").await.unwrap();
+    assert_eq!(budget["localBudget"]["effectiveLimitUsd"], "42");
+    if let Some(path) = std::env::var_os("NSH_USAGE_FIXTURE") {
+        let dir = PathBuf::from(path);
+        fs::create_dir_all(&dir).unwrap();
+        fs::copy(
+            data_home.join("llm-providers.json"),
+            dir.join("llm-providers.json"),
+        )
+        .unwrap();
+        fs::write(dir.join("usage.json"),json!({"snap":usage,"activity":activity,"budget":budget,"stats":rpc.usage_stats().await.unwrap(),"daily":rpc.usage_daily("1m").await.unwrap()}).to_string()).unwrap();
+    }
     // Create a second managed bot so multi-Bot roster & avatar restoration are verified.
     let created_bot2 = rpc
         .create_managed_bot("前端视觉猫")
@@ -476,6 +547,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
             workspace_id: ws_id.clone(),
             conversation_id: None,
             runtime_binding: RuntimeBinding {
+                fast_mode: Some(true),
                 kind: "peer".to_owned(),
                 instance_id: Some("local:peer".to_owned()), // must be sanitized away!
                 model: Some("grp-openai::gpt-5.4".to_owned()),
@@ -491,12 +563,20 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         Some(true),
         "sanitized canonical Peer RuntimeBinding must pass real peer-core validation: {set_rt_res}"
     );
+    assert_eq!(
+        decode_read_conversation(&set_rt_res)
+            .active_runtime
+            .unwrap()
+            .fast_mode,
+        Some(true)
+    );
     // Also verify disambiguation when two channels (`grp-glm-cn` & `grp-opencode-go`) share `glm-5`:
     let set_glm_res = rpc
         .set_conversation_runtime(&SetConversationRuntimeRequest {
             workspace_id: ws_id.clone(),
             conversation_id: None,
             runtime_binding: RuntimeBinding {
+                fast_mode: Some(true),
                 kind: "peer".to_owned(),
                 instance_id: None,
                 model: Some("grp-opencode-go::glm-5".to_owned()),
@@ -512,12 +592,20 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         Some(true),
         "disambiguated grp-opencode-go::glm-5 must pass real peer-core validation: {set_glm_res}"
     );
+    assert_eq!(
+        decode_read_conversation(&set_glm_res)
+            .active_runtime
+            .unwrap()
+            .fast_mode,
+        Some(false)
+    );
     // Switch back to grp-openai::gpt-5.4 (high effort) for UI assertion below.
     let _ = rpc
         .set_conversation_runtime(&SetConversationRuntimeRequest {
             workspace_id: ws_id.clone(),
             conversation_id: None,
             runtime_binding: RuntimeBinding {
+                fast_mode: Some(true),
                 kind: "peer".to_owned(),
                 instance_id: None,
                 model: Some("grp-openai::gpt-5.4".to_owned()),
@@ -619,6 +707,10 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         })
         .await
         .expect("readConversation on real core");
+    assert_eq!(
+        read_conv.active_runtime.as_ref().unwrap().fast_mode,
+        Some(true)
+    );
     assert!(read_conv.ok, "readConversation must succeed");
     assert_eq!(
         read_conv.active_runtime.as_ref().map(|r| r.kind.as_str()),
@@ -697,6 +789,12 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
             .iter()
             .any(|e| e.instance_id == "open-work" && e.kind == "acp")
     );
+    assert!(snap.usage_state.channels.iter().any(|c| {
+        c.id == "grp-glm-cn"
+            && c.windows
+                .iter()
+                .any(|w| w.label.contains("$42") && w.remaining_pct == Some(100))
+    }));
     assert_eq!(snap.usage_state.total_tokens, 12801);
     assert_eq!(snap.usage_state.total_cost_usd_cents, 125);
     assert!(!snap.security_state.sandbox_hooks.is_empty());
@@ -894,6 +992,24 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         *slot.lock().expect("lock") = Some(providers_snap);
 
         #[component]
+        fn RealQuotaRoot() -> impl IntoElement {
+            peer_shell(ShellProps {
+                initial_snapshot: SNAP_SLOT.get().unwrap().lock().unwrap().clone(),
+                initial_usage_modal_open: true,
+                subscribe_bridge: false,
+                ..Default::default()
+            })
+        }
+        let mut quota = nsh_testing::Headless::start(desktop_config(nsh_testing::windowed_root::<
+            RealQuotaRoot,
+        >()))
+        .unwrap();
+        quota.first_render().unwrap();
+        quota.wait_for("GLM Coding Plan (国区)").unwrap();
+        quota.wait_for("月度预算   $0 / $42").unwrap();
+        quota.wait_for("$1.25").unwrap();
+        drop(quota);
+        #[component]
         fn RealProvidersRoot() -> impl IntoElement {
             let s = SNAP_SLOT
                 .get()
@@ -1012,6 +1128,17 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     .join()
     .expect("Headless Composer parity thread panicked");
 
+    let canonical = bridge
+        .snapshot()
+        .runtime_catalog
+        .engine_for_binding(None)
+        .unwrap()
+        .models
+        .iter()
+        .find(|m| m.entry_id.as_deref() == Some(DEEPSEEK_UUID))
+        .unwrap()
+        .id
+        .clone();
     peer_desktop_nsh::state_wave4::handle_wave4_worker_command(
         &rpc,
         &bridge,
@@ -1019,7 +1146,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
             slot_id: "session_worker".into(),
             binding: RuntimeBinding {
                 kind: "peer".into(),
-                model: Some(DEEPSEEK_UUID.into()),
+                model: Some(canonical),
                 ..Default::default()
             },
         },
@@ -1031,6 +1158,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         3
     );
     let mut saved = bridge.snapshot().settings_state;
+    saved.diff_style = peer_desktop_nsh::rpc::AppearanceDiffStyle::Split;
     saved.glass_opacity = 91;
     saved.body_font_size = 17;
     saved.code_font_size = 12;
@@ -1103,11 +1231,20 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         .await
         .unwrap();
     }
+    let bot_fast=rpc.update_bot_profile(json!({"workspaceId":ws_id,"runtimeBinding":{"kind":"peer","model":"grp-openai::gpt-5.4","fastMode":true}})).await.unwrap();
+    assert_eq!(bot_fast["ok"], true, "{bot_fast}");
+    let route_fast=rpc.model_routing_update(json!({"roles":{"project_agent":{"mode":"fixed","target":{"runtimeId":"local:peer","modelId":OPENAI_1_UUID,"fastMode":true}}}})).await.unwrap();
+    assert_eq!(
+        route_fast.pointer("/routing/roles/project_agent/target/fastMode"),
+        Some(&json!(true)),
+        "{route_fast}"
+    );
     rpc.shutdown(true)
         .await
         .expect("graceful shutdown of real peer-native");
     let reopened = PeerRpcClient::connect(cfg).await.unwrap();
     let raw = reopened.get_settings_raw().await.unwrap();
+    assert_eq!(raw["appearance"]["diffStyle"], "split");
     assert_eq!(raw["appearance"]["density"], "compact");
     assert_eq!(raw["emergencyStopHotkey"], "CmdOrCtrl+Shift+K");
     assert_eq!(raw["usageCurrency"], "USD");
@@ -1130,7 +1267,22 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     assert_eq!(restored.glass_opacity, 91);
     assert_eq!((restored.body_font_size, restored.code_font_size), (17, 12));
     assert_eq!(restored.appearance_mode, SettingsAppearanceMode::Dark);
+    let restored_bots = reopened.bootstrap().await.unwrap();
+    let bot = restored_bots
+        .bots
+        .iter()
+        .find(|b| b.workspace_id == ws_id)
+        .unwrap();
+    assert_eq!(
+        bot.profile.runtime_binding.as_ref().unwrap().fast_mode,
+        Some(true)
+    );
     let routing = reopened.model_routing_get().await.unwrap();
+    assert_eq!(
+        routing.pointer("/routing/roles/project_agent/target/fastMode"),
+        Some(&json!(true)),
+        "{routing}"
+    );
     assert_eq!(
         routing
             .pointer("/routing/roles/session_worker/target/modelId")
@@ -1210,3 +1362,347 @@ async fn clean_settings_and_drawer_use_real_core_contracts() {
     assert!(!rpc.bot_memory(&ws).await.unwrap().project_memory_enabled);
     rpc.shutdown(true).await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn configured_external_probe_round_trips_both_projections() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(binary) = locate_peer_native_binary() else {
+        eprintln!("peer-native unavailable");
+        return;
+    };
+    let data = TempDir::new().unwrap();
+    let cli = data.path().join("codex-offline");
+    fs::write(
+        &cli,
+        include_bytes!("../../../crates/peer-core-rpc/tests/fixtures/codex-direct.py"),
+    )
+    .unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg = LocalCoreClientConfig::new(data.path())
+        .with_transport(TransportMode::Stdio)
+        .with_binary_path(binary)
+        .with_client_info("peer-desktop", env!("CARGO_PKG_VERSION"))
+        .with_heartbeat_interval(None)
+        .with_reverse_host(build_nsh_reverse_host_handler(|_| Ok(()), |_| {}));
+    let rpc = PeerRpcClient::connect(cfg).await.unwrap();
+    let id = "codex-offline";
+    let saved=rpc.runtime_upsert(0,json!({"instanceId":id,"manifestId":"codex","displayName":"Offline Codex","authMode":"byos","enabled":true,"binaryPath":cli})).await.unwrap();
+    let probes = rpc.runtime_instances_probe_all().await.unwrap();
+    let probe = probes["probes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["instanceId"] == id)
+        .unwrap();
+    eprintln!("revision={} fixture={probe}", probes["revision"]);
+    assert_eq!(probes["revision"], saved["revision"]);
+    assert_eq!(probe["routingModels"][0]["id"], "gpt-5.5");
+    let bridge = RuntimeBridge::updater_settings_bridge(rpc.clone());
+    for _ in 0..2 {
+        hydrate_wave4_domains_rpc(&rpc, &bridge).await;
+        let snap = bridge.snapshot();
+        let e = snap
+            .runtime_catalog
+            .engines
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap();
+        let d = snap
+            .runtime_directory
+            .entries
+            .iter()
+            .find(|e| e.instance_id == id)
+            .unwrap();
+        assert!(e.admitted && d.admitted);
+        assert_eq!(e.models[0].id, "gpt-5.5");
+        assert_eq!(e.models[0].supported_efforts, ["high"]);
+        assert_eq!(e.models[0].label, d.models[0]);
+        assert_eq!(d.version_label, "0.174.0");
+        assert!(d.efforts.contains(&"high".to_string()));
+    }
+    rpc.shutdown(true).await.unwrap();
+}
+
+#[tokio::test]
+async fn image_paste_and_local_file_arrive_in_real_core_and_read_back_verified_bytes() {
+    use peer_desktop_nsh::{
+        rpc::SubmitInputRequest,
+        ui::composer::attachments::{attachments_from_paste, paste_text},
+    };
+    let Some(binary) = locate_peer_native_binary() else {
+        eprintln!("peer-native unavailable");
+        return;
+    };
+    let root = TempDir::new().unwrap();
+    let tmp = TempDir::new().unwrap();
+    // Admission now requires a resolvable provider identity even when this
+    // test only reads the persisted attachments and never starts the host.
+    seed_realistic_v010_legacy_home(root.path());
+    let cfg = LocalCoreClientConfig::new(root.path())
+        .with_transport(TransportMode::Stdio)
+        .with_binary_path(binary)
+        .with_client_info("peer-desktop", env!("CARGO_PKG_VERSION"))
+        .with_heartbeat_interval(None)
+        .with_reverse_host(build_nsh_reverse_host_handler(|_| Ok(()), |_| {}));
+    let rpc = PeerRpcClient::connect(cfg).await.unwrap();
+    let ws = rpc.ensure_global_bot().await.unwrap().workspace_id;
+    let bytes = include_bytes!("../assets/dock/icon-macos-dock.png").to_vec();
+    let path = tmp.path().join("Application Support");
+    fs::create_dir(&path).unwrap();
+    let path = path.join("pasted image.png");
+    let second = include_bytes!("../assets/dock/icon-macos-dock-dark.png");
+    fs::write(&path, second).unwrap();
+    let mut event = nsh_core::PasteEvent::new("");
+    event
+        .files
+        .push(nsh_core::PastedFile::new("bitmap.png", "image/png", bytes));
+    let (mut items, large) = attachments_from_paste(&event, "bitmap");
+    assert!(!large);
+    let expected = items[0].data_url.clone().unwrap();
+    let file_event = nsh_core::PasteEvent::new(path.to_str().unwrap());
+    let (files, large) = attachments_from_paste(&file_event, "file");
+    assert!(!large);
+    assert_eq!(files.len(), 1);
+    assert!(paste_text(&file_event, &files).is_empty());
+    items.extend(files);
+    let reply = rpc
+        .submit_input(&SubmitInputRequest {
+            workspace_id: ws.clone(),
+            input_id: "image-roundtrip-01".into(),
+            surface: "desktop".into(),
+            text: String::new(),
+            quote_refs: vec![],
+            attachments: items,
+            runtime_override: None,
+            answer_to: None,
+        })
+        .await
+        .unwrap();
+    assert!(reply.ok, "{reply:?}");
+    // In an unconfigured workspace the input is queued, not executed. Read
+    // the two independent persisted images through the verified Core RPC.
+    let blobs = root
+        .path()
+        .join("project-runtime")
+        .join(&ws)
+        .join("attachment-blobs");
+    let mut results = Vec::new();
+    for entry in fs::read_dir(blobs).unwrap() {
+        let file = entry.unwrap().path();
+        let digest = file.file_stem().unwrap().to_str().unwrap();
+        results.push(
+            rpc.read_input_image(&ws, digest, "image/png")
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(results.len(), 2);
+    assert!(results.contains(&expected));
+    assert!(results.contains(&format!(
+        "data:image/png;base64,{}",
+        peer_desktop_nsh::ui::bot_settings::encode_base64(second)
+    )));
+    rpc.shutdown(true).await.unwrap();
+}
+
+#[path = "real_core_rpc_parity/desktop_send.rs"]
+mod desktop_send;
+
+#[cfg(unix)]
+#[test]
+fn discovered_engine_round_trip() {
+    use peer_desktop_nsh::state::AppCommand;
+    use std::{
+        os::unix::fs::PermissionsExt,
+        process::Command,
+        time::{Duration, Instant},
+    };
+    let Some(binary) = locate_peer_native_binary() else {
+        return;
+    };
+    if std::env::var_os("NSH_ENGINE_HOME").is_none() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        seed_realistic_v010_legacy_home(home);
+        fs::write(
+            home.join("settings.json"),
+            r#"{"updateAutoCheck":false,"locale":"zh-CN"}"#,
+        )
+        .unwrap();
+        let bin = home.join("codex");
+        let fixture=include_str!("../../../crates/peer-core-rpc/tests/fixtures/codex-direct.py")
+            .replace(r#""model", "effort"]"#,r#""model", "effort","serviceTierForTurn"]"#)
+            .replace(r#"{"model": "gpt-5.5", "hidden": False"#,r#"{"model":"gpt-6.3-astra","hidden":False,"serviceTiers":[{"id":"fast"}],"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]},{"model": "gpt-5.5", "hidden": False"#);
+        fs::write(&bin, fixture).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        for stage in ["initial", "reopen", "peer"] {
+            assert!(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "discovered_engine_round_trip", "--nocapture"])
+                    .env_clear()
+                    .env("NSH_ENGINE_HOME", home)
+                    .env("STAGE", stage)
+                    .env("PEER_CORE_BINARY_PATH", &binary)
+                    .env(
+                        "PEER_CREDENTIAL_HELPER_PATH",
+                        binary.with_file_name("peer-credential-helper")
+                    )
+                    .env("HOME", home)
+                    .env("PEER_HOME", home)
+                    .env("PEER_AGENT_HOME", home)
+                    .env("PEER_DATA_HOME", home)
+                    .env(
+                        "PATH",
+                        format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", home.display())
+                    )
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        return;
+    }
+    let stage = std::env::var("STAGE").unwrap();
+    let home = PathBuf::from(std::env::var_os("NSH_ENGINE_HOME").unwrap());
+    if stage == "initial" {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let cfg=LocalCoreClientConfig::new(&home).with_binary_path(binary).with_transport(TransportMode::Stdio).with_client_info("peer-desktop",env!("CARGO_PKG_VERSION"));
+            let rpc=PeerRpcClient::connect(cfg).await.unwrap();
+            let raw=rpc.runtime_instances_list().await.unwrap();
+            assert!(raw["discoveredInstances"].as_array().unwrap().iter().any(|v|v["instanceId"]=="codex-default"));
+            rpc.runtime_upsert(0,json!({"instanceId":"configured","manifestId":"codex","displayName":"Configured","authMode":"byos","enabled":true,"binaryPath":home.join("codex")})).await.unwrap();
+            rpc.create_managed_bot("大皮").await.unwrap();
+            rpc.shutdown(true).await.unwrap();
+        });
+    }
+    let bridge = RuntimeBridge::global();
+    bridge.start_core_worker();
+    let wait = |pred: &dyn Fn(&RuntimeSnapshot) -> bool| {
+        let start = Instant::now();
+        loop {
+            let s = bridge.snapshot();
+            assert_eq!(s.last_error, None);
+            assert_eq!(s.command_error, None);
+            if pred(&s) {
+                return s;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(18),
+                "stage={stage}, engines={:?}, bindings={:?}",
+                s.runtime_catalog
+                    .engines
+                    .iter()
+                    .map(|e| &e.id)
+                    .collect::<Vec<_>>(),
+                s.conversations
+                    .values()
+                    .map(|c| &c.active_runtime)
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let s = wait(&|s| {
+        s.ready
+            && s.runtime_catalog
+                .engines
+                .iter()
+                .any(|e| e.id == "codex-default")
+            && s.runtime_catalog
+                .engines
+                .iter()
+                .any(|e| e.id == "configured" && e.models.iter().any(|m| m.id == "gpt-6.3-astra"))
+            && s.conversations.len() >= 2
+    });
+    eprintln!(
+        "engines: {:?}",
+        s.runtime_catalog
+            .engines
+            .iter()
+            .filter(|e| e.kind == "codex")
+            .collect::<Vec<_>>()
+    );
+    let bot = s.bots.iter().find(|b| !b.is_global()).unwrap();
+    let ws = &bot.workspace_id;
+    let peer = "grp-deepseek::deepseek-chat";
+    let switch = |id: &str, model: &str, effort: &str| {
+        let engine = s
+            .runtime_catalog
+            .engines
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap();
+        let binding = RuntimeBinding {
+            fast_mode: (model == "gpt-6.3-astra").then_some(true),
+            kind: engine.kind.clone(),
+            model: Some(model.into()),
+            effort: Some(effort.into()),
+            instance_id: engine.instance_id.clone(),
+            acp_product_id: engine.acp_product_id.clone(),
+        }
+        .sanitized_for_rpc();
+        eprintln!("switch {}", json!(binding));
+        bridge.send_worker_command(AppCommand::SwitchConversationRuntime {
+            workspace_id: ws.clone(),
+            conversation_id: Some(bot.logical_conversation_id.clone()),
+            binding: binding.clone(),
+        });
+        let snap = wait(&|s| s.conversations[ws].active_runtime.as_ref() == Some(&binding));
+        let actual = snap.conversations[ws].active_runtime.as_ref();
+        assert_eq!(
+            snap.runtime_catalog.engine_for_binding(actual).unwrap().id,
+            id
+        );
+        let summary = resolve_capsule_summary(
+            &snap.runtime_catalog,
+            actual,
+            UiStrings::for_locale(Locale::ZhCn),
+        );
+        assert_eq!(summary.0, engine.kind);
+        if engine.kind == "codex" {
+            assert_eq!(summary.2, model);
+        }
+    };
+    match stage.as_str() {
+        "initial" => {
+            switch("peer-builtin", peer, "high");
+            switch("codex-default", "gpt-6.3-astra", "low");
+            switch("codex-default", "gpt-6.3-astra", "high");
+            switch("codex-default", "gpt-5.5", "high");
+            switch("configured", "gpt-6.3-astra", "high");
+        }
+        "reopen" => {
+            assert_eq!(
+                s.conversations[ws]
+                    .active_runtime
+                    .as_ref()
+                    .unwrap()
+                    .fast_mode,
+                Some(true)
+            );
+            assert_eq!(
+                s.conversations[ws]
+                    .active_runtime
+                    .as_ref()
+                    .unwrap()
+                    .instance_id
+                    .as_deref(),
+                Some("configured")
+            );
+            switch("peer-builtin", peer, "high");
+        }
+        _ => assert_eq!(
+            s.conversations[ws]
+                .active_runtime
+                .as_ref()
+                .unwrap()
+                .model
+                .as_deref(),
+            Some(peer)
+        ),
+    }
+    bridge.shutdown_blocking(true, Duration::from_secs(5));
+}
+
+mod desktop_domains;

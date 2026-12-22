@@ -177,13 +177,22 @@ impl WorkerCheckout {
             ),
         };
         let checks = || -> Option<()> {
-            if f != frozen || cwd != root || item["type"] != "fileChange" {
+            if f != frozen || cwd != root {
                 return None;
             }
             if let Some((store, claim)) = store_claim {
                 store
                     .admit_worker_checkout(claim, root, &f.attempt_id, lease)
                     .ok()?;
+            }
+            if item["type"] == "commandExecution" {
+                super::codex_approval::command_cwd(root, item)?;
+                let command = item["command"].as_str()?;
+                return (!super::permissions::command_accesses_protected_resource(command))
+                    .then_some(());
+            }
+            if item["type"] != "fileChange" {
+                return None;
             }
             let changes = item["changes"].as_array()?;
             if changes.is_empty() || changes.len() > 64 {
@@ -260,6 +269,14 @@ mod tests {
         });
         assert!(checkout.covers(&id, checkout.canonical_root(), &file_change));
 
+        let root = checkout.canonical_root();
+        let proposal = |cwd: &Path, command: &str| json!({"type":"commandExecution","cwd":cwd,"command":command});
+        assert!(checkout.covers(&id, root, &proposal(root, "ls")));
+        assert!(!checkout.covers(&id, root, &proposal(outside.path(), "ls")));
+        assert!(!checkout.covers(&id, root, &proposal(root, "cat .ssh/id_rsa")));
+        let mut expired = id.clone();
+        expired.attempt_id = "other-attempt".into();
+        assert!(!checkout.covers(&expired, root, &file_change));
         let read_only = WorkerCheckout::bind_in_place(
             home.path(),
             workspace.path(),

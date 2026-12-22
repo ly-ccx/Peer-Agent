@@ -45,6 +45,8 @@ impl RoutingTargetBinding {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutingRuntimeModel {
+    #[serde(default)]
+    pub supports_fast_mode: bool,
     pub id: String,
     pub label: String,
     pub family: String,

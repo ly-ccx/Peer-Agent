@@ -295,3 +295,47 @@ pub(crate) fn observed_head(
     }
     resolve_commit(path, "HEAD")
 }
+
+pub(crate) fn owner_counts(
+    handle: &WorktreeHandle,
+    exists: bool,
+) -> Result<(usize, usize), ProjectError> {
+    let dirty = if exists {
+        local_checkout_git(
+            &handle.worktree_path,
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "--no-renames",
+                "--ignored",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ],
+        )?
+        .lines()
+        .count()
+    } else {
+        0
+    };
+    let ahead =
+        if !exists && recovery::branch_tip(&handle.repository_root, &handle.branch)?.is_none() {
+            0
+        } else {
+            local_checkout_git(
+                &handle.repository_root,
+                &[
+                    "rev-list",
+                    "--count",
+                    &format!(
+                        "refs/heads/{}..refs/heads/{}",
+                        handle.target_branch, handle.branch
+                    ),
+                ],
+            )?
+            .trim()
+            .parse()
+            .map_err(|_| ProjectError::code("OUTCOME_UNKNOWN"))?
+        };
+    Ok((dirty, ahead))
+}

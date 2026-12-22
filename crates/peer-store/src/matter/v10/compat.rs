@@ -171,6 +171,52 @@ impl MatterWrite<'_> {
 }
 
 impl MatterWrite<'_> {
+    // Only the same transaction that consumed the host fence may terminate a
+    // registered slot. Never use bind_worker to fabricate a terminal Run.
+    pub fn apply_worker_fence(
+        &self,
+        id: &str,
+        key: &crate::matter::worktree_fences::WorkerKey,
+    ) -> Stored<bool> {
+        let fence = self.worker_fence(key)?.ok_or(E::Invalid)?;
+        let Some(old) = self.db.query_row(
+            "SELECT state FROM matter_runs WHERE scope=? AND matter_id=? AND session_id=? AND epoch=? AND run_id=?",
+            params![self.scope,id,key.session_id,key.follow_up_epoch,key.run_id], |r| r.get::<_,String>(0)
+        ).optional()? else {
+            if self.db.prepare("SELECT 1 FROM matter_runs WHERE scope=? AND session_id=? AND epoch=?")?
+                .exists(params![self.scope,key.session_id,key.follow_up_epoch])? {return Err(E::OperationConflict)}
+            return Ok(false);
+        };
+        if old == "settled" {
+            return Ok(false);
+        }
+        // An independent outcome_unknown is not an exit receipt. Leave it
+        // available to the owner's separate effect reconciliation flow.
+        let state = if old == "effect_unknown" {
+            "effect_unknown"
+        } else if fence.fenced {
+            "stopping"
+        } else if fence.proof.as_deref().is_some_and(|p| {
+            p.starts_with("worker-stop:")
+                || (fence.disposition == "abandoned"
+                    && p.starts_with("owner_manual_attestation:")
+                    && p.ends_with(":no_live_process"))
+        }) {
+            "settled"
+        } else {
+            return Err(E::Invalid);
+        };
+        if state != old {
+            self.db.execute("UPDATE matter_runs SET state=?1,version=version+1,ended_at=CASE WHEN ?1='settled' THEN ?2 ELSE ended_at END WHERE run_id=?3 AND state=?4",
+                  params![state,self.fence.ok_or(E::Unavailable)?.now,key.run_id,old])?;
+        }
+        if state == "settled" {
+            self.db.execute("UPDATE matters SET active_run_id=NULL WHERE scope=? AND matter_id=? AND active_run_id=? AND NOT EXISTS(SELECT 1 FROM frozen_review_pairs WHERE primary_run=matters.active_run_id)",
+                  params![self.scope,id,key.run_id])?;
+        }
+        Ok(true)
+    }
+
     pub(in crate::matter) fn bind_worker(
         &self,
         id: &str,

@@ -753,7 +753,14 @@ impl BotProfileStore {
             .read_strict(workspace)?
             .filter(|p| p.is_active())
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        if let Some(binding) = &binding {
+        let mut binding = binding;
+        if let Some(binding) = &mut binding {
+            if binding.fast_mode == Some(true)
+                && (binding.model.is_none()
+                    || binding.kind == peer_protocol::runtime_harness::RuntimeKind::ClaudeCode)
+            {
+                binding.fast_mode = Some(false);
+            }
             peer_runtime::harness::RuntimeCatalog::validate_binding(binding)
                 .map_err(ProjectError::code)?;
             if binding.instance_id.is_some() {
@@ -773,13 +780,16 @@ impl BotProfileStore {
                     .parent()
                     .ok_or_else(|| ProjectError::code("invalid_data_home"))?;
                 for role in ["project_agent", "session_worker"] {
-                    peer_runtime::model_catalog::resolve_harness_model(
+                    let resolved = peer_runtime::model_catalog::resolve_harness_model(
                         home,
                         role,
                         current.model_policy.as_ref(),
                         binding,
                     )
                     .map_err(|e| ProjectError::new(e.code, e.detail))?;
+                    if binding.fast_mode == Some(true) && !resolved.entry.supports_fast_mode {
+                        binding.fast_mode = Some(false);
+                    }
                 }
             }
         }

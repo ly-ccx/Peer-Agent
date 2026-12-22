@@ -508,6 +508,13 @@ impl NativeConversationRuntime {
 }
 
 impl DirectTurnToolExecutor<'_> {
+    pub(crate) fn codex_checkout(
+        &self,
+        identity: &peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+        primary: Option<&Path>,
+    ) -> Result<crate::harness::WorkerCheckout, &'static str> {
+        self.host.codex_checkout(identity, primary)
+    }
     pub fn reserve_external_worker(&mut self) -> Result<(), HostError> {
         if !self.host.managed_worker() {
             return Err(HostError("runtime_checkout_unverified"));

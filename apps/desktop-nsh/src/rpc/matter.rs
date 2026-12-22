@@ -37,7 +37,7 @@ impl MatterClosingBlocker {
             }
             "missing_acceptance" | "session_acceptance_required" => Self::MissingAcceptance,
             "unreconciled_unknown" | "effect_unknown" | "unknown_stop" => Self::UnreconciledUnknown,
-            other => Self::Other(other.to_owned()),
+            _ => Self::Other(raw.trim().to_owned()),
         }
     }
 
@@ -49,7 +49,11 @@ impl MatterClosingBlocker {
                 Self::DirtyWorktree => "托管工作树尚有未提交变更".to_owned(),
                 Self::MissingAcceptance => "候选交付尚未完成验收签收".to_owned(),
                 Self::UnreconciledUnknown => "上次中断执行尚未完成影响核实".to_owned(),
-                Self::Other(s) => format!("阻塞项：{s}"),
+                Self::Other(s) if s == "unmet_criterion" => "存在未完成的验收条件".into(),
+                Self::Other(s) if s.contains(char::is_whitespace) && !s.contains('_') => {
+                    format!("阻塞项：{s}")
+                }
+                Self::Other(_) => "仍有待核查的结案条件".into(),
             }
         } else {
             match self {
@@ -58,7 +62,13 @@ impl MatterClosingBlocker {
                 Self::DirtyWorktree => "Managed worktree has uncommitted changes".to_owned(),
                 Self::MissingAcceptance => "Candidate delivery has not been accepted".to_owned(),
                 Self::UnreconciledUnknown => "Unreconciled stop state requires review".to_owned(),
-                Self::Other(s) => format!("Blocker: {s}"),
+                Self::Other(s) if s == "unmet_criterion" => {
+                    "An acceptance criterion is unmet".into()
+                }
+                Self::Other(s) if s.contains(char::is_whitespace) && !s.contains('_') => {
+                    format!("Blocker: {s}")
+                }
+                Self::Other(_) => "A closing condition still needs review".into(),
             }
         }
     }
@@ -388,6 +398,8 @@ pub struct MatterDeliveryCandidate {
 /// Complete hydrated state for one Matter in `MatterDetailView`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MatterDetailSnapshot {
+    pub fenced_sessions: Vec<String>,
+    pub cancel_settling: bool,
     pub workspace_id: String,
     pub matter_id: String,
     pub number: u32,
@@ -414,6 +426,7 @@ pub struct MatterDetailSnapshot {
     pub has_more_activities: bool,
     pub next_activity_seq: Option<i64>,
     pub wait_links: Vec<MatterWaitLinkItem>,
+    pub close_preview_verified: bool,
     pub closing_blockers: Vec<MatterClosingBlocker>,
     pub evidence_refs: Vec<String>,
     pub failure_card: Option<FailureCardModel>,
@@ -602,12 +615,13 @@ fn decode_gate(val: &Value, matter_id: &str) -> Option<DecisionGateCardModel> {
         .or_else(|| obj.get("requestId"))
         .and_then(Value::as_str)?
         .to_owned();
-    let question_id = obj
+    let question = val["questions"][0].as_object().unwrap_or(obj);
+    let question_id = question
         .get("questionId")
         .and_then(Value::as_str)
         .unwrap_or("q-1")
         .to_owned();
-    let prompt = obj
+    let prompt = question
         .get("prompt")
         .or_else(|| obj.get("question"))
         .or_else(|| obj.get("title"))
@@ -618,7 +632,7 @@ fn decode_gate(val: &Value, matter_id: &str) -> Option<DecisionGateCardModel> {
         "answered" | "resolved" | "cancelled" | "expired" => DecisionGateStatus::Answered,
         _ => DecisionGateStatus::Open,
     };
-    let options = obj
+    let options: Vec<DecisionGateOption> = question
         .get("options")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -644,6 +658,19 @@ fn decode_gate(val: &Value, matter_id: &str) -> Option<DecisionGateCardModel> {
                 .collect()
         })
         .unwrap_or_default();
+    let answer = val["answers"]
+        .as_array()
+        .and_then(|a| a.iter().find(|a| a["questionId"] == question_id));
+    let summary = answer
+        .and_then(|a| {
+            a["text"].as_str().or_else(|| {
+                options
+                    .iter()
+                    .find(|o| a["optionId"] == o.id)
+                    .map(|o| o.label.as_str())
+            })
+        })
+        .map(str::to_owned);
     Some(DecisionGateCardModel {
         gate_id,
         matter_id: matter_id.to_owned(),
@@ -655,7 +682,7 @@ fn decode_gate(val: &Value, matter_id: &str) -> Option<DecisionGateCardModel> {
             .and_then(Value::as_str)
             .map(str::to_owned),
         options,
-        allow_free_text: obj
+        allow_free_text: question
             .get("allowFreeText")
             .and_then(Value::as_bool)
             .unwrap_or(true),
@@ -663,7 +690,8 @@ fn decode_gate(val: &Value, matter_id: &str) -> Option<DecisionGateCardModel> {
         answered_summary: obj
             .get("answeredSummary")
             .and_then(Value::as_str)
-            .map(str::to_owned),
+            .map(str::to_owned)
+            .or(summary),
         answered_time: obj
             .get("answeredAt")
             .and_then(Value::as_str)
@@ -697,7 +725,7 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(Value::as_str)
+                .filter_map(|v| v.as_str().or_else(|| v["text"].as_str()))
                 .map(str::to_owned)
                 .collect()
         })
@@ -755,6 +783,7 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
                     let run_id = r
                         .get("runId")
                         .or_else(|| r.get("id"))
+                        .or_else(|| r.get("sessionId"))
                         .and_then(Value::as_str)?
                         .to_owned();
                     let session_id = r
@@ -769,9 +798,17 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
                         .and_then(Value::as_str)
                         .unwrap_or("执行现场")
                         .to_owned();
+                    let role_label = match role_label.as_str() {
+                        "user" | "host" | "worker" | "agent" | "parent_bot" | "main_bot" => {
+                            timeline::actor(&role_label, true).into()
+                        }
+                        name if name.is_empty() || name.contains('_') => "执行助手".into(),
+                        _ => role_label,
+                    };
                     let executor_kind = r
                         .get("executorKind")
                         .or_else(|| r.get("runtimeKind"))
+                        .or_else(|| r.get("engine"))
                         .or_else(|| r.get("runtime").and_then(|rt| rt.get("kind")))
                         .and_then(Value::as_str)
                         .unwrap_or("peer")
@@ -783,6 +820,7 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
                             sarr.iter()
                                 .enumerate()
                                 .map(|(idx, s)| QuietStepItem {
+                                    trace: Default::default(),
                                     id: s
                                         .get("id")
                                         .and_then(Value::as_str)
@@ -805,15 +843,9 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
                                         .and_then(Value::as_str)
                                         .unwrap_or("")
                                         .to_owned(),
-                                    status: match s
-                                        .get("status")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("done")
-                                    {
-                                        "running" => QuietStepStatus::Running,
-                                        "failed" | "error" | "denied" => QuietStepStatus::Failed,
-                                        _ => QuietStepStatus::Done,
-                                    },
+                                    status: QuietStepStatus::from_status(
+                                        s["status"].as_str().unwrap_or_default(),
+                                    ),
                                     duration_ms: s.get("durationMs").and_then(Value::as_u64),
                                 })
                                 .collect()
@@ -846,7 +878,7 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
                             .get("readOnly")
                             .or_else(|| r.get("isReadOnly"))
                             .and_then(Value::as_bool)
-                            .unwrap_or(false),
+                            .unwrap_or(r["executionMode"] == "read_only"),
                         worktree_path: r
                             .get("worktreePath")
                             .or_else(|| r.get("git").and_then(|g| g.get("worktreePath")))
@@ -854,11 +886,14 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
                             .map(str::to_owned),
                         base_sha: r
                             .get("baseSha")
+                            .or_else(|| r["git"].get("baseSha"))
                             .or_else(|| r.get("git").and_then(|g| g.get("baseCommit")))
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                         summary: r
                             .get("summary")
+                            .or_else(|| r["finalizationState"].get("summary"))
+                            .or_else(|| r.get("failureMessage"))
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned(),
@@ -975,6 +1010,14 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
         .unwrap_or_default();
 
     Some(MatterDetailSnapshot {
+        fenced_sessions: m["fencedSessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        cancel_settling: m["cancelSettling"] == true,
         workspace_id: workspace_id.to_owned(),
         matter_id,
         number,
@@ -999,17 +1042,20 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
         report_markdown: String::new(),
         diff_summary,
         worktree_facts,
-        delivery: None,
+        delivery: m
+            .get("delivery")
+            .and_then(|d| serde_json::from_value(d.clone()).ok()),
         runs,
         activities,
         has_more_activities,
         next_activity_seq,
         wait_links,
+        close_preview_verified: false,
         closing_blockers,
         evidence_refs,
         failure_card: None,
         finalization_retryable: false,
-        can_reopen: false,
+        can_reopen: m["actions"]["reopen"] == true,
         cancel_reason: m
             .get("cancelReason")
             .and_then(Value::as_str)
@@ -1018,78 +1064,9 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
     })
 }
 
-/// Decodes `activities` or `events` arrays from `project.matter.get` / `project.matter.events`.
-pub fn decode_matter_events(raw: &Value) -> Vec<MatterCollaborationEvent> {
-    raw.get("activities")
-        .or_else(|| raw.get("events"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .enumerate()
-                .map(|(idx, ev)| {
-                    let seq = ev
-                        .get("seq")
-                        .and_then(Value::as_i64)
-                        .unwrap_or((idx + 1) as i64);
-                    let activity_id = ev
-                        .get("activityId")
-                        .or_else(|| ev.get("id"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("act-{seq}"));
-                    let kind = ev
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("comment")
-                        .to_owned();
-                    let actor_label = ev
-                        .get("actorLabel")
-                        .or_else(|| ev.get("actorKind"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("系统")
-                        .to_owned();
-                    let body = ev
-                        .get("body")
-                        .or_else(|| ev.get("summary"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let created_at = ev
-                        .get("createdAt")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let payload = ev.get("payload");
-                    let evidence_refs = payload
-                        .and_then(|p| p.get("evidenceRefs"))
-                        .and_then(Value::as_array)
-                        .map(|refs| {
-                            refs.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let closing_blockers = decode_blockers_array(
-                        payload
-                            .and_then(|p| p.get("closingBlockers"))
-                            .or_else(|| ev.get("closingBlockers")),
-                    );
-                    MatterCollaborationEvent {
-                        seq,
-                        activity_id,
-                        kind,
-                        actor_label,
-                        body,
-                        created_at,
-                        evidence_refs,
-                        closing_blockers,
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
+mod timeline;
+pub use timeline::decode_matter_events;
+pub(crate) use timeline::merge as merge_matter_events;
 
 #[cfg(test)]
 mod tests {

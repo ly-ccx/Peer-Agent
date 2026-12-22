@@ -40,7 +40,7 @@ use crate::{
 #[derive(Clone)]
 pub struct CapabilityCallbacks {
     pub on_close: Rc<dyn Fn()>,
-    pub on_toggle_skill: Rc<dyn Fn(String, bool)>,
+    pub on_toggle_skill: Rc<dyn Fn(String, Option<String>, bool)>,
     pub on_install_market_skill: Rc<dyn Fn(String, String, Option<String>)>,
     pub on_toggle_mcp: Rc<dyn Fn(String, bool)>,
     pub on_refresh_mcp: Rc<dyn Fn(String)>,
@@ -53,6 +53,7 @@ pub struct CapabilityCallbacks {
 /// Renders the Frost v2 `CapabilityWorkbench` modal overlay (preserving ADR 136 Qoder Market!).
 #[allow(clippy::too_many_arguments)]
 pub fn capability_workbench_overlay(
+    presence: crate::ui::motion::Presence,
     theme: Signal<FrostTheme>,
     zh: bool,
     state: CapabilityWorkbenchState,
@@ -84,14 +85,24 @@ pub fn capability_workbench_overlay(
 
     let ws_options: Vec<(usize, String)> = bots
         .iter()
-        .take(4)
         .enumerate()
         .map(|(i, b)| (i, b.display_name().to_owned()))
         .collect();
 
+    let dispatch = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
+    let load = dispatch.clone();
+    let files_bots = bots.clone();
+    let surface = use_context::<crate::ui::shell_wave4::SurfaceState>();
+    effect(move || {
+        let tab = tab_sig.get();
+        if let Some(cb) = &load
+            && (tab == 1 || tab == 2)
+        {
+            (cb.0)(crate::state::AppCommand::LoadMarket(tab == 2))
+        }
+    });
     let modal_card = popover_card(theme)
-        .w(px(820.0))
-        .max_h(px(700.0))
+        .w(move||px(820_f32.min(nsh_core::element::window().width.0-32.))).h(move||px(700_f32.min(nsh_core::element::window().height.0-36.)))
         .rounded(px(RADIUS_PANEL))
         .p(px(20.0))
         .flex_col()
@@ -116,7 +127,7 @@ pub fn capability_workbench_overlay(
                         )
                         .child(
                             text(if zh {
-                                "管理已安装 Skills、SkillHub 市场、Qoder 技能市场与 MCP 投影工具服务。"
+                                "管理本机技能、浏览技能市场，或连接 MCP 服务。"
                             } else {
                                 "Manage Installed Skills, SkillHub, Qoder Market, and MCP Services."
                             })
@@ -134,13 +145,13 @@ pub fn capability_workbench_overlay(
                             if zh { "本地上传 ZIP" } else { "Upload ZIP" },
                             Some(PeerIconName::Package),
                             move || {
-                                let _task = spawn(async move {
-                                    let files = pick_files(FilePickRequest::new(false, 1)).await;
-                                    if let Some(f) = files.first() {
-                                        upload_notice.set(Some(format!(
-                                            "已选择本地技能包：{}（校验结构后可安装至目标工作区）",
-                                            f.name
-                                        )));
+                                let send=dispatch.clone();
+                                let path=files_bots.get(target_ws_idx.get_untracked()).filter(|b|!b.is_global()).map(|b|b.workspace_id.clone());
+                                let _task=spawn(async move {
+                                    let files=pick_files(FilePickRequest::new(false,1)).await;
+                                    if let Some(file)=files.first() {
+                                        if !file.name.to_lowercase().ends_with(".zip") || file.data.is_empty(){let _=upload_notice.try_set(Some(if zh{"请选择可读取的 ZIP 文件"}else{"Select a readable ZIP"}.into()));return}
+                                        if let Some(send)=send{(send.0)(crate::state::AppCommand::UploadSkill(crate::ui::bot_settings::cat_workshop::encode_base64(file.data.as_ref()),path))}
                                     }
                                 });
                             },
@@ -198,14 +209,15 @@ pub fn capability_workbench_overlay(
                                     .text_size(px(FONT_SIZE_MICRO))
                                     .text_color(p.graphite_fade),
                             )
-                            .child(segmented_control(theme, target_ws_idx, ws_options)),
+                            .child(crate::ui::native_menu::picker(theme,target_ws_idx,ws_options,Rc::new(|_|{}))),
                     )
                 }),
         )
+        .child(crate::ui::shell_wave4::feedback(theme,zh))
         // Optional feedback / upload / detail notice
         .child(dynamic(move || {
             let pal = theme.get().palette();
-            let fb = upload_notice.get().or_else(|| state.last_feedback.clone());
+            let fb = upload_notice.get().or_else(||surface.and_then(|s|s.0.with(|s|s.capabilities.last_feedback.clone())));
             let Some(msg) = fb else {
                 return view();
             };
@@ -264,14 +276,18 @@ pub fn capability_workbench_overlay(
         .child(scroll().flex_1().w_full().child(dynamic(move || {
             let pal = theme.get().palette();
             let target_ws = bots
-                .get(target_ws_idx.get())
+                .get(target_ws_idx.get()).filter(|b|!b.is_global())
                 .map(|b| b.workspace_id.clone());
 
+            let latest=surface.map(|s|s.0.with(|s|s.capabilities.clone()));
+            let state=latest.as_ref().unwrap_or(&state);
             match tab_sig.get() {
                 0 => {
                     let mut col = view().w_full().flex_col().gap(px(10.0));
+                    if state.installed_skills.is_empty(){col=col.child(text(if zh{"还没有安装技能。可从市场选择，或导入本地技能包。"}else{"No skills installed. Browse the markets or import a ZIP."}).text_color(pal.graphite_soft));}
                     for sk in &state.installed_skills {
                         let sid = sk.skill_id.clone();
+                        let path=sk.scope_workspace_id.clone();
                         let next_en = !sk.enabled;
                         let toggle_cb = Rc::clone(&callbacks.on_toggle_skill);
                         let det_title = sk.name.clone();
@@ -298,9 +314,9 @@ pub fn capability_workbench_overlay(
                                                 .gap(px(8.0))
                                                 .child(status_dot(
                                                     if sk.enabled {
-                                                        StatusTone::Good
+                                                        StatusTone::Success
                                                     } else {
-                                                        StatusTone::Neutral
+                                                        StatusTone::Idle
                                                     },
                                                     7.0,
                                                     None,
@@ -312,7 +328,7 @@ pub fn capability_workbench_overlay(
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(pal.graphite_base),
                                                 )
-                                                .child(neutral_badge(theme, sk.source_label.clone()))
+                                                .child(neutral_badge(theme, if sk.scope_workspace_id.is_some(){if zh{"项目"}else{"Project"}}else if zh{"全局"}else{"Global"}))
                                                 .child(neutral_badge(
                                                     theme,
                                                     format!("v{}", sk.version),
@@ -348,8 +364,8 @@ pub fn capability_workbench_overlay(
                                                 "Enable"
                                             },
                                             None,
-                                            move || toggle_cb(sid.clone(), next_en),
-                                        )),
+                                            move || toggle_cb(sid.clone(),path.clone(), next_en),
+                                        )).child(crate::ui::controls::confirm_removal(theme,zh,true,crate::state::AppCommand::UninstallSkill(sk.skill_id.clone(),sk.scope_workspace_id.clone()))),
                                 ),
                         );
                     }
@@ -395,7 +411,7 @@ pub fn capability_workbench_overlay(
                                 .justify_between()
                                 .child(
                                     text(if zh {
-                                        "所有 MCP 服务均经 Runtime Projection 统一投影为受控工具清单。"
+                                        "授权后，机器人可使用已启用服务提供的工具。"
                                     } else {
                                         "All MCP servers project governed tools through Runtime Projection."
                                     })
@@ -543,11 +559,11 @@ pub fn capability_workbench_overlay(
                         let oauth_cb = Rc::clone(&callbacks.on_start_mcp_oauth);
 
                         let tone = if !srv.enabled {
-                            StatusTone::Neutral
+                            StatusTone::Idle
                         } else if srv.connected {
-                            StatusTone::Good
+                            StatusTone::Success
                         } else {
-                            StatusTone::Warn
+                            StatusTone::Warning
                         };
 
                         let mut tools_row = view().w_full().flex_row().flex_wrap().gap(px(6.0));
@@ -599,11 +615,11 @@ pub fn capability_workbench_overlay(
                                                         )
                                                         .child(neutral_badge(
                                                             theme,
-                                                            srv.transport.clone(),
+                                                            if srv.transport=="streamable_http"{"HTTP".into()}else{srv.transport.clone()},
                                                         ))
                                                         .child(neutral_badge(
                                                             theme,
-                                                            srv.last_status.clone(),
+                                                            if !srv.enabled{if zh{"已停用"}else{"Disabled"}}else if srv.connected{if zh{"已连接"}else{"Connected"}}else if zh{"未连接"}else{"Disconnected"},
                                                         )),
                                                 )
                                                 .child(
@@ -643,7 +659,7 @@ pub fn capability_workbench_overlay(
                                                     },
                                                     None,
                                                     move || toggle_cb(sid_toggle.clone(), next_en),
-                                                )),
+                                                )).child(crate::ui::controls::confirm_removal(theme,zh,true,crate::state::AppCommand::UninstallServer(srv.server_id.clone()))),
                                         ),
                                 )
                                 .when(!srv.projected_tools.is_empty(), |card| {
@@ -678,17 +694,27 @@ pub fn capability_workbench_overlay(
         })));
 
     overlay()
+        .pointer_events(move || presence.pointer())
+        .accessibility_elements_hidden(move || !presence.interactive.get())
+        .on_cancel(move || (callbacks.on_close)())
         .w_full()
         .h_full()
         .child(
             view()
                 .absolute()
                 .inset_0()
-                .bg(p.modal_scrim)
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .bg(p.modal_scrim)
+                        .bind_opacity(&presence.scrim)
+                        .pointer_events(nsh_core::PointerEvents::None),
+                )
                 .items_center()
                 .justify_center()
                 .on_press(move || close_bg())
-                .child(view().on_press(|| {}).child(modal_card)),
+                .child(presence.bind(view().on_press(|| {}).child(modal_card))),
         )
         .into_element()
 }

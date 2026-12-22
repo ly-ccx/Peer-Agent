@@ -5568,7 +5568,12 @@ async fn acp_fixture(case: &str) {
     let executable = temp.path().join("acp-fixture");
     fs::write(
         &executable,
-        include_bytes!("../../peer-runtime/tests/fixtures/harness-acp.py"),
+        include_str!("../../peer-runtime/tests/fixtures/harness-acp.py")
+        .replace(r#"agentCapabilities={"loadSession": True}"#,r#"agentCapabilities={"loadSession": True,"promptCapabilities":{"image":True}}"#)
+        .replace(r#"mode = params["prompt"][0]["text"]"#,r#"mode = params["prompt"][-1]["text"]
+        if "after-stop-image" in mode:
+            assert params["prompt"][0]["type"] == "image" and params["prompt"][0]["data"] == "iVBORw0KGgo="
+            pathlib.Path("image-received").touch()"#),
     )
     .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
@@ -5673,6 +5678,40 @@ async fn acp_fixture(case: &str) {
                 .exists([])
                 .unwrap()
             );
+            // Preserve unknown effects. A fresh image may queue immediately,
+            // but only explicit owner reconciliation can release this predecessor.
+            let accepted=client.call("project.bot.submitInput",json!({"workspaceId":ws,"inputId":"image","text":"after-stop-image","surface":"desktop","attachments":[{"id":"image1","kind":"image","name":"sample.png","mimeType":"image/png","size":8,"dataUrl":"data:image/png;base64,iVBORw0KGgo="}]})).await;
+            assert_eq!(accepted["ok"], true, "{accepted}");
+            let frozen: String = db
+                .query_row(
+                    "SELECT binding_json FROM input_admissions WHERE input_id='image'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(frozen.contains("external:v2:"));
+            fs::write(
+                home.join("llm-providers.json"),
+                r#"{"version":2,"channels":[],"models":[]}"#,
+            )
+            .unwrap();
+            fs::write(home.join("credentials.vault.json"), "{}").unwrap();
+            let (id, version): (String, i64) = db
+                .query_row(
+                    "SELECT attempt_id,version FROM turn_attempts WHERE input_id='stop'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let result=client.call("project.bot.confirmSkipUnknown",json!({"workspaceId":ws,"botId":bot,"logicalConversationId":conversation,"actionId":format!("confirm_skip_unknown-{id}"),"attemptId":id,"expectedVersion":version,"operationId":"owner-skip","confirmed":true})).await;
+            assert_eq!(result["status"], "committed", "{result}");
+            tokio::time::timeout(Duration::from_secs(12),async{
+                while !db.prepare("SELECT 1 FROM turn_attempts WHERE input_id='image' AND state='answered'").unwrap().exists([]).unwrap(){
+                    assert!(!db.prepare("SELECT 1 FROM turn_attempts WHERE input_id='image' AND failure_cause_code='MODEL_MISMATCH'").unwrap().exists([]).unwrap());
+                    tokio::time::sleep(Duration::from_millis(25)).await
+                }
+            }).await.unwrap();
+            assert!(workspace.join("image-received").exists());
             client.shutdown(handle).await;
             return;
         } else if !decision.is_empty() {
@@ -5940,7 +5979,7 @@ async fn acp_fixture(case: &str) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
-async fn adr160_only_owner_closure_releases_a_reaped_worker_after_restart() {
+async fn adr160_restart_reconciles_reaped_worker_and_owner_review_replays_proof() {
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     let ws_dir = temp.path().join("ws-obligation");
@@ -6016,6 +6055,19 @@ async fn adr160_only_owner_closure_releases_a_reaped_worker_after_restart() {
     client
         .call("project.bot.hostConfigure", json!({"enabled":true}))
         .await;
+    let store = peer_store::matter::MatterStore::new(&home);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while store
+            .read(&ws_id, |r| {
+                r.unwrap().has_unreconciled_fence(&spawned.session_id)
+            })
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("host must reconcile the persisted receipt without a client request");
     let result = client
         .call(
             "project.bot.requestClaimClosure",

@@ -590,6 +590,14 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
     }
     if page["ok"] == true {
         strip_inline_image_blobs(&mut page);
+        if opts.process_for.is_some()
+            && let Some(rounds) = page["messages"]
+                .as_array()
+                .and_then(|a| a.iter().find(|m| m["kind"] == "agent_turn"))
+                .and_then(|m| m["rounds"].as_array())
+        {
+            page["segments"] = json!(peer_project_agent::runner::process_previews(rounds));
+        }
         if let Some(ref msg_id) = opts.process_for
             && host
                 .profiles()
@@ -948,6 +956,9 @@ mod tests {
 
         let mk_activity =
             |conv: &str, turn: &str, phase: &str, started_at: &str| ProjectAgentActivity {
+                runtime_context_usage: None,
+                reported_usage: None,
+                usage: None,
                 workspace_id: ws.clone(),
                 conversation_id: conv.into(),
                 turn_id: turn.into(),
@@ -1031,6 +1042,7 @@ mod quiet_tests {
     #[tokio::test]
     async fn projection_opt_in_unchanged_and_detail_scope() {
         let home = tempfile::tempdir().unwrap();
+        crate::project_host::seed_injected_model(home.path());
         let repo = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let config = crate::CoreServerConfig::new("test", home.path().to_owned());

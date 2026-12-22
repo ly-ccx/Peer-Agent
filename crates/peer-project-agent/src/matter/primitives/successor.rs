@@ -164,6 +164,9 @@ impl MatterService {
             .map_err(MatterError::RuntimeRejected)?
             .snapshot()
             .map_err(|_| MatterError::Rejected("permission_unavailable"))?;
+        if policy.0 == peer_protocol::LocalAccessLevel::RestrictedLocal {
+            return Err(MatterError::Rejected("write_not_authorized"));
+        }
         if delegated
             && !matches!(
                 policy.0,
@@ -172,9 +175,6 @@ impl MatterService {
             )
         {
             return Err(MatterError::Rejected("independent_approval_required"));
-        }
-        if policy.0 == peer_protocol::LocalAccessLevel::RestrictedLocal {
-            return Err(MatterError::Rejected("write_not_authorized"));
         }
         let runtime = args
             .get("targetRuntime")

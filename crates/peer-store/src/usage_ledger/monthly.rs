@@ -143,8 +143,24 @@ pub(super) fn known(db: &Connection, row: &Value, digest: &str) -> Result<bool> 
         None => Ok(false),
     }
 }
+/// Older global rows have no conversation key. Keep the source and
+/// attribute it only in aggregate activity, never to a conversation.
+pub(crate) fn unscoped_legacy(row: &Value) -> bool {
+    row["usageScope"] == "runtime_turn"
+        && row["conversationId"].is_null()
+        && row.get("schemaVersion").is_none_or(|v| v == 1)
+        && row["id"].as_str().is_some_and(|s| !s.trim().is_empty())
+        && row["at"]
+            .as_str()
+            .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+        && row["providerRequestCount"].as_u64().is_some_and(|n| n > 0)
+        && row["inputTokens"].is_u64()
+        && row["outputTokens"].is_u64()
+}
 fn project(db: &Connection, name: &str, offset: u64, row: &Value) -> Result<()> {
-    let event = outbox::ready(row.clone())?;
+    // Validate old channel spellings on read without relaxing the writer.
+    let validated = crate::usage_queries::legacy_acp_receipt(row).unwrap_or_else(|| row.clone());
+    let event = outbox::ready(validated)?;
     let hash = stable_json_digest(row).map_err(|_| invalid())?;
     if known(db, row, &hash)? {
         return Ok(());
@@ -216,9 +232,9 @@ pub(crate) fn catch_up(db: &Connection, path: &Path, name: &str) -> Result<u64> 
     let start = offset;
     let version = log::scan_framed_records(path, start, ROW_BYTES, true, None, |line, row| {
         if let Some(row) = row {
-            if row["usageScope"] == "runtime_turn" {
+            if row["usageScope"] == "runtime_turn" && !unscoped_legacy(&row) {
                 project(db, name, offset, &row)?
-            } else if name != "requests.jsonl" {
+            } else if name != "requests.jsonl" && !unscoped_legacy(&row) {
                 return Err(invalid());
             }
         }

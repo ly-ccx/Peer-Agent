@@ -62,7 +62,7 @@ export function normalizeProjectInputRuntimeOverride(value: unknown): RuntimeBin
     || instanceId.includes('--'))) throw invalid;
   const fields: Partial<Record<typeof RUNTIME_BINDING_FIELDS[number], string>> = {};
   for (const key of Object.keys(record)) {
-    if (key !== 'kind' && key !== 'instanceId' && !RUNTIME_BINDING_FIELDS.some(field => field === key)) throw invalid;
+    if (key !== 'kind' && key !== 'instanceId' && key !== 'fastMode' && !RUNTIME_BINDING_FIELDS.some(field => field === key)) throw invalid;
   }
   for (const field of RUNTIME_BINDING_FIELDS) {
     const id = record[field];
@@ -73,7 +73,8 @@ export function normalizeProjectInputRuntimeOverride(value: unknown): RuntimeBin
     fields[field] = id;
   }
   if ((kind === 'acp') !== (fields.acpProductId !== undefined)) throw invalid;
-  return { kind: kind as RuntimeKind, ...(typeof instanceId === 'string' ? { instanceId } : {}), ...fields };
+  if (record.fastMode != null && typeof record.fastMode !== 'boolean') throw invalid;
+  return { kind: kind as RuntimeKind, ...(typeof record.fastMode === 'boolean' ? { fastMode: record.fastMode } : {}), ...(typeof instanceId === 'string' ? { instanceId } : {}), ...fields };
 }
 
 export interface ProjectInputDraftSnapshot {

@@ -179,7 +179,7 @@ impl NativeProjectHost {
                     fence: f,
                 },
                 &fg.logical,
-                f.now + 120000,
+                f.now + self.input_lease_ms(),
                 Some(&attempt),
             )
             .map_err(error)?
@@ -187,6 +187,8 @@ impl NativeProjectHost {
             Some(a) => a,
             None => return Ok(()),
         };
+        let cancel = &cancel.child_token();
+        let _lease = self.keep_input_alive(f, &prepared.epoch, &claim, cancel)?;
         let input = fg
             .kernel
             .claimed_input(f, &fg.bot, &fg.logical, &claim)

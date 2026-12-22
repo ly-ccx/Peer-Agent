@@ -1397,16 +1397,23 @@ fn r08_v2_4_six_legacy_incomplete_classes_zero_remigration_and_quarantine_guard(
         fenced_blocked.is_err(),
         "unreconciled worker_fences(fenced=1) MUST block reconcile_unknown close, got {fenced_blocked:?}"
     );
-    // Transition fence to reconciled (disposition='abandoned', fenced=0, proof_ref='worker-stop:ok').
-    {
-        let conn = Connection::open(home.join(MATTER_DATABASE)).unwrap();
-        conn.execute(
-            "UPDATE worker_fences SET fenced=0, proof_ref='worker-stop:verified', version=3
-             WHERE scope=?1 AND session_id='s-fenced-unk'",
-            [scope],
+    let key = peer_store::matter::worktree_fences::WorkerKey {
+        session_id: "s-fenced-unk".into(),
+        run_id: "r-fenced-unk".into(),
+        follow_up_epoch: 0,
+        attempt_id: "att-1".into(),
+        generation: "gen-1".into(),
+        worktree_id: None,
+    };
+    let released = service
+        .transition_worker(
+            scope,
+            &key,
+            2,
+            peer_store::matter::worktree_fences::Stop::Reconciled("worker-stop:verified"),
         )
         .unwrap();
-    }
+    assert!(!released.fenced);
     let reconciled_fence_closed = service
         .close_user(
             host.supervisor(),
@@ -1414,7 +1421,7 @@ fn r08_v2_4_six_legacy_incomplete_classes_zero_remigration_and_quarantine_guard(
             "wd-fenced-close-after-reconcile",
             "m-fenced-unk",
             MatterVersions {
-                revision: 1,
+                revision: 2,
                 brief_revision: Some(1),
             },
             CloseInput {

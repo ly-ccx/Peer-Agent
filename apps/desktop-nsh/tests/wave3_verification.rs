@@ -119,6 +119,7 @@ fn noop_focus_callbacks() -> FocusCardCallbacks {
         on_open_diff: Rc::new(|_| {}),
         on_stop_run: Rc::new(|_| {}),
         on_retry_finalization: Rc::new(|| {}),
+        on_review_exit: Rc::new(|_| {}),
         on_request_force_close: Rc::new(|_| {}),
         on_reopen: Rc::new(|| {}),
     }
@@ -135,7 +136,7 @@ fn noop_matter_callbacks(focus: FocusCardCallbacks) -> MatterDetailCallbacks {
         on_open_evidence_file: Rc::new(|_| {}),
         on_load_more_events: Rc::new(|| {}),
         on_open_external_url: Rc::new(|_| {}),
-        on_expand_canvas: Rc::new(|| {}),
+        on_expand_canvas: None,
         focus,
     }
 }
@@ -147,6 +148,7 @@ fn noop_workbench_callbacks() -> WorkbenchCallbacks {
         on_cancel_external_preview: Rc::new(|| {}),
         on_open_file_diff: Rc::new(|_| {}),
         on_pre_merge_check: Rc::new(|| {}),
+        on_load_dir: Rc::new(|_| {}),
         on_select_page: Rc::new(|_| {}),
         on_start_edit_draft: Rc::new(|| {}),
         on_edit_change: Rc::new(|_| {}),
@@ -362,6 +364,7 @@ fn matter_delivery_conflict_merge_and_two_step_force_close_preserves_blockers_in
                 wt.has_conflicts = true;
                 wt.conflict_files = vec!["apps/desktop-nsh/src/ui/shell.rs".to_owned()];
             }
+            detail.fenced_sessions = vec!["fenced-run".into()];
             detail.closing_blockers = vec![
                 MatterClosingBlocker::DirtyWorktree,
                 MatterClosingBlocker::Other("远端 Windows CI 尚未回报最终状态".to_owned()),
@@ -384,6 +387,16 @@ fn matter_delivery_conflict_merge_and_two_step_force_close_preserves_blockers_in
                 on_merge_worktree: Rc::new(move || {
                     snap_sig.update(|st| {
                         apply_local_worktree_resolution(st, "matter-w3-593", "merge");
+                    });
+                }),
+                on_review_exit: Rc::new(move |sessions| {
+                    assert_eq!(sessions, ["fenced-run"]);
+                    snap_sig.update(|s| {
+                        s.matter_details
+                            .get_mut("matter-w3-593")
+                            .unwrap()
+                            .fenced_sessions
+                            .clear()
                     });
                 }),
                 on_request_force_close: Rc::new(move |reason| {
@@ -409,6 +422,11 @@ fn matter_delivery_conflict_merge_and_two_step_force_close_preserves_blockers_in
         nsh_testing::Headless::start(desktop_config(root, Os::MacOs)).expect("start headless");
     app.first_render().expect("first render");
 
+    app.wait_for("执行退出待核，关联目录暂保持隔离保护。")
+        .unwrap();
+    app.press("复核退出状态").unwrap();
+    app.wait_for_gone("复核退出状态", std::time::Duration::from_secs(1))
+        .unwrap();
     // 1. Starts in Conflicts state -> resolve conflicts -> transitions to Merge-ready.
     app.wait_for("合回工作树存在 1 处冲突待解决")
         .expect("conflict delivery card visible");
@@ -567,7 +585,7 @@ fn all_seven_workbench_tabs_lazy_terminal_controlled_preview_and_openui() {
                     doc_mode,
                     diff_mode,
                     None,
-                    false,
+                    true,
                     airspace,
                     avail,
                     cbs,
@@ -852,6 +870,7 @@ fn resource_edit_conflict_rejection_selection_feedback_and_external_preview_gate
     fn FeedbackShellRoot() -> impl IntoElement {
         let mut s = RuntimeSnapshot::default();
         apply_wave3_verification_fixture(&mut s);
+        s.ready = true;
         let ws = s.bots[0].workspace_id.clone();
         apply_local_selection_feedback(
             &mut s,

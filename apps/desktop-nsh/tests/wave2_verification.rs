@@ -107,6 +107,9 @@ fn noop_conversation_callbacks() -> BotConversationCallbacks {
         on_answer_decision: Rc::new(|_, _, _, _, _, _| {}),
         on_decide_approval: Rc::new(|_, _, _| {}),
         on_act_handoff: Rc::new(|_, _| {}),
+        on_retry_delivery: Rc::new(|| {}),
+        on_check_status: Rc::new(|| {}),
+        on_retry_input: Rc::new(|_| {}),
         on_retry_turn: Rc::new(|_| {}),
         on_switch_runtime: Rc::new(|_| {}),
         on_set_access: Rc::new(|_| {}),
@@ -114,7 +117,7 @@ fn noop_conversation_callbacks() -> BotConversationCallbacks {
         on_request_prediction: Rc::new(|_| {}),
         on_cancel_prediction: Rc::new(|_| {}),
         on_open_link: Rc::new(|_| {}),
-        on_expand_canvas: Rc::new(|| {}),
+        on_expand_canvas: None,
     }
 }
 
@@ -144,7 +147,7 @@ fn conversation_stream_markdown_katex_code_and_high_priority_control_stop() {
     );
 
     // 2. Render live streaming conversation with Markdown + KaTeX + highlighted Rust code
-    //    and click the circular Stop button (`停止生成`).
+    //    and click the circular Stop button (`停止回复`).
     static STOPPED_COUNT: AtomicUsize = AtomicUsize::new(0);
     STOPPED_COUNT.store(0, Ordering::SeqCst);
 
@@ -160,6 +163,8 @@ fn conversation_stream_markdown_katex_code_and_high_priority_control_stop() {
             logical_conversation_id: "conv-stream".to_owned(),
             loaded: true,
             live_turn: Some(LiveTurnStreamState {
+                reply_to: Vec::new(),
+                telemetry: None,
                 turn_id: "turn-live-9".to_owned(),
                 conversation_id: "conv-stream".to_owned(),
                 revision: 2,
@@ -218,14 +223,14 @@ fn conversation_stream_markdown_katex_code_and_high_priority_control_stop() {
     let mut app =
         nsh_testing::Headless::start(desktop_config(root, Os::MacOs)).expect("start headless");
     app.first_render().expect("first render");
-    app.wait_for("停止生成")
+    app.wait_for("停止回复")
         .expect("stop CTA visible while generating");
     assert!(
         !app.shows("已接收 180 字"),
         "placeholder char count MUST NOT be shown once real streamed text is present"
     );
 
-    app.press("停止生成")
+    app.press("停止回复")
         .expect("press high-priority stop button");
     assert_eq!(
         STOPPED_COUNT.load(Ordering::SeqCst),
@@ -235,7 +240,7 @@ fn conversation_stream_markdown_katex_code_and_high_priority_control_stop() {
 }
 
 #[test]
-fn quiet_rail_collapse_expand_zero_english_enums_and_streaming_char_counter_fadeout() {
+fn quiet_rail_opens_inspector_zero_english_enums_and_streaming_char_counter_fadeout() {
     // Verify placeholder char counter state transitions cleanly.
     let mut live = LiveTurnStreamState {
         turn_id: "t-fade".to_owned(),
@@ -257,14 +262,10 @@ fn quiet_rail_collapse_expand_zero_english_enums_and_streaming_char_counter_fade
 
     #[component]
     fn QuietRailRoot() -> impl IntoElement {
-        let theme = signal(FrostTheme::Paper);
-        let strings = UiStrings::for_locale(Locale::ZhCn);
-        let bot = sample_bot("ws-quiet", "Peer");
-        let airspace = OverlayAirspaceCoordinator::new();
-        let runtime_pop = signal(false);
         let thread = ConversationThreadState {
             loaded: true,
             live_turn: Some(LiveTurnStreamState {
+                telemetry: None,
                 turn_id: "t-wait".to_owned(),
                 reply_text: String::new(),
                 received_placeholder_chars: 42,
@@ -274,9 +275,11 @@ fn quiet_rail_collapse_expand_zero_english_enums_and_streaming_char_counter_fade
             messages: vec![ConversationMessage {
                 id: "m-q1".to_owned(),
                 role: ConversationRole::Assistant,
+                streaming: true,
                 content: String::new(),
                 quiet_steps: vec![
                     QuietStepItem {
+                        trace: Default::default(),
                         id: "q-1".to_owned(),
                         tool_name: "读取工作区基线".to_owned(),
                         args_summary: "git.overview".to_owned(),
@@ -285,6 +288,7 @@ fn quiet_rail_collapse_expand_zero_english_enums_and_streaming_char_counter_fade
                         duration_ms: Some(38),
                     },
                     QuietStepItem {
+                        trace: Default::default(),
                         id: "q-2".to_owned(),
                         tool_name: "校验离线沙箱边界".to_owned(),
                         args_summary: "CSP nonce".to_owned(),
@@ -299,42 +303,50 @@ fn quiet_rail_collapse_expand_zero_english_enums_and_streaming_char_counter_fade
             ..ConversationThreadState::default()
         };
 
-        bot_conversation_view(
-            theme,
-            strings,
-            &bot,
-            &thread,
-            RuntimeCatalogState::default(),
-            WorkspaceAccessLevel::FullAccess,
-            None,
-            None,
-            false,
-            runtime_pop,
-            airspace,
-            noop_conversation_callbacks(),
-        )
+        // The process inspector belongs to the shell's shared right column.
+        peer_shell(ShellProps {
+            initial_theme: FrostTheme::Paper,
+            initial_snapshot: Some(RuntimeSnapshot {
+                ready: true,
+                connected: true,
+                locale: "zh-CN".into(),
+                bots: vec![sample_bot("ws-quiet", "Peer")],
+                conversations: HashMap::from([("ws-quiet".into(), thread)]),
+                ..RuntimeSnapshot::default()
+            }),
+            initial_view_mode: ShellViewMode::Main,
+            initial_work_panel_open: false,
+            subscribe_bridge: false,
+            ..ShellProps::default()
+        })
     }
 
     let root = nsh_testing::windowed_root::<QuietRailRoot>();
     let mut app =
         nsh_testing::Headless::start(desktop_config(root, Os::MacOs)).expect("start headless");
     app.first_render().expect("first render");
-    app.wait_for("2 步 · 1 处异常 · 查看过程记录")
+    app.wait_for("2 步 · 0.1s · 1 处异常")
         .expect("collapsed quiet rail rendered");
+    assert!(app.shows("正在处理…"));
     assert!(
         app.shows("已接收 42 字"),
         "placeholder char count displays before live text starts streaming"
     );
     assert!(
-        !app.shows("读取工作区基线"),
-        "step details must stay collapsed by default"
+        app.shows("查看过程记录") && !app.shows("git.overview") && !app.shows("CSP nonce"),
+        "the chat must contain only the trigger"
     );
-
-    app.press("2 步 · 1 处异常 · 查看过程记录")
-        .expect("expand quiet rail");
-    app.wait_for("读取工作区基线")
-        .expect("expanded quiet rail shows step 1");
-    assert!(app.shows("校验离线沙箱边界"));
+    app.press("id:inspect-m-q1").unwrap();
+    app.wait_for("id:process-panel").unwrap();
+    app.wait_for("git.overview").unwrap();
+    assert!(app.shows("CSP nonce"));
+    assert!(app.shows("38ms") && app.shows("95ms"));
+    app.press("id:process-step-1").unwrap();
+    app.wait_for("8/8 全部拦截").unwrap();
+    app.press("关闭过程记录").unwrap();
+    app.wait_for_gone("id:process-panel", Duration::from_secs(1))
+        .unwrap();
+    assert!(!app.shows("git.overview") && !app.shows("CSP nonce"));
 }
 
 #[test]
@@ -351,10 +363,13 @@ fn virtualized_10k_message_list_maintains_o1_work_counts_and_prepend_anchor() {
         let airspace = OverlayAirspaceCoordinator::new();
 
         let row_cbs = MessageRowCallbacks {
+            on_retry_delivery: Rc::new(|| {}),
+            on_check_status: Rc::new(|| {}),
+            on_retry_input: Rc::new(|_| {}),
             on_quote: Rc::new(|_| {}),
             on_jump_message: Rc::new(|_| {}),
             on_open_link: Rc::new(|_| {}),
-            on_expand_canvas: Rc::new(|| {}),
+            on_expand_canvas: None,
             cards: CardCallbacks {
                 on_open_matter: Rc::new(|_| {}),
                 on_answer_decision: Rc::new(|_, _, _, _, _, _| {}),
@@ -414,6 +429,7 @@ fn virtualized_10k_message_list_maintains_o1_work_counts_and_prepend_anchor() {
                 strings,
                 "Peer".to_owned(),
                 messages,
+                signal(false),
                 has_older,
                 placeholder,
                 highlighted,
@@ -741,7 +757,7 @@ fn canvas_and_mermaid_offline_sandbox_airspace_occlusion_and_attack_matrix() {
                 false,
                 true,
                 airspace,
-                Rc::new(|| {}),
+                None,
             ))
             .child(inline_mermaid_card(
                 theme,
@@ -788,6 +804,8 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
             excerpt: "上一条引用内容".to_owned(),
         }));
         let attachments = signal(vec![ComposerAttachmentPayload {
+            text: None,
+            blob_digest: None,
             id: "a-1".to_owned(),
             name: "trace.json".to_owned(),
             mime_type: "application/json".to_owned(),
@@ -804,6 +822,7 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
             loaded: true,
             engines: vec![
                 RuntimeEngineOption {
+                    diagnostic: None,
                     id: "peer".to_owned(),
                     kind: "peer".to_owned(),
                     display_name: "Peer Core".to_owned(),
@@ -812,6 +831,7 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
                     admitted: true,
                     supported_efforts: vec!["low".to_owned(), "high".to_owned()],
                     models: vec![RuntimeModelOption {
+                        supports_fast_mode: false,
                         id: "dyn-core-v9".to_owned(),
                         entry_id: None,
                         label: "Dynamic Core v9".to_owned(),
@@ -823,6 +843,7 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
                     }],
                 },
                 RuntimeEngineOption {
+                    diagnostic: None,
                     id: "codex".to_owned(),
                     kind: "codex".to_owned(),
                     display_name: "Codex".to_owned(),
@@ -831,6 +852,7 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
                     admitted: true,
                     supported_efforts: vec!["medium".to_owned(), "max".to_owned()],
                     models: vec![RuntimeModelOption {
+                        supports_fast_mode: false,
                         id: "dyn-codex-ultra".to_owned(),
                         entry_id: None,
                         label: "Dynamic Codex Ultra".to_owned(),
@@ -892,7 +914,8 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
                 quote,
                 attachments,
                 prediction_from_core: pred.clone(),
-                generating: false,
+                generating: signal(false),
+                editor: element_ref(),
                 narrow_three_pane: true,
                 access_level: WorkspaceAccessLevel::FullAccess,
                 git_overview: Some(git.clone()),
@@ -943,6 +966,15 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
     app.wait_for("Dynamic Codex Ultra")
         .expect("capsule updated in-place to Dynamic Codex Ultra");
 
+    assert!(app.shows("执行引擎"));
+    app.press("极高").unwrap();
+    app.wait_for("Dynamic Codex Ultra · 极高").unwrap();
+    assert!(
+        app.shows("· 极高"),
+        "selected effort must appear on the resting trigger"
+    );
+    app.press_key("Escape").unwrap();
+    assert!(!app.shows("执行引擎"));
     // Remove quote chip cleanly.
     app.press("移除引用").expect("remove quote chip");
     assert!(!app.shows("Peer：上一条引用内容"));
@@ -975,7 +1007,8 @@ fn composer_cjk_ime_composition_guard_blocks_enter_during_preedit_in_headless() 
             quote,
             attachments,
             prediction_from_core: None,
-            generating: false,
+            generating: signal(false),
+            editor: element_ref(),
             narrow_three_pane: false,
             access_level: WorkspaceAccessLevel::FullAccess,
             git_overview: None,
@@ -1118,7 +1151,7 @@ fn group_chat_thread_mention_picker_airspace_and_editor_2_to_6_validation() {
                     on_stop_turn: Rc::new(|_| {}),
                     on_load_older: Rc::new(|_| {}),
                     on_open_link: Rc::new(|_| {}),
-                    on_expand_canvas: Rc::new(|| {}),
+                    on_expand_canvas: None,
                 },
             ))
     }
@@ -1187,7 +1220,10 @@ fn wave2_shell_renders_conversation_decision_card_mermaid_and_composer_in_both_t
             "offline Mermaid card rendered on {os:?}"
         );
         assert!(app.shows("工作现场"), "right Work Panel rendered on {os:?}");
-        assert!(app.shows("3 步"), "quiet rail summary rendered on {os:?}");
+        assert!(
+            app.shows("3 步 · 0.2s"),
+            "quiet rail summary rendered on {os:?}"
+        );
         assert!(
             app.shows("查看过程记录"),
             "quiet rail toggle rendered on {os:?}"

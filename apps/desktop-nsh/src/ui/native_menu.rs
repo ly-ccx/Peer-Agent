@@ -4,7 +4,7 @@ use super::{
     airspace::{OVERLAY_CONTEXT_MENU, OverlayAirspaceCoordinator},
     controls::{OverflowMenuAction, icon_button},
     icons::PeerIconName,
-    theme::FrostTheme,
+    theme::{FONT_SIZE_META, FrostTheme},
 };
 use nsh_core::{
     element::{
@@ -12,7 +12,7 @@ use nsh_core::{
         desktop::{MenuItem, popup_menu, popup_menu_at},
         element_ref, next_frame, spawn,
     },
-    geometry::{Point, Points},
+    geometry::{Point, Points, px},
     prelude::*,
 };
 use std::rc::Rc;
@@ -81,6 +81,7 @@ pub(super) enum Anchor {
 pub(super) struct Item {
     pub label: String,
     pub disabled: bool,
+    pub checked: bool,
     pub action: Rc<dyn Fn()>,
 }
 impl Item {
@@ -88,6 +89,7 @@ impl Item {
         Self {
             label: label.into(),
             disabled: false,
+            checked: false,
             action: Rc::new(action),
         }
     }
@@ -123,6 +125,7 @@ pub(super) fn show(
             };
             let key = lease.key.clone();
             MenuItem::new(item.label)
+                .checked(item.checked)
                 .disabled(item.disabled)
                 .on_select(move || {
                     if !item.disabled
@@ -163,6 +166,78 @@ pub(super) fn show(
     true
 }
 
+pub(in crate::ui) fn menu_button(
+    theme: Signal<FrostTheme>,
+    label: String,
+    items: impl Fn() -> Vec<Option<Item>> + 'static,
+) -> View {
+    let button = element_ref();
+    let airspace = use_context::<OverlayAirspaceCoordinator>().unwrap_or_default();
+    let p = theme.get().palette();
+    let id = label.clone();
+    view()
+        .element_ref(&button)
+        .h(px(30.))
+        .px(px(9.))
+        .min_w_0()
+        .max_w(px(145.))
+        .rounded(px(8.))
+        .bg(p.control_fill)
+        .hover(move |s| s.bg(p.control_hover))
+        .cursor_pointer()
+        .label(label.clone())
+        .flex_row()
+        .items_center()
+        .gap(px(5.))
+        .child(
+            text(label)
+                .truncate()
+                .min_w_0()
+                .text_size(px(FONT_SIZE_META))
+                .text_color(p.graphite_base),
+        )
+        .child(crate::ui::icons::peer_icon(
+            PeerIconName::ChevronDown,
+            12.,
+            p.graphite_soft,
+        ))
+        .on_press(move || {
+            show(airspace, id.clone(), Anchor::Button(button), items(), || {});
+        })
+}
+
+pub(in crate::ui) fn picker(
+    theme: Signal<FrostTheme>,
+    selected: Signal<usize>,
+    options: Vec<(usize, String)>,
+    change: Rc<dyn Fn(usize)>,
+) -> View {
+    view().child(dynamic(move || {
+        let current = selected.get();
+        let label = options
+            .iter()
+            .find(|(id, _)| *id == current)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default();
+        let choices = options.clone();
+        let change = change.clone();
+        menu_button(theme, label, move || {
+            choices
+                .iter()
+                .map(|(id, label)| {
+                    let value = *id;
+                    let cb = change.clone();
+                    let mut item = Item::new(label.clone(), move || {
+                        selected.set(value);
+                        cb(value)
+                    });
+                    item.checked = current == value;
+                    Some(item)
+                })
+                .collect()
+        })
+    }))
+}
 pub(super) fn overflow(
     theme: Signal<FrostTheme>,
     airspace: OverlayAirspaceCoordinator,
@@ -190,6 +265,7 @@ pub(super) fn overflow(
                     Some(Item {
                         label: item.label.clone(),
                         disabled: item.disabled,
+                        checked: item.checked,
                         action: item.action.clone(),
                     })
                 })
@@ -215,6 +291,7 @@ impl From<OverflowMenuAction> for Item {
         Self {
             label: a.label,
             disabled: false,
+            checked: false,
             action: a.on_select,
         }
     }

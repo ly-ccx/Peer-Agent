@@ -28,8 +28,8 @@ use crate::{
         icons::{PeerIconName, peer_icon},
         matter::focus_slot::{DeliveryReviewKind, MatterFocusSlot},
         theme::{
-            FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_STACK_MONO, FrostTheme,
-            RADIUS_CHIP, RADIUS_CONTROL, RADIUS_ROW, StatusTone,
+            FONT_SIZE_META, FONT_SIZE_MICRO, FONT_STACK_MONO, FrostTheme, RADIUS_CHIP,
+            RADIUS_CONTROL, RADIUS_ROW, StatusTone,
         },
     },
 };
@@ -49,6 +49,7 @@ pub struct FocusCardCallbacks {
     pub on_open_diff: Rc<dyn Fn(Option<String>)>,
     pub on_stop_run: Rc<dyn Fn(String)>,
     pub on_retry_finalization: Rc<dyn Fn()>,
+    pub on_review_exit: Rc<dyn Fn(Vec<String>)>,
     pub on_request_force_close: Rc<dyn Fn(String)>,
     pub on_reopen: Rc<dyn Fn()>,
 }
@@ -153,7 +154,7 @@ fn decision_gate_focus_card(
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .child(status_dot(StatusTone::Warn, 7.0, None, p))
+                        .child(status_dot(StatusTone::Warning, 7.0, None, p))
                         .child(
                             text(strings.decision_needs_you)
                                 .text_size(px(FONT_SIZE_META))
@@ -163,21 +164,12 @@ fn decision_gate_focus_card(
                 )
                 .child(neutral_badge(theme, "P1")),
         )
-        .child(
-            text(gate.prompt.clone())
-                .text_size(px(FONT_SIZE_BODY))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.graphite_base),
-        );
+        .child(super::prose(theme, strings, &gate.prompt));
 
     if let Some(ref ctx_md) = gate.context_md
         && !ctx_md.trim().is_empty()
     {
-        card = card.child(
-            text(ctx_md.clone())
-                .text_size(px(FONT_SIZE_MICRO))
-                .text_color(p.graphite_soft),
-        );
+        card = card.child(super::prose(theme, strings, ctx_md));
     }
 
     let mut opts_col = view().flex_col().gap(px(6.0));
@@ -276,7 +268,7 @@ fn failure_receipt_focus_card(
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(status_dot(StatusTone::Danger, 7.0, None, p))
+                    .child(status_dot(StatusTone::Error, 7.0, None, p))
                     .child(
                         text(failure.friendly_message.clone())
                             .text_size(px(FONT_SIZE_META))
@@ -350,10 +342,10 @@ fn delivery_review_focus_card(
 ) -> View {
     let p = theme.get().palette();
     let tone = match kind {
-        DeliveryReviewKind::Conflicts { .. } => StatusTone::Danger,
-        DeliveryReviewKind::DirtyWorktree { .. } => StatusTone::Warn,
+        DeliveryReviewKind::Conflicts { .. } => StatusTone::Error,
+        DeliveryReviewKind::DirtyWorktree { .. } => StatusTone::Warning,
         DeliveryReviewKind::MergeReady { .. } | DeliveryReviewKind::CandidateAcceptance { .. } => {
-            StatusTone::Good
+            StatusTone::Success
         }
     };
 
@@ -383,11 +375,7 @@ fn delivery_review_focus_card(
                         ),
                 ),
         )
-        .child(
-            text(detail.to_owned())
-                .text_size(px(FONT_SIZE_MICRO))
-                .text_color(p.graphite_soft),
-        );
+        .child(super::prose(theme, strings, detail));
 
     match kind {
         DeliveryReviewKind::Conflicts { conflict_files } => {
@@ -578,7 +566,7 @@ fn active_run_focus_card(
                         .items_center()
                         .gap(px(6.0))
                         .min_w_0()
-                        .child(status_dot(StatusTone::Active, 7.0, None, p))
+                        .child(status_dot(StatusTone::Running, 7.0, None, p))
                         .child(
                             text(title.to_owned())
                                 .text_size(px(FONT_SIZE_META))
@@ -591,11 +579,7 @@ fn active_run_focus_card(
                     row.child(neutral_badge(theme, el))
                 }),
         )
-        .child(
-            text(detail.to_owned())
-                .text_size(px(FONT_SIZE_MICRO))
-                .text_color(p.graphite_soft),
-        )
+        .child(super::prose(theme, strings, detail))
         .child(
             view()
                 .flex_row()
@@ -641,9 +625,9 @@ fn finalization_focus_card(
                 .gap(px(6.0))
                 .child(status_dot(
                     if blockers.is_empty() {
-                        StatusTone::Good
+                        StatusTone::Success
                     } else {
-                        StatusTone::Warn
+                        StatusTone::Warning
                     },
                     7.0,
                     None,
@@ -656,11 +640,7 @@ fn finalization_focus_card(
                         .text_color(p.graphite_base),
                 ),
         )
-        .child(
-            text(detail.to_owned())
-                .text_size(px(FONT_SIZE_MICRO))
-                .text_color(p.graphite_soft),
-        );
+        .child(super::prose(theme, strings, detail));
 
     if !blockers.is_empty() {
         let mut bl = view()
@@ -816,7 +796,7 @@ fn settled_strip_card(
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .child(status_dot(StatusTone::Good, 6.0, None, p))
+                        .child(status_dot(StatusTone::Success, 6.0, None, p))
                         .child(
                             text(title.to_owned())
                                 .text_size(px(FONT_SIZE_META))
@@ -833,11 +813,7 @@ fn settled_strip_card(
                     ))
                 }),
         )
-        .child(
-            text(detail.to_owned())
-                .text_size(px(FONT_SIZE_MICRO))
-                .text_color(p.graphite_soft),
-        );
+        .child(super::prose(theme, strings, detail));
 
     if !preserved_blockers.is_empty() {
         let mut bl = view().flex_col().gap(px(3.0)).pt(px(4.0)).child(

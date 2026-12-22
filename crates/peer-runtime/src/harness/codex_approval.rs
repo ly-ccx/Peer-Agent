@@ -107,6 +107,21 @@ impl CodexApprovalBridge {
         cancel: &CancellationToken,
         observe: &mut (dyn FnMut(CodexObservation) + Send),
     ) -> Result<Option<CodexObservation>, &'static str> {
+        self.review_checked(harness, host, ticket, item, cancel, observe, &|_| !self.2)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn review_checked(
+        &self,
+        harness: &mut CodexAppServerHarness,
+        host: &mut DirectTurnToolExecutor<'_>,
+        ticket: uuid::Uuid,
+        item: Value,
+        cancel: &CancellationToken,
+        observe: &mut (dyn FnMut(CodexObservation) + Send),
+        current: &(dyn Fn(&Value) -> bool + Sync),
+    ) -> Result<Option<CodexObservation>, &'static str> {
         let alias = if item["type"] == "fileChange" {
             FILE_ALIAS
         } else {
@@ -116,7 +131,7 @@ impl CodexApprovalBridge {
             .as_str()
             .ok_or("runtime_approval_missing")?
             .to_owned();
-        if !harness.direct_scope_covers(&item) {
+        if !current(&item) || !harness.direct_scope_covers(&item) {
             harness.resolve_direct_ticket(ticket, false).await?;
             return Ok(Some(declined_codex_item(item)));
         }
@@ -159,7 +174,7 @@ impl CodexApprovalBridge {
                         .map_err(|err| err.0);
                 }
                 allowed = &mut admission => {
-                    if allowed.is_err() || projection.check().is_err() {
+                    if allowed.is_err() || projection.check().is_err() || cancel.is_cancelled() || !current(&declined_snapshot) {
                         harness.resolve_direct_ticket(ticket, false).await?;
                         return Ok(Some(declined_codex_item(declined_snapshot)));
                     }
@@ -177,16 +192,20 @@ impl CodexApprovalBridge {
                     result = &mut effect => {
                         effect_ended = true;
                         result.map_err(|err| err.0)?;
-                        return Err("runtime_attempt_effect_unknown");
+                        return Err(harness.approval_gap("effect_ended"));
                     },
                     result = harness.drive(CodexOperation::Next) => result?,
                 };
                 match &observation {
                     CodexObservation::Item { completed: true, item } if item["id"] == id => break observation,
-                    CodexObservation::Completed { .. } => return Err("runtime_attempt_effect_unknown"),
+                    CodexObservation::Completed { .. } => return Err(harness.approval_gap("terminal_before_item")),
                     CodexObservation::Approval { ticket, .. } => {
                         harness.resolve_direct_ticket(*ticket, false).await?;
                     }
+                    CodexObservation::Item{completed:true,item}
+                        if self.2 && self.3==Some(LocalAccessLevel::AskBeforeLocal)
+                        && matches!(item["type"].as_str(),Some("fileChange"|"commandExecution"))
+                        && item["status"]!="declined" => return Err("runtime_approval_missing"),
                     _ => observe(observation),
                 }
             };

@@ -19,6 +19,7 @@ fn install(dir: &Path, name: &str, contents: &str) -> PathBuf {
 }
 fn identity(kind: RuntimeKind) -> RuntimeFrozenIdentity {
     RuntimeFrozenIdentity {
+        fast_mode: None,
         run_runtime_kind: kind,
         runtime_instance_id: "local:fixture".into(),
         manifest_id: None,
@@ -181,6 +182,7 @@ async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
         assert_eq!(
             h.drive(Op::Next).await,
             Ok(Event::Completed {
+                usage: None,
                 attempt: "attempt".into(),
                 status: "interrupted".into(),
                 failure: None,
@@ -282,6 +284,7 @@ async fn codex_resume_replaces_only_a_missing_rollout_and_checks_reviewer() {
             assert_eq!(
                 driver.drive(Op::Next).await,
                 Ok(Event::Completed {
+                    usage: None,
                     attempt: runtime.attempt_id.clone(),
                     status: "failed".into(),
                     failure: Some(CodexTurnFailure::Unauthorized),
@@ -595,14 +598,15 @@ fi
 
 #[tokio::test]
 async fn codex_local_image_uses_isolated_tempdir_cleans_up_and_schema_detects_image_support() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().canonicalize().unwrap();
-    let capture = home.join("codex-turn-start.json");
-    let script = install(
-        &home,
-        "codex-image-mock",
-        &format!(
-            r#"#!/usr/bin/env python3
+    for fast in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let capture = home.join("codex-turn-start.json");
+        let script = install(
+            &home,
+            "codex-image-mock",
+            &format!(
+                r#"#!/usr/bin/env python3
 import json, os, stat, sys
 
 capture_path = {capture:?}
@@ -613,7 +617,7 @@ if len(sys.argv) >= 3 and sys.argv[2] == "generate-json-schema":
         json.dump({{"properties": {{"cwd": {{}}, "model": {{}}, "sandbox": {{}}, "approvalPolicy": {{}}, "approvalsReviewer": {{}}}}}}, f)
     with open(os.path.join(out, "v2", "TurnStartParams.json"), "w") as f:
         json.dump({{
-            "properties": {{"threadId": {{}}, "input": {{}}, "model": {{}}, "effort": {{}}}},
+            "properties": {{"threadId": {{}}, "input": {{}}, "model": {{}}, "effort": {{}}, "serviceTierForTurn": {{}}}},
             "definitions": {{
                 "UserInput": {{
                     "oneOf": [
@@ -634,6 +638,8 @@ for line in sys.stdin:
     mid = msg.get("id")
     if method == "initialize":
         sys.stdout.write(json.dumps({{"id": mid, "result": {{"userAgent": "codex-mock/1.0"}}}}) + "\n")
+    elif method == "model/list":
+        print(json.dumps({{"id":mid,"result":{{"data":[{{"model":"gpt-5","hidden":False,"supportedReasoningEfforts":[],"serviceTiers":[{{"id":"fast"}}]}}]}}}}))
     elif method == "thread/start":
         cwd = msg["params"]["cwd"]
         sys.stdout.write(json.dumps({{
@@ -655,7 +661,7 @@ for line in sys.stdin:
         st_dir = os.stat(os.path.dirname(p))
         with open(capture_path, "w") as f:
             json.dump({{
-                "input": inp,
+                "input": inp,"params":msg["params"],
                 "exists": os.path.isfile(p),
                 "fileMode": stat.S_IMODE(st_file.st_mode),
                 "dirMode": stat.S_IMODE(st_dir.st_mode),
@@ -668,61 +674,77 @@ for line in sys.stdin:
         }}) + "\n")
     sys.stdout.flush()
 "#,
-            capture = capture.to_string_lossy()
-        ),
-    );
-    let launch = super::cli_resolve::fixture_launch(&script);
-    let caps = super::codex::schema(&launch, &home).await.unwrap();
-    assert_eq!(caps.supports_image_input, Some(true));
+                capture = capture.to_string_lossy()
+            ),
+        );
+        let launch = super::cli_resolve::fixture_launch(&script);
+        let (models, caps) = super::codex::inspect(&launch, &home).await.unwrap();
+        assert!(models.routing_models[0].supports_fast_mode);
+        assert_eq!(caps.supports_image_input, Some(true));
 
-    let cid = conversation(&home);
-    let transcript =
-        super::HarnessTranscript::new(&home, &cid, "bot", None, super::HarnessRole::Direct);
-    let mut harness = super::CodexAppServerHarness::connect(&launch, &home, &home)
+        let cid = conversation(&home);
+        let transcript =
+            super::HarnessTranscript::new(&home, &cid, "bot", None, super::HarnessRole::Direct);
+        let mut harness = super::CodexAppServerHarness::connect_production(
+            &home,
+            peer_protocol::LocalAccessLevel::RestrictedLocal,
+            &peer_protocol::runtime_harness::RuntimeBinding {
+                kind: RuntimeKind::Codex,
+                model: Some("gpt-5".into()),
+                fast_mode: Some(fast),
+                ..Default::default()
+            },
+            super::AdmittedCodexLaunch(launch, fast),
+        )
         .await
         .unwrap();
-    harness
-        .drive(Op::Open {
-            model: None,
-            resume: None,
-        })
-        .await
-        .unwrap();
-    let img = super::ExternalImageAttachment {
-        mime_type: "image/png".into(),
-        bytes: b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec(),
-        name: Some("secret.png".into()),
-    };
-    harness
-        .drive(Op::Start {
-            identity: Box::new(identity(RuntimeKind::Codex)),
-            transcript: Box::new(transcript),
-            input: "check image".into(),
-            images: vec![img],
-        })
-        .await
-        .unwrap();
-    assert!(matches!(
-        harness.drive(Op::Next).await.unwrap(),
-        Event::Completed { status, .. } if status == "completed"
-    ));
-    let recorded: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
-    assert_eq!(recorded["exists"], true);
-    assert_eq!(recorded["dirMode"], 0o700);
-    assert_eq!(recorded["fileMode"], 0o600);
-    let dir_path = PathBuf::from(recorded["dirPath"].as_str().unwrap());
-    assert!(!dir_path.to_string_lossy().contains(".peer-agent"));
-    // Tempdir must already be deleted once turn/completed finished.
-    assert!(!dir_path.exists());
-    let items = recorded["input"].as_array().unwrap();
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0]["type"], "localImage");
-    assert_eq!(
-        items[1],
-        serde_json::json!({"type": "text", "text": "check image"})
-    );
-    harness.drive(Op::Close).await.unwrap();
+        harness
+            .drive(Op::Open {
+                model: None,
+                resume: None,
+            })
+            .await
+            .unwrap();
+        let img = super::ExternalImageAttachment {
+            mime_type: "image/png".into(),
+            bytes: b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec(),
+            name: Some("secret.png".into()),
+        };
+        harness
+            .drive(Op::Start {
+                identity: Box::new(identity(RuntimeKind::Codex)),
+                transcript: Box::new(transcript),
+                input: "check image".into(),
+                images: vec![img],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            harness.drive(Op::Next).await.unwrap(),
+            Event::Completed { status, .. } if status == "completed"
+        ));
+        let recorded: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
+        assert_eq!(
+            recorded["params"].get("serviceTierForTurn"),
+            fast.then(|| json!("fast")).as_ref()
+        );
+        assert_eq!(recorded["exists"], true);
+        assert_eq!(recorded["dirMode"], 0o700);
+        assert_eq!(recorded["fileMode"], 0o600);
+        let dir_path = PathBuf::from(recorded["dirPath"].as_str().unwrap());
+        assert!(!dir_path.to_string_lossy().contains(".peer-agent"));
+        // Tempdir must already be deleted once turn/completed finished.
+        assert!(!dir_path.exists());
+        let items = recorded["input"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["type"], "localImage");
+        assert_eq!(
+            items[1],
+            serde_json::json!({"type": "text", "text": "check image"})
+        );
+        harness.drive(Op::Close).await.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -50,6 +50,7 @@ pub struct ExternalToolFact {
 
 pub struct WorkerTransport<'a> {
     pub home: &'a Path,
+    pub primary: Option<&'a Path>,
     pub cwd: &'a Path,
     pub instance: &'a FrozenRuntimeInstance,
     pub binding: &'a RuntimeBinding,
@@ -238,6 +239,10 @@ impl WorkerTransport<'_> {
             };
             episode.identity.model = Some(model);
             episode.identity.effort = episode.identity.effort.or(effort);
+            let scope=std::sync::Mutex::new(if self.permissions==RuntimePermissionTranslator::ReadOnly{None}else{
+                Some(episode.tools.as_deref().ok_or("runtime_checkout_unverified")?.codex_checkout(&episode.identity,self.primary)?)
+            });
+            let identity=episode.identity.clone();
             (episode.freeze)(&episode.identity, &id)?;
             if episode.cancel.is_cancelled() {
                 return Ok(WorkerCompletion::Cancelled);
@@ -277,19 +282,26 @@ impl WorkerTransport<'_> {
                         let tools = episode.tools.as_deref_mut().ok_or("task_turn_tools_denied")?;
                         let mut on_nested = |nested| collector.observe(nested, episode.observe);
                         if let Some(event) = bridge
-                            .review_observed(
+                            .review_checked(
                                 driver,
                                 tools,
                                 ticket,
                                 item,
                                 episode.cancel,
                                 &mut on_nested,
+                                &|proposed| (episode.authority)() && scope.lock().ok().as_deref().and_then(Option::as_ref).is_some_and(|s|s.covers(&identity,self.cwd,proposed)),
                             )
                             .await?
                         {
                             collector.observe(event, episode.observe);
                         }
                     }
+                    // An approved item settles inside review_checked. Unmediated
+                    // completion cannot prove an Ask grant, even for a live CLI.
+                    CodexObservation::Item{completed:true,ref item}
+                        if self.permissions==RuntimePermissionTranslator::Ask
+                        && matches!(item["type"].as_str(),Some("fileChange"|"commandExecution"))
+                        && item["status"]!="declined" => return Err("runtime_approval_missing"),
                     event => collector.observe(event, episode.observe),
                 }
             }
@@ -1594,6 +1606,7 @@ mod resume_tests {
     #[test]
     fn claude_worker_binding_propagates_model_and_effort() {
         let mut identity = RuntimeFrozenIdentity {
+            fast_mode: None,
             run_runtime_kind: RuntimeKind::ClaudeCode,
             runtime_instance_id: "local:claude_code".into(),
             manifest_id: None,

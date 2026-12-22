@@ -91,6 +91,7 @@ mod tests {
 
     fn sample_entry(provider_id: &str, model_id: &str, display_name: &str) -> ModelCatalogEntry {
         ModelCatalogEntry {
+            supports_fast_mode: false,
             provider_id: provider_id.into(),
             model_id: model_id.into(),
             entry_id: Some(format!("{provider_id}:{model_id}")),

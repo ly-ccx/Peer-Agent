@@ -62,6 +62,7 @@ pub struct GroupEditorCallbacks {
 
 /// Renders the Frost v2 modal overlay for creating or editing a 2–6 Bot group chat.
 pub fn group_editor_modal(
+    presence: crate::ui::motion::Presence,
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     mode: GroupEditorMode,
@@ -96,7 +97,6 @@ pub fn group_editor_modal(
 
     let p = theme.get().palette();
     let dark = theme.get().is_dark();
-    let ring = p.focus_ring;
     let hover_bg = p.paper_hover;
     let heading = if editing_meta.is_some() {
         strings.group_editor_edit_title
@@ -169,11 +169,7 @@ pub fn group_editor_modal(
                         .placeholder(strings.group_editor_name_placeholder)
                         .placeholder_color(p.graphite_mute)
                         .caret_color(p.graphite_base)
-                        .focus_visible(move |s| {
-                            s.outline(px(2.0))
-                                .outline_offset(px(1.0))
-                                .outline_color(ring)
-                        })
+                        .focus_visible(move |s| s.bg(theme.get().palette().control_hover))
                         .value(move || title_sig.get())
                         .on_change(move |v: &str| title_sig.set(v.to_owned()))
                         .label(strings.group_editor_name_label),
@@ -206,11 +202,7 @@ pub fn group_editor_modal(
                         .placeholder(strings.group_editor_desc_placeholder)
                         .placeholder_color(p.graphite_mute)
                         .caret_color(p.graphite_base)
-                        .focus_visible(move |s| {
-                            s.outline(px(2.0))
-                                .outline_offset(px(1.0))
-                                .outline_color(ring)
-                        })
+                        .focus_visible(move |s| s.bg(theme.get().palette().control_hover))
                         .value(move || desc_sig.get())
                         .on_change(move |v: &str| desc_sig.set(v.to_owned()))
                         .label(strings.group_editor_desc_label),
@@ -296,6 +288,12 @@ pub fn group_editor_modal(
                     .items_center()
                     .gap(px(9.0))
                     .cursor_pointer()
+                    .border_1()
+                    .border_color(if is_checked {
+                        pal.graphite_base
+                    } else {
+                        pal.hairline.opacity(0.)
+                    })
                     .bg(if is_checked {
                         pal.control_fill
                     } else {
@@ -515,6 +513,8 @@ pub fn group_editor_modal(
         }));
 
     overlay()
+        .pointer_events(move || presence.pointer())
+        .accessibility_elements_hidden(move || !presence.interactive.get())
         .w_full()
         .h_full()
         .child(
@@ -522,6 +522,7 @@ pub fn group_editor_modal(
                 .absolute()
                 .inset_0()
                 .bg(p.graphite_base.opacity(if dark { 0.45 } else { 0.18 }))
+                .bind_opacity(&presence.scrim)
                 .on_press(move || close_backdrop()),
         )
         .child(
@@ -530,7 +531,7 @@ pub fn group_editor_modal(
                 .inset_0()
                 .items_center()
                 .justify_center()
-                .child(modal_card),
+                .child(presence.bind(view().child(modal_card))),
         )
         .into_element()
 }

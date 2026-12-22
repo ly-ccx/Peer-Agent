@@ -124,6 +124,7 @@ export interface BotCapabilityPolicy {
 export type RuntimeKind = 'peer' | 'codex' | 'claude_code' | 'acp';
 
 export interface RuntimeBinding {
+  readonly fastMode?: boolean;
   readonly kind: RuntimeKind;
   readonly instanceId?: string;
   readonly model?: string;
@@ -522,6 +523,8 @@ export const AGENT_TURN_DISPLAY_CONTRACT = 2 as const;
 
 /** Ephemeral interactive-turn presentation, including explicit wake retries. No hidden reasoning or Evidence. */
 export interface ProjectAgentActivity {
+  readonly runtimeContextUsage?: { readonly used: number; readonly size?: number };
+  readonly usage?: { readonly inputTokens: number; readonly outputTokens: number; readonly cacheReadTokens: number; readonly cacheWriteTokens: number; readonly totalTokens: number };
   /** Same-turn successful local file results only; navigation hints never grant access. */
   readonly resourceReferences?: readonly import('./document-reference.ts').BotResourceReferenceHint[];
   readonly workspaceId: string;

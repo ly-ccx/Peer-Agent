@@ -30,7 +30,7 @@ use crate::{
         },
         theme::{
             CARD_HEADER_HEIGHT, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostTheme,
-            RADIUS_CHIP, RADIUS_ROW, StatusTone, WORK_PANEL_WIDTH,
+            RADIUS_CHIP, RADIUS_ROW, StatusTone,
         },
     },
 };
@@ -47,7 +47,7 @@ pub struct MatterDetailCallbacks {
     pub on_open_evidence_file: Rc<dyn Fn(String)>,
     pub on_load_more_events: Rc<dyn Fn()>,
     pub on_open_external_url: Rc<dyn Fn(String)>,
-    pub on_expand_canvas: Rc<dyn Fn()>,
+    pub on_expand_canvas: crate::ui::canvas::ExpandCanvas,
     pub focus: FocusCardCallbacks,
 }
 
@@ -88,7 +88,7 @@ pub fn matter_detail_card(
             } else {
                 strings.state_working
             };
-            (lbl.to_owned(), StatusTone::Active)
+            (lbl.to_owned(), StatusTone::from_status(&detail.status))
         });
 
     let back_cb = Rc::clone(&callbacks.on_back_to_overview);
@@ -108,6 +108,9 @@ pub fn matter_detail_card(
 
     use crate::ui::native_menu::Item;
     let items = vec![
+        Item::new(strings.matter_open_in_window, move || {
+            open_win_cb(mid_win.clone())
+        }),
         Item::new(strings.matter_export_md, move || {
             export_cb(mid_export.clone())
         }),
@@ -180,17 +183,9 @@ pub fn matter_detail_card(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(3.0))
+                .gap(px(5.0))
                 .flex_shrink_0()
-                .child(icon_button(
-                    theme,
-                    PeerIconName::Maximize,
-                    13.5,
-                    26.0,
-                    strings.matter_open_in_window,
-                    || false,
-                    move || open_win_cb(mid_win.clone()),
-                ))
+                .child(crate::ui::work_panel::expand_button(theme, locale))
                 .child(crate::ui::native_menu::overflow(
                     theme,
                     airspace,
@@ -299,7 +294,7 @@ pub fn matter_detail_card(
         on_open_evidence_file: Rc::clone(&callbacks.on_open_evidence_file),
         on_load_more_events: Rc::clone(&callbacks.on_load_more_events),
         on_open_external_url: Rc::clone(&callbacks.on_open_external_url),
-        on_expand_canvas: Rc::clone(&callbacks.on_expand_canvas),
+        on_expand_canvas: callbacks.on_expand_canvas.clone(),
     };
 
     // ── Three-Zone Body (zero horizontal rules between zones) ──
@@ -325,7 +320,14 @@ pub fn matter_detail_card(
                                 .text_color(p.graphite_base),
                         ),
                 )
-                .child(neutral_badge(theme, format!("rev {}", detail.revision))),
+                .child(neutral_badge(
+                    theme,
+                    if locale.is_zh() {
+                        format!("版本 {}", detail.revision)
+                    } else {
+                        format!("Revision {}", detail.revision)
+                    },
+                )),
         )
         .child(
             text(detail.title.clone())
@@ -334,19 +336,62 @@ pub fn matter_detail_card(
                 .text_color(p.graphite_base),
         )
         .when(!detail.goal.trim().is_empty(), |col| {
-            col.child(
-                text(detail.goal.clone())
-                    .text_size(px(FONT_SIZE_MICRO))
-                    .text_color(p.graphite_soft),
-            )
+            col.child(super::prose(theme, strings, &detail.goal))
         });
 
+    let wide = crate::ui::work_panel::width();
+    let panel = crate::ui::columns::current();
     floating_card(theme)
         .relative()
-        .w(px(WORK_PANEL_WIDTH))
+        .style_with(move |s| {
+            if wide.get() {
+                s.flex_1().min_w_0().w_full()
+            } else {
+                s.w(px(panel.right()))
+            }
+        })
         .flex_shrink_0()
         .flex_col()
         .child(zone1_header)
+        .when(
+            !detail.fenced_sessions.is_empty() || detail.cancel_settling,
+            |v| {
+                let zh = locale.is_zh();
+                let check = if zh {
+                    "复核退出状态"
+                } else {
+                    "Review exit status"
+                };
+                let sessions = detail.fenced_sessions.clone();
+                let cb = callbacks.focus.on_review_exit.clone();
+                let message = match (zh, detail.status == "cancelled" || detail.cancel_settling) {
+                    (true, true) => "已取消，执行退出待核。关联目录暂保持隔离保护。",
+                    (true, false) => "执行退出待核，关联目录暂保持隔离保护。",
+                    (false, true) => {
+                        "Cancelled. Exit pending verification. The folder stays isolated."
+                    }
+                    _ => "Exit pending verification. The folder stays isolated.",
+                };
+                v.child(
+                    view()
+                        .p(px(12.))
+                        .gap(px(6.))
+                        .child(
+                            text(message)
+                                .text_color(p.graphite_base)
+                                .text_size(px(FONT_SIZE_META)),
+                        )
+                        .when(!sessions.is_empty(), |v| {
+                            v.child(crate::ui::controls::secondary_button(
+                                theme,
+                                check,
+                                Some(PeerIconName::Refresh),
+                                move || cb(sessions.clone()),
+                            ))
+                        }),
+                )
+            },
+        )
         .child(
             scroll().flex_1().child(
                 view()
@@ -354,6 +399,12 @@ pub fn matter_detail_card(
                     .flex_col()
                     .gap(px(12.0))
                     .child(status_subhead)
+                    .children(crate::ui::checkout::section(
+                        theme,
+                        locale,
+                        &detail.workspace_id,
+                        Some(&detail.matter_id),
+                    ))
                     .child(force_modal)
                     // Zone 2 · Exclusive Single-Focus Card
                     .child(matter_focus_slot_view(

@@ -358,7 +358,26 @@ impl HarnessTranscript {
             attrs["upstreamSessionId"] = json!(session);
             attrs["upstreamEventId"] = json!(event);
         }
+        let service_tier = (f.run_runtime_kind == RuntimeKind::Codex && f.fast_mode == Some(true))
+            .then(|| "fast".to_owned());
+        if let Some(fast) = f.fast_mode {
+            attrs["fastMode"] = json!(fast);
+        }
+        if let Some(ref tier) = service_tier {
+            attrs["serviceTier"] = json!(tier);
+        }
         let mut priced = usage.clone();
+        if f.run_runtime_kind == RuntimeKind::Acp {
+            if let Some(manifest) = &f.manifest_id {
+                attrs["runtimeChannel"] = json!(manifest);
+            }
+            if priced.provider_request_count == 0 {
+                // Exactly one ACP session/prompt was observed. The engine's
+                // internal provider fan-out is unknown, never infer it from steps.
+                attrs["requestCountBasis"] = json!("acp_prompt");
+                priced.provider_request_count = 1;
+            }
+        }
         if f.run_runtime_kind == RuntimeKind::Codex
             && let Some((event, model)) = event.zip(f.model.as_deref())
         {
@@ -374,6 +393,8 @@ impl HarnessTranscript {
                 &PricingContext::default(),
             ) {
                 priced.request_breakdown.push(RequestSpend {
+                    fast_mode: f.fast_mode,
+                    service_tier,
                     id: event.into(),
                     at,
                     group_id: f.runtime_instance_id.clone(),

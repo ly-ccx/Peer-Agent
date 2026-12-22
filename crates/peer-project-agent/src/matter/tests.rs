@@ -824,7 +824,7 @@ fn matter_cancellation_waits_for_run_settlement() {
     let cancelled = service
         .cancel(scope, "stop", id, versions(1, 1), "Stop requested")
         .unwrap();
-    assert_ne!(cancelled.receipt["status"], "cancelled");
+    assert_eq!(cancelled.receipt["status"], "cancelled");
     assert_eq!(
         service.get(scope, id, &DetailPage::default()).unwrap()["matter"]["cancelSettling"],
         true
@@ -1272,7 +1272,7 @@ fn blank_cancel_archives_drafts_failed_runs_and_active_work() {
             "Cancelled by user",
         )
         .unwrap();
-    assert_ne!(cancelled.receipt["status"], "cancelled");
+    assert_eq!(cancelled.receipt["status"], "cancelled");
     let settling = service
         .get(scope, &active_id, &DetailPage::default())
         .unwrap();

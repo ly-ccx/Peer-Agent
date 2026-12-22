@@ -626,7 +626,7 @@ impl MatterKernelV10 {
         selected_ids.extend(active_ids.iter().cloned());
         selected_ids.extend(closed_ids);
 
-        let hydrated = hydrate_selected_matters(
+        let mut hydrated = hydrate_selected_matters(
             &tx,
             w,
             &selected_ids,
@@ -634,6 +634,11 @@ impl MatterKernelV10 {
             opts.activity_limit.min(512),
             opts.compact_payloads,
         )?;
+        // SQL hydrates in Matter-number order, potentially across several batches.
+        // Restore the active partition before the API applies the shared page cursor.
+        hydrated
+            .matters
+            .sort_by_key(|m| !active_ids.contains(&m.matter_id));
         let active_terminal_count = hydrated
             .matters
             .iter()
@@ -1604,6 +1609,21 @@ pub(super) fn attach_failure_origin(tx: &Connection, l: &str, row: &mut Value) -
             params![l, id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        if row["payload"]["causeCode"] == "MODEL_MISMATCH" {
+            let frozen: Option<String> = tx.query_row(
+                "SELECT binding_json FROM input_admissions WHERE logical_conversation_id=? AND input_ref=?",
+                params![l, anchor], |r| r.get(0)).optional()?.flatten();
+            if let Some(a) = frozen
+                .and_then(|s| serde_json::from_str::<super::attempts::InputAdmission>(&s).ok())
+            {
+                row["identityCheck"] = json!({
+                    "runtimeKind": a.binding.kind,
+                    "enteredRunning": turn.is_some(),
+                    "digestEmptyAtFreeze": a.provider_digest.is_empty(),
+                    "mismatchScope": if a.provider_digest.starts_with("external:v2:") { "external_binding" } else { "catalog_or_legacy" }
+                });
+            }
+        }
         row["turnId"] = json!(turn);
         row["inputAnchor"] = json!(anchor);
         row["failedAt"] = json!(crate::lease::stamp(updated).map_err(|_| Error::Corrupt)?);

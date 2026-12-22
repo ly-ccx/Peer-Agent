@@ -57,6 +57,15 @@ pub fn conversation_cards_view(
     cards: &[ConversationCard],
     callbacks: &CardCallbacks,
 ) -> View {
+    anchored_cards(theme, strings, cards, callbacks, None)
+}
+pub(super) fn anchored_cards(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    cards: &[ConversationCard],
+    callbacks: &CardCallbacks,
+    anchor: Option<String>,
+) -> View {
     if cards.is_empty() {
         return view();
     }
@@ -83,6 +92,7 @@ pub fn conversation_cards_view(
                 strings,
                 fail.clone(),
                 Rc::clone(&callbacks.on_retry_turn),
+                anchor.clone(),
             ),
         };
         stack = stack.child(el);
@@ -137,7 +147,7 @@ pub fn decision_gate_card(
                     .gap(px(8.0))
                     .min_w_0()
                     .flex_1()
-                    .child(status_dot(StatusTone::Good, 7.0, None, p))
+                    .child(status_dot(StatusTone::Success, 7.0, None, p))
                     .child(
                         text(compact_line)
                             .text_size(px(FONT_SIZE_META))
@@ -190,7 +200,7 @@ pub fn decision_gate_card(
                         .flex_row()
                         .items_center()
                         .gap(px(7.0))
-                        .child(status_dot(StatusTone::Warn, 7.0, None, p))
+                        .child(status_dot(StatusTone::Warning, 7.0, None, p))
                         .child(
                             text(strings.decision_needs_you)
                                 .text_size(px(FONT_SIZE_META))
@@ -305,7 +315,6 @@ pub fn decision_gate_card(
         let mid_e = gate.matter_id.clone();
         let gid_e = gate.gate_id.clone();
         let qid_e = gate.question_id.clone();
-        let ring = p.focus_ring;
 
         card = card.child(
             view()
@@ -325,11 +334,7 @@ pub fn decision_gate_card(
                         .placeholder(strings.free_text_placeholder)
                         .placeholder_color(p.graphite_mute)
                         .caret_color(p.graphite_base)
-                        .focus_visible(move |s| {
-                            s.outline(px(2.0))
-                                .outline_offset(px(1.0))
-                                .outline_color(ring)
-                        })
+                        .focus_visible(move |s| s.bg(theme.get().palette().control_hover))
                         .value(move || free_text.get())
                         .on_change(move |v: &str| free_text.set(v.to_owned()))
                         .on_composition_change(move |c: &Composition| composing.set(c.composing))
@@ -395,10 +400,10 @@ pub fn tool_approval_card(
     if appr.state != ApprovalDecisionState::Pending {
         let (tone, badge) = match appr.state {
             ApprovalDecisionState::ApprovedOnce | ApprovalDecisionState::ApprovedSession => {
-                (StatusTone::Good, strings.approved_label)
+                (StatusTone::Success, strings.approved_label)
             }
-            ApprovalDecisionState::Denied => (StatusTone::Danger, strings.denied_label),
-            ApprovalDecisionState::Pending => (StatusTone::Warn, ""),
+            ApprovalDecisionState::Denied => (StatusTone::Error, strings.denied_label),
+            ApprovalDecisionState::Pending => (StatusTone::Warning, ""),
         };
         return raised_section_card(theme)
             .w_full()
@@ -541,11 +546,11 @@ pub fn matter_anchor_card(
         sanitize_visible_prose(&anchor.title)
     };
     let tone = match anchor.tone.as_str() {
-        "active" => StatusTone::Active,
-        "good" => StatusTone::Good,
-        "warn" => StatusTone::Warn,
-        "danger" => StatusTone::Danger,
-        _ => StatusTone::Neutral,
+        "active" => StatusTone::Running,
+        "good" => StatusTone::Success,
+        "warn" => StatusTone::Warning,
+        "danger" => StatusTone::Error,
+        _ => StatusTone::Idle,
     };
 
     raised_section_card(theme)
@@ -655,7 +660,7 @@ pub fn handoff_card(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .child(status_dot(StatusTone::Good, 6.5, None, p))
+                .child(status_dot(StatusTone::Success, 6.5, None, p))
                 .child(
                     text(
                         handoff
@@ -679,11 +684,39 @@ pub fn handoff_card(
 pub fn failure_card(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
-    fail: FailureCardModel,
+    mut fail: FailureCardModel,
     on_retry: Rc<dyn Fn(String)>,
+    anchor: Option<String>,
 ) -> View {
+    let zh = strings.locale.is_zh();
+    fail.stage_label = super::recovery::stage(&fail.stage_label, zh).into();
+    if fail.cause_code == "MODEL_MISMATCH" {
+        fail.friendly_message=if zh{"当前引擎绑定或凭据可能已变化，请核对引擎与模型后重新发送。"}else{"The engine binding or credentials may have changed. Check the engine and model before resending."}.into();
+    } else if !zh {
+        fail.friendly_message = match fail.cause_code.as_str() {
+            "config_lock_busy" => "Model settings are busy. Your message is saved.",
+            "model_auth_rejected" | "OAUTH_FAILED" => {
+                "Authentication failed. Check your account or API key."
+            }
+            "model_http_rejected" => {
+                "The model rejected this input. Check the model and any attached images."
+            }
+            "runtime_protocol_timeout" | "model_timeout" => {
+                "The reply timed out. Check your connection and try again."
+            }
+            "UNKNOWN" => {
+                "Could not reply. Check your account and whether the model supports your input."
+            }
+            _ => "Could not reply. Check your engine settings.",
+        }
+        .into();
+    }
     let diag_open = signal(false);
     let tid = fail.turn_id.clone();
+    let recover = anchor
+        .filter(|_| !fail.retryable && fail.cause_code != "config_lock_busy")
+        .zip(use_context::<super::recovery::Restore>());
+    let settings = use_context::<super::recovery::EngineSettings>();
 
     raised_section_card(theme)
         .w_full()
@@ -729,6 +762,47 @@ pub fn failure_card(
                             )
                         }),
                 )
+                .child(
+                    text(fail.stage_label.clone())
+                        .text_size(px(FONT_SIZE_META))
+                        .text_color(p.graphite_soft),
+                )
+                .when_some(recover.clone(), |col, (id, restore)| {
+                    let mut row = view().flex_row().flex_wrap().gap(px(8.)).child(
+                        primary_button(
+                            theme,
+                            if zh {
+                                "填回输入框重发"
+                            } else {
+                                "Restore draft"
+                            },
+                            None,
+                            move || (restore.0)(id.clone()),
+                        )
+                        .test_id("restore-failed-input"),
+                    );
+                    if let Some(open) = settings.clone() {
+                        row = row.child(
+                            secondary_button(
+                                theme,
+                                if zh {
+                                    "检查引擎设置"
+                                } else {
+                                    "Check engine settings"
+                                },
+                                None,
+                                move || (open.0)(),
+                            )
+                            .test_id("check-engine-settings"),
+                        );
+                    }
+                    col.child(row).child(dynamic(move || {
+                        restore
+                            .1
+                            .get()
+                            .map(|msg| text(msg).text_color(p.graphite_soft))
+                    }))
+                })
                 .child(
                     view()
                         .flex_row()
@@ -817,6 +891,7 @@ pub fn needs_you_bottom_bar(
         .py(px(7.0))
         .rounded(px(RADIUS_CONTROL))
         .bg(p.state_warn_soft)
+        .map(|card| crate::ui::surface_effects::floating(card, theme.get()))
         .flex_row()
         .items_center()
         .justify_between()
@@ -828,7 +903,7 @@ pub fn needs_you_bottom_bar(
                 .gap(px(7.0))
                 .flex_1()
                 .min_w_0()
-                .child(status_dot(StatusTone::Warn, 7.0, None, p))
+                .child(status_dot(StatusTone::Warning, 7.0, None, p))
                 .child(
                     text(strings.needs_you_bar_prefix)
                         .text_size(px(FONT_SIZE_META))

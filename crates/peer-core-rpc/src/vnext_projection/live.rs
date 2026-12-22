@@ -228,20 +228,31 @@ pub(crate) fn action(ctx: &ServerContext, p: Value, kind: &str) -> Result<Value,
         &q.bot_id,
         &q.logical_conversation_id,
         |k, main| {
-            let value = actions::execute(ctx.project_host.host(), k, main, kind, &q).map_err(
-                |e| match e {
-                    VNextError::PermissionDenied => denied(),
-                    VNextError::Incompatible => {
-                        RpcError::invalid_params("Invalid projection action")
-                    }
-                    VNextError::Conflict | VNextError::StaleEpoch => RpcError {
-                        code: -32009,
-                        message: "Stale action".into(),
-                        data: Some(json!({"code":"VERSION_CONFLICT"})),
-                    },
-                    _ => RpcError::internal_error("Action unavailable"),
+            // The first owner write after startup can take over an expired lease or
+            // race timeline delivery. Re-read the authorized projection once, keeping
+            // the original attempt, version and operation key. Never retry transport
+            // errors, unproven outcomes or a user's input.
+            let apply = |k: &mut MatterKernelV10| {
+                actions::execute(ctx.project_host.host(), k, main, kind, &q)
+            };
+            let result = match apply(k) {
+                Err(VNextError::StaleEpoch | VNextError::Conflict)
+                    if kind == "confirm_skip_unknown" =>
+                {
+                    apply(k)
+                }
+                other => other,
+            };
+            let value = result.map_err(|e| match e {
+                VNextError::PermissionDenied => denied(),
+                VNextError::Incompatible => RpcError::invalid_params("Invalid projection action"),
+                VNextError::Conflict | VNextError::StaleEpoch => RpcError {
+                    code: -32009,
+                    message: "Stale action".into(),
+                    data: Some(json!({"code":"VERSION_CONFLICT"})),
                 },
-            )?;
+                _ => RpcError::internal_error("Action unavailable"),
+            })?;
             Ok(value)
         },
     )?;

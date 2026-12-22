@@ -14,7 +14,7 @@ use nsh_core::{element::View, geometry::px, prelude::*};
 use crate::{
     rpc::{ModelRoutingState, RuntimeBinding, RuntimeCatalogState},
     ui::{
-        airspace::{OVERLAY_RUNTIME_CAPSULE, OverlayAirspaceCoordinator},
+        airspace::OverlayAirspaceCoordinator,
         composer::runtime_capsule::{
             unified_runtime_capsule_trigger, unified_runtime_popover_overlay,
         },
@@ -38,17 +38,25 @@ pub fn routing_settings_view(
     let strings = UiStrings::for_locale(locale);
     let p = theme.get().palette();
 
+    let live = use_context::<crate::ui::runtime_fields::RuntimeFields>()
+        .map(|f| f.routing)
+        .unwrap_or_else(|| signal(routing.clone()));
     let active_slot = signal(Option::<String>::None);
+    let runtime_anchor = signal(nsh_core::element::element_ref());
     let popover_open = signal(false);
 
     let mut roles_card = settings_section_card(
         theme,
-        if zh { "角色分工与专项路由" } else { "Role-Based Routing" },
+        if zh {
+            "Agent 协作角色"
+        } else {
+            "Role-Based Routing"
+        },
         Some(
             if zh {
                 "点击右侧的模型可单独调整角色设置。"
             } else {
-                "Every role uses the unified Engine + Model + Effort selector hydrated dynamically by Core."
+                "Choose a model and reasoning effort for each role."
             }
             .to_owned(),
         ),
@@ -56,8 +64,15 @@ pub fn routing_settings_view(
 
     for role in &routing.roles {
         let rid = role.role_id.clone();
-        let binding = role.binding.clone();
-        let trigger_open = signal(false);
+        let role_id = rid.clone();
+        let binding = computed(move || {
+            live.with(|r| {
+                r.roles
+                    .iter()
+                    .find(|row| row.role_id == role_id)
+                    .map(|row| row.binding.clone())
+            })
+        });
         let label = if zh {
             role.label_zh.clone()
         } else {
@@ -74,60 +89,57 @@ pub fn routing_settings_view(
             theme,
             label,
             Some(desc),
-            view()
-                .on_press(move || {
-                    active_slot.set(Some(rid.clone()));
-                    popover_open.set(true);
-                    airspace.set_open(OVERLAY_RUNTIME_CAPSULE, true);
-                })
-                .child(unified_runtime_capsule_trigger(
-                    theme,
-                    strings,
-                    cat_row,
-                    Some(binding),
-                    trigger_open,
-                    airspace,
-                    false,
-                )),
+            unified_runtime_capsule_trigger(
+                theme,
+                strings,
+                cat_row,
+                binding,
+                runtime_anchor,
+                popover_open,
+                airspace,
+                false,
+                Some((active_slot, rid)),
+            ),
         ));
     }
-
-    let primary_open = signal(false);
-    let fallback_open = signal(false);
-    let primary_binding = routing.primary.clone();
-    let fallback_binding = routing.fallback.clone();
+    let primary_binding = computed(move || live.with(|r| Some(r.primary.clone())));
+    let fallback_binding = computed(move || live.with(|r| r.fallback.clone()));
     let cat_primary = catalog.clone();
     let cat_fallback = catalog.clone();
     let cat_pop = catalog;
-    let routing_for_pop = routing;
 
+    let picker_motion = crate::ui::motion::Presence::popover(move || {
+        popover_open.get() && active_slot.get().is_some()
+    });
     let popover_layer = when(
-        move || popover_open.get() && active_slot.get().is_some(),
+        move || picker_motion.mounted.get(),
         move || {
             let slot_id = active_slot.get().unwrap_or_else(|| "primary".to_owned());
-            let current_binding = if slot_id == "primary" {
-                Some(routing_for_pop.primary.clone())
-            } else if slot_id == "fallback" {
-                routing_for_pop.fallback.clone()
-            } else {
-                routing_for_pop
-                    .roles
-                    .iter()
-                    .find(|r| r.role_id == slot_id)
-                    .map(|r| r.binding.clone())
-            };
+            let active_id = slot_id.clone();
+            let current_binding = computed(move || {
+                live.with(|r| match active_id.as_str() {
+                    "primary" => Some(r.primary.clone()),
+                    "fallback" => r.fallback.clone(),
+                    _ => r
+                        .roles
+                        .iter()
+                        .find(|r| r.role_id == active_id)
+                        .map(|r| r.binding.clone()),
+                })
+            });
             let cb = Rc::clone(&on_update_slot);
             let slot_commit = slot_id;
             unified_runtime_popover_overlay(
+                picker_motion,
                 theme,
                 strings,
                 cat_pop.clone(),
                 current_binding,
+                runtime_anchor,
                 popover_open,
                 airspace,
                 Rc::new(move |next_binding| {
                     cb(slot_commit.clone(), next_binding);
-                    active_slot.set(None);
                 }),
             )
         },
@@ -155,7 +167,7 @@ pub fn routing_settings_view(
                     text(if zh {
                         "为主对话、备选方案和各个角色选择执行引擎、模型与思考力度。"
                     } else {
-                        "Assign primary, fallback, and role-specific runtimes using dynamic Core catalogs."
+                        "Choose an engine, model and reasoning effort for each role."
                     })
                     .text_size(px(FONT_SIZE_META))
                     .text_color(p.graphite_soft),
@@ -164,10 +176,10 @@ pub fn routing_settings_view(
         .child(
             settings_section_card(
                 theme,
-                if zh { "主模型与备选回退" } else { "Primary & Fallback" },
+                if zh { "默认模型与备选模型" } else { "Primary & Fallback" },
                 Some(
                     if zh {
-                        "当主渠道限流或不可用时，按备选回退配置平滑接管。"
+                        "主模型受限或不可用时，自动尝试备选模型。"
                     } else {
                         "Smoothly falls back when the primary channel is rate-limited or unavailable."
                     }
@@ -185,25 +197,20 @@ pub fn routing_settings_view(
                     }
                     .to_owned(),
                 ),
-                view()
-                    .on_press(move || {
-                        active_slot.set(Some("primary".to_owned()));
-                        popover_open.set(true);
-                        airspace.set_open(OVERLAY_RUNTIME_CAPSULE, true);
-                    })
-                    .child(unified_runtime_capsule_trigger(
+                unified_runtime_capsule_trigger(
                         theme,
                         strings,
                         cat_primary,
-                        Some(primary_binding),
-                        primary_open,
+                        primary_binding,
+                        runtime_anchor,
+                        popover_open,
                         airspace,
                         false,
-                    )),
+                    Some((active_slot,"primary".into())),),
             ))
             .child(settings_row(
                 theme,
-                if zh { "备选回退模型" } else { "Fallback engine" },
+                if zh { "备选模型" } else { "Fallback engine" },
                 Some(
                     if zh {
                         "主模型限流或网络异常时自动回退"
@@ -212,21 +219,16 @@ pub fn routing_settings_view(
                     }
                     .to_owned(),
                 ),
-                view()
-                    .on_press(move || {
-                        active_slot.set(Some("fallback".to_owned()));
-                        popover_open.set(true);
-                        airspace.set_open(OVERLAY_RUNTIME_CAPSULE, true);
-                    })
-                    .child(unified_runtime_capsule_trigger(
+                unified_runtime_capsule_trigger(
                         theme,
                         strings,
                         cat_fallback,
                         fallback_binding,
-                        fallback_open,
+                        runtime_anchor,
+                        popover_open,
                         airspace,
                         false,
-                    )),
+                    Some((active_slot,"fallback".into())),),
             )),
         )
         .child(roles_card)

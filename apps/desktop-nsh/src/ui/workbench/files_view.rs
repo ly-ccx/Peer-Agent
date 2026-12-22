@@ -18,7 +18,7 @@ use nsh_core::{
 use crate::{
     rpc::FsDirEntry,
     ui::{
-        controls::{neutral_badge, secondary_button},
+        controls::{icon_button, neutral_badge},
         i18n::UiStrings,
         icons::{PeerIconName, peer_icon},
         theme::{
@@ -66,6 +66,7 @@ pub fn workbench_files_view(
     filter_query: Signal<String>,
     collapsed_dirs: Signal<HashSet<String>>,
     selected_path: Signal<Option<String>>,
+    on_load_dir: Rc<dyn Fn(String)>,
     on_open_file: Rc<dyn Fn(String)>,
     on_directory_feedback: Rc<dyn Fn(ActiveSelectionDraft)>,
 ) -> View {
@@ -75,12 +76,14 @@ pub fn workbench_files_view(
 
     let search_row = view()
         .w_full()
-        .flex_col()
+        .flex_row()
+        .items_center()
         .gap(px(6.0))
         .flex_shrink_0()
         .child(
             view()
-                .w_full()
+                .flex_1()
+                .min_w_0()
                 .h(px(30.0))
                 .px(px(8.0))
                 .rounded(px(RADIUS_CHIP))
@@ -100,40 +103,57 @@ pub fn workbench_files_view(
                         .on_change(move |v: &str| filter_query.set(v.to_owned())),
                 ),
         )
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .justify_end()
-                .child(secondary_button(
-                    theme,
-                    strings.wb_files_dir_feedback,
-                    Some(PeerIconName::Quote),
-                    move || {
-                        dir_fb_cb(ActiveSelectionDraft {
-                            file_path: root_for_fb.clone(),
-                            start_line: 0,
-                            end_line: 0,
-                            excerpt: format!("Directory scope: {}", root_for_fb),
-                            source_label: strings.wb_tab_files.to_owned(),
-                        });
-                    },
-                )),
-        );
+        .child(icon_button(
+            theme,
+            PeerIconName::Quote,
+            14.,
+            28.,
+            strings.wb_files_dir_feedback,
+            || false,
+            move || {
+                dir_fb_cb(ActiveSelectionDraft {
+                    file_path: root_for_fb.clone(),
+                    start_line: 0,
+                    end_line: 0,
+                    excerpt: format!("Directory scope: {}", root_for_fb),
+                    source_label: strings.wb_tab_files.to_owned(),
+                });
+            },
+        ));
 
     let entries_cloned = entries;
     let tree = scroll().flex_1().child(dynamic(move || {
         let pal = theme.get().palette();
         let hover_bg = pal.paper_hover;
-        let active_bg = pal.row_active_bg;
+        let active_bg = theme.get().selected_on_card();
         let q = filter_query.get();
         let collapsed = collapsed_dirs.get();
         let cur_sel = selected_path.get();
         let visible = filter_dir_entries(&entries_cloned, &q, &collapsed);
 
         let mut list_col = view().flex_col().gap(px(2.0)).py(px(4.0));
+        if visible.is_empty() {
+            let label = match (strings.locale.is_zh(), q.is_empty()) {
+                (true, true) => "文件夹为空",
+                (true, false) => "没有匹配的文件",
+                (false, true) => "Empty folder",
+                _ => "No matching files",
+            };
+            list_col = list_col.child(
+                text(label)
+                    .p(px(12.))
+                    .text_size(px(FONT_SIZE_META))
+                    .text_color(pal.graphite_soft),
+            );
+        }
+        let loaded_dirs = entries_cloned
+            .iter()
+            .filter_map(|e| e.rel_path.rsplit_once('/').map(|(d, _)| d))
+            .collect::<HashSet<_>>();
         for entry in visible {
-            let is_collapsed = entry.is_dir && collapsed.contains(&entry.rel_path);
+            let load = on_load_dir.clone();
+            let loaded = entry.is_dir && loaded_dirs.contains(entry.rel_path.as_str());
+            let is_collapsed = entry.is_dir && (!loaded || collapsed.contains(&entry.rel_path));
             let is_selected = cur_sel.as_deref() == Some(entry.rel_path.as_str())
                 || cur_sel.as_deref() == Some(entry.abs_path.as_str());
             let indent = (entry.depth as f32) * 14.0 + 6.0;
@@ -160,7 +180,9 @@ pub fn workbench_files_view(
                 .justify_between()
                 .gap(px(6.0))
                 .on_press(move || {
-                    if is_dir {
+                    if is_dir && !loaded {
+                        load(rel_for_click.clone());
+                    } else if is_dir {
                         collapsed_dirs.update(|set| {
                             if set.contains(&rel_for_click) {
                                 set.remove(&rel_for_click);
@@ -233,7 +255,13 @@ pub fn workbench_files_view(
         .flex_col()
         .gap(px(6.0))
         .child(search_row)
-        .child(tree)
+        .child(
+            crate::ui::controls::raised_section_card(theme)
+                .flex_1()
+                .min_h_0()
+                .p(px(6.))
+                .child(tree),
+        )
 }
 
 #[cfg(test)]

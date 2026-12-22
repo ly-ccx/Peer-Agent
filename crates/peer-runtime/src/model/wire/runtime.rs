@@ -81,9 +81,7 @@ fn encode_with_limit(wire: Wire, input: &WireInput<'_>, limit: usize) -> Result<
                 body["reasoning"] = json!({"effort":value});
             }
         }
-        if o.fast_mode {
-            body["service_tier"] = json!("priority");
-        }
+
         if o.auth_method.as_deref() == Some("oauth_grok") {
             body.as_object_mut().unwrap().remove("reasoning");
             if !o.effort.is_empty() && !matches!(o.effort.as_str(), "off" | "default") {
@@ -96,6 +94,13 @@ fn encode_with_limit(wire: Wire, input: &WireInput<'_>, limit: usize) -> Result<
         ) && o.effort == "default"
         {
             body.as_object_mut().unwrap().remove("reasoning");
+        }
+    }
+    if input.options.fast_mode {
+        match wire {
+            Wire::Chat | Wire::Responses => body["service_tier"] = json!("priority"),
+            Wire::Anthropic => body["speed"] = json!("fast"),
+            Wire::Gemini => {}
         }
     }
     if wire == Wire::Gemini {

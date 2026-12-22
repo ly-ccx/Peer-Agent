@@ -215,13 +215,7 @@ fn r07v2_s1_non_git_empty_and_over_4096_files_five_engines_in_place_zero_discove
 
         for (engine_name, runtime_spec) in &engines {
             let before_discover = crate::worktree::discover_call_count_for(ws_path);
-            // Codex preserves ADR 154's `scoped_worker_writes` security fence for write workers
-            // until Wave C proves write-bridge parity, while unlocking non-Git InPlace admission!
-            let access_mode = if *engine_name == "codex" {
-                "read_only"
-            } else {
-                "workspace_write"
-            };
+            let access_mode = "workspace_write";
             let mut args = json!({
                 "operationId": format!("s1-{ws_label}-{engine_name}"),
                 "title": format!("Cleanup {ws_label} via {engine_name}"),
@@ -271,59 +265,42 @@ fn r07v2_s1_non_git_empty_and_over_4096_files_five_engines_in_place_zero_discove
                 serde_json::from_value(contract_json).unwrap();
             assert_eq!(contract.effective_schema_version(), 2);
             assert_eq!(contract.effective_task_kind(), TaskKind::Ops);
-            assert_eq!(
-                contract.effective_access_mode(),
-                if *engine_name == "codex" {
-                    AccessMode::ReadOnly
-                } else {
-                    AccessMode::WorkspaceWrite
-                }
-            );
+            assert_eq!(contract.effective_access_mode(), AccessMode::WorkspaceWrite);
             assert_eq!(
                 contract.effective_workspace_binding(),
                 WorkspaceBinding::InPlace
             );
-            assert_eq!(
-                contract.delivery(),
-                if *engine_name == "codex" {
-                    DeliveryContract::ResearchReport
-                } else {
-                    DeliveryContract::ConditionalFix
-                }
-            );
+            assert_eq!(contract.delivery(), DeliveryContract::ConditionalFix);
 
             // Release the in-place lease before the next engine runs on the same folder.
             host.supervisor()
                 .cancel_session_by_agent(scope, run_id, "r07v2 cleanup", true)
                 .unwrap();
         }
-        // Also verify Codex write-worker still hits ADR 154 permission fence, NOT worktree lock.
-        #[cfg(unix)]
-        {
-            let codex_write_err = service
+        set_access(&home, scope, &parent, LocalAccessLevel::RestrictedLocal);
+        for (engine, spec) in &engines {
+            let mut args = json!({"operationId":format!("no-write-{ws_label}-{engine}"),"title":"Write","goal":"Write a file","doneMeans":["write"],"specBody":"Write a file","accessMode":"workspace_write","workspaceBinding":"in_place"});
+            if let Some(spec) = spec {
+                args["runtimeSpec"] = spec.clone()
+            }
+            let denied = service
                 .dispatch_supervised(
                     host.supervisor(),
                     &LiveDispatch {
                         scope,
                         workspace: ws_path,
                         conversation_id: &parent,
-                        anchors: &["u-codex-write".to_owned()],
+                        anchors: &["no-write".into()],
                         holds_lease: true,
                     },
-                    &json!({
-                        "operationId": format!("s1-{ws_label}-codex-write-fence"),
-                        "title": "Codex write fence check",
-                        "goal": "Ensure ADR 154 fence stays intact.",
-                        "doneMeans": ["Fence verified."],
-                        "specBody": "Verify permission fence.",
-                        "accessMode": "workspace_write",
-                        "workspaceBinding": "in_place",
-                        "runtimeSpec": {"instanceId": "codex-test"},
-                    }),
+                    &args,
                 )
-                .unwrap_err()
-                .project_error();
-            assert_eq!(codex_write_err.code, "runtime_worker_permission_unverified");
+                .unwrap_err();
+            assert_eq!(
+                denied.project_error().code,
+                "write_not_authorized",
+                "{engine}"
+            );
         }
     }
 }
@@ -1408,4 +1385,136 @@ fn r07v2_s8_restricted_local_blocks_and_full_session_upgrade_and_legacy_non_git_
         resumed_contract.delivery(),
         DeliveryContract::ConditionalFix
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_worker_dispatch_start_upgrade_and_routing() {
+    for level in [
+        LocalAccessLevel::RestrictedLocal,
+        LocalAccessLevel::AskBeforeLocal,
+        LocalAccessLevel::SessionLocal,
+        LocalAccessLevel::FullLocal,
+    ] {
+        for managed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let ws = dir.path().join("workspace");
+            if managed {
+                init_git_repo(&ws);
+            } else {
+                fs::create_dir_all(&ws).unwrap()
+            }
+            let host = crate::NativeProjectHost::new(&home, "test-host", Some(2)).unwrap();
+            let (entry, profile) = host.bind_workspace(&ws, Some("Codex")).unwrap();
+            let scope = &entry.workspace_id;
+            let parent = host.logical_main(&profile).unwrap();
+            set_access(&home, scope, &parent, level);
+            host.ensure_lease(scope).unwrap();
+            let service = MatterService::new(&home);
+            let spec = seed_five_engines(&home, &dir.path().join("bin"))[1]
+                .1
+                .clone()
+                .unwrap();
+            if level == LocalAccessLevel::SessionLocal && !managed {
+                fs::write(home.join("settings.json"),json!({"modelRouting":{"tiers":{"strong":{"primaryTarget":{"runtimeId":"codex-test","modelId":"default"}}}}}).to_string()).unwrap();
+                let route = peer_runtime::model_catalog::resolve_worker_role_target(
+                    &home,
+                    "session_worker",
+                    None,
+                    false,
+                    false,
+                )
+                .unwrap();
+                assert!(
+                    matches!(route,Some(peer_runtime::model_catalog::RoutedRoleTarget::External{binding,..}) if binding.instance_id.as_deref()==Some("codex-test"))
+                );
+            }
+            let binding = if managed { "git_worktree" } else { "in_place" };
+            let opened = service
+                .create_user(
+                    scope,
+                    "create",
+                    Brief {
+                        title: "Task".into(),
+                        goal: "Fixture".into(),
+                        constraints: vec![],
+                        done_means: DoneMeans::Text("Report result".into()),
+                    },
+                )
+                .unwrap();
+            let id = matter_id(&opened.receipt).unwrap();
+            let mut state = crate::provider::TurnExecutionState {
+                workspace_id: scope.clone(),
+                workspace_path: ws.clone(),
+                holds_lease: true,
+                conversation_id: id.into(),
+                current_input_id: "start".into(),
+                current_input_anchors: vec!["start".into()],
+                ..Default::default()
+            };
+            let mut args = json!({"operationId":"codex-start","matterId":id,"revision":1,"specRef":"spec/v1.md","runtimeSpec":spec,"accessMode":"workspace_write","workspaceBinding":binding,"deliveryContract":"conditional_fix"});
+            let start = service.start_existing_worker(host.supervisor(), &mut state, &args, true);
+            if level == LocalAccessLevel::RestrictedLocal {
+                assert_eq!(
+                    start.unwrap_err().project_error().code,
+                    "write_not_authorized"
+                );
+                assert!(host.supervisor().list_workspace_plans(scope).is_empty());
+                args["operationId"] = json!("read-start");
+                args["accessMode"] = json!("read_only");
+                args["workspaceBinding"] = json!("in_place");
+                args["deliveryContract"] = json!("research_report");
+                service
+                    .start_existing_worker(host.supervisor(), &mut state, &args, true)
+                    .unwrap();
+                continue;
+            }
+            let start = start.unwrap_or_else(|e| panic!("start {level:?}/{binding} {e:?}"));
+            let session = start["run"]["sessionId"].as_str().unwrap();
+            let plan = host
+                .supervisor()
+                .find_plan_by_session(scope, session)
+                .unwrap();
+            assert_eq!(plan["deliveryBinding"]["worktreePath"].is_string(), managed);
+            assert_eq!(
+                plan["delegationOrigin"]["workerRuntimeSelection"]["binding"]["kind"],
+                "codex"
+            );
+            host.supervisor()
+                .cancel_session_by_agent(scope, session, "complete fixture", true)
+                .unwrap();
+            let turn = LiveDispatch {
+                scope,
+                workspace: &ws,
+                conversation_id: &parent,
+                anchors: &["trigger".into()],
+                holds_lease: true,
+            };
+            let ro=service.dispatch_supervised(host.supervisor(),&turn,&json!({"operationId":"codex-scan","title":"Scan","goal":"Find files","doneMeans":["List files"],"specBody":"Scan","accessMode":"read_only","runtimeSpec":spec})).unwrap();
+            host.supervisor()
+                .cancel_session_by_agent(scope, ro["runId"].as_str().unwrap(), "scanned", true)
+                .unwrap();
+            let mut handoff = json!({"matterId":ro["matterId"],"operationId":"codex-upgrade","brief":"Write","targetRuntime":spec,"upgradeToWrite":{"workspaceBinding":binding}});
+            if level == LocalAccessLevel::AskBeforeLocal {
+                assert_eq!(
+                    service
+                        .handoff_supervised(host.supervisor(), &turn, &handoff)
+                        .unwrap_err()
+                        .project_error()
+                        .code,
+                    "independent_approval_required"
+                );
+                handoff.as_object_mut().unwrap().remove("upgradeToWrite");
+                handoff["operationId"] = json!("owner-upgrade");
+                handoff["upgrade_request"] =
+                    json!({"executionMode":"write","workspaceBinding":binding});
+                service.upgrade_request(&host, scope, &handoff).unwrap();
+            } else {
+                service
+                    .handoff_supervised(host.supervisor(), &turn, &handoff)
+                    .unwrap();
+            }
+        }
+    }
 }

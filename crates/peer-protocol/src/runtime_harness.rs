@@ -143,6 +143,8 @@ pub struct ContextHandoffPack {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_mode: Option<bool>,
     pub kind: RuntimeKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
@@ -303,6 +305,8 @@ pub struct RuntimeProbeResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeFrozenIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_mode: Option<bool>,
     pub run_runtime_kind: RuntimeKind,
     pub runtime_instance_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -467,6 +471,7 @@ mod tests {
         );
         // Legacy ACP cache with a vision-capable model resolves to Some(true).
         let vision_model = RoutingRuntimeModel {
+            supports_fast_mode: false,
             id: "gemini-4-neon".into(),
             label: "Gemini".into(),
             family: String::new(),

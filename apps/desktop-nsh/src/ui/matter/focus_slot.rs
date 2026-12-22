@@ -326,6 +326,25 @@ pub fn select_matter_focus_slot(detail: &MatterDetailSnapshot, locale: Locale) -
 
     // ── Priority 5: FinalizationCard (closing checks / blockers / two-step Force Close) ──
     let blockers = detail.closing_blockers.clone();
+    if !detail.close_preview_verified && blockers.is_empty() && !detail.finalization_retryable {
+        return MatterFocusSlot::Finalization {
+            title: if zh {
+                "待核查验收条件"
+            } else {
+                "Closing check pending"
+            }
+            .into(),
+            detail: if zh {
+                "尚未取得核查结果，请在连接恢复后重新打开任务书。"
+            } else {
+                "Reopen the matter once connected to check its requirements."
+            }
+            .into(),
+            blockers,
+            can_retry_finalization: false,
+            can_clean_close: false,
+        };
+    }
     let can_clean_close = blockers.is_empty();
     let title = if detail.finalization_retryable {
         if zh {

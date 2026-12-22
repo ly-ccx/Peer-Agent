@@ -10,6 +10,7 @@ use peer_protocol::{projection::FailureSubjectV1, runtime_harness::RuntimeKind};
 use peer_store::matter::v10 as db;
 
 struct Turn {
+    _lease: peer_project_agent::host::AttemptLease,
     rt: Arc<ProjectHostRuntime>,
     item: db::DueItem,
     writer: db::WorkspaceWriterState,
@@ -333,11 +334,15 @@ pub(super) fn claim(
                 key: &uuid::Uuid::new_v4().to_string(),
             },
             &item.key,
-            now + 120_000,
+            now + rt.host.input_lease_ms(),
             Some(&head),
         )?
         .ok_or(Error::Conflict)?;
     let mut turn = Turn {
+        _lease: rt
+            .host
+            .keep_input_alive(f, &epoch, &a, &cancel)
+            .map_err(|_| Error::Interrupted)?,
         rt: rt.clone(),
         item,
         writer,

@@ -15,6 +15,16 @@ pub mod permissions;
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::run;
+pub(crate) fn reduce_motion() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::reduce_motion()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
 
 #[cfg(windows)]
 mod windows;
@@ -53,4 +63,32 @@ pub(crate) fn export_diagnostics(json: &str) -> std::io::Result<std::path::PathB
     file.write_all(json.as_bytes())?;
     file.sync_all()?;
     Ok(path)
+}
+
+/// Only inspect a path supplied in a native paste/drop. Core owns file ingestion.
+pub(crate) fn selected_file_metadata(path: &std::path::Path) -> Option<std::fs::Metadata> {
+    std::fs::metadata(path).ok()
+}
+
+/// Never sample the app window's effectiveAppearance as the system preference.
+pub(crate) fn system_dark(_reported: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use nsh_platform_macos::objc2_foundation::{NSString, NSUserDefaults};
+        NSUserDefaults::standardUserDefaults()
+            .stringForKey(&NSString::from_str("AppleInterfaceStyle"))
+            .is_some_and(|v| v.to_string().eq_ignore_ascii_case("dark"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_registry::CURRENT_USER
+            .open(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+            .and_then(|k| k.get_u32("AppsUseLightTheme"))
+            .map(|v| v == 0)
+            .unwrap_or(_reported)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        _reported
+    }
 }

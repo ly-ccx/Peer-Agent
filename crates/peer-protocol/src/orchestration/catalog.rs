@@ -214,6 +214,10 @@ fn schema(fields: &str) -> Value {
             required.push(key);
         }
         props[key] = match key {
+            "accessMode" => json!({"type":"string","enum":["read_only","workspace_write"]}),
+            "workspaceBinding" => {
+                json!({"type":"string","enum":["in_place","git_worktree","auto"]})
+            }
             "deliveryContract" => {
                 json!({"type":"string","enum":["research_report","conditional_fix","code_patch"]})
             }
@@ -511,7 +515,7 @@ pub static CONTROL: LazyLock<Vec<Descriptor>> = LazyLock::new(|| {
             "worker_start",
             "",
             "write cas !matter !input",
-            "!specRef runtimeSpec deliveryContract",
+            "!specRef runtimeSpec accessMode workspaceBinding deliveryContract",
         ),
         control(
             "worker stop",

@@ -4,10 +4,76 @@ use super::*;
 use peer_protocol::projection::{CauseCode, FailureFacts, FailureStage, FailureSubjectV1};
 
 #[derive(Clone, Copy)]
-pub enum ExternalExit {
+pub enum ExternalExit<'a> {
     RejectedBeforeLaunch,
     Stopped,
-    Unconfirmed,
+    Unconfirmed(Option<&'a peer_protocol::projection::FailureV1>),
+}
+
+// A secondary settlement may run after the driver wrote its private record
+// but before the first settlement committed. Only consume a bound typed fact.
+pub(super) fn unknown_diagnostic(
+    db: &Connection,
+    attempt: &str,
+    known: Option<&peer_protocol::projection::FailureV1>,
+) -> Result<Value> {
+    let failure = if let Some(f) = known {
+        Some(f.clone())
+    } else {
+        let row:Option<(String,String)>=db.query_row("SELECT r.record_json,r.digest FROM foreground_execution_records r JOIN turn_attempts a USING(attempt_id)
+            WHERE a.attempt_id=? AND r.turn_id=a.model_turn_id AND r.record_id=r.turn_id AND r.record_json IS NOT NULL", [attempt], |r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        row.filter(|(raw, digest)| hash(raw.as_bytes()) == *digest)
+            .and_then(|(raw, _)| serde_json::from_str::<Value>(&raw).ok())
+            .filter(|r| r["kind"] == "agent_turn")
+            .and_then(|r| {
+                serde_json::from_value(
+                    r["meta"]
+                        .get("externalInterruption")
+                        .unwrap_or(&r["meta"]["codexInterruption"])["failure"]
+                        .clone(),
+                )
+                .ok()
+            })
+    };
+    if let Some(f) = failure.and_then(|f| f.for_unknown(attempt)) {
+        return Ok(json!(f));
+    }
+    fallback_diagnostic(attempt, false)
+}
+
+pub(super) fn fallback_diagnostic(attempt: &str, expired: bool) -> Result<Value> {
+    let (stage, cause) = if expired {
+        (FailureStage::LeaseRecovery, CauseCode::LeaseExpired)
+    } else {
+        (FailureStage::Timeline, CauseCode::ExecutionInterrupted)
+    };
+    let f = FailureFacts::new(stage, cause)
+        .bind(
+            FailureSubjectV1::Attempt {
+                attempt_id: attempt.into(),
+            },
+            None,
+            false,
+            true,
+        )
+        .map_err(|_| Error::Invalid)?;
+    Ok(json!(f))
+}
+
+pub(super) fn diagnose_unknown(db: &Connection, id: &str, cause: CauseCode) -> Result<()> {
+    let f = FailureFacts::new(FailureStage::Timeline, cause)
+        .bind(
+            FailureSubjectV1::Attempt {
+                attempt_id: id.into(),
+            },
+            None,
+            false,
+            true,
+        )
+        .map_err(|_| Error::Invalid)?;
+    let d = json!(f);
+    db.execute("UPDATE turn_attempts SET failure_stage=?,failure_cause_code=?,diagnostic_json=?,user_safe_message=?,retryable=0 WHERE attempt_id=? AND state='effect_unknown' AND diagnostic_json IS NULL",params![d["failureStage"].as_str(),d["causeCode"].as_str(),d.to_string(),d["userSafeMessage"].as_str(),id])?;
+    Ok(())
 }
 
 fn external(db: &Connection, c: ForegroundExecution) -> Result<()> {
@@ -97,6 +163,17 @@ impl MatterKernelV10 {
             ExternalExit::Stopped if pristine => "cancelled",
             _ => "effect_unknown",
         };
+        if state == "effect_unknown" {
+            diagnostic = unknown_diagnostic(
+                &tx,
+                c.attempt,
+                if let ExternalExit::Unconfirmed(f) = end {
+                    f
+                } else {
+                    None
+                },
+            )?;
+        }
         if pristine && state != "effect_unknown" {
             let record=json!({"id":c.turn,"kind":"agent_turn","turnKind":"user","turnId":c.turn,
                 "meta":{"externalPreflight":state,"dispatched":false,"userStopped":state=="cancelled"}}).to_string();

@@ -10,13 +10,14 @@
 use std::{path::Path, rc::Rc};
 
 use nsh_core::{
-    element::View,
+    element::{ImageSrc, View, image, overlay},
     geometry::px,
     picker::{PickedFile, PickedStatus},
     prelude::*,
 };
 
 use crate::{
+    platform::selected_file_metadata,
     rpc::{AttachmentKind, ComposerAttachmentPayload, QuoteReference},
     ui::{
         controls::icon_button,
@@ -45,133 +46,420 @@ pub fn validate_attachment_size(bytes: u64) -> bool {
     bytes <= MAX_ATTACHMENT_BYTES
 }
 
-/// Converts natively picked files (`pick_files` / `pick_images`) into
-/// [`ComposerAttachmentPayload`] items while enforcing the 48 MiB guard.
+fn image_mime(name: &str, mime: &str) -> Option<String> {
+    if mime.starts_with("image/") {
+        return Some(mime.to_owned());
+    }
+    let ext = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+    let subtype = match ext.as_str() {
+        "jpg" | "jpeg" => "jpeg",
+        "tif" | "tiff" => "tiff",
+        "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "avif" => &ext,
+        _ => return None,
+    };
+    Some(format!("image/{subtype}"))
+}
+
+pub(crate) fn attachment_id(prefix: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "{prefix}-{}-{}",
+        super::now_ms(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+fn from_bytes(prefix: &str, name: &str, mime: &str, data: &[u8]) -> ComposerAttachmentPayload {
+    let mut a = ComposerAttachmentPayload {
+        id: attachment_id(prefix),
+        name: if name.trim().is_empty() {
+            "screenshot.png".into()
+        } else {
+            name.to_owned()
+        },
+        size_bytes: data.len() as u64,
+        mime_type: mime.to_owned(),
+        ..Default::default()
+    };
+    if let Some(mime) = image_mime(&a.name, mime) {
+        a.data_url = Some(format!(
+            "data:{mime};base64,{}",
+            crate::ui::bot_settings::encode_base64(data)
+        ));
+        a.mime_type = mime;
+        a.kind = AttachmentKind::Image;
+    } else if data.len() <= 512 * 1024
+        && !data.contains(&0)
+        && let Ok(text) = std::str::from_utf8(data)
+    {
+        a.text = Some(text.to_owned());
+        a.kind = AttachmentKind::Text;
+    }
+    a
+}
+
+fn within_limit(name: &str, mime: &str, size: u64) -> bool {
+    validate_attachment_size(size) && (size <= 32 * 1024 * 1024 || image_mime(name, mime).is_none())
+}
+
 pub fn attachments_from_picked_files(
     files: Vec<PickedFile>,
-    id_prefix: &str,
+    prefix: &str,
 ) -> (Vec<ComposerAttachmentPayload>, bool) {
-    let mut out = Vec::new();
-    let mut any_too_large = false;
-    for (idx, file) in files.into_iter().enumerate() {
-        let len = file.len;
-        if file.status != PickedStatus::Read || !validate_attachment_size(len) {
-            if !validate_attachment_size(len) {
-                any_too_large = true;
-            }
+    let mut large = false;
+    let mut out = vec![];
+    for f in files {
+        if !within_limit(&f.name, &f.mime, f.len)
+            || !within_limit(&f.name, &f.mime, f.data.bytes().len() as u64)
+        {
+            large = true;
             continue;
         }
-        let kind = if file.mime.starts_with("image/") {
-            AttachmentKind::Image
-        } else {
-            AttachmentKind::File
-        };
-        out.push(ComposerAttachmentPayload {
-            id: format!("{id_prefix}-{idx}-{}", file.name),
-            name: file.name,
-            mime_type: file.mime,
-            size_bytes: len,
-            kind,
-            local_path: (!file.relative_path.is_empty()).then_some(file.relative_path),
-            data_url: None,
-        });
+        if f.status == PickedStatus::Read {
+            out.push(from_bytes(prefix, &f.name, &f.mime, f.data.bytes()));
+        }
     }
-    (out, any_too_large)
+    (out, large)
 }
 
-/// Extracts image screenshots and local file paths from a native [`PasteEvent`]
-/// while enforcing the 48 MiB ceiling.
+fn local_path(raw: &str) -> Option<std::path::PathBuf> {
+    let raw = raw.trim().trim_matches('"');
+    if raw.starts_with("file:") {
+        return nsh_core::access::file_url_path(raw);
+    }
+    let path = Path::new(raw);
+    path.is_absolute().then(|| path.to_owned())
+}
+
 pub fn attachments_from_paste(
     ev: &PasteEvent,
-    id_prefix: &str,
+    prefix: &str,
 ) -> (Vec<ComposerAttachmentPayload>, bool) {
+    let mut large = !ev.too_large.is_empty();
     let mut out = Vec::new();
-    let mut any_too_large = !ev.too_large.is_empty();
-
-    for (idx, file) in ev.files.iter().enumerate() {
-        if !validate_attachment_size(file.len) {
-            any_too_large = true;
+    for f in &ev.files {
+        if !within_limit(&f.name, &f.mime, f.len)
+            || !within_limit(&f.name, &f.mime, f.data.len() as u64)
+        {
+            large = true;
             continue;
         }
-        let kind = if file.mime.starts_with("image/") {
-            AttachmentKind::Image
-        } else {
-            AttachmentKind::File
-        };
-        out.push(ComposerAttachmentPayload {
-            id: format!("{id_prefix}-paste-{idx}-{}", file.name),
-            name: if file.name.trim().is_empty() {
-                "screenshot.png".to_owned()
-            } else {
-                file.name.clone()
-            },
-            mime_type: file.mime.clone(),
-            size_bytes: file.len,
-            kind,
-            local_path: None,
-            data_url: None,
-        });
+        out.push(from_bytes(prefix, &f.name, &f.mime, &f.data));
     }
-
-    let dropped = attachments_from_drop_uris(&ev.uris, &format!("{id_prefix}-uri"));
-    out.extend(dropped);
-
-    (out, any_too_large)
+    let mut paths = ev.uris.clone();
+    if paths.is_empty()
+        && out.is_empty()
+        && !large
+        && let Some(path) = local_path(&ev.text)
+        && selected_file_metadata(&path).is_some_and(|m| m.is_file())
+    {
+        paths.push(ev.text.clone());
+    }
+    large |= paths.iter().filter_map(|s| local_path(s)).any(|p| {
+        selected_file_metadata(&p).is_some_and(|m| !within_limit(&p.to_string_lossy(), "", m.len()))
+    });
+    let paths = attachments_from_drop_uris(&paths, prefix);
+    merge_native_files(&mut out, paths);
+    (out, large)
 }
 
-/// Extracts local files or directories from `file://` drop/paste URIs.
-pub fn attachments_from_drop_uris(
-    uris: &[String],
-    id_prefix: &str,
-) -> Vec<ComposerAttachmentPayload> {
-    let mut out = Vec::new();
-    for (idx, uri) in uris.iter().enumerate() {
-        let local = uri.strip_prefix("file://").unwrap_or(uri).trim();
-        if local.is_empty() {
-            continue;
+// AppKit can supply the path twice, as a file URL and plain text. Preserve
+// unrelated prose and let the native editor insert it at the current selection.
+pub fn paste_text(ev: &PasteEvent, items: &[ComposerAttachmentPayload]) -> String {
+    if items.is_empty() {
+        return ev.text.clone();
+    }
+    ev.text
+        .split_inclusive('\n')
+        .filter(|line| {
+            let Some(path) = local_path(line) else {
+                return true;
+            };
+            !items.iter().any(|a| {
+                a.local_path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p) == path)
+                    || (a.data_url.is_some()
+                        && (path.file_name().is_some_and(|n| n == a.name.as_str())
+                            || image_mime(line.trim(), "").is_some()))
+            })
+        })
+        .collect()
+}
+
+// Native pasteboards can advertise both the file URL and its byte payload.
+pub(super) fn merge_native_files(
+    items: &mut Vec<ComposerAttachmentPayload>,
+    mut more: Vec<ComposerAttachmentPayload>,
+) {
+    more.retain(|a| {
+        !items
+            .iter()
+            .any(|b| b.name == a.name && a.size_bytes == b.size_bytes)
+    });
+    items.extend(more);
+}
+
+pub fn attachments_from_drop_uris(uris: &[String], prefix: &str) -> Vec<ComposerAttachmentPayload> {
+    uris.iter()
+        .filter_map(|uri| {
+            let path = local_path(uri)?;
+            let name = path.file_name()?.to_str()?.to_owned();
+            let meta = selected_file_metadata(&path);
+            let size_bytes = meta.as_ref().map_or(0, |m| m.len());
+            if !within_limit(&name, "", size_bytes) {
+                return None;
+            }
+            let (kind, mime_type) = if meta.is_some_and(|m| m.is_dir()) {
+                (AttachmentKind::Folder, "inode/directory".into())
+            } else if let Some(mime) = image_mime(&name, "") {
+                (AttachmentKind::Image, mime)
+            } else {
+                (AttachmentKind::File, "application/octet-stream".into())
+            };
+            Some(ComposerAttachmentPayload {
+                id: attachment_id(prefix),
+                name,
+                mime_type,
+                size_bytes,
+                kind,
+                local_path: Some(path.to_str()?.into()),
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+pub(crate) struct ImageWorkspace(pub String);
+
+// Mounted conversation owns both draft and history sources. Digest keys are
+// computed from the same bytes as Core. Never cache by a reusable file path.
+#[derive(Clone, Default)]
+pub(crate) struct ImageCache(Rc<std::cell::RefCell<std::collections::VecDeque<CachedImage>>>);
+struct CachedImage {
+    ws: String,
+    key: String,
+    alias: Option<String>,
+    source: ImageSrc,
+    len: usize,
+}
+impl ImageCache {
+    fn lookup(&self, ws: &str, key: &str) -> Option<ImageSrc> {
+        self.0
+            .borrow()
+            .iter()
+            .find(|e| e.ws == ws && (e.key == key || e.alias.as_deref() == Some(key)))
+            .map(|e| e.source.clone())
+    }
+    fn insert(&self, ws: &str, key: String, url: String) -> ImageSrc {
+        if let Some(hit) = self.lookup(ws, &key) {
+            return hit;
         }
-        let path = Path::new(local);
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(local)
-            .to_owned();
-        let is_dir = path.is_dir();
-        let size_bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
-        if !is_dir && !validate_attachment_size(size_bytes) {
-            continue;
+        let len = url.len();
+        let source = ImageSrc::from(url);
+        let mut entries = self.0.borrow_mut();
+        entries.push_front(CachedImage {
+            ws: ws.into(),
+            key,
+            alias: None,
+            source: source.clone(),
+            len,
+        });
+        while entries.len() > 64 || entries.iter().map(|e| e.len).sum::<usize>() > 64 * 1024 * 1024
+        {
+            entries.pop_back();
         }
-        let lower = name.to_ascii_lowercase();
-        let is_img = lower.ends_with(".png")
-            || lower.ends_with(".jpg")
-            || lower.ends_with(".jpeg")
-            || lower.ends_with(".webp")
-            || lower.ends_with(".gif");
-        let kind = if is_dir {
-            AttachmentKind::Folder
-        } else if is_img {
-            AttachmentKind::Image
-        } else {
-            AttachmentKind::File
-        };
-        let mime_type = if is_img {
-            "image/png".to_owned()
-        } else if is_dir {
-            "inode/directory".to_owned()
-        } else {
-            "application/octet-stream".to_owned()
-        };
-        out.push(ComposerAttachmentPayload {
-            id: format!("{id_prefix}-{idx}-{name}"),
-            name,
-            mime_type,
-            size_bytes,
-            kind,
-            local_path: Some(local.to_owned()),
-            data_url: None,
+        source
+    }
+}
+pub(crate) fn inline_key(url: &str) -> Option<String> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let (_, data) = url.split_once(";base64,")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()?;
+    Some(format!("{:x}", Sha256::digest(bytes)))
+}
+
+pub(crate) fn thumbnail(
+    theme: Signal<FrostTheme>,
+    a: &ComposerAttachmentPayload,
+    remove: Option<Rc<dyn Fn(String)>>,
+) -> Option<View> {
+    let mime = image_mime(&a.name, &a.mime_type)?;
+    // All three surfaces draw verified in-memory image data. Native media URLs
+    // require a filesystem grant that the desktop deliberately does not hold.
+    let cache = use_context::<ImageCache>().unwrap_or_default();
+    let ws = use_context::<ImageWorkspace>()
+        .map(|w| w.0)
+        .unwrap_or_default();
+    let inline = a.data_url.as_ref().filter(|s| s.starts_with("data:image/"));
+    let key = inline
+        .and_then(|s| inline_key(s))
+        .or_else(|| a.blob_digest.clone())
+        .unwrap_or_else(|| format!("draft:{}", a.id));
+    let warm = cache
+        .lookup(&ws, &key)
+        .or_else(|| inline.map(|s| cache.insert(&ws, key.clone(), s.clone())));
+    let src = signal(warm);
+    let loaded = signal(false);
+    let failed = signal(false);
+    if src.get_untracked().is_none() {
+        let digest = a.blob_digest.clone();
+        let path = a.local_path.clone().filter(|s| Path::new(s).is_absolute());
+        if ws.is_empty() || path.is_none() && digest.is_none() {
+            return None;
+        }
+        let bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
+            .unwrap_or_else(crate::state::RuntimeBridge::global);
+        let _load = spawn(async move {
+            let data = bridge.input_image(ws.clone(), digest, path, mime).await;
+            failed.try_set(data.is_none());
+            if let Some((digest, url)) = data {
+                let source = cache.insert(&ws, digest.clone(), url);
+                if key.starts_with("draft:")
+                    && let Some(item) = cache
+                        .0
+                        .borrow_mut()
+                        .iter_mut()
+                        .find(|e| e.ws == ws && e.key == digest)
+                {
+                    item.alias = Some(key);
+                }
+                src.try_set(Some(source));
+            }
         });
     }
-    out
+    let image_id = format!("image-{}", a.id);
+    let p = theme.get().palette();
+    let preview = signal(false);
+    let side = if remove.is_some() { 60. } else { 112. };
+    let mut tile = view()
+        .relative()
+        .w(px(side))
+        .h(px(side))
+        .flex_shrink_0()
+        .child(
+            view()
+                .w_full()
+                .h_full()
+                .rounded(px(10.))
+                .border_curve(crate::ui::theme::CURVE)
+                .overflow_hidden()
+                .border_1()
+                .border_color(p.hairline)
+                .bg(p.control_fill)
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .label(a.name.clone())
+                .on_press(move || preview.set(loaded.get_untracked()))
+                .child(dynamic(move || match src.get() {
+                    Some(url) if !failed.get() => image(url)
+                        .test_id(&image_id)
+                        .on_load(
+                            move |_: &nsh_core::Size<nsh_core::geometry::DevicePixels>| {
+                                loaded.set(true)
+                            },
+                        )
+                        .on_error(move |_: &str| failed.set(true))
+                        .object_fit(nsh_core::ResizeMode::Cover)
+                        .w(px(side - 2.))
+                        .h(px(side - 2.))
+                        .into_element(),
+                    _ => peer_icon(
+                        PeerIconName::Image,
+                        18.,
+                        if failed.get() {
+                            p.state_danger
+                        } else {
+                            p.graphite_mute
+                        },
+                    )
+                    .into_element(),
+                })),
+        );
+    if let Some(cb) = remove {
+        let id = a.id.clone();
+        tile = tile.child(
+            view()
+                .absolute()
+                .right(px(2.))
+                .top(px(2.))
+                .bg(p.paper_raised)
+                .rounded(px(10.))
+                .child(icon_button(
+                    theme,
+                    PeerIconName::Close,
+                    11.,
+                    20.,
+                    format!("移除 {}", a.name),
+                    || false,
+                    move || cb(id.clone()),
+                )),
+        );
+    }
+    Some(tile.child(when(
+        move || preview.get(),
+        move || {
+            if let Some(airspace) = use_context::<crate::ui::airspace::OverlayAirspaceCoordinator>()
+            {
+                airspace.set_open("image_preview", true);
+                cleanup(move || airspace.set_open("image_preview", false));
+            }
+            let close = move || preview.set(false);
+            overlay()
+                .on_cancel(close)
+                .w_full()
+                .h_full()
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .bg(p.modal_scrim)
+                        .items_center()
+                        .justify_center()
+                        .on_press(close)
+                        .child(
+                            image(src.get_untracked().expect("loaded image"))
+                                .w(move || px((nsh_core::element::window().width.0 - 112.).max(1.)))
+                                .h(
+                                    move || {
+                                        px((nsh_core::element::window().height.0 - 112.).max(1.))
+                                    },
+                                )
+                                .object_fit(nsh_core::ResizeMode::Contain)
+                                .on_error(move |_: &str| {
+                                    failed.set(true);
+                                    loaded.set(false);
+                                    close()
+                                }),
+                        )
+                        .child(
+                            view()
+                                .absolute()
+                                .top(px(14.))
+                                .right(px(14.))
+                                .w(px(32.))
+                                .h(px(32.))
+                                .rounded(px(16.))
+                                .bg(p.paper_raised)
+                                .child(icon_button(
+                                    theme,
+                                    PeerIconName::Close,
+                                    17.,
+                                    32.,
+                                    "关闭预览",
+                                    || false,
+                                    close,
+                                )),
+                        ),
+                )
+                .into_element()
+        },
+    )))
 }
 
 /// Renders the Composer `QuoteChip` bar showing quoted sender, excerpt, locate click,
@@ -186,9 +474,13 @@ pub fn composer_quote_bar(
     let p = theme.get().palette();
     let target_id = quote.message_id.clone();
     let header = if quote.sender_name.trim().is_empty() {
-        quote.excerpt.clone()
+        crate::ui::conversation::markdown::quote_preview(&quote.excerpt)
     } else {
-        format!("{}：{}", quote.sender_name, quote.excerpt)
+        format!(
+            "{}：{}",
+            quote.sender_name,
+            crate::ui::conversation::markdown::quote_preview(&quote.excerpt)
+        )
     };
     let hover_bg = p.control_hover;
 
@@ -247,10 +539,14 @@ pub fn composer_attachments_strip(
     let p = theme.get().palette();
     let mut row = view().w_full().flex_row().flex_wrap().gap(px(6.0));
     for att in attachments {
+        if let Some(tile) = thumbnail(theme, att, Some(on_remove.clone())) {
+            row = row.child(tile);
+            continue;
+        }
         let icon = match att.kind {
             AttachmentKind::Image => PeerIconName::Image,
             AttachmentKind::Folder => PeerIconName::Folder,
-            AttachmentKind::File => PeerIconName::FileText,
+            AttachmentKind::File | AttachmentKind::Text => PeerIconName::FileText,
         };
         let remove_cb = Rc::clone(&on_remove);
         let aid = att.id.clone();
@@ -271,6 +567,8 @@ pub fn composer_attachments_strip(
                 .child(peer_icon(icon, 13.0, p.graphite_soft))
                 .child(
                     text(att.name.clone())
+                        .max_w(px(180.))
+                        .truncate()
                         .text_size(px(FONT_SIZE_MICRO))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.graphite_base),
@@ -299,6 +597,28 @@ pub fn composer_attachments_strip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_image_path_and_bitmap_representations_preserve_prose() {
+        let uri = "file:///tmp/Application%20Support/shot.png";
+        let items = attachments_from_drop_uris(&[uri.into()], "drop");
+        assert_eq!(
+            items[0].local_path.as_deref(),
+            Some("/tmp/Application Support/shot.png")
+        );
+        assert_eq!(items[0].kind, AttachmentKind::Image);
+        assert_eq!(
+            paste_text(
+                &PasteEvent::new("caption\n/tmp/Application Support/shot.png"),
+                &items
+            ),
+            "caption\n"
+        );
+        assert!(!within_limit("big.HEIC", "", 32 * 1024 * 1024 + 1));
+        for ext in ["png", "jpg", "jpeg", "webp", "gif", "bmp", "heic"] {
+            assert!(image_mime(&format!("image.{ext}"), "").is_some());
+        }
+    }
 
     #[test]
     fn attachment_size_guard_enforces_48mib_limit() {

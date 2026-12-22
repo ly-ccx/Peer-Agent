@@ -21,11 +21,14 @@ use crate::{
 
 fn run_tone(run: &MatterRunItem) -> StatusTone {
     if run.is_failed() {
-        StatusTone::Danger
-    } else if run.is_active() {
-        StatusTone::Active
+        StatusTone::Error
     } else {
-        StatusTone::Good
+        let tone = StatusTone::from_status(&run.state);
+        if tone == StatusTone::Idle && !matches!(run.state.as_str(), "queued" | "cancelled") {
+            StatusTone::from_status(run.host_status.as_deref().unwrap_or_default())
+        } else {
+            tone
+        }
     }
 }
 
@@ -98,12 +101,7 @@ pub fn matter_run_dock_view(
             );
 
         if !run.summary.trim().is_empty() {
-            row_body = row_body.child(
-                text(run.summary.clone())
-                    .text_size(px(FONT_SIZE_MICRO))
-                    .truncate()
-                    .text_color(p.graphite_soft),
-            );
+            row_body = row_body.child(super::prose(theme, strings, &run.summary));
         }
 
         if let Some(ref base) = run.base_sha {

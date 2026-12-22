@@ -24,6 +24,10 @@ struct ModelPage {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CatalogModel {
+    #[serde(default)]
+    service_tiers: Vec<Value>,
+    #[serde(default)]
+    additional_speed_tiers: Vec<String>,
     model: String,
     hidden: bool,
     #[serde(default)]
@@ -66,8 +70,13 @@ pub(super) async fn inspect(
     ),
     &'static str,
 > {
-    let (handshake, schema) = tokio::join!(handshake(launch, dir), schema(launch, dir));
-    Ok((handshake?, schema?))
+    let (handshake, schema) = tokio::join!(handshake(launch, dir), schema_and_speed(launch, dir));
+    let (caps, one_turn_tier) = schema?;
+    let mut catalog = handshake?;
+    for model in &mut catalog.routing_models {
+        model.supports_fast_mode &= one_turn_tier;
+    }
+    Ok((catalog, caps))
 }
 
 async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
@@ -94,6 +103,13 @@ pub(super) async fn schema(
     launch: &ResolvedLaunch,
     dir: &Path,
 ) -> Result<peer_protocol::runtime_harness::RuntimeCapabilities, &'static str> {
+    schema_and_speed(launch, dir).await.map(|(caps, _)| caps)
+}
+
+async fn schema_and_speed(
+    launch: &ResolvedLaunch,
+    dir: &Path,
+) -> Result<(peer_protocol::runtime_harness::RuntimeCapabilities, bool), &'static str> {
     use peer_protocol::runtime_harness::{ApprovalBridge, QuotaSource, RuntimeCapabilities};
     let output = dir.join("schema");
     std::fs::create_dir(&output).map_err(|_| "runtime_probe_directory")?;
@@ -148,54 +164,59 @@ pub(super) async fn schema(
         return Err("runtime_schema_incompatible");
     }
     let supports_image_input = schema_supports_image_user_input(&turn_start_doc);
-    Ok(RuntimeCapabilities {
-        supports_direct_chat: true,
-        supports_persistent_thread: verified(
-            "ThreadResumeParams.json",
-            &[
-                "threadId",
-                "cwd",
-                "sandbox",
-                "approvalPolicy",
-                "approvalsReviewer",
-            ],
-        ),
-        supports_resume: verified(
-            "ThreadResumeParams.json",
-            &[
-                "threadId",
-                "cwd",
-                "sandbox",
-                "approvalPolicy",
-                "approvalsReviewer",
-            ],
-        ),
-        supports_mid_turn_steer: verified("TurnSteerParams.json", &["expectedTurnId", "input"]),
-        supports_approval_bridge: if verified(
-            "CommandExecutionRequestApprovalParams.json",
-            &["itemId", "threadId", "turnId"],
-        ) && verified(
-            "FileChangeRequestApprovalParams.json",
-            &["itemId", "threadId", "turnId"],
-        ) {
-            ApprovalBridge::Callback
-        } else {
-            ApprovalBridge::ReadOnly
+    Ok((
+        RuntimeCapabilities {
+            supports_direct_chat: true,
+            supports_persistent_thread: verified(
+                "ThreadResumeParams.json",
+                &[
+                    "threadId",
+                    "cwd",
+                    "sandbox",
+                    "approvalPolicy",
+                    "approvalsReviewer",
+                ],
+            ),
+            supports_resume: verified(
+                "ThreadResumeParams.json",
+                &[
+                    "threadId",
+                    "cwd",
+                    "sandbox",
+                    "approvalPolicy",
+                    "approvalsReviewer",
+                ],
+            ),
+            supports_mid_turn_steer: verified("TurnSteerParams.json", &["expectedTurnId", "input"]),
+            supports_approval_bridge: if verified(
+                "CommandExecutionRequestApprovalParams.json",
+                &["itemId", "threadId", "turnId"],
+            ) && verified(
+                "FileChangeRequestApprovalParams.json",
+                &["itemId", "threadId", "turnId"],
+            ) {
+                ApprovalBridge::Callback
+            } else {
+                ApprovalBridge::ReadOnly
+            },
+            supports_cancel: verified("TurnInterruptParams.json", &["threadId", "turnId"]),
+            supports_mcp_passthrough: false,
+            supports_browser_native: false,
+            supports_pre_dispatch_round_limit: false,
+            supports_process_tree_containment: cfg!(any(
+                windows,
+                target_os = "macos",
+                target_os = "linux"
+            )),
+            supports_image_input: Some(supports_image_input),
+            quota_source: QuotaSource::Combined,
+            models: vec![],
+            efforts: vec![],
         },
-        supports_cancel: verified("TurnInterruptParams.json", &["threadId", "turnId"]),
-        supports_mcp_passthrough: false,
-        supports_browser_native: false,
-        supports_pre_dispatch_round_limit: false,
-        supports_process_tree_containment: cfg!(any(
-            windows,
-            target_os = "macos",
-            target_os = "linux"
-        )),
-        supports_image_input: Some(supports_image_input),
-        quota_source: QuotaSource::Combined,
-        models: vec![],
-        efforts: vec![],
-    })
+        turn_start_doc["properties"]
+            .get("serviceTierForTurn")
+            .is_some(),
+    ))
 }
 
 fn schema_supports_image_user_input(doc: &Value) -> bool {
@@ -290,6 +311,7 @@ pub enum CodexObservation {
         attempt: String,
         status: String,
         failure: Option<CodexTurnFailure>,
+        usage: Option<Value>,
     },
     Ack,
 }
@@ -366,6 +388,13 @@ fn codex_approval_binds_every_wire_identity() {
     assert_ne!(key, pending.identity("thread", "turn").unwrap());
 }
 pub struct CodexAppServerHarness {
+    interruption: Option<(
+        peer_protocol::projection::CauseCode,
+        &'static str,
+        u64,
+        bool,
+    )>,
+    last_observation: Instant,
     cli: ManagedCli,
     cwd: PathBuf,
     sequence: u64,
@@ -393,6 +422,7 @@ pub struct CodexAppServerHarness {
 }
 
 struct Production {
+    fast: bool,
     model: Option<String>,
     effort: Option<String>,
 }
@@ -429,13 +459,19 @@ struct CodexUsage {
 }
 
 fn usage_amounts(value: &Value) -> Option<UsageAmounts> {
-    let cached = value["cachedInputTokens"].as_u64()?;
+    let cached = value["cachedInputTokens"]
+        .as_u64()
+        .or_else(|| value["cached_input_tokens"].as_u64())
+        .or_else(|| value["cacheReadTokens"].as_u64())?;
     let written = value["cacheWriteInputTokens"].as_u64().unwrap_or(0);
     let input = value["inputTokens"]
-        .as_u64()?
+        .as_u64()
+        .or_else(|| value["input_tokens"].as_u64())?
         .checked_sub(cached)?
         .checked_sub(written)?;
-    let output = value["outputTokens"].as_u64()?;
+    let output = value["outputTokens"]
+        .as_u64()
+        .or_else(|| value["output_tokens"].as_u64())?;
     Some(UsageAmounts {
         input_tokens: input,
         output_tokens: output,
@@ -528,6 +564,7 @@ impl CodexAppServerHarness {
         Self::initialize(&mut cli).await?;
         let mut harness = Self::connected(cli, cwd);
         harness.production = Some(Production {
+            fast: admitted.1,
             model: binding.model.clone(),
             effort: binding.effort.clone(),
         });
@@ -591,6 +628,8 @@ impl CodexAppServerHarness {
             items: Default::default(),
             frames: Default::default(),
             poisoned: false,
+            interruption: None,
+            last_observation: Instant::now(),
             progress: Default::default(),
             approved_items: BTreeMap::new(),
             production: None,
@@ -624,14 +663,47 @@ impl CodexAppServerHarness {
     pub fn unresolved_attempt(&self) -> Option<&RuntimeFrozenIdentity> {
         self.attempt.as_ref()
     }
+    pub fn interruption(
+        &self,
+    ) -> Option<(
+        peer_protocol::projection::CauseCode,
+        &'static str,
+        u64,
+        bool,
+    )> {
+        self.interruption
+    }
+    pub(super) fn approval_gap(&mut self, phase: &'static str) -> &'static str {
+        self.interruption = Some((
+            peer_protocol::projection::CauseCode::ApprovalUnreconciled,
+            phase,
+            self.last_observation.elapsed().as_millis() as u64,
+            false,
+        ));
+        "runtime_attempt_effect_unknown"
+    }
     async fn frame(&mut self) -> Result<Value, &'static str> {
-        let bytes = self.cli.line(128 * 1024).await.map_err(|e| {
-            if e.kind() == std::io::ErrorKind::InvalidData {
-                "runtime_frame_limit"
-            } else {
-                "runtime_disconnected"
+        // line uses cancel-safe read_until into ManagedCli.partial. Never
+        // restart next(), which may already have answered a callback.
+        let bytes = loop {
+            match tokio::time::timeout(Duration::from_secs(15), self.cli.line(128 * 1024)).await {
+                Ok(Ok(bytes)) => break bytes,
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    return Err("runtime_frame_limit");
+                }
+                result => {
+                    if self.attempt.is_some()
+                        && tokio::time::timeout(Duration::from_millis(25), self.cli.exited()).await
+                            == Ok(true)
+                    {
+                        return Err("runtime_process_exited");
+                    }
+                    if result.is_ok() {
+                        return Err("runtime_disconnected");
+                    }
+                }
             }
-        })?;
+        };
         serde_json::from_slice(&bytes).map_err(|_| "runtime_invalid_frame")
     }
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, &'static str> {
@@ -734,6 +806,12 @@ impl CodexAppServerHarness {
                 routing_models.insert(
                     row.model.clone(),
                     RoutingRuntimeModel {
+                        supports_fast_mode: row
+                            .service_tiers
+                            .iter()
+                            .any(|tier| tier["id"] == "fast")
+                            || (row.service_tiers.is_empty()
+                                && row.additional_speed_tiers.iter().any(|tier| tier == "fast")),
                         label: row.model.clone(),
                         id: row.model,
                         family: "openai".into(),
@@ -933,20 +1011,42 @@ impl CodexAppServerHarness {
     }
 
     fn observe_usage(&mut self, usage: &Value) {
-        let Some((total, last)) = usage_amounts(&usage["total"]).zip(usage_amounts(&usage["last"]))
-        else {
-            return;
-        };
-        match &mut self.usage {
-            Some(current) => current.observed = total,
-            None => {
-                let before = usage_delta(&total, &last).unwrap_or_default();
+        let last = usage
+            .get("last")
+            .and_then(usage_amounts)
+            .or_else(|| usage_amounts(usage));
+        let total = usage.get("total").and_then(usage_amounts);
+        match (total, last, &mut self.usage) {
+            (Some(total), _, Some(current)) => current.observed = total,
+            (Some(total), Some(last), None) => {
+                if let Some(before) = usage_delta(&total, &last) {
+                    self.usage = Some(CodexUsage {
+                        before,
+                        observed: total,
+                    })
+                }
+            }
+            (None, Some(last), _) => {
                 self.usage = Some(CodexUsage {
-                    before,
-                    observed: total,
-                });
+                    before: UsageAmounts::default(),
+                    observed: last,
+                })
+            }
+            _ => {}
+        }
+    }
+    fn usage_snapshot(&mut self, raw: &Value) -> Value {
+        self.observe_usage(raw);
+        let mut observed = raw.clone();
+        if let Some(fields) = observed.as_object_mut() {
+            fields.remove("turnAmounts");
+            if let Some(usage) = &self.usage
+                && let Some(turn) = usage_delta(&usage.observed, &usage.before)
+            {
+                fields.insert("turnAmounts".into(), json!(turn));
             }
         }
+        observed
     }
     async fn decision(&mut self, id: &Value, allow: bool) -> Result<(), &'static str> {
         self.cli.send(&json!({"jsonrpc":"2.0","id":id,"result":{"decision":if allow{"accept"}else{"decline"}}})).await.map_err(|_|"runtime_disconnected")
@@ -1016,6 +1116,19 @@ impl CodexAppServerHarness {
             };
             let method = frame["method"].as_str().ok_or("runtime_invalid_frame")?;
             let p = &frame["params"];
+            if method == "error" && frame.get("id").is_none() && frame.get("error").is_none() {
+                if !p["error"].is_object() {
+                    return Err("runtime_invalid_frame");
+                }
+                if p["willRetry"] == true
+                    && self.turn.is_some()
+                    && p["threadId"].as_str() == self.thread.as_deref()
+                    && p["turnId"].as_str() == self.turn.as_deref()
+                {
+                    continue;
+                }
+                return Err("runtime_engine_error");
+            }
             if method == "error" || !frame["error"].is_null() {
                 return Err("runtime_invalid_frame");
             }
@@ -1090,6 +1203,12 @@ impl CodexAppServerHarness {
                 && self.turn.is_some()
             {
                 let status = terminal_status(p)?;
+                let final_usage = p["turn"]
+                    .get("tokenUsage")
+                    .or_else(|| p["turn"].get("usage"))
+                    .or_else(|| p.get("tokenUsage"))
+                    .filter(|v| v.is_object())
+                    .map(|v| self.usage_snapshot(v));
                 self.review_in_flight = false;
                 self.flush_pending_transcript()?;
                 let transcript = self.transcript.as_ref().ok_or("runtime_receipt_required")?;
@@ -1116,6 +1235,7 @@ impl CodexAppServerHarness {
                 self.approved_items.clear();
                 self.seen.clear();
                 return Ok(CodexObservation::Completed {
+                    usage: final_usage,
                     attempt: self
                         .attempt
                         .take()
@@ -1195,10 +1315,8 @@ impl CodexAppServerHarness {
                     });
                 }
                 "thread/tokenUsage/updated" => {
-                    if self.production.is_some() {
-                        self.observe_usage(&p["tokenUsage"]);
-                    }
-                    return Ok(CodexObservation::Usage(p["tokenUsage"].clone()));
+                    let observed = self.usage_snapshot(&p["tokenUsage"]);
+                    return Ok(CodexObservation::Usage(observed));
                 }
                 "model/rerouted" => {
                     self.model = Some(wire_id(&p["toModel"])?);
@@ -1250,6 +1368,9 @@ impl CodexAppServerHarness {
                     input_items.push(json!({"type": "text", "text": input}));
                 }
                 let mut params = json!({"threadId": self.thread, "input": input_items});
+                if self.production.as_ref().is_some_and(|p| p.fast) {
+                    params["serviceTierForTurn"] = json!("fast");
+                }
                 let (model, effort) = match &self.production {
                     Some(selection) => (&selection.model, &selection.effort),
                     None => (&identity.model, &identity.effort),
@@ -1260,6 +1381,8 @@ impl CodexAppServerHarness {
                 if let Some(effort) = effort {
                     params["effort"] = json!(effort);
                 }
+                let mut identity = identity;
+                identity.fast_mode = params.get("serviceTierForTurn").map(|_| true);
                 transcript.begin(
                     &identity,
                     self.thread.as_deref().ok_or("runtime_invalid_identity")?,
@@ -1373,10 +1496,36 @@ impl CodexAppServerHarness {
         if self.poisoned {
             return Err("runtime_session_closed");
         }
-        let result = tokio::time::timeout(Duration::from_secs(30), self.operate(op, on_dispatched))
-            .await
-            .unwrap_or(Err("runtime_protocol_timeout"));
-        if result.is_err() {
+        let (phase, seconds) = match op {
+            CodexOperation::Next => ("next", 15 * 60),
+            CodexOperation::Start { .. } => {
+                self.interruption = None;
+                self.last_observation = Instant::now();
+                ("start", 30)
+            }
+            CodexOperation::Decide { .. } => ("approval", 30),
+            _ => ("control", 30),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(seconds),
+            self.operate(op, on_dispatched),
+        )
+        .await
+        .unwrap_or(Err("runtime_protocol_timeout"));
+        if let Err(code) = &result {
+            use peer_protocol::projection::CauseCode::*;
+            let cause = match *code {
+                "runtime_protocol_timeout" => ProtocolTimeout,
+                "runtime_process_exited" => ProcessExited,
+                "runtime_disconnected" => StreamDisconnected,
+                "runtime_invalid_frame" => InvalidFrame,
+                "runtime_frame_limit" => FrameLimit,
+                "runtime_engine_error" => EngineError,
+                "runtime_approval_missing" | "runtime_approval_expired" => ApprovalUnreconciled,
+                _ => ExecutionInterrupted,
+            };
+            let gap = self.last_observation.elapsed().as_millis() as u64;
+            self.interruption = Some((cause, phase, gap, false));
             self.pending.take();
             self.turn_images_dir = None;
             self.poisoned = true;
@@ -1384,11 +1533,14 @@ impl CodexAppServerHarness {
                 .stop()
                 .await
                 .map_err(|_| "runtime_stop_unconfirmed")?;
+            self.interruption = Some((cause, phase, gap, true));
             if self.attempt.is_some()
                 && result.as_ref().err().copied() != Some(crate::progress::STALLED)
             {
                 return Err("runtime_attempt_effect_unknown");
             }
+        } else if !matches!(result, Ok(CodexObservation::RateLimits(_))) {
+            self.last_observation = Instant::now();
         }
         result
     }

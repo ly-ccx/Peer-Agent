@@ -287,6 +287,72 @@ fn select_wire_name<'a>(
         .ok_or(ModelError::new("native_model_channel_unsupported"))
 }
 
+/// Only an exact provider/model/endpoint combination may opt into a paid tier.
+pub fn supports_fast_channel(flat: &Value) -> bool {
+    let Ok((provider, descriptor)) = descriptor(flat) else {
+        return false;
+    };
+    let Ok(auth) = auth_method(flat, descriptor) else {
+        return false;
+    };
+    if matches!(auth, "oauth_chatgpt" | "oauth_grok") {
+        return true;
+    }
+    let Some(model) = text(flat, "model") else {
+        return false;
+    };
+    let Some(base) = text(flat, "baseUrl").or_else(|| text(&descriptor["defaults"], "baseUrl"))
+    else {
+        return false;
+    };
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return false;
+    };
+    if auth != "api_key"
+        || url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let wire = select_wire_name(flat, provider, auth, model, descriptor, false, Some(base));
+    match provider {
+        "openai" => {
+            official_openai_api_base(base)
+                && url.path().trim_end_matches('/') == "/v1"
+                && matches!(wire, Ok("openai-chat" | "openai-responses"))
+                && matches!(
+                    model,
+                    "gpt-5.5"
+                        | "gpt-5.4"
+                        | "gpt-5.4-2026-03-05"
+                        | "gpt-5.4-mini"
+                        | "gpt-5.2"
+                        | "gpt-5.1"
+                        | "gpt-5"
+                        | "gpt-5-mini"
+                        | "gpt-4.1"
+                        | "gpt-4.1-mini"
+                        | "gpt-4o"
+                        | "gpt-4o-mini"
+                )
+        }
+        "anthropic" => {
+            url.host_str() == Some("api.anthropic.com")
+                && url.path() == "/"
+                && matches!(wire, Ok("anthropic-messages"))
+                && matches!(
+                    model,
+                    "claude-opus-5" | "claude-opus-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
+                )
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn resolve(flat: &Value, selected: &Value) -> Result<Channel, ModelError> {
     let (provider, d) = descriptor(flat)?;
     let is_go = provider == "opencode-go";
@@ -382,17 +448,25 @@ pub(super) fn resolve(flat: &Value, selected: &Value) -> Result<Channel, ModelEr
                 .unwrap_or(d["capabilities"]["promptCache"] != false),
         ),
         max_output_tokens: flat["maxOutputTokens"].as_f64(),
-        fast_mode: selected["fastMode"] == true,
+        fast_mode: selected["fastMode"] == true && supports_fast_channel(flat),
         auth_method: oauth.is_some().then(|| auth.to_owned()),
         omit_max_output_tokens: matches!(auth, "oauth_chatgpt" | "oauth_grok"),
         ..GenerationOptions::default()
     };
+    let mut request_headers = headers(d, flat, wire, is_go, auth, official_openai_api_base(&base))?;
+    if generation.fast_mode && wire == Wire::Anthropic && model == "claude-opus-5" {
+        insert_header(
+            &mut request_headers,
+            "anthropic-beta",
+            "fast-mode-2026-02-01",
+        )?;
+    }
     Ok(Channel {
         wire,
         endpoint,
         provider: provider.into(),
         generation,
-        headers: headers(d, flat, wire, is_go, auth, official_openai_api_base(&base))?,
+        headers: request_headers,
         context_window_override: crate::model_oauth::context_window(
             auth,
             model,
@@ -430,6 +504,98 @@ mod tests {
             value["wireOverride"] = json!(wire);
         }
         value
+    }
+
+    #[test]
+    fn fast_mode_wire_is_scoped_to_provider_model_and_endpoint() {
+        use crate::model::wire::{WireInput, encode_runtime};
+        for (channel, model, base, wire, capable) in [
+            (
+                "openai",
+                "gpt-5.4",
+                "https://api.openai.com/v1",
+                "openai-chat",
+                true,
+            ),
+            (
+                "openai",
+                "gpt-5.4",
+                "https://api.openai.com/v1",
+                "openai-responses",
+                true,
+            ),
+            (
+                "openai",
+                "gpt-5.4",
+                "https://api.openai.com.evil.example/v1",
+                "openai-chat",
+                false,
+            ),
+            (
+                "openai",
+                "unknown",
+                "https://api.openai.com/v1",
+                "openai-chat",
+                false,
+            ),
+            (
+                "anthropic",
+                "claude-opus-5",
+                "https://api.anthropic.com",
+                "anthropic-messages",
+                true,
+            ),
+            (
+                "anthropic",
+                "claude-opus-5",
+                "http://api.anthropic.com",
+                "anthropic-messages",
+                false,
+            ),
+            (
+                "anthropic",
+                "claude-opus-4-6",
+                "https://api.anthropic.com",
+                "anthropic-messages",
+                false,
+            ),
+        ] {
+            for on in [true, false] {
+                let mut row = flat(model, Some(base), Some(wire));
+                row["channelId"] = json!(channel);
+                let ch = resolve(&row, &json!({"fastMode":on})).unwrap();
+                let body = encode_runtime(
+                    ch.wire,
+                    &WireInput {
+                        model,
+                        system: "",
+                        stable_system: None,
+                        messages: &[json!({"role":"user","content":"ping"})],
+                        tools: None,
+                        options: &ch.generation,
+                    },
+                )
+                .unwrap();
+                let bytes = serde_json::to_string(&body).unwrap();
+                let fast = capable && on;
+                assert_eq!(
+                    bytes.contains(r#""service_tier":"priority""#),
+                    fast && channel == "openai",
+                    "{bytes}"
+                );
+                assert_eq!(
+                    bytes.contains(r#""speed":"fast""#),
+                    fast && channel == "anthropic",
+                    "{bytes}"
+                );
+                assert_eq!(
+                    ch.headers
+                        .get("anthropic-beta")
+                        .is_some_and(|h| h.to_str().unwrap().contains("fast-mode-2026-02-01")),
+                    fast && channel == "anthropic"
+                );
+            }
+        }
     }
 
     #[test]

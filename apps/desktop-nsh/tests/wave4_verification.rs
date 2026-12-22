@@ -3,7 +3,7 @@
 //!   `shortcuts`, `runtimes`, `providers`, `routing`, `usage`, `rules`, `remote`, `updates`)
 //!   + 3 compatibility aliases (`git -> general`, `model -> providers`, `models -> providers`)
 //!   + full-width layout invariants (`224pt` left nav, `276pt` master list, 0 black gutters)
-//! - Guarded Navigation unsaved-edit interception (`Stay`, `Discard`, `Save & leave`)
+//! - Preference autosave and navigation
 //! - Generic `oauth.prompt` complete PKCE / Grok Device Flow state machine + ADR 142
 //!   isolated billing calibration consent gate, Airspace suspension & no-WebKitGTK fallback
 //! - ADR 155 Mobile Remote Access: default OFF zero listening -> ON pure-Rust vector QR
@@ -241,7 +241,7 @@ fn settings_center_all_11_sections_3_aliases_and_full_width_layout_invariants() 
 }
 
 #[test]
-fn guarded_navigation_intercepts_unsaved_edits_for_stay_discard_and_save() {
+fn preferences_flush_on_navigation_and_save_on_change() {
     let saved_count = Arc::new(AtomicUsize::new(0));
     let closed_flag = Arc::new(AtomicBool::new(false));
     let saved_clone = Arc::clone(&saved_count);
@@ -278,7 +278,7 @@ fn guarded_navigation_intercepts_unsaved_edits_for_stay_discard_and_save() {
             }),
             on_set_default_runtime: Rc::new(|_| {}),
             on_probe_runtime: Rc::new(|_| {}),
-            on_install_runtime: Rc::new(|_| {}),
+            on_install_runtime: Rc::new(|_, _, _| {}),
             on_release_runtime_pool: Rc::new(|| {}),
             on_save_provider: Rc::new(|_| {}),
             on_remove_provider: Rc::new(|_| {}),
@@ -333,78 +333,39 @@ fn guarded_navigation_intercepts_unsaved_edits_for_stay_discard_and_save() {
     app.first_render().expect("first render");
     app.wait_for("界面语言").expect("General loaded");
 
-    // 1. Mutate a dirty-tracked control on General (default reply language -> "English" #2)
-    app.press("English >> nth=1")
-        .expect("change default reply language to mark form dirty");
+    // Native NSMenu options are outside the headless tree. Exercise a real editable draft.
+    assert!(app.shows("自动"));
+    app.type_text("feat/", "review/")
+        .expect("edit the branch prefix");
 
-    // Attempt to switch to "执行引擎" -> Guarded Navigation MUST intercept!
-    app.press("执行引擎").expect("click nav item while dirty");
-    app.wait_for("有尚未保存的修改")
-        .expect("guarded nav modal must intercept unsaved edit");
-    assert!(
-        !app.shows("释放空闲进程"),
-        "must not leave General before user decides"
-    );
-
-    // 2. Choose "留在此页" -> modal closes, stays on General with dirty state preserved
-    app.press("留在此页").expect("press Stay");
-    assert!(!app.shows("有尚未保存的修改"), "modal dismissed after Stay");
-    assert!(app.shows("界面语言"), "still on General after Stay");
-
-    // 3. Attempt switch again -> choose "放弃修改" -> leaves cleanly without saving
-    app.press("执行引擎").expect("click nav item again");
-    app.wait_for("有尚未保存的修改").expect("modal shown again");
-    app.press("放弃修改").expect("press Discard");
-    app.wait_for("释放空闲进程")
-        .expect("navigated to Runtimes after Discard");
-    assert_eq!(
-        saved_count.load(Ordering::SeqCst),
-        0,
-        "Discard must not invoke save callback"
-    );
-
-    app.press("外观").unwrap();
-    app.wait_for("glass 76").unwrap();
-    app.press("玻璃通透度 +").unwrap();
-    app.wait_for("glass 77").unwrap();
+    app.wait(std::time::Duration::from_millis(550)).unwrap();
     assert_eq!(
         saved_count.load(Ordering::SeqCst),
         1,
-        "one fine step saves once"
+        "text should debounce before navigation"
     );
+    assert!(!app.shows("保存设置"));
+    app.press("执行引擎").unwrap();
+    app.wait_for("释放空闲进程").unwrap();
+    assert!(!app.shows("有尚未保存的修改"));
+    assert_eq!(saved_count.load(Ordering::SeqCst), 1);
+    app.press("外观").unwrap();
+    app.wait_for("glass 76").unwrap();
+    assert!(!app.shows("保存外观"));
+    app.press("玻璃通透度 +").unwrap();
+    app.wait_for("glass 77").unwrap();
+    assert_eq!(saved_count.load(Ordering::SeqCst), 2);
     app.press("重置通透度").unwrap();
     app.wait_for("glass 72").unwrap();
-    assert_eq!(saved_count.load(Ordering::SeqCst), 2, "reset saves once");
-    app.press("执行引擎").unwrap();
-    app.wait_for("释放空闲进程")
-        .expect("no draft guard for auto-saved sliders");
-    app.press("外观").unwrap();
-    app.wait_for("glass 72").unwrap();
-    // A separate draft must still be guarded and discard must preserve the saved slider.
+    assert_eq!(saved_count.load(Ordering::SeqCst), 3);
     app.press("分栏对比").unwrap();
-    app.press("执行引擎").unwrap();
-    app.wait_for("有尚未保存的修改").unwrap();
-    app.press("放弃修改").unwrap();
-    app.wait_for("glass 72").unwrap();
-    assert_eq!(saved_count.load(Ordering::SeqCst), 2);
-
-    // 4. Switch back to General (now clean -> zero interception), dirty again, then "保存并离开"
-    app.press("通用").expect("return cleanly to General");
-    app.wait_for("界面语言").expect("back on General");
-    app.press("English >> nth=1").expect("dirty form again");
-    app.press("返回对话").expect("click close while dirty");
-    app.wait_for("有尚未保存的修改")
-        .expect("closing settings center while dirty must also trigger Guarded Navigation");
-    app.press("保存并离开").expect("press Save & leave");
-    assert_eq!(
-        saved_count.load(Ordering::SeqCst),
-        3,
-        "Save & leave must persist settings once after both slider saves"
-    );
-    assert!(
-        closed_flag.load(Ordering::SeqCst),
-        "Save & leave must complete close navigation"
-    );
+    assert_eq!(saved_count.load(Ordering::SeqCst), 4);
+    app.press("通用").unwrap();
+    app.wait_for("界面语言").unwrap();
+    app.type_text("分支名前缀", "release/").unwrap();
+    app.press("返回对话").unwrap();
+    assert_eq!(saved_count.load(Ordering::SeqCst), 5);
+    assert!(closed_flag.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -922,7 +883,7 @@ fn global_search_onboarding_automations_and_capabilities_including_adr136_qoder_
     app.wait_for("Peer Core 架构师")
         .expect("Cmd+K global search modal displays bots & routes");
 
-    // 3. Headless BotOnboarding creates and activates a new project Bot
+    // 3. No optimistic close. desktop_daemon_surfaces checks close and selection on Core success.
     #[component]
     fn OnboardingRoot() -> impl IntoElement {
         peer_shell(ShellProps {
@@ -945,8 +906,8 @@ fn global_search_onboarding_automations_and_capabilities_including_adr136_qoder_
         .press("创建并激活机器人")
         .expect("create onboarding bot");
     assert!(
-        !ob_app.shows("创建并激活机器人"),
-        "onboarding modal closes after creating bot"
+        ob_app.shows("创建并激活机器人"),
+        "an empty folder must not dismiss the wizard or imply success"
     );
 
     // 4. Headless AutomationCenter: routines, runNow, bot proposals tab

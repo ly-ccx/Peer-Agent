@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod activity;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -31,10 +32,10 @@ impl QuotaHealth {
 
     pub const fn tone(self) -> StatusTone {
         match self {
-            Self::Danger => StatusTone::Danger,
-            Self::Warn => StatusTone::Warn,
-            Self::Ok => StatusTone::Good,
-            Self::Muted => StatusTone::Neutral,
+            Self::Danger => StatusTone::Error,
+            Self::Warn => StatusTone::Warning,
+            Self::Ok => StatusTone::Success,
+            Self::Muted => StatusTone::Idle,
         }
     }
 }
@@ -139,7 +140,7 @@ impl Default for CurrencyRateCatalog {
         Self {
             display_currency: "USD".to_owned(),
             cny_per_usd_scaled_100: 724,
-            source_label: "本地离线参考汇率目录 (1 USD ≈ 7.24 CNY)".to_owned(),
+            source_label: "参考汇率 · 1 USD ≈ 7.24 CNY".to_owned(),
         }
     }
 }
@@ -158,6 +159,8 @@ impl CurrencyRateCatalog {
 /// Complete unified usage & quota snapshot rendered by both `UsageQuotaModal` and `Settings -> Usage`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UnifiedUsageState {
+    pub quota_loading: bool,
+    pub quota_error: bool,
     pub channels: Vec<QuotaChannelCard>,
     pub daily_points: Vec<DailyActivityPoint>,
     pub attribution: Vec<UsageAttributionRow>,
@@ -243,7 +246,8 @@ pub fn merge_usage_snapshot(
                     continue;
                 }
                 let provider_sub = row
-                    .get("provider")
+                    .get("providerName")
+                    .or_else(|| row.get("provider"))
                     .or_else(|| row.get("channelId"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
@@ -274,9 +278,7 @@ pub fn merge_usage_snapshot(
 
     if let Some(snap) = snapshot_val {
         // Real `usage.snapshot` exposes top-level `quotaChannels` (fallback legacy `l2.channels`).
-        if snap["schemaVersion"].is_number() {
-            target.channels.clear();
-        }
+
         let quota_arr = snap
             .get("quotaChannels")
             .and_then(Value::as_array)
@@ -323,6 +325,8 @@ pub fn merge_usage_snapshot(
                                 .to_owned(),
                             label: w
                                 .get("label")
+                                .or_else(|| w.get("id"))
+                                .or_else(|| w.get("window"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("窗口")
                                 .to_owned(),
@@ -338,8 +342,8 @@ pub fn merge_usage_snapshot(
                                 .or_else(|| w.get("resetsAt"))
                                 .or_else(|| w.get("resetAt"))
                                 .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned(),
+                                .map(crate::local_time::date_time)
+                                .unwrap_or_default(),
                             reset_at_iso: w
                                 .get("resetsAt")
                                 .or_else(|| w.get("resetAt"))
@@ -384,9 +388,13 @@ pub fn merge_usage_snapshot(
                     runtime_kind: ch
                         .get("runtime")
                         .or_else(|| ch.get("runtimeKind"))
+                        .or_else(|| {
+                            ch.get("channelId")
+                                .filter(|_| ch["sourceKind"] == "runtime")
+                        })
                         .and_then(Value::as_str)
                         .unwrap_or("peer")
-                        .to_owned(),
+                        .replace("claude-code", "claude_code"),
                     plan_tier: ch
                         .get("planTier")
                         .and_then(Value::as_str)
@@ -400,7 +408,8 @@ pub fn merge_usage_snapshot(
                     balance_display: ch
                         .get("balanceDisplay")
                         .and_then(Value::as_str)
-                        .map(str::to_owned),
+                        .map(str::to_owned)
+                        .or_else(|| vendor_amounts(ch)),
                     currency: ch
                         .get("currency")
                         .and_then(Value::as_str)
@@ -416,7 +425,14 @@ pub fn merge_usage_snapshot(
                 });
             }
             sort_quota_channels(&mut parsed);
-            target.channels = parsed;
+            // A ledger snapshot is not authoritative about other quota scopes.
+            for card in parsed {
+                target
+                    .channels
+                    .retain(|old| old.id != card.id || old.runtime_kind != card.runtime_kind);
+                target.channels.push(card);
+            }
+            sort_quota_channels(&mut target.channels);
         }
     }
 
@@ -487,4 +503,287 @@ pub fn merge_usage_snapshot(
         }
         target.daily_points = points;
     }
+}
+
+/// The Core projects L3 subscription and L4 vendor facts into quotaChannels.
+/// Budgets are keyed by provider group, not by vendor (two accounts can share a vendor).
+pub fn reconcile_budget_cards(
+    target: &mut UnifiedUsageState,
+    providers: &[super::LlmProviderRecord],
+) {
+    target.channels.retain(|c| {
+        c.runtime_kind != "peer"
+            || providers.iter().any(|p| p.group_id == c.id)
+            || c.id == c.channel_id
+    });
+    for provider in providers {
+        let group = &provider.group_id;
+        if group.is_empty() {
+            continue;
+        }
+        let i = target
+            .channels
+            .iter()
+            .position(|c| c.runtime_kind == "peer" && &c.id == group);
+        let card = if let Some(i) = i {
+            &mut target.channels[i]
+        } else {
+            target.channels.push(QuotaChannelCard {
+                id: group.clone(),
+                name: provider.name.clone(),
+                channel_id: provider.channel_id.clone(),
+                runtime_kind: "peer".into(),
+                health: QuotaHealth::Muted,
+                ..Default::default()
+            });
+            target.channels.last_mut().unwrap()
+        };
+        card.windows.retain(|w| w.id != "local-budget");
+        if let Some(limit) = &provider.monthly_budget_limit {
+            let remaining = provider
+                .budget_percent_used
+                .map(|n| 100u8.saturating_sub(n));
+            let spent = provider.estimated_spend_usd.as_deref().unwrap_or("—");
+            card.windows.push(QuotaWindowItem {
+                id: "local-budget".into(),
+                label: format!("月度预算   ${spent} / ${limit}"),
+                remaining_pct: remaining,
+                health: QuotaHealth::from_remaining_pct(remaining),
+                ..Default::default()
+            });
+        }
+        card.effective_availability_pct = card.windows.iter().filter_map(|w| w.remaining_pct).min();
+        card.health = QuotaHealth::from_remaining_pct(card.effective_availability_pct);
+        card.summary_line = match (
+            &card.balance_display,
+            card.windows.is_empty(),
+            card.freshness.as_str(),
+        ) {
+            (Some(money), _, _) => money.clone(),
+            (_, _, "stale") => "上次获取的额度，刷新后可查看最新结果".into(),
+            (_, true, "unavailable") => "官方额度暂不可用".into(),
+            (_, true, _) => "暂无官方额度或月度预算".into(),
+            _ => "剩余额度".into(),
+        };
+    }
+    sort_quota_channels(&mut target.channels);
+}
+
+pub fn add_official_cards(
+    target: &mut UnifiedUsageState,
+    raw: &Value,
+    provider: Option<&super::LlmProviderRecord>,
+) {
+    let mut incoming = UnifiedUsageState::default();
+    merge_usage_snapshot(&mut incoming, Some(raw), None, None);
+    for mut card in incoming.channels {
+        if card.runtime_kind != "peer" {
+            let key = peer_core_rpc::canonical_runtime(&card.channel_id).to_owned();
+            card.runtime_kind = key.clone();
+            if key != "claude_code" {
+                card.channel_id = key;
+            }
+            card.id = format!("runtime/{}", card.channel_id);
+            card.name = match card.channel_id.as_str() {
+                "codex" => "Codex",
+                "claude-code" | "claude_code" => "Claude Code",
+                "antigravity" => "Antigravity",
+                "cursor" => "Cursor",
+                "opencode" => "OpenCode",
+                "pi" => "Pi",
+                _ => &card.name,
+            }
+            .to_owned();
+            card.summary_line = match card.freshness.as_str() {
+                "unavailable" => "额度暂不可用，请检查登录状态",
+                "stale" => "上次读取的额度",
+                _ => "剩余额度",
+            }
+            .into();
+        }
+        if let Some(p) = provider {
+            card.id = p.group_id.clone();
+            card.name = p.name.clone();
+        }
+        target.channels.retain(|old| old.id != card.id);
+        target.channels.push(card);
+    }
+}
+
+/// Only a completed runtime probe may retire a previous runtime card.
+/// An enabled engine without a quota projection is explicitly unavailable.
+pub(crate) fn apply_runtime_quotas(
+    target: &mut UnifiedUsageState,
+    raw: &Value,
+    instances: &[Value],
+) {
+    if raw["refreshInProgress"] != true {
+        target.channels.retain(|c| c.runtime_kind == "peer");
+    }
+    add_official_cards(target, raw, None);
+    for instance in instances.iter().filter(|v| v["enabled"] != false) {
+        let channel = match instance["acpProductId"]
+            .as_str()
+            .or_else(|| instance["manifestId"].as_str())
+        {
+            Some(id)
+                if matches!(
+                    peer_core_rpc::canonical_runtime(id),
+                    "antigravity" | "cursor" | "codex" | "opencode" | "pi"
+                ) =>
+            {
+                peer_core_rpc::canonical_runtime(id)
+            }
+            Some("claude_code" | "claude-code") => "claude-code",
+            _ => continue,
+        };
+        if target.channels.iter().any(|c| {
+            c.channel_id == channel
+                || (channel == "codex" && c.channel_id == "openai" && !c.windows.is_empty())
+        }) {
+            continue;
+        }
+        add_official_cards(
+            target,
+            &serde_json::json!({"quotaChannels":[{"channelId":channel,"sourceKind":"runtime","freshness":"unavailable","windows":[]}]}),
+            None,
+        );
+    }
+    sort_quota_channels(&mut target.channels);
+}
+
+fn vendor_amounts(ch: &Value) -> Option<String> {
+    let mut labels = Vec::new();
+    for (key, title) in [("balances", "余额"), ("spend", "已用")] {
+        for entry in ch[key].as_array().into_iter().flatten() {
+            let n = &entry["total"];
+            if n.is_number() || n.is_string() {
+                labels.push(format!(
+                    "{} {} {}",
+                    title,
+                    entry["currency"].as_str().unwrap_or(""),
+                    n.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| n.to_string())
+                ));
+            }
+        }
+    }
+    (!labels.is_empty()).then(|| labels.join(" · "))
+}
+
+impl UnifiedUsageState {
+    pub fn period(&self, days: usize, engine: &str) -> Self {
+        let mut result = self.clone();
+        result
+            .channels
+            .retain(|c| engine == "all" || c.runtime_kind == engine || c.channel_id == engine);
+        let start = self
+            .daily_points
+            .iter()
+            .map(|p| p.date.as_str())
+            .max()
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            .map(|d| (d - chrono::Duration::days(days as i64 - 1)).to_string());
+        result.daily_points.retain(|p| {
+            (engine == "all" || p.runtime_kind == engine)
+                && start.as_ref().is_none_or(|d| &p.date >= d)
+        });
+        result
+            .heatmap
+            .retain(|p| result.daily_points.iter().any(|point| point.date == p.date));
+        let points = &result.daily_points;
+        result.total_tokens = points.iter().map(|p| p.total_tokens).sum();
+        result.total_cost_usd_cents = points.iter().map(|p| p.cost_usd_cents).sum();
+        result.total_calls = points.iter().map(|p| p.calls).sum();
+        let read: u64 = points.iter().map(|p| p.cache_read_tokens).sum();
+        let input: u64 = points.iter().map(|p| p.input_tokens).sum();
+        result.cache_hit_rate_pct = read
+            .saturating_mul(100)
+            .checked_div(input + read)
+            .unwrap_or_default() as u8;
+        result
+    }
+}
+
+#[test]
+fn official_windows_are_scoped_and_budgets_survive_refresh() {
+    let mut usage = UnifiedUsageState::default();
+    let provider = super::LlmProviderRecord {
+        group_id: "glm-account".into(),
+        channel_id: "glm".into(),
+        monthly_budget_limit: Some("50".into()),
+        budget_percent_used: Some(40),
+        ..Default::default()
+    };
+    let raw = serde_json::json!({"quotaChannels":[{"channelId":"glm","sourceKind":"provider","windows":[{"id":"5h","remainingPercent":22},{"id":"week","remainingPercent":50}]}]});
+    add_official_cards(&mut usage, &raw, Some(&provider));
+    reconcile_budget_cards(&mut usage, &[provider]);
+    assert_eq!(usage.channels[0].windows.len(), 3);
+    assert_eq!(usage.channels[0].effective_availability_pct, Some(22));
+    add_official_cards(
+        &mut usage,
+        &serde_json::json!({"quotaChannels":[{"channelId":"claude-code","sourceKind":"runtime","windows":[{"id":"weekly","remainingPercent":27}]}]}),
+        None,
+    );
+    assert_eq!(
+        usage.period(7, "claude_code").channels[0].windows[0].remaining_pct,
+        Some(27)
+    );
+}
+
+#[test]
+fn cold_runtime_probe_survives_late_ledger_and_provider_responses() {
+    use serde_json::json;
+    let mut state = UnifiedUsageState::default();
+    let configured = [
+        json!({"manifestId":"cursor"}),
+        json!({"manifestId":"claude_code","enabled":false}),
+    ];
+    apply_runtime_quotas(
+        &mut state,
+        &json!({"quotaChannels":[
+            {"channelId":"antigravity","sourceKind":"runtime","windows":[{"remainingPercent":41}]},
+            {"channelId":"codex","sourceKind":"runtime","windows":[{"remainingPercent":63}]}
+        ]}),
+        &configured,
+    );
+    let provider = super::LlmProviderRecord {
+        group_id: "one".into(),
+        channel_id: "glm".into(),
+        ..Default::default()
+    };
+    reconcile_budget_cards(&mut state, &[provider]);
+    merge_usage_snapshot(
+        &mut state,
+        Some(&json!({"quotaChannels":[]})),
+        None,
+        Some(&json!({"days":[{"date":"2026-12-21","requestCount":7}]})),
+    );
+    assert_eq!(state.channels.len(), 4);
+    assert_eq!(
+        state.period(7, "codex").channels[0].effective_availability_pct,
+        Some(63)
+    );
+    assert_eq!(
+        state.period(7, "antigravity").channels[0].name,
+        "Antigravity"
+    );
+    assert_eq!(
+        state.period(7, "cursor").channels[0].freshness,
+        "unavailable"
+    );
+    let mut q = activity::ActivityQuery {
+        window: Some("7d"),
+        ..Default::default()
+    };
+    assert_eq!(
+        activity::project(&state, &json!({}), &q, "byChannel").total_calls,
+        7
+    );
+    q.engine = Some("codex".into());
+    assert_eq!(
+        activity::project(&state, &json!({}), &q, "byChannel").total_calls,
+        0
+    );
 }

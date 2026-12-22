@@ -455,6 +455,7 @@ async fn probe_configured(
                             .into_iter()
                             .filter(|entry| entry.available)
                             .map(|entry| RoutingRuntimeModel {
+                                supports_fast_mode: entry.supports_fast_mode,
                                 id: entry.model_id,
                                 label: entry.display_name,
                                 family: entry.provider_id,

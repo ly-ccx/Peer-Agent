@@ -1,17 +1,12 @@
-//! Composer left-side borderless capsules:
-//! - Permission scope selector (`完全访问` / `仅当前会话` / `只读`)
-//! - Managed worktrees & Git baseline branch selector (`BotBranchPill.tsx` 1:1)
-//!
-//! Both pills automatically compact when three panes are open at `1280pt` so the
-//! right-side unified runtime capsule and circular G-tier send/stop CTA never overflow.
-//! Both popovers coordinate with `OverlayAirspaceCoordinator` to prevent WebView occlusion.
+//! Native menu tracking owns scrolling, sizing and dismissal. Choosing a baseline
+//! changes the default for future worktrees, never the current checkout.
 
 #![forbid(unsafe_code)]
 
 use std::rc::Rc;
 
 use nsh_core::{
-    element::{AnyElement, View, overlay},
+    element::{View, element_ref},
     geometry::px,
     prelude::*,
 };
@@ -19,16 +14,17 @@ use nsh_core::{
 use crate::{
     rpc::{GitOverviewState, WorkspaceAccessLevel},
     ui::{
-        airspace::{OVERLAY_ACCESS_POPOVER, OVERLAY_WORKTREE_POPOVER, OverlayAirspaceCoordinator},
-        controls::popover_card,
+        airspace::OverlayAirspaceCoordinator,
         i18n::UiStrings,
         icons::{PeerIconName, peer_icon},
-        theme::{FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_PILL, RADIUS_ROW},
+        native_menu::{self, Anchor, Item},
+        theme::{FONT_SIZE_META, FrostTheme, RADIUS_PILL},
     },
 };
 
 fn access_label(level: WorkspaceAccessLevel, strings: UiStrings) -> &'static str {
     match level {
+        WorkspaceAccessLevel::AskBeforeLocal => strings.access_ask,
         WorkspaceAccessLevel::FullAccess => strings.access_full,
         WorkspaceAccessLevel::SessionOnly => strings.access_session,
         WorkspaceAccessLevel::ReadOnly => strings.access_readonly,
@@ -38,7 +34,9 @@ fn access_label(level: WorkspaceAccessLevel, strings: UiStrings) -> &'static str
 fn access_icon(level: WorkspaceAccessLevel) -> PeerIconName {
     match level {
         WorkspaceAccessLevel::FullAccess => PeerIconName::ShieldCheck,
-        WorkspaceAccessLevel::SessionOnly => PeerIconName::ShieldAlert,
+        WorkspaceAccessLevel::AskBeforeLocal | WorkspaceAccessLevel::SessionOnly => {
+            PeerIconName::ShieldAlert
+        }
         WorkspaceAccessLevel::ReadOnly => PeerIconName::Lock,
     }
 }
@@ -48,13 +46,14 @@ pub fn access_scope_trigger(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     level: WorkspaceAccessLevel,
-    popover_open: Signal<bool>,
+    on_select: Rc<dyn Fn(WorkspaceAccessLevel)>,
     airspace: OverlayAirspaceCoordinator,
     compact: bool,
 ) -> View {
     let p = theme.get().palette();
     let hover_bg = p.control_hover;
     let ring = p.focus_ring;
+    let button = element_ref();
     let label_str = access_label(level, strings);
 
     view()
@@ -73,10 +72,29 @@ pub fn access_scope_trigger(
         .gap(px(5.0))
         .flex_shrink_0()
         .cursor_pointer()
+        .element_ref(&button)
         .on_press(move || {
-            let next = !popover_open.get_untracked();
-            popover_open.set(next);
-            airspace.set_open(OVERLAY_ACCESS_POPOVER, next);
+            let items = [
+                WorkspaceAccessLevel::ReadOnly,
+                WorkspaceAccessLevel::AskBeforeLocal,
+                WorkspaceAccessLevel::SessionOnly,
+                WorkspaceAccessLevel::FullAccess,
+            ]
+            .into_iter()
+            .map(|opt| {
+                let cb = on_select.clone();
+                let mut item = Item::new(access_label(opt, strings), move || cb(opt));
+                item.checked = level == opt;
+                Some(item)
+            })
+            .collect();
+            native_menu::show(
+                airspace,
+                "access".into(),
+                Anchor::Button(button),
+                items,
+                || {},
+            );
         })
         .label(label_str)
         .child(peer_icon(access_icon(level), 13.5, p.graphite_soft))
@@ -87,96 +105,8 @@ pub fn access_scope_trigger(
                     .whitespace_nowrap()
                     .text_color(p.graphite_base),
             )
+            .child(peer_icon(PeerIconName::ChevronDown, 12., p.graphite_soft))
         })
-}
-
-/// Floating borderless permission scope popover menu.
-pub fn access_scope_popover(
-    theme: Signal<FrostTheme>,
-    strings: UiStrings,
-    current: WorkspaceAccessLevel,
-    popover_open: Signal<bool>,
-    airspace: OverlayAirspaceCoordinator,
-    on_select: Rc<dyn Fn(WorkspaceAccessLevel)>,
-) -> AnyElement {
-    let p = theme.get().palette();
-    let options = [
-        WorkspaceAccessLevel::FullAccess,
-        WorkspaceAccessLevel::SessionOnly,
-        WorkspaceAccessLevel::ReadOnly,
-    ];
-
-    let mut items_col = view().p(px(6.0)).flex_col().gap(px(2.0)).child(
-        text(strings.access_title)
-            .px(px(8.0))
-            .py(px(4.0))
-            .text_size(px(FONT_SIZE_MICRO))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(p.graphite_fade),
-    );
-
-    for opt in options {
-        let selected = opt == current;
-        let hover_bg = p.menu_item_hover;
-        let cb = Rc::clone(&on_select);
-        let lbl = access_label(opt, strings);
-        items_col = items_col.child(
-            view()
-                .w_full()
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(RADIUS_ROW))
-                .bg(if selected {
-                    p.control_fill
-                } else {
-                    p.paper_raised.opacity(0.0)
-                })
-                .hover(move |s| s.bg(hover_bg))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .cursor_pointer()
-                .on_press(move || {
-                    cb(opt);
-                    popover_open.set(false);
-                    airspace.set_open(OVERLAY_ACCESS_POPOVER, false);
-                })
-                .label(lbl)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.0))
-                        .child(peer_icon(access_icon(opt), 13.5, p.graphite_soft))
-                        .child(
-                            text(lbl)
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(p.graphite_base),
-                        ),
-                )
-                .when(selected, |r| {
-                    r.child(peer_icon(PeerIconName::Check, 13.0, p.graphite_base))
-                }),
-        );
-    }
-
-    overlay()
-        .w_full()
-        .h_full()
-        .child(view().absolute().inset_0().on_press(move || {
-            popover_open.set(false);
-            airspace.set_open(OVERLAY_ACCESS_POPOVER, false);
-        }))
-        .child(
-            view()
-                .absolute()
-                .bottom(px(88.0))
-                .left(px(300.0))
-                .w(px(208.0))
-                .child(popover_card(theme).w_full().child(items_col)),
-        )
-        .into_element()
 }
 
 /// Borderless Git worktree & baseline branch trigger (`2 工作树 · main` / compact branch badge).
@@ -184,9 +114,8 @@ pub fn worktree_baseline_trigger(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     workspace_id: String,
-    menu_git: Signal<Option<GitOverviewState>>,
     git: Option<&GitOverviewState>,
-    popover_open: Signal<bool>,
+    on_select: Rc<dyn Fn(String, String)>,
     airspace: OverlayAirspaceCoordinator,
     compact: bool,
 ) -> View {
@@ -196,6 +125,7 @@ pub fn worktree_baseline_trigger(
     let p = theme.get().palette();
     let hover_bg = p.control_hover;
     let ring = p.focus_ring;
+    let button = element_ref();
     let git = overview.clone();
     let bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>();
     let pending = Rc::new(std::cell::Cell::new(false));
@@ -227,186 +157,134 @@ pub fn worktree_baseline_trigger(
         .gap(px(5.0))
         .flex_shrink_0()
         .cursor_pointer()
+        .element_ref(&button)
         .on_press(move || {
-            if popover_open.get_untracked() {
-                popover_open.set(false);
-                airspace.set_open(OVERLAY_WORKTREE_POPOVER, false);
-                return;
-            }
-            if pending.replace(true) {
+            let node = button.node();
+            if node.is_none() || pending.replace(true) {
                 return;
             }
             let pending = pending.clone();
             let bridge = bridge.clone();
             let ws = workspace_id.clone();
             let git = git.clone();
+            let select = on_select.clone();
+            let session = airspace.native.get_untracked();
             nsh_core::element::spawn(async move {
                 let fresh = match bridge {
                     Some(bridge) => bridge.git_menu(ws, git).await,
-                    None => Some(git),
+                    None => Some(git), // Standalone composer fixture.
                 };
                 pending.set(false);
-                if popover_open.try_get() == Some(false) {
-                    menu_git.set(fresh);
-                    popover_open.set(true);
-                    airspace.set_open(OVERLAY_WORKTREE_POPOVER, true);
+                if button.node() != node || airspace.native.try_get() != Some(session) {
+                    return;
                 }
+                let rows = match fresh {
+                    Some(git) => branch_items(&git, strings, select),
+                    None => {
+                        let mut error = Item::new(strings.worktree_refresh_failed, || {});
+                        error.disabled = true;
+                        vec![Some(error)]
+                    }
+                };
+                native_menu::show(
+                    airspace,
+                    "worktree".into(),
+                    Anchor::Button(button),
+                    rows,
+                    || {},
+                );
             });
         })
         .label(strings.worktree_chip_label(count, &base))
         .child(peer_icon(PeerIconName::GitBranch, 13.5, p.graphite_soft))
         .child(
             text(caption)
+                .max_w(px(if compact { 88. } else { 180. }))
+                .truncate()
                 .text_size(px(FONT_SIZE_META))
-                .whitespace_nowrap()
                 .text_color(p.graphite_base),
         )
 }
 
-/// Floating worktree & baseline popover: displays active managed worktrees and allows
-/// picking a default baseline branch without mutating the main workspace checkout.
-pub fn worktree_baseline_popover(
-    theme: Signal<FrostTheme>,
+fn branch_items(
+    git: &GitOverviewState,
     strings: UiStrings,
-    git: Option<&GitOverviewState>,
-    popover_open: Signal<bool>,
-    airspace: OverlayAirspaceCoordinator,
-    on_select_base: Rc<dyn Fn(String, String)>,
-) -> AnyElement {
-    let p = theme.get().palette();
-    let failed = git.is_none();
-    let empty = GitOverviewState::default();
-    let git = git.unwrap_or(&empty);
-    let repo_key = git
-        .repos
-        .first()
-        .map(|r| r.repo_key.clone())
-        .unwrap_or_else(|| ".".to_owned());
-    let active_base = git.active_base_ref();
-
-    let mut content = view().p(px(10.0)).flex_col().gap(px(8.0)).child(
-        view()
-            .flex_col()
-            .gap(px(2.0))
-            .child(
-                text(strings.worktree_baseline_title)
-                    .text_size(px(FONT_SIZE_META))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.graphite_base),
-            )
-            .child(
-                text(if failed {
-                    strings.worktree_refresh_failed
-                } else {
-                    strings.worktree_baseline_note
-                })
-                .text_size(px(FONT_SIZE_MICRO))
-                .text_color(p.graphite_soft),
-            ),
-    );
-
+    select: Rc<dyn Fn(String, String)>,
+) -> Vec<Option<Item>> {
+    let mut rows = Vec::new();
+    let Some(repo) = git.repos.first() else {
+        return rows;
+    };
+    let active = git.active_base_ref();
+    let heading = |title: &str| {
+        let mut item = Item::new(title, || {});
+        item.disabled = true;
+        Some(item)
+    };
+    rows.push(heading(strings.worktree_choose_base));
+    if !active.is_empty() {
+        let mut current = Item::new(active.clone(), || {});
+        current.checked = true;
+        rows.push(Some(current));
+    }
+    for branch in &git.candidate_branches {
+        if branch == &active {
+            continue;
+        }
+        let cb = select.clone();
+        let key = repo.repo_key.clone();
+        let name = branch.clone();
+        rows.push(Some(Item::new(branch, move || {
+            cb(key.clone(), name.clone())
+        })));
+    }
     if !git.managed_worktrees.is_empty() {
-        let mut wt_col = view().flex_col().gap(px(4.0)).child(
-            text(strings.worktree_managed_heading)
-                .text_size(px(FONT_SIZE_MICRO))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.graphite_fade),
-        );
+        rows.push(None);
+        rows.push(heading(strings.worktree_managed_heading));
         for wt in &git.managed_worktrees {
-            wt_col = wt_col.child(
-                view()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(RADIUS_ROW))
-                    .bg(p.paper_sunken)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        text(wt.branch.clone())
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .text_color(p.graphite_base),
-                    )
-                    .when_some(wt.task_title.clone(), |r, title| {
-                        r.child(
-                            text(title)
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .truncate()
-                                .text_color(p.graphite_soft),
-                        )
-                    }),
+            let label = wt.task_title.as_ref().map_or_else(
+                || wt.branch.clone(),
+                |task| format!("{} · {task}", wt.branch),
             );
+            rows.push(heading(&label));
         }
-        content = content.child(wt_col);
     }
+    rows
+}
 
-    if !git.candidate_branches.is_empty() {
-        let mut br_col = view().flex_col().gap(px(2.0)).child(
-            text(strings.worktree_choose_base)
-                .text_size(px(FONT_SIZE_MICRO))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.graphite_fade),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn long_branches_keep_native_titles_and_one_checked_base() {
+        let mut git = GitOverviewState::default();
+        git.repos.push(Default::default());
+        git.repos[0].head_ref = Some("refs/heads/main".into());
+        git.candidate_branches = (0..40)
+            .map(|i| format!("refactor/rc55-wave1b-mcp-and-retire-vault-session-{i}"))
+            .collect();
+        git.candidate_branches.push("main".into());
+        let clicked = Rc::new(std::cell::RefCell::new(String::new()));
+        let out = clicked.clone();
+        let items = branch_items(
+            &git,
+            UiStrings::for_locale(Default::default()),
+            Rc::new(move |_, name| *out.borrow_mut() = name),
         );
-        for branch in &git.candidate_branches {
-            let selected = branch == &active_base;
-            let hover_bg = p.menu_item_hover;
-            let cb = Rc::clone(&on_select_base);
-            let rk = repo_key.clone();
-            let br_val = branch.clone();
-            br_col = br_col.child(
-                view()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(RADIUS_ROW))
-                    .bg(if selected {
-                        p.control_fill
-                    } else {
-                        p.paper_raised.opacity(0.0)
-                    })
-                    .hover(move |s| s.bg(hover_bg))
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .on_press(move || {
-                        cb(rk.clone(), br_val.clone());
-                        popover_open.set(false);
-                        airspace.set_open(OVERLAY_WORKTREE_POPOVER, false);
-                    })
-                    .label(branch.clone())
-                    .child(
-                        text(branch.clone())
-                            .text_size(px(FONT_SIZE_META))
-                            .truncate()
-                            .text_color(p.graphite_base),
-                    )
-                    .when(selected, |r| {
-                        r.child(peer_icon(PeerIconName::Check, 13.0, p.graphite_base))
-                    }),
-            );
+        let choices: Vec<_> = items.iter().flatten().filter(|i| !i.disabled).collect();
+        assert_eq!(choices.len(), 41);
+        assert_eq!(choices.iter().filter(|i| i.checked).count(), 1);
+        assert!(choices[0].checked && choices[0].label == "main");
+        for (choice, branch) in choices[1..].iter().zip(&git.candidate_branches) {
+            assert_eq!(&choice.label, branch);
+            (choice.action)();
+            assert_eq!(&*clicked.borrow(), branch);
         }
-        content = content.child(br_col);
+        let body = include_str!("worktree_pill.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert_eq!(body.matches("native_menu::show(").count(), 2);
+        assert!(!body.contains("overlay()"));
     }
-
-    overlay()
-        .w_full()
-        .h_full()
-        .child(view().absolute().inset_0().on_press(move || {
-            popover_open.set(false);
-            airspace.set_open(OVERLAY_WORKTREE_POPOVER, false);
-        }))
-        .child(
-            view()
-                .absolute()
-                .bottom(px(88.0))
-                .left(px(340.0))
-                .w(px(292.0))
-                .child(popover_card(theme).w_full().child(content)),
-        )
-        .into_element()
 }

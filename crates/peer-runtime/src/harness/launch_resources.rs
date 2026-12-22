@@ -661,6 +661,8 @@ impl LedgerObserver {
                 )
             });
         quote.map(|quote| RequestSpend {
+            fast_mode: None,
+            service_tier: None,
             id: request_id,
             at,
             group_id: self.provider_id.clone(),

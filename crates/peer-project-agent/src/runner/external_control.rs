@@ -2455,7 +2455,16 @@ mod tests {
         ] {
             let policy = policies.read_existing(scope).unwrap();
             policies
-                .update_existing(scope, policy.revision, level, &crate::now_iso())
+                .update_existing(
+                    scope,
+                    policy.revision,
+                    if level == LocalAccessLevel::RestrictedLocal {
+                        LocalAccessLevel::SessionLocal
+                    } else {
+                        level
+                    },
+                    &crate::now_iso(),
+                )
                 .unwrap();
             let opened = service.dispatch_supervised(
                 supervisor,
@@ -2465,6 +2474,14 @@ mod tests {
                 &json!({"operationId":case,"title":"Managed cleanup","goal":"Test approval.",
                     "doneMeans":["Approved cleanup recorded."],"specBody":"Cleanup test.","isolation":"worktree"}),
             ).unwrap();
+            // Create a legitimate dirty checkout before revoking writes. A restricted
+            // bot can no longer open a writable run just to exercise cleanup denial.
+            if level == LocalAccessLevel::RestrictedLocal {
+                let policy = policies.read_existing(scope).unwrap();
+                policies
+                    .update_existing(scope, policy.revision, level, &crate::now_iso())
+                    .unwrap();
+            }
             let plan = supervisor
                 .find_plan_by_session(scope, opened["runId"].as_str().unwrap())
                 .unwrap();
@@ -4740,6 +4757,7 @@ mod tests {
             .scoped(|| host.runner().prepare_external_turn_input(&opts, None))
             .unwrap();
         let frozen = RuntimeFrozenIdentity {
+            fast_mode: None,
             run_runtime_kind: RuntimeKind::Acp,
             runtime_instance_id: "acp-lead".into(),
             manifest_id: Some("antigravity_acp".into()),

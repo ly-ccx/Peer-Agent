@@ -10,6 +10,61 @@ use peer_runtime::harness::{
 };
 use std::collections::HashMap;
 
+impl TurnContent {
+    pub(super) fn record_interruption(
+        &mut self,
+        id: &str,
+        engine: &str,
+        code: &str,
+        age: Option<u64>,
+        stopped: Option<bool>,
+    ) {
+        use peer_protocol::projection::{
+            CauseCode as C, FailureFacts, FailureStage as S, FailureSubjectV1,
+        };
+        let Some(ctx) = super::logical::current(id) else {
+            return;
+        };
+        let cause = match code {
+            "runtime_process_exited" => C::ProcessExited,
+            "runtime_disconnected" => C::StreamDisconnected,
+            "runtime_frame_limit" => C::FrameLimit,
+            "runtime_invalid_frame" => C::InvalidFrame,
+            "runtime_stop_unconfirmed" => C::StopUnconfirmed,
+            "runtime_authority_changed" | "CANCELLED" => C::ExecutionInterrupted,
+            c if c.contains("timeout") => C::ProtocolTimeout,
+            c if c.contains("approval") => C::ApprovalUnreconciled,
+            _ => C::EngineError,
+        };
+        let mut facts = FailureFacts::new(
+            if engine == "acp" {
+                S::AcpTurn
+            } else {
+                S::ClaudeTurn
+            },
+            cause,
+        );
+        if let Some((start, end)) = self.model_trace.bounds() {
+            facts.duration_ms = end.saturating_sub(start).max(0) as u64;
+        }
+        if let Ok(f) = facts.bind(
+            FailureSubjectV1::Attempt {
+                attempt_id: ctx.attempt.clone(),
+            },
+            None,
+            false,
+            true,
+        ) {
+            let failure = f.with_observation(age, stopped);
+            self.interruption = Some(
+                json!({"engine":engine,"phase":if age.is_some(){"turn"}else{"setup"},"lastObservationAgeMs":age,"stopConfirmed":stopped,"failure":failure}),
+            );
+            if let Ok(mut slot) = ctx.interruption.lock() {
+                *slot = Some(failure);
+            }
+        }
+    }
+}
 pub(super) const MAX_REPLY_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
@@ -18,8 +73,11 @@ pub(super) struct TurnContent {
     pub(super) streamed: String,
     pub(super) steps: Vec<Value>,
     pub(super) visible_count: usize,
+    pub(super) interruption: Option<Value>,
     pub(super) resume_diagnostic: Option<&'static str>,
     pub(super) context_usage: Option<Value>,
+    pub(super) reported_usage: Option<Value>,
+    pub(super) turn_amounts: Option<peer_protocol::UsageAmounts>,
     pub(super) engine_progress: bool,
     pub(super) permission_denied: bool,
     pub(super) acp_denial: Option<peer_runtime::harness::AcpPermissionDenial>,
@@ -176,9 +234,11 @@ fn codex_context_usage(usage: &Value) -> Option<Value> {
         .or_else(|| {
             let input = last["inputTokens"]
                 .as_u64()
+                .or_else(|| last["input_tokens"].as_u64())
                 .or_else(|| total["inputTokens"].as_u64())?;
             let output = last["outputTokens"]
                 .as_u64()
+                .or_else(|| last["output_tokens"].as_u64())
                 .or_else(|| total["outputTokens"].as_u64())
                 .unwrap_or(0);
             input.checked_add(output)
@@ -192,6 +252,12 @@ fn codex_context_usage(usage: &Value) -> Option<Value> {
     }
     if let Some(input) = total["inputTokens"].as_u64() {
         out["inputTokens"] = json!(input);
+    }
+    if let Some(cached) = total["cachedInputTokens"]
+        .as_u64()
+        .or_else(|| total["cacheReadTokens"].as_u64())
+    {
+        out["cacheReadTokens"] = json!(cached);
     }
     if let Some(output) = total["outputTokens"].as_u64() {
         out["outputTokens"] = json!(output);
@@ -621,6 +687,9 @@ impl ProjectAgentRunner {
         let mut content = TurnContent::default();
         self.init_activity_with_priority(
             ProjectAgentActivity {
+                runtime_context_usage: None,
+                reported_usage: None,
+                usage: None,
                 workspace_id: opts.workspace_id.into(),
                 conversation_id: opts.conversation_id.into(),
                 turn_id: turn_id.clone(),
@@ -668,6 +737,7 @@ impl ProjectAgentRunner {
             instance_config_fingerprint: Some(config_fingerprint.clone()),
             model: binding.model.clone(),
             effort: binding.effort.clone(),
+            fast_mode: binding.fast_mode,
             profile_revision: Some(crate::sha256_json(&json!(profile))),
             model_provider_id: None,
             account_scope: None,
@@ -757,10 +827,17 @@ impl ProjectAgentRunner {
                 )
             });
             let resume = prepared.resume_session_id;
+            // Only a Worker has the frozen checkout claim required by ADR 154 D5.
+            // Keep the direct Ask sandbox read-only. Host command review still
+            // uses the live policy, never this sandbox ceiling.
+            let sandbox_ceiling = match policy.0 {
+                peer_protocol::LocalAccessLevel::AskBeforeLocal => peer_protocol::LocalAccessLevel::RestrictedLocal,
+                level => level,
+            };
             let mut lease = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
-                result = CodexLease::acquire(&self.data_home, &workspace, instance, binding, policy.0) => result,
+                result = CodexLease::acquire(&self.data_home, &workspace, instance, binding, sandbox_ceiling) => result,
             }.map_err(|denial| ProjectError::new(denial.code, json!(denial).to_string()))?;
             let harness = lease.driver();
             let bridge = CodexApprovalBridge::default();
@@ -842,11 +919,13 @@ impl ProjectAgentRunner {
                         observation = peer_runtime::harness::drive_managed_engine(direct.as_mut().expect("direct host opened"), harness.drive(CodexOperation::Next)) => observation.map_err(ProjectError::code)?,
                     };
                     match observation {
-                        CodexObservation::Completed { status, failure, .. } => match status.as_str() {
+                        CodexObservation::Completed { status, failure,usage, .. } => {
+                            if let Some(usage)=usage{self.project_codex_observation(opts.workspace_id,&mut content,CodexObservation::Usage(usage))}
+                            match status.as_str() {
                             "interrupted" => return Err(ProjectError::code("CANCELLED")),
                             "completed" => return Ok(()),
                             _ => return Err(codex_failure(failure)),
-                        },
+                        }},
                         CodexObservation::Approval { ticket, item, .. } => {
                             self.project_external_approval(opts.workspace_id, &mut content, true);
                             if let Some(host) = direct.as_mut()
@@ -864,6 +943,23 @@ impl ProjectAgentRunner {
                 }
             }.await;
             self.freeze_external_trace(opts.workspace_id, &mut content);
+            if let Err(error)=&run && error.code!="CANCELLED" && let Some(ctx)=super::logical::current(opts.conversation_id) {
+                use peer_protocol::projection::{CauseCode, FailureFacts, FailureStage, FailureSubjectV1};
+                let (cause,phase,gap,stopped)=harness.interruption().unwrap_or_else(||{
+                    let cause=match error.code{
+                        "runtime_stop_unconfirmed"=>CauseCode::StopUnconfirmed,
+                        "codex_turn_failed"|"codex_rate_limit"|"codex_unauthorized"|"codex_usage_limit"=>CauseCode::EngineError,
+                        _=>CauseCode::ExecutionInterrupted
+                    };
+                    (cause,"turn",0,false)
+                });
+                let mut facts=FailureFacts::new(FailureStage::CodexTurn,cause);
+                if let Some((start,end))=content.model_trace.bounds() {facts.duration_ms=end.saturating_sub(start).max(0) as u64;}
+                if let Ok(failure)=facts.bind(FailureSubjectV1::Attempt{attempt_id:ctx.attempt.clone()},None,false,true) {
+                    content.interruption=Some(json!({"engine":"codex","phase":phase,"lastObservationAgeMs":harness.interruption().map(|_|gap),"stopConfirmed":stopped,"failure":failure}));
+                    if let Ok(mut slot)=ctx.interruption.lock(){*slot=Some(failure);}
+                }
+            }
             peer_runtime::harness::revoke_managed_launch();
             let cancelled =
                 cancel.is_cancelled() || run.as_ref().is_err_and(|e| e.code == "CANCELLED");
@@ -942,7 +1038,22 @@ impl ProjectAgentRunner {
             }
             CodexObservation::Usage(usage) => {
                 content.engine_progress = true;
-                if let Some(parsed) = codex_context_usage(&usage) {
+                if let Some(mut parsed) = codex_context_usage(&usage) {
+                    if parsed["size"].is_null()
+                        && let Some(size) = content
+                            .context_usage
+                            .as_ref()
+                            .and_then(|v| v["size"].as_u64())
+                    {
+                        parsed["size"] = json!(size)
+                    }
+                    if let Ok(amounts) = serde_json::from_value(usage["turnAmounts"].clone()) {
+                        content.turn_amounts = Some(amounts);
+                    }
+                    self.update_activity(workspace, |a| {
+                        a.runtime_context_usage = serde_json::from_value(parsed.clone()).ok();
+                        a.usage = content.turn_amounts.clone();
+                    });
                     content.context_usage = Some(parsed);
                 }
             }
@@ -1110,6 +1221,11 @@ impl ProjectAgentRunner {
                     "runtimeResumeDiagnostic": content.resume_diagnostic,
                     "runtimeContextUsage": content.context_usage,
                 });
+                if let Some(fields) = &content.reported_usage {
+                    meta["usage"] = fields.clone();
+                } else if let Some(amounts) = &content.turn_amounts {
+                    meta["usage"] = json!(amounts);
+                }
                 if !prepared.wake_event_ids.is_empty() {
                     meta["wakeEventIds"] = json!(prepared.wake_event_ids);
                 }
@@ -1158,11 +1274,15 @@ impl ProjectAgentRunner {
                         error.code.to_string()
                     } else if stopped {
                         format!("已停止 {engine} 回合。 / {engine} turn stopped.")
-                    } else if error.detail == error.code {
-                        format!(
-                            "{engine} 暂时不可用。 / {engine} is unavailable ({})",
-                            error.code
-                        )
+                    } else if error.detail == error.code
+                        || frozen.run_runtime_kind == RuntimeKind::ClaudeCode
+                    {
+                        content
+                            .interruption
+                            .as_ref()
+                            .and_then(|d| d["failure"]["userSafeMessage"].as_str())
+                            .unwrap_or("执行中断，结果待核对")
+                            .to_owned()
                     } else {
                         error.detail.clone()
                     };
@@ -1216,6 +1336,18 @@ impl ProjectAgentRunner {
             "runtimeResumeDiagnostic": content.resume_diagnostic,
             "runtimeContextUsage": content.context_usage,
         });
+        if let Some(fields) = &content.reported_usage {
+            turn_meta["usage"] = fields.clone();
+        } else if let Some(amounts) = &content.turn_amounts {
+            turn_meta["usage"] = json!(amounts);
+        }
+        if let Some(info) = &content.interruption {
+            turn_meta[if info["engine"] == "codex" {
+                "codexInterruption"
+            } else {
+                "externalInterruption"
+            }] = info.clone();
+        }
         if let Some(detail) = private_diagnostic {
             turn_meta["externalFailureDetail"] = json!(detail);
         }
@@ -1395,6 +1527,9 @@ mod tests {
 
         let seed = |turn_id: &str| {
             runner.init_activity(ProjectAgentActivity {
+                runtime_context_usage: None,
+                reported_usage: None,
+                usage: None,
                 workspace_id: workspace_id.clone(),
                 conversation_id: conversation_id.clone(),
                 turn_id: turn_id.into(),
@@ -1585,6 +1720,7 @@ mod tests {
             .scoped(|| runner.prepare_external_turn_input(&opts, None))
             .unwrap();
         let frozen = RuntimeFrozenIdentity {
+            fast_mode: None,
             run_runtime_kind: RuntimeKind::Codex,
             runtime_instance_id: "local:codex".into(),
             manifest_id: Some("codex".into()),
@@ -1686,7 +1822,7 @@ mod tests {
                 )
             })
             .unwrap();
-        ctx.end_external(peer_store::matter::v10::ExternalExit::Unconfirmed)
+        ctx.end_external(peer_store::matter::v10::ExternalExit::Unconfirmed(None))
             .unwrap();
         assert!(matches!(failed.end, TurnEndKind::Failed { .. }));
         assert!(failed.failure_hold.is_none());

@@ -529,6 +529,18 @@ async fn codex_direct_rpc_cold_start_and_switch() {
 }
 #[cfg(unix)]
 #[tokio::test]
+async fn codex_long_observation_preserves_the_original_attempt() {
+    codex_fixture("interrupt-test-slow").await;
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_interruption_projects_redacted_cause() {
+    for case in ["exit", "disconnect", "invalid", "limit", "engine"] {
+        codex_fixture(&format!("interrupt-test-{case}")).await;
+    }
+}
+#[cfg(unix)]
+#[tokio::test]
 async fn codex_direct_rpc_unauthorized_diagnostic_is_private() {
     codex_fixture("unauth").await;
 }
@@ -666,6 +678,75 @@ async fn codex_fixture(case: &str) {
         true
     );
 
+    if let Some(mode) = case.strip_prefix("interrupt-test-") {
+        let started = std::time::Instant::now();
+        let sent = call(
+            &mut client,
+            "project.bot.submitInput",
+            json!({"workspaceId":ws,"inputId":"sample","text":case}),
+        )
+        .await;
+        assert_eq!(sent["ok"], true, "{sent}");
+        let state = loop {
+            let state = db
+                .query_row(
+                    "SELECT state FROM turn_attempts WHERE input_id='sample'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap();
+            if !matches!(state.as_str(), "queued" | "preparing" | "running") {
+                break state;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(55),
+                "{mode} {state}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        if mode == "slow" {
+            assert_eq!(state, "answered");
+            assert!(started.elapsed() >= Duration::from_secs(36));
+        } else {
+            assert_eq!(state, "effect_unknown");
+            let (stage,code,message,diagnostic,retry):(String,String,String,String,bool)=db.query_row("SELECT failure_stage,failure_cause_code,user_safe_message,diagnostic_json,retryable FROM turn_attempts WHERE input_id='sample'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+            assert_eq!(stage, "codex_turn");
+            assert_eq!(
+                code,
+                match mode {
+                    "exit" => "PROCESS_EXITED",
+                    "disconnect" => "STREAM_DISCONNECTED",
+                    "limit" => "FRAME_LIMIT",
+                    "invalid" => "INVALID_FRAME",
+                    _ => "ENGINE_ERROR",
+                }
+            );
+            assert!(
+                !retry
+                    && !message.is_empty()
+                    && !diagnostic.contains("CANARY")
+                    && !diagnostic.contains("/private")
+            );
+            for _ in 0..2 {
+                let view=call(&mut client,"project.bot.readProjectionV1",json!({"workspaceId":ws,"botId":bot_id,"logicalConversationId":conversation,"locale":"zh","limit":50})).await;
+                let row = &view["attempts"][0];
+                assert_eq!(row["state"], state, "{view}");
+                assert_eq!(row["retryable"], false);
+                assert_eq!(
+                    row["failure"],
+                    serde_json::from_str::<Value>(&diagnostic).unwrap()
+                );
+                assert!(!view.to_string().contains("retry_attempt"));
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(cwd.path().join("starts"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
     if matches!(case, "clean" | "switch") {
         for (id, prompt) in [
             ("first", "FIRST_CODEX_REPLY"),
@@ -682,8 +763,51 @@ async fn codex_fixture(case: &str) {
             let anchor = anchor_for(id);
             let first = next_activity(&mut client, &anchor, "responding").await;
             assert_eq!(first["replyText"], &prompt[..5]);
+            let mut activity = first;
+            while activity["usage"].is_null() {
+                activity = next_activity(&mut client, &anchor, "responding").await;
+            }
+            assert_eq!(
+                activity["runtimeContextUsage"],
+                json!({"used":17,"size":258400})
+            );
+            assert_eq!(activity["usage"]["cacheReadTokens"], 5);
+            assert_eq!(activity["usage"]["inputTokens"], 8);
+            assert_eq!(activity["usage"]["outputTokens"], 4);
+            assert!(activity["elapsedMs"].is_u64());
             let done = next_activity(&mut client, &anchor, "done").await;
             assert_eq!(done["replyText"], prompt);
+            let row = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let page = call(
+                        &mut client,
+                        "project.bot.readConversation",
+                        json!({"workspaceId":ws,"view":"interactions","latest":true}),
+                    )
+                    .await;
+                    if let Some(row) = page["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|m| m["kind"] == "agent_reply" && m["content"] == prompt)
+                    {
+                        break row.clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .expect("durable reply");
+            assert_eq!(row["meta"]["usage"]["cacheReadTokens"], 5, "{row}");
+            assert_eq!(row["meta"]["usage"]["inputTokens"], 8);
+            assert_eq!(row["meta"]["usage"]["outputTokens"], 4);
+            assert!(
+                row["meta"]["durationMs"]
+                    .as_u64()
+                    .or_else(|| row["meta"]["diagnosticTiming"]["durationMs"].as_u64())
+                    .is_some_and(|ms| ms > 0),
+                "{row}"
+            );
         }
         let trace = fs::read_to_string(cwd.path().join("fixture-thread-requests")).unwrap();
         let methods: Vec<_> = trace

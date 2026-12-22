@@ -1,5 +1,6 @@
 use super::{spec_files, *};
 use crate::SessionSupervisor;
+use peer_protocol::projection::DeliveryContract;
 
 /// Session-based delivery cannot prove which immutable result was reviewed.
 pub(super) fn waived_delivery(
@@ -361,10 +362,26 @@ impl MatterService {
             "Follow the registered Matter specification (sha256:{}).",
             artifact.sha256
         );
-        let requested_read_only = args
+        let delivery = args
+            .get("deliveryContract")
+            .cloned()
+            .map(parse::<DeliveryContract>)
+            .transpose()?;
+        if args
             .get("accessMode")
-            .and_then(Value::as_str)
-            .is_some_and(|m| m == "read_only")
+            .is_some_and(|v| !matches!(v.as_str(), Some("workspace_write" | "read_only")))
+            || args
+                .get("workspaceBinding")
+                .is_some_and(|v| !matches!(v.as_str(), Some("in_place" | "git_worktree" | "auto")))
+        {
+            return Err(invalid());
+        }
+        let requested_read_only = (args.get("accessMode").is_none()
+            && delivery == Some(DeliveryContract::ResearchReport))
+            || args
+                .get("accessMode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m == "read_only")
             || args
                 .get("workspaceMode")
                 .and_then(Value::as_str)
@@ -373,6 +390,14 @@ impl MatterService {
                 .get("isolation")
                 .and_then(Value::as_str)
                 .is_some_and(|m| m == "read_only");
+        if !requested_read_only && delivery == Some(DeliveryContract::ResearchReport) {
+            return Err(MatterError::Rejected("research_report_requires_read_only"));
+        }
+        if requested_read_only && delivery == Some(DeliveryContract::CodePatch) {
+            return Err(MatterError::Rejected(
+                "delivery_requires_authorized_worktree",
+            ));
+        }
         let requested_isolation = args
             .get("workspaceBinding")
             .and_then(Value::as_str)
@@ -425,11 +450,7 @@ impl MatterService {
             "none".to_owned()
         };
         let request = Dispatch {
-            delivery_contract: args
-                .get("deliveryContract")
-                .cloned()
-                .map(parse)
-                .transpose()?,
+            delivery_contract: delivery,
             execution_mode: if requested_read_only {
                 ExecutionMode::ReadOnlyResearch
             } else {

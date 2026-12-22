@@ -190,6 +190,10 @@ pub enum FailureStage {
     HelperSpawn,
     HelperGet,
     ModelLoad,
+    CodexTurn,
+    AcpTurn,
+    ClaudeTurn,
+    LeaseRecovery,
     Verification,
     Timeline,
 }
@@ -212,6 +216,17 @@ pub enum CauseCode {
     HelperTimeout,
     CredentialMissing,
     PreparationTimeout,
+    StreamDisconnected,
+    ProcessExited,
+    ProtocolTimeout,
+    FrameLimit,
+    InvalidFrame,
+    EngineError,
+    ApprovalUnreconciled,
+    StopUnconfirmed,
+    LeaseExpired,
+    ExecutionInterrupted,
+
     Unknown,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,6 +387,18 @@ struct FailureFields {
         deserialize_with = "present"
     )]
     duration_ms: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    last_observation_age_ms: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    stop_confirmed: Option<bool>,
     retryable: bool,
     diagnostic_id: String,
     user_safe_message: String,
@@ -380,6 +407,18 @@ struct FailureFields {
 #[serde(try_from = "FailureFields")]
 pub struct FailureV1(FailureFields);
 impl FailureV1 {
+    pub fn with_observation(mut self, age: Option<u64>, stopped: Option<bool>) -> Self {
+        self.0.last_observation_age_ms = age;
+        self.0.stop_confirmed = stopped;
+        self
+    }
+    pub fn for_unknown(mut self, attempt: &str) -> Option<Self> {
+        if !matches!(&self.0.subject,FailureSubjectV1::Attempt{attempt_id} if attempt_id==attempt) {
+            return None;
+        }
+        self.0.retryable = false;
+        Some(self)
+    }
     pub fn duration_ms(&self) -> Option<u64> {
         self.0.duration_ms
     }
@@ -454,6 +493,8 @@ impl FailureFacts {
             helper_lookup_source: self.source,
             helper_exists: self.exists,
             helper_exit_kind: self.exit,
+            last_observation_age_ms: None,
+            stop_confirmed: None,
             duration_ms: (self.duration_ms > 0).then_some(self.duration_ms),
             retryable,
             diagnostic_id: ulid::Ulid::new().to_string(),
@@ -479,6 +520,19 @@ pub fn user_safe_message(_stage: FailureStage, cause: CauseCode, zh: bool) -> &'
         CauseCode::HelperTimeout => ("凭据助手超时", "Helper timeout."),
         CauseCode::CredentialMissing => ("缺少凭据", "Credential missing."),
         CauseCode::PreparationTimeout => ("准备超时", "Preparation timeout."),
+        CauseCode::StreamDisconnected => ("连接意外断开", "Connection lost"),
+        CauseCode::ProcessExited => ("执行进程意外退出", "Process exited unexpectedly"),
+        CauseCode::ProtocolTimeout => ("等待响应超时", "Response timed out"),
+        CauseCode::FrameLimit => ("响应过大", "Response too large"),
+        CauseCode::InvalidFrame => ("响应格式异常", "Invalid response"),
+        CauseCode::EngineError => ("引擎报告错误", "Engine reported an error"),
+        CauseCode::ApprovalUnreconciled => ("操作结果未确认", "Operation result unconfirmed"),
+        CauseCode::StopUnconfirmed => ("未能确认停止", "Stop unconfirmed"),
+        CauseCode::LeaseExpired => (
+            "后台执行租约已过期，未能确认最终结果",
+            "Execution lease expired, outcome unconfirmed",
+        ),
+        CauseCode::ExecutionInterrupted => ("执行中断", "Execution interrupted"),
         CauseCode::Unknown => ("操作未完成", "Unknown."),
     };
     if zh { messages.0 } else { messages.1 }
@@ -698,6 +752,12 @@ pub struct MatterProjectionV2 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TurnAttemptProjection {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub created_at_ms: Option<u64>,
     pub input_id: String,
     pub attempt_id: String,
     #[serde(

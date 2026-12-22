@@ -34,11 +34,10 @@ pub const MAX_CANVAS_MESSAGE_BYTES: usize = 128;
 /// Maximum offline HTML/SVG document size matching `page-canvas-host.mjs:130`.
 pub const MAX_CANVAS_HTML_BYTES: usize = 512 * 1024;
 /// Least-privilege NSH v0.10.1 capability policy:
-/// - grants desktop application lifecycle (`QuitMode::Platform`) and normal windows only;
+/// - grants desktop application lifecycle (`QuitMode::Platform`) and native clipboard, main and helper windows only;
 /// - grants offline WebView with an empty remote host allowlist (`hosts: []`);
 /// - denies network, filesystem, subprocess, WebView input/media/runtimeOrigin, overlays, and host JS bridge.
-pub const CANVAS_CAPABILITIES_JSON: &str =
-    r#"{"application":true,"windows":{"kinds":["normal"]},"webview":{"hosts":[]}}"#;
+pub const CANVAS_CAPABILITIES_JSON: &str = r#"{"application":true,"clipboard":true,"windows":{"kinds":["normal","popup"],"levels":["normal","floating"]},"webview":{"hosts":[]}}"#;
 /// Preserved attack-surface validation script executed against the sandboxed Canvas.
 pub const ATTACK_MATRIX_SCRIPT: &str = include_str!("attacks.js");
 
@@ -269,11 +268,13 @@ pub fn inline_canvas_card(
         is_svg,
         closed,
         airspace,
-        std::rc::Rc::new(on_expand),
+        Some(std::rc::Rc::new(move |_| on_expand())),
     )
 }
 
-/// Wrapper variant accepting `Rc<dyn Fn()>` so header re-renders can invoke `on_expand` cleanly.
+/// A host without a workspace or already at full width has no expansion target.
+pub type ExpandCanvas = Option<std::rc::Rc<dyn Fn(crate::rpc::ExpandedCanvasArtifact)>>;
+
 #[allow(clippy::too_many_arguments)]
 pub fn inline_canvas_card_rc(
     theme: Signal<FrostTheme>,
@@ -284,7 +285,7 @@ pub fn inline_canvas_card_rc(
     is_svg: bool,
     closed: bool,
     airspace: OverlayAirspaceCoordinator,
-    on_expand: std::rc::Rc<dyn Fn()>,
+    on_expand: ExpandCanvas,
 ) -> View {
     let mode = signal(CanvasCardMode::Preview);
     let web_ref = element_ref();
@@ -313,7 +314,7 @@ pub fn inline_canvas_card_rc(
             let title_str = title.clone();
             let file_opt = file_label.clone();
             let size_str = size_badge.clone();
-            let expand_cb = std::rc::Rc::clone(&on_expand);
+            let expand_cb = on_expand.clone().filter(|_| closed && !is_oversize);
 
             view()
                 .px(px(12.0))
@@ -371,26 +372,29 @@ pub fn inline_canvas_card_rc(
                                 ],
                             ))
                         })
-                        .child(icon_button(
+                        .child(super::conversation::actions::copy_button(
                             theme,
-                            PeerIconName::Copy,
-                            13.0,
-                            26.0,
+                            strings,
+                            copy_text,
                             strings.code_copy_label,
-                            || false,
-                            move || {
-                                drop(set_clipboard_text(copy_text.clone()));
-                            },
                         ))
-                        .child(icon_button(
-                            theme,
-                            PeerIconName::Maximize,
-                            13.0,
-                            26.0,
-                            strings.canvas_expand_in_panel,
-                            || false,
-                            move || expand_cb(),
-                        )),
+                        .when_some(expand_cb, |v, expand| {
+                            let artifact = crate::rpc::ExpandedCanvasArtifact {
+                                title: title.clone(),
+                                file_label: file_label.clone(),
+                                content: copy_src.clone(),
+                                is_svg,
+                            };
+                            v.child(icon_button(
+                                theme,
+                                PeerIconName::Maximize,
+                                13.0,
+                                26.0,
+                                strings.canvas_expand_in_panel,
+                                || false,
+                                move || expand(artifact.clone()),
+                            ))
+                        }),
                 )
         }))
         .child(dynamic(move || {
@@ -652,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_json_grants_only_normal_window_and_empty_webview_hosts() {
+    fn capabilities_json_restricts_helper_windows_and_keeps_webview_offline() {
         let value: serde_json::Value =
             serde_json::from_str(CANVAS_CAPABILITIES_JSON).expect("valid capabilities JSON");
         let caps = nsh_core::access::Capabilities::from_json(&value)
@@ -662,7 +666,21 @@ mod tests {
             .windows
             .as_ref()
             .expect("Window Model v2 normal window grant required");
-        assert_eq!(windows.kinds, vec![nsh_core::desktop::WindowKind::Normal]);
+        assert!(caps.clipboard);
+        assert_eq!(
+            windows.kinds,
+            vec![
+                nsh_core::desktop::WindowKind::Normal,
+                nsh_core::desktop::WindowKind::Popup
+            ]
+        );
+        assert_eq!(
+            windows.levels,
+            vec![
+                nsh_core::desktop::WindowLevel::Normal,
+                nsh_core::desktop::WindowLevel::Floating
+            ]
+        );
         assert!(!windows.overlay, "overlays must stay denied");
         assert_eq!(
             caps.webview,

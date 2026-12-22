@@ -18,12 +18,12 @@ use nsh_core::{
 use crate::{
     rpc::{MatterProjectionItem, ProjectionSnapshot},
     ui::{
-        controls::{floating_card, icon_button, neutral_badge, raised_section_card, status_dot},
+        controls::{icon_button, neutral_badge, status_dot},
         i18n::{Locale, UiStrings},
         icons::{CraftedObjectKind, PeerIconName, crafted_object_icon, peer_icon},
         theme::{
             CARD_HEADER_HEIGHT, FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE,
-            FrostPalette, FrostTheme, RADIUS_CHIP, RADIUS_ROW, WORK_PANEL_WIDTH,
+            FrostPalette, FrostTheme, RADIUS_CHIP, RADIUS_ROW,
         },
         workbench::WorkbenchTabId,
     },
@@ -48,20 +48,30 @@ pub fn work_panel_card(
     let p = theme.get().palette();
     let dark = theme.get().is_dark();
 
-    let active_items: Vec<MatterProjectionItem> = projection
-        .as_ref()
-        .map(|snap| snap.active_items().into_iter().cloned().collect())
-        .unwrap_or_default();
-    let archived_count = projection
-        .as_ref()
-        .map(ProjectionSnapshot::archived_count)
-        .unwrap_or(0);
+    let fields = use_context::<super::runtime_fields::RuntimeFields>();
+    let workspace = use_context::<Workspace>();
+    let checkout_ws = workspace.as_ref().map(|w| w.0.clone()).unwrap_or_default();
+    let projection = computed(move || {
+        fields
+            .zip(workspace.as_ref())
+            .and_then(|(f, ws)| f.live.with(|s| s.projections.get(&ws.0).cloned()))
+            .or_else(|| projection.clone())
+    });
 
     let hover_bg = p.control_hover;
     let ring = p.focus_ring;
 
-    floating_card(theme)
-        .w(px(WORK_PANEL_WIDTH))
+    let wide = width();
+    let panel = crate::ui::columns::current();
+    super::surface_effects::inspector(theme)
+        .test_id("work-panel")
+        .style_with(move |s| {
+            if wide.get() {
+                s.flex_1().min_w_0().w_full()
+            } else {
+                s.w(px(panel.right()))
+            }
+        })
         .flex_shrink_0()
         .flex_col()
         // ── Embedded 48pt card header ──
@@ -69,8 +79,6 @@ pub fn work_panel_card(
             view()
                 .h(px(CARD_HEADER_HEIGHT))
                 .px(px(14.0))
-                .border_b_1()
-                .border_color(p.hairline)
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -118,6 +126,7 @@ pub fn work_panel_card(
                                         .text_color(p.graphite_soft),
                                 ),
                         )
+                        .child(expand_button(theme, locale))
                         .child(icon_button(
                             theme,
                             PeerIconName::Close,
@@ -130,43 +139,61 @@ pub fn work_panel_card(
                 ),
         )
         // ── Scrollable three-card body (zero horizontal rules) ──
-        .child(
-            scroll().flex_1().child(
-                view()
-                    .p(px(12.0))
-                    .flex_col()
-                    .gap(px(10.0))
-                    // Section 1: 任务书 (authoritative MatterPresentationV1 rows)
-                    .child(matters_section(
-                        theme,
-                        locale,
-                        strings,
-                        &active_items,
-                        highlighted_matter_id,
-                        on_open_matter,
-                        dark,
-                        p,
-                    ))
-                    // Section 2: 项目工作台 (`产出与文档 >`, `自动化与守望 >`, `能力与扩展 >`)
-                    .child(workbench_section(
-                        theme,
-                        strings,
-                        on_open_workbench,
-                        on_open_automations,
-                        on_open_capabilities,
-                        dark,
-                        p,
-                    ))
-                    // Section 3: 历史与归档 collapsible strip
-                    .child(archive_section(
-                        theme,
-                        strings,
-                        archived_count,
-                        archive_expanded,
-                        p,
-                    )),
-            ),
-        )
+        .child(scroll().flex_1().child(dynamic(move || {
+            let projection = projection.get();
+            let active_items: Vec<MatterProjectionItem> = projection
+                .as_ref()
+                .map(|snap| snap.active_items().into_iter().cloned().collect())
+                .unwrap_or_default();
+            let archived: Vec<_> = projection
+                .iter()
+                .flat_map(|p| p.items.iter())
+                .filter(|m| !m.is_active())
+                .collect();
+            let archived_count = projection
+                .as_ref()
+                .map(ProjectionSnapshot::archived_count)
+                .unwrap_or(0);
+
+            view()
+                .p(px(12.0))
+                .flex_col()
+                .gap(px(10.0))
+                // Section 1: 任务书 (authoritative MatterPresentationV1 rows)
+                .child(matters_section(
+                    theme,
+                    locale,
+                    strings,
+                    &active_items,
+                    highlighted_matter_id,
+                    on_open_matter.clone(),
+                    dark,
+                    p,
+                ))
+                .children(super::checkout::section(theme, locale, &checkout_ws, None))
+                // Section 2: 项目工作台 (`产出与文档 >`, `自动化与守望 >`, `能力与扩展 >`)
+                .child(workbench_section(
+                    theme,
+                    strings,
+                    on_open_workbench.clone(),
+                    on_open_automations.clone(),
+                    on_open_capabilities.clone(),
+                    dark,
+                    p,
+                ))
+                // Section 3: 历史与归档 collapsible strip
+                .child(archive_section(
+                    theme,
+                    strings,
+                    archived_count,
+                    archive_expanded,
+                    &archived,
+                    locale,
+                    highlighted_matter_id,
+                    on_open_matter.clone(),
+                    p,
+                ))
+        })))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -180,7 +207,7 @@ fn matters_section(
     dark: bool,
     p: FrostPalette,
 ) -> View {
-    let mut card = raised_section_card(theme)
+    let mut card = super::surface_effects::sheet(theme)
         .p(px(12.0))
         .flex_col()
         .gap(px(8.0))
@@ -207,8 +234,6 @@ fn matters_section(
             view()
                 .py(px(10.0))
                 .px(px(8.0))
-                .rounded(px(RADIUS_ROW))
-                .bg(p.paper_sunken)
                 .flex_col()
                 .gap(px(3.0))
                 .child(
@@ -321,10 +346,10 @@ fn matter_row(
                         text(elapsed)
                             .text_size(px(FONT_SIZE_MICRO))
                             .whitespace_nowrap()
-                            .text_color(p.graphite_mute),
+                            .text_color(p.graphite_fade),
                     )
                 })
-                .child(peer_icon(PeerIconName::ChevronRight, 13.0, p.graphite_mute)),
+                .child(peer_icon(PeerIconName::ChevronRight, 13.0, p.graphite_fade)),
         )
 }
 
@@ -365,7 +390,7 @@ fn workbench_section(
                             .text_color(p.graphite_base),
                     ),
             )
-            .child(peer_icon(PeerIconName::ChevronRight, 13.0, p.graphite_mute))
+            .child(peer_icon(PeerIconName::ChevronRight, 13.0, p.graphite_fade))
     };
 
     let auto_icon = view()
@@ -386,7 +411,7 @@ fn workbench_section(
         .justify_center()
         .child(peer_icon(PeerIconName::Blocks, 13.0, p.graphite_soft));
 
-    raised_section_card(theme)
+    super::surface_effects::sheet(theme)
         .p(px(12.0))
         .flex_col()
         .gap(px(6.0))
@@ -413,17 +438,22 @@ fn workbench_section(
         ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn archive_section(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     archived_count: usize,
     archive_expanded: Signal<bool>,
+    archived: &[&MatterProjectionItem],
+    locale: Locale,
+    highlighted: Signal<Option<String>>,
+    open: Rc<dyn Fn(String)>,
     p: FrostPalette,
 ) -> View {
     let expanded = archive_expanded.get();
     let hover_bg = p.paper_hover;
 
-    let mut card = raised_section_card(theme)
+    let mut card = super::surface_effects::sheet(theme)
         .p(px(10.0))
         .flex_col()
         .gap(px(6.0))
@@ -467,13 +497,25 @@ fn archive_section(
                                 strings.archive_collapsed
                             })
                             .text_size(px(FONT_SIZE_MICRO))
-                            .text_color(p.graphite_mute),
+                            .text_color(p.graphite_fade),
                         ),
                 )
-                .child(neutral_badge(theme, archived_count.to_string())),
+                .child(neutral_badge(theme, archived_count.to_string()).self_center()),
         );
 
-    if expanded {
+    if expanded && !archived.is_empty() {
+        for item in archived {
+            card = card.child(matter_row(
+                item,
+                locale,
+                highlighted.get().as_ref() == Some(&item.matter_id),
+                highlighted,
+                open.clone(),
+                theme.get().is_dark(),
+                p,
+            ));
+        }
+    } else if expanded {
         card = card.child(
             view()
                 .px(px(8.0))
@@ -481,12 +523,54 @@ fn archive_section(
                 .rounded(px(RADIUS_CHIP))
                 .bg(p.paper_sunken)
                 .child(
-                    text(strings.no_history)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_soft),
+                    text(if archived_count == 0 {
+                        strings.no_history
+                    } else if locale.is_zh() {
+                        "暂时无法读取归档内容"
+                    } else {
+                        "Archived items unavailable"
+                    })
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .text_color(p.graphite_soft),
                 ),
         );
     }
 
     card
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct PanelWidth(pub Signal<bool>);
+pub(super) fn width() -> Signal<bool> {
+    use_context::<PanelWidth>()
+        .map(|w| w.0)
+        .unwrap_or_else(|| signal(false))
+}
+pub(super) fn expand_button(theme: Signal<FrostTheme>, locale: Locale) -> View {
+    let wide = width();
+    view().child(dynamic(move || {
+        let full = wide.get();
+        let label = match (locale.is_zh(), full) {
+            (true, true) => "还原分栏",
+            (true, false) => "展开为全宽",
+            (false, true) => "Restore split view",
+            _ => "Expand to full width",
+        };
+        icon_button(
+            theme,
+            if full {
+                PeerIconName::PanelRight
+            } else {
+                PeerIconName::Maximize
+            },
+            13.5,
+            26.,
+            label,
+            || false,
+            move || wide.update(|v| *v = !*v),
+        )
+    }))
+}
+
+#[derive(Clone)]
+pub(super) struct Workspace(pub String);

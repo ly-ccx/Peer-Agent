@@ -111,6 +111,7 @@ async fn remote(
 #[tokio::test]
 async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_revoked_device() {
     let home = store::private_test_home();
+    crate::project_host::seed_injected_model(home.path());
     let shutdown = CancellationToken::new();
     let (ready, waiting) = oneshot::channel();
     let daemon = tokio::spawn(serve_daemon(
@@ -528,6 +529,7 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
 #[tokio::test]
 async fn tls_relay_transports_real_d3_without_exposing_business_frames() {
     let home = store::private_test_home();
+    crate::project_host::seed_injected_model(home.path());
     let (_, host, _) = store::Store::open(home.path()).unwrap();
     let relay = relay::RelayFixture::start(home.path(), &host).await;
     let shutdown = CancellationToken::new();

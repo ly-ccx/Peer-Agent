@@ -9,10 +9,10 @@ use peer_runtime::harness::{
     acp_tool_name, acp_tool_terminal,
 };
 
-const ACP_WAKE_TURN_TIMEOUT: Duration = Duration::from_secs(6 * 60);
-const ACP_DIRECT_TURN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
-const ACP_WAKE_IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
-const ACP_DIRECT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const ACP_WAKE_TURN_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
+const ACP_DIRECT_TURN_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
+const ACP_WAKE_IDLE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
+const ACP_DIRECT_IDLE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 
 fn acp_env_timeout_ms(key: &str) -> Option<Duration> {
     std::env::var(key)
@@ -166,6 +166,7 @@ impl ProjectAgentRunner {
             instance_config_fingerprint: Some(config_fingerprint.clone()),
             model: selection.binding.model.clone(),
             effort: selection.binding.effort.clone(),
+            fast_mode: selection.binding.fast_mode,
             profile_revision: Some(crate::sha256_json(&json!(profile))),
             model_provider_id: None,
             account_scope: None,
@@ -176,10 +177,17 @@ impl ProjectAgentRunner {
             attempt_id: turn_id.clone(),
         });
         let mut content = TurnContent::default();
+        let mut last_observation = None;
+        let mut observation_age = None;
+        let mut interruption_code = None;
+        let mut stop_confirmed = None;
         let started_ms = content.model_trace.now_ms();
         let started = std::time::Instant::now();
         self.init_activity_with_priority(
             ProjectAgentActivity {
+                runtime_context_usage: None,
+                reported_usage: None,
+                usage: None,
                 workspace_id: opts.workspace_id.into(),
                 conversation_id: opts.conversation_id.into(),
                 turn_id: turn_id.clone(),
@@ -413,7 +421,7 @@ impl ProjectAgentRunner {
                         _ = tokio::time::sleep_until(turn_deadline) => return Err("runtime_turn_timeout"),
                     }
                     dispatched = true;
-                    self.begin_external_trace(opts.workspace_id, &mut content);
+                    self.begin_external_trace(opts.workspace_id, &mut content); last_observation=Some(std::time::Instant::now());
                     let mut idle_deadline = tokio::time::Instant::now() + idle_budget;
                     loop {
                         if tokio::time::Instant::now() >= turn_deadline {
@@ -427,6 +435,11 @@ impl ProjectAgentRunner {
                             event = peer_runtime::harness::drive_managed_engine(host, driver.next()) => event?,
                             _ = tokio::time::sleep_until(wait_deadline) => return Err("runtime_turn_timeout"),
                         };
+                        last_observation=Some(std::time::Instant::now()); if driver.usage_fields().as_object().is_some_and(|m|!m.is_empty()) && content.reported_usage.as_ref()!=Some(driver.usage_fields()){
+                            content.reported_usage=Some(driver.usage_fields().clone());
+                            content.turn_amounts=driver.observed_usage();
+                            self.update_activity(opts.workspace_id,|a|{a.reported_usage.clone_from(&content.reported_usage);a.usage.clone_from(&content.turn_amounts);});
+                        }
                         match event {
                             AcpEvent::Completed { reason } => return match reason.as_str() {
                                 "end_turn" => Ok(()),
@@ -458,6 +471,8 @@ impl ProjectAgentRunner {
                         }
                     }
                 }.await;
+                observation_age = last_observation.map(|t| t.elapsed().as_millis() as u64);
+                interruption_code = turn.as_ref().err().copied();
                 self.freeze_external_trace(opts.workspace_id, &mut content);
                 if let Some(active) = lease.as_mut() {
                     content.acp_rpc_error_code = active.driver().prompt_rpc_error_code();
@@ -481,7 +496,7 @@ impl ProjectAgentRunner {
                     Some(active) => active.finish(!refusal && (turn.is_ok() || explicitly_stopped && dispatched && stopped.is_ok())).await,
                     None => Ok(()),
                 };
-                if let Some(host) = direct {
+                stop_confirmed=Some(stopped.is_ok() && closed.is_ok());if let Some(host) = direct {
                     let host_res = host.finish().await;
                     if !cancelled {
                         host_res.map_err(|error| ProjectError::code(error.0))?;
@@ -501,6 +516,21 @@ impl ProjectAgentRunner {
         }.await;
         content.acp_setup_timing = Some((started_ms, started.elapsed().as_millis() as i64));
 
+        if let Some(code) = interruption_code
+            .or_else(|| run.as_ref().err().map(|err| err.code))
+            .or_else(|| {
+                (content.reply.trim().is_empty() && content.streamed.trim().is_empty())
+                    .then_some("empty_model_response")
+            })
+        {
+            content.record_interruption(
+                opts.conversation_id,
+                "acp",
+                code,
+                observation_age,
+                stop_confirmed,
+            );
+        }
         let end =
             self.settle_external_turn(opts, &frozen, &prepared_input, &reply_id, &mut content, run);
         if end.is_ok() {
@@ -521,6 +551,12 @@ impl ProjectAgentRunner {
             AcpEvent::Usage { used, size } => {
                 content.engine_progress = true;
                 content.context_usage = Some(json!({"used":used,"size":size}));
+                self.update_activity(workspace, |a| {
+                    a.runtime_context_usage = Some(super::ContextWindow {
+                        used,
+                        size: Some(size),
+                    })
+                });
             }
             AcpEvent::Thought(text) => self.project_external_thought(workspace, content, &text),
             AcpEvent::PermissionDenied { id, denial } => {
@@ -583,7 +619,12 @@ impl ProjectAgentRunner {
                         &name,
                         None,
                         &now,
-                        json!({"text": "{}", "truncated": false, "redacted": false}),
+                        if denial.is_some() {
+                            json!({"text":"","truncated":false,"redacted":true})
+                        } else {
+                            PreviewBudget::default()
+                                .project(&ToolPreview::new(&acp_tool_input(update)), INPUT_LIMIT)
+                        },
                         None,
                         Some(content.model_trace.live_spans()),
                     );
@@ -696,15 +737,7 @@ fn fold_acp_tool(
                         .as_deref()
                         .unwrap_or(facts.denied_tool)
                 })
-                .or_else(|| {
-                    let label = slot.name.as_str();
-                    (label.len() <= 48
-                        && label
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte)))
-                    .then_some(label)
-                })
-                .unwrap_or("acp.tool")
+                .unwrap_or(&slot.name)
                 .to_owned(),
         });
     }
@@ -842,6 +875,9 @@ mod tests {
         let workspace = &entry.workspace_id;
         let runner = host.runner();
         runner.init_activity(ProjectAgentActivity {
+            runtime_context_usage: None,
+            reported_usage: None,
+            usage: None,
             workspace_id: workspace.clone(),
             conversation_id: profile.agent_conversation_id.unwrap(),
             turn_id: "acp-trace".into(),
@@ -1050,7 +1086,9 @@ mod tests {
             100,
             None,
         );
-        assert!(matches!(start.as_slice(), [AcpActivity::Start { name }] if name == "acp.tool"));
+        assert!(
+            matches!(start.as_slice(), [AcpActivity::Start { name }] if name == "Writing /tmp/private.md")
+        );
         let denial = AcpPermissionDenial {
             denial_reason_code: "protected_payload_denied",
             denied_tool: "file_edit",
@@ -1195,6 +1233,23 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn acp_wall_clock_timeout_stops_continuously_streaming_hung_turn() {
+        run_wire_case("timeout", "PROTOCOL_TIMEOUT").await;
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_wire_interruption_and_silence() {
+        for (mode, cause) in [
+            ("bad", "INVALID_FRAME"),
+            ("exit", "PROCESS_EXITED"),
+            ("eof", "STREAM_DISCONNECTED"),
+            ("quiet", ""),
+            ("window", ""),
+        ] {
+            run_wire_case(mode, cause).await;
+        }
+    }
+    #[cfg(unix)]
+    async fn run_wire_case(mode: &str, cause: &str) {
         use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeKind};
         use std::time::Duration;
 
@@ -1230,14 +1285,31 @@ for raw in sys.stdin:
         reply(id_, sessionId=session, models={"currentModelId": "fixture-model",
               "availableModels": [{"modelId": "fixture-model", "name": "Fixture"}]})
     elif method == "session/prompt":
+        mode="FIXTURE_MODE"
+        if mode=="bad": print("SECRET /private",flush=True);time.sleep(2)
+        if mode=="exit":sys.exit(8)
+        if mode=="eof":
+            import os
+            os.close(1);time.sleep(2)
+        if mode in ("quiet","window"):
+            update("usage_update",used=200,size=500)
+            if mode=="quiet":time.sleep(36)
+            update("agent_message_chunk", content={"type":"text","text":"ready"})
+            reply(id_,stopReason="end_turn",**({"usage":{"inputTokens":40,"outputTokens":6,"cachedReadTokens":60}} if mode=="quiet" else {}))
+            continue
         for i in range(200):
             update("agent_message_chunk", content={"type": "text", "text": f"chunk-{i} "})
             time.sleep(0.03)
     elif id_ is not None:
         reply(id_)
 "#;
-        let instance_id = install_acp_fixture(home.path(), "acp-wall-timeout-fixture", script);
-        let host = crate::NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
+        let instance_id = install_acp_fixture(
+            home.path(),
+            "acp-wall-timeout-fixture",
+            &script.replace("FIXTURE_MODE", mode),
+        );
+        let mut host = crate::NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
+        host.short_input_lease = mode == "quiet";
         let (entry, _) = host
             .bind_workspace(workspace.path(), Some("ACP Wall Timeout"))
             .unwrap();
@@ -1254,19 +1326,47 @@ for raw in sys.stdin:
                 }),
             )
             .unwrap();
-        // Idle timeout is long (2s), wall-clock timeout is tight (220ms).
-        host.runner().set_acp_turn_timeouts(
-            Some(Duration::from_millis(220)),
-            Some(Duration::from_secs(2)),
-        );
+        if mode == "timeout" {
+            // Idle timeout is long (2s), wall-clock timeout is tight (220ms).
+            host.runner().set_acp_turn_timeouts(
+                Some(Duration::from_millis(220)),
+                Some(Duration::from_secs(2)),
+            );
+        }
         host.ensure_lease(scope).unwrap();
         host.submit_user_input(scope, "wall-timeout-input", "Keep streaming", None)
             .unwrap();
         let cancel = CancellationToken::new();
-        let report = host
-            .tick_foreground_after_delivery(scope, (None, None), Value::Null, &cancel, None)
-            .await
-            .unwrap();
+        let report = super::super::external_failure_tests::with_reclaimer(
+            &host,
+            scope,
+            host.tick_foreground_after_delivery(scope, (None, None), Value::Null, &cancel, None),
+        )
+        .await
+        .unwrap();
+        super::super::external_failure_tests::assert_external_end(
+            home.path(),
+            "wall-timeout-input",
+            "acp_turn",
+            cause,
+        );
+        if cause.is_empty() {
+            let rows = host
+                .directory()
+                .read_interactions(scope, 100, None)
+                .unwrap()
+                .messages;
+            let r = rows.iter().find(|r| r["kind"] == "agent_reply").unwrap();
+            assert_eq!(r["meta"]["runtimeContextUsage"]["used"], 200);
+            if mode == "quiet" {
+                assert_eq!(r["meta"]["usage"]["cacheReadTokens"], 60)
+            } else {
+                assert!(r["meta"]["usage"].is_null())
+            }
+        }
+        if mode != "timeout" {
+            return;
+        }
         assert_eq!(
             report.last_turn.unwrap().end,
             TurnEndKind::Failed {

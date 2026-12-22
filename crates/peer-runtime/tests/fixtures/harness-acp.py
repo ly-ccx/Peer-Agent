@@ -10,11 +10,11 @@ if sys.argv[1:] == ["--version"]:
     print("fixture v2.4.5")
     sys.exit(0)
 assert sys.argv[1:] in (
-    ["acp"], ["acp-v2"], ["acp-catalog"], ["acp-effort-id"], ["acp-effort"],
+    ["acp"], ["acp-v2"], ["acp-catalog"], ["acp-speed"], ["acp-effort-id"], ["acp-effort"],
     ["acp-auth"], ["acp-v2-models"], ["acp-hang"], ["acp-close-hang"],
 )
 v2 = sys.argv[1] in ("acp-v2", "acp-v2-models")
-effort_mode = sys.argv[1] if sys.argv[1] in ("acp-catalog", "acp-effort-id", "acp-effort") else ""
+effort_mode = sys.argv[1] if sys.argv[1] in ("acp-speed", "acp-catalog", "acp-effort-id", "acp-effort") else ""
 auth_required = sys.argv[1] == "acp-auth"
 v2_models = sys.argv[1] == "acp-v2-models"
 hang = sys.argv[1] == "acp-hang"
@@ -106,6 +106,12 @@ def serve_effort(mode):
             }],
         }
 
+    def speed_body(speed):
+        body = live_body()
+        body["configOptions"].append({"id":"latency","type":"select","category":"speed",
+            "currentValue": speed, "options":[{"value":"standard"},{"value":"fast"}]})
+        return body
+
     def live_body():
         if model_name == "model-b":
             allowed = ("low", "high", "ultra", "max")
@@ -145,7 +151,9 @@ def serve_effort(mode):
             reply(rpc_id, protocolVersion=1, agentInfo={"version": "2.4.5"}, agentCapabilities={"loadSession": True})
         elif method == "session/new":
             check_session_scope(params)
-            if mode == "acp-catalog":
+            if mode == "acp-speed":
+                reply(rpc_id, **speed_body("standard"))
+            elif mode == "acp-catalog":
                 reply(rpc_id, **catalog_body())
             elif mode == "acp-effort-id":
                 reply(rpc_id, **id_body())
@@ -156,7 +164,10 @@ def serve_effort(mode):
             value = params["value"]
             with log.open("a", encoding="utf-8") as handle:
                 handle.write(f"{config_id}={value}\n")
-            if mode == "acp-catalog":
+            if mode == "acp-speed":
+                assert config_id == "latency" and value in ("fast","standard")
+                reply(rpc_id, **speed_body(value))
+            elif mode == "acp-catalog":
                 assert config_id == "model" and value == "model-b"
                 reply(rpc_id, **switched_catalog())
             elif mode == "acp-effort":
@@ -265,7 +276,7 @@ for line in sys.stdin:
             mode = "allow"
         if v2:
             assert params["idempotencyKey"]
-            reply(prompt, messageId="user-message")
+            reply(prompt, messageId="user-message", usage={"inputTokens":20,"outputTokens":5,"cachedReadTokens":13}, _meta={"usage":{"cachedWriteTokens":2,"thoughtTokens":3}})
             update("state_update", state="running")
         if mode == "disconnect":
             os._exit(0)

@@ -610,6 +610,7 @@ impl MatterKernelV10 {
             span.text = None;
         }
         Ok(Some(SettledForegroundProcess {
+            reply_details: reply_details(&m["meta"]),
             turn,
             rounds: m["rounds"].as_array().cloned().unwrap_or_default(),
             spans,
@@ -622,7 +623,74 @@ impl MatterKernelV10 {
 }
 mod artifacts;
 
+// Only scalar reply facts may cross the private journal boundary.
+fn reply_details(meta: &Value) -> Value {
+    let identity = &meta["runtimeIdentity"];
+    let mut out = json!({});
+    for (key, value) in [
+        ("runtimeKind", &identity["runRuntimeKind"]),
+        ("modelId", meta.get("modelId").unwrap_or(&identity["model"])),
+        ("effort", &identity["effort"]),
+    ] {
+        if let Some(s) = value.as_str().filter(|s| !s.is_empty() && s.len() <= 512) {
+            out[key] = json!(s);
+        }
+    }
+    if let Some(ms) = meta["diagnosticTiming"]["durationMs"].as_u64() {
+        out["durationMs"] = json!(ms);
+    }
+    for key in [
+        "used",
+        "size",
+        "inputTokens",
+        "outputTokens",
+        "cacheReadTokens",
+        "cachedInputTokens",
+        "cacheWriteTokens",
+    ] {
+        if let Some(n) = meta["runtimeContextUsage"][key].as_u64() {
+            out["runtimeContextUsage"][key] = json!(n);
+        }
+    }
+    let usage = &meta["usage"];
+    for field in [
+        "inputTokens",
+        "outputTokens",
+        "cacheReadTokens",
+        "cacheWriteTokens",
+    ] {
+        if let Some(n) = usage[field].as_u64() {
+            out["usage"][field] = json!(n);
+        }
+    }
+    if let (Some(amount), Some(unit)) = (
+        usage["estimatedCost"]
+            .as_str()
+            .and_then(peer_protocol::DecimalAmount::parse),
+        usage["currency"]
+            .as_str()
+            .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_uppercase())),
+    ) {
+        out["usage"]["estimatedCost"] = json!(amount);
+        out["usage"]["currency"] = json!(unit);
+    }
+    out
+}
+
+#[test]
+fn reply_details_do_not_forward_private_records() {
+    let details = reply_details(
+        &json!({"runtimeContextUsage":{"used":95780,"size":258400,"cachedInputTokens":18,"path":"private"},"runtimeIdentity":{"runRuntimeKind":"codex","model":"model-a","effort":"high","accountScope":"private"},"diagnosticTiming":{"durationMs":204,"modelSpans":["private"]},"usage":{"inputTokens":40,"outputTokens":8,"estimatedCost":"0.003","currency":"USD","requestBreakdown":["private"]}}),
+    );
+    assert_eq!(
+        details,
+        json!({"runtimeContextUsage":{"used":95780,"size":258400,"cachedInputTokens":18},"runtimeKind":"codex","modelId":"model-a","effort":"high","durationMs":204,"usage":{"inputTokens":40,"outputTokens":8,"estimatedCost":"0.003","currency":"USD"}})
+    );
+    assert_eq!(reply_details(&Value::Null), json!({}));
+}
+
 pub struct SettledForegroundProcess {
+    pub reply_details: Value,
     pub turn: String,
     pub rounds: Vec<Value>,
     pub spans: Vec<peer_protocol::reply_trace::ReplyTraceModelSpan>,

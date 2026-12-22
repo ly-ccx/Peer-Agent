@@ -145,6 +145,7 @@ pub fn settings_nav_sidebar(
 
     view()
         .w(px(SETTINGS_NAV_WIDTH))
+        .bg(move || crate::ui::surface_effects::panel_fill(theme.get(), false))
         .flex_shrink_0()
         .flex_col()
         .h_full()

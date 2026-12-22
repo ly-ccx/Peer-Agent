@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 
 use std::rc::Rc;
+mod dispatch;
+pub(crate) use dispatch::{Guide, embedded};
 
 use nsh_core::{
     desktop::{WindowAttributes, WindowKind, WindowPosition, Workspaces},
@@ -32,8 +34,8 @@ use crate::{
 };
 
 /// Logical dimensions of the optional floating FDA drag-guide popup.
-pub const FDA_GUIDE_POPUP_WIDTH: f32 = 420.0;
-pub const FDA_GUIDE_POPUP_HEIGHT: f32 = 276.0;
+pub const FDA_GUIDE_POPUP_WIDTH: f32 = 470.0;
+pub const FDA_GUIDE_POPUP_HEIGHT: f32 = 364.0;
 
 /// Actions emitted by [`fda_drag_guide_card`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,16 +49,16 @@ pub enum FdaGuideAction {
 
 fn permission_tone(state: PermissionState) -> StatusTone {
     match state {
-        PermissionState::Granted => StatusTone::Good,
-        PermissionState::Blocked => StatusTone::Warn,
-        PermissionState::Unknown | PermissionState::Unsupported => StatusTone::Neutral,
+        PermissionState::Granted => StatusTone::Success,
+        PermissionState::Blocked => StatusTone::Warning,
+        PermissionState::Unknown | PermissionState::Unsupported => StatusTone::Idle,
     }
 }
 
 /// Builds Window Model v2 `WindowAttributes` for the on-demand FDA drag-guide popup.
 pub fn fda_guide_popup_attributes() -> WindowAttributes {
     let mut attrs = WindowAttributes::for_kind(WindowKind::Popup);
-    attrs.activate = Some(false);
+    attrs.activate = Some(true);
     attrs.close_on_escape = Some(true);
     attrs.close_on_blur = Some(false);
     attrs.taskbar = Some(false);
@@ -98,7 +100,7 @@ pub fn fda_drag_guide_card(
         "macOS Full Disk Access Guide"
     };
     let subtitle = if zh {
-        "启动阶段静默探测，绝不主动弹出系统权限窗；如需读写受保护目录，按下方步骤拖入应用即可。"
+        "如需读写受保护的目录，请按以下步骤操作。复检不会请求新权限。"
     } else {
         "Probed passively at launch with zero system prompts. Drag Peer Agent into System Settings when workspace access is needed."
     };
@@ -225,6 +227,11 @@ pub fn fda_drag_guide_card(
                         .outline_offset(px(1.0))
                         .outline_color(p.focus_ring)
                 })
+                .test_id(if compact_popup {
+                    "guide-reveal"
+                } else {
+                    "card-reveal"
+                })
                 .on_press(move || on_reveal(FdaGuideAction::RevealAppInFinder))
                 .label(if zh { "定位应用" } else { "Reveal App" })
                 .child(peer_icon(PeerIconName::FolderOpen, 13.0, p.graphite_base))
@@ -243,7 +250,10 @@ pub fn fda_drag_guide_card(
                 "2",
                 "系统列表不会自动列出应用，请把上方定位的 Peer Agent 图标直接拖入列表。",
             ),
-            ("3", "开启开关后点击「立即复检」或重启应用即可生效。"),
+            (
+                "3",
+                "开启开关后点「立即复检」。若仍待授权，请重启 Peer Agent。",
+            ),
         ]
     } else {
         [
@@ -306,11 +316,7 @@ pub fn fda_drag_guide_card(
                 .py(px(5.0))
                 .rounded(px(RADIUS_ROW))
                 .bg(p.paper_sunken)
-                .child(peer_icon(
-                    PeerIconName::StatusDot,
-                    7.0,
-                    p.status_color(tone),
-                ))
+                .child(crate::ui::controls::status_dot(tone, 7., None, p))
                 .child(
                     text(item.title.clone())
                         .text_size(px(FONT_SIZE_MICRO))
@@ -348,6 +354,11 @@ pub fn fda_drag_guide_card(
                         .outline_offset(px(1.0))
                         .outline_color(p.focus_ring)
                 })
+                .test_id(if compact_popup {
+                    "guide-settings"
+                } else {
+                    "card-settings"
+                })
                 .on_press(move || on_open_settings(FdaGuideAction::OpenSystemSettings))
                 .label(if zh {
                     "打开系统设置"
@@ -381,6 +392,11 @@ pub fn fda_drag_guide_card(
                     s.outline(px(2.0))
                         .outline_offset(px(1.0))
                         .outline_color(p.focus_ring)
+                })
+                .test_id(if compact_popup {
+                    "guide-probe"
+                } else {
+                    "card-probe"
                 })
                 .on_press(move || on_recheck(FdaGuideAction::RecheckPermissions))
                 .label(if zh { "立即复检" } else { "Re-check Now" })
@@ -434,11 +450,12 @@ pub fn fda_drag_guide_card(
         .border_curve(crate::ui::theme::CURVE)
         .bg(
             if compact_popup
+                && !crate::ui::surface_effects::capture()
                 && crate::ui::surface_effects::backdrop(true) != nsh_core::desktop::Backdrop::None
             {
                 crate::ui::surface_effects::popup_veil(theme)
             } else {
-                p.paper_raised
+                theme.palette().paper_raised
             },
         )
         .border_1()
@@ -457,6 +474,17 @@ pub fn fda_drag_guide_card(
     }
 
     card = card.child(actions);
+    if let Some(guide) = use_context::<Guide>() {
+        let note = guide.note;
+        card = card.child(when(
+            move || note.with(|s| !s.is_empty()),
+            move || {
+                text(move || note.get())
+                    .text_size(px(FONT_SIZE_META))
+                    .text_color(p.graphite_base)
+            },
+        ));
+    }
 
     if compact_popup {
         card = card.shadow(popover_shadow(theme));
@@ -465,8 +493,9 @@ pub fn fda_drag_guide_card(
     card
 }
 
-/// Hosts the on-demand FDA drag guide in a native non-activating `WindowKind::Popup`.
-pub fn fda_guide_popup_window(
+/// Hosts the on-demand FDA drag guide in a native floating `WindowKind::Popup`.
+pub(crate) fn fda_guide_popup_window(
+    guide: Guide,
     open: Signal<bool>,
     theme: Signal<FrostTheme>,
     perms: Signal<OsPermissionSnapshot>,
@@ -479,6 +508,7 @@ pub fn fda_guide_popup_window(
         move || {
             let dismiss_cb = Rc::clone(&dismiss);
             let act_cb = Rc::clone(&on_action);
+            let guide = guide.clone();
             window()
                 .id("fda-guide-popup")
                 .kind(WindowKind::Popup)
@@ -496,6 +526,7 @@ pub fn fda_guide_popup_window(
                     }
                 })
                 .content(move || {
+                    provide_context(guide.clone());
                     let cb_inner = Rc::clone(&act_cb);
                     dynamic(move || {
                         let snap = perms.get();

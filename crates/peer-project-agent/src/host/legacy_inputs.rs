@@ -87,6 +87,8 @@ fn kxt_backlog_retains_original_inputs_and_requires_explicit_authorized_reentry(
         operation_id: "retry-old".into(),
         expected_version: 1,
         answers: None,
+        attempt_id: None,
+        confirmed: None,
     };
     let receipt = actions::execute(&host, &mut k, main, "retry_attempt", &cmd).unwrap();
     assert_eq!(receipt["receipt"]["causeCode"], "BINDING_INVALID");

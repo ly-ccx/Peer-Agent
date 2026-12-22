@@ -41,6 +41,7 @@ impl TaskRequest<'_> {
             .map_err(|_| Unavailable)?;
         let directory = tempfile::tempdir().map_err(|_| Unavailable)?;
         let mut identity = RuntimeFrozenIdentity {
+            fast_mode: binding.fast_mode,
             run_runtime_kind: instance.kind(),
             runtime_instance_id: instance.instance.settings.instance_id.clone(),
             manifest_id: Some(instance.manifest().id.clone()),
@@ -87,6 +88,7 @@ impl TaskRequest<'_> {
         let bridge = WorkerBridge::with_access(instance.kind(), permission.peer_native())
             .map_err(|_| Unavailable)?;
         let transport = WorkerTransport {
+            primary: None,
             home: self.home,
             cwd: directory.path(),
             instance: &instance,

@@ -280,7 +280,9 @@ impl ControlTool {
             Self::WorkerShow => "Read a worker and its stop disposition.",
             Self::WorkerRead => "Read a page of worker events and report pointers.",
             Self::WorkerStart => peer_protocol::orchestration::START_DESCRIPTION,
-            Self::WorkerStop => "Stop an attempt and verify process recovery.",
+            Self::WorkerStop => {
+                "Stop an attempt. For a fenced worker, request host exit verification with its latest version. exitPending means isolation remains."
+            }
             Self::WorkerAbandon => "Fence an attempt whose stop cannot be confirmed.",
             Self::WorktreeList => "List managed worktrees.",
             Self::WorktreeShow => "Inspect one managed worktree.",
@@ -2170,6 +2172,22 @@ mod host_binding {
 
     #[test]
     fn adr160_runtime_schema_and_legacy_aliases_are_shared() {
+        let mut start = json!({"matter_id":"matter-one","operation_id":"worker-start","revision":1,"spec_ref":"spec/v1.md"});
+        ControlTool::WorkerStart
+            .validate_orchestration(&start)
+            .unwrap();
+        start["access_mode"] = json!("read_only");
+        start["workspace_binding"] = json!("in_place");
+        start["delivery_contract"] = json!("research_report");
+        ControlTool::WorkerStart
+            .validate_orchestration(&start)
+            .unwrap();
+        start["access_mode"] = json!("unsafe");
+        assert!(
+            ControlTool::WorkerStart
+                .validate_orchestration(&start)
+                .is_err()
+        );
         let mut s = scope();
         s.role = crate::harness::HarnessRole::Direct;
         s.matter_id = None;

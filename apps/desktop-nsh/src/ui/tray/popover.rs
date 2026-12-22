@@ -25,8 +25,8 @@ use crate::ui::{
     controls::{neutral_badge, primary_button, secondary_button, status_dot},
     icons::{PeerIconName, peer_icon},
     theme::{
-        FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostTheme, RADIUS_CHIP,
-        RADIUS_ROW, StatusTone,
+        FONT_SIZE_BODY, FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostTheme, RADIUS_CHIP, RADIUS_ROW,
+        StatusTone,
     },
     tray::{
         TRAY_IDLE_SVG, TRAY_NEEDS_YOU_SVG, TRAY_WORKING_SVGS, TrayAction, TrayBotEntry,
@@ -418,9 +418,13 @@ fn tray_bot_row(
     let ws_id = bot.workspace_id.clone();
     let matter_id = bot.active_matter_id.clone();
     let tone = if is_needs_you {
-        StatusTone::Warn
+        StatusTone::Warning
     } else {
-        StatusTone::Active
+        if bot.working {
+            StatusTone::Running
+        } else {
+            StatusTone::Idle
+        }
     };
     let hover_bg = p.paper_hover;
     let ring = p.focus_ring;
@@ -483,6 +487,9 @@ fn tray_bot_row(
                     )
                 }),
         )
+        .when(bot.needs_you_count > 0, |r| {
+            r.child(neutral_badge(theme, bot.needs_you_count.to_string()))
+        })
         .child(status_dot(tone, 7.0, None, p))
 }
 
@@ -593,25 +600,16 @@ pub fn tray_popover_card(
         body = body.child(sec);
     }
 
-    if snap.needs_you.is_empty() && snap.working.is_empty() {
+    if !snap.idle.is_empty() {
         body = body.child(
-            view()
-                .w_full()
-                .p(px(12.0))
-                .rounded(px(RADIUS_ROW))
-                .bg(p.paper_sunken)
-                .child(
-                    text(if zh {
-                        "所有机器人当前均处于空闲待命状态，零后台轮询。"
-                    } else {
-                        "All bots are idle with zero background polling."
-                    })
-                    .text_size(px(FONT_SIZE_META))
-                    .text_color(p.graphite_soft),
-                ),
+            text(if zh { "待命" } else { "Idle" })
+                .text_size(px(FONT_SIZE_MICRO))
+                .text_color(p.graphite_soft),
         );
+        for bot in &snap.idle {
+            body = body.child(tray_bot_row(theme, bot, false, Rc::clone(&on_action)))
+        }
     }
-
     // Optional updater status strip
     if let Some(ref upd_label) = snap.updater_status_label {
         let upd_cb = Rc::clone(&on_action);

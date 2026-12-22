@@ -31,10 +31,7 @@ use crate::{
         WorkspaceAccessLevel,
     },
     ui::{
-        airspace::{
-            OVERLAY_ACCESS_POPOVER, OVERLAY_RUNTIME_CAPSULE, OVERLAY_WORKTREE_POPOVER,
-            OverlayAirspaceCoordinator,
-        },
+        airspace::{OVERLAY_RUNTIME_CAPSULE, OverlayAirspaceCoordinator},
         composer::{
             attachments::{
                 MAX_ATTACHMENT_BYTES, attachments_from_drop_uris, attachments_from_paste,
@@ -42,21 +39,19 @@ use crate::{
             },
             ime::{GhostPredictionState, ImeCompositionGuard},
             runtime_capsule::{unified_runtime_capsule_trigger, unified_runtime_popover_overlay},
-            worktree_pill::{
-                access_scope_popover, access_scope_trigger, worktree_baseline_popover,
-                worktree_baseline_trigger,
-            },
+            worktree_pill::{access_scope_trigger, worktree_baseline_trigger},
         },
         controls::icon_button,
         i18n::UiStrings,
         icons::{PeerIconName, peer_icon},
-        theme::{FONT_SIZE_BODY, FONT_SIZE_MICRO, FrostTheme, RADIUS_PANEL, RADIUS_PILL},
+        theme::{FONT_SIZE_BODY, FONT_SIZE_MICRO, FrostTheme, RADIUS_PILL},
     },
 };
 
 pub mod attachments;
 pub mod ime;
 pub mod runtime_capsule;
+mod telemetry;
 pub mod worktree_pill;
 
 fn now_ms() -> u64 {
@@ -94,7 +89,8 @@ pub struct ComposerViewProps {
     pub quote: Signal<Option<QuoteReference>>,
     pub attachments: Signal<Vec<ComposerAttachmentPayload>>,
     pub prediction_from_core: Option<InputPredictionCandidate>,
-    pub generating: bool,
+    pub generating: Signal<bool>,
+    pub editor: ElementRef,
     pub narrow_three_pane: bool,
     pub access_level: WorkspaceAccessLevel,
     pub git_overview: Option<GitOverviewState>,
@@ -118,6 +114,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         attachments,
         prediction_from_core,
         generating,
+        editor,
         narrow_three_pane,
         access_level,
         git_overview,
@@ -128,13 +125,20 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         callbacks,
     } = props;
 
+    let active_runtime =
+        crate::ui::runtime_fields::RuntimeFields::binding(workspace_id.clone(), active_runtime);
+    let runtime_anchor = signal(nsh_core::element::element_ref());
+    let usage = telemetry::indicator(
+        theme,
+        strings.locale.is_zh(),
+        workspace_id.clone(),
+        airspace,
+    );
+
     let ime_guard = signal(ImeCompositionGuard::new());
     let pred_state = signal(GhostPredictionState::default());
     let oversize_notice = signal(false);
     let dragging_files = signal(false);
-    let access_popover_open = signal(false);
-    let worktree_popover_open = signal(false);
-    let menu_git = signal(None::<GitOverviewState>);
     let composer_instance_id = format!("composer:{workspace_id}");
 
     // Sync any newly arrived Core prediction matching current draft version.
@@ -155,9 +159,6 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         let cancel_pred = Rc::clone(&callbacks.on_cancel_prediction);
         let cid = composer_instance_id.clone();
         Rc::new(move || {
-            if generating {
-                return;
-            }
             let text_val = draft.get_untracked();
             let atts = attachments.get_untracked();
             if text_val.trim().is_empty() && atts.is_empty() {
@@ -166,14 +167,19 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
             let q = quote.get_untracked();
             pred_state.update(GhostPredictionState::dismiss);
             cancel_pred(cid.clone());
-            on_send(text_val, q, atts);
-            draft.set(String::new());
-            quote.set(None);
-            attachments.set(Vec::new());
-            oversize_notice.set(false);
+            batch(|| {
+                on_send(text_val, q, atts);
+                draft.set(String::new());
+                quote.set(None);
+                attachments.set(Vec::new());
+                oversize_notice.set(false);
+            });
         })
     };
 
+    let has_content = computed(move || {
+        draft.with(|s| !s.trim().is_empty()) || attachments.with(|items| !items.is_empty())
+    });
     let send_on_submit = Rc::clone(&send_action);
     let send_on_button = Rc::clone(&send_action);
     let stop_on_button = Rc::clone(&callbacks.on_stop);
@@ -187,17 +193,17 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let cancel_pred_key = Rc::clone(&callbacks.on_cancel_prediction);
     let cid_key = composer_instance_id.clone();
 
-    let card = view()
+    let card = super::surface_effects::island(theme.get(), 22., true)
         .w_full()
-        .px(px(12.0))
+        .pl(px(12.0))
+        .pr(px(10.0))
         .py(px(10.0))
-        .rounded(px(RADIUS_PANEL))
         .bg(move || {
             let pal = theme.get().palette();
             if dragging_files.get() {
                 pal.paper_hover
             } else {
-                pal.control_composer
+                pal.control_composer.opacity(0.)
             }
         })
         .border_1()
@@ -206,9 +212,10 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
             if dragging_files.get() {
                 pal.hairline_strong
             } else {
-                pal.hairline
+                pal.hairline.opacity(0.)
             }
         })
+        .focus_within(move |s| s.border_color(p.hairline_strong))
         .flex_col()
         .gap(px(8.0))
         .on_file_drag_enter(move |_: &FileDragEvent| dragging_files.set(true))
@@ -217,7 +224,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
             dragging_files.set(false);
             let mut added = attachments_from_drop_uris(&ev.uris, "drop");
             let (picked, too_big) = attachments_from_picked_files(ev.files.clone(), "dropf");
-            added.extend(picked);
+            attachments::merge_native_files(&mut added, picked);
             if too_big {
                 oversize_notice.set(true);
             }
@@ -227,27 +234,27 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         })
         // Optional QuoteChip strip
         .child(dynamic(move || {
-            let Some(q) = quote.get() else {
-                return view();
-            };
-            composer_quote_bar(
+            let q = quote.get()?;
+            Some(composer_quote_bar(
                 theme,
                 strings,
                 &q,
                 Rc::clone(&callbacks.on_locate_quote),
                 Rc::new(move || quote.set(None)),
-            )
+            ))
         }))
         // Optional Attachment chips strip
         .child(dynamic(move || {
             let list = attachments.get();
-            composer_attachments_strip(
-                theme,
-                &list,
-                Rc::new(move |aid: String| {
-                    attachments.update(|items| items.retain(|it| it.id != aid));
-                }),
-            )
+            (!list.is_empty()).then(|| {
+                composer_attachments_strip(
+                    theme,
+                    &list,
+                    Rc::new(move |aid: String| {
+                        attachments.update(|items| items.retain(|it| it.id != aid));
+                    }),
+                )
+            })
         }))
         // Optional 48 MB overflow notice
         .child(when(
@@ -264,27 +271,29 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         .child(
             input()
                 .w_full()
-                .min_h(px(40.0))
+                .min_h(px(36.0))
                 .max_h(px(140.0))
                 .multiline(true)
                 .submit_behavior(SubmitBehavior::Submit)
+                .test_id("message-editor")
+                .element_ref(&editor)
+                .paste_behavior(nsh_core::PasteBehavior::Report)
                 .paste_max_size(MAX_ATTACHMENT_BYTES)
                 .text_size(px(FONT_SIZE_BODY))
                 .text_color(p.graphite_base)
                 .placeholder(placeholder.clone())
-                .placeholder_color(p.graphite_mute)
+                .placeholder_color(p.graphite_fade)
                 .caret_color(p.graphite_base)
-                .focus_visible(move |s| {
-                    s.outline(px(2.0))
-                        .outline_offset(px(1.0))
-                        .outline_color(ring)
-                })
                 .value(move || draft.get())
                 .on_composition_change(move |comp: &Composition| {
                     ime_guard.update(|g| g.on_composition_change(comp, now_ms()));
                 })
                 .on_paste(move |ev: &PasteEvent| {
                     let (pasted, too_big) = attachments_from_paste(ev, "clip");
+                    let text = attachments::paste_text(ev, &pasted);
+                    if !text.is_empty() {
+                        editor.insert_text(text);
+                    }
                     if too_big {
                         oversize_notice.set(true);
                     }
@@ -304,14 +313,14 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
 
                     // Schedule a single one-shot debounce for ADR 115 input prediction
                     // only while non-empty and not generating (zero idle ticker).
-                    if !generating && !next_owned.trim().is_empty() {
+                    if !generating.get_untracked() && !next_owned.trim().is_empty() {
                         let req_cb = Rc::clone(&req_pred_cb);
                         let ws = ws_for_pred.clone();
                         let conv = conv_for_pred.clone();
                         let cid = cid_for_pred.clone();
                         let quote_id = quote.get_untracked().map(|q| q.message_id);
                         let _one_shot = spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(450)).await;
+                            nsh_core::element::timer(Duration::from_millis(450)).await;
                             let cur_ver = pred_state.with_untracked(|ps| ps.draft_version);
                             if cur_ver != ver {
                                 return;
@@ -348,11 +357,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                         pred_state.update(GhostPredictionState::dismiss);
                         cancel_pred_key(cid_key.clone());
                         runtime_popover_open.set(false);
-                        access_popover_open.set(false);
-                        worktree_popover_open.set(false);
                         airspace.set_open(OVERLAY_RUNTIME_CAPSULE, false);
-                        airspace.set_open(OVERLAY_ACCESS_POPOVER, false);
-                        airspace.set_open(OVERLAY_WORKTREE_POPOVER, false);
                     }
                 })
                 .on_submit(move |_text: &str| {
@@ -367,30 +372,30 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         // Subtle ADR 115 ghost prediction inline hint (Tab to accept, Esc to dismiss)
         .child(dynamic(move || {
             let preview_opt = pred_state.with(|ps| ps.preview_text().map(str::to_owned));
-            let Some(preview) = preview_opt else {
-                return view();
-            };
+            let preview = preview_opt?;
             let pal = theme.get().palette();
-            view()
-                .w_full()
-                .px(px(4.0))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    text(preview)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .truncate()
-                        .flex_1()
-                        .text_color(pal.graphite_mute),
-                )
-                .child(
-                    text(strings.composer_prediction_hint)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .whitespace_nowrap()
-                        .text_color(pal.graphite_mute),
-                )
+            Some(
+                view()
+                    .w_full()
+                    .px(px(4.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        text(preview)
+                            .text_size(px(FONT_SIZE_MICRO))
+                            .truncate()
+                            .flex_1()
+                            .text_color(pal.graphite_mute),
+                    )
+                    .child(
+                        text(strings.composer_prediction_hint)
+                            .text_size(px(FONT_SIZE_MICRO))
+                            .whitespace_nowrap()
+                            .text_color(pal.graphite_mute),
+                    ),
+            )
         }))
         // Bottom toolbar: left (+ attach, permission pill, worktree pill) & right (runtime capsule + send/stop CTA)
         .child(
@@ -398,7 +403,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 .w_full()
                 .flex_row()
                 .items_center()
-                .justify_between()
+                .flex_wrap()
                 .gap(px(8.0))
                 .child(
                     view()
@@ -406,34 +411,37 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                         .items_center()
                         .gap(px(6.0))
                         .flex_shrink_0()
-                        .child(icon_button(
-                            theme,
-                            PeerIconName::Plus,
-                            15.0,
-                            30.0,
-                            strings.composer_add_attachment,
-                            || false,
-                            move || {
-                                let _pick = spawn(async move {
-                                    let req = FilePickRequest::new(true, 10)
-                                        .max_size(MAX_ATTACHMENT_BYTES);
-                                    let files = pick_files(req).await;
-                                    let (picked, too_big) =
-                                        attachments_from_picked_files(files, "pick");
-                                    if too_big {
-                                        oversize_notice.set(true);
-                                    }
-                                    if !picked.is_empty() {
-                                        attachments.update(|list| list.extend(picked));
-                                    }
-                                });
-                            },
-                        ))
+                        .child(
+                            icon_button(
+                                theme,
+                                PeerIconName::Plus,
+                                15.0,
+                                30.0,
+                                strings.composer_add_attachment,
+                                || false,
+                                move || {
+                                    let _pick = spawn(async move {
+                                        let req = FilePickRequest::new(true, 10)
+                                            .max_size(MAX_ATTACHMENT_BYTES);
+                                        let files = pick_files(req).await;
+                                        let (picked, too_big) =
+                                            attachments_from_picked_files(files, "pick");
+                                        if too_big {
+                                            oversize_notice.set(true);
+                                        }
+                                        if !picked.is_empty() {
+                                            attachments.update(|list| list.extend(picked));
+                                        }
+                                    });
+                                },
+                            )
+                            .ml(px(-9.0)),
+                        )
                         .child(access_scope_trigger(
                             theme,
                             strings,
                             access_level,
-                            access_popover_open,
+                            callbacks.on_set_access,
                             airspace,
                             narrow_three_pane,
                         ))
@@ -441,9 +449,8 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                             theme,
                             strings,
                             workspace_id,
-                            menu_git,
                             git_overview.as_ref(),
-                            worktree_popover_open,
+                            callbacks.on_set_git_base,
                             airspace,
                             narrow_three_pane,
                         )),
@@ -453,71 +460,109 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
+                        .flex_grow(1.)
+                        .justify_end()
                         .min_w_0()
+                        .child(usage)
                         .child(unified_runtime_capsule_trigger(
                             theme,
                             strings,
                             runtime_catalog.clone(),
-                            active_runtime.clone(),
+                            active_runtime,
+                            runtime_anchor,
                             runtime_popover_open,
                             airspace,
                             narrow_three_pane,
+                            None,
                         ))
-                        .child(if generating {
-                            // High-priority Stop circular keycap button (routes to LocalCoreClient control lane)
-                            view()
-                                .w(px(30.0))
-                                .h(px(30.0))
-                                .rounded(px(RADIUS_PILL))
-                                .bg(p.keycap_bg)
-                                .flex_shrink_0()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .focus_visible(move |s| {
-                                    s.outline(px(2.0))
-                                        .outline_offset(px(2.0))
-                                        .outline_color(ring)
-                                })
-                                .on_press(move || stop_on_button())
-                                .label(strings.composer_stop)
-                                .child(peer_icon(PeerIconName::Stop, 12.0, p.keycap_fg))
-                        } else {
-                            // Circular G-tier neutral keycap Send button (`ArrowUp` SVG, zero blue)
-                            view()
-                                .w(px(30.0))
-                                .h(px(30.0))
-                                .rounded(px(RADIUS_PILL))
-                                .bg(p.keycap_bg)
-                                .flex_shrink_0()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .focus_visible(move |s| {
-                                    s.outline(px(2.0))
-                                        .outline_offset(px(2.0))
-                                        .outline_color(ring)
-                                })
-                                .on_press(move || send_on_button())
-                                .label(strings.composer_send)
-                                .child(peer_icon(PeerIconName::ArrowUp, 14.5, p.keycap_fg))
-                        }),
+                        .child(when(
+                            move || generating.get(),
+                            move || {
+                                let stop = stop_on_button.clone();
+                                view()
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(move || {
+                                        if has_content.get() {
+                                            p.control_fill
+                                        } else {
+                                            p.keycap_bg
+                                        }
+                                    })
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .focus_visible(move |s| {
+                                        s.outline(px(2.0))
+                                            .outline_offset(px(2.0))
+                                            .outline_color(ring)
+                                    })
+                                    .on_press(move || stop())
+                                    .test_id("composer-stop")
+                                    .label(if strings.locale.is_zh() {
+                                        "停止回复"
+                                    } else {
+                                        "Stop reply"
+                                    })
+                                    .child(dynamic(move || {
+                                        peer_icon(
+                                            PeerIconName::Stop,
+                                            12.0,
+                                            if has_content.get() {
+                                                p.graphite_base
+                                            } else {
+                                                p.keycap_fg
+                                            },
+                                        )
+                                    }))
+                            },
+                        ))
+                        .child(when(
+                            move || !generating.get() || has_content.get(),
+                            move || {
+                                let send = send_on_button.clone();
+                                // Circular G-tier neutral keycap Send button (`ArrowUp` SVG, zero blue)
+                                view()
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(p.keycap_bg)
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .focus_visible(move |s| {
+                                        s.outline(px(2.0))
+                                            .outline_offset(px(2.0))
+                                            .outline_color(ring)
+                                    })
+                                    .on_press(move || send())
+                                    .test_id("composer-send")
+                                    .label(strings.composer_send)
+                                    .child(peer_icon(PeerIconName::ArrowUp, 14.5, p.keycap_fg))
+                            },
+                        )),
                 ),
         );
 
     // Floating popovers linked to OverlayAirspaceCoordinator
+    let picker_motion = crate::ui::motion::Presence::popover(move || runtime_popover_open.get());
     let runtime_pop = {
         let cat = runtime_catalog;
         let bind = active_runtime;
         let cb = Rc::clone(&callbacks.on_switch_runtime);
         when(
-            move || runtime_popover_open.get(),
+            move || picker_motion.mounted.get(),
             move || {
                 unified_runtime_popover_overlay(
+                    picker_motion,
                     theme,
                     strings,
                     cat.clone(),
-                    bind.clone(),
+                    bind,
+                    runtime_anchor,
                     runtime_popover_open,
                     airspace,
                     Rc::clone(&cb),
@@ -526,46 +571,17 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         )
     };
 
-    let access_pop = {
-        let cb = Rc::clone(&callbacks.on_set_access);
-        when(
-            move || access_popover_open.get(),
-            move || {
-                access_scope_popover(
-                    theme,
-                    strings,
-                    access_level,
-                    access_popover_open,
-                    airspace,
-                    Rc::clone(&cb),
-                )
-            },
-        )
-    };
+    view().w_full().flex_col().child(card).child(runtime_pop)
+}
 
-    let worktree_pop = {
-        let has_git = git_overview.is_some();
-        let cb = Rc::clone(&callbacks.on_set_git_base);
-        when(
-            move || worktree_popover_open.get() && has_git,
-            move || {
-                worktree_baseline_popover(
-                    theme,
-                    strings,
-                    menu_git.get_untracked().as_ref(),
-                    worktree_popover_open,
-                    airspace,
-                    Rc::clone(&cb),
-                )
-            },
-        )
-    };
-
-    view()
-        .w_full()
-        .flex_col()
-        .child(card)
-        .child(runtime_pop)
-        .child(access_pop)
-        .child(worktree_pop)
+#[cfg(test)]
+#[test]
+fn focus_feedback_belongs_to_the_rounded_composer_only() {
+    let body = include_str!("mod.rs");
+    let (card, rest) = body.split_once("input()").unwrap();
+    let (editor, _) = rest.split_once(".label(placeholder)").unwrap();
+    assert!(card.contains(".focus_within("));
+    for property in [".focus_visible(", ".focus(", ".outline", ".border"] {
+        assert!(!editor.contains(property), "inner editor paints {property}");
+    }
 }

@@ -17,6 +17,7 @@ struct Mailbox {
     display: VecDeque<(Key, usize, Event)>,
     reliable: VecDeque<Event>,
     revisions: HashMap<Key, (u64, bool, u64, String)>,
+    usage: HashMap<Key, peer_protocol::UsageAmounts>,
     sequence: u64,
     bytes: usize,
     dropped: u64,
@@ -46,7 +47,12 @@ impl Mailbox {
             );
         // A phase edge (e.g. responding before a permission prompt) is observable even
         // when both callbacks run synchronously in one turn of the executor.
-        let immediate = terminal
+        let usage_changed = act
+            .usage
+            .as_ref()
+            .is_some_and(|u| self.usage.get(&key) != Some(u));
+        let immediate = usage_changed
+            || terminal
             || self
                 .revisions
                 .get(&key)
@@ -61,6 +67,14 @@ impl Mailbox {
             .is_some_and(|&(rev, ended, _, _)| rev >= act.revision || (ended && !terminal))
         {
             return false;
+        }
+        if terminal {
+            self.usage.remove(&key);
+        } else if usage_changed && let Some(amounts) = &act.usage {
+            if self.usage.len() >= MAX_KEYS {
+                self.usage.clear();
+            }
+            self.usage.insert(key.clone(), amounts.clone());
         }
         self.sequence += 1;
         self.revisions.insert(
@@ -165,11 +179,21 @@ impl Forwarder {
                     })
                 };
                 let Some((act, status)) = next else { break };
-                let params = serde_json::json!({
+                let mut params = serde_json::json!({
                     "workspaceId":act.workspace_id,
                     "activity":act,
                     "status":status,
                 });
+                if let Ok(start) = chrono::DateTime::parse_from_rfc3339(&act.started_at) {
+                    let end = act
+                        .finished_at
+                        .as_deref()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|t| t.timestamp_millis())
+                        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                    params["activity"]["elapsedMs"] =
+                        serde_json::json!((end - start.timestamp_millis()).max(0));
+                }
                 let _ = peer.notify("project.bot.activity", params).await;
                 if cancel.is_cancelled() {
                     return;

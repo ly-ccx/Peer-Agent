@@ -43,7 +43,15 @@ pub(super) fn normalize(wire: Wire, v: &Value) -> Result<Value, ModelError> {
                 }) {
                 count(Some(c))?
             } else {
-                first_count(v, &["prompt_cache_hit_tokens", "prompt_cache_hit"])?
+                first_count(
+                    v,
+                    &[
+                        "prompt_cache_hit_tokens",
+                        "prompt_cache_hit",
+                        "cache_read_input_tokens",
+                        "cached_tokens",
+                    ],
+                )?
             };
             let input = first_count(v, &["input_tokens", "prompt_tokens"])?;
             let output = first_count(v, &["output_tokens", "completion_tokens"])?;

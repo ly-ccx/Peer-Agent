@@ -251,10 +251,14 @@ impl MatterKernelV10 {
             worker_mailbox b JOIN matter_runs r USING(run_id) WHERE b.state='leased' AND lease_until<=? AND
             scope=? ORDER BY lease_until LIMIT ?)", params![f.now, f.workspace, left])?;
             left -= mail;
-            let inputs = db.execute("UPDATE turn_attempts SET state='effect_unknown',retryable=0,version=version+1,updated_at=?1 WHERE
-            rowid IN (SELECT t.rowid FROM turn_attempts t JOIN logical_conversations
+            let ids = db.prepare("SELECT t.attempt_id FROM turn_attempts t JOIN logical_conversations
             USING(logical_conversation_id) WHERE state IN ('running','preparing','parked') AND lease_until<=?1 AND
-            workspace_id=?2 ORDER BY lease_until LIMIT ?3)", params![f.now, f.workspace, left])?;
+            workspace_id=?2 ORDER BY lease_until LIMIT ?3")?.query_map(params![f.now,f.workspace,left],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let inputs=ids.len();
+            for id in ids {
+                let d=external_exit::fallback_diagnostic(&id,true)?;
+                one(db.execute("UPDATE turn_attempts SET state='effect_unknown',retryable=0,version=version+1,updated_at=?,failure_stage=?,failure_cause_code=?,user_safe_message=?,diagnostic_json=? WHERE attempt_id=?",params![f.now,d["failureStage"].as_str(),d["causeCode"].as_str(),d["userSafeMessage"].as_str(),d.to_string(),id])?)?;
+            }
             left -= inputs;
             let runs = expire_runs(db,f,left)?;
             Ok(serde_json::to_string(&ReclaimedLeaseSummary {

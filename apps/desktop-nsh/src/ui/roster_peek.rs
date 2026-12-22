@@ -212,11 +212,11 @@ pub fn roster_peek_card(
 
     let status_tone = bot.status_tone();
     let status_text = match status_tone {
-        StatusTone::Warn => strings.state_needs_you,
-        StatusTone::Active => strings.state_working,
-        StatusTone::Danger => strings.state_blocked,
-        StatusTone::Good => strings.state_done_recent,
-        StatusTone::Neutral => strings.state_idle,
+        StatusTone::Warning => strings.state_needs_you,
+        StatusTone::Running => strings.state_working,
+        StatusTone::Error => strings.state_blocked,
+        StatusTone::Success => strings.state_done_recent,
+        StatusTone::Idle => strings.state_idle,
     };
 
     let preview_clean = bot_preview(bot, strings);

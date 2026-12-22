@@ -1430,6 +1430,9 @@ mod tests {
             activities.by_conversation.insert(
                 (workspace.clone(), conversation.clone()),
                 super::super::ProjectAgentActivity {
+                    runtime_context_usage: None,
+                    reported_usage: None,
+                    usage: None,
                     workspace_id: workspace.clone(),
                     conversation_id: conversation.clone(),
                     turn_id: "live-turn".into(),

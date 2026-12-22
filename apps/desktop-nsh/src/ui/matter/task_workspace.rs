@@ -29,7 +29,7 @@ use crate::{
         icons::{PeerIconName, executor_brand_icon, peer_icon},
         theme::{
             CARD_HEADER_HEIGHT, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE, FONT_STACK_MONO,
-            FrostTheme, RADIUS_CHIP, RADIUS_ROW, StatusTone, WORK_PANEL_WIDTH,
+            FrostTheme, RADIUS_CHIP, RADIUS_ROW, StatusTone,
         },
         workbench::open_target::{OpenTargetSelection, open_target_split_button},
     },
@@ -233,10 +233,11 @@ pub fn task_workspace_card(
         );
     for step in &run.steps {
         let tone = match step.status {
-            QuietStepStatus::Done => StatusTone::Good,
-            QuietStepStatus::Running => StatusTone::Active,
-            QuietStepStatus::Warning => StatusTone::Warn,
-            QuietStepStatus::Failed => StatusTone::Danger,
+            QuietStepStatus::Idle => StatusTone::Idle,
+            QuietStepStatus::Done => StatusTone::Success,
+            QuietStepStatus::Running => StatusTone::Running,
+            QuietStepStatus::Warning => StatusTone::Warning,
+            QuietStepStatus::Failed => StatusTone::Error,
         };
         steps_card = steps_card.child(
             view()
@@ -259,11 +260,7 @@ pub fn task_workspace_card(
                         ),
                 )
                 .when(!step.result_summary.trim().is_empty(), |col| {
-                    col.child(
-                        text(step.result_summary.clone())
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .text_color(p.graphite_soft),
-                    )
+                    col.child(super::prose(theme, strings, &step.result_summary))
                 }),
         );
     }
@@ -279,11 +276,7 @@ pub fn task_workspace_card(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.graphite_base),
         )
-        .child(
-            text(run.summary.clone())
-                .text_size(px(FONT_SIZE_MICRO))
-                .text_color(p.graphite_soft),
-        );
+        .child(super::prose(theme, strings, &run.summary));
     for cf in &run.changed_files {
         let open_file_diff = Rc::clone(&callbacks.on_open_diff_in_workbench);
         let path_clone = cf.clone();
@@ -310,8 +303,9 @@ pub fn task_workspace_card(
         );
     }
 
+    let panel = crate::ui::columns::current();
     floating_card(theme)
-        .w(px(WORK_PANEL_WIDTH))
+        .style_with(move |s| s.w(px(panel.right())))
         .flex_shrink_0()
         .flex_col()
         .child(header)

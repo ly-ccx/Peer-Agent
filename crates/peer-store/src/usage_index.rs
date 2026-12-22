@@ -22,7 +22,24 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const BATCH: u64 = 4 * 1024 * 1024;
 const LINE: usize = 256 * 1024;
-const PROJECTION_VERSION: u32 = 3;
+const PROJECTION_VERSION: u32 = 5;
+/// Monthly appends and late settlements must invalidate cached daily queries.
+pub fn ledger_version(home: &Path) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(home.join("usage")) {
+        for e in entries.flatten() {
+            if let Ok(name) = e.file_name().into_string()
+                && crate::usage_ledger::monthly::shard(&name)
+                && let Ok(m) = e.path().symlink_metadata()
+                && m.is_file()
+            {
+                files.push((name, crate::file_stat_token(&m)));
+            }
+        }
+    }
+    files.sort_unstable();
+    files
+}
 const SCAN_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -116,7 +133,7 @@ const MATCHED: &str = "WITH turns AS (
               SELECT 1 FROM observations native WHERE native.source='peer' AND
               json_extract(native.fact,'$.upstreamKey')=json_extract(observed.fact,'$.upstreamKey')))),
             matched AS (SELECT * FROM ranked WHERE ordinal=1
-            AND (?2 IS NULL OR coalesce(fact->>'runtimeKind', 'peer')=?2) AND (?3 IS NULL OR fact->>'botId'=?3)
+            AND (?2 IS NULL OR coalesce(fact->>'runtimeKind', 'peer')=?2 OR fact->>'runtimeChannel'=?2) AND (?3 IS NULL OR fact->>'botId'=?3)
             AND (?4 IS NULL OR fact->>'matterId'=?4) AND (?5 IS NULL OR fact->>'workspaceId'=?5)
             AND (?6 IS NULL OR fact->>'groupId'=?6) AND (?7 IS NULL OR fact->>'accountScope'=?7)
             AND (?8 IS NULL OR fact->>'accountUsageRevision'=?8) AND (?9 IS NULL OR fact->>'at'>=?9)
@@ -202,7 +219,8 @@ impl DailySourceActivity {
         bucket.output_tokens += fact.output_tokens;
         bucket.cache_read_tokens += fact.cache_read_tokens;
         bucket.cache_write_tokens += fact.cache_write_tokens;
-        bucket.total_tokens += fact.input_tokens
+        bucket.total_tokens += fact.unsplit_tokens
+            + fact.input_tokens
             + fact.output_tokens
             + fact.cache_read_tokens
             + fact.cache_write_tokens;
@@ -588,7 +606,9 @@ impl UsageIndex {
         let tx = self.db.unchecked_transaction()?;
         let filters = params![
             kind.name(),
-            q.runtime_kind,
+            q.runtime_kind
+                .as_deref()
+                .map(crate::usage_queries::canonical_runtime),
             q.bot_id,
             q.matter_id,
             q.workspace_id,
@@ -626,7 +646,9 @@ impl UsageIndex {
         for row in stmt.query_map(
             params![
                 kind.name(),
-                q.runtime_kind,
+                q.runtime_kind
+                    .as_deref()
+                    .map(crate::usage_queries::canonical_runtime),
                 q.bot_id,
                 q.matter_id,
                 q.workspace_id,
@@ -692,7 +714,9 @@ impl UsageIndex {
         for source in sources.iter().copied().collect::<BTreeSet<_>>() {
             let mut rows = statement.query(params![
                 source.name(),
-                q.runtime_kind,
+                q.runtime_kind
+                    .as_deref()
+                    .map(crate::usage_queries::canonical_runtime),
                 q.bot_id,
                 q.matter_id,
                 q.workspace_id,
@@ -983,6 +1007,62 @@ mod tests {
         fs::write(&shard, format!("{old}\n")).unwrap();
         assert_eq!(read(), 1);
     }
+    #[test]
+    fn r21_scoped_usage_recovers_typed_acp_history_without_cross_credit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut index = UsageIndex::open(root).unwrap();
+        let mut rows = String::new();
+        for (i, (kind, instance)) in [
+            ("antigravity_acp", "old"),
+            ("acp", "google_antigravity"),
+            ("acp", "cursor_agent"),
+            ("opencode", "old"),
+            ("acp", "unknown"),
+            ("codex", "c"),
+            ("claude_code", "cc"),
+            ("peer", "builtin"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let row = json!({"schemaVersion":2,"runtimeKind":kind,"source":if *kind=="peer"{"peer_provider"}else{"runtime_protocol"},"runId":"r","attemptId":"a","runtimeInstanceId":instance,"id":format!("event-{i}"),"conversationId":"chat","at":"2026-12-05T02:00:00Z","usageScope":"runtime_turn","providerRequestCount":1,"inputTokens":10,"outputTokens":2,"cacheReadTokens":4,"estimatedCostUsd":null});
+            rows.push_str(&format!("{row}\n"));
+        }
+        fs::write(root.join("usage/requests.jsonl"), rows).unwrap();
+        index.refresh(root, Source::Peer).unwrap();
+        for (kind, n) in [
+            ("antigravity", 2),
+            ("google_antigravity", 2),
+            ("cursor", 1),
+            ("opencode", 1),
+            ("acp", 5),
+            ("codex", 1),
+            ("claude_code", 1),
+            ("peer", 1),
+            ("pi", 0),
+        ] {
+            let q = Filter {
+                runtime_kind: Some(kind.into()),
+                ..Default::default()
+            };
+            let result = serde_json::to_value(
+                index
+                    .activity(&[Source::Peer], &q, "UTC", ActivityInterval::Day)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(result["totals"]["providerRequestCount"], n, "{kind}");
+            assert_eq!(result["totals"]["totalTokens"], 16 * n, "{kind}");
+            let stats = crate::usage_queries::stats_for_runtime(root, None, Some(kind));
+            assert_eq!(
+                stats["totals"]["totalTokens"].as_f64(),
+                Some(f64::from(16 * n)),
+                "{kind}"
+            );
+        }
+    }
+
     #[test]
     fn activity_keeps_unverified_overlapping_cli_deltas_separate() {
         let temp = tempfile::tempdir().unwrap();

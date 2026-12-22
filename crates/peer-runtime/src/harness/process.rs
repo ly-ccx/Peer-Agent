@@ -98,6 +98,23 @@ if [ "$capture_exit" = yes ]; then
     ( "$@" </dev/null 2>/dev/null; printf '%03d' "$?" >&2 ) &
 else
     "$@" <&2 2>/dev/null &
+    engine=$!
+    exec 1>/dev/null
+    trap '' TERM
+    # Keep parent-death cleanup armed while waiting for the real engine.
+    # Neither guardian nor watcher may hold the child's stdout open.
+    (
+        trap '' TERM
+        IFS= read -r closed || :
+        kill -TERM -- "-$$" 2>/dev/null || kill -TERM "-$$"
+        /bin/sleep 0.05
+        kill -KILL -- "-$$" 2>/dev/null || kill -KILL "-$$"
+    ) <&0 2>/dev/null &
+    watcher=$!
+    wait "$engine"
+    printf '%03d' "$?" >&2
+    wait "$watcher"
+    exit
 fi
 exec 1>/dev/null 2>/dev/null
 trap '' TERM
@@ -466,6 +483,39 @@ impl ManagedCli {
         pending.0 = false;
         result
     }
+    // On Unix the group guardian outlives the CLI. Its private socket reports
+    // the actual child's exit, never stderr or protocol bytes.
+    pub(super) async fn exited(&mut self) -> bool {
+        #[cfg(unix)]
+        {
+            let mut status = [0; 3];
+            self.input.read_exact(&mut status).await.is_ok()
+        }
+        #[cfg(windows)]
+        {
+            self.child.wait().await.is_ok()
+        }
+    }
+    /// Poll only cancel-safe frame reads. A quiet engine may still be thinking,
+    /// and a descendant may keep stdout open after the engine has exited.
+    pub(super) async fn observed_line(&mut self, limit: usize) -> Result<Vec<u8>, &'static str> {
+        loop {
+            let result = tokio::time::timeout(Duration::from_secs(15), self.line(limit)).await;
+            match result {
+                Ok(Ok(bytes)) => return Ok(bytes),
+                Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData => {
+                    return Err("runtime_frame_limit");
+                }
+                _ => {}
+            }
+            if tokio::time::timeout(Duration::from_millis(50), self.exited()).await == Ok(true) {
+                return Err("runtime_process_exited");
+            }
+            if result.is_ok() {
+                return Err("runtime_disconnected");
+            }
+        }
+    }
     pub(super) async fn line(&mut self, limit: usize) -> io::Result<Vec<u8>> {
         if self.partial.len() > limit {
             return Err(io::Error::new(
@@ -663,7 +713,27 @@ async fn adr160_managed_launch_only_reports_confirmed_exit_once() {
 // handles and cannot signal a PID. Only ManagedCli::stop can publish proof.
 #[derive(Clone, Default)]
 pub struct WorkerProcesses(std::sync::Arc<std::sync::Mutex<Vec<ManagedRoot>>>);
+// A creation timestamp is only comparable within the same boot session.
+fn worker_boot_id() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let id = {
+        let output = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.bootsessionuuid"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8(output.stdout).ok()?
+    };
+    #[cfg(target_os = "linux")]
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let id = String::new();
+    (!id.trim().is_empty()).then(|| id.trim().to_owned())
+}
 struct ManagedRoot {
+    boot: Option<String>,
     pid: u32,
     start: Option<u64>,
     reaped: bool,
@@ -679,6 +749,7 @@ impl WorkerProcesses {
                 let mut roots = observer.0.lock().ok()?;
                 let index = roots.len();
                 roots.push(ManagedRoot {
+                    boot: worker_boot_id(),
                     pid,
                     start: worker_process_identity(pid).map(|i| i.0),
                     reaped: false,
@@ -693,10 +764,11 @@ impl WorkerProcesses {
         if roots.is_empty() {
             return None;
         }
+        let boot = worker_boot_id()?;
         roots
             .iter()
             .map(|r| {
-                if r.reaped {
+                if r.reaped && r.boot.as_ref() == Some(&boot) {
                     Some((r.pid, r.start?))
                 } else {
                     None
@@ -707,7 +779,11 @@ impl WorkerProcesses {
     pub fn members(&self) -> Option<Vec<(u32, u64)>> {
         let roots = self.0.lock().ok()?;
         let mut members = std::collections::BTreeMap::new();
+        let boot = worker_boot_id()?;
         for root in roots.iter().filter(|r| !r.reaped) {
+            if root.boot.as_ref() != Some(&boot) {
+                return None;
+            }
             let start = root.start?;
             if worker_process_identity(root.pid)?.0 != start {
                 return None;
@@ -794,6 +870,9 @@ async fn adr160_reaping_requires_the_same_managed_handle() {
             .iter()
             .any(|(p, _)| *p == child)
     );
+    observation.0.lock().unwrap()[0].boot = Some("another boot".into());
+    assert!(observation.members().is_none());
+    observation.0.lock().unwrap()[0].boot = worker_boot_id();
     observation.0.lock().unwrap()[0].start = Some(start + 1);
     assert!(observation.members().is_none());
     observation.0.lock().unwrap()[0].start = Some(start);

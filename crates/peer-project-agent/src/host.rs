@@ -4,8 +4,10 @@
 //! `InputDraftStore`, `ProjectInbox`, `ApprovalStore`, `MemoryStore`, `ObjectiveStore`,
 //! `WatchHost`, `SessionSupervisor`, `ProjectAgentRunner`, and `BotDirectory`.
 
+mod attempt_lease;
 pub(crate) mod conversation_runtime;
 mod delivery;
+pub use attempt_lease::AttemptLease;
 mod foreground;
 mod maintenance;
 mod matter_pump;
@@ -286,6 +288,8 @@ impl PreparedInputDelivery {
 type ResourceQuiesceEntry = ((i64, i64, i64), i64);
 
 pub struct NativeProjectHost {
+    #[cfg(test)]
+    pub(crate) short_input_lease: bool,
     data_home: PathBuf,
     host_identity: HostIdentity,
     registry: ProjectRegistry,
@@ -549,6 +553,8 @@ impl NativeProjectHost {
             Arc::clone(&coordination),
         );
         Ok(Self {
+            #[cfg(test)]
+            short_input_lease: false,
             registry: ProjectRegistry::new(&home),
             profiles: BotProfileStore::new(&home),
             leases: HostLeaseStore::new(&home),
@@ -3126,6 +3132,7 @@ impl NativeProjectHost {
                                     workspace_id,
                                     parse_iso_ms(&now_iso()).unwrap_or_default(),
                                 )?;
+                                self.supervisor.recover_worker_fences(workspace_id);
                                 self.supervisor.recover_parent_coordination(workspace_id)?;
                                 counts.recovered_sessions = Box::pin(
                                     self.supervisor
@@ -4418,6 +4425,8 @@ impl NativeProjectHost {
                 .to_owned(),
             expected_version: request["expectedVersion"].as_i64().ok_or_else(reject)?,
             answers: None,
+            attempt_id: None,
+            confirmed: None,
         };
         let reply = actions::execute(
             self,

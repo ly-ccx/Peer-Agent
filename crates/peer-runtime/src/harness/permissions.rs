@@ -82,13 +82,10 @@ impl RuntimePermissionTranslator {
     pub fn codex(self) -> CodexPermissions {
         CodexPermissions {
             sandbox: match self {
-                Self::ReadOnly | Self::Ask => "read-only",
-                Self::AutoWorkspace | Self::FullAccess => "workspace-write",
+                Self::ReadOnly => "read-only",
+                Self::Ask | Self::AutoWorkspace | Self::FullAccess => "workspace-write",
             },
-            approval_policy: match self {
-                Self::FullAccess => "never",
-                _ => "on-request",
-            },
+            approval_policy: "on-request",
             approvals_reviewer: "user",
         }
     }
@@ -417,7 +414,7 @@ mod tests {
             (
                 Ask,
                 LocalAccessLevel::AskBeforeLocal,
-                "read-only",
+                "workspace-write",
                 "on-request",
                 "Read,Glob,Grep,LS,Write,Edit,Bash",
                 "NotebookEdit,PowerShell",
@@ -436,7 +433,7 @@ mod tests {
                 FullAccess,
                 LocalAccessLevel::FullLocal,
                 "workspace-write",
-                "never",
+                "on-request",
                 "Read,Glob,Grep,LS,Write,Edit,Bash",
                 "NotebookEdit,PowerShell",
                 CheckGrant,

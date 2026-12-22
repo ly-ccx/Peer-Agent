@@ -52,6 +52,7 @@ pub(crate) fn decode(workspace: &str, row: Value) -> Decoded {
                 "attemptId": row["entityId"],
                 "errorCode": p["causeCode"],
                 "diagnostic": p,
+                "identityCheck":row["identityCheck"],
             });
             let content = p["userSafeMessage"].clone();
             let turn_id = row["turnId"].as_str().unwrap_or("");
@@ -63,7 +64,7 @@ pub(crate) fn decode(workspace: &str, row: Value) -> Decoded {
             } else {
                 format!("card:agent_unavailable:{turn_id}")
             };
-            let actions = if turn_id.is_empty() {
+            let actions = if turn_id.is_empty() || p["retryable"] != true {
                 json!([])
             } else {
                 json!([{
@@ -468,6 +469,13 @@ pub(crate) fn interactions(
                 && let Some(process) =
                     k.settled_foreground_process(main.workspace, main.bot, main.logical, id)?
             {
+                if let Some(details) = process.reply_details.as_object()
+                    && (m["meta"].is_null() || m["meta"].is_object())
+                {
+                    for (key, value) in details {
+                        m["meta"][key] = value.clone();
+                    }
+                }
                 let steps = crate::direct_steps::project(&process.rounds);
                 if !steps.is_empty() {
                     m["directSteps"] = json!(steps);

@@ -241,6 +241,10 @@ fn legacy_blocks_request(claim: &Value, request: Option<&AbandonedRequest<'_>>) 
     })
 }
 
+pub(super) fn reclaimable_on_reserve(claim: &Value) -> bool {
+    legacy_reason(claim, &Mode::Abandoned).is_some()
+}
+
 fn legacy_reason(claim: &Value, mode: &Mode<'_>) -> Option<&'static str> {
     let state = claim["state"].as_str().unwrap_or("");
     if state == "released" {

@@ -759,7 +759,8 @@ fn submit_input_error_code(code: &'static str) -> &'static str {
         "RUNTIME_ATTACHMENT_UNSUPPORTED"
         | "runtime_attachment_unsupported"
         | "CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED" => "RUNTIME_ATTACHMENT_UNSUPPORTED",
-        "EMPTY_INPUT"
+        "CONFIG_READ_FAILED"
+        | "EMPTY_INPUT"
         | "INPUT_TOO_LARGE"
         | "INVALID_INPUT_ID"
         | "INVALID_INPUT"
@@ -2607,6 +2608,7 @@ mod tests {
     #[test]
     fn submit_input_error_code_preserves_controlled_domain_codes_without_swallowing() {
         for code in [
+            "CONFIG_READ_FAILED",
             "EMPTY_INPUT",
             "INPUT_TOO_LARGE",
             "INVALID_INPUT_ID",

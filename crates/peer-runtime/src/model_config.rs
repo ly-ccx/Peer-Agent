@@ -15,6 +15,7 @@ pub mod account_usage;
 mod binding;
 pub mod catalog_data;
 mod channel;
+pub use channel::supports_fast_channel;
 pub mod connectivity;
 pub mod crud;
 pub mod models_catalog;

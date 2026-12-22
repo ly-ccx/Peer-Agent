@@ -611,6 +611,63 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn unscoped_legacy_does_not_block_pending_monthly_or_recovery() {
+        use crate::usage_index::{Filter, Source, UsageIndex, ledger_version};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let directory = log::directory(&home.join("conversations")).unwrap();
+        let usage = log::directory(&home.join("usage")).unwrap();
+        let mut old = fixture()["ledger_row"].clone();
+        old.as_object_mut().unwrap().remove("conversationId");
+        let raw = format!("{old}\n");
+        fs::write(usage.join("requests.jsonl"), &raw).unwrap();
+        let before = ledger_version(home);
+        let mut event = fixture();
+        event["ledger_row"]["at"] = json!("2026-12-21T01:02:03Z");
+        event = ready(event["ledger_row"].clone()).unwrap();
+        let hash = key_for(&event).unwrap();
+        terminal(&directory, &hash, &event).unwrap();
+        project_ready(&directory, &event).unwrap();
+        assert!(!usage.join("requests-2026-12.jsonl").exists());
+        // A stale path is not a lock. Acquire a real exclusive lease on restart.
+        fs::write(home.join(".store-index.lease"), b"").unwrap();
+        crate::store_index::maintain(home).unwrap();
+        for _ in 0..2 {
+            scan_home(&directory, &mut HashMap::new());
+        }
+        assert_eq!(
+            fs::read_to_string(usage.join("requests.jsonl")).unwrap(),
+            raw
+        );
+        assert_ne!(before, ledger_version(home));
+        assert_eq!(
+            fs::read_to_string(usage.join("requests-2026-12.jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        let daily = crate::usage_queries::collect_usage_daily(
+            home,
+            Some("7d"),
+            Some("2026-12-21T15:00:00Z"),
+            480,
+        );
+        assert_eq!(
+            daily["days"].as_array().unwrap().last().unwrap()["requestCount"],
+            1
+        );
+        let mut index = UsageIndex::open(home).unwrap();
+        index.refresh(home, Source::Peer).unwrap();
+        assert_eq!(
+            index.page(Source::Peer, &Filter::default()).unwrap()["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    #[test]
     fn restart_after_source_commit_or_outbox_failure_replays_exactly_once() {
         let home = tempfile::tempdir().unwrap();
         let dir = log::directory(&home.path().join("conversations")).unwrap();

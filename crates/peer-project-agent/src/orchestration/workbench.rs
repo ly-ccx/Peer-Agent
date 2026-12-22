@@ -32,6 +32,7 @@ pub(super) fn project_detail(
 ) -> MatterStoreResult<()> {
     if tx.has_unreconciled_fence(id)? {
         doc["worktreeFenced"] = true.into();
+        doc["fencedSessions"] = json!(tx.pending_worker_sessions(Some(id), false)?);
     }
     Ok(())
 }
@@ -296,6 +297,21 @@ impl Request<'_> {
                         || crate::redact_shell_output(reason) != reason
                     {
                         return Err(invalid());
+                    }
+                    if view["fenced"] == true && method == "project.worker.stop" {
+                        let session = text(&view, "sessionId")?;
+                        return match supervisor.recheck_fence(
+                            &ws,
+                            session,
+                            Some((run, number(p, "expectedVersion")?)),
+                        ) {
+                            Ok(Some(receipt)) => Ok(receipt),
+                            Err(e) if e.code == "OUTCOME_UNKNOWN" => Ok(
+                                json!({"worker":view,"exitPending":true,"reason":"stop_not_verified"}),
+                            ),
+                            Ok(None) => Err(ProjectError::code("VERSION_CONFLICT")),
+                            Err(e) => Err(e),
+                        };
                     }
                     let worker = supervisor.stop_worker(
                         &ws,

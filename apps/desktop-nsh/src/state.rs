@@ -63,6 +63,14 @@ use std::{
     time::Duration,
 };
 
+pub mod delivery;
+pub(crate) mod layout;
+mod receipts;
+mod runtime_picks;
+mod startup;
+pub(crate) mod usage_refresh;
+mod workbench;
+
 /// Active top-level presentation mode for the desktop shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellViewMode {
@@ -106,6 +114,8 @@ pub enum CapturePopoverMode {
 /// Complete client-side conversation state for one Bot workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ConversationThreadState {
+    pub delivery_blocker: Option<serde_json::Value>,
+    pub delivery: Option<delivery::Notice>,
     pub logical_conversation_id: String,
     pub source_version: Option<String>,
     pub delta_cursor: Option<String>,
@@ -144,16 +154,28 @@ pub struct RuntimeSnapshot {
     pub server_version: String,
     pub daemon_pid: u32,
     pub locale: String,
+    pub locale_revision: u64,
+    pub pending_locale: Option<(String, String)>,
     pub bots: Vec<BotListItem>,
     pub groups: Vec<GroupChatView>,
     pub workspaces: Vec<WorkspaceSummary>,
     pub workspace_count: usize,
     pub global_pinned: bool,
     pub pin_order: Vec<String>,
+    pub column_widths: Option<[u16; 2]>,
+    pub host_error: Option<String>,
+    pub host_status: HashMap<String, delivery::Status>,
+    // A pending verification only controls visibility. Core revalidates each confirmation.
+    pub recovering: std::collections::HashSet<String>,
+    pub checked_turns: HashMap<String, delivery::Recovery>,
+    pub fenced_checkouts: HashMap<String, Vec<serde_json::Value>>,
+    pub checkout_reply: Option<(String, serde_json::Value)>,
+    pub model_feedback: HashMap<String, serde_json::Value>,
     pub projections: HashMap<String, ProjectionSnapshot>,
     pub conversations: HashMap<String, ConversationThreadState>,
     pub group_threads: HashMap<String, GroupThreadState>,
     pub runtime_catalog: RuntimeCatalogState,
+    pub access_revisions: HashMap<String, u64>,
     pub access_policies: HashMap<String, WorkspaceAccessLevel>,
     pub git_overviews: HashMap<String, GitOverviewState>,
     pub input_predictions: HashMap<String, InputPredictionCandidate>,
@@ -163,7 +185,10 @@ pub struct RuntimeSnapshot {
     pub resource_windows: ResourceWindowManager,
     // ── Wave 4 domain states ──
     pub settings_state: FullSettingsState,
+    pub appearance_seq: u64,
     pub runtime_directory: RuntimeDirectoryState,
+    pub installation: Option<crate::state_wave4::Installation>,
+    pub probing_instance: Option<String>,
     pub providers: Vec<LlmProviderRecord>,
     pub oauth_session: Option<OAuthSessionState>,
     pub model_routing: ModelRoutingState,
@@ -180,6 +205,11 @@ pub struct RuntimeSnapshot {
     pub resync_count: u64,
     pub last_notification: Option<String>,
     pub command_error: Option<String>,
+    /// Keep profile and runtime acknowledgments distinct even when snapshot updates coalesce.
+    pub profile_results: HashMap<(String, bool), (std::time::Instant, bool)>,
+    pub automation_created: Option<std::time::Instant>,
+    pub automation_accepted: Option<std::time::Instant>,
+    pub settings_saved: Option<std::time::Instant>,
     pub last_error: Option<String>,
     pub ready: bool,
 }
@@ -194,16 +224,27 @@ impl Default for RuntimeSnapshot {
             server_version: String::new(),
             daemon_pid: 0,
             locale: "zh-CN".to_owned(),
+            locale_revision: 0,
+            pending_locale: None,
             bots: Vec::new(),
             groups: Vec::new(),
             workspaces: Vec::new(),
             workspace_count: 0,
             global_pinned: true,
             pin_order: Vec::new(),
+            column_widths: None,
+            host_error: None,
+            host_status: HashMap::new(),
+            recovering: Default::default(),
+            checked_turns: HashMap::new(),
+            fenced_checkouts: Default::default(),
+            checkout_reply: None,
+            model_feedback: Default::default(),
             projections: HashMap::new(),
             conversations: HashMap::new(),
             group_threads: HashMap::new(),
             runtime_catalog: RuntimeCatalogState::default(),
+            access_revisions: HashMap::new(),
             access_policies: HashMap::new(),
             git_overviews: HashMap::new(),
             input_predictions: HashMap::new(),
@@ -212,7 +253,10 @@ impl Default for RuntimeSnapshot {
             workbench_workspaces: HashMap::new(),
             resource_windows: ResourceWindowManager::default(),
             settings_state: FullSettingsState::default(),
+            appearance_seq: 0,
             runtime_directory: RuntimeDirectoryState::default(),
+            installation: None,
+            probing_instance: None,
             providers: Vec::new(),
             oauth_session: None,
             model_routing: ModelRoutingState::default(),
@@ -228,9 +272,35 @@ impl Default for RuntimeSnapshot {
             resync_count: 0,
             last_notification: None,
             command_error: None,
+            profile_results: HashMap::new(),
+            automation_created: None,
+            automation_accepted: None,
+            settings_saved: None,
             last_error: None,
             ready: false,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckoutAction {
+    RemoveDirectory { allow_dirty: bool },
+    ClearRecord,
+}
+impl CheckoutAction {
+    pub fn accepted(self, receipt: &serde_json::Value) -> bool {
+        receipt["ok"] == true
+            && match self {
+                Self::RemoveDirectory { .. } => receipt["directoryRemoved"] == true,
+                Self::ClearRecord => {
+                    receipt["recordCleared"] == true
+                        && receipt["directoryRemoved"] == false
+                        && receipt["auditRef"].as_str().is_some_and(|s| {
+                            s.starts_with("owner_manual_attestation:")
+                                && s.ends_with(":record_only")
+                        })
+                }
+            }
     }
 }
 
@@ -251,6 +321,8 @@ pub enum AppCommand {
     ToggleWorkPanel,
     SetWorkPanelOpen(bool),
     TogglePin(String),
+    SavePins(Vec<String>),
+    SaveColumns([u16; 2]),
     RequestProjection(String),
     RequestConversation {
         workspace_id: String,
@@ -268,6 +340,9 @@ pub enum AppCommand {
         workspace_id: String,
         turn_id: Option<String>,
     },
+    RetryDelivery(String),
+    Recover(String, delivery::Recovery),
+    RetryInput(String, String),
     RetryBotTurn {
         workspace_id: String,
         turn_id: String,
@@ -300,6 +375,7 @@ pub enum AppCommand {
     },
     SetAccessLevel {
         workspace_id: String,
+        revision: Option<u64>,
         level: WorkspaceAccessLevel,
     },
     SetGitDefaultBase {
@@ -348,6 +424,10 @@ pub enum AppCommand {
     DeleteBot(String),
     // ── Wave 3: Right-column navigation, Matter lifecycle, Workbench & Multi-Window ──
     SetRightPanelRoute(RightPanelRoute),
+    MarkBotRead(String),
+    MoreMatterEvents(String, String),
+    StopMatterSession(String, String, String),
+    CheckChanges(String),
     LoadMatterDetail {
         workspace_id: String,
         matter_id: String,
@@ -357,6 +437,8 @@ pub enum AppCommand {
         matter_id: String,
         operation_id: String,
     },
+    OwnerRemoveCheckout(String, String, CheckoutAction, String),
+    ReviewWorkerExit(String, String, Vec<String>),
     ForceCloseMatter {
         workspace_id: String,
         matter_id: String,
@@ -387,6 +469,8 @@ pub enum AppCommand {
         matter_id: String,
         operation_id: String,
     },
+    LoadDirectory(String, String),
+    LoadPage(String, String),
     OpenWorkspaceFile {
         workspace_id: String,
         path: String,
@@ -460,9 +544,19 @@ pub enum AppCommand {
     HydrateWave4Domains,
     RefreshSettingsIfStale,
     SaveFullSettings(FullSettingsState),
-    SetLocale(String),
+    SavePreferencesAt {
+        seq: u64,
+        next: FullSettingsState,
+    },
+    SetLocale {
+        revision: u64,
+        locale: String,
+    },
+    ProbeInstance(String),
     SetDefaultRuntimeInstance(String),
     InstallManagedRuntime {
+        revision: u64,
+        instance_id: Option<String>,
         manifest_id: String,
     },
     SaveRuntime {
@@ -517,6 +611,9 @@ pub enum AppCommand {
         binding: RuntimeBinding,
     },
     SetUsageCurrency(String),
+    RefreshUsage {
+        force: bool,
+    },
     SetComputerUseEnabled(bool),
     SetEmergencyStopHotkey(String),
     TriggerComputerUseEmergencyStop,
@@ -533,11 +630,11 @@ pub enum AppCommand {
     CheckForUpdates,
     ExportRedactedDiagnostics,
     UpdateBotProfile {
+        edit: std::time::Instant,
         workspace_id: String,
         display_name: Option<String>,
-        role: Option<String>,
         avatar: Option<BotAvatarModel>,
-        custom_avatar_data_url: Option<Option<String>>,
+        avatar_source_path: Option<String>,
         runtime_binding: Option<RuntimeBinding>,
     },
     LoadBotMemory(String),
@@ -562,12 +659,24 @@ pub enum AppCommand {
         paused: bool,
     },
     RunAutomationNow(String),
+    RefreshAutomations,
+    RefreshCapabilities,
+    ReadAccess(String),
+    ReadAllAccess(Vec<String>),
+    LoadMarket(bool),
+    DeleteAutomation(String, u64),
+    UninstallSkill(String, Option<String>),
+    UninstallServer(String),
+    UploadSkill(String, Option<String>),
+    RebindFolder(String, String),
+    ForgetMemory(String, String),
     DecideAutomationProposal {
         proposal_id: String,
         approve: bool,
     },
     ToggleSkillEnabled {
         skill_id: String,
+        path: Option<String>,
         enabled: bool,
     },
     InstallMarketSkill {
@@ -601,6 +710,8 @@ pub enum AppCommand {
 
 /// Shared process-level runtime bridge used by the desktop shell and offscreen capture mode.
 pub struct RuntimeBridge {
+    read_client: OnceLock<(PeerRpcClient, tokio::runtime::Handle)>,
+    pending_picks: Mutex<std::collections::VecDeque<AppCommand>>,
     snapshot: Mutex<RuntimeSnapshot>,
     ui_tx: Sender<AppCommand>,
     ui_rx: Receiver<AppCommand>,
@@ -608,10 +719,12 @@ pub struct RuntimeBridge {
     native_rx: Receiver<AppCommand>,
     ui_wake: Arc<tokio::sync::Notify>,
     worker_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<AppCommand>>>,
-    read_client: OnceLock<(PeerRpcClient, tokio::runtime::Handle)>,
     started: AtomicBool,
     shutdown_done: AtomicBool,
     embedded_capture: AtomicBool,
+    #[cfg(target_os = "macos")]
+    pub(crate) capture_scene: OnceLock<Box<RuntimeSnapshot>>,
+    pub(crate) usage_generation: std::sync::atomic::AtomicU64,
     pub(crate) settings_loaded: Mutex<Option<std::time::Instant>>,
 }
 
@@ -627,16 +740,20 @@ impl RuntimeBridge {
         let (native_tx, native_rx) = unbounded();
         Arc::new(Self {
             snapshot: Mutex::new(RuntimeSnapshot::default()),
+            pending_picks: Default::default(),
+            read_client: OnceLock::new(),
             ui_tx,
             ui_rx,
             native_tx,
             native_rx,
             ui_wake: Arc::new(tokio::sync::Notify::new()),
             worker_tx: Mutex::new(None),
-            read_client: OnceLock::new(),
             started: AtomicBool::new(false),
             shutdown_done: AtomicBool::new(false),
             embedded_capture: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            capture_scene: OnceLock::new(),
+            usage_generation: Default::default(),
             settings_loaded: Mutex::new(None),
         })
     }
@@ -662,10 +779,54 @@ impl RuntimeBridge {
     pub fn update_snapshot(&self, f: impl FnOnce(&mut RuntimeSnapshot)) {
         if let Ok(mut guard) = self.snapshot.lock() {
             f(&mut guard);
+            // Hydration and unrelated preference saves can finish after a selection.
+            if let Some((_, choice)) = guard.pending_locale.clone() {
+                guard.locale = choice.clone();
+                guard.settings_state.locale = choice;
+            }
         }
         self.ui_wake.notify_waiters();
     }
 
+    pub(crate) fn choose_locale(&self, locale: String) {
+        let mut revision = 0;
+        self.update_snapshot(|s| {
+            s.locale_revision += 1;
+            revision = s.locale_revision;
+            let saved = s
+                .pending_locale
+                .take()
+                .map_or_else(|| s.locale.clone(), |p| p.0);
+            s.pending_locale = Some((saved, locale.clone()));
+        });
+        self.send_worker_command(AppCommand::SetLocale { revision, locale });
+    }
+    pub(crate) fn locale_saved(&self, revision: u64, locale: String, success: bool) {
+        self.update_snapshot(|s| {
+            let Some((saved, _)) = &mut s.pending_locale else {
+                return;
+            };
+            if success {
+                *saved = locale
+            }
+            if revision != s.locale_revision {
+                return;
+            }
+            s.locale = saved.clone();
+            s.settings_state.locale = s.locale.clone();
+            s.pending_locale = None;
+            if !success {
+                s.command_error = Some(
+                    if s.locale.starts_with("zh") {
+                        "语言未保存，已恢复上次选择"
+                    } else {
+                        "Language could not be saved. Previous selection restored."
+                    }
+                    .into(),
+                );
+            }
+        });
+    }
     pub fn send_ui_command(&self, cmd: AppCommand) {
         let target = match cmd {
             AppCommand::SetTrayPopoverOpen(_)
@@ -689,42 +850,11 @@ impl RuntimeBridge {
         out
     }
 
-    pub fn send_worker_command(&self, cmd: AppCommand) {
-        if let Ok(guard) = self.worker_tx.lock()
-            && let Some(tx) = guard.as_ref()
-        {
-            let _ = tx.send(cmd);
-        }
-    }
-
-    pub fn is_shutdown_done(&self) -> bool {
-        self.shutdown_done.load(Ordering::SeqCst)
-    }
-
-    #[cfg(debug_assertions)]
-    pub fn updater_test_bridge(config: crate::updater::UpdaterConfig) -> Arc<Self> {
-        let bridge = Self::new_isolated();
-        let (tx, _) = crate::updater::bridge::start(bridge.clone(), None, config);
-        *bridge.worker_tx.lock().unwrap() = Some(tx);
-        bridge
-    }
-
-    #[cfg(debug_assertions)]
-    pub fn updater_settings_bridge(rpc: PeerRpcClient) -> Arc<Self> {
-        let bridge = Self::new_isolated();
-        let mut config = crate::updater::UpdaterConfig::from_compiled_defaults();
-        config.auto_check_enabled = false;
-        let (tx, _) = crate::updater::bridge::start(bridge.clone(), Some(rpc), config);
-        *bridge.worker_tx.lock().unwrap() = Some(tx);
-        bridge
-    }
-
     pub(crate) fn attach_reader(&self, rpc: &PeerRpcClient) {
         let _ = self
             .read_client
             .set((rpc.clone(), tokio::runtime::Handle::current()));
     }
-
     pub(crate) async fn git_menu(
         &self,
         ws: String,
@@ -750,17 +880,324 @@ impl RuntimeBridge {
             .ok()?
     }
 
+    pub(crate) async fn process_steps(
+        &self,
+        ws: String,
+        id: String,
+    ) -> Option<(
+        Vec<crate::rpc::QuietStepItem>,
+        crate::rpc::conversation::trace_timing::TraceTiming,
+    )> {
+        let (rpc, worker) = self.read_client.get()?;
+        let rpc = rpc.clone();
+        worker
+            .spawn(async move {
+                let page = rpc
+                    .inner()
+                    .request(
+                        "project.bot.readConversation",
+                        serde_json::json!({"workspaceId":ws,"processFor":id}),
+                    )
+                    .await
+                    .ok()?;
+                if page["ok"] != true || page["processMessageId"] != id {
+                    return None;
+                }
+                let turn = page["messages"]
+                    .as_array()?
+                    .iter()
+                    .find(|m| m["kind"] == "agent_turn")?;
+                Some((
+                    crate::rpc::conversation::process_steps(&page),
+                    crate::rpc::conversation::trace_timing::TraceTiming::read(turn),
+                ))
+            })
+            .await
+            .ok()
+            .flatten()
+    }
+    /// Fetch only on explicit inspection. Never prepend history or move the list
+    /// while collecting settled counters. An incomplete scan stays labelled partial.
+    pub(crate) async fn older_reply_usage(
+        &self,
+        ws: String,
+        logical: String,
+        before: String,
+    ) -> Option<Vec<crate::rpc::conversation::ReplyDetails>> {
+        let (rpc, worker) = self.read_client.get()?;
+        let rpc = rpc.clone();
+        worker
+            .spawn(async move {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    let mut cursor = before;
+                    let mut seen = std::collections::HashSet::new();
+                    let mut older = vec![];
+                    while seen.insert(cursor.clone()) {
+                        let mut req = conversation_request(&ws, Some(cursor));
+                        req.limit = Some(100);
+                        req.include_quiet_feed = Some(false);
+                        req.conversation_id = Some(logical.clone());
+                        let page = rpc.read_conversation(&req).await.ok()?;
+                        if !page.ok || page.logical_conversation_id.as_deref() != Some(&logical) {
+                            return None;
+                        }
+                        older.extend(
+                            page.messages
+                                .into_iter()
+                                .rev()
+                                .filter(|m| m.role == ConversationRole::Assistant && !m.streaming)
+                                .map(|m| m.details),
+                        );
+                        if !page.has_older {
+                            older.reverse();
+                            return Some(older);
+                        }
+                        cursor = page.next_before?;
+                    }
+                    None
+                })
+                .await
+                .ok()
+                .flatten()
+            })
+            .await
+            .ok()
+            .flatten()
+    }
+    pub(crate) async fn usage_activity(
+        &self,
+        query: crate::rpc::usage::activity::ActivityQuery,
+    ) -> Option<serde_json::Value> {
+        // A staged capture should not race the empty, isolated host ledger.
+        #[cfg(target_os = "macos")]
+        if self
+            .capture_scene
+            .get()
+            .is_some_and(|s| s.usage_state.quota_loading)
+        {
+            return None;
+        }
+        let (rpc, worker) = self.read_client.get()?;
+        let rpc = rpc.clone();
+        worker
+            .spawn(async move { rpc.usage_activity(&query).await.ok() })
+            .await
+            .ok()?
+    }
+    pub(crate) async fn export_matter(&self, ws: String, id: String) -> Option<String> {
+        let (rpc, worker) = self.read_client.get()?;
+        let rpc = rpc.clone();
+        worker
+            .spawn(async move { rpc.matter_export_markdown(&ws, &id).await.ok() })
+            .await
+            .ok()
+            .flatten()
+            .filter(|v| !v.is_empty())
+    }
+    pub(crate) async fn input_image(
+        &self,
+        ws: String,
+        digest: Option<String>,
+        path: Option<String>,
+        mime: String,
+    ) -> Option<(String, String)> {
+        let (rpc, worker) = self.read_client.get()?;
+        let rpc = rpc.clone();
+        worker
+            .spawn(async move {
+                let (digest, mime) = match digest {
+                    Some(digest) => (digest, mime),
+                    None => rpc.ingest_selected_image(&ws, path.as_deref()?).await?,
+                };
+                rpc.read_input_image(&ws, &digest, &mime)
+                    .await
+                    .map(|url| (digest, url))
+            })
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_worker(&self) -> tokio::sync::mpsc::UnboundedReceiver<AppCommand> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *self.worker_tx.lock().unwrap() = Some(tx);
+        rx
+    }
+    pub fn send_worker_command(&self, cmd: AppCommand) {
+        if let AppCommand::OwnerRemoveCheckout(_, _, _, request) = &cmd {
+            let sent = self
+                .worker_tx
+                .lock()
+                .ok()
+                .is_some_and(|tx| tx.as_ref().is_some_and(|tx| tx.send(cmd.clone()).is_ok()));
+            if !sent {
+                self.update_snapshot(|s| {
+                    s.checkout_reply = Some((
+                        request.clone(),
+                        serde_json::json!({"ok":false,"code":"offline"}),
+                    ))
+                });
+            }
+            return;
+        }
+        let pick = runtime_picks::previews(&cmd);
+        if let Ok(guard) = self.worker_tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            if let AppCommand::SendBotMessage {
+                workspace_id,
+                input_id,
+                text,
+                quote,
+                attachments,
+                ..
+            } = &cmd
+            {
+                if let Ok(mut s) = self.snapshot.lock() {
+                    if tx.send(cmd.clone()).is_ok() {
+                        optimistic_input(
+                            &mut s,
+                            workspace_id,
+                            input_id,
+                            text,
+                            quote.clone(),
+                            attachments,
+                        );
+                    } else {
+                        s.command_error = Some(
+                            if s.locale.starts_with("zh") {
+                                "发送失败，连接已断开"
+                            } else {
+                                "Send failed. Disconnected."
+                            }
+                            .into(),
+                        );
+                    }
+                }
+                self.ui_wake.notify_waiters();
+                return;
+            }
+            if let AppCommand::InstallManagedRuntime {
+                manifest_id,
+                instance_id,
+                ..
+            } = &cmd
+            {
+                if let Ok(mut s) = self.snapshot.lock() {
+                    use crate::state_wave4::Installation;
+                    if matches!(s.installation, Some(Installation::Running(..))) {
+                        return;
+                    }
+                    s.installation = Some(Installation::Running(
+                        manifest_id.clone(),
+                        instance_id.clone(),
+                        None,
+                    ));
+                    if tx.send(cmd.clone()).is_err() {
+                        s.installation =
+                            Some(Installation::Failed(manifest_id.clone(), "offline".into()));
+                    }
+                }
+                self.ui_wake.notify_waiters();
+                return;
+            }
+            if let AppCommand::Recover(ws, action) = &cmd {
+                if let Ok(mut s) = self.snapshot.lock() {
+                    if !delivery::begin_recovery(&mut s, ws, action) {
+                        return;
+                    }
+                    if tx.send(cmd.clone()).is_err() {
+                        s.recovering.remove(ws);
+                    }
+                }
+                self.ui_wake.notify_waiters();
+                return;
+            }
+            if !pick {
+                let _ = tx.send(cmd);
+                return;
+            }
+            // Serialize admission with the worker's FIFO. Failed writes simply remove
+            // their preview, revealing the latest confirmed or subsequently queued choice.
+            if let Ok(mut queue) = self.pending_picks.lock()
+                && tx.send(cmd.clone()).is_ok()
+            {
+                queue.push_back(cmd);
+                self.ui_wake.notify_waiters();
+                return;
+            }
+        }
+        if pick {
+            self.update_snapshot(|s| {
+                s.command_error = Some(
+                    if s.locale.starts_with("zh") {
+                        "暂时无法保存选择，请重试"
+                    } else {
+                        "Unable to save selection."
+                    }
+                    .into(),
+                )
+            });
+        }
+    }
+
+    pub(crate) fn presentation_snapshot(&self) -> RuntimeSnapshot {
+        let queue = self.pending_picks.lock().unwrap();
+        // Isolated visual fixtures must not race late bootstrap notifications.
+        // Only the embedded Prohibited host sets this presentation-only scene.
+        #[cfg(target_os = "macos")]
+        let mut s = self
+            .capture_scene
+            .get()
+            .map(|s| s.as_ref().clone())
+            .unwrap_or_else(|| self.snapshot());
+        #[cfg(not(target_os = "macos"))]
+        let mut s = self.snapshot();
+        receipts::present(&mut s);
+        delivery::present(&mut s);
+        for pick in queue.iter() {
+            runtime_picks::preview(&mut s, pick);
+        }
+        s
+    }
+
+    pub(crate) fn settle_pick(&self) {
+        self.pending_picks.lock().unwrap().pop_front();
+        self.ui_wake.notify_waiters();
+    }
+
+    pub fn is_shutdown_done(&self) -> bool {
+        self.shutdown_done.load(Ordering::SeqCst)
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn updater_test_bridge(config: crate::updater::UpdaterConfig) -> Arc<Self> {
+        let bridge = Self::new_isolated();
+        let (tx, _) = crate::updater::bridge::start(bridge.clone(), None, config);
+        *bridge.worker_tx.lock().unwrap() = Some(tx);
+        bridge
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn updater_settings_bridge(rpc: PeerRpcClient) -> Arc<Self> {
+        let bridge = Self::new_isolated();
+        let mut config = crate::updater::UpdaterConfig::from_compiled_defaults();
+        config.auto_check_enabled = false;
+        let (tx, _) = crate::updater::bridge::start(bridge.clone(), Some(rpc), config);
+        *bridge.worker_tx.lock().unwrap() = Some(tx);
+        bridge
+    }
     /// Starts the background Tokio worker connected to `peer-native` via `LocalCoreClient`.
     /// Safe to call multiple times (only spawns once).
     pub fn start_core_worker(self: &Arc<Self>) {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.update_snapshot(|s| s.last_error = None);
         let Some(data_home) = resolve_data_home() else {
-            self.update_snapshot(|s| {
-                s.connected = false;
-                s.reconnecting = false;
-                s.ready = true;
+            self.boot_failed(peer_core_rpc::LocalCoreError::Disconnected {
+                reason: "Data directory unavailable".into(),
             });
             return;
         };
@@ -771,7 +1208,7 @@ impl RuntimeBridge {
             *guard = Some(tx);
         }
 
-        thread::Builder::new()
+        if thread::Builder::new()
             .name("peer-nsh-core".to_owned())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
@@ -781,10 +1218,7 @@ impl RuntimeBridge {
                     .enable_all()
                     .build()
                 else {
-                    bridge.update_snapshot(|s| {
-                        s.last_error = Some("failed creating tokio runtime".to_owned());
-                        s.ready = true;
-                    });
+                    bridge.boot_failed(peer_core_rpc::LocalCoreError::SpawnFailed{message:"runtime".into()});
                     return;
                 };
 
@@ -799,19 +1233,12 @@ impl RuntimeBridge {
                         },
                     );
                     let cfg = build_client_config(data_home, handler);
-                    let rpc = match PeerRpcClient::connect(cfg).await {
-                        Ok(rpc) => rpc,
-                        Err(err) => {
-                            bridge.update_snapshot(|s| {
-                                s.connected = false;
-                                s.reconnecting = false;
-                                s.last_error = Some(err.to_string());
-                                s.ready = true;
-                            });
-                            return;
-                        }
+                    let (rpc,mut events,snap)=match startup::connect(cfg,&bridge).await{
+                        Ok(connected)=>connected,
+                        Err(err)=>{bridge.boot_failed(err);return;}
                     };
-
+                    let raw=snap.settings.raw_json.clone();
+                    let bots_snapshot=snap.bots.clone();
                     bridge.attach_reader(&rpc);
                     let mut config = crate::updater::UpdaterConfig::from_compiled_defaults();
                     let staging = tempfile::Builder::new().prefix("peer-update-").tempdir();
@@ -820,56 +1247,35 @@ impl RuntimeBridge {
                     } else {
                         config.public_key.clear();
                     }
-                    match rpc.get_settings_raw().await {
-                        Ok(raw) => {
-                            config.channel_preference = crate::updater::UpdateChannelPreference::from_wire(
-                                raw["updateChannel"].as_str().unwrap_or("auto"),
-                            );
-                            config.auto_check_enabled =
-                                raw["updateAutoCheck"].as_bool().unwrap_or(true) && !bridge.is_embedded_capture();
-                        }
-                        Err(_) => config.auto_check_enabled = false,
-                    }
+                    let mut host=startup::publish(&bridge,&rpc,snap);
+                    if let Some(raw)=raw {
+                        config.channel_preference = crate::updater::UpdateChannelPreference::from_wire(raw["updateChannel"].as_str().unwrap_or("auto"));
+                        config.auto_check_enabled = raw["updateAutoCheck"].as_bool().unwrap_or(true) && !bridge.is_embedded_capture();
+                    } else {config.auto_check_enabled=false;}
                     let (updates, update_worker) = crate::updater::bridge::start(bridge.clone(), Some(rpc.clone()), config);
-                    // Ensure global Peer Bot exists on fresh isolated environments.
-                    let _ = rpc.ensure_global_bot().await;
-
-                    if let Ok(snap) = rpc.bootstrap().await {
-                        let locale = snap.settings.effective_locale().to_owned();
-                        let bots_snapshot = snap.bots.clone();
-                        apply_bootstrap(&bridge, snap);
-                        let rpc_bg = rpc.clone();
-                        let bridge_bg = Arc::clone(&bridge);
-                        tokio::spawn(async move {
-                            hydrate_sidecars(&rpc_bg, &bridge_bg, locale, bots_snapshot).await;
-                        });
-                    } else {
-                        bridge.update_snapshot(|s| {
-                            s.connected = true;
-                            s.reconnecting = false;
-                            s.ready = true;
-                        });
-                    }
+                    let rpc_bg = rpc.clone();
+                    let bridge_bg = Arc::clone(&bridge);
+                    tokio::spawn(async move {
+                        hydrate_sidecars(&rpc_bg, &bridge_bg, bots_snapshot,true).await;
+                    });
 
                     let mut leases = HashMap::<String, crate::rpc::editor::Lease>::new();
-                    let confirmed = |v: &serde_json::Value| v["ok"] != false && v["success"] != false;
-                    let failed = || {
-                        bridge.update_snapshot(|s| {
-                            s.command_error = Some("操作未确认，请刷新后重试 / Change unconfirmed. Refresh and retry.".into())
-                        })
-                    };
-                    let mut events = rpc.subscribe_events();
+                    let failed=|cn:&str,en:&str|bridge.update_snapshot(|s|s.command_error=Some(if s.locale.starts_with("zh"){cn}else{en}.into()));
+                    let mut echoes=runtime_picks::Echoes::default();
+
                     loop {
                         tokio::select! {
                             biased;
                             cmd = rx.recv() => {
-                                if cmd.is_some() {
+                                let pick=cmd.as_ref().is_some_and(runtime_picks::previews);
+                                if pick {
                                     bridge.update_snapshot(|s| s.command_error = None);
                                 }
                                 match cmd {
                                     Some(AppCommand::Refresh) => {
-                                        if let Ok(snap) = rpc.bootstrap().await {
-                                            hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
+                                        match rpc.bootstrap().await {
+                                            Ok(snap)=>hydrate_bootstrap_and_sidecars(&rpc,&bridge,snap).await,
+                                            Err(err)=>bridge.update_snapshot(|s|s.command_error=Some(startup::reason(&err,s.locale.starts_with("zh")).into()))
                                         }
                                     }
                                     Some(AppCommand::WakeProbe) => {
@@ -880,7 +1286,8 @@ impl RuntimeBridge {
                                         hydrate_single_projection(&rpc, &bridge, &workspace_id).await;
                                     }
                                     Some(AppCommand::RequestConversation { workspace_id, before }) => {
-                                        hydrate_conversation_window(&rpc, &bridge, &workspace_id, before).await;
+                                        hydrate_conversation_window(&rpc, &bridge, &workspace_id, before.clone()).await;
+                                        if before.is_none(){hydrate_single_projection(&rpc, &bridge, &workspace_id).await;}
                                     }
                                     Some(AppCommand::SendBotMessage {
                                         workspace_id,
@@ -894,29 +1301,8 @@ impl RuntimeBridge {
                                             .as_ref()
                                             .map(|q| vec![q.message_id.clone(), q.excerpt.clone()])
                                             .unwrap_or_default();
-                                        // Optimistically append human message so the feed responds instantaneously.
-                                        bridge.update_snapshot(|s| {
-                                            let conv = s.conversations.entry(workspace_id.clone()).or_default();
-                                            conv.messages.push(ConversationMessage {
-                                                id: input_id.clone(),
-                                                turn_id: None,
-                                                input_id: Some(input_id.clone()),
-                                                role: ConversationRole::User,
-                                                content: text.clone(),
-                                                timestamp_label: current_hhmm(),
-                                                time_divider: None,
-                                                quote: quote.clone(),
-                                                attachments: attachments.clone(),
-                                                delivery_state: DeliveryReceiptState::Sending,
-                                                quiet_steps: Vec::new(),
-                                                quiet_elapsed_label: None,
-                                                cards: Vec::new(),
-                                                streaming: false,
-                                                runtime_kind: None,
-                                                runtime_manifest_id: None,
-                                                reply_to: Vec::new(),
-                                            });
-                                        });
+
+                                        let host_active=host.ensure(&rpc,&bridge,&workspace_id).await;
                                         let req = SubmitInputRequest {
                                             workspace_id: workspace_id.clone(),
                                             input_id: input_id.clone(),
@@ -933,13 +1319,19 @@ impl RuntimeBridge {
                                                     if let Some(conv) = s.conversations.get_mut(&workspace_id)
                                                         && let Some(msg) = conv.messages.iter_mut().find(|m| m.id == input_id)
                                                     {
-                                                        msg.delivery_state = DeliveryReceiptState::Queued;
+                                                        msg.delivery_state = if host_active{DeliveryReceiptState::Queued}else{DeliveryReceiptState::Blocked};
                                                         msg.turn_id = resp.turn_id.clone();
                                                     }
                                                 });
+                                                hydrate_single_projection(&rpc,&bridge,&workspace_id).await;
                                             }
-                                            _ => {
+                                            other => {
                                                 bridge.update_snapshot(|s| {
+                                                    let zh = s.locale.starts_with("zh");
+                                                    s.command_error = Some(match other {
+                                                        Err(e) => delivery::error(&e,zh),
+                                                        Ok(v) => delivery::rejection(&serde_json::json!({"code":v.code,"message":v.message,"status":v.status}),zh),
+                                                    });
                                                     if let Some(conv) = s.conversations.get_mut(&workspace_id)
                                                         && let Some(msg) = conv.messages.iter_mut().find(|m| m.id == input_id)
                                                     {
@@ -958,16 +1350,34 @@ impl RuntimeBridge {
                                         } else {
                                             rpc.stop_response(&workspace_id).await
                                         };
-                                        if !result.as_ref().is_ok_and(confirmed) {
-                                            failed()
-                                        }
+                                        delivery::check(&bridge,result);
                                         hydrate_conversation_window(&rpc, &bridge, &workspace_id, None).await;
+                                    }
+                                    Some(AppCommand::RetryInput(ws,id))=>{
+                                        let current=bridge.snapshot();
+                                        if !host.ensure(&rpc,&bridge,&ws).await || !receipts::retry_input(&rpc,&current,&ws,&id).await{
+                                            bridge.update_snapshot(|s|s.command_error=Some(if s.locale.starts_with("zh"){"重试状态已变更，正在刷新对话。"}else{"Retry state changed. Refreshing the conversation."}.into()));
+                                        }
+                                        hydrate_conversation_window(&rpc,&bridge,&ws,None).await;
+                                        hydrate_single_projection(&rpc,&bridge,&ws).await;
+                                    }
+                                    Some(AppCommand::RetryDelivery(ws))=>{
+                                        let _ = delivery::recover(&rpc,&bridge,&ws,delivery::Recovery::Retry).await;
+                                    }
+                                    Some(AppCommand::Recover(ws,action))=>{
+                                        let pending = delivery::recover(&rpc,&bridge,&ws,action).await;
+                                        bridge.update_snapshot(|s| {
+                                            s.recovering.remove(&ws);
+                                            if let Some(check) = pending {
+                                                s.checked_turns.insert(ws, check);
+                                            }
+                                        });
                                     }
                                     Some(AppCommand::RetryBotTurn {
                                         workspace_id,
                                         turn_id,
                                     }) => {
-                                        let _ = rpc.retry_turn(&workspace_id, &turn_id).await;
+                                        delivery::check(&bridge,rpc.retry_turn(&workspace_id,&turn_id).await);
                                         hydrate_conversation_window(&rpc, &bridge, &workspace_id, None).await;
                                     }
                                     Some(AppCommand::NewBotConversation(workspace_id)) => {
@@ -984,7 +1394,7 @@ impl RuntimeBridge {
                                         text,
                                         summary: _,
                                     }) => {
-                                        if !rpc
+                                        delivery::check(&bridge,rpc
                                             .answer_decision_gate(&AnswerDecisionRequest {
                                                 workspace_id: workspace_id.clone(),
                                                 matter_id,
@@ -993,12 +1403,7 @@ impl RuntimeBridge {
                                                 option_id,
                                                 text,
                                             })
-                                            .await
-                                            .as_ref()
-                                            .is_ok_and(confirmed)
-                                        {
-                                            failed();
-                                        }
+                                            .await);
                                         hydrate_conversation_window(&rpc, &bridge, &workspace_id, None).await;
                                         hydrate_single_projection(&rpc, &bridge, &workspace_id).await;
                                     }
@@ -1009,32 +1414,22 @@ impl RuntimeBridge {
                                         decision,
                                     }) => {
                                         if is_obligation {
-                                            if !rpc
+                                            delivery::check(&bridge,rpc
                                                 .decide_obligation(&DecideObligationRequest {
                                                     workspace_id: workspace_id.clone(),
                                                     grant_id: approval_id,
                                                     decision,
                                                 })
-                                                .await
-                                                .as_ref()
-                                                .is_ok_and(confirmed)
-                                            {
-                                                failed();
-                                            }
+                                                .await);
                                         } else {
-                                            if !rpc
+                                            delivery::check(&bridge,rpc
                                                 .decide_approval(&DecideApprovalRequest {
                                                     workspace_id: workspace_id.clone(),
                                                     approval_id,
                                                     decision,
                                                     duration: None,
                                                 })
-                                                .await
-                                                .as_ref()
-                                                .is_ok_and(confirmed)
-                                            {
-                                                failed();
-                                            }
+                                                .await);
                                         }
                                         hydrate_conversation_window(&rpc, &bridge, &workspace_id, None).await;
                                     }
@@ -1043,14 +1438,9 @@ impl RuntimeBridge {
                                         handoff_id,
                                         action,
                                     }) => {
-                                        if !rpc
+                                        delivery::check(&bridge,rpc
                                             .act_handoff_card(&workspace_id, &handoff_id, &action)
-                                            .await
-                                            .as_ref()
-                                            .is_ok_and(confirmed)
-                                        {
-                                            failed();
-                                        }
+                                            .await);
                                         hydrate_conversation_window(&rpc, &bridge, &workspace_id, None).await;
                                     }
                                     Some(AppCommand::SwitchConversationRuntime {
@@ -1059,54 +1449,50 @@ impl RuntimeBridge {
                                         binding,
                                     }) => {
                                         let clean_binding = binding.sanitized_for_rpc();
-                                        if !rpc
-                                            .set_conversation_runtime(&SetConversationRuntimeRequest {
-                                                workspace_id: workspace_id.clone(),
-                                                conversation_id,
-                                                runtime_binding: clean_binding.clone(),
-                                            })
-                                            .await
-                                            .as_ref()
-                                            .is_ok_and(confirmed)
-                                        {
-                                            failed();
-                                        } else {
-                                            bridge.update_snapshot(|s| {
-                                                if let Some(bot) = s.bots.iter_mut().find(|b| b.workspace_id == workspace_id) {
-                                                    bot.active_runtime_binding = Some(clean_binding.clone());
-                                                }
-                                                let conv = s.conversations.entry(workspace_id.clone()).or_default();
-                                                conv.active_runtime = Some(clean_binding.clone());
-                                            });
+                                        let reply=rpc.set_conversation_runtime(&SetConversationRuntimeRequest{
+                                            workspace_id:workspace_id.clone(),
+                                            conversation_id:conversation_id.clone(),
+                                            runtime_binding:clean_binding.clone(),
+                                        }).await;
+                                        match reply {
+                                            Ok(v) if v["ok"]==true=>{
+                                                let actual=crate::rpc::decode_read_conversation(&v).active_runtime.unwrap_or(clean_binding);
+                                                echoes.record(&workspace_id);
+                                                bridge.update_snapshot(|s|runtime_picks::bind(s,&workspace_id,conversation_id.as_deref(),&actual));
+                                            }
+                                            other=>{
+                                                let code=match &other {
+                                                    Ok(v)=>v["code"].as_str().unwrap_or("unknown"),
+                                                    Err(peer_core_rpc::LocalCoreError::Timeout{..})=>"timeout",
+                                                    Err(_)=>"transport",
+                                                };
+                                                tracing::warn!(code,"Model switch rejected");
+                                                bridge.update_snapshot(|s|s.command_error=Some(runtime_picks::rejection(code,s.locale.starts_with("zh"))));
+                                                if other.is_err(){hydrate_conversation_window(&rpc,&bridge,&workspace_id,None).await;}
+                                            }
                                         }
                                     }
-                                    Some(AppCommand::SetAccessLevel { workspace_id, level }) => {
-                                        if !rpc
-                                            .update_access_policy(&workspace_id, level)
-                                            .await
-                                            .as_ref()
-                                            .is_ok_and(confirmed)
-                                        {
-                                            failed();
-                                        } else {
-                                            bridge.update_snapshot(|s| {
-                                                s.access_policies.insert(workspace_id.clone(), level);
-                                            });
-                                        }
+                                    Some(AppCommand::SetAccessLevel { workspace_id, level, revision }) => {
+                                        save_access(&rpc, &bridge, &workspace_id, level, revision).await;
                                     }
+                                    Some(AppCommand::ReadAllAccess(ids))=>{
+                                        let mut tasks=tokio::task::JoinSet::new();
+                                        for id in ids {
+                                            let rpc=rpc.clone();let b=bridge.clone();
+                                            tasks.spawn(async move{refresh_access(&rpc,&b,&id).await;});
+                                            if tasks.len()>=8 {tasks.join_next().await;}
+                                        }
+                                        while tasks.join_next().await.is_some(){}
+                                    }
+                                    Some(AppCommand::ReadAccess(ws))=>{refresh_access(&rpc,&bridge,&ws).await;}
                                     Some(AppCommand::SetGitDefaultBase {
                                         workspace_id,
                                         repo_key,
                                         base_ref,
                                     }) => {
-                                        if !rpc
+                                        if delivery::check(&bridge,rpc
                                             .git_set_default_base(&workspace_id, &repo_key, &base_ref)
-                                            .await
-                                            .as_ref()
-                                            .is_ok_and(confirmed)
-                                        {
-                                            failed();
-                                        } else {
+                                            .await) {
                                             bridge.update_snapshot(|s| {
                                                 let entry = s.git_overviews.entry(workspace_id.clone()).or_default();
                                                 entry.default_bases.insert(repo_key.clone(), base_ref.clone());
@@ -1137,7 +1523,7 @@ impl RuntimeBridge {
                                         text,
                                         mentions,
                                     }) => {
-                                        if !rpc
+                                        delivery::check(&bridge,rpc
                                             .send_group_message(&SendGroupChatRequest {
                                                 group_chat_id: group_chat_id.clone(),
                                                 operation_id,
@@ -1146,30 +1532,20 @@ impl RuntimeBridge {
                                                 mentions,
                                                 on_busy: "queue".to_owned(),
                                             })
-                                            .await
-                                            .as_ref()
-                                            .is_ok_and(confirmed)
-                                        {
-                                            failed();
-                                        }
+                                            .await);
                                         hydrate_group_window(&rpc, &bridge, &group_chat_id, None).await;
                                     }
                                     Some(AppCommand::StopGroupTurn {
                                         group_chat_id,
                                         turn_id,
                                     }) => {
-                                        if !rpc
+                                        delivery::check(&bridge,rpc
                                             .cancel_group_turn(&CancelGroupTurnRequest {
                                                 group_chat_id: group_chat_id.clone(),
                                                 turn_id,
                                                 scope: "turn".to_owned(),
                                             })
-                                            .await
-                                            .as_ref()
-                                            .is_ok_and(confirmed)
-                                        {
-                                            failed();
-                                        }
+                                            .await);
                                         hydrate_group_window(&rpc, &bridge, &group_chat_id, None).await;
                                     }
                                     Some(AppCommand::CreateGroupChat {
@@ -1179,7 +1555,7 @@ impl RuntimeBridge {
                                         member_bot_ids,
                                         coordinator_bot_id,
                                     }) => {
-                                        if let Ok(resp) = rpc
+                                        if let Some(resp) = delivery::group(&bridge, rpc
                                             .create_group_chat(&CreateGroupChatRequest {
                                                 operation_id,
                                                 title,
@@ -1187,13 +1563,17 @@ impl RuntimeBridge {
                                                 member_bot_ids,
                                                 coordinator_bot_id,
                                             })
-                                            .await
-                                            && resp.ok
-                                            && let Ok(snap) = rpc.bootstrap().await
-                                        {
+                                            .await) {
+                                            let snap = match rpc.bootstrap().await {
+                                                Ok(s) => s,
+                                                Err(e) => {
+                                                    delivery::check(&bridge, Err(e));
+                                                    continue;
+                                                }
+                                            };
                                             hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
                                             if let Some(meta) = resp.meta {
-                                                bridge.send_ui_command(AppCommand::SelectGroup(meta.id));
+                                                bridge.send_worker_command(AppCommand::RequestGroupWindow{group_chat_id:meta.id.clone(),before_cursor:None});bridge.send_ui_command(AppCommand::SelectGroup(meta.id));
                                             }
                                         }
                                     }
@@ -1206,7 +1586,7 @@ impl RuntimeBridge {
                                         member_bot_ids,
                                         coordinator_bot_id,
                                     }) => {
-                                        if rpc
+                                        if delivery::group(&bridge, rpc
                                             .update_group_chat(&UpdateGroupChatRequest {
                                                 group_chat_id: group_chat_id.clone(),
                                                 operation_id,
@@ -1218,10 +1598,14 @@ impl RuntimeBridge {
                                                     coordinator_bot_id,
                                                 },
                                             })
-                                            .await
-                                            .is_ok()
-                                            && let Ok(snap) = rpc.bootstrap().await
-                                        {
+                                            .await).is_some() {
+                                            let snap = match rpc.bootstrap().await {
+                                                Ok(s) => s,
+                                                Err(e) => {
+                                                    delivery::check(&bridge, Err(e));
+                                                    continue;
+                                                }
+                                            };
                                             hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
                                         }
                                     }
@@ -1230,16 +1614,20 @@ impl RuntimeBridge {
                                         operation_id,
                                         expected_revision,
                                     }) => {
-                                        if rpc
+                                        if delivery::group(&bridge, rpc
                                             .archive_group_chat(&ArchiveGroupChatRequest {
                                                 group_chat_id,
                                                 operation_id,
                                                 expected_revision,
                                             })
-                                            .await
-                                            .is_ok()
-                                            && let Ok(snap) = rpc.bootstrap().await
-                                        {
+                                            .await).is_some() {
+                                            let snap = match rpc.bootstrap().await {
+                                                Ok(s) => s,
+                                                Err(e) => {
+                                                    delivery::check(&bridge, Err(e));
+                                                    continue;
+                                                }
+                                            };
                                             hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
                                         }
                                     }
@@ -1266,6 +1654,20 @@ impl RuntimeBridge {
                                             hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
                                         }
                                     }
+                                    Some(AppCommand::CheckChanges(ws))=>workbench::refresh_changes(&rpc,&bridge,&ws).await,
+                                    Some(AppCommand::MoreMatterEvents(ws,id))=>workbench::more_events(&rpc,&bridge,&ws,&id).await,
+                                    Some(AppCommand::MarkBotRead(ws))=>{
+                                        if delivery::check(&bridge,rpc.mark_read(&ws).await){
+                                            bridge.update_snapshot(|s|if let Some(b)=s.bots.iter_mut().find(|b|b.workspace_id==ws){b.state.unread=0;});
+                                        }
+                                    }
+                                    Some(AppCommand::StopMatterSession(ws,id,session))=>{
+                                        let valid=bridge.snapshot().matter_details.get(&id).is_some_and(|d|d.workspace_id==ws && !session.is_empty() && d.runs.iter().any(|r|r.session_id==session && r.is_active()));
+                                        if valid {
+                                            delivery::check(&bridge,rpc.inner().request("project.bot.cancelSession",serde_json::json!({"workspaceId":ws,"sessionId":session})).await);
+                                        }else{failed("执行状态已变化，已请求刷新","Run state changed. Refresh requested.");}
+                                        hydrate_matter_detail(&rpc,&bridge,&ws,&id).await;
+                                    }
                                     Some(AppCommand::LoadMatterDetail {
                                         workspace_id,
                                         matter_id,
@@ -1277,9 +1679,9 @@ impl RuntimeBridge {
                                         matter_id,
                                         operation_id,
                                     }) => {
-                                        let preview = rpc.matter_close_preview(&workspace_id, &matter_id).await.ok();
-                                        if preview.is_none() {
-                                            failed();
+                                        let preview = match rpc.matter_close_preview(&workspace_id, &matter_id).await{Ok(v)=>Some(v),Err(e)=>{delivery::check(&bridge,Err(e));continue}};
+                                        if !preview.as_ref().is_some_and(|p|p.ok && p.closing_blockers.is_empty()) {
+                                            if let Some(code)=preview.and_then(|p|p.code){bridge.update_snapshot(|s|s.command_error=Some(delivery::safe_message(&code)))}else{failed("任务仍有未完成的结案条件","Outstanding requirements prevent closing this task")};
                                             continue;
                                         }
                                         let (rev, brief_rev) = preview
@@ -1299,22 +1701,35 @@ impl RuntimeBridge {
                                         hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
                                         hydrate_single_projection(&rpc, &bridge, &workspace_id).await;
                                     }
+                                    Some(AppCommand::OwnerRemoveCheckout(ws,id,action,request))=>{
+                                        remove_checkout(&rpc,&bridge,&ws,&id,action,request).await;
+                                    }
+                                    Some(AppCommand::ReviewWorkerExit(ws,id,sessions))=>{
+                                        for session in sessions {
+                                            match rpc.review_worker_exit(&ws,&session).await {
+                                                Ok(v) if v["ok"]==true=>{},
+                                                _=>failed("尚未核实执行退出，目录继续隔离","Exit could not be verified. Isolation remains in place.")
+                                            }
+                                        }
+                                        if !id.is_empty(){hydrate_matter_detail(&rpc,&bridge,&ws,&id).await;}
+                                        hydrate_single_projection(&rpc,&bridge,&ws).await;
+                                    }
                                     Some(AppCommand::ForceCloseMatter {
                                         workspace_id,
                                         matter_id,
                                         operation_id,
                                         force_reason,
                                     }) => {
-                                        let preview = rpc.matter_close_preview(&workspace_id, &matter_id).await.ok();
-                                        if preview.is_none() {
-                                            failed();
+                                        let preview = match rpc.matter_close_preview(&workspace_id, &matter_id).await{Ok(v)=>Some(v),Err(e)=>{delivery::check(&bridge,Err(e));continue}};
+                                        if !preview.as_ref().is_some_and(|p|p.revision>0) {
+                                            if let Some(code)=preview.and_then(|p|p.code){bridge.update_snapshot(|s|s.command_error=Some(delivery::safe_message(&code)))}else{failed("任务仍有未完成的结案条件","Outstanding requirements prevent closing this task")};
                                             continue;
                                         }
                                         let (rev, brief_rev, _blockers) = preview
                                             .as_ref()
                                             .map(|p| (p.revision, p.brief_revision, p.closing_blockers.clone()))
                                             .unwrap_or((1, None, Vec::new()));
-                                        if !rpc
+                                        delivery::check(&bridge,rpc
                                             .matter_force_close(&MatterForceCloseRequest {
                                                 workspace_id: workspace_id.clone(),
                                                 matter_id: matter_id.clone(),
@@ -1324,12 +1739,7 @@ impl RuntimeBridge {
                                                 force_reason: force_reason.clone(),
                                                 reconcile_unknown: false,
                                             })
-                                            .await
-                                            .as_ref()
-                                            .is_ok_and(confirmed)
-                                        {
-                                            failed();
-                                        }
+                                            .await);
                                         hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
                                         hydrate_single_projection(&rpc, &bridge, &workspace_id).await;
                                     }
@@ -1376,7 +1786,7 @@ impl RuntimeBridge {
                                         operation_id,
                                         action,
                                     }) => {
-                                        if !rpc
+                                        delivery::check(&bridge,rpc
                                             .worktree_handoff_resolve(&MatterWorktreeHandoffRequest {
                                                 workspace_id: workspace_id.clone(),
                                                 matter_id: matter_id.clone(),
@@ -1384,12 +1794,7 @@ impl RuntimeBridge {
                                                 action: action.clone(),
                                                 cleanup_worktree: action == "merge",
                                             })
-                                            .await
-                                            .as_ref()
-                                            .is_ok_and(confirmed)
-                                        {
-                                            failed();
-                                        }
+                                            .await);
                                         hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
                                         hydrate_single_projection(&rpc, &bridge, &workspace_id).await;
                                     }
@@ -1403,6 +1808,8 @@ impl RuntimeBridge {
                                             .await;
                                         hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
                                     }
+                                    Some(AppCommand::LoadDirectory(ws,path))=>{workbench::load(&rpc,&bridge,&ws,&path).await;}
+                                    Some(AppCommand::LoadPage(ws,id))=>{workbench::page(&rpc,&bridge,&ws,&id).await;}
                                     Some(AppCommand::OpenWorkspaceFile { workspace_id, path }) => {
                                         handle_open_workspace_file_rpc(&rpc, &bridge, &workspace_id, &path, false).await;
                                     }
@@ -1419,7 +1826,7 @@ impl RuntimeBridge {
                                         {
                                             handle_open_workspace_file_rpc(&rpc, &bridge, &workspace_id, &canonical_path, true).await;
                                         } else {
-                                            failed()
+                                            failed("外部文件预览请求已失效","External preview request expired")
                                         }
                                     }
                                     Some(AppCommand::CancelExternalPreview { workspace_id }) => {
@@ -1436,14 +1843,17 @@ impl RuntimeBridge {
                                                 .workbench_workspaces
                                                 .get(&workspace_id)
                                                 .and_then(|w| w.active_document.clone())
-                                            && let Some((lease, draft)) = rpc.open_editor(&workspace_id, &doc).await
-                                        {
+                                            {
+                                            let (lease, draft) = match rpc.open_editor(&workspace_id, &doc).await {
+                                                Ok(result) => result,
+                                                Err(error) => { edit_error(&bridge,error); continue; }
+                                            };
                                             leases.insert(workspace_id.clone(), lease);
                                             bridge.update_snapshot(|s| {
                                                 s.workbench_workspaces.entry(workspace_id).or_default().edit_draft = Some(draft)
                                             });
                                         } else {
-                                            failed()
+                                            failed("无法打开编辑草稿，请核对文件版本","Cannot open draft. Check file version")
                                         }
                                     }
                                     Some(AppCommand::UpdateResourceEditDraft { workspace_id, text }) => {
@@ -1457,8 +1867,11 @@ impl RuntimeBridge {
                                     }
                                     Some(AppCommand::SaveResourceEditDraft { workspace_id, text }) => {
                                         if let Some(lease) = leases.get_mut(&workspace_id)
-                                            && let Some(rev) = lease.apply(&rpc, Some(&text), None).await
-                                        {
+                                            {
+                                            let rev = match lease.apply(&rpc, Some(&text), None).await {
+                                                Ok(result) => result,
+                                                Err(error) => { edit_error(&bridge,error); continue; }
+                                            };
                                             bridge.update_snapshot(|s| {
                                                 if let Some(d) = s
                                                     .workbench_workspaces
@@ -1473,7 +1886,7 @@ impl RuntimeBridge {
                                                 }
                                             });
                                         } else {
-                                            failed()
+                                            failed("草稿未写入，请检查编辑会话和版本","Draft write failed. Check the edit session and version")
                                         }
                                     }
                                     Some(AppCommand::SubmitResourceEditDraft {
@@ -1488,26 +1901,32 @@ impl RuntimeBridge {
                                             .is_none_or(|d| d.dirty);
                                         if !dirty
                                             && let Some(lease) = leases.get_mut(&workspace_id)
-                                            && lease.apply(&rpc, None, Some(&operation_id)).await.is_some()
-                                        {
+                                            {
+                                            let _ = match lease.apply(&rpc, None, Some(&operation_id)).await {
+                                                Ok(result) => result,
+                                                Err(error) => { edit_error(&bridge,error); continue; }
+                                            };
                                             bridge.update_snapshot(|s| {
                                                 s.command_error =
-                                                    Some("已提交，等待授权或执行结果 / Submitted. Awaiting approval or execution.".into())
+                                                    Some(if s.locale.starts_with("zh"){"已提交，等待授权或执行结果"}else{"Submitted. Awaiting approval or execution."}.into())
                                             });
                                         } else {
-                                            failed()
+                                            failed("无法提交，请先保存草稿并检查编辑会话","Cannot submit. Save the draft and check the editing session")
                                         }
                                     }
                                     Some(AppCommand::DiscardResourceEditDraft { workspace_id }) => {
                                         if let Some(lease) = leases.get_mut(&workspace_id)
-                                            && lease.apply(&rpc, None, None).await.is_some()
-                                        {
+                                            {
+                                            let _ = match lease.apply(&rpc, None, None).await {
+                                                Ok(result) => result,
+                                                Err(error) => { edit_error(&bridge,error); continue; }
+                                            };
                                             leases.remove(&workspace_id);
                                             bridge.update_snapshot(|s| {
                                                 s.workbench_workspaces.entry(workspace_id).or_default().edit_draft = None
                                             });
                                         } else {
-                                            failed()
+                                            failed("无法释放草稿，请检查编辑会话","Cannot release the draft. Check the editing session")
                                         }
                                     }
                                     Some(AppCommand::InjectSelectionFeedback {
@@ -1529,7 +1948,7 @@ impl RuntimeBridge {
                                     }
                                     Some(AppCommand::CleanupOpenUiResult { .. }) => {
                                         bridge.update_snapshot(|s| {
-                                            s.command_error = Some("此结果暂不支持清理 / Cleanup is unavailable for this result.".into())
+                                            s.command_error = Some(if s.locale.starts_with("zh"){"此结果暂不支持清理"}else{"Cleanup is unavailable for this result."}.into())
                                         });
                                     }
                                     Some(AppCommand::OpenResourceWindow {
@@ -1597,7 +2016,7 @@ impl RuntimeBridge {
                                     ) => {
                                         if updates.send(cmd).is_err() {
                                             bridge
-                                                .update_snapshot(|s| s.command_error = Some("更新服务不可用 / Updates unavailable".into()));
+                                                .update_snapshot(|s| s.command_error = Some(if s.locale.starts_with("zh"){"更新服务不可用"}else{"Updates unavailable"}.into()));
                                         }
                                     }
                                     Some(
@@ -1612,15 +2031,18 @@ impl RuntimeBridge {
                                         .await;
                                     }
                                 }
+                                if pick{bridge.settle_pick();}
                             }
                             ev = events.recv() => {
+                                if !matches!(ev,Ok(LocalCoreEvent::Notification{..})){echoes=Default::default();}
                                 match ev {
                                     Ok(LocalCoreEvent::ResyncRequired { lagged }) => {
                                         bridge.update_snapshot(|s| {
                                             s.resync_count = s.resync_count.saturating_add(lagged.max(1));
                                         });
-                                        if let Ok(snap) = rpc.bootstrap().await {
-                                            hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
+                                        match rpc.bootstrap().await {
+                                            Ok(snap)=>resync_open_conversations(&rpc,&bridge,snap).await,
+                                            Err(err)=>bridge.update_snapshot(|s|s.command_error=Some(startup::reason(&err,s.locale.starts_with("zh")).into()))
                                         }
                                     }
                                     Ok(LocalCoreEvent::StateChanged(state)) => match state {
@@ -1630,6 +2052,7 @@ impl RuntimeBridge {
                                             server_version,
                                             ..
                                         } => {
+                                            host.begin(&rpc,&bridge);
                                             bridge.update_snapshot(|s| {
                                                 s.connected = true;
                                                 s.reconnecting = false;
@@ -1638,11 +2061,13 @@ impl RuntimeBridge {
                                                 s.server_version = server_version;
                                                 s.last_error = None;
                                             });
-                                            if let Ok(snap) = rpc.bootstrap().await {
-                                                hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
+                                            match rpc.bootstrap().await {
+                                                Ok(snap)=>resync_open_conversations(&rpc,&bridge,snap).await,
+                                                Err(err)=>bridge.update_snapshot(|s|s.command_error=Some(startup::reason(&err,s.locale.starts_with("zh")).into()))
                                             }
                                         }
                                         ConnectionState::Reconnecting { attempt } => {
+                                            host.reset();
                                             bridge.update_snapshot(|s| {
                                                 s.connected = false;
                                                 s.reconnecting = true;
@@ -1671,6 +2096,18 @@ impl RuntimeBridge {
                                         ConnectionState::Connecting => {}
                                     },
                                     Ok(LocalCoreEvent::Notification { method, params }) => {
+                                        if echoes.consume(&method,&params){continue;}
+                                        if method=="settings.changed" && params["partial"].as_object().is_some_and(|m|m.len()==1 && (m.contains_key("desktopRosterPins")||m.contains_key("desktopColumnWidths"))){
+                                            bridge.update_snapshot(|s|layout::apply(s,&params["partial"]));
+                                            continue;
+                                        }
+                                        if method=="settings.changed" && params["partial"].as_object().is_some_and(|m|m.len()==1 && m.contains_key("modelRouting")){
+                                            // No bootstrap for a routing-only notification, including changes from another host.
+                                            if let Ok(raw)=rpc.model_routing_get().await{
+                                                bridge.update_snapshot(|s|s.model_routing=crate::rpc::decode_model_routing(&raw,&s.model_routing));
+                                            }
+                                            continue;
+                                        }
                                         if let Some(oauth_ev) = peer_core_rpc::OAuthPromptEvent::from_notification(&method, &params) {
                                             bridge.update_snapshot(|s| {
                                                 s.oauth_session = Some(OAuthSessionState::from_prompt_event(&oauth_ev));
@@ -1703,18 +2140,26 @@ impl RuntimeBridge {
                                         {
                                             let ws_id = activity.workspace_id.clone();
                                             let finished = activity.finished;
+                                            // Refresh on transitions, not every token.
+                                            let refresh = finished || bridge.snapshot().conversations.get(&ws_id)
+                                                .and_then(|c|c.live_turn.as_ref()).is_none_or(|t|t.turn_id!=activity.turn_id || t.phase!=activity.phase || (!activity.steps.is_empty() && t.active_steps!=activity.steps));
                                             bridge.update_snapshot(|s| {
                                                 merge_bot_activity(s, activity);
                                             });
-                                            if finished {
-                                                hydrate_conversation_window(&rpc, &bridge, &ws_id, None).await;
-                                                hydrate_single_projection(&rpc, &bridge, &ws_id).await;
-                                            }
-                                        } else if method == "project.bot.conversationChanged" {
+                                            if refresh {hydrate_single_projection(&rpc,&bridge,&ws_id).await;}
+                                            if finished {hydrate_conversation_window(&rpc, &bridge, &ws_id, None).await;}
+                                        } else if method == crate::rpc::CONVERSATION_CHANGED {
                                             if let Some(ws_id) = params.get("workspaceId").and_then(serde_json::Value::as_str) {
                                                 hydrate_conversation_window(&rpc, &bridge, ws_id, None).await;
                                                 hydrate_single_projection(&rpc, &bridge, ws_id).await;
                                             }
+                                        } else if method == crate::rpc::BOT_CHANGED {
+                                            // Keep activity deltas moving while the roster changes.
+                                            // Model probes and usage hydration belong to their own notifications.
+                                            if let Ok(bots)=rpc.roster_with_paths(&bridge.snapshot().bots,None).await {
+                                                bridge.update_snapshot(|s|s.bots=bots);
+                                            }
+                                            delivery::changed(&rpc,&bridge,&params).await;
                                         } else if method == "group.chat.changed" {
                                             if let Some(gid) = params
                                                 .get("groupChatId")
@@ -1723,26 +2168,28 @@ impl RuntimeBridge {
                                             {
                                                 hydrate_group_window(&rpc, &bridge, gid, None).await;
                                             }
-                                            if let Ok(snap) = rpc.bootstrap().await {
-                                                hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
+                                            match rpc.bootstrap().await {
+                                                Ok(snap)=>hydrate_bootstrap_and_sidecars(&rpc,&bridge,snap).await,
+                                                Err(err)=>bridge.update_snapshot(|s|s.command_error=Some(startup::reason(&err,s.locale.starts_with("zh")).into()))
                                             }
                                         } else if method == "project.matter.changed" {
                                             if let (Some(ws_id), Some(matter_id)) = (
                                                 params.get("workspaceId").and_then(serde_json::Value::as_str),
                                                 params.get("matterId").and_then(serde_json::Value::as_str),
                                             ) {
-                                                hydrate_matter_detail(&rpc, &bridge, ws_id, matter_id).await;
                                                 hydrate_single_projection(&rpc, &bridge, ws_id).await;
+                                                if bridge.snapshot().matter_details.contains_key(matter_id) {
+                                                    hydrate_matter_detail(&rpc, &bridge, ws_id, matter_id).await;
+                                                }
                                             } else if let Ok(snap) = rpc.bootstrap().await {
                                                 hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
                                             }
                                         } else if method == "page.updated" {
-                                            if let Ok(pages) = rpc.page_list(None).await {
-                                                bridge.update_snapshot(|s| {
-                                                    for wb in s.workbench_workspaces.values_mut() {
-                                                        wb.pages = pages.clone();
-                                                    }
-                                                });
+                                            let current=bridge.snapshot();
+                                            for bot in current.bots.iter().filter(|b|current.workbench_workspaces.contains_key(&b.workspace_id)){
+                                                if let Ok(pages)=rpc.page_list(Some(&bot.workspace_id)).await {
+                                                    bridge.update_snapshot(|s|if let Some(wb)=s.workbench_workspaces.get_mut(&bot.workspace_id){wb.pages=pages});
+                                                }
                                             }
                                         } else if method == "fs.dir_changed" || method == "resource_edit.changed" {
                                             if let Some(ws_id) = params.get("workspaceId").and_then(serde_json::Value::as_str) {
@@ -1758,7 +2205,7 @@ impl RuntimeBridge {
                                         } else if matches!(
                                             method.as_str(),
                                             "settings.changed"
-                                                | "project.bot.changed"
+
                                                 | "workspace.changed"
                                                 | "project.bot.globalPreferences.changed"
                                         ) && let Ok(snap) = rpc.bootstrap().await
@@ -1779,7 +2226,7 @@ impl RuntimeBridge {
                     }
                 }));
             })
-            .ok();
+            .is_err(){self.boot_failed(peer_core_rpc::LocalCoreError::SpawnFailed{message:"worker".into()});}
     }
 
     /// Requests graceful shutdown of the background `LocalCoreClient` and waits up to `timeout`.
@@ -1796,15 +2243,33 @@ impl RuntimeBridge {
     }
 }
 
+async fn resync_open_conversations(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    snap: BootstrapSnapshot,
+) {
+    let bots = snap.bots.clone();
+    apply_bootstrap(bridge, snap);
+    // Reconnect and lag recovery must also repair open threads outside the startup shortlist.
+    let current = bridge.snapshot();
+    for bot in bots.iter().skip(2).filter(|b| !b.is_global()) {
+        let ws = &bot.workspace_id;
+        if current.conversations.get(ws).is_some_and(|c| c.loaded) {
+            hydrate_conversation_window(rpc, bridge, ws, None).await;
+            hydrate_single_projection(rpc, bridge, ws).await;
+        }
+    }
+    hydrate_sidecars(rpc, bridge, bots, false).await;
+}
+
 async fn hydrate_bootstrap_and_sidecars(
     rpc: &PeerRpcClient,
     bridge: &RuntimeBridge,
     snap: BootstrapSnapshot,
 ) {
-    let locale = snap.settings.effective_locale().to_owned();
     let bots_snapshot = snap.bots.clone();
     apply_bootstrap(bridge, snap);
-    hydrate_sidecars(rpc, bridge, locale, bots_snapshot).await;
+    hydrate_sidecars(rpc, bridge, bots_snapshot, false).await;
 }
 
 pub(crate) fn default_bot(bots: &[BotListItem]) -> Option<&BotListItem> {
@@ -1814,14 +2279,18 @@ pub(crate) fn default_bot(bots: &[BotListItem]) -> Option<&BotListItem> {
 async fn hydrate_sidecars(
     rpc: &PeerRpcClient,
     bridge: &RuntimeBridge,
-    locale: String,
     bots_snapshot: Vec<BotListItem>,
+    primary_loaded: bool,
 ) {
     // The shell selects Peer by identity regardless of roster order. Load its
     // history before unrelated model discovery, projections or worktree probes.
     let primary = default_bot(&bots_snapshot);
-    if let Some(bot) = primary {
+    if !primary_loaded && let Some(bot) = primary {
         hydrate_conversation_window(rpc, bridge, &bot.workspace_id, None).await;
+    }
+
+    if let Some(bot) = primary {
+        hydrate_single_projection(rpc, bridge, &bot.workspace_id).await;
     }
 
     // Hydrate all Settings / Providers / Peer Core model catalog / Routing / Usage / Security /
@@ -1832,29 +2301,15 @@ async fn hydrate_sidecars(
     // Fetch authoritative Matter projections, initial conversation window, access policy,
     // git worktree baseline, and any custom avatars for the first few active Bots.
     for (idx, bot) in bots_snapshot.iter().take(6).enumerate() {
-        let req = ReadProjectionRequest {
-            workspace_id: bot.workspace_id.clone(),
-            bot_id: bot.effective_bot_id().to_owned(),
-            logical_conversation_id: bot.effective_conversation_id(),
-            locale: locale.clone(),
-            limit: 20,
-        };
-        if let Ok(proj) = rpc.read_projection_v1(&req).await {
-            let ws_id = bot.workspace_id.clone();
-            bridge.update_snapshot(|s| {
-                s.projections.insert(ws_id, proj);
-            });
-        }
-        if idx < 2 {
-            if primary.is_none_or(|current| current.workspace_id != bot.workspace_id) {
+        let is_primary = primary.is_some_and(|current| current.workspace_id == bot.workspace_id);
+        if !is_primary {
+            if idx < 2 {
                 hydrate_conversation_window(rpc, bridge, &bot.workspace_id, None).await;
             }
-            if let Ok(level) = rpc.read_access_policy(&bot.workspace_id).await {
-                let ws_id = bot.workspace_id.clone();
-                bridge.update_snapshot(|s| {
-                    s.access_policies.insert(ws_id, level);
-                });
-            }
+            hydrate_single_projection(rpc, bridge, &bot.workspace_id).await;
+        }
+        if idx < 2 {
+            refresh_access(rpc, bridge, &bot.workspace_id).await;
             if !bot.is_global()
                 && let Ok(git) = rpc.git_overview(&bot.workspace_id).await
             {
@@ -1877,14 +2332,8 @@ async fn hydrate_sidecars(
     }
 }
 
-async fn hydrate_conversation_window(
-    rpc: &PeerRpcClient,
-    bridge: &RuntimeBridge,
-    workspace_id: &str,
-    before: Option<String>,
-) {
-    let prepend = before.is_some();
-    let req = ReadConversationRequest {
+fn conversation_request(workspace_id: &str, before: Option<String>) -> ReadConversationRequest {
+    ReadConversationRequest {
         workspace_id: workspace_id.to_owned(),
         conversation_id: None,
         before,
@@ -1893,7 +2342,47 @@ async fn hydrate_conversation_window(
         include_quiet_feed: Some(true),
         source_version: None,
         delta_cursor: None,
-    };
+    }
+}
+
+pub(crate) fn optimistic_input(
+    s: &mut RuntimeSnapshot,
+    workspace_id: &str,
+    input_id: &str,
+    text: &str,
+    quote: Option<QuoteReference>,
+    attachments: &[ComposerAttachmentPayload],
+) {
+    let conv = s.conversations.entry(workspace_id.to_owned()).or_default();
+    conv.messages.push(ConversationMessage {
+        id: input_id.to_owned(),
+        turn_id: None,
+        input_id: Some(input_id.to_owned()),
+        role: ConversationRole::User,
+        content: text.to_owned(),
+        timestamp_label: current_hhmm(),
+        time_divider: None,
+        quote,
+        attachments: attachments.to_vec(),
+        delivery_state: DeliveryReceiptState::Sending,
+        quiet_steps: Vec::new(),
+        quiet_elapsed_label: None,
+        cards: Vec::new(),
+        streaming: false,
+        runtime_kind: None,
+        runtime_manifest_id: None,
+        details: Default::default(),
+        reply_to: Vec::new(),
+    });
+}
+async fn hydrate_conversation_window(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    workspace_id: &str,
+    before: Option<String>,
+) {
+    let prepend = before.is_some();
+    let req = conversation_request(workspace_id, before);
     if let Ok(page) = rpc.read_conversation(&req).await
         && page.ok
     {
@@ -1901,6 +2390,17 @@ async fn hydrate_conversation_window(
         bridge.update_snapshot(|s| {
             let conv = s.conversations.entry(ws).or_default();
             merge_conversation_page(conv, page, prepend);
+        });
+    } else {
+        bridge.update_snapshot(|s| {
+            s.command_error = Some(
+                if s.locale.starts_with("zh") {
+                    "暂时无法刷新对话，请检查连接后重试。"
+                } else {
+                    "Could not refresh the conversation. Check the connection and retry."
+                }
+                .into(),
+            );
         });
     }
 }
@@ -1943,27 +2443,57 @@ async fn hydrate_group_window(
 }
 
 fn current_hhmm() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mins_today = (secs / 60) % (24 * 60);
-    format!("{:02}:{:02}", mins_today / 60, mins_today % 60)
+    chrono::Local::now().format("%H:%M").to_string()
 }
 
 /// Merges an incremental `project.bot.activity` push notification into `snapshot`
 /// with monotonic revision fencing, seamless reattach across Bot switches, and
 /// automatic placeholder char-count dismissal once live streamed text arrives.
-pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, act: BotActivityNotification) {
+pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, mut act: BotActivityNotification) {
     let conv = snapshot
         .conversations
         .entry(act.workspace_id.clone())
         .or_default();
+    // A late activity frame must never reopen or overwrite a committed answer.
+    if conv.messages.iter().any(|m| {
+        m.role == ConversationRole::Assistant
+            && !m.id.starts_with("live:")
+            && m.turn_id.as_ref() == Some(&act.turn_id)
+    }) {
+        return;
+    }
     if let Some(current) = conv.live_turn.as_ref()
         && current.turn_id == act.turn_id
-        && current.revision > act.revision
     {
-        return;
+        if current.finished || current.revision > act.revision {
+            return;
+        }
+        // Tool-only frames omit the previously published text and steps.
+        if act.reply_text.is_empty() || current.reply_text.starts_with(&act.reply_text) {
+            act.reply_text.clone_from(&current.reply_text);
+        }
+        if act.telemetry.is_none() {
+            act.telemetry.clone_from(&current.telemetry);
+        }
+        if act.reply_to.is_empty() {
+            act.reply_to.clone_from(&current.reply_to);
+        }
+        if act.steps.is_empty() {
+            act.steps.clone_from(&current.active_steps);
+        }
+    }
+
+    for row in &mut conv.messages {
+        if row.role == ConversationRole::User
+            && !act.finished
+            && (act.reply_to.contains(&row.id)
+                || row
+                    .input_id
+                    .as_ref()
+                    .is_some_and(|id| act.reply_to.contains(id)))
+        {
+            row.delivery_state = DeliveryReceiptState::Responding;
+        }
     }
 
     let prev_placeholder = conv
@@ -1980,7 +2510,13 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, act: BotActivityNotifi
         prev_placeholder
     };
 
+    if act.finished {
+        receipts::end_steps(&mut act.steps);
+    }
+    let mut details = act.telemetry.clone().unwrap_or_default();
+    details.timing = act.timing;
     conv.live_turn = Some(LiveTurnStreamState {
+        telemetry: act.telemetry,
         turn_id: act.turn_id.clone(),
         conversation_id: act.conversation_id.clone(),
         revision: act.revision,
@@ -1988,6 +2524,7 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, act: BotActivityNotifi
         reply_text: act.reply_text.clone(),
         received_placeholder_chars: placeholder_chars,
         active_steps: act.steps.clone(),
+        reply_to: act.reply_to.clone(),
         elapsed_label: None,
         finished: act.finished,
     });
@@ -2007,7 +2544,10 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, act: BotActivityNotifi
             existing.quiet_steps = act.steps;
         }
         existing.streaming = !act.finished;
-    } else if !act.reply_text.is_empty() || !act.steps.is_empty() {
+        existing.details.timing.update(&details.timing);
+        details.timing = std::mem::take(&mut existing.details.timing);
+        existing.details = details;
+    } else if !act.finished || !act.reply_text.is_empty() || !act.steps.is_empty() {
         conv.messages.push(ConversationMessage {
             id: live_msg_id,
             turn_id: Some(act.turn_id),
@@ -2025,6 +2565,7 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, act: BotActivityNotifi
             streaming: !act.finished,
             runtime_kind: None,
             runtime_manifest_id: None,
+            details,
             reply_to: act.reply_to,
         });
     }
@@ -2038,8 +2579,23 @@ pub fn merge_conversation_page(
     page: ReadConversationResponse,
     prepend: bool,
 ) {
+    if !prepend {
+        conv.delivery_blocker = page.delivery_blocker;
+    }
     if let Some(cid) = page.logical_conversation_id {
+        if !conv.logical_conversation_id.is_empty() && conv.logical_conversation_id != cid {
+            if prepend {
+                return;
+            }
+            conv.messages.clear();
+            conv.live_turn = None;
+        }
         conv.logical_conversation_id = cid;
+    }
+    // An empty same-conversation refresh can precede admission/outbox
+    // publication. Only an explicit identity change discards the mounted page.
+    if !prepend && page.messages.is_empty() && !conv.messages.is_empty() {
+        return;
     }
     if page.source_version.is_some() {
         conv.source_version = page.source_version;
@@ -2069,8 +2625,123 @@ pub fn merge_conversation_page(
         conv.next_before = page.next_before;
     } else {
         // Preserve any unfinished live streaming row if not yet committed to server messages.
-        let active_live = conv.messages.iter().find(|m| m.streaming).cloned();
-        conv.messages = page.messages;
+        let active_live = conv
+            .messages
+            .iter()
+            .find(|m| {
+                m.streaming
+                    || (m.id.starts_with("live:")
+                        && !m.content.is_empty()
+                        && conv.live_turn.as_ref().is_some_and(|t| {
+                            t.turn_id == m.turn_id.as_deref().unwrap_or_default()
+                                && matches!(
+                                    t.phase.as_str(),
+                                    "done" | "completed" | "turnCompleted" | "responding"
+                                )
+                        }))
+            })
+            .cloned();
+        // Pending input summaries omit attachments. Keep the submitted row
+        // only while Core still lists its ID and history hasn't superseded it.
+        let mut messages = page.messages;
+        let busy = conv.live_turn.as_ref().is_some_and(|turn| !turn.finished);
+        let mut previous = std::mem::take(&mut conv.messages);
+        let overlap = messages
+            .first()
+            .filter(|_| page.has_older)
+            .and_then(|first| {
+                previous
+                    .iter()
+                    .position(|old| old.render_key() == first.render_key())
+            })
+            .unwrap_or(0);
+        let mut older = previous.drain(..overlap).collect::<Vec<_>>();
+        for row in previous {
+            if row.role == ConversationRole::User
+                && let Some(confirmed) = messages.iter_mut().find(|m| {
+                    m.role == row.role
+                        && m.input_id.is_some()
+                        && m.input_id == row.input_id
+                        && m.id != m.input_id.as_deref().unwrap_or_default()
+                })
+            {
+                if confirmed.attachments.is_empty() {
+                    confirmed.attachments = row.attachments;
+                }
+                if let (Some(new), Some(old)) = (&mut confirmed.quote, &row.quote)
+                    && new.message_id == old.message_id
+                    && new.sender_name.is_empty()
+                {
+                    new.sender_name.clone_from(&old.sender_name)
+                }
+                if confirmed.quote.is_none() {
+                    confirmed.quote = row.quote;
+                }
+                continue;
+            }
+            if let Some(pending) = messages.iter_mut().find(|m| {
+                m.input_id.is_some()
+                    && m.input_id == row.input_id
+                    && m.input_id.as_deref() == Some(m.id.as_str())
+                    && m.input_id
+                        .as_ref()
+                        .is_some_and(|id| page.pending_input_ids.contains(id))
+            }) {
+                if busy && pending.delivery_state == DeliveryReceiptState::Queued {
+                    pending.delivery_state = DeliveryReceiptState::WaitingForTurn;
+                }
+                pending.attachments = row.attachments;
+                pending.quote = row.quote;
+                continue;
+            }
+            if row.role == ConversationRole::User
+                && row.input_id.as_ref().is_some_and(|id| {
+                    (page.pending_input_ids.contains(id)
+                        || matches!(
+                            row.delivery_state,
+                            DeliveryReceiptState::Sending
+                                | DeliveryReceiptState::Queued
+                                | DeliveryReceiptState::WaitingForTurn
+                                | DeliveryReceiptState::Responding
+                                | DeliveryReceiptState::NeedsRecovery
+                                | DeliveryReceiptState::Blocked
+                                | DeliveryReceiptState::Uncertain
+                        ))
+                        && !messages
+                            .iter()
+                            .any(|m| m.input_id.as_ref() == Some(id) || m.id == *id)
+                })
+            {
+                messages.push(row);
+            }
+        }
+        if let Some(live) = &active_live {
+            for row in &mut messages {
+                if row.delivery_state == DeliveryReceiptState::Received
+                    && live.reply_to.contains(&row.id)
+                {
+                    row.delivery_state = DeliveryReceiptState::Responding;
+                }
+            }
+        }
+        // Refreshes return only the newest page. Retain older loaded history
+        // when the windows overlap, never across an identity boundary.
+        let kept_prefix = !older.is_empty();
+        older.append(&mut messages);
+        conv.messages = older;
+        if let Some(live) = conv.live_turn.as_mut()
+            && let Some(final_row) = conv.messages.iter_mut().find(|m| {
+                m.role == ConversationRole::Assistant
+                    && m.turn_id.as_ref() == Some(&live.turn_id)
+                    && !m.id.starts_with("live:")
+            })
+        {
+            live.finished = true;
+            receipts::end_steps(&mut live.active_steps);
+            if final_row.quiet_steps.is_empty() {
+                final_row.quiet_steps.clone_from(&live.active_steps);
+            }
+        }
         if let Some(live_row) = active_live
             && !conv.messages.iter().any(|m| {
                 m.id == live_row.id
@@ -2081,9 +2752,12 @@ pub fn merge_conversation_page(
         {
             conv.messages.push(live_row);
         }
-        conv.has_older = page.has_older;
-        conv.next_before = page.next_before;
+        if !kept_prefix {
+            conv.has_older = page.has_older;
+            conv.next_before = page.next_before;
+        }
     }
+    receipts::reconcile_terminal(conv, None);
     prune_dangling_reply_refs(&mut conv.messages);
     conv.loaded = true;
 }
@@ -2138,6 +2812,122 @@ pub fn apply_local_approval_decision(
     }
 }
 
+fn edit_error(bridge: &RuntimeBridge, reason: crate::rpc::editor::EditError) {
+    use crate::rpc::editor::EditError;
+    bridge.update_snapshot(|s| {
+        let zh = s.locale.starts_with("zh");
+        s.command_error = Some(match reason {
+            EditError::Core(error) => delivery::error(&error, zh),
+            EditError::Rejected(v) => delivery::rejection(&v, zh),
+            EditError::Stale => if zh {
+                "文件版本或编辑会话已失效，请重新打开"
+            } else {
+                "File version or editing session expired. Reopen the file."
+            }
+            .into(),
+        });
+    });
+}
+
+async fn save_access(
+    rpc: &PeerRpcClient,
+    b: &RuntimeBridge,
+    ws: &str,
+    level: WorkspaceAccessLevel,
+    revision: Option<u64>,
+) {
+    // Use the revision observed when the menu opened, even if another window edits the policy.
+    let result = if let Some(rev) = revision {
+        Some(rpc.update_access_policy(ws, level, rev).await)
+    } else {
+        None
+    };
+    let actual = refresh_access(rpc, b, ws).await;
+    b.update_snapshot(|s| {
+        let zh = s.locale.starts_with("zh");
+        s.command_error = match result {
+            Some(Ok(v))
+                if v["ok"] == true
+                    && v["policy"]["accessLevel"] == level.as_api_str()
+                    && actual == Some(level) =>
+            {
+                s.settings_saved = Some(std::time::Instant::now());
+                None
+            }
+            Some(Err(e)) => Some(delivery::error(&e, zh)),
+            Some(Ok(v)) if v["ok"] != true => Some(delivery::rejection(&v, zh)),
+            _ => Some(
+                if zh {
+                    "无法核实最新权限，请检查后重试"
+                } else {
+                    "Could not verify the latest permissions. Check and retry."
+                }
+                .into(),
+            ),
+        };
+    });
+}
+
+async fn refresh_access(
+    rpc: &PeerRpcClient,
+    b: &RuntimeBridge,
+    ws: &str,
+) -> Option<WorkspaceAccessLevel> {
+    let (policy, path) = tokio::join!(rpc.access_revision(ws), rpc.project_folder(ws));
+    let policy = policy.ok();
+    b.update_snapshot(|s| {
+        if let Ok(path) = path
+            && let Some(bot) = s.bots.iter_mut().find(|b| b.workspace_id == ws)
+        {
+            bot.path = path;
+        }
+
+        if let Some((level, rev)) = policy {
+            s.access_policies.insert(ws.into(), level);
+            s.access_revisions.insert(ws.into(), rev);
+        } else {
+            s.access_revisions.remove(ws);
+            s.access_policies.remove(ws);
+        }
+    });
+    policy.map(|v| v.0)
+}
+async fn refresh_checkouts(rpc: &PeerRpcClient, bridge: &RuntimeBridge, ws: &str) {
+    if let Ok(v) = rpc.fenced_checkouts(ws).await
+        && let Some(rows) = v["candidates"].as_array()
+    {
+        bridge.update_snapshot(|s| {
+            if rows.is_empty() {
+                s.fenced_checkouts.remove(ws);
+            } else {
+                s.fenced_checkouts.insert(ws.into(), rows.clone());
+            }
+        });
+    }
+}
+pub(crate) async fn remove_checkout(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    ws: &str,
+    id: &str,
+    action: CheckoutAction,
+    request: String,
+) {
+    let v = rpc
+        .owner_remove_checkout(ws, id, action)
+        .await
+        .unwrap_or_else(|_| serde_json::json!({"ok":false,"code":"offline"}));
+    bridge.update_snapshot(|s| {
+        if action.accepted(&v)
+            && let Some(rows) = s.fenced_checkouts.get_mut(ws)
+        {
+            rows.retain(|row| row["worktreeId"] != id);
+        }
+        s.checkout_reply = Some((request, v));
+    });
+    hydrate_single_projection(rpc, bridge, ws).await;
+}
+
 async fn hydrate_single_projection(
     rpc: &PeerRpcClient,
     bridge: &RuntimeBridge,
@@ -2154,12 +2944,16 @@ async fn hydrate_single_projection(
         locale: snap.locale.clone(),
         limit: 20,
     };
-    if let Ok(proj) = rpc.read_projection_v1(&req).await {
+    if let Ok(proj) = rpc.read_delivery_projection(&req).await {
         let key = workspace_id.to_owned();
         bridge.update_snapshot(|s| {
-            s.projections.insert(key, proj);
+            if s.generation == snap.generation {
+                delivery::accept(s, key, proj);
+            }
         });
     }
+    refresh_checkouts(rpc, bridge, workspace_id).await;
+    delivery::probe(rpc, bridge, workspace_id).await;
 }
 
 fn apply_bootstrap(bridge: &RuntimeBridge, snap: BootstrapSnapshot) {
@@ -2180,6 +2974,9 @@ fn apply_bootstrap(bridge: &RuntimeBridge, snap: BootstrapSnapshot) {
             snap.settings.raw_json.as_ref(),
             None,
         );
+        if let Some(raw) = &snap.settings.raw_json {
+            layout::apply(s, raw);
+        }
         s.settings_state.locale = s.locale.clone();
         s.settings_state.appearance_mode = snap.settings.appearance.mode;
         s.bots = snap.bots;
@@ -2284,6 +3081,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 backdrop: Some(true),
             }),
             runtime_binding: Some(RuntimeBinding {
+                fast_mode: None,
                 kind: "codex".to_owned(),
                 instance_id: Some("codex-default".to_owned()),
                 model: Some("gpt-5.4".to_owned()),
@@ -2348,6 +3146,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 backdrop: Some(true),
             }),
             runtime_binding: Some(RuntimeBinding {
+                fast_mode: None,
                 kind: "claude_code".to_owned(),
                 instance_id: Some("claude-default".to_owned()),
                 model: Some("claude-sonnet-4".to_owned()),
@@ -2393,6 +3192,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 backdrop: Some(true),
             }),
             runtime_binding: Some(RuntimeBinding {
+                fast_mode: None,
                 kind: "acp".to_owned(),
                 instance_id: Some("acp-opencode".to_owned()),
                 model: None,
@@ -2438,6 +3238,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 backdrop: Some(true),
             }),
             runtime_binding: Some(RuntimeBinding {
+                fast_mode: None,
                 kind: "acp".to_owned(),
                 instance_id: Some("acp-gemini".to_owned()),
                 model: None,
@@ -2511,6 +3312,8 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
     snapshot.projections.insert(
         global_ws.clone(),
         ProjectionSnapshot {
+            actions: vec![],
+            attempts: vec![],
             schema_version: 1,
             generation: 1,
             snapshot_seq: 14,
@@ -2591,6 +3394,8 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
     snapshot.projections.insert(
         "ws-peer-agent".to_owned(),
         ProjectionSnapshot {
+            actions: vec![],
+            attempts: vec![],
             schema_version: 1,
             generation: 1,
             snapshot_seq: 9,
@@ -2692,6 +3497,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         loaded: true,
         engines: vec![
             RuntimeEngineOption {
+                diagnostic: None,
                 id: "local:peer".to_owned(),
                 kind: "peer".to_owned(),
                 display_name: "Peer Core".to_owned(),
@@ -2706,6 +3512,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 ],
                 models: vec![
                     RuntimeModelOption {
+                        supports_fast_mode: false,
                         id: "claude-sonnet-4-6".to_owned(),
                         entry_id: None,
                         label: "Claude Sonnet 4.6".to_owned(),
@@ -2721,6 +3528,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                         is_default: true,
                     },
                     RuntimeModelOption {
+                        supports_fast_mode: false,
                         id: "gpt-5.4".to_owned(),
                         entry_id: None,
                         label: "GPT-5.4".to_owned(),
@@ -2737,6 +3545,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 ],
             },
             RuntimeEngineOption {
+                diagnostic: None,
                 id: "local:codex".to_owned(),
                 kind: "codex".to_owned(),
                 display_name: "Codex".to_owned(),
@@ -2751,6 +3560,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 ],
                 models: vec![
                     RuntimeModelOption {
+                        supports_fast_mode: false,
                         id: "gpt-5.4".to_owned(),
                         entry_id: None,
                         label: "GPT-5.4".to_owned(),
@@ -2766,6 +3576,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                         is_default: true,
                     },
                     RuntimeModelOption {
+                        supports_fast_mode: false,
                         id: "gpt-5.3-codex".to_owned(),
                         entry_id: None,
                         label: "GPT-5.3 Codex".to_owned(),
@@ -2778,6 +3589,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 ],
             },
             RuntimeEngineOption {
+                diagnostic: None,
                 id: "local:claude".to_owned(),
                 kind: "claude_code".to_owned(),
                 display_name: "Claude Code".to_owned(),
@@ -2786,6 +3598,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 admitted: true,
                 supported_efforts: vec!["medium".to_owned(), "high".to_owned()],
                 models: vec![RuntimeModelOption {
+                    supports_fast_mode: false,
                     id: "claude-opus-4-6".to_owned(),
                     entry_id: None,
                     label: "Claude Opus 4.6".to_owned(),
@@ -2797,6 +3610,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 }],
             },
             RuntimeEngineOption {
+                diagnostic: None,
                 id: "acp-opencode".to_owned(),
                 kind: "acp".to_owned(),
                 display_name: "OpenCode".to_owned(),
@@ -2805,6 +3619,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 admitted: true,
                 supported_efforts: vec!["auto".to_owned(), "high".to_owned()],
                 models: vec![RuntimeModelOption {
+                    supports_fast_mode: false,
                     id: "opencode-default".to_owned(),
                     entry_id: None,
                     label: "OpenCode Default".to_owned(),
@@ -2884,12 +3699,15 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
     );
 
     let global_conversation = ConversationThreadState {
+        delivery: None,
+        delivery_blocker: None,
         logical_conversation_id: format!("bot:{global_ws}"),
         source_version: Some("v2-0942".to_owned()),
         delta_cursor: None,
         has_older: true,
         next_before: Some("msg-000".to_owned()),
         active_runtime: Some(RuntimeBinding {
+            fast_mode: None,
             kind: "peer".to_owned(),
             instance_id: Some("local:peer".to_owned()),
             model: Some("claude-sonnet-4-6".to_owned()),
@@ -2909,6 +3727,8 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             excerpt: "收到，马上核对双主题色阶与沙箱安全矩阵。".to_owned(),
         }),
         draft_attachments: vec![ComposerAttachmentPayload {
+            text: None,
+            blob_digest: None,
             id: "att-w2-spec".to_owned(),
             name: "sandbox-audit.json".to_owned(),
             mime_type: "application/json".to_owned(),
@@ -2936,6 +3756,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 streaming: false,
                 runtime_kind: None,
                 runtime_manifest_id: None,
+                details: Default::default(),
                 reply_to: Vec::new(),
             },
             ConversationMessage {
@@ -2955,6 +3776,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 streaming: false,
                 runtime_kind: Some("peer".to_owned()),
                 runtime_manifest_id: None,
+                details: Default::default(),
                 reply_to: vec!["msg-user-1".to_owned()],
             },
             ConversationMessage {
@@ -2980,6 +3802,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 streaming: false,
                 runtime_kind: None,
                 runtime_manifest_id: None,
+                details: Default::default(),
                 reply_to: Vec::new(),
             },
             ConversationMessage {
@@ -2995,6 +3818,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 delivery_state: DeliveryReceiptState::Replied,
                 quiet_steps: vec![
                     QuietStepItem {
+                        trace: Default::default(),
                         id: "qs-1".to_owned(),
                         tool_name: "读取工作区基线".to_owned(),
                         args_summary: "project.git.overview (Peer-Agent)".to_owned(),
@@ -3003,6 +3827,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                         duration_ms: Some(42),
                     },
                     QuietStepItem {
+                        trace: Default::default(),
                         id: "qs-2".to_owned(),
                         tool_name: "校验离线沙箱边界".to_owned(),
                         args_summary: "CSP nonce + incognito + 512 KB 预算".to_owned(),
@@ -3011,6 +3836,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                         duration_ms: Some(118),
                     },
                     QuietStepItem {
+                        trace: Default::default(),
                         id: "qs-3".to_owned(),
                         tool_name: "核验虚拟列表增量更新".to_owned(),
                         args_summary: "10,000 条消息滚动窗口".to_owned(),
@@ -3046,6 +3872,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 streaming: false,
                 runtime_kind: Some("peer".to_owned()),
                 runtime_manifest_id: None,
+                details: Default::default(),
                 reply_to: vec!["msg-user-2".to_owned()],
             },
         ],
@@ -3144,6 +3971,7 @@ async fn hydrate_matter_detail(
     workspace_id: &str,
     matter_id: &str,
 ) {
+    refresh_checkouts(rpc, bridge, workspace_id).await;
     let req = MatterGetRequest {
         workspace_id: workspace_id.to_owned(),
         matter_id: matter_id.to_owned(),
@@ -3182,12 +4010,25 @@ async fn hydrate_matter_detail(
         }
         if let Ok(preview) = rpc.matter_close_preview(workspace_id, matter_id).await
             && preview.ok
+            && preview.revision == detail.revision
         {
+            detail.close_preview_verified = true;
             detail.closing_blockers = preview.closing_blockers;
         }
         let key = detail.matter_id.clone();
         bridge.update_snapshot(|s| {
             s.matter_details.insert(key, detail);
+        });
+    } else {
+        bridge.update_snapshot(|s| {
+            s.command_error = Some(
+                if s.locale.starts_with("zh") {
+                    "无法读取任务书，请重新打开。"
+                } else {
+                    "Could not read this matter. Reopen it to retry."
+                }
+                .into(),
+            )
         });
     }
 }
@@ -3261,7 +4102,14 @@ async fn handle_open_workspace_file_rpc(
                 token = result["token"].as_str().map(String::from);
                 if token.is_none() {
                     bridge.update_snapshot(|s| {
-                        s.command_error = Some("预览未获授权 / Preview not authorized".into())
+                        s.command_error = Some(
+                            if s.locale.starts_with("zh") {
+                                "预览未获授权"
+                            } else {
+                                "Preview not authorized"
+                            }
+                            .into(),
+                        )
                     });
                     return;
                 }
@@ -3270,13 +4118,12 @@ async fn handle_open_workspace_file_rpc(
             ExternalGateDecision::Allowed { .. } => {}
         }
     }
-    let Some(read) = rpc
+    let read = match rpc
         .document(workspace_id, requested_path, token.as_deref())
         .await
-    else {
-        bridge
-            .update_snapshot(|s| s.command_error = Some("文件无法读取 / File unavailable".into()));
-        return;
+    {
+        Ok(read) => read,
+        Err(e) => return edit_error(bridge, e),
     };
     let content = read["content"].as_str().unwrap_or_default().to_owned();
     let version = read["observation"]["contentVersion"]
@@ -3285,9 +4132,13 @@ async fn handle_open_workspace_file_rpc(
         .to_owned();
     let is_external = token.is_some() || read["truncated"] == true || version.is_empty();
     let diff_patch = if !is_external && !ws_root.is_empty() {
-        rpc.git_diff(&ws_root, Some(requested_path), Some("working"))
-            .await
-            .unwrap_or_default()
+        let staged = snap
+            .workbench_workspaces
+            .get(workspace_id)
+            .and_then(|w| w.git_changes.as_ref())
+            .is_some_and(|g| g.files.iter().any(|f| f.path == requested_path && f.staged));
+        let raw=rpc.inner().request("git.diff",serde_json::json!({"documentReference":{"workspaceId":workspace_id,"path":requested_path,"kind":"file"},"comparison":if staged{"staged"}else{"working"}})).await.unwrap_or_default();
+        raw["diffText"].as_str().unwrap_or_default().to_owned()
     } else {
         String::new()
     };
@@ -3464,6 +4315,8 @@ pub fn apply_wave3_verification_fixture(snapshot: &mut RuntimeSnapshot) {
     }
 
     let detail = MatterDetailSnapshot {
+        fenced_sessions: vec![],
+        cancel_settling: false,
         workspace_id: global_ws.clone(),
         matter_id: matter_id.clone(),
         number: 593,
@@ -3581,6 +4434,7 @@ pub fn apply_wave3_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 ],
                 steps: vec![
                     QuietStepItem {
+                        trace: Default::default(),
                         id: "st-1".to_owned(),
                         tool_name: "核验 Core RPC 契约".to_owned(),
                         args_summary: "project.matter.* / fs.* / page.* / resource_edit.*"
@@ -3590,6 +4444,7 @@ pub fn apply_wave3_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                         duration_ms: Some(120),
                     },
                     QuietStepItem {
+                        trace: Default::default(),
                         id: "st-2".to_owned(),
                         tool_name: "运行 5,000 行 Diff 性能断言".to_owned(),
                         args_summary: "Headless::work_counts()".to_owned(),
@@ -3674,6 +4529,7 @@ pub fn apply_wave3_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 deadline_at: None,
             },
         ],
+        close_preview_verified: true,
         closing_blockers: Vec::new(),
         evidence_refs: vec![
             "apps/desktop-nsh/src/ui/matter/focus_slot.rs".to_owned(),

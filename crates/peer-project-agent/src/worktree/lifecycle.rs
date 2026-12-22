@@ -702,6 +702,75 @@ impl GoalWorktreeAdapter {
         Ok(())
     }
 
+    pub(crate) fn check_owner_residue(
+        &self,
+        h: &WorktreeHandle,
+        id: &str,
+    ) -> Result<(), ProjectError> {
+        self.check_matter_cleanup_path(h, id)?;
+        // Reject nested repositories, symlinks and registrations which now
+        // name a different branch. A damaged linked-worktree file is allowed.
+        let marker = h.worktree_path.join(".git");
+        if !h.branch.ends_with(&format!("-{}", task_branch_suffix(id)))
+            || (!absent(&marker)? && !fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file()))
+        {
+            return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+        }
+        registered_tree(h, true)?;
+        Ok(())
+    }
+    pub(crate) fn owner_residue_intent(
+        &self,
+        h: &WorktreeHandle,
+        id: &str,
+        identity: Option<&str>,
+    ) -> Result<CleanupIntent, ProjectError> {
+        self.check_owner_residue(h, id)?;
+        if identity.is_none()
+            || peer_store::matter::matter_directory_identity(&h.worktree_path).as_deref()
+                != identity
+        {
+            return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+        }
+        let target = CleanupTarget {
+            plan_id: id.into(),
+            directory_identity: identity.map(str::to_owned),
+            ignored_digest: None,
+        };
+        Ok(CleanupIntent {
+            task_head: recovery::branch_tip(&h.repository_root, &h.branch)?
+                .unwrap_or_else(|| h.baseline_commit.clone()),
+            discard: true,
+            allow_ignored: false,
+            force_target: Some(target.clone()),
+            matter_target: Some(target),
+        })
+    }
+    pub(crate) fn remove_owner_residue(
+        &self,
+        h: &WorktreeHandle,
+        intent: &CleanupIntent,
+    ) -> Result<bool, ProjectError> {
+        let target = intent
+            .force_target
+            .as_ref()
+            .ok_or_else(|| ProjectError::code("UNSAFE_WORKTREE_PATH"))?;
+        if !absent(&h.worktree_path)? {
+            self.check_owner_residue(h, &target.plan_id)?;
+            if target.directory_identity.is_none()
+                || peer_store::matter::matter_directory_identity(&h.worktree_path)
+                    != target.directory_identity
+            {
+                return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+            }
+            fs::remove_dir_all(&h.worktree_path)
+                .map_err(|_| ProjectError::code("worktree_remove_failed"))?;
+        }
+        // Only prune this registration. A repository-wide prune may erase
+        // other disconnected worktrees whose owner never consented.
+        self.cleanup(h, intent)
+    }
+
     pub(crate) fn plan_matter_cleanup(
         &self,
         handle: &WorktreeHandle,

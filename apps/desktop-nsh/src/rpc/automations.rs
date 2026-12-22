@@ -139,7 +139,6 @@ pub fn decode_routines_list(raw: &Value) -> Vec<AutomationRoutineItem> {
                     .to_owned(),
                 workspace_name: r
                     .get("workspaceName")
-                    .or_else(|| r.get("targetId"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("当前工作区")

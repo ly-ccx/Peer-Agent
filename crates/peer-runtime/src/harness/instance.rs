@@ -144,7 +144,7 @@ pub(super) async fn resolve_instance(
 }
 
 /// A Codex launch observed and admitted through the same frozen instance.
-pub struct AdmittedCodexLaunch(pub(super) ResolvedLaunch);
+pub struct AdmittedCodexLaunch(pub(super) ResolvedLaunch, pub(super) bool);
 
 pub async fn admit_codex_instance(
     instance: &FrozenRuntimeInstance,
@@ -152,13 +152,20 @@ pub async fn admit_codex_instance(
 ) -> Result<AdmittedCodexLaunch, RuntimeDenied> {
     let (probe, admission, launch) = observe_instance(instance, Some(binding), true).await;
     admission?;
-    launch.map(AdmittedCodexLaunch).ok_or(RuntimeDenied {
-        code: "runtime_instance_manifest_mismatch",
-        role: HarnessRole::Direct,
-        kind: instance.kind(),
-        version: probe.observed.version,
-        blockers: vec![],
-    })
+    let fast = binding.fast_mode == Some(true)
+        && probe
+            .routing_models
+            .iter()
+            .any(|m| m.supports_fast_mode && Some(&m.id) == binding.model.as_ref());
+    launch
+        .map(|launch| AdmittedCodexLaunch(launch, fast))
+        .ok_or(RuntimeDenied {
+            code: "runtime_instance_manifest_mismatch",
+            role: HarnessRole::Direct,
+            kind: instance.kind(),
+            version: probe.observed.version,
+            blockers: vec![],
+        })
 }
 
 pub async fn admit_claude_instance(
@@ -214,7 +221,7 @@ pub async fn probe_instance(instance: &FrozenRuntimeInstance) -> RuntimeInstance
 pub async fn admit_worker_instance(
     instance: &FrozenRuntimeInstance,
     binding: &RuntimeBinding,
-    permissions: super::RuntimePermissionTranslator,
+    _permissions: super::RuntimePermissionTranslator,
 ) -> Result<(), RuntimeDenied> {
     let denied = |code, capability, reason| RuntimeDenied {
         code,
@@ -236,12 +243,6 @@ pub async fn admit_worker_instance(
     }
     if instance.kind() == RuntimeKind::Peer {
         return RuntimeCatalog::admit(binding, HarnessRole::Worker).await;
-    }
-    if instance.kind() == RuntimeKind::Codex
-        && permissions != super::RuntimePermissionTranslator::ReadOnly
-    {
-        return Err(denied("runtime_worker_permission_unverified", "scoped_worker_writes".into(),
-            "The observed Codex protocol does not prove that all Worker writes cross the approval bridge.".into()));
     }
     if !instance.manifest().capabilities.approval_bridge {
         return Err(denied(

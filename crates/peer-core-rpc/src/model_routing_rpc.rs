@@ -198,10 +198,7 @@ pub(crate) fn model_default_reasoning_effort(provider: &Value) -> Option<String>
 }
 
 pub(crate) fn model_supports_fast_mode(provider: &Value) -> bool {
-    matches!(
-        provider.get("authMethod").and_then(Value::as_str),
-        Some("oauth_chatgpt" | "oauth_grok")
-    )
+    peer_runtime::model_config::supports_fast_channel(provider)
 }
 
 pub(crate) fn is_routable_provider(provider: &Value) -> bool {
@@ -832,7 +829,7 @@ fn build_catalog(providers: &[Value], runtimes: &[Value]) -> Vec<CatalogModel> {
                         .and_then(Value::as_str)
                         .map(str::to_owned),
                     reasoning_effort_levels: model_reasoning_levels(m),
-                    supports_fast_mode: false,
+                    supports_fast_mode: m["supportsFastMode"] == true,
                 });
             }
         }
@@ -1340,7 +1337,7 @@ fn describe_model_routing(
                 obj.insert("family".into(), Value::String(family));
                 obj.insert(
                     "supportsFastMode".into(),
-                    json!(model_supports_fast_mode(model)),
+                    json!(prov.is_some_and(model_supports_fast_mode)),
                 );
             }
             m
@@ -1431,7 +1428,8 @@ fn validate_target(
         None
     };
     if obj.get("fastMode") == Some(&Value::Bool(true))
-        && (!peer || provider.is_some_and(|p| !model_supports_fast_mode(p)))
+        && ((peer && provider.is_some_and(|p| !model_supports_fast_mode(p)))
+            || (!peer && ext_model.is_some_and(|m| m["supportsFastMode"] != true)))
     {
         return Err(RpcError::invalid_params("INVALID_FAST_MODE"));
     }

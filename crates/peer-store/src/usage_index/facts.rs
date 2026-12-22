@@ -15,6 +15,12 @@ pub(super) struct Fact {
     pub conversation_id: Option<String>,
     pub at: String,
     pub runtime_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_channel: Option<String>,
+    #[serde(default)]
+    pub protocol_calls: u64,
+    #[serde(default)]
+    pub unsplit_tokens: u64,
     pub bot_id: Option<String>,
     pub workspace_id: Option<String>,
     pub matter_id: Option<String>,
@@ -312,6 +318,12 @@ pub(super) fn project(
             }
             match v.get("schemaVersion").and_then(Value::as_u64) {
                 Some(2) if peer_protocol::valid_runtime_usage_attribution(v) => (),
+                // Old product-specific ACP kinds are accepted on read only,
+                // with the same full v2 attribution validation.
+                Some(2)
+                    if crate::usage_queries::legacy_acp_receipt(v)
+                        .as_ref()
+                        .is_some_and(peer_protocol::valid_runtime_usage_attribution) => {}
                 Some(1) | None
                     if v.get("schemaVersion").is_none_or(|n| n == 1)
                         && peer_protocol::RUNTIME_USAGE_FIELDS
@@ -321,8 +333,19 @@ pub(super) fn project(
             }
             f.at = at(&v["at"])?;
             f.event_id = Some(id(&v["id"]).ok_or(())?);
-            f.conversation_id = Some(id(&v["conversationId"]).ok_or(())?);
-            f.runtime_kind = id(&v["runtimeKind"]);
+            if !crate::usage_ledger::monthly::unscoped_legacy(v) {
+                f.conversation_id = Some(id(&v["conversationId"]).ok_or(())?);
+            }
+            f.runtime_channel = crate::usage_queries::runtime_channel(v).and_then(valid_id);
+            f.runtime_kind = id(&v["runtimeKind"]).map(|kind| {
+                match crate::usage_queries::canonical_runtime(&kind) {
+                    "antigravity" | "cursor" | "opencode" | "pi" => "acp".into(),
+                    k => k.to_owned(),
+                }
+            });
+            f.unsplit_tokens = crate::usage_queries::unsplit_tokens(v);
+            f.protocol_calls =
+                u64::from(v["runtimeKind"] == "acp" && v["requestCountBasis"] == "acp_prompt");
             f.bot_id = id(&v["botId"]);
             f.workspace_id = id(&v["workspaceId"]);
             f.matter_id = id(&v["matterId"]);

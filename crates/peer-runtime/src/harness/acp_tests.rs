@@ -51,6 +51,7 @@ fn conversation(home: &Path) -> String {
 
 fn identity(attempt: &str) -> RuntimeFrozenIdentity {
     RuntimeFrozenIdentity {
+        fast_mode: None,
         run_runtime_kind: RuntimeKind::Acp,
         runtime_instance_id: "opencode-default".into(),
         manifest_id: None,
@@ -128,6 +129,20 @@ async fn duplex_approval_and_isolated_denial() {
         assert!(
             matches!(driver.next().await.unwrap(), AcpEvent::Completed { reason } if reason == "end_turn")
         );
+        if wire == 2 {
+            let u = driver.observed_usage().unwrap();
+            assert_eq!(
+                (
+                    u.input_tokens,
+                    u.output_tokens,
+                    u.cache_read_tokens,
+                    u.cache_write_tokens
+                ),
+                (20, 5, 13, 2)
+            );
+            assert_eq!(driver.usage_fields()["thoughtTokens"], 3);
+            assert!(driver.usage_fields()["providerRequestCount"].is_null());
+        }
         assert_eq!(root.join("fixture-effect.txt").exists(), allowed);
         assert_eq!(
             transcript().receipt(&identity("first")).unwrap().unwrap()["status"],
@@ -159,7 +174,9 @@ async fn stop_and_timeout_contain_tree_and_cold_load_ignores_replay() {
             .await
             .unwrap();
         if mode == "disconnect" {
-            assert_eq!(driver.next().await.unwrap_err(), "runtime_disconnected");
+            // This fixture calls os._exit(0). The guardian confirms a real
+            // process exit even when descendants retain the stdout pipe.
+            assert_eq!(driver.next().await.unwrap_err(), "runtime_process_exited");
         } else {
             assert!(
                 matches!(driver.next().await.unwrap(), AcpEvent::Text(text) if text == "Working")
@@ -760,4 +777,35 @@ async fn opaque_model_ids_are_sent_unchanged_only_on_switch() {
         format!("{variant}\ndefault[]\n")
     );
     driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn fast_mode_negotiates_live_speed_only_when_declared() {
+    for (name, capable) in [("acp-speed", true), ("acp-effort", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut driver = connect_protocol(&root, name).await;
+        let catalog = opened(driver.probe_catalog(None).await);
+        assert!(!catalog.routing_models.is_empty());
+        assert!(
+            catalog
+                .routing_models
+                .iter()
+                .all(|m| m.supports_fast_mode == capable)
+        );
+        driver.fast_mode = true;
+        driver.open(None, None, None).await.unwrap();
+        let session = driver.session_id().unwrap().to_owned();
+        driver.fast_mode = false;
+        driver.open(Some(&session), None, None).await.unwrap();
+        driver.stop().await.unwrap();
+        assert_eq!(
+            config_log(&root),
+            if capable {
+                "latency=fast\nlatency=standard\n"
+            } else {
+                ""
+            }
+        );
+    }
 }

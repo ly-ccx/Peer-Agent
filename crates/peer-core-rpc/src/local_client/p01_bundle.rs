@@ -506,6 +506,32 @@ pub fn verify_loaded_process_cdhash(pid: u32, expected_cdhash: &str) -> Result<(
     Ok(())
 }
 
+/// An older build may *only* receive shutdown. Validate the loaded image
+/// against the Developer ID Application certificate, never its replaced path.
+#[cfg(target_os = "macos")]
+pub(super) fn verify_retiring_image(
+    pid: u32,
+    team: &str,
+    new_hash: &str,
+) -> Result<(), LocalCoreError> {
+    if pid == 0
+        || pid == std::process::id()
+        || !is_valid_team_ou(team)
+        || !is_valid_cdhash(new_hash)
+    {
+        return Err(binding_invalid("BundleIdentityMismatch"));
+    }
+    let requirement = format!(
+        r#"=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{team}" and identifier "{NATIVE_BINARY_IDENTIFIER}" and !(cdhash H"{new_hash}")"#
+    );
+    mac::run_tool(
+        "/usr/bin/codesign",
+        &["-v", "-R", &requirement, &pid.to_string()],
+    )
+    .map_err(|_| binding_invalid("BundleIdentityMismatch"))?;
+    Ok(())
+}
+
 fn binding_invalid(message: impl Into<String>) -> LocalCoreError {
     LocalCoreError::BundleBindingInvalid {
         message: message.into(),

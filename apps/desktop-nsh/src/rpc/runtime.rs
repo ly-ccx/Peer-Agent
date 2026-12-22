@@ -94,6 +94,8 @@ pub fn normalize_and_dedup_efforts(raw_efforts: &[String]) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeModelOption {
+    #[serde(default)]
+    pub supports_fast_mode: bool,
     /// Canonical wire identifier sent in `RuntimeBinding.model`
     /// (for Peer Core: `<providerId>::<modelId>`, which `resolve_harness_model` /
     /// `resolve_catalog` resolves unambiguously even when two channels share a model slug).
@@ -135,6 +137,8 @@ impl RuntimeModelOption {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeEngineOption {
+    #[serde(default)]
+    pub diagnostic: Option<String>,
     pub id: String,
     pub kind: String,
     pub display_name: String,
@@ -259,6 +263,7 @@ impl RuntimeCatalogState {
 pub enum WorkspaceAccessLevel {
     FullAccess,
     #[default]
+    AskBeforeLocal,
     SessionOnly,
     ReadOnly,
 }
@@ -266,17 +271,19 @@ pub enum WorkspaceAccessLevel {
 impl WorkspaceAccessLevel {
     pub fn from_api_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "full_access" | "full" | "allow_all" => Self::FullAccess,
-            "read_only" | "readonly" | "deny_write" => Self::ReadOnly,
-            _ => Self::SessionOnly,
+            "full_local" | "full_access" | "full" | "allow_all" => Self::FullAccess,
+            "restricted_local" | "read_only" | "readonly" | "deny_write" => Self::ReadOnly,
+            "session_only" | "session_local" => Self::SessionOnly,
+            _ => Self::AskBeforeLocal,
         }
     }
 
     pub const fn as_api_str(self) -> &'static str {
         match self {
-            Self::FullAccess => "full_access",
-            Self::SessionOnly => "session_only",
-            Self::ReadOnly => "read_only",
+            Self::FullAccess => "full_local",
+            Self::AskBeforeLocal => "ask_before_local",
+            Self::SessionOnly => "session_local",
+            Self::ReadOnly => "restricted_local",
         }
     }
 }
@@ -387,6 +394,26 @@ pub struct InputPredictionCandidate {
     pub kind: String,
     pub text: String,
     pub draft_version: i64,
+}
+pub(crate) fn probe_current(instances: Option<&Value>, probes: &Value) -> bool {
+    probes
+        .get("revision")
+        .and_then(Value::as_u64)
+        .is_none_or(|r| Some(r) == instances.and_then(|v| v["revision"].as_u64()))
+}
+
+pub(super) fn probe_matches(p: &Value, id: &str, kind: &str, manifest: Option<&str>) -> bool {
+    let k = p["kind"].as_str().or_else(|| p["runtimeKind"].as_str());
+    let product = p["manifestId"]
+        .as_str()
+        .or_else(|| p["acpProductId"].as_str());
+    if k.is_some_and(|k| k != kind) || product.zip(manifest).is_some_and(|(a, b)| a != b) {
+        return false;
+    }
+    if let Some(i) = p["instanceId"].as_str() {
+        return i == id;
+    }
+    product.map_or(k == Some(kind) && kind != "acp", |m| Some(m) == manifest)
 }
 
 /// RuntimeInstanceConfig carries a manifest reference. Match FrozenRuntimeInstance::kind.
@@ -525,6 +552,7 @@ pub fn decode_runtime_catalog_with_llm(
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             engines.push(RuntimeEngineOption {
+                diagnostic: None,
                 id,
                 kind: kind.to_owned(),
                 display_name,
@@ -562,6 +590,7 @@ pub fn decode_runtime_catalog_with_llm(
                 continue;
             }
             engines.push(RuntimeEngineOption {
+                diagnostic: None,
                 id,
                 kind: kind.to_owned(),
                 display_name: crate::ui::icons::runtime_brand_label(kind),
@@ -739,6 +768,7 @@ pub fn decode_runtime_catalog_with_llm(
                     .and_then(Value::as_bool)
                     .unwrap_or_else(|| provider_meta.is_some_and(|m| m.2));
                 peer_models_from_catalog.push(RuntimeModelOption {
+                    supports_fast_mode: item["supportsFastMode"] == true,
                     id: canonical_wire_id,
                     entry_id: Some(entry_id.to_owned()),
                     label: base_label,
@@ -811,6 +841,7 @@ pub fn decode_runtime_catalog_with_llm(
                 None => entry_id.to_owned(),
             };
             peer_models_from_catalog.push(RuntimeModelOption {
+                supports_fast_mode: item["supportsFastMode"] == true,
                 id: canonical_wire_id,
                 entry_id: Some(entry_id.to_owned()),
                 label,
@@ -846,6 +877,9 @@ pub fn decode_runtime_catalog_with_llm(
     // (`runtime.instances.probe({ all: true })` returning `{ probes: [...] }`).
     let mut flat_probes: Vec<&Value> = Vec::new();
     for p in probes {
+        if !probe_current(instances_val, p) {
+            continue;
+        }
         if let Some(arr) = p.get("probes").and_then(Value::as_array) {
             flat_probes.extend(arr.iter());
         } else if let Some(arr) = p.as_array() {
@@ -863,10 +897,6 @@ pub fn decode_runtime_catalog_with_llm(
             .and_then(Value::as_str)
             .unwrap_or("");
         let instance_id = probe.get("instanceId").and_then(Value::as_str);
-        let admitted = probe
-            .get("admitted")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let caps = probe.get("capabilities");
         let raw_probe_efforts: Vec<String> = caps
             .and_then(|c| c.get("efforts"))
@@ -926,6 +956,7 @@ pub fn decode_runtime_catalog_with_llm(
                             normalize_and_dedup_efforts(&raw_effs)
                         };
                         Some(RuntimeModelOption {
+                            supports_fast_mode: m["supportsFastMode"] == true,
                             model_slug: m
                                 .get("modelId")
                                 .and_then(Value::as_str)
@@ -969,6 +1000,7 @@ pub fn decode_runtime_catalog_with_llm(
                                     provider_meta_by_id.get(s)
                                 {
                                     return Some(RuntimeModelOption {
+                                        supports_fast_mode: false,
                                         id: s.to_owned(),
                                         entry_id: Some(s.to_owned()),
                                         label: mlabel.clone(),
@@ -986,6 +1018,7 @@ pub fn decode_runtime_catalog_with_llm(
                                     return None;
                                 }
                                 Some(RuntimeModelOption {
+                                    supports_fast_mode: false,
                                     id: s.to_owned(),
                                     entry_id: None,
                                     label: s.to_owned(),
@@ -1021,6 +1054,9 @@ pub fn decode_runtime_catalog_with_llm(
                                     .map(|v| normalize_and_dedup_efforts(&v))
                                     .unwrap_or_else(|| probe_efforts.clone());
                                 Some(RuntimeModelOption {
+                                    supports_fast_mode: obj
+                                        .get("supportsFastMode")
+                                        .is_some_and(|v| *v == true),
                                     model_slug: obj
                                         .get("modelId")
                                         .and_then(Value::as_str)
@@ -1053,18 +1089,35 @@ pub fn decode_runtime_catalog_with_llm(
                 .unwrap_or_default()
         };
 
-        if let Some(target) = engines.iter_mut().find(|e| {
-            instance_id.is_some_and(|iid| e.instance_id.as_deref() == Some(iid) || e.id == iid)
-                || (instance_id.is_none() && !kind.is_empty() && e.kind.eq_ignore_ascii_case(kind))
-        }) {
-            target.admitted = admitted || !probe_models.is_empty();
+        let mut matches = engines
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| probe_matches(probe, &e.id, &e.kind, e.acp_product_id.as_deref()));
+        let target = matches.next().map(|(i, _)| i);
+        if matches.next().is_some() {
+            continue;
+        }
+        if let Some(i) = target {
+            let target = &mut engines[i];
+            target.diagnostic = probe["diagnostic"].as_str().map(str::to_owned);
+            target.admitted = probe["admitted"]
+                .as_bool()
+                .unwrap_or(!probe_models.is_empty());
             if !probe_models.is_empty() {
                 target.models = probe_models;
             }
-            if !probe_efforts.is_empty() {
-                target.supported_efforts = probe_efforts;
-            }
-        } else if !kind.is_empty() {
+            target.supported_efforts = if probe_efforts.is_empty() {
+                normalize_and_dedup_efforts(
+                    &target
+                        .models
+                        .iter()
+                        .flat_map(|m| m.supported_efforts.iter().cloned())
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                probe_efforts
+            };
+        } else if !kind.is_empty() && instances_val.is_none() {
             let acp_product_id = probe
                 .get("acpProductId")
                 .or_else(|| probe.get("manifestId"))
@@ -1074,6 +1127,7 @@ pub fn decode_runtime_catalog_with_llm(
                 .filter(|s| !s.is_empty() && !s.contains(':'))
                 .map(str::to_owned);
             engines.push(RuntimeEngineOption {
+                diagnostic: None,
                 id: instance_id.unwrap_or(kind).to_owned(),
                 kind: kind.to_owned(),
                 display_name: crate::ui::icons::runtime_brand_label(
@@ -1081,7 +1135,9 @@ pub fn decode_runtime_catalog_with_llm(
                 ),
                 instance_id: clean_inst,
                 acp_product_id,
-                admitted: admitted || !probe_models.is_empty(),
+                admitted: probe["admitted"]
+                    .as_bool()
+                    .unwrap_or(!probe_models.is_empty()),
                 models: probe_models,
                 supported_efforts: probe_efforts,
             });
@@ -1108,6 +1164,7 @@ pub fn decode_runtime_catalog_with_llm(
             engines.insert(
                 0,
                 RuntimeEngineOption {
+                    diagnostic: None,
                     id: "peer".to_owned(),
                     kind: "peer".to_owned(),
                     display_name: "Peer Core".to_owned(),

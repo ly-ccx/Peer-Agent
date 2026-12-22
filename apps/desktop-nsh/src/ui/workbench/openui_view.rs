@@ -45,9 +45,9 @@ pub fn openui_results_view(
         let rid = item.result_id.clone();
         let ver_tag = short_version_tag(&item.content_version);
         let tone = if item.cleaned {
-            StatusTone::Good
+            StatusTone::Success
         } else {
-            StatusTone::Active
+            StatusTone::Running
         };
 
         let mut card = raised_section_card(theme)

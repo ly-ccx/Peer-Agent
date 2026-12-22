@@ -38,6 +38,7 @@ pub fn sidebar_top_utilbar(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     search_open: Signal<bool>,
+    can_navigate: bool,
     actions: SidebarTopActions,
 ) -> View {
     let on_toggle_sidebar = actions.on_toggle_sidebar;
@@ -73,20 +74,27 @@ pub fn sidebar_top_utilbar(
                     move || search_open.get(),
                     on_toggle_search,
                 ))
-                .child(chrome_icon_button(
-                    theme,
-                    PeerIconName::ChevronLeft,
-                    strings.nav_back,
-                    || false,
-                    on_nav_back,
-                ))
-                .child(chrome_icon_button(
-                    theme,
-                    PeerIconName::ChevronRight,
-                    strings.nav_forward,
-                    || false,
-                    on_nav_forward,
-                )),
+                .child(if can_navigate {
+                    view()
+                        .flex_row()
+                        .gap(px(2.))
+                        .child(chrome_icon_button(
+                            theme,
+                            PeerIconName::ChevronLeft,
+                            strings.nav_back,
+                            || false,
+                            on_nav_back,
+                        ))
+                        .child(chrome_icon_button(
+                            theme,
+                            PeerIconName::ChevronRight,
+                            strings.nav_forward,
+                            || false,
+                            on_nav_forward,
+                        ))
+                } else {
+                    view()
+                }),
         )
         .child(chrome_icon_button(
             theme,
@@ -100,10 +108,10 @@ pub fn sidebar_top_utilbar(
 /// Builds a crisp Frost v2 vector SVG circular progress ring (zero timers, zero bare hex).
 pub fn updater_progress_ring_svg(percent: f32, theme: FrostTheme, phase: UpdaterPhase) -> String {
     let tone = match phase {
-        UpdaterPhase::ReadyToRestart => StatusTone::Good,
-        UpdaterPhase::Stalled => StatusTone::Warn,
-        UpdaterPhase::Error => StatusTone::Danger,
-        _ => StatusTone::Neutral,
+        UpdaterPhase::ReadyToRestart => StatusTone::Success,
+        UpdaterPhase::Stalled => StatusTone::Warning,
+        UpdaterPhase::Error => StatusTone::Error,
+        _ => StatusTone::Idle,
     };
     let (track, stroke) = theme.updater_ring_svg_colors(tone);
     let clamped = percent.clamp(0.0, 100.0);

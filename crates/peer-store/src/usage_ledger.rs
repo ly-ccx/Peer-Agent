@@ -167,6 +167,30 @@ fn row(id: &str, usage: &RuntimeTurnUsage, attribution: &Value) -> Result<Value>
     {
         row["groupId"] = text(&json!(group));
     }
+    if attribution["runtimeKind"] == "acp" && attribution["source"] == "runtime_protocol" {
+        if let Some(channel) = attribution["runtimeChannel"].as_str().filter(|id| {
+            !id.is_empty()
+                && id.len() <= 96
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        }) {
+            row["runtimeChannel"] = json!(channel);
+        }
+        // Keep the four additive fields and their existing replay invariant.
+        // A total without buckets must not be priced as input or output.
+        if integer(&total(&row)?)? == 0 {
+            if usage.amounts.total_tokens > 0 && usage.amounts.total_tokens <= SAFE {
+                row["reportedTotalTokens"] = json!(usage.amounts.total_tokens);
+                row["tokenCoverage"] = json!("total_only");
+            } else {
+                row["tokenCoverage"] = json!("unknown");
+            }
+        }
+        if attribution["requestCountBasis"] == "acp_prompt" && usage.provider_request_count == 1 {
+            row["requestCountBasis"] = json!("acp_prompt");
+        }
+    }
     for key in ["role", "workspaceId"] {
         let v = text(&attribution[key]);
         if !v.is_null() {

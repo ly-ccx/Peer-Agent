@@ -66,6 +66,7 @@ pub struct WorkbenchCallbacks {
     pub on_cancel_external_preview: Rc<dyn Fn()>,
     pub on_open_file_diff: Rc<dyn Fn(String)>,
     pub on_pre_merge_check: Rc<dyn Fn()>,
+    pub on_load_dir: Rc<dyn Fn(String)>,
     pub on_select_page: Rc<dyn Fn(String)>,
     pub on_start_edit_draft: Rc<dyn Fn()>,
     pub on_edit_change: Rc<dyn Fn(String)>,
@@ -103,6 +104,7 @@ pub fn workbench_surface_view(
     let diff_selected_range = signal(Option::<(usize, usize)>::None);
     let active_selection = signal(initial_feedback_selection);
     let terminal_mounted = signal(false);
+    let canvas = signal(workspace.expanded_canvas.clone());
 
     // Ensure closing the Terminal tab immediately unmounts & releases the terminal instance.
     effect(move || {
@@ -116,7 +118,14 @@ pub fn workbench_surface_view(
         airspace.set_open(OVERLAY_EXTERNAL_GATE, has_gate);
     });
 
-    let tab_bar = workbench_tab_strip(theme, strings, active_tab, |_| {});
+    let wide = super::work_panel::width();
+    let tab_bar = dynamic(move || {
+        if show_split_files_rail || wide.get() {
+            workbench_tab_strip(theme, strings, active_tab, |_| {})
+        } else {
+            tab_strip::compact(theme, strings, active_tab)
+        }
+    });
 
     let ws_cloned = workspace.clone();
     let cbs = callbacks.clone();
@@ -146,10 +155,12 @@ pub fn workbench_surface_view(
                 filter_query,
                 collapsed_dirs,
                 selected_file,
+                cbs.on_load_dir.clone(),
                 {
                     let open = Rc::clone(&cbs.on_open_file);
                     Rc::new(move |path| {
                         open(path);
+                        doc_mode.set(DocumentViewMode::Source);
                         active_tab.set(WorkbenchTabId::Documents);
                     })
                 },
@@ -178,14 +189,15 @@ pub fn workbench_surface_view(
                             on_select_feedback: Rc::clone(&set_sel),
                             on_open_in_window: Rc::clone(&cbs.on_open_in_window),
                             on_open_link: Rc::clone(&cbs.on_open_link),
-                            on_expand_canvas: Rc::new(move || {
+                            on_expand_canvas: Some(Rc::new(move |artifact| {
+                                canvas.set(Some(artifact));
                                 active_tab.set(WorkbenchTabId::Pages);
-                            }),
+                            })),
                             on_open_target: cbs.on_open_target.clone(),
                         },
                     );
 
-                    if show_split_files_rail {
+                    if show_split_files_rail || wide.get() {
                         let p = theme.get().palette();
                         return view()
                             .flex_1()
@@ -210,6 +222,7 @@ pub fn workbench_surface_view(
                                         filter_query,
                                         collapsed_dirs,
                                         selected_file,
+                                        cbs.on_load_dir.clone(),
                                         Rc::clone(&cbs.on_open_file),
                                         Rc::clone(&set_sel),
                                     )),
@@ -218,16 +231,18 @@ pub fn workbench_surface_view(
                     }
                     doc_view
                 } else {
-                    let pal = theme.get().palette();
-                    view()
-                        .p(px(14.0))
-                        .rounded(px(RADIUS_ROW))
-                        .bg(pal.paper_sunken)
-                        .child(
-                            text(strings.no_history)
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(pal.graphite_soft),
-                        )
+                    workbench_files_view(
+                        theme,
+                        strings,
+                        ws_cloned.workspace_root.clone(),
+                        ws_cloned.dir_entries.clone(),
+                        filter_query,
+                        collapsed_dirs,
+                        selected_file,
+                        cbs.on_load_dir.clone(),
+                        cbs.on_open_file.clone(),
+                        set_sel,
+                    )
                 }
             }
             WorkbenchTabId::Changes => workbench_changes_view(
@@ -249,7 +264,7 @@ pub fn workbench_surface_view(
                 strings,
                 &ws_cloned.pages,
                 ws_cloned.active_page.as_ref(),
-                ws_cloned.expanded_canvas.as_ref(),
+                canvas.get().as_ref(),
                 airspace,
                 Rc::clone(&cbs.on_select_page),
                 set_sel,
@@ -279,6 +294,7 @@ pub fn workbench_surface_view(
         .w_full()
         .flex_col()
         .gap(px(8.0))
+        .p(px(10.0))
         .child(tab_bar)
         .child(main_pane)
         .child(selection_feedback_capsule(
@@ -341,7 +357,7 @@ fn workbench_plan_view(
                 .child(if item.done {
                     peer_icon(PeerIconName::Check, 13.0, p.state_success)
                 } else {
-                    status_dot(StatusTone::Active, 6.5, None, p)
+                    status_dot(StatusTone::Running, 6.5, None, p)
                 })
                 .child(
                     view()

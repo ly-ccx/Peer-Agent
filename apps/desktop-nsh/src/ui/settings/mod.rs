@@ -1,13 +1,14 @@
 //! Full-width 11-section Settings Center (`224pt` left nav + 100% full-width floating
 //! Frost v2 paper card, zero centered black gutters, zero horizontal divider lines,
-//! 3 compatibility aliases `git`/`model`/`models`, and Guarded Navigation for unsaved edits).
+//! 3 compatibility aliases `git`/`model`/`models`, and automatic preference persistence).
 
 #![forbid(unsafe_code)]
 
 use std::rc::Rc;
+mod session;
 
 use nsh_core::{
-    element::{View, overlay, scroll},
+    element::{View, scroll},
     geometry::px,
     prelude::*,
 };
@@ -19,11 +20,10 @@ use crate::{
     },
     state::RuntimeSnapshot,
     ui::{
-        airspace::{OVERLAY_GUARDED_NAV_MODAL, OverlayAirspaceCoordinator},
-        controls::{floating_card, popover_card, primary_button, secondary_button},
+        airspace::OverlayAirspaceCoordinator,
+        controls::secondary_button,
         fda_guide::FdaGuideAction,
         i18n::Locale,
-        icons::{PeerIconName, peer_icon},
         settings::{
             nav::settings_nav_sidebar,
             personal::{
@@ -39,8 +39,8 @@ use crate::{
             usage::usage_settings_view,
         },
         theme::{
-            FONT_SIZE_BODY, FONT_SIZE_TITLE, FrostTheme, SETTINGS_CONTENT_PAD_BOTTOM,
-            SETTINGS_CONTENT_PAD_TOP, SETTINGS_CONTENT_PAD_X, SHELL_PADDING,
+            FrostTheme, SETTINGS_CONTENT_PAD_BOTTOM, SETTINGS_CONTENT_PAD_TOP,
+            SETTINGS_CONTENT_PAD_X,
         },
     },
 };
@@ -54,13 +54,14 @@ pub mod runtimes;
 pub mod security;
 pub mod updates;
 pub mod usage;
+pub(crate) mod usage_filters;
 
 pub use nav::{SettingsNavGroup, filter_settings_groups, resolve_settings_section};
 pub use providers::{BillingCalibrationRenderState, resolve_billing_calibration_state};
 
-/// Pending navigation target intercepted by Guarded Navigation when `dirty == true`.
+/// Navigation flushes pending preference text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuardedNavTarget {
+pub enum NavigationTarget {
     SwitchSection(SettingsSection),
     CloseSettings,
 }
@@ -70,12 +71,12 @@ pub enum GuardedNavTarget {
 pub struct SettingsCenterCallbacks {
     pub on_close: Rc<dyn Fn()>,
     pub on_open_archive: Rc<dyn Fn()>,
-    pub on_set_theme: Rc<dyn Fn(FrostTheme)>,
+    pub on_set_theme: Rc<dyn Fn(crate::rpc::SettingsAppearanceMode)>,
     pub on_set_locale: Rc<dyn Fn(String)>,
     pub on_save_settings: Rc<dyn Fn(FullSettingsState)>,
     pub on_set_default_runtime: Rc<dyn Fn(String)>,
     pub on_probe_runtime: Rc<dyn Fn(String)>,
-    pub on_install_runtime: Rc<dyn Fn(String)>,
+    pub on_install_runtime: Rc<dyn Fn(String, Option<String>, u64)>,
     pub on_release_runtime_pool: Rc<dyn Fn()>,
     pub on_save_provider: Rc<dyn Fn(LlmProviderRecord)>,
     pub on_remove_provider: Rc<dyn Fn(String)>,
@@ -119,29 +120,55 @@ pub fn settings_center_view(
     webview_available_override: Option<bool>,
     callbacks: SettingsCenterCallbacks,
 ) -> View {
+    let fields = use_context::<super::runtime_fields::RuntimeFields>()
+        .unwrap_or_else(|| snapshot.with_untracked(super::runtime_fields::RuntimeFields::new));
     let initial_settings = snapshot.with_untracked(|s| s.settings_state.clone());
     let draft = signal(initial_settings);
     let dirty = signal(false);
     // Do not replace the active thumb on background snapshots or older save replies.
     let slider_pending = signal(false);
-    // Keep live Core hydration out of a dirty preview. Discard restores the latest snapshot.
+    let editing = signal(false);
+    let outstanding = signal(None::<FullSettingsState>);
+    let commit = callbacks.on_save_settings.clone();
+    let save: Rc<dyn Fn(FullSettingsState)> = Rc::new(move |next| {
+        editing.set(false);
+        outstanding.set(Some(next.clone()));
+        commit(next);
+    });
+    // Text editing stays mounted. Only the most recent draft may flush.
+    let flush = save.clone();
+    let sequence = signal(0u64);
     effect(move || {
-        if !dirty.get() {
-            let saved = snapshot.with(|s| s.settings_state.clone());
-            if slider_pending.get_untracked() {
-                let matches = draft.with_untracked(|d| {
-                    (d.glass_opacity, d.body_font_size, d.code_font_size)
-                        == (
-                            saved.glass_opacity,
-                            saved.body_font_size,
-                            saved.code_font_size,
-                        )
-                });
-                if !matches && snapshot.with_untracked(|s| s.command_error.is_none()) {
-                    return;
-                }
-                slider_pending.set(false);
+        if !editing.get() {
+            return;
+        }
+        let next = draft.get();
+        let id = sequence.get_untracked() + 1;
+        sequence.set(id);
+        let cb = flush.clone();
+        let task = set_timeout(std::time::Duration::from_millis(450), move || {
+            if sequence.try_get() == Some(id) && editing.try_get() == Some(true) {
+                cb(next);
             }
+        });
+        cleanup(move || task.cancel());
+    });
+    effect(move || {
+        let saved = snapshot.with(|s| s.settings_state.clone());
+        if editing.get() {
+            return;
+        }
+        if let Some(mut next) = outstanding.get() {
+            next.global_rules_revision = saved.global_rules_revision.clone();
+            next.memory_markdown_dir = saved.memory_markdown_dir.clone();
+            next.update_channel = saved.update_channel;
+            if saved != next {
+                return;
+            }
+            outstanding.set(None);
+            slider_pending.set(false);
+        }
+        if !slider_pending.get_untracked() {
             glass_opacity.set(saved.glass_opacity);
             if draft.get_untracked() != saved {
                 draft.set(saved);
@@ -149,28 +176,19 @@ pub fn settings_center_view(
         }
     });
     let nav_search = signal(String::new());
-    let pending_nav = signal(Option::<GuardedNavTarget>::None);
-
-    // Sync Guarded Navigation modal state with Airspace coordinator
-    effect(move || {
-        airspace.set_open(OVERLAY_GUARDED_NAV_MODAL, pending_nav.get().is_some());
-    });
-
-    let close_cb = Rc::clone(&callbacks.on_close);
-    let request_nav = Rc::new(move |target: GuardedNavTarget| {
-        if dirty.get_untracked() {
-            pending_nav.set(Some(target));
-        } else {
-            match target {
-                GuardedNavTarget::SwitchSection(sec) => {
-                    locate_git.set(false);
-                    active_section.set(sec);
-                }
-                GuardedNavTarget::CloseSettings => {
-                    recording_shortcut.set(false);
-                    close_cb();
-                }
+    let close_cb = callbacks.on_close.clone();
+    let flush_nav = save.clone();
+    let request_nav = Rc::new(move |target: NavigationTarget| {
+        if editing.get_untracked() {
+            flush_nav(draft.get_untracked());
+        }
+        recording_shortcut.set(false);
+        match target {
+            NavigationTarget::SwitchSection(sec) => {
+                locate_git.set(false);
+                active_section.set(sec);
             }
+            NavigationTarget::CloseSettings => close_cb(),
         }
     });
 
@@ -178,144 +196,75 @@ pub fn settings_center_view(
         let req = Rc::clone(&request_nav);
         Rc::new(move |sec: SettingsSection| {
             if sec != active_section.get_untracked() {
-                req(GuardedNavTarget::SwitchSection(sec));
+                req(NavigationTarget::SwitchSection(sec));
             }
         })
     };
     let nav_back_cb = {
         let req = Rc::clone(&request_nav);
-        Rc::new(move || req(GuardedNavTarget::CloseSettings))
+        Rc::new(move || req(NavigationTarget::CloseSettings))
     };
 
+    provide_context(session::EngineDraft::new());
+    provide_context(session::ChannelDraft::new());
+    provide_context(session::OtherDraft {
+        relay: signal(snapshot.with_untracked(|s| s.remote_access.relay_url.clone())),
+        recording: signal(false),
+    });
+    let providers = computed(move || {
+        fields
+            .live
+            .with(|s| (s.providers.clone(), s.oauth_session.clone()))
+    });
+    let model_count = computed(move || {
+        fields
+            .live
+            .with(|s| s.providers.iter().map(|p| p.model_count).sum::<usize>())
+    });
+    let security = computed(move || {
+        fields
+            .live
+            .with(|s| (s.security_state.clone(), s.os_permissions.clone()))
+    });
+    let remote = computed(move || fields.live.with(|s| s.remote_access.clone()));
+    let updates = computed(move || {
+        fields.live.with(|s| {
+            (
+                s.update_center.clone(),
+                s.updater_state.clone(),
+                s.os_permissions.clone(),
+                s.server_version.clone(),
+            )
+        })
+    });
     let cbs_content = callbacks.clone();
-    let cbs_guard = callbacks;
+    let retry = save.clone();
 
     let locale_init = Locale::from_code(&snapshot.with_untracked(|s| s.locale.clone()));
     let zh_init = locale_init.is_zh();
 
-    let guarded_overlay = when(
-        move || pending_nav.get().is_some(),
-        move || {
-            let Some(target) = pending_nav.get() else {
-                return view().into_element();
-            };
-            let pal = theme.get().palette();
-            let zh_cur = Locale::from_code(&snapshot.with_untracked(|s| s.locale.clone())).is_zh();
-            let close_discard = Rc::clone(&cbs_guard.on_close);
-            let close_save = Rc::clone(&cbs_guard.on_close);
-            let save_and_go = Rc::clone(&cbs_guard.on_save_settings);
-
-            overlay()
-                .w_full()
-                .h_full()
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .bg(pal.modal_scrim)
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            popover_card(theme)
-                                .w(px(420.0))
-                                .p(px(20.0))
-                                .flex_col()
-                                .gap(px(14.0))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(peer_icon(
-                                            PeerIconName::Warning,
-                                            16.0,
-                                            pal.state_warn,
-                                        ))
-                                        .child(
-                                            text(if zh_cur {
-                                                "有尚未保存的修改"
-                                            } else {
-                                                "Unsaved changes"
-                                            })
-                                            .text_size(px(FONT_SIZE_TITLE))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.graphite_base),
-                                        ),
-                                )
-                                .child(
-                                    text(if zh_cur {
-                                        "当前设置页包含未保存编辑。离开前请选择保存修改、放弃修改或留在此页继续编辑。"
-                                    } else {
-                                        "You have unsaved edits on this page. Save, discard, or stay here before leaving."
-                                    })
-                                    .text_size(px(FONT_SIZE_BODY))
-                                    .text_color(pal.graphite_soft),
-                                )
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap(px(8.0))
-                                        .child(secondary_button(
-                                            theme,
-                                            if zh_cur { "留在此页" } else { "Stay" },
-                                            None,
-                                            move || pending_nav.set(None),
-                                        ))
-                                        .child(secondary_button(
-                                            theme,
-                                            if zh_cur { "放弃修改" } else { "Discard" },
-                                            None,
-                                            move || {
-                                                let orig = snapshot
-                                                    .with_untracked(|s| s.settings_state.clone());
-                                                draft.set(orig);
-                                                dirty.set(false);
-                                                pending_nav.set(None);
-                                                match target {
-                                                    GuardedNavTarget::SwitchSection(sec) => {
-                                                        locate_git.set(false);
-                                                        active_section.set(sec);
-                                                    }
-                                                    GuardedNavTarget::CloseSettings => {
-                                                        recording_shortcut.set(false);
-                                                        close_discard();
-                                                    }
-                                                }
-                                            },
-                                        ))
-                                        .child(primary_button(
-                                            theme,
-                                            if zh_cur { "保存并离开" } else { "Save & leave" },
-                                            Some(PeerIconName::Check),
-                                            move || {
-                                                let saved = draft.get_untracked();
-                                                save_and_go(saved);
-                                                dirty.set(false);
-                                                pending_nav.set(None);
-                                                match target {
-                                                    GuardedNavTarget::SwitchSection(sec) => {
-                                                        locate_git.set(false);
-                                                        active_section.set(sec);
-                                                    }
-                                                    GuardedNavTarget::CloseSettings => {
-                                                        recording_shortcut.set(false);
-                                                        close_save();
-                                                    }
-                                                }
-                                            },
-                                        )),
-                                ),
-                        ),
-                )
-                .into_element()
-        },
-    );
-
+    if let Some(dispatch) = use_context::<crate::ui::shell_wave4::SettingsDispatch>() {
+        let previous = signal(Vec::<String>::new());
+        effect(move || {
+            if active_section.get() != SettingsSection::Rules {
+                previous.set(vec![]);
+                return;
+            }
+            let ids = snapshot.with(|s| {
+                s.bots
+                    .iter()
+                    .map(|b| b.workspace_id.clone())
+                    .collect::<Vec<_>>()
+            });
+            if previous.get_untracked() != ids {
+                previous.set(ids.clone());
+                (dispatch.0)(crate::state::AppCommand::ReadAllAccess(ids));
+            }
+        });
+    }
     let open_providers_req = Rc::clone(&request_nav);
-    let content_card = floating_card(theme)
+    let content_card = view()
+        .bg(move || theme.get().palette().paper_sheet)
         .flex_1()
         .min_w_0()
         .h_full()
@@ -326,21 +275,31 @@ pub fn settings_center_view(
                 // STRICTLY ZERO max-width centering and ZERO left/right black gutters!
                 view()
                     .w_full()
+                    .bind_opacity(&crate::ui::motion::tab(move || active_section.get()))
                     .pt(px(SETTINGS_CONTENT_PAD_TOP))
                     .px(px(SETTINGS_CONTENT_PAD_X))
                     .pb(px(SETTINGS_CONTENT_PAD_BOTTOM))
                     .child(dynamic(move || {
-                        view().when_some(snapshot.with(|s| s.command_error.clone()), |v, msg| {
-                            v.child(text(msg).text_color(theme.get().palette().graphite_base))
-                        })
-                    }))
-                    .child(dynamic(move || {
                         let sec = active_section.get();
-                        let snap = if sec == SettingsSection::Appearance {
-                            snapshot.get_untracked()
-                        } else {
-                            snapshot.get()
-                        };
+                        let mut snap = snapshot.get_untracked();
+                        match sec {
+                            SettingsSection::Providers => {
+                                (snap.providers, snap.oauth_session) = providers.get()
+                            }
+                            SettingsSection::Rules => {
+                                (snap.security_state, snap.os_permissions) = security.get()
+                            }
+                            SettingsSection::Remote => snap.remote_access = remote.get(),
+                            SettingsSection::Updates => {
+                                (
+                                    snap.update_center,
+                                    snap.updater_state,
+                                    snap.os_permissions,
+                                    snap.server_version,
+                                ) = updates.get()
+                            }
+                            _ => {}
+                        }
                         let locale = Locale::from_code(&snap.locale);
                         let zh = locale.is_zh();
 
@@ -349,10 +308,10 @@ pub fn settings_center_view(
                                 theme,
                                 zh,
                                 draft,
-                                dirty,
+                                editing,
                                 locate_git.get(),
                                 Rc::clone(&cbs_content.on_set_locale),
-                                Rc::clone(&cbs_content.on_save_settings),
+                                save.clone(),
                                 Rc::clone(&cbs_content.on_open_archive),
                             ),
                             SettingsSection::Appearance => appearance_settings_view(
@@ -362,33 +321,28 @@ pub fn settings_center_view(
                                 snapshot,
                                 zh,
                                 draft,
-                                dirty,
+                                editing,
                                 Rc::clone(&cbs_content.on_set_theme),
-                                Rc::clone(&cbs_content.on_save_settings),
+                                save.clone(),
                             ),
-                            SettingsSection::Instructions => instructions_settings_view(
-                                theme,
-                                zh,
-                                draft,
-                                dirty,
-                                Rc::clone(&cbs_content.on_save_settings),
-                            ),
+                            SettingsSection::Instructions => {
+                                instructions_settings_view(theme, zh, draft, editing, save.clone())
+                            }
                             SettingsSection::Shortcuts => shortcuts_settings_view(
                                 theme,
                                 zh,
                                 draft,
-                                dirty,
+                                editing,
                                 recording_shortcut,
-                                Rc::clone(&cbs_content.on_save_settings),
+                                save.clone(),
                             ),
                             SettingsSection::Runtimes => {
                                 let to_providers = Rc::clone(&open_providers_req);
-                                let provider_models: usize =
-                                    snap.providers.iter().map(|p| p.model_count).sum();
+                                let provider_models: usize = model_count.get();
                                 runtimes_settings_view(
                                     theme,
                                     zh,
-                                    snap.runtime_directory,
+                                    fields.directory.get(),
                                     provider_models,
                                     airspace,
                                     RuntimesCallbacks {
@@ -403,7 +357,7 @@ pub fn settings_center_view(
                                             &cbs_content.on_release_runtime_pool,
                                         ),
                                         on_open_providers: Rc::new(move || {
-                                            to_providers(GuardedNavTarget::SwitchSection(
+                                            to_providers(NavigationTarget::SwitchSection(
                                                 SettingsSection::Providers,
                                             ));
                                         }),
@@ -443,15 +397,19 @@ pub fn settings_center_view(
                             SettingsSection::Routing => routing_settings_view(
                                 theme,
                                 locale,
-                                snap.model_routing,
-                                snap.runtime_catalog,
+                                fields.routing.get_untracked(),
+                                fields.catalog.get_untracked(),
                                 airspace,
                                 Rc::clone(&cbs_content.on_update_routing),
                             ),
                             SettingsSection::Usage => usage_settings_view(
                                 theme,
                                 zh,
-                                snap.usage_state,
+                                computed(move || snapshot.with(|s| s.usage_state.clone())),
+                                snap.bots
+                                    .iter()
+                                    .map(|b| (b.bot_id.clone(), b.profile.display_name.clone()))
+                                    .collect(),
                                 Rc::clone(&cbs_content.on_set_usage_currency),
                             ),
                             SettingsSection::Rules => security_settings_view(
@@ -459,6 +417,21 @@ pub fn settings_center_view(
                                 zh,
                                 snap.security_state,
                                 SecurityCallbacks {
+                                    guide: (snap.os_permissions.platform == "macos").then(|| {
+                                        let cb = cbs_content.on_fda_action.clone();
+                                        let permissions = snap.os_permissions;
+                                        Rc::new(move || {
+                                            let cb = cb.clone();
+                                            super::fda_guide::fda_drag_guide_card(
+                                                &permissions,
+                                                theme.get(),
+                                                zh,
+                                                false,
+                                                move |a| cb(a),
+                                            )
+                                        })
+                                            as Rc<dyn Fn() -> View>
+                                    }),
                                     on_toggle_computer_use: Rc::clone(
                                         &cbs_content.on_toggle_computer_use,
                                     ),
@@ -523,15 +496,60 @@ pub fn settings_center_view(
             nav_select_cb,
             nav_back_cb,
         ))
-        .child(
-            view()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .pt(px(SHELL_PADDING))
-                .pr(px(SHELL_PADDING))
-                .pb(px(SHELL_PADDING))
-                .child(content_card),
-        )
-        .child(guarded_overlay)
+        .child(view().flex_1().min_w_0().h_full().child(content_card))
+        .child(dynamic(move || {
+            let error = fields.error.get();
+            let saved = snapshot.with(|s| s.settings_saved);
+            let pal = theme.get().palette();
+            let mut feedback = view()
+                .absolute()
+                .top(px(32.))
+                .right(px(36.))
+                .rounded(px(14.))
+                .overflow_hidden();
+            if let Some(msg) = error {
+                feedback = feedback.child(
+                    text(msg)
+                        .px(px(14.))
+                        .py(px(8.))
+                        .bg(pal.paper_raised)
+                        .text_color(pal.state_danger),
+                );
+                if outstanding.get().is_some() {
+                    let cb = retry.clone();
+                    feedback = feedback.flex_row().child(secondary_button(
+                        theme,
+                        if zh_init { "重试" } else { "Retry" },
+                        None,
+                        move || cb(draft.get_untracked()),
+                    ));
+                }
+            } else if outstanding.get().is_none()
+                && !editing.get()
+                && let Some(left) = saved
+                    .and_then(|t| std::time::Duration::from_millis(1500).checked_sub(t.elapsed()))
+            {
+                let show = signal(true);
+                let task = set_timeout(left, move || {
+                    let _ = show.try_set(false);
+                });
+                cleanup(move || task.cancel());
+                let toast =
+                    super::motion::Presence::panel(move || show.get(), false, 4., 150., 150.);
+                feedback = feedback.child(when(
+                    move || toast.mounted.get(),
+                    move || {
+                        toast.bind(
+                            view().child(
+                                text(if zh_init { "已保存" } else { "Saved" })
+                                    .px(px(16.))
+                                    .py(px(8.))
+                                    .text_color(pal.graphite_soft),
+                            ),
+                        )
+                    },
+                ));
+            }
+            feedback
+        }))
 }

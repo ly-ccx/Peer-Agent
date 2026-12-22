@@ -41,6 +41,43 @@ impl ForegroundExecution<'_> {
 }
 
 impl MatterKernelV10 {
+    /// Refresh the original foreground claim and writer together, without
+    /// reacquisition, projection churn or changing the attempt version.
+    pub fn renew_input_claim(
+        &mut self,
+        f: Fence,
+        attempt: &str,
+        lease: i64,
+        ttl: i64,
+    ) -> Result<bool> {
+        if !(1..=120_000).contains(&ttl) {
+            return Err(Error::Invalid);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        f.check(&tx)?;
+        let changed=tx.execute("UPDATE turn_attempts AS a SET lease_until=max(lease_until,?1)
+            WHERE a.attempt_id=?2 AND a.lease_generation=?3 AND a.lease_owner=?4 AND a.lease_until>?5
+            AND a.state IN ('preparing','running','parked') AND a.timeline_message_id IS NULL
+            AND a.attempt_kind='foreground' AND EXISTS(
+                SELECT 1 FROM logical_conversations l JOIN input_admissions i USING(logical_conversation_id)
+                WHERE l.workspace_id=?6 AND l.logical_conversation_id=a.logical_conversation_id
+                AND i.input_id=a.input_id AND i.input_ref=a.input_ref AND i.binding_json->>'bot'=l.bot_id
+                AND i.generation=coalesce((SELECT max(generation) FROM foreground_boundaries b
+                    WHERE b.logical_conversation_id=l.logical_conversation_id),0))",
+            params![f.now.checked_add(ttl).ok_or(Error::Invalid)?,attempt,lease,f.owner,f.now,f.workspace])?;
+        if changed == 0 {
+            if tx.prepare("SELECT 1 FROM turn_attempts WHERE attempt_id=? AND state IN ('preparing','running','parked') AND timeline_message_id IS NULL")?.exists([attempt])?{
+                return Err(Error::Fenced)
+            }
+            return Ok(false);
+        }
+        one(tx.execute("UPDATE workspace_writer SET lease_until=max(lease_until,?) WHERE workspace_id=? AND owner=? AND generation=?",
+        params![f.now.checked_add(15_000).ok_or(Error::Invalid)?,f.workspace,f.owner,f.generation])?)?;
+        tx.commit()?;
+        Ok(true)
+    }
     /// Heartbeats are not business changes. An expired, replaced or sealed
     /// attempt cannot extend its own authority or consume a new generation.
     pub fn heartbeat_foreground(&mut self, c: ForegroundExecution) -> Result<()> {
@@ -110,7 +147,8 @@ impl MatterKernelV10 {
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             c.check(&tx, true)?;
-            one(tx.execute("UPDATE turn_attempts SET state='effect_unknown',retryable=0,version=version+1,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE attempt_id=? AND state='running' AND timeline_message_id IS NOT NULL",params![c.fence.now,c.attempt])?)?;
+            let d = external_exit::unknown_diagnostic(&tx, c.attempt, None)?;
+            one(tx.execute("UPDATE turn_attempts SET state='effect_unknown',failure_stage=?,failure_cause_code=?,diagnostic_json=?,user_safe_message=?,retryable=0,version=version+1,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE attempt_id=? AND state='running' AND timeline_message_id IS NOT NULL",params![d["failureStage"].as_str(),d["causeCode"].as_str(),d.to_string(),d["userSafeMessage"].as_str(),c.fence.now,c.attempt])?)?;
             tx.execute("UPDATE foreground_execution_state SET phase='unknown',revision=revision+1 WHERE attempt_id=? AND turn_id=? AND phase='running'",params![c.attempt,c.turn])?;
             c.fence.advance(&tx)?;
             tx.commit()?;

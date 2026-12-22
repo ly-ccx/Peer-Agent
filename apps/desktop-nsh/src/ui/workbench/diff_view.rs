@@ -35,6 +35,15 @@ pub enum DiffDisplayMode {
     Split,
 }
 
+impl From<crate::rpc::AppearanceDiffStyle> for DiffDisplayMode {
+    fn from(style: crate::rpc::AppearanceDiffStyle) -> Self {
+        match style {
+            crate::rpc::AppearanceDiffStyle::Split => Self::Split,
+            crate::rpc::AppearanceDiffStyle::Unified => Self::Unified,
+        }
+    }
+}
+
 /// Renders a virtualized, O(1)-windowed Frost v2 `DiffView` supporting 5,000+ lines.
 #[allow(clippy::too_many_arguments)]
 pub fn virtualized_diff_view(

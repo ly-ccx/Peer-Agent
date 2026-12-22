@@ -39,14 +39,16 @@ impl ActivityMetrics {
         self.output_tokens += fact.output_tokens;
         self.cache_read_tokens += fact.cache_read_tokens;
         self.cache_write_tokens += fact.cache_write_tokens;
-        self.total_tokens += fact.input_tokens
+        self.total_tokens += fact.unsplit_tokens
+            + fact.input_tokens
             + fact.output_tokens
             + fact.cache_read_tokens
             + fact.cache_write_tokens;
         self.observations += 1;
         self.turns += fact.turns.unwrap_or_default();
         self.provider_request_count += fact.provider_request_count.unwrap_or_default();
-        self.unknown_request_counts += u64::from(fact.provider_request_count.is_none());
+        self.unknown_request_counts +=
+            u64::from(fact.provider_request_count.is_none() || fact.protocol_calls > 0);
         self.missing_prices += fact.missing_prices.unwrap_or_default();
         for cost in &fact.costs {
             self.costs
@@ -241,7 +243,9 @@ impl UsageIndex {
             };
             let mut observations = statement.query(params![
                 source.name(),
-                q.runtime_kind,
+                q.runtime_kind
+                    .as_deref()
+                    .map(crate::usage_queries::canonical_runtime),
                 q.bot_id,
                 q.matter_id,
                 q.workspace_id,
@@ -300,7 +304,11 @@ impl UsageIndex {
                     .or_default()
                     .record(&session, &fact);
                 by_channel
-                    .entry(Key::value(fact.group_id.clone()))
+                    .entry(Key::value(
+                        fact.group_id
+                            .clone()
+                            .or_else(|| fact.runtime_channel.clone()),
+                    ))
                     .or_default()
                     .record(&session, &fact);
                 by_runtime

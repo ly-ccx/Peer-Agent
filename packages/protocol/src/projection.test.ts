@@ -79,3 +79,13 @@ test('both locales match all frozen diagnostic messages', () => {
     }
   }
 });
+
+test('unknown turn carries only controlled interruption facts', () => {
+  const row = {...f.response.attempts[0], state:'effect_unknown', retryable:false};
+  row.failure = p.createFailureV1({...row.failure, failureStage:'codex_turn', causeCode:'STREAM_DISCONNECTED', retryable:false}, 'zh');
+  assert.ok(p.isTurnAttemptProjection(row));
+  assert.ok(!p.isTurnAttemptProjection({...row, failure:{...row.failure, stderr:'private'}}));
+  assert.ok(!p.isTurnAttemptProjection({...row, failure:{...row.failure, userSafeMessage:'/secret'}}));
+  delete row.failure;
+  assert.ok(p.isTurnAttemptProjection(row));
+});

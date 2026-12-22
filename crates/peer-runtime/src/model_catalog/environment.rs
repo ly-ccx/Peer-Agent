@@ -48,6 +48,7 @@ impl Environment {
     }
     pub(crate) fn entry(&self) -> ModelCatalogEntry {
         ModelCatalogEntry {
+            supports_fast_mode: false,
             provider_id: ID.into(),
             model_id: self.model.clone(),
             entry_id: None,

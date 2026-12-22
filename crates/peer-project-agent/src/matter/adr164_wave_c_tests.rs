@@ -180,7 +180,7 @@ for raw in sys.stdin:
         # Verify ADR 154 Codex sandbox & approvalPolicy invariants remain intact.
         assert params["approvalPolicy"] == "on-request", params
         assert params["approvalsReviewer"] == "user", params
-        assert params["sandbox"] in ("read-only", "workspace-write"), params
+        assert params["sandbox"] == "workspace-write", params
         assert params["sandbox"] != "danger-full-access", params
         thread = params.get("threadId") or str(uuid.uuid4())
         send({
@@ -208,6 +208,10 @@ for raw in sys.stdin:
                 "cwd": os.getcwd(),
             },
         }})
+        send({"id": 70,"method":"item/commandExecution/requestApproval","params":{
+            **ident,"itemId":"codex_cmd_1","command":"df -h # Authorization: Bearer eyJ_CODEX_SECRET_111","cwd":os.getcwd()}})
+        cmd = json.loads(next(sys.stdin))
+        assert cmd["result"]["decision"] == "accept", cmd
         send({"method": "item/completed", "params": {
             **ident,
             "item": {
@@ -218,6 +222,14 @@ for raw in sys.stdin:
                 "aggregatedOutput": "Filesystem /dev/disk3 42% used key=sk-1234567890abcdefghijklmnop",
             },
         }})
+        changes = [{"path":"codex-disk-audit.txt","kind":{"type":"add"}}]
+        send({"method":"item/started","params":{**ident,"item":{"type":"fileChange","id":"codex_fc_1","changes":changes}}})
+        send({"id":71,"method":"item/fileChange/requestApproval","params":{**ident,"itemId":"codex_fc_1"}})
+        file = json.loads(next(sys.stdin))
+        if file["result"]["decision"] == "decline":
+            send({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}})
+            continue
+        assert file["result"]["decision"] == "accept", file
         (Path.cwd() / "codex-disk-audit.txt").write_text("codex ok\n")
         send({"method": "item/completed", "params": {
             **ident,
@@ -631,9 +643,16 @@ async fn r07e_1_five_engine_non_git_full_local_objective_evidence_and_redaction(
         assert!(!matter_id.is_empty());
     }
 
-    // --- Engine 2: Codex (ADR 154 scoped_worker_writes stays enforced + FullLocal protocol evidence) ---
-    {
-        let codex_ws_raw = temp.path().join("non-git-codex");
+    // --- Engine 2: Codex (verified approval bridge and FullLocal protocol evidence) ---
+    for (level, prompts, deny_file) in [
+        (LocalAccessLevel::FullLocal, 0, false),
+        (LocalAccessLevel::SessionLocal, 1, false),
+        (LocalAccessLevel::AskBeforeLocal, 2, false),
+        (LocalAccessLevel::AskBeforeLocal, 2, true),
+    ] {
+        let codex_ws_raw = temp
+            .path()
+            .join(format!("non-git-codex-{level:?}-{deny_file}"));
         fs::create_dir_all(&codex_ws_raw).unwrap();
         let codex_ws = codex_ws_raw.canonicalize().unwrap();
         let (codex_entry, codex_profile) = host
@@ -641,7 +660,7 @@ async fn r07e_1_five_engine_non_git_full_local_objective_evidence_and_redaction(
             .unwrap();
         let codex_scope = &codex_entry.workspace_id;
         let codex_parent = host.logical_main(&codex_profile).unwrap();
-        set_access(&home, codex_scope, LocalAccessLevel::FullLocal);
+        set_access(&home, codex_scope, level);
         host.ensure_lease(codex_scope).unwrap();
 
         let codex_binding = RuntimeBinding {
@@ -652,20 +671,16 @@ async fn r07e_1_five_engine_non_git_full_local_objective_evidence_and_redaction(
         let frozen_codex = RuntimeInstanceStore::new(&home)
             .freeze(Some(&codex_binding))
             .unwrap();
-        // Verify ADR 154 hard fence remains intact for writable Codex workers (A1 ruling).
-        let write_admit = admit_worker_instance(
-            &frozen_codex,
-            &codex_binding,
+        for level in [
+            RuntimePermissionTranslator::Ask,
+            RuntimePermissionTranslator::AutoWorkspace,
             RuntimePermissionTranslator::FullAccess,
-        )
-        .await;
-        assert_eq!(
-            write_admit.unwrap_err().code,
-            "runtime_worker_permission_unverified",
-            "ADR 154 scoped_worker_writes fence must stay enforced"
-        );
-
-        // Now drive the real Codex app-server protocol through WorkerTransport in FullLocal
+        ] {
+            admit_worker_instance(&frozen_codex, &codex_binding, level)
+                .await
+                .unwrap();
+        }
+        // Now drive the real Codex app-server protocol through WorkerTransport in all three write tiers
         // and verify objective tool evidence capture & redaction.
         let opened = service
             .dispatch_supervised(
@@ -678,7 +693,7 @@ async fn r07e_1_five_engine_non_git_full_local_objective_evidence_and_redaction(
                     holds_lease: true,
                 },
                 &json!({
-                    "operationId": "wc-e1-codex",
+                    "operationId": format!("wc-e1-codex-{level:?}-{deny_file}"),"runtimeSpec":{"instanceId":"codex-wc"},
                     "title": "Codex non-Git FullLocal evidence",
                     "goal": "Run disk audit via Codex protocol",
                     "doneMeans": ["Evidence recorded"],
@@ -694,14 +709,21 @@ async fn r07e_1_five_engine_non_git_full_local_objective_evidence_and_redaction(
         let plan_id = codex_plan["planId"].as_str().unwrap().to_owned();
         let plan_id = plan_id.as_str();
         let codex_preflight = sup.bound_worker_preflight(&codex_plan).unwrap();
-        let bridge =
-            WorkerBridge::with_access(RuntimeKind::Codex, LocalAccessLevel::FullLocal).unwrap();
+        let bridge = WorkerBridge::with_access(RuntimeKind::Codex, level).unwrap();
         let (allowlist, provider) = bridge.projection();
         let access = ConversationAccess::for_bot(&home, codex_scope).unwrap();
         let cancel = CancellationToken::new();
-        let mut perm = SequencePermission::new([]);
+        let mut perm = SequencePermission::new([
+            LocalPermissionDecision::Approve,
+            if deny_file {
+                LocalPermissionDecision::Deny
+            } else {
+                LocalPermissionDecision::Approve
+            },
+        ]);
         let holds = || true;
         let codex_identity = RuntimeFrozenIdentity {
+            fast_mode: None,
             run_runtime_kind: RuntimeKind::Codex,
             runtime_instance_id: "codex-wc".into(),
             manifest_id: Some("codex".into()),
@@ -751,6 +773,7 @@ async fn r07e_1_five_engine_non_git_full_local_objective_evidence_and_redaction(
                 )
                 .await
                 .unwrap();
+        tools.reserve_external_worker().unwrap();
         let mut captured_facts = Vec::new();
         let mut captured_text = String::new();
         let mut freeze = |_id: &RuntimeFrozenIdentity, _sid: &str| Ok(());
@@ -782,11 +805,12 @@ async fn r07e_1_five_engine_non_git_full_local_objective_evidence_and_redaction(
             _ => {}
         };
         let transport = WorkerTransport {
+            primary: None,
             home: &home,
             cwd: &codex_ws,
             instance: &frozen_codex,
             binding: &codex_binding,
-            permissions: RuntimePermissionTranslator::FullAccess,
+            permissions: level.into(),
             resume: None,
             unknown_outcome: false,
         };
@@ -814,10 +838,16 @@ async fn r07e_1_five_engine_non_git_full_local_objective_evidence_and_redaction(
             .await
             .unwrap();
         tools.finish().await.unwrap();
+        assert_eq!(perm.prompts.len(), prompts, "{level:?}");
         assert!(matches!(completion, WorkerCompletion::Completed));
         assert_eq!(captured_facts.len(), 2);
         assert_eq!(captured_facts[0].status, ExternalToolOutcome::Success);
         assert_eq!(captured_facts[0].exit_code, Some(0));
+        assert_eq!(codex_ws.join("codex-disk-audit.txt").is_file(), !deny_file);
+        if deny_file {
+            assert_eq!(captured_facts[1].status, ExternalToolOutcome::Denied);
+            continue;
+        }
 
         let mut plan = sup.read_plan(plan_id).unwrap();
         plan["delegationOrigin"]["workerRuntimeSelection"]["binding"]["kind"] = json!("codex");

@@ -43,6 +43,71 @@ fn dispatch_wave4(
 
 #[derive(Clone)]
 pub(crate) struct SettingsDispatch(pub Rc<dyn Fn(AppCommand)>);
+#[derive(Clone, Copy)]
+pub(crate) struct SurfaceState(pub Signal<RuntimeSnapshot>);
+pub(crate) fn feedback(theme: Signal<FrostTheme>, zh: bool) -> impl IntoElement {
+    let fields = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    let state = use_context::<SurfaceState>();
+    let opened = std::time::Instant::now();
+    let message = computed(move || {
+        if let Some(msg) = fields.and_then(|f| f.error.get()) {
+            return Some((true, msg));
+        }
+        let saved = state.and_then(|s| s.0.with(|s| s.settings_saved));
+        if state
+            .and_then(|s| s.0.with(|s| s.automation_accepted))
+            .is_some_and(|t| t >= opened && Some(t) > saved)
+        {
+            return Some((
+                false,
+                if zh {
+                    "已接收运行请求，可在运行记录查看进度。"
+                } else {
+                    "Run requested. Check Runs for progress."
+                }
+                .to_owned(),
+            ));
+        }
+        saved
+            .filter(|t| *t >= opened)
+            .map(|_| (false, if zh { "已保存" } else { "Saved" }.to_owned()))
+    });
+    let last = signal(message.get_untracked());
+    effect(move || {
+        if let Some(msg) = message.get() {
+            last.set(Some(msg));
+        }
+    });
+    let toast =
+        super::motion::Presence::panel(move || message.get().is_some(), false, 4., 150., 150.);
+    dynamic(move || {
+        if !toast.mounted.get() {
+            return view();
+        }
+        let p = theme.get().palette();
+        let (error, msg) = last.get().unwrap_or_default();
+        let v = if error {
+            view()
+                .w_full()
+                .rounded(px(10.))
+                .p(px(8.))
+                .bg(p.paper_sunken)
+        } else {
+            view()
+        };
+        toast.bind(
+            v.child(
+                text(msg)
+                    .text_color(if error {
+                        p.state_danger
+                    } else {
+                        p.graphite_soft
+                    })
+                    .text_size(px(12.)),
+            ),
+        )
+    })
+}
 
 /// Builds the full typed callback bundle for the 11-section Settings Center.
 #[allow(clippy::too_many_arguments)]
@@ -54,6 +119,7 @@ pub fn build_settings_center_callbacks(
     archive_expanded: Signal<bool>,
     bridge: Arc<RuntimeBridge>,
 ) -> SettingsCenterCallbacks {
+    let appearance = use_context::<super::appearance::Selection>();
     let commands = bridge.clone();
     provide_context(SettingsDispatch(Rc::new(move |cmd| {
         commands.send_worker_command(cmd)
@@ -90,8 +156,10 @@ pub fn build_settings_center_callbacks(
     let b_upd_dl = bridge.clone();
     let b_upd_inst = bridge.clone();
     let b_fda = bridge.clone();
+    let guide = use_context::<super::fda_guide::Guide>().unwrap_or_else(|| {
+        super::fda_guide::Guide::new(signal(false), bridge.is_embedded_capture())
+    });
     let b_diag = bridge.clone();
-    let b_theme = bridge;
 
     SettingsCenterCallbacks {
         on_close: Rc::new(move || {
@@ -102,15 +170,36 @@ pub fn build_settings_center_callbacks(
             work_panel_open.set(true);
             archive_expanded.set(true);
         }),
-        on_set_theme: Rc::new(move |next_theme: FrostTheme| {
-            theme.set(next_theme);
-            b_theme.send_worker_command(AppCommand::SetTheme(next_theme));
+        on_set_theme: Rc::new(move |mode| {
+            if let Some(a) = appearance {
+                a.select(mode);
+            } else {
+                theme.set(super::appearance::resolve(
+                    mode,
+                    crate::platform::system_dark(dark()),
+                ));
+            }
         }),
         on_set_locale: Rc::new(move |locale: String| {
-            dispatch_wave4(snapshot, &b_locale, AppCommand::SetLocale(locale));
+            b_locale.choose_locale(locale.clone());
+            // The shell keys settings on display_locale. Publish in this input
+            // event, before the asynchronous settings writer is polled.
+            snapshot.update(|s| {
+                s.locale = locale.clone();
+                s.settings_state.locale = locale;
+            });
         }),
         on_save_settings: Rc::new(move |next: FullSettingsState| {
-            dispatch_wave4(snapshot, &b_save, AppCommand::SaveFullSettings(next));
+            let seq = appearance.map_or(0, |a| a.seq());
+            dispatch_wave4(
+                snapshot,
+                &b_save,
+                if seq == 0 {
+                    AppCommand::SaveFullSettings(next)
+                } else {
+                    AppCommand::SavePreferencesAt { seq, next }
+                },
+            );
         }),
         on_set_default_runtime: Rc::new(move |instance_id: String| {
             dispatch_wave4(
@@ -119,14 +208,22 @@ pub fn build_settings_center_callbacks(
                 AppCommand::SetDefaultRuntimeInstance(instance_id),
             );
         }),
-        on_probe_runtime: Rc::new(move |_kind: String| {
-            b_probe_rt.send_worker_command(AppCommand::HydrateWave4Domains);
+        on_probe_runtime: Rc::new(move |id: String| {
+            b_probe_rt.send_worker_command(if id.is_empty() {
+                AppCommand::HydrateWave4Domains
+            } else {
+                AppCommand::ProbeInstance(id)
+            });
         }),
-        on_install_runtime: Rc::new(move |manifest_id: String| {
+        on_install_runtime: Rc::new(move |manifest_id: String, instance_id, revision| {
             dispatch_wave4(
                 snapshot,
                 &b_inst_rt,
-                AppCommand::InstallManagedRuntime { manifest_id },
+                AppCommand::InstallManagedRuntime {
+                    manifest_id,
+                    instance_id,
+                    revision,
+                },
             );
         }),
         on_release_runtime_pool: Rc::new(move || {
@@ -302,27 +399,7 @@ pub fn build_settings_center_callbacks(
         on_install_and_restart: Rc::new(move || {
             b_upd_inst.send_worker_command(AppCommand::InstallUpdateAndRestart);
         }),
-        on_fda_action: Rc::new(move |action: FdaGuideAction| match action {
-            FdaGuideAction::OpenSystemSettings => {
-                let _ = crate::platform::permissions::open_fda_system_settings();
-            }
-            FdaGuideAction::RevealAppInFinder => {
-                let path =
-                    snapshot.with_untracked(|s| s.os_permissions.drag_target.app_path.clone());
-                if !path.trim().is_empty() {
-                    let _ = crate::platform::editors::reveal_in_file_manager(&path);
-                }
-            }
-            FdaGuideAction::RecheckPermissions => {
-                super::refresh_permissions(b_fda.clone());
-            }
-            FdaGuideAction::TogglePopup => {
-                b_fda.send_ui_command(AppCommand::SetFdaGuideOpen(true));
-            }
-            FdaGuideAction::Dismiss => {
-                b_fda.send_ui_command(AppCommand::SetFdaGuideOpen(false));
-            }
-        }),
+        on_fda_action: Rc::new(move |action: FdaGuideAction| guide.dispatch(&b_fda, action)),
         on_export_diagnostics: Rc::new(move || {
             dispatch_wave4(snapshot, &b_diag, AppCommand::ExportRedactedDiagnostics);
         }),
@@ -332,8 +409,8 @@ pub fn build_settings_center_callbacks(
 /// Signal bundle for all Wave 4 overlays mounted over the main desktop shell.
 #[derive(Clone, Copy)]
 pub struct Wave4OverlaySignals {
-    pub drawer_motion: super::surface_motion::Presence,
-    pub search_motion: super::surface_motion::Presence,
+    pub drawer_motion: super::motion::Presence,
+    pub search_motion: super::motion::Presence,
     pub view_mode: Signal<ShellViewMode>,
     pub settings_section: Signal<SettingsSection>,
     pub settings_locate_git: Signal<bool>,
@@ -347,26 +424,16 @@ pub struct Wave4OverlaySignals {
     pub capabilities_tab: Signal<CapabilityWorkbenchTab>,
 }
 
-/// Renders all active Wave 4 overlays (`BotSettingsDrawer`, `UsageQuotaModal`, `Cmd+K`
-/// Search Palette, `BotOnboarding`, `AutomationCenter`, `CapabilityWorkbench`).
-#[allow(clippy::too_many_arguments)]
-pub fn wave4_overlays_layer(
+/// Keep the drawer above the snapshot-driven main row. Only a new bot or
+/// locale replaces its body. Settings replies must preserve the local draft.
+pub(super) fn bot_drawer_layer(
     theme: Signal<FrostTheme>,
     snapshot: Signal<RuntimeSnapshot>,
     selection: Signal<Option<RosterSelection>>,
-    right_route: Signal<RightPanelRoute>,
-    work_panel_open: Signal<bool>,
     signals: Wave4OverlaySignals,
     airspace: OverlayAirspaceCoordinator,
     bridge: Arc<RuntimeBridge>,
-) -> View {
-    let refresh = bridge.clone();
-    effect(move || {
-        if signals.view_mode.get() == ShellViewMode::SettingsCenter {
-            let _section = signals.settings_section.get();
-            refresh.send_worker_command(AppCommand::RefreshSettingsIfStale);
-        }
-    });
+) -> impl IntoElement {
     let memory_bridge = bridge.clone();
     effect(move || {
         if signals.bot_drawer_open.get() {
@@ -379,27 +446,46 @@ pub fn wave4_overlays_layer(
                     .map(|b| b.workspace_id.clone()),
             };
             if let Some(ws) = ws {
+                memory_bridge.send_worker_command(AppCommand::ReadAccess(ws.clone()));
                 memory_bridge.send_worker_command(AppCommand::LoadBotMemory(ws));
             }
         }
     });
     let b_drawer = bridge.clone();
     let drawer_motion = signals.drawer_motion;
-    let bot_drawer_layer = when(
-        move || drawer_motion.mounted.get(),
-        move || {
-            let snap = snapshot.get();
-            let loc = Locale::from_code(&snap.locale);
-            let sel = selection.get();
-            let bot_opt = match sel {
-                Some(RosterSelection::Bot(ref ws)) => snap
-                    .bots
-                    .iter()
-                    .find(|b| b.workspace_id == *ws)
-                    .or_else(|| snap.bots.first()),
-                _ => snap.bots.first(),
-            }
-            .cloned();
+    let identity = computed(move || {
+        let id = match selection.get() {
+            Some(RosterSelection::Bot(ws)) => Some(ws),
+            _ => None,
+        };
+        snapshot.with(|s| {
+            (
+                id.or_else(|| s.bots.first().map(|b| b.workspace_id.clone())),
+                s.locale.clone(),
+            )
+        })
+    });
+    let tab = signal(0usize);
+    effect(move || {
+        if signals.bot_drawer_open.get() {
+            let _ = selection.get();
+            tab.set(signals.bot_drawer_tab.get().to_index());
+        }
+    });
+    dynamic(move || {
+        if !drawer_motion.mounted.get() || signals.view_mode.get() != ShellViewMode::Main {
+            return view().into_element();
+        }
+        let (id, code) = identity.get();
+        let b_drawer = b_drawer.clone();
+        nsh_core::element::untracked(move || {
+            let snap = snapshot.get_untracked();
+            let loc = Locale::from_code(&code);
+            let bot_opt = snap
+                .bots
+                .iter()
+                .find(|b| Some(&b.workspace_id) == id.as_ref())
+                .cloned();
             let Some(bot) = bot_opt else {
                 return view().into_element();
             };
@@ -427,6 +513,7 @@ pub fn wave4_overlays_layer(
             let ws_rt = ws_id.clone();
             let b_acc = b_drawer.clone();
             let ws_acc = ws_id.clone();
+
             let b_mem = b_drawer.clone();
             let ws_mem = ws_id.clone();
             let b_cand = b_drawer.clone();
@@ -446,47 +533,57 @@ pub fn wave4_overlays_layer(
                 mem,
                 snap.security_state.approval_rules,
                 proj,
-                signals.bot_drawer_tab.get_untracked(),
+                tab,
                 airspace,
                 BotDrawerCallbacks {
                     on_close: Rc::new(move || signals.bot_drawer_open.set(false)),
                     on_save_profile: Rc::new(
-                        move |name: String,
-                              role: String,
-                              avatar: BotAvatarModel,
-                              custom_img: Option<String>| {
+                        move |name,
+                              avatar: Option<BotAvatarModel>,
+                              custom_img: Option<String>,
+                              edit| {
                             dispatch_wave4(
                                 snapshot,
                                 &b_prof,
                                 AppCommand::UpdateBotProfile {
                                     workspace_id: ws_prof.clone(),
-                                    display_name: Some(name),
-                                    role: Some(role),
-                                    avatar: Some(avatar),
-                                    custom_avatar_data_url: Some(custom_img),
+                                    display_name: name,
+                                    avatar,
+                                    edit,
+                                    avatar_source_path: custom_img,
                                     runtime_binding: None,
                                 },
                             );
                         },
                     ),
-                    on_switch_runtime: Rc::new(move |binding: RuntimeBinding| {
-                        snapshot.update(|s| {
-                            if let Some(b) = s.bots.iter_mut().find(|b| b.workspace_id == ws_rt) {
-                                b.active_runtime_binding = Some(binding.clone());
-                            }
-                        });
-                        b_rt.send_worker_command(AppCommand::SwitchConversationRuntime {
+                    on_instructions: Rc::new(move || {
+                        signals.bot_drawer_open.set(false);
+                        signals.settings_section.set(SettingsSection::Instructions);
+                        signals.view_mode.set(ShellViewMode::SettingsCenter)
+                    }),
+                    on_tools: Rc::new(move |auto| {
+                        signals.bot_drawer_open.set(false);
+                        if auto {
+                            signals.automations_open.set(true)
+                        } else {
+                            signals.capabilities_open.set(true)
+                        }
+                    }),
+                    on_switch_runtime: Rc::new(move |binding: RuntimeBinding, edit| {
+                        b_rt.send_worker_command(AppCommand::UpdateBotProfile {
                             workspace_id: ws_rt.clone(),
-                            conversation_id: None,
-                            binding,
+                            display_name: None,
+                            avatar: None,
+                            avatar_source_path: None,
+                            runtime_binding: Some(binding),
+                            edit,
                         });
                     }),
                     on_set_access: Rc::new(move |level: WorkspaceAccessLevel| {
-                        snapshot.update(|s| {
-                            s.access_policies.insert(ws_acc.clone(), level);
-                        });
                         b_acc.send_worker_command(AppCommand::SetAccessLevel {
                             workspace_id: ws_acc.clone(),
+                            revision: snapshot
+                                .with_untracked(|s| s.access_revisions.get(&ws_acc).copied()),
                             level,
                         });
                     }),
@@ -523,21 +620,73 @@ pub fn wave4_overlays_layer(
                     }),
                 },
             )
-        },
-    );
+        })
+    })
+}
 
+/// Renders the other Wave 4 overlays (`UsageQuotaModal`, `Cmd+K`
+/// Search Palette, `BotOnboarding`, `AutomationCenter`, `CapabilityWorkbench`).
+#[allow(clippy::too_many_arguments)]
+pub fn wave4_overlays_layer(
+    theme: Signal<FrostTheme>,
+    snapshot: Signal<RuntimeSnapshot>,
+    selection: Signal<Option<RosterSelection>>,
+    right_route: Signal<RightPanelRoute>,
+    work_panel_open: Signal<bool>,
+    signals: Wave4OverlaySignals,
+    bridge: Arc<RuntimeBridge>,
+) -> View {
+    let tasks = bridge.clone();
+    effect(move || {
+        if signals.automations_open.get() {
+            tasks.send_worker_command(AppCommand::RefreshAutomations)
+        }
+    });
+    let tools = bridge.clone();
+    effect(move || {
+        if signals.capabilities_open.get() {
+            tools.send_worker_command(AppCommand::RefreshCapabilities)
+        }
+    });
+    let refresh_usage = bridge.clone();
+    let directory = computed(move || {
+        snapshot.with(|s| {
+            (
+                s.generation,
+                s.runtime_directory.revision,
+                s.providers
+                    .iter()
+                    .map(|p| (p.group_id.clone(), p.channel_id.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        })
+    });
+    effect(move || {
+        if signals.usage_modal_open.get()
+            || (signals.view_mode.get() == ShellViewMode::SettingsCenter
+                && signals.settings_section.get() == SettingsSection::Usage)
+        {
+            let _ = directory.get();
+            refresh_usage.send_worker_command(AppCommand::RefreshUsage { force: false });
+        }
+    });
     let b_usage = bridge.clone();
+    let usage_motion = super::motion::Presence::modal(move || signals.usage_modal_open.get());
     let usage_layer = when(
-        move || signals.usage_modal_open.get(),
+        move || usage_motion.mounted.get(),
         move || {
-            let snap = snapshot.get();
-            let zh = Locale::from_code(&snap.locale).is_zh();
+            let zh = snapshot.with_untracked(|s| Locale::from_code(&s.locale).is_zh());
             let b_cur = b_usage.clone();
+            let reload = b_usage.clone();
             usage_quota_modal_overlay(
+                usage_motion,
                 theme,
                 zh,
-                snap.usage_state,
+                computed(move || snapshot.with(|s| s.usage_state.clone())),
                 UsageModalCallbacks {
+                    on_refresh: Rc::new(move || {
+                        reload.send_worker_command(AppCommand::RefreshUsage { force: true })
+                    }),
                     on_close: Rc::new(move || signals.usage_modal_open.set(false)),
                     on_open_full_settings: Rc::new(move || {
                         signals.usage_modal_open.set(false);
@@ -565,9 +714,16 @@ pub fn wave4_overlays_layer(
                 Rc::new(move |action: SearchJumpAction| match action {
                     SearchJumpAction::Bot(ws_id) => {
                         selection.set(Some(RosterSelection::Bot(ws_id.clone())));
-                        b_jump.send_worker_command(AppCommand::RequestProjection(ws_id));
+                        signals.view_mode.set(ShellViewMode::Main);
+                        right_route.set(RightPanelRoute::Overview);
+                        b_jump.send_worker_command(AppCommand::RequestProjection(ws_id.clone()));
+                        b_jump.send_worker_command(AppCommand::RequestConversation {
+                            workspace_id: ws_id,
+                            before: None,
+                        });
                     }
                     SearchJumpAction::Group(gid) => {
+                        signals.view_mode.set(ShellViewMode::Main);
                         selection.set(Some(RosterSelection::Group(gid.clone())));
                         b_jump.send_worker_command(AppCommand::RequestGroupWindow {
                             group_chat_id: gid,
@@ -578,6 +734,11 @@ pub fn wave4_overlays_layer(
                         workspace_id,
                         matter_id,
                     } => {
+                        signals.view_mode.set(ShellViewMode::Main);
+                        b_jump.send_worker_command(AppCommand::RequestConversation {
+                            workspace_id: workspace_id.clone(),
+                            before: None,
+                        });
                         selection.set(Some(RosterSelection::Bot(workspace_id.clone())));
                         right_route.set(RightPanelRoute::MatterDetail(matter_id.clone()));
                         work_panel_open.set(true);
@@ -601,13 +762,15 @@ pub fn wave4_overlays_layer(
     );
 
     let b_onboard = bridge.clone();
+    let onboarding_motion = super::motion::Presence::modal(move || signals.onboarding_open.get());
     let onboarding_layer = when(
-        move || signals.onboarding_open.get(),
+        move || onboarding_motion.mounted.get(),
         move || {
             let snap = snapshot.get();
             let zh = Locale::from_code(&snap.locale).is_zh();
             let b_create = b_onboard.clone();
             bot_onboarding_modal_overlay(
+                onboarding_motion,
                 theme,
                 zh,
                 snap.providers,
@@ -631,12 +794,6 @@ pub fn wave4_overlays_layer(
                                     avatar,
                                 },
                             );
-                            if let Some(last_ws) = snapshot
-                                .with_untracked(|s| s.bots.last().map(|b| b.workspace_id.clone()))
-                            {
-                                selection.set(Some(RosterSelection::Bot(last_ws)));
-                            }
-                            signals.onboarding_open.set(false);
                         },
                     ),
                 },
@@ -645,8 +802,9 @@ pub fn wave4_overlays_layer(
     );
 
     let b_auto = bridge.clone();
+    let automations_motion = super::motion::Presence::modal(move || signals.automations_open.get());
     let automations_layer = when(
-        move || signals.automations_open.get(),
+        move || automations_motion.mounted.get(),
         move || {
             let snap = snapshot.get();
             let zh = Locale::from_code(&snap.locale).is_zh();
@@ -655,6 +813,7 @@ pub fn wave4_overlays_layer(
             let b_rn = b_auto.clone();
             let b_pr = b_auto.clone();
             automation_center_overlay(
+                automations_motion,
                 theme,
                 zh,
                 snap.automations,
@@ -690,8 +849,10 @@ pub fn wave4_overlays_layer(
     );
 
     let b_cap = bridge;
+    let capabilities_motion =
+        super::motion::Presence::modal(move || signals.capabilities_open.get());
     let capabilities_layer = when(
-        move || signals.capabilities_open.get(),
+        move || capabilities_motion.mounted.get(),
         move || {
             let snap = snapshot.get();
             let zh = Locale::from_code(&snap.locale).is_zh();
@@ -705,6 +866,7 @@ pub fn wave4_overlays_layer(
             let b_reg = b_cap.clone();
 
             capability_workbench_overlay(
+                capabilities_motion,
                 theme,
                 zh,
                 snap.capabilities,
@@ -713,13 +875,19 @@ pub fn wave4_overlays_layer(
                 signals.capabilities_tab.get_untracked(),
                 CapabilityCallbacks {
                     on_close: Rc::new(move || signals.capabilities_open.set(false)),
-                    on_toggle_skill: Rc::new(move |skill_id: String, enabled: bool| {
-                        dispatch_wave4(
-                            snapshot,
-                            &b_sk,
-                            AppCommand::ToggleSkillEnabled { skill_id, enabled },
-                        );
-                    }),
+                    on_toggle_skill: Rc::new(
+                        move |skill_id: String, path: Option<String>, enabled: bool| {
+                            dispatch_wave4(
+                                snapshot,
+                                &b_sk,
+                                AppCommand::ToggleSkillEnabled {
+                                    skill_id,
+                                    path,
+                                    enabled,
+                                },
+                            );
+                        },
+                    ),
                     on_install_market_skill: Rc::new(
                         move |market: String, slug: String, workspace_id: Option<String>| {
                             dispatch_wave4(
@@ -777,7 +945,6 @@ pub fn wave4_overlays_layer(
     );
 
     view()
-        .child(bot_drawer_layer)
         .child(usage_layer)
         .child(search_layer)
         .child(onboarding_layer)

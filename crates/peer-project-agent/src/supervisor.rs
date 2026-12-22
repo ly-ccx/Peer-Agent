@@ -7515,13 +7515,19 @@ mod tests {
         let dir = tempdir().unwrap();
         let ws = dir.path().join("workspace");
         fs::create_dir_all(&ws).unwrap();
-        let sup = SessionSupervisor::new(dir.path(), Some(1));
+        // Write admission requires a real registered bot even in a report fixture.
+        let home = dir.path().join("home");
+        let host = crate::NativeProjectHost::new(&home, "report", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(&ws, Some("Report")).unwrap();
+        host.ensure_lease(&entry.workspace_id).unwrap();
+        let scope = entry.workspace_id.as_str();
+        let sup = host.supervisor();
         let spawned = sup
             .spawn_session(
                 SpawnSessionRequest {
-                    workspace_id: "ws-rep".into(),
+                    workspace_id: scope.into(),
                     workspace_path: ws,
-                    parent_conversation_id: "conv-parent".into(),
+                    parent_conversation_id: host.logical_main(&profile).unwrap(),
                     anchor_message_ids: vec!["input-1".into()],
                     input_id: "1".into(),
                     surface: "desktop".into(),
@@ -7553,14 +7559,14 @@ mod tests {
             )
             .unwrap();
         sup.fail_session(
-            "ws-rep",
+            scope,
             &spawned.session_id,
             "tool_not_projected",
             "tool_not_projected",
             true,
         )
         .unwrap();
-        let report = sup.read_report("ws-rep", &spawned.session_id).unwrap();
+        let report = sup.read_report(scope, &spawned.session_id).unwrap();
         assert_eq!(report.failure_code.as_deref(), Some("tool_not_projected"));
         assert_eq!(report.failure_detail.as_deref(), Some("tool_not_projected"));
 
@@ -7570,7 +7576,7 @@ mod tests {
             "at":legacy["failure"]["at"],
         });
         sup.write_plan(&legacy).unwrap();
-        let report = sup.read_report("ws-rep", &spawned.session_id).unwrap();
+        let report = sup.read_report(scope, &spawned.session_id).unwrap();
         assert_eq!(report.failure_code.as_deref(), Some("invalid_command"));
         assert!(report.failure_detail.is_none());
     }

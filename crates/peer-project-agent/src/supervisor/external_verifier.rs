@@ -117,6 +117,7 @@ impl SessionSupervisor {
             model_provider_id: None,
             model: binding.model.clone(),
             effort: binding.effort.clone(),
+            fast_mode: binding.fast_mode,
             profile_revision: None,
             account_scope: None,
             account_usage_revision: None,
@@ -230,6 +231,7 @@ impl SessionSupervisor {
             return Err(error.into());
         }
         let transport = WorkerTransport {
+            primary: None,
             home: &self.data_home,
             cwd,
             instance: &instance,
