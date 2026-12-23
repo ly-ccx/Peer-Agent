@@ -315,15 +315,35 @@ pub(super) fn row(
     ));
     if m["interrupted"] == true || m["streamFailure"].is_object() {
         let error = &m["streamFailure"];
-        body = body.child(failure_view(
-            theme,
-            strings,
-            error["causeCode"]
-                .as_str()
-                .or_else(|| error["code"].as_str())
-                .unwrap_or("execution_outcome_unknown"),
-            error["diagnosticId"].as_str().unwrap_or_default(),
-        ));
+        let explicit_code = error["causeCode"]
+            .as_str()
+            .or_else(|| error["code"].as_str())
+            .filter(|s| !s.trim().is_empty());
+        let fallback_code = if let Some(code) = explicit_code {
+            Some(code)
+        } else {
+            let run_state = use_context::<super::worker_stream::RunStatus>()
+                .map(|s| s.0)
+                .unwrap_or_default();
+            match run_state.as_str() {
+                "unknown" | "awaiting_outcome" => Some("execution_outcome_unknown"),
+                "cancelled" | "canceled" => Some("cancelled"),
+                _ => Some("interrupted"),
+            }
+        };
+        let stage_already_shows_failure = use_context::<super::worker_stream::StageHasFailure>()
+            .is_some_and(|s| s.0)
+            && m["live"] != true;
+        if let Some(code) = fallback_code
+            && !stage_already_shows_failure
+        {
+            body = body.child(failure_view(
+                theme,
+                strings,
+                code,
+                error["diagnosticId"].as_str().unwrap_or_default(),
+            ));
+        }
     }
     body
 }
@@ -369,6 +389,14 @@ pub(super) fn failure_view(
     diag: &str,
 ) -> View {
     let info = crate::state::failure::present(code, diag, true, strings.locale.is_zh());
+    let key = code.trim().to_ascii_lowercase();
+    let tone = if info.unknown {
+        crate::ui::theme::StatusTone::Warning
+    } else if matches!(key.as_str(), "cancelled" | "canceled" | "interrupted") {
+        crate::ui::theme::StatusTone::Idle
+    } else {
+        crate::ui::theme::StatusTone::Error
+    };
     let expanded = signal(false);
     let p = theme.get().palette();
     view()
@@ -379,12 +407,7 @@ pub(super) fn failure_view(
                 .flex_row()
                 .items_center()
                 .gap(px(6.))
-                .child(crate::ui::controls::status_dot(
-                    crate::ui::theme::StatusTone::Error,
-                    7.,
-                    None,
-                    p,
-                ))
+                .child(crate::ui::controls::status_dot(tone, 7., None, p))
                 .child(
                     view().flex_1().min_w_0().child(
                         text(info.title)

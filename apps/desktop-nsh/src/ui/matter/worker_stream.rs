@@ -13,6 +13,10 @@ use serde_json::Value;
 use std::sync::Arc;
 #[derive(Clone)]
 pub(super) struct QuoteKey(pub String);
+#[derive(Clone)]
+pub(super) struct RunStatus(pub String);
+#[derive(Clone, Copy)]
+pub(super) struct StageHasFailure(pub bool);
 pub(super) fn live(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
@@ -37,9 +41,9 @@ pub(super) fn live(
         let _ = stop.send(());
     });
     if bridge.is_embedded_capture() && run.session_id == "r28-run" {
-        let (s, page) = super::fixture::worker();
+        let (s, page, tail) = super::fixture::worker_with_tail();
         session.set(s);
-        transcript.update(|t| t.apply(page, Value::Null, false));
+        transcript.update(|t| t.apply(page, tail, false));
     } else {
         let _job = spawn(async move {
             let mut before = None;

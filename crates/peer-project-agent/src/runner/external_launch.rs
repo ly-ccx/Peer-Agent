@@ -38,6 +38,10 @@ pub(crate) struct ExternalTurn<'a> {
     /// Workers MUST leave this empty so lead Matter dispatch/cancel/resolve
     /// tools stay unmounted.
     pub matter_host: Option<MatterControlHost>,
+    /// Host-managed scoped task-branch commit provider for isolated `git_worktree`
+    /// external workers with write permission. Always `None` for direct leads,
+    /// read-only workers, and non-worktree runs.
+    pub task_commit: Option<crate::worktree::TaskCommitProvider>,
 }
 
 /// Keep this sentence aligned with `DIRECT_LEAD_INSTRUCTIONS` in peer-runtime
@@ -239,6 +243,9 @@ impl ExternalTurn<'_> {
                 allowed_tools.insert(ControlTool::MatterUpdate);
                 allowed_tools.insert(ControlTool::MatterPost);
                 allowed_tools.insert(ControlTool::MatterSubmit);
+                if self.task_commit.is_some() {
+                    allowed_tools.insert(ControlTool::CommitTaskChanges);
+                }
             }
         }
         let run_id = self
@@ -431,6 +438,7 @@ impl ExternalTurn<'_> {
             is_global,
             steward: self.steward.clone(),
             matter_host,
+            task_commit: self.task_commit.clone(),
         };
         Ok(ExternalLaunch {
             resources: observe(launch),
@@ -790,6 +798,7 @@ mod tests {
             role: HarnessRole::Direct,
             steward: None,
             matter_host: Some(matter_host.clone()),
+            task_commit: None,
         }
         .launch_resources(&instance, &identity, &cancel)
         .await
@@ -820,6 +829,7 @@ mod tests {
             role: HarnessRole::Direct,
             steward: None,
             matter_host: Some(matter_host.clone()),
+            task_commit: None,
         }
         .launch_resources(&instance, &identity, &cancel)
         .await
@@ -861,6 +871,7 @@ mod tests {
             role: HarnessRole::Worker,
             steward: None,
             matter_host: Some(matter_host),
+            task_commit: None,
         }
         .launch_resources(&instance, &identity, &cancel)
         .await

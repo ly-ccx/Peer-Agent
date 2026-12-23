@@ -137,8 +137,15 @@ impl CodexApprovalBridge {
             .ok_or("runtime_approval_missing")?
             .to_owned();
         if !current(&item) || !harness.direct_scope_covers(&item) {
+            let reason = if item["command"].as_str().is_some_and(|cmd| {
+                crate::harness::permissions::command_accesses_protected_resource(cmd)
+            }) {
+                "protected_command_denied"
+            } else {
+                "runtime_scope_mismatch"
+            };
             harness.resolve_direct_ticket(ticket, false).await?;
-            return Ok(Some(declined_codex_item(item)));
+            return Ok(Some(declined_codex_item_with_reason(item, reason)));
         }
         let call_id = if host.logical {
             harness.approval_identity(ticket, &item)?
@@ -326,31 +333,43 @@ impl CapabilityProvider for CodexApprovalBridge {
         let attachment_root = self.4.lock().ok().and_then(|slot| slot.clone());
         let (permission, scopes) = match capability {
             COMMAND => {
-                command_cwd(workspace, &args)
+                let cmd_str = args["command"].as_str().unwrap_or_default();
+                let allowed_cwd = command_cwd(workspace, &args)
                     .filter(|cwd| !cwd.starts_with(&home) || managed)
-                    .ok_or(CapabilityError("runtime_scope_mismatch"))?;
+                    .or_else(|| {
+                        is_readonly_inspection_command(cmd_str)
+                            .then(|| readonly_command_cwd(&args, &home, managed))
+                            .flatten()
+                    });
+                allowed_cwd.ok_or(CapabilityError("runtime_scope_mismatch"))?;
                 if args["command"].as_str().is_some_and(|cmd| {
                     crate::providers::tool_security::command_accesses_protected_with_attachments(
                         cmd,
                         attachment_root.as_deref(),
                     )
                 }) {
-                    return Err(CapabilityError("runtime_scope_mismatch"));
+                    return Err(CapabilityError("protected_command_denied"));
                 }
                 (ProviderPermission::Shell, Vec::new())
             }
             FILE => {
                 if args["type"] == "acpCommand" {
-                    command_cwd(workspace, &args)
+                    let cmd_str = args["command"].as_str().unwrap_or_default();
+                    let allowed_cwd = command_cwd(workspace, &args)
                         .filter(|cwd| !cwd.starts_with(&home) || managed)
-                        .ok_or(CapabilityError("runtime_scope_mismatch"))?;
+                        .or_else(|| {
+                            is_readonly_inspection_command(cmd_str)
+                                .then(|| readonly_command_cwd(&args, &home, managed))
+                                .flatten()
+                        });
+                    allowed_cwd.ok_or(CapabilityError("runtime_scope_mismatch"))?;
                     if args["command"].as_str().is_some_and(|cmd| {
                         crate::providers::tool_security::command_accesses_protected_with_attachments(
                             cmd,
                             attachment_root.as_deref(),
                         )
                     }) {
-                        return Err(CapabilityError("runtime_scope_mismatch"));
+                        return Err(CapabilityError("protected_command_denied"));
                     }
                     (ProviderPermission::Shell, Vec::new())
                 } else if args["type"] == "acpAccess" {
@@ -458,14 +477,106 @@ impl PreparedEffect for CodexEffect {
     }
 }
 
-fn declined_codex_item(mut item: Value) -> CodexObservation {
+fn declined_codex_item(item: Value) -> CodexObservation {
+    declined_codex_item_with_reason(item, "runtime_scope_mismatch")
+}
+
+fn declined_codex_item_with_reason(mut item: Value, reason_code: &'static str) -> CodexObservation {
     if let Some(obj) = item.as_object_mut() {
         obj.insert("status".into(), json!("declined"));
+        obj.insert("reasonCode".into(), json!(reason_code));
     }
     CodexObservation::Item {
         completed: true,
         item,
     }
+}
+
+pub(super) fn is_readonly_inspection_command(command: &str) -> bool {
+    if crate::input_diagnostic::shell::validate_command(command).is_err()
+        || super::permissions::command_accesses_protected_resource(command)
+    {
+        return false;
+    }
+    let Some(batch) = crate::providers::shell::diagnostic::commands(command) else {
+        return false;
+    };
+    if batch.is_empty() {
+        return false;
+    }
+    batch.iter().all(|argv| {
+        let Some(prog) = argv.first().map(String::as_str) else {
+            return false;
+        };
+        match prog {
+            "rg" | "grep" | "cat" | "head" | "tail" | "wc" | "ls" | "find" | "stat" | "pwd" => true,
+            "sed" => {
+                argv.iter().any(|a| a == "-n")
+                    && !argv.iter().any(|a| {
+                        a == "-i"
+                            || a.starts_with("-i")
+                            || a == "--in-place"
+                            || a.starts_with("--in-place=")
+                    })
+            }
+            "git" => {
+                let mut rest = argv.iter().skip(1).peekable();
+                while let Some(arg) = rest.peek().copied() {
+                    if arg == "-C" || arg == "--no-pager" {
+                        rest.next();
+                        if arg == "-C" {
+                            rest.next();
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let Some(sub) = rest.next().map(String::as_str) else {
+                    return false;
+                };
+                matches!(
+                    sub,
+                    "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "branch"
+                ) && !rest.any(|a| {
+                    a == "--output"
+                        || a.starts_with("--output=")
+                        || a == "-D"
+                        || a == "-d"
+                        || a == "-m"
+                        || a == "-M"
+                        || a == "--delete"
+                        || a == "--move"
+                        || a == "--force"
+                        || a == "-f"
+                        || a == "--ext-diff"
+                        || a == "--exec-path"
+                        || a.starts_with("--exec-path=")
+                })
+            }
+            _ => false,
+        }
+    })
+}
+
+pub(super) fn readonly_command_cwd<'a>(
+    args: &'a Value,
+    home: &Path,
+    managed: bool,
+) -> Option<&'a Path> {
+    let cwd = Path::new(args["cwd"].as_str()?);
+    if !cwd.is_absolute() || !cwd.is_dir() {
+        return None;
+    }
+    let canonical = cwd.canonicalize().ok()?;
+    if canonical.as_path() != cwd {
+        return None;
+    }
+    if (canonical.starts_with(home) && !managed)
+        || super::permissions::protected_runtime_path(&canonical)
+    {
+        return None;
+    }
+    Some(cwd)
 }
 
 pub(super) fn command_cwd<'a>(workspace: &Path, item: &'a Value) -> Option<&'a Path> {

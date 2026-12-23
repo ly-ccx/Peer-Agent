@@ -13,6 +13,7 @@ pub(super) struct RuntimeFields {
     pub live: Signal<RuntimeSnapshot>,
     pub subagents: Signal<HashMap<String, crate::state::subagent_roster::RosterState>>,
     pub roster: Signal<RuntimeSnapshot>,
+    pub projections: Signal<crate::state::Shard<crate::rpc::ProjectionSnapshot>>,
     bindings: Signal<HashMap<String, Option<RuntimeBinding>>>,
     pub routing: Signal<ModelRoutingState>,
     pub catalog: Signal<RuntimeCatalogState>,
@@ -162,6 +163,7 @@ impl RuntimeFields {
             live: signal(s.clone()),
             subagents: signal(s.subagent_rosters.clone()),
             roster: signal(roster_frame(s)),
+            projections: signal(s.projections.clone()),
             bindings: signal(bindings(s)),
             routing: signal(s.model_routing.clone()),
             catalog: signal(s.runtime_catalog.clone()),
@@ -188,17 +190,54 @@ impl RuntimeFields {
         })
     }
     pub fn publish(self, frame: Signal<RuntimeSnapshot>, latest: RuntimeSnapshot) {
-        self.roster.set(roster_frame(&latest));
-        self.bindings.set(bindings(&latest));
-        self.routing.set(latest.model_routing.clone());
-        self.catalog.set(latest.runtime_catalog.clone());
-        self.directory.set(latest.runtime_directory.clone());
-        self.error.set(latest.command_error.clone());
+        let next_roster = roster_frame(&latest);
+        if self.roster.with_untracked(|old| old != &next_roster) {
+            self.roster.set(next_roster);
+        }
+        if self
+            .projections
+            .with_untracked(|old| old != &latest.projections)
+        {
+            self.projections.set(latest.projections.clone());
+        }
+        let next_bindings = bindings(&latest);
+        if self.bindings.with_untracked(|old| old != &next_bindings) {
+            self.bindings.set(next_bindings);
+        }
+        if self
+            .routing
+            .with_untracked(|old| old != &latest.model_routing)
+        {
+            self.routing.set(latest.model_routing.clone());
+        }
+        if self
+            .catalog
+            .with_untracked(|old| old != &latest.runtime_catalog)
+        {
+            self.catalog.set(latest.runtime_catalog.clone());
+        }
+        if self
+            .directory
+            .with_untracked(|old| old != &latest.runtime_directory)
+        {
+            self.directory.set(latest.runtime_directory.clone());
+        }
+        if self
+            .error
+            .with_untracked(|old| old != &latest.command_error)
+        {
+            self.error.set(latest.command_error.clone());
+        }
         let unchanged = frame.with_untracked(|old| same_layout(old, &latest));
         if !unchanged {
             frame.set(latest.clone());
         }
-        self.subagents.set(latest.subagent_rosters.clone());
+        if self
+            .subagents
+            .with_untracked(|old| old != &latest.subagent_rosters)
+        {
+            self.subagents.set(latest.subagent_rosters.clone());
+        }
         self.live.set(latest);
     }
 }
@@ -377,4 +416,36 @@ fn layout_separates_live_usage_from_connection_recovery() {
     assert!(same_layout(&a, &b));
     b.generation += 1;
     assert!(!same_layout(&a, &b));
+}
+
+#[test]
+fn r41_streaming_message_delta_does_not_change_roster_bindings_or_projections() {
+    use crate::state::apply_wave1_verification_fixture;
+    let mut s1 = RuntimeSnapshot::default();
+    apply_wave1_verification_fixture(&mut s1);
+    let ws = s1.bots[0].workspace_id.clone();
+    let mut s2 = s1.clone();
+    let conv = s2.conversations.entry(ws).or_default();
+    conv.messages.push(crate::rpc::ConversationMessage {
+        id: "stream-delta-1".into(),
+        role: crate::rpc::ConversationRole::Assistant,
+        content: "streaming token delta ...".into(),
+        streaming: true,
+        ..Default::default()
+    });
+    // Mark first message already streaming so foreground flag doesn't flip:
+    let conv1 = s1
+        .conversations
+        .entry(s1.bots[0].workspace_id.clone())
+        .or_default();
+    conv1.messages.push(crate::rpc::ConversationMessage {
+        id: "stream-delta-1".into(),
+        role: crate::rpc::ConversationRole::Assistant,
+        content: "streaming ".into(),
+        streaming: true,
+        ..Default::default()
+    });
+    assert_eq!(roster_frame(&s1), roster_frame(&s2));
+    assert_eq!(bindings(&s1), bindings(&s2));
+    assert_eq!(s1.projections, s2.projections);
 }

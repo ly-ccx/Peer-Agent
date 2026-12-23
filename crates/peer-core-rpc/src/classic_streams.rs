@@ -81,6 +81,8 @@ struct StreamEntry {
     stream_id: String,
     conversation_id: String,
     assistant_message_id: String,
+    turn_id: Option<String>,
+    stream_failure: Option<Value>,
     started_at_ms: i64,
     running: bool,
     terminal_status: Option<String>,
@@ -213,6 +215,8 @@ impl ClassicStreamRegistry {
                 stream_id: stream_id.to_owned(),
                 conversation_id: conversation_id.to_owned(),
                 assistant_message_id: assistant_message_id.to_owned(),
+                turn_id: None,
+                stream_failure: None,
                 started_at_ms: now_epoch_ms(),
                 running: true,
                 terminal_status: None,
@@ -232,6 +236,33 @@ impl ClassicStreamRegistry {
             },
         );
         Ok(())
+    }
+
+    pub fn set_stream_identity(
+        &self,
+        stream_id: &str,
+        assistant_message_id: Option<&str>,
+        turn_id: Option<&str>,
+    ) {
+        if let Ok(mut inner) = self.inner.lock()
+            && let Some(entry) = inner.streams.get_mut(stream_id)
+        {
+            if let Some(id) = assistant_message_id.filter(|s| !s.is_empty()) {
+                entry.assistant_message_id = id.to_owned();
+            }
+            if let Some(turn) = turn_id.filter(|s| !s.is_empty()) {
+                entry.turn_id = Some(turn.to_owned());
+            }
+        }
+    }
+
+    pub fn set_stream_failure(&self, stream_id: &str, failure: Option<Value>) {
+        if let Ok(mut inner) = self.inner.lock()
+            && let Some(entry) = inner.streams.get_mut(stream_id)
+            && entry.running
+        {
+            entry.stream_failure = failure;
+        }
     }
 
     pub(crate) fn revision(&self, id: &str) -> Option<u64> {
@@ -759,7 +790,9 @@ impl ClassicStreamRegistry {
             "streamId": entry.stream_id,
             "conversationId": entry.conversation_id,
             "assistantMessageId": entry.assistant_message_id,
+            "turnId": entry.turn_id,
             "startedAt": entry.started_at_ms,
+            "createdAt": entry.started_at_ms,
             "streamRevision": entry.revision,
             "accumulatedText": entry.accumulated_text,
             "accumulatedThinking": entry.accumulated_thinking,
@@ -767,6 +800,7 @@ impl ClassicStreamRegistry {
             "isStreaming": entry.running,
             "terminalStatus": if entry.running { Value::Null } else { json!(entry.terminal_status) },
             "interrupted": if entry.running { false } else { entry.interrupted },
+            "streamFailure": if entry.running { Value::Null } else { entry.stream_failure.clone().unwrap_or(Value::Null) },
             "usage": entry.usage,
             "lifetimeUsage": entry.lifetime_usage,
             "pendingPermissions": pending_permissions,
@@ -923,5 +957,28 @@ mod tests {
                 .unwrap()
                 .contains("\"exitCode\":0")
         );
+    }
+}
+
+#[cfg(test)]
+mod r41_stream_identity_tests {
+    use super::*;
+    #[test]
+    fn reattach_preserves_stable_message_id_turn_id_created_at_and_failure() {
+        let reg = ClassicStreamRegistry::new();
+        let cancel = CancellationToken::new();
+        reg.register_stream("worker-s1", "conv-1", "external-worker-a1", cancel)
+            .unwrap();
+        reg.set_stream_identity("worker-s1", Some("external-worker-a1"), Some("turn-69"));
+        reg.set_stream_failure(
+            "worker-s1",
+            Some(json!({"code":"CANCELLED","causeCode":"CANCELLED"})),
+        );
+        reg.finish_stream("worker-s1", "aborted", true, None, None);
+        let snap = reg.reattach(Some("worker-s1"), Some("conv-1"));
+        assert_eq!(snap["assistantMessageId"], "external-worker-a1");
+        assert_eq!(snap["turnId"], "turn-69");
+        assert!(snap["createdAt"].as_i64().is_some());
+        assert_eq!(snap["streamFailure"]["code"], "CANCELLED");
     }
 }

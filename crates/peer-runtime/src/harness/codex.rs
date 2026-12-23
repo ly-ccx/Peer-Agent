@@ -926,9 +926,23 @@ impl CodexAppServerHarness {
     pub(super) fn direct_scope_covers(&self, item: &Value) -> bool {
         match item["type"].as_str() {
             Some("commandExecution") => {
-                super::codex_approval::command_cwd(&self.cwd, item).is_some()
-                    && item["command"].as_str().is_some_and(|command| {
-                        crate::input_diagnostic::shell::validate_command(command).is_ok()
+                let cmd_ok = item["command"].as_str().is_some_and(|command| {
+                    crate::input_diagnostic::shell::validate_command(command).is_ok()
+                });
+                if !cmd_ok {
+                    return false;
+                }
+                if super::codex_approval::command_cwd(&self.cwd, item).is_some() {
+                    return true;
+                }
+                let cmd_str = item["command"].as_str().unwrap_or_default();
+                super::codex_approval::is_readonly_inspection_command(cmd_str)
+                    && item["cwd"].as_str().is_some_and(|raw| {
+                        let cwd = std::path::Path::new(raw);
+                        cwd.is_absolute()
+                            && cwd.is_dir()
+                            && cwd.canonicalize().ok().as_deref() == Some(cwd)
+                            && !super::permissions::protected_runtime_path(cwd)
                     })
             }
             Some("fileChange") => {

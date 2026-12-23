@@ -248,6 +248,7 @@ impl ProjectAgentRunner {
                 control: external_control::LeadControl::for_turn(opts, remote_turn),
                 effects: Arc::clone(&content.matter_effects),
             }),
+            task_commit: None,
         }
         .launch_resources(&selection.instance, &frozen, cancel)
         .await?;

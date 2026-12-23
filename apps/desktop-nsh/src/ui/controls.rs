@@ -607,6 +607,249 @@ pub fn frost_checkbox(
         )
 }
 
+/// Pure reference-counted state machine for the shared running-dot pulse clock.
+/// Starts exactly once on `0 -> 1` visible mount, never restarts on `N -> N±1`,
+/// and stops immediately on `1 -> 0` so idle windows keep zero active timers.
+#[derive(Debug, Default)]
+pub(crate) struct PulseLedger {
+    pub(crate) refs: usize,
+    pub(crate) visible_refs: usize,
+    pub(crate) running: bool,
+    pub(crate) handle_id: u64,
+    pub(crate) starts: u64,
+    pub(crate) stops: u64,
+}
+
+impl PulseLedger {
+    /// Registers a mounted dot lifetime. Returns `true` if a new handle was created.
+    pub(crate) fn acquire_ref(&mut self) -> bool {
+        let created = self.refs == 0;
+        if created {
+            self.handle_id = self.handle_id.wrapping_add(1);
+        }
+        self.refs += 1;
+        created
+    }
+
+    /// Marks one mounted dot as visible. Returns `true` if the animation should start.
+    pub(crate) fn enter_visible(&mut self) -> bool {
+        self.visible_refs += 1;
+        if !self.running {
+            self.running = true;
+            self.starts += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Marks one mounted dot as no longer visible. Returns `true` if the animation should stop.
+    pub(crate) fn leave_visible(&mut self) -> bool {
+        if self.visible_refs > 0 {
+            self.visible_refs -= 1;
+            if self.visible_refs == 0 && self.running {
+                self.running = false;
+                self.stops += 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Unregisters a mounted dot lifetime. Returns `(should_stop, should_drop_handle)`.
+    pub(crate) fn release_ref(&mut self) -> (bool, bool) {
+        if self.refs > 0 {
+            self.refs -= 1;
+        }
+        if self.refs == 0 {
+            let stop = self.running;
+            if stop {
+                self.running = false;
+                self.stops += 1;
+            }
+            self.visible_refs = 0;
+            (stop, true)
+        } else {
+            (false, false)
+        }
+    }
+}
+
+struct SharedPulse {
+    opacity: nsh_core::element::AnimatedValue,
+    anim: nsh_core::element::Animation,
+    ledger: PulseLedger,
+}
+
+thread_local! {
+    static SHARED_PULSE: std::cell::RefCell<Option<SharedPulse>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn acquire_shared_pulse() -> nsh_core::element::AnimatedValue {
+    use nsh_core::element::{Animation, Easing, Timing, animated_value};
+    let opacity = SHARED_PULSE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(existing) = guard.as_mut() {
+            existing.ledger.acquire_ref();
+            return existing.opacity;
+        }
+        let opacity = animated_value(1.);
+        let fade = |to| {
+            Animation::timing(
+                &opacity,
+                to,
+                Timing::new(1000., Easing::EaseInOut).frame_rate(60.),
+            )
+        };
+        let anim = Animation::sequence([fade(0.68), fade(1.)]).looped(None);
+        let mut ledger = PulseLedger::default();
+        ledger.acquire_ref();
+        *guard = Some(SharedPulse {
+            opacity,
+            anim,
+            ledger,
+        });
+        opacity
+    });
+    cleanup(|| {
+        SHARED_PULSE.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let should_drop = if let Some(pulse) = guard.as_mut() {
+                let (should_stop, drop_handle) = pulse.ledger.release_ref();
+                if should_stop {
+                    pulse.anim.stop();
+                }
+                drop_handle
+            } else {
+                false
+            };
+            if should_drop {
+                *guard = None;
+            }
+        });
+    });
+    effect(move || {
+        if motion_visible() {
+            SHARED_PULSE.with(|slot| {
+                if let Some(pulse) = slot.borrow_mut().as_mut()
+                    && pulse.ledger.enter_visible()
+                {
+                    drop(pulse.anim.start());
+                }
+            });
+            cleanup(|| {
+                SHARED_PULSE.with(|slot| {
+                    if let Some(pulse) = slot.borrow_mut().as_mut()
+                        && pulse.ledger.leave_visible()
+                    {
+                        pulse.anim.stop();
+                    }
+                });
+            });
+        }
+    });
+    opacity
+}
+
+#[cfg(test)]
+mod pulse_ledger_tests {
+    use super::PulseLedger;
+
+    #[test]
+    fn shared_pulse_refcount_never_restarts_and_stops_when_idle() {
+        let mut l = PulseLedger::default();
+        // 0 -> 1
+        assert!(l.acquire_ref());
+        assert!(l.enter_visible());
+        assert_eq!(
+            (
+                l.refs,
+                l.visible_refs,
+                l.running,
+                l.handle_id,
+                l.starts,
+                l.stops
+            ),
+            (1, 1, true, 1, 1, 0)
+        );
+        // 1 -> 2
+        assert!(!l.acquire_ref());
+        assert!(!l.enter_visible());
+        assert_eq!(
+            (
+                l.refs,
+                l.visible_refs,
+                l.running,
+                l.handle_id,
+                l.starts,
+                l.stops
+            ),
+            (2, 2, true, 1, 1, 0)
+        );
+        // Rebuild one dot while the other remains mounted: zero restart, zero handle churn.
+        assert!(!l.leave_visible());
+        assert_eq!(l.release_ref(), (false, false));
+        assert!(!l.acquire_ref());
+        assert!(!l.enter_visible());
+        assert_eq!(
+            (
+                l.refs,
+                l.visible_refs,
+                l.running,
+                l.handle_id,
+                l.starts,
+                l.stops
+            ),
+            (2, 2, true, 1, 1, 0)
+        );
+        // Window goes background: stops animation but preserves handle while refs > 0.
+        assert!(!l.leave_visible());
+        assert!(l.leave_visible());
+        assert_eq!(
+            (
+                l.refs,
+                l.visible_refs,
+                l.running,
+                l.handle_id,
+                l.starts,
+                l.stops
+            ),
+            (2, 0, false, 1, 1, 1)
+        );
+        // Back to foreground: restarts same handle once.
+        assert!(l.enter_visible());
+        assert!(!l.enter_visible());
+        assert_eq!(
+            (
+                l.refs,
+                l.visible_refs,
+                l.running,
+                l.handle_id,
+                l.starts,
+                l.stops
+            ),
+            (2, 2, true, 1, 2, 1)
+        );
+        // 2 -> 1 -> 0: stops immediately on zero and signals handle drop.
+        assert!(!l.leave_visible());
+        assert_eq!(l.release_ref(), (false, false));
+        assert!(l.leave_visible());
+        assert_eq!(l.release_ref(), (false, true));
+        assert_eq!(
+            (
+                l.refs,
+                l.visible_refs,
+                l.running,
+                l.handle_id,
+                l.starts,
+                l.stops
+            ),
+            (0, 0, false, 1, 2, 2)
+        );
+    }
+}
+
 /// Solid semantic status dot with optional surface cutout ring (for avatar corners
 /// and Matter status indicators).
 pub fn status_dot(
@@ -625,17 +868,7 @@ pub fn status_dot(
         && !nsh_core::element::reduce_motion()
         && !crate::ui::surface_effects::capture()
     {
-        use nsh_core::element::{Animation, Easing, Timing, animated_value};
-        let opacity = animated_value(1.);
-        let fade = |to| {
-            Animation::timing(
-                &opacity,
-                to,
-                Timing::new(1000., Easing::EaseInOut).frame_rate(24.),
-            )
-        };
-        let pulse = Animation::sequence([fade(0.68), fade(1.)]).looped(None);
-        run_visible(pulse);
+        let opacity = acquire_shared_pulse();
         dot.bind_opacity(&opacity)
     } else {
         dot

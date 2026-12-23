@@ -2388,7 +2388,11 @@ impl MatterService {
             )
         })? {
             existing["deduped"] = json!(true);
+            existing["code"] = json!("active_dispatch");
             existing["reason"] = json!("active_dispatch");
+            existing["actionableHint"] = json!(
+                "An active dispatch slot already exists for this turn and target. To launch another independent read-only investigation in the same turn, pass parallel_split=true or a distinct subgoalId."
+            );
             if existing["pending"] == true {
                 existing["ok"] = json!(true);
                 return Ok(existing);

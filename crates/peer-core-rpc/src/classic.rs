@@ -1415,6 +1415,8 @@ fn format_tool_result_for_stream(result: &Value) -> String {
 pub(crate) struct WorkerConversationOutput {
     rpc: RpcConversationOutput,
     cancel: CancellationToken,
+    assistant_message_id: Option<String>,
+    turn_id: Option<String>,
 }
 
 impl WorkerConversationOutput {
@@ -1431,6 +1433,8 @@ impl WorkerConversationOutput {
                 conversation_id: String::new(),
             },
             cancel,
+            assistant_message_id: None,
+            turn_id: None,
         }
     }
 
@@ -1457,6 +1461,14 @@ impl WorkerConversationOutput {
         } else {
             "done"
         };
+        let stream_failure = match status {
+            "aborted" => Some(json!({"code": "CANCELLED", "causeCode": "CANCELLED"})),
+            "error" => error
+                .filter(|c| !c.trim().is_empty())
+                .map(|c| json!({"code": c, "causeCode": c})),
+            _ => None,
+        };
+        self.rpc.streams.set_stream_failure(&id, stream_failure);
         self.rpc
             .streams
             .finish_stream(&id, status, status != "done", None, None);
@@ -1476,6 +1488,10 @@ impl Drop for WorkerConversationOutput {
     fn drop(&mut self) {
         let id = self.rpc.stream_id.current();
         if !id.is_empty() {
+            self.rpc.streams.set_stream_failure(
+                &id,
+                Some(json!({"code": "CANCELLED", "causeCode": "CANCELLED"})),
+            );
             self.rpc
                 .streams
                 .finish_stream(&id, "aborted", true, None, None);
@@ -1484,6 +1500,23 @@ impl Drop for WorkerConversationOutput {
 }
 
 impl ConversationOutput for WorkerConversationOutput {
+    fn bind_message(&mut self, assistant_message_id: &str, turn_id: Option<&str>) {
+        if !assistant_message_id.is_empty() {
+            self.assistant_message_id = Some(assistant_message_id.to_owned());
+        }
+        if let Some(turn) = turn_id.filter(|s| !s.is_empty()) {
+            self.turn_id = Some(turn.to_owned());
+        }
+        let id = self.rpc.stream_id.current();
+        if !id.is_empty() {
+            self.rpc.streams.set_stream_identity(
+                &id,
+                self.assistant_message_id.as_deref(),
+                self.turn_id.as_deref(),
+            );
+        }
+    }
+
     fn publish<'a>(
         &'a mut self,
         event: ConversationEvent<'a>,
@@ -1493,10 +1526,18 @@ impl ConversationOutput for WorkerConversationOutput {
             if let ConversationEvent::Started { conversation_id } = event {
                 self.finish(None).await;
                 let id = format!("worker-{}", uuid::Uuid::new_v4());
+                let msg_id = self.assistant_message_id.as_deref().unwrap_or(&id);
                 self.rpc
                     .streams
-                    .register_stream(&id, conversation_id, &id, self.cancel.clone())
+                    .register_stream(&id, conversation_id, msg_id, self.cancel.clone())
                     .map_err(peer_runtime::capability::CapabilityError)?;
+                if self.turn_id.is_some() {
+                    self.rpc.streams.set_stream_identity(
+                        &id,
+                        Some(msg_id),
+                        self.turn_id.as_deref(),
+                    );
+                }
                 self.rpc.stream_id = StreamIdRef::Fixed(id.clone());
                 self.rpc.conversation_id = conversation_id.to_owned();
                 self.active_changed(&id).await;

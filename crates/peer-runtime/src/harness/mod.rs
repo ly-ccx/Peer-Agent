@@ -49,6 +49,13 @@ pub use media::{
     matches_image_magic, max_external_image_bytes,
 };
 pub(crate) mod permissions;
+
+/// Public read-only wrapper around the runtime protected-path policy so host
+/// adapters (e.g. `peer_control_workspace_read` and `commit_task_changes`) reuse
+/// the exact same single source of truth.
+pub fn is_protected_runtime_path(path: &std::path::Path) -> bool {
+    permissions::protected_runtime_path(path)
+}
 pub use permissions::{
     AcpPermissions, ClaudePermissions, CodexPermissions, RuntimePermissionDecision,
     RuntimePermissionTranslator, RuntimeToolAccess, runtime_file_target,

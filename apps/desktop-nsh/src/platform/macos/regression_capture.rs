@@ -2,6 +2,22 @@
 use super::*;
 pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
     let (paper, dark) = match suite {
+        "r41-subagent-cancelled-dedup-and-short-sha" => (
+            "r41-subagent-cancelled-dedup-and-short-sha-paper-2x.png",
+            "r41-subagent-cancelled-dedup-and-short-sha-obsidian-2x.png",
+        ),
+        "r41-subagent-awaiting-outcome-parity" => (
+            "r41-subagent-awaiting-outcome-parity-paper-2x.png",
+            "r41-subagent-awaiting-outcome-parity-obsidian-2x.png",
+        ),
+        "r41-scrubber-lens-hover" => (
+            "r41-scrubber-lens-hover-paper-2x.png",
+            "r41-scrubber-lens-hover-obsidian-2x.png",
+        ),
+        "r41-scrubber-search-active" => (
+            "r41-scrubber-search-active-paper-2x.png",
+            "r41-scrubber-search-active-obsidian-2x.png",
+        ),
         "r40-group-approval-card" => (
             "r40-group-approval-card-paper-2x.png",
             "r40-group-approval-card-obsidian-2x.png",
@@ -500,6 +516,7 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
             {
                 Some(RightPanelRoute::MatterDetail("r28".into()))
             } else if suite.starts_with("r36-subagent-")
+                || suite.starts_with("r41-subagent-")
                 || suite == "r37-subagent-equal-height-three-cards"
                 || suite == "r38-subagent-model-effort-local-time"
                 || matches!(
@@ -554,6 +571,14 @@ fn scene(suite: &str) -> &str {
 }
 pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
     let suite = scene(suite);
+    if suite.starts_with("r41-scrubber-") {
+        prepare_r41_scrubber(s);
+        return;
+    }
+    if suite.starts_with("r41-subagent-") {
+        prepare_r41_subagent(s, suite);
+        return;
+    }
     if suite.starts_with("r40-") {
         prepare_groups(s, dir, suite);
         return;
@@ -1826,6 +1851,119 @@ fn prepare_decision(s: &mut crate::state::RuntimeSnapshot, suite: &str) {
         p.actions.clear();
         p.items[0].action_ids.clear();
     }
+}
+
+fn prepare_r41_scrubber(s: &mut crate::state::RuntimeSnapshot) {
+    let ws = s.bots[0].workspace_id.clone();
+    let mut rows = Vec::new();
+    let prompts = [
+        "先把主会话的 Frost 主题对比度对齐到 AA",
+        "检查侧栏六 Bot 静息 CPU 采样结果",
+        "[Image #1] 这个空白是什么原因？",
+        "把子 Agent 执行页重复气泡和丢步数修掉",
+        "顶栏状态胶囊要和正文保持同一真值源",
+        "工作区副条换成 8 位短 SHA 去掉悬空圆点",
+        "隔离 worktree 暴露受控 commit_task_changes",
+        "蓝点呼吸动画改为共享引用计数时钟",
+        "runtime_fields 补上 roster 与 bindings 相等性短路",
+        "解除 credentials 和 vault 源码目录误伤",
+        "打通 peer_control_workspace_read 跨目录只读",
+        "ordinary_read 补入 local.git.query 和 local.image.read",
+        "只读沙箱支持 rg、grep 和只读 git status",
+        "补充 Frost 对话刻度导航尺与悬停预览浮层",
+        "会话内搜索支持 Command+F 和上下循环跳转",
+        "验证短对话小于四轮时自动隐身",
+        "预览卡中央选中行保留两行完整摘要",
+        "搜索命中回合的刻度以品牌蓝轻亮标出",
+        "核对五份受保护文件零字节改动",
+        "核对原版应用图标逐字节未变化",
+        "先补打 r40 checkpoint 本地提交再打 r41",
+        "完成 Paper 和 Obsidian 双主题 2x 实拍",
+        "确认零新增后台定时器保持空闲 0% CPU",
+        "输出最终签名 DMG 和 receipt.md",
+    ];
+    for (i, prompt) in prompts.iter().enumerate() {
+        let min = i % 60;
+        let hr = 18 + (i / 60);
+        rows.push(json!({
+            "id": format!("scrub-u-{i}"),
+            "role": "user",
+            "content": prompt,
+            "createdAt": format!("2026-12-23T{hr:02}:{min:02}:00+08:00"),
+        }));
+        rows.push(json!({
+            "id": format!("scrub-a-{i}"),
+            "role": "assistant",
+            "content": format!("已完成第 {} 项核对：{}。界面样式与静息性能指标均已达标。", i + 1, prompt.replace("[Image #1] ", "")),
+            "createdAt": format!("2026-12-23T{hr:02}:{min:02}:12+08:00"),
+        }));
+    }
+    let decoded = crate::rpc::decode_read_conversation(&json!({"messages": rows}));
+    let thread = s.conversations.entry(ws).or_default();
+    thread.messages = decoded.messages.into();
+    thread.has_older = false;
+}
+
+fn prepare_r41_subagent(s: &mut crate::state::RuntimeSnapshot, suite: &str) {
+    use crate::rpc::{MatterDetailSnapshot, MatterRunItem, MatterWorktreeFacts};
+    let awaiting = suite == "r41-subagent-awaiting-outcome-parity";
+    let ws = s.bots[0].workspace_id.clone();
+    s.bots[0].path = String::new();
+    let wt_path = "/Users/demo/.peer-agent/goal-plans/worktrees/w-r41".to_owned();
+    let full_sha = "9010cd823241f1abbd63ebf32cd3a42e2912070c".to_owned();
+    let run = MatterRunItem {
+        session_id: "r28-run".into(),
+        run_id: "r28-0".into(),
+        worker_conversation_id: Some("worker-r41".into()),
+        role_label: "子 Agent".into(),
+        state: if awaiting { "unknown" } else { "settled" }.into(),
+        host_status: Some(
+            if awaiting {
+                "awaiting_outcome"
+            } else {
+                "cancelled"
+            }
+            .into(),
+        ),
+        failure_code: awaiting.then(|| "execution_outcome_unknown".into()),
+        model: Some("gpt-6.3-astra".into()),
+        effort: Some("medium".into()),
+        executor_kind: "codex".into(),
+        worktree_path: Some(wt_path.clone()),
+        base_sha: Some(full_sha.clone()),
+        summary: if awaiting {
+            "执行收尾未获回执确认，等待核对。"
+        } else {
+            "已按请求取消。"
+        }
+        .into(),
+        ..Default::default()
+    };
+    s.matter_details.insert(
+        "r28".into(),
+        MatterDetailSnapshot {
+            workspace_id: ws,
+            matter_id: "r28".into(),
+            number: 69,
+            title: "用执行预设和本轮职责替代界面上的「子 Agent」".into(),
+            goal: "验证取消态与待核对态顶栏/正文一致、零重复气泡、短 SHA 与零悬空圆点。".into(),
+            spec_markdown: "r41 隔离实拍夹具。".into(),
+            runs: vec![run],
+            status: if awaiting {
+                "awaiting_outcome"
+            } else {
+                "cancelled"
+            }
+            .into(),
+            worktree_facts: Some(MatterWorktreeFacts {
+                worktree_path: Some(wt_path),
+                base_ref: Some(full_sha),
+                branch: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
 }
 
 fn prepare_groups(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {

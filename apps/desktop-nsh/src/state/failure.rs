@@ -116,7 +116,12 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "已暂停自动重试，请确认是否继续检查这个任务。",
             "Automatic retries paused. Review whether to continue.",
         ),
-        "cancelled" | "canceled" => ("已取消。", "Cancelled."),
+        "cancelled" | "canceled" => ("已取消", "Cancelled"),
+        "interrupted" => ("本轮已中断。", "This turn was interrupted."),
+        "missing_delivery" | "missing_delivery_report" => (
+            "本轮未收到完整交付报告。",
+            "No complete delivery report was submitted.",
+        ),
         _ if unknown => (
             "还无法确认上次执行结果，请先核对。",
             "Check the previous result before proceeding.",
@@ -141,6 +146,18 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "上次操作可能已经生效。请核对已有记录和实际结果，避免重复执行。"
         } else {
             "The action may have taken effect. Check the records before repeating it."
+        }
+    } else if matches!(key.as_str(), "cancelled" | "canceled" | "interrupted") {
+        if zh {
+            "本次执行已提前停止。如需继续，请先查看已有记录，再重新派发。"
+        } else {
+            "This execution stopped early. Review existing records before running again."
+        }
+    } else if matches!(key.as_str(), "missing_delivery" | "missing_delivery_report") {
+        if zh {
+            "执行已结束，但未提交可验收的交付报告。请核对过程记录后决定是否补交或重跑。"
+        } else {
+            "Execution ended without a delivery report. Check the trace before retrying."
         }
     } else if matches!(
         key.as_str(),
@@ -215,4 +232,29 @@ fn diagnostics_only_copy_known_fields() {
             .copy
             .ends_with("diagnosticId=diag-7788")
     );
+}
+
+#[test]
+fn r41_cancelled_unknown_and_missing_delivery_copy() {
+    let c_zh = present("CANCELLED", "", true, true);
+    assert_eq!(c_zh.title, "已取消");
+    assert!(!c_zh.unknown);
+    assert_eq!(present("cancelled", "", true, false).title, "Cancelled");
+
+    let u_zh = present("execution_outcome_unknown", "", true, true);
+    assert!(u_zh.unknown);
+    assert_eq!(u_zh.title, "还无法确认上次执行结果，请先核对。");
+
+    let m_zh = present("missing_delivery", "", true, true);
+    assert!(!m_zh.unknown);
+    assert_eq!(m_zh.title, "本轮未收到完整交付报告。");
+    assert!(
+        present("missing_delivery", "", true, false)
+            .title
+            .contains("delivery report")
+    );
+
+    let i_zh = present("interrupted", "", true, true);
+    assert!(!i_zh.unknown);
+    assert_eq!(i_zh.title, "本轮已中断。");
 }

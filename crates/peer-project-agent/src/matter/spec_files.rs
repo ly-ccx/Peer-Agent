@@ -195,7 +195,7 @@ impl WorkerSpecification {
             "Put the complete delivery report in your final reply. The host stores it as report.md."
         };
         let workspace_guidance = if is_worktree {
-            "Perform repository edits, commands, and verification in the current managed Git worktree; commit cleanly if you made code changes (having zero commits is valid when no code change is needed)."
+            "Perform repository edits, commands, and verification in the current managed Git worktree; when committing code changes inside this isolated worktree, prefer the host-managed peer_control commit_task_changes tool instead of raw git add/git commit inside the sandboxed shell (having zero commits is valid when no code change is needed)."
         } else {
             "Complete the requested local operations, investigation, and verification directly in the current authorized workspace and write a clear report; do not create unnecessary git commits."
         };
@@ -234,7 +234,7 @@ impl WorkerSpecification {
         let text = String::from_utf8(slice.bytes).map_err(|_| "matter_worker_spec_unavailable")?;
         validate_artifact_text(&text, "spec").map_err(|_| "matter_worker_spec_unavailable")?;
         let workspace_guidance = if is_worktree {
-            "Perform repository work in the current managed Git worktree (commit cleanly if you made code changes; zero commits is valid when no code change is needed) and deliver the full report in your final reply."
+            "Perform repository work in the current managed Git worktree (when committing code changes, prefer commit_task_changes instead of raw git add/commit inside a sandboxed shell; zero commits is valid when no code change is needed) and deliver the full report in your final reply."
         } else {
             "Complete the requested local work directly in the current authorized workspace (no unnecessary git commits needed) and deliver the full report in your final reply."
         };

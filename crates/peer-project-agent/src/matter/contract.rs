@@ -390,7 +390,7 @@ fn readonly_inheritance() {
     assert!(serde_json::from_value::<ExecutionContract>(wire).is_err());
 }
 
-pub(crate) const REPORT_FORMAT: &str = "Write report.md in clear, concise Markdown. Summarize the scope, objective actions/evidence observed, key findings or results, and any uncovered gaps directly in natural Markdown (do not append a JSON manifest block). For in-place general, ops, or research tasks: complete the requested work directly in the workspace without creating unnecessary git commits. Only when running in an isolated managed git worktree with code changes should you commit cleanly in the worktree (zero commits is valid when no code change is needed).";
+pub(crate) const REPORT_FORMAT: &str = "Write report.md in clear, concise Markdown. Summarize the scope, objective actions/evidence observed, key findings or results, and any uncovered gaps directly in natural Markdown (do not append a JSON manifest block). For in-place general, ops, or research tasks: complete the requested work directly in the workspace without creating unnecessary git commits. Only when running in an isolated managed git worktree with code changes should you commit cleanly using the host-managed commit_task_changes tool when available (avoid raw git add/commit in sandboxed shells; zero commits is valid when no code change is needed).";
 
 #[test]
 fn delivery_admission_matrix() {

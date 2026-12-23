@@ -75,6 +75,19 @@ pub fn task_workspace_card(
         strings,
     ));
     provide_context(super::worker_stream::WorkerLabel(identity));
+    let stage_has_failure = run.is_failed()
+        || run.state == "unknown"
+        || run.host_status.as_deref() == Some("awaiting_outcome");
+    let run_status_hint =
+        if run.state == "unknown" || run.host_status.as_deref() == Some("awaiting_outcome") {
+            "unknown"
+        } else if run.host_status.as_deref() == Some("cancelled") {
+            "cancelled"
+        } else {
+            run.state.as_str()
+        };
+    provide_context(super::worker_stream::RunStatus(run_status_hint.to_owned()));
+    provide_context(super::worker_stream::StageHasFailure(stage_has_failure));
     effect(move || {
         identity.set(session.with(|s| super::worker_stream::identity(&frozen, &key, s, strings)))
     });
@@ -137,54 +150,35 @@ pub fn task_workspace_card(
                 ),
         )
         .justify_between();
-    let mut tools =
-        island(true).child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .rounded(px(14.))
-                .px(px(10.))
-                .py(px(5.))
-                .bg(p.control_hover)
-                .child(status_dot(
-                    if active {
-                        StatusTone::Running
-                    } else if run.is_failed() {
-                        StatusTone::Error
-                    } else {
-                        StatusTone::Idle
-                    },
-                    6.,
-                    None,
-                    p,
-                ))
-                .child(executor_brand_icon(
-                    &run.executor_kind,
-                    run.manifest_id.as_deref(),
-                    15.,
-                    dark,
-                ))
-                .child(
-                    view()
-                        .min_w_0()
-                        .max_w(px((width * 0.3).clamp(90., 300.)))
-                        .child(super::worker_transcript::identity_view(theme, identity)),
-                )
-                .child(view().flex_shrink_0().child(label(String::from(
-                    if run.state == "stopping" {
-                        "停止中"
-                    } else if active {
-                        "执行中"
-                    } else if run.is_failed() {
-                        "执行异常"
-                    } else if matches!(run.state.as_str(), "completed" | "settled" | "accepted") {
-                        "已完成"
-                    } else {
-                        "执行记录"
-                    },
-                )))),
-        );
+    let (capsule_tone, capsule_label) = run_status_capsule(run, active);
+    let mut tools = island(true).child(
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(14.))
+            .px(px(10.))
+            .py(px(5.))
+            .bg(p.control_hover)
+            .child(status_dot(capsule_tone, 6., None, p))
+            .child(executor_brand_icon(
+                &run.executor_kind,
+                run.manifest_id.as_deref(),
+                15.,
+                dark,
+            ))
+            .child(
+                view()
+                    .min_w_0()
+                    .max_w(px((width * 0.3).clamp(90., 300.)))
+                    .child(super::worker_transcript::identity_view(theme, identity)),
+            )
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .child(label(capsule_label.to_owned())),
+            ),
+    );
     tools = tools
         .child(icon_button(
             theme,
@@ -232,17 +226,14 @@ pub fn task_workspace_card(
             .worktree_facts
             .as_ref()
             .filter(|f| f.worktree_path.as_ref() == Some(&path));
-        let base = facts
+        let base_raw = facts
             .and_then(|f| f.base_ref.as_deref())
             .or(run.base_sha.as_deref())
             .unwrap_or("基线未确认");
         let branch = facts
             .and_then(|f| f.branch.as_deref())
             .unwrap_or("隔离工作区");
-        let repo = workspace_fallback_path
-            .rsplit('/')
-            .next()
-            .unwrap_or_default();
+        let subbar_label = format_worktree_subbar(workspace_fallback_path, base_raw, branch);
         let expanded = signal(false);
         stage = stage.child(
             view()
@@ -260,7 +251,7 @@ pub fn task_workspace_card(
                         .child(peer_icon(Icon::GitBranch, 14., p.graphite_soft))
                         .child(
                             view().flex_1().min_w_0().child(
-                                text(format!("{repo}   ·   {base}   /   {branch}"))
+                                text(subbar_label)
                                     .font_family(FONT_STACK_MONO)
                                     .text_size(px(11.))
                                     .truncate()
@@ -403,12 +394,13 @@ pub fn task_workspace_card(
             ));
         }
     }
-    if run.is_failed() || run.state == "unknown" {
-        let code = if run.state == "unknown" {
-            "execution_outcome_unknown"
-        } else {
-            run.failure_code.as_deref().unwrap_or_default()
-        };
+    if stage_has_failure {
+        let code =
+            if run.state == "unknown" || run.host_status.as_deref() == Some("awaiting_outcome") {
+                "execution_outcome_unknown"
+            } else {
+                run.failure_code.as_deref().unwrap_or_default()
+            };
         stage = stage.child(
             view()
                 .px(px(24.))
@@ -543,6 +535,59 @@ pub fn task_workspace_card(
     }
 }
 
+pub(crate) fn run_status_capsule(run: &MatterRunItem, active: bool) -> (StatusTone, &'static str) {
+    if run.state == "stopping" {
+        return (StatusTone::Running, "停止中");
+    }
+    if active || matches!(run.state.as_str(), "active" | "running") {
+        return (StatusTone::Running, "执行中");
+    }
+    if run.state == "unknown" || run.host_status.as_deref() == Some("awaiting_outcome") {
+        return (StatusTone::Warning, "待核对");
+    }
+    if run.host_status.as_deref() == Some("cancelled") {
+        return (StatusTone::Idle, "已取消");
+    }
+    if run.is_failed() {
+        return (StatusTone::Error, "执行异常");
+    }
+    if matches!(
+        run.host_status.as_deref(),
+        Some("completed" | "accepted" | "result_ready")
+    ) || matches!(run.state.as_str(), "completed" | "settled" | "accepted")
+    {
+        return (StatusTone::Idle, "已完成");
+    }
+    (StatusTone::Idle, "执行记录")
+}
+
+pub(crate) fn format_worktree_subbar(
+    workspace_fallback_path: &str,
+    base_raw: &str,
+    branch: &str,
+) -> String {
+    let repo = workspace_fallback_path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty());
+    let base_display = if base_raw.len() == 40 && base_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        &base_raw[..8]
+    } else {
+        base_raw
+    };
+    let head = match repo {
+        Some(r) if !base_display.is_empty() => format!("{r} · {base_display}"),
+        Some(r) => r.to_owned(),
+        None => base_display.to_owned(),
+    };
+    if head.is_empty() {
+        branch.to_owned()
+    } else {
+        format!("{head} / {branch}")
+    }
+}
+
 #[test]
 fn breadcrumb_ends_before_executor() {
     let source = include_str!("task_workspace.rs");
@@ -560,5 +605,66 @@ fn breadcrumb_ends_before_executor() {
             .unwrap()
             .1
             .contains("ChevronRight")
+    );
+}
+
+#[test]
+fn r41_status_capsule_and_subbar_matrix() {
+    let make_run =
+        |state: &str, host_status: Option<&str>, failure_code: Option<&str>| MatterRunItem {
+            state: state.to_owned(),
+            host_status: host_status.map(str::to_owned),
+            failure_code: failure_code.map(str::to_owned),
+            ..Default::default()
+        };
+    assert_eq!(
+        run_status_capsule(&make_run("stopping", None, None), true),
+        (StatusTone::Running, "停止中")
+    );
+    assert_eq!(
+        run_status_capsule(&make_run("active", None, None), true),
+        (StatusTone::Running, "执行中")
+    );
+    assert_eq!(
+        run_status_capsule(&make_run("unknown", None, None), false),
+        (StatusTone::Warning, "待核对")
+    );
+    assert_eq!(
+        run_status_capsule(&make_run("settled", Some("awaiting_outcome"), None), false),
+        (StatusTone::Warning, "待核对")
+    );
+    assert_eq!(
+        run_status_capsule(&make_run("settled", Some("cancelled"), None), false),
+        (StatusTone::Idle, "已取消")
+    );
+    assert_eq!(
+        run_status_capsule(&make_run("settled", Some("failed"), Some("boom")), false),
+        (StatusTone::Error, "执行异常")
+    );
+    assert_eq!(
+        run_status_capsule(&make_run("settled", Some("completed"), None), false),
+        (StatusTone::Idle, "已完成")
+    );
+    assert_eq!(
+        run_status_capsule(&make_run("settled", Some("result_ready"), None), false),
+        (StatusTone::Idle, "已完成")
+    );
+
+    let full_sha = "9010cd823241f1abbd63ebf32cd3a42e2912070c";
+    assert_eq!(
+        format_worktree_subbar("", full_sha, "隔离工作区"),
+        "9010cd82 / 隔离工作区"
+    );
+    assert_eq!(
+        format_worktree_subbar("/foo/bar/", full_sha, "feat/r41"),
+        "bar · 9010cd82 / feat/r41"
+    );
+    assert_eq!(
+        format_worktree_subbar("/foo/bar", "main", "feat/r41"),
+        "bar · main / feat/r41"
+    );
+    assert_eq!(
+        format_worktree_subbar("", "main", "隔离工作区"),
+        "main / 隔离工作区"
     );
 }

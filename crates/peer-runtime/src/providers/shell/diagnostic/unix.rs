@@ -45,7 +45,7 @@ pub(super) fn volumes(mut selectors: Vec<String>, human: bool) -> Result<String,
 pub(super) fn target(path: &Path, op: &Op) -> rustix::io::Result<OwnedFd> {
     if matches!(
         op,
-        Op::File(_) | Op::Directory(_, None, _) | Op::Occupancy(_, 0)
+        Op::File(_) | Op::AppendFile(_) | Op::Directory(_, None, _) | Op::Occupancy(_, 0)
     ) && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
     {
         let root = directory(parent)?;

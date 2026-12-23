@@ -49,6 +49,7 @@ pub static MANAGED: LazyLock<Vec<ManagedAction>> = LazyLock::new(|| {
         ("matter_dispatch", "matter dispatch"),
         ("matter_post", "matter post"),
         ("matter_submit", "matter submit"),
+        ("commit_task_changes", "worktree commit"),
     ] {
         routes.push(ManagedAction {
             wire,

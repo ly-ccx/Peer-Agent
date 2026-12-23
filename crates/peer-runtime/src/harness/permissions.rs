@@ -308,6 +308,39 @@ pub(super) fn is_env_template_name(lower_name: &str) -> bool {
     matches!(lower_name, ".env.example" | ".env.sample" | ".env.template")
 }
 
+fn is_source_dir_context(parts: &[String], index: usize) -> bool {
+    let has_sensitive_ancestor = parts[..index].iter().any(|seg| {
+        matches!(
+            seg.as_str(),
+            ".peer-agent"
+                | ".claude"
+                | ".ssh"
+                | ".gnupg"
+                | ".aws"
+                | ".azure"
+                | ".kube"
+                | ".docker"
+                | ".password-store"
+                | ".secrets"
+                | "library"
+                | "keychains"
+                | "keyrings"
+                | "appdata"
+                | ".config"
+                | ".local"
+        )
+    });
+    if has_sensitive_ancestor {
+        return false;
+    }
+    parts[..index].iter().any(|seg| {
+        matches!(
+            seg.as_str(),
+            "src" | "crates" | "packages" | "apps" | "lib" | "modules" | "internal" | "pkg" | "cmd"
+        )
+    })
+}
+
 pub(crate) fn protected_runtime_path(path: &Path) -> bool {
     let lower = path.to_string_lossy().to_lowercase();
     if [
@@ -329,72 +362,79 @@ pub(crate) fn protected_runtime_path(path: &Path) -> bool {
     {
         return true;
     }
-    path.to_string_lossy()
+    if path
+        .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase()
         .ends_with(".config/gh/hosts.yml")
-        || path.components().any(|component| {
-            let Component::Normal(name) = component else {
-                return false;
-            };
-            let name = name.to_string_lossy().to_lowercase();
-            if is_env_template_name(&name) {
-                return false;
-            }
-            matches!(
-                name.as_str(),
-                ".git"
-                    | ".azure"
-                    | ".password-store"
-                    | ".secrets"
-                    | "secrets"
-                    | "keychains"
-                    | "keyrings"
-                    | "vault"
-                    | "protect"
-                    | "credential manager"
-                    | "firefox"
-                    | "chromium"
-                    | "google chrome"
-                    | "chrome"
-                    | "microsoft edge"
-                    | "brave-browser"
-                    | "safari"
-                    | ".claude"
-                    | ".peer-agent"
-                    | ".ssh"
-                    | "credentials"
-                    | "credentials.json"
-                    | "credentials.vault.json"
-                    | ".git-credentials"
-                    | ".netrc"
-                    | ".aws"
-                    | ".gnupg"
-                    | ".npmrc"
-                    | ".pypirc"
-                    | ".docker"
-                    | ".kube"
-                    | "webhook-sources.json"
-                    | "id_rsa"
-            ) || name.starts_with(".env")
-                || [
-                    "id_rsa",
-                    "id_ed25519",
-                    "id_dsa",
-                    "cookies",
-                    "login data",
-                    "local state",
-                    "key4.db",
-                    "key3.db",
-                    "logins.json",
-                    "signons.sqlite",
-                    "web data",
-                    "cookies.sqlite",
-                ]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-                || name.contains(".keychain")
+    {
+        return true;
+    }
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()),
+            _ => None,
         })
+        .collect();
+    parts.iter().enumerate().any(|(idx, name)| {
+        if is_env_template_name(name) {
+            return false;
+        }
+        if matches!(name.as_str(), "credentials" | "vault" | "protect") {
+            return !is_source_dir_context(&parts, idx);
+        }
+        matches!(
+            name.as_str(),
+            ".git"
+                | ".azure"
+                | ".password-store"
+                | ".secrets"
+                | "secrets"
+                | "keychains"
+                | "keyrings"
+                | "credential manager"
+                | "firefox"
+                | "chromium"
+                | "google chrome"
+                | "chrome"
+                | "microsoft edge"
+                | "brave-browser"
+                | "safari"
+                | ".claude"
+                | ".peer-agent"
+                | ".ssh"
+                | "credentials.json"
+                | "credentials.vault.json"
+                | ".git-credentials"
+                | ".netrc"
+                | ".aws"
+                | ".gnupg"
+                | ".npmrc"
+                | ".pypirc"
+                | ".docker"
+                | ".kube"
+                | "webhook-sources.json"
+                | "id_rsa"
+        ) || name.starts_with(".env")
+            || [
+                "id_rsa",
+                "id_ed25519",
+                "id_dsa",
+                "cookies",
+                "login data",
+                "local state",
+                "key4.db",
+                "key3.db",
+                "logins.json",
+                "signons.sqlite",
+                "web data",
+                "cookies.sqlite",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || name.contains(".keychain")
+    })
 }
 
 pub(crate) fn command_accesses_protected_resource(command: &str) -> bool {
@@ -696,5 +736,45 @@ mod tests {
                 "claude ask bash must reject mutating/traversal attachment command: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn r41_source_dirs_allowed_while_sensitive_stores_stay_blocked() {
+        assert!(!protected_runtime_path(Path::new(
+            "/repo/crates/peer-runtime/src/credentials/mod.rs"
+        )));
+        assert!(!protected_runtime_path(Path::new(
+            "/repo/crates/peer-core-rpc/src/vault/mod.rs"
+        )));
+        assert!(!protected_runtime_path(Path::new(
+            "/repo/apps/web/src/protect/guard.ts"
+        )));
+        assert!(!protected_runtime_path(Path::new("/repo/.env.example")));
+
+        assert!(protected_runtime_path(Path::new(
+            "/Users/alice/.peer-agent/credentials.vault.json"
+        )));
+        assert!(protected_runtime_path(Path::new(
+            "/Users/alice/.peer-agent/credentials/store"
+        )));
+        assert!(protected_runtime_path(Path::new(
+            "/Users/alice/.ssh/id_rsa"
+        )));
+        assert!(protected_runtime_path(Path::new("/repo/.env")));
+        assert!(protected_runtime_path(Path::new(
+            "/repo/src/credentials.json"
+        )));
+        assert!(protected_runtime_path(Path::new(
+            "/repo/src/credentials.vault.json"
+        )));
+        assert!(protected_runtime_path(Path::new(
+            "/Users/alice/Library/Keychains/login.keychain-db"
+        )));
+        assert!(protected_runtime_path(Path::new(
+            "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies"
+        )));
+        assert!(protected_runtime_path(Path::new(
+            "/Users/alice/vault/secret.txt"
+        )));
     }
 }

@@ -67,7 +67,7 @@ pub(super) fn filters(args: &[&str]) -> Option<(Filter, usize)> {
         "grep" | "rg" => {
             let mut n = 1;
             let mut flags = String::new();
-            while n < args.len() && short(args[n], "invEF") {
+            while n < args.len() && short(args[n], "invEFrR") {
                 flags.push_str(args[n]);
                 n += 1
             }

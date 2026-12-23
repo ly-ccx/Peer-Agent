@@ -142,11 +142,12 @@ pub(crate) struct ExternalControlProvider {
     pub is_global: bool,
     pub steward: Option<GlobalSteward>,
     pub matter_host: Option<MatterControlHost>,
+    pub task_commit: Option<crate::worktree::TaskCommitProvider>,
 }
 
 impl CapabilityProvider for ExternalControlProvider {
     fn manifests(&self) -> Vec<(String, Value)> {
-        [
+        let base = [
             ("peer_control_workspace_read", WORKSPACE),
             ("peer_control_memory_read", READ),
             ("peer_control_memory_propose", PROPOSE),
@@ -168,7 +169,11 @@ impl CapabilityProvider for ExternalControlProvider {
             "capabilityId":id,"displayName":name,"description":"Peer control for the active external attempt.",
             "sideEffectLevel":if matches!(id, WORKSPACE | READ | MATTER_LIST | MATTER_READ | GLOBAL_LIST | GLOBAL_INSPECT) {"L1"} else {"L2"},
             "modeScopes":["project_agent"],"inputSchema":{"type":"object"},
-        }))).chain(crate::orchestration::services::manifests()).collect()
+        }))).chain(crate::orchestration::services::manifests());
+        match &self.task_commit {
+            Some(commit) => base.chain(commit.manifests()).collect(),
+            None => base.collect(),
+        }
     }
 
     fn prepare(
@@ -226,18 +231,35 @@ impl CapabilityProvider for ExternalControlProvider {
             )
             .prepare(capability, args, workspace, home);
         }
+        if capability == peer_store::vault_rules::TASK_COMMIT_CAPABILITY {
+            if matches!(self.role, HarnessRole::Direct) || self.matter_id.is_none() {
+                return Err(CapabilityError("runtime_scope_mismatch"));
+            }
+            let Some(mut commit) = self.task_commit.clone() else {
+                return Err(CapabilityError("worktree_identity_mismatch"));
+            };
+            return commit.prepare(capability, args, workspace, home);
+        }
         if capability == WORKSPACE {
-            let relative = args["path"]
+            let requested = args["path"]
                 .as_str()
                 .ok_or(CapabilityError("tool_arguments_invalid"))?;
-            let joined = workspace.join(relative);
+            let requested_path = Path::new(requested);
+            let is_abs = requested_path.is_absolute();
+            let joined = if is_abs {
+                requested_path.to_path_buf()
+            } else {
+                workspace.join(requested)
+            };
             let canonical = joined
                 .canonicalize()
                 .map_err(|_| CapabilityError("file_unavailable"))?;
-            if !canonical.starts_with(workspace)
-                || canonical != joined
-                || canonical.starts_with(home)
-                    && !workspace.starts_with(home.join("goal-plans/worktrees"))
+            let in_workspace = canonical.starts_with(workspace);
+            let in_data_home = canonical.starts_with(home);
+            let worktree_root = workspace.starts_with(home.join("goal-plans/worktrees"));
+            if canonical != joined
+                || (in_data_home && !(worktree_root && in_workspace))
+                || peer_runtime::harness::is_protected_runtime_path(&canonical)
             {
                 return Err(CapabilityError("runtime_scope_mismatch"));
             }
@@ -246,13 +268,25 @@ impl CapabilityProvider for ExternalControlProvider {
             let mut providers = ProviderRegistry::for_project_agent();
             let allow = ["local.file.read".to_owned()];
             let projection = providers.project_for_mode(RuntimeMode::ProjectAgent, Some(&allow))?;
-            let mut read_args = json!({"path": relative});
+            let (read_root, read_path) = if in_workspace {
+                (workspace, requested.to_owned())
+            } else {
+                let parent = canonical
+                    .parent()
+                    .ok_or(CapabilityError("runtime_scope_mismatch"))?;
+                let file_name = canonical
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or(CapabilityError("file_unavailable"))?;
+                (parent, file_name.to_owned())
+            };
+            let mut read_args = json!({"path": read_path});
             for (key, alias) in [("start_line", "startLine"), ("end_line", "endLine")] {
                 if let Some(line) = args.get(key).or_else(|| args.get(alias)) {
                     read_args[key] = line.clone();
                 }
             }
-            return providers.prepare(&projection, "read_file", read_args, workspace, home);
+            return providers.prepare(&projection, "read_file", read_args, read_root, home);
         }
         if matches!(
             capability,
@@ -1738,6 +1772,7 @@ mod tests {
                 main_conversation_id: main.clone(),
             }),
             matter_host: None,
+            task_commit: None,
         };
         let ctx = crate::runner::logical::LogicalTurn::fixture(&host, &workspace, "mcp-355");
         let runtime = make_runtime().with_foreground_session(Some(ctx.session.clone()));
@@ -1926,6 +1961,7 @@ mod tests {
             is_global: false,
             steward: None,
             matter_host: None,
+            task_commit: None,
         };
         let mut mismatched = provider.clone();
         assert!(
@@ -2077,6 +2113,7 @@ mod tests {
             is_global: true,
             steward: Some(steward),
             matter_host: None,
+            task_commit: None,
         };
         let protected = root.join("private");
         std::fs::create_dir_all(&protected).unwrap();
@@ -2199,6 +2236,7 @@ mod tests {
             is_global: true,
             steward: Some(steward),
             matter_host: None,
+            task_commit: None,
         };
         let make_runtime = || {
             NativeConversationRuntime::new(
@@ -2425,6 +2463,7 @@ mod tests {
                 anchors: vec![],
                 effects: Default::default(),
             }),
+            task_commit: None,
         };
         let make_runtime = || {
             NativeConversationRuntime::new(
@@ -2906,6 +2945,7 @@ mod tests {
                 anchors: vec![],
                 effects: Default::default(),
             }),
+            task_commit: None,
         };
         let make_runtime = || NativeConversationRuntime::new(home.path(), access.clone());
         let mut review = Review {
@@ -3275,6 +3315,7 @@ mod tests {
                 anchors: vec!["msg-direct-1".into()],
                 effects: Default::default(),
             }),
+            task_commit: None,
         };
 
         let make_runtime = || {
@@ -4186,6 +4227,7 @@ mod tests {
                 anchors: vec!["msg-direct-1".into()],
                 effects: Default::default(),
             }),
+            task_commit: None,
         };
 
         let make_runtime = || {
@@ -4554,6 +4596,7 @@ mod tests {
                 anchors: vec!["msg-lead-1".into()],
                 effects: Arc::clone(&effects),
             }),
+            task_commit: None,
         };
 
         let make_runtime = || {
@@ -5154,6 +5197,7 @@ mod tests {
             is_global: false,
             steward: None,
             matter_host: None,
+            task_commit: None,
         };
         let mut review = Review {
             decision: LocalPermissionDecision::Approve,
@@ -5309,6 +5353,7 @@ mod tests {
             is_global: false,
             steward: None,
             matter_host: None,
+            task_commit: None,
         };
         assert!(
             raw_provider

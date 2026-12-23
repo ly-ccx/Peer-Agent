@@ -43,6 +43,7 @@ pub mod quiet_rail;
 pub(crate) mod quote;
 pub(crate) mod recovery;
 pub mod reply_bubble;
+pub mod scrubber;
 
 /// Top-level callbacks connecting the conversation view back to `shell.rs` & `RuntimeBridge`.
 #[derive(Clone)]
@@ -100,6 +101,7 @@ pub fn bot_conversation_view(
             .and_then(|lt| lt.visible_placeholder_chars()),
     );
     let highlighted_msg = signal(Option::<String>::None);
+    let search_open = signal(false);
     let list_ref = element_ref();
 
     let stored = super::drafts::bind(
@@ -439,6 +441,14 @@ pub fn bot_conversation_view(
         .min_h_0()
         .w_full()
         .flex_col()
+        .on_key_down(move |ev: &KeyEvent| {
+            if !ev.is_composing
+                && (ev.modifiers.cmd || ev.modifiers.ctrl)
+                && ev.key.eq_ignore_ascii_case("f")
+            {
+                search_open.set(true);
+            }
+        })
         .child(super::ambient::stage(
             theme,
             match &bot.profile.avatar {
@@ -513,6 +523,16 @@ pub fn bot_conversation_view(
                 row_callbacks,
             )
             .into_element()
+        })
+        .when(!empty, |v| {
+            v.child(scrubber::scrubber_overlay(
+                theme,
+                strings,
+                messages_sig,
+                list_ref,
+                highlighted_msg,
+                search_open,
+            ))
         })
         .child(bottom_dock)
 }

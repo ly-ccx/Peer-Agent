@@ -83,7 +83,26 @@ impl RunKey {
             Ok(v)
         };
         let (page, tail) = tokio::join!(history, live);
-        Ok((s.clone(), page?, tail?))
+        let page = page?;
+        let mut tail = tail?;
+        if !tail.is_null()
+            && tail["isStreaming"] != true
+            && let Some(rows) = page["window"].as_array()
+        {
+            let tail_msg_id = tail["assistantMessageId"]
+                .as_str()
+                .filter(|s| !s.is_empty());
+            let tail_turn_id = tail["turnId"].as_str().filter(|s| !s.is_empty());
+            let already_persisted = rows.iter().any(|row| {
+                row["role"] == "assistant"
+                    && (tail_msg_id.is_some_and(|id| row["id"].as_str() == Some(id))
+                        || tail_turn_id.is_some_and(|tid| row["turnId"].as_str() == Some(tid)))
+            });
+            if already_persisted {
+                tail = Value::Null;
+            }
+        }
+        Ok((s.clone(), page, tail))
     }
 }
 #[test]

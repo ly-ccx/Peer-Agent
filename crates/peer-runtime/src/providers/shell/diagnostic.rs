@@ -14,6 +14,18 @@ mod occupancy;
 enum Op {
     Children(PathBuf, bool),
     File(PathBuf),
+    AppendFile(PathBuf),
+    Search {
+        path: PathBuf,
+        pattern: regex::Regex,
+        number: bool,
+        invert: bool,
+        show_path: bool,
+    },
+    GitRead {
+        repo: PathBuf,
+        args: Vec<String>,
+    },
     Pass,
     Filter(Filter),
 
@@ -115,12 +127,60 @@ impl PreparedRead {
                     if a.len() != n {
                         return Err(invalid);
                     }
+                    steps.push((Join::Pipe, Op::Filter(filter)));
                 } else if let [raw] = &a[n..] {
-                    steps.push((join, Op::File(target(raw)?)));
+                    let path = target(raw)?;
+                    if matches!(filter, Filter::Match { .. }) && path.is_dir() {
+                        let Filter::Match {
+                            pattern,
+                            number,
+                            invert,
+                        } = filter
+                        else {
+                            unreachable!()
+                        };
+                        steps.push((
+                            join,
+                            Op::Search {
+                                path,
+                                pattern,
+                                number,
+                                invert,
+                                show_path: true,
+                            },
+                        ));
+                    } else {
+                        steps.push((join, Op::File(path)));
+                        steps.push((Join::Pipe, Op::Filter(filter)));
+                    }
+                } else if let Filter::Match {
+                    pattern,
+                    number,
+                    invert,
+                } = filter
+                {
+                    let targets_raw: Vec<&str> = if n >= a.len() && a[0] == "rg" {
+                        vec!["."]
+                    } else if n < a.len() {
+                        a[n..].to_vec()
+                    } else {
+                        return Err(invalid);
+                    };
+                    for (idx, raw) in targets_raw.iter().enumerate() {
+                        steps.push((
+                            if idx == 0 { join } else { Join::Pipe },
+                            Op::Search {
+                                path: target(raw)?,
+                                pattern: pattern.clone(),
+                                number,
+                                invert,
+                                show_path: true,
+                            },
+                        ));
+                    }
                 } else {
                     return Err(invalid);
                 }
-                steps.push((Join::Pipe, Op::Filter(filter)));
             } else if join == Join::Pipe {
                 if a.as_slice() != ["cat"] {
                     return Err(invalid);
@@ -145,7 +205,32 @@ impl PreparedRead {
                     _ => {
                         let op = match a.as_slice() {
                             ["pwd"] => Op::Label(cwd.display().to_string()),
-                            ["cat", p] => Op::File(target(p)?),
+                            ["cat", rest @ ..]
+                                if !rest.is_empty() && rest.iter().all(|p| !p.starts_with('-')) =>
+                            {
+                                let mut iter = rest.iter();
+                                let first = target(iter.next().unwrap())?;
+                                steps.push((join, Op::File(first)));
+                                for extra in iter {
+                                    steps.push((Join::Pipe, Op::AppendFile(target(extra)?)));
+                                }
+                                if cmd
+                                    .redirects
+                                    .iter()
+                                    .any(|r| matches!(r, syntax::Redirect::DiscardOut))
+                                {
+                                    discarded.insert(steps.len() - 1);
+                                }
+                                continue;
+                            }
+                            ["git", rest @ ..] => {
+                                let (repo, git_args) = parse_readonly_git(rest, cwd, &target)
+                                    .ok_or((stage, "adapter_unavailable"))?;
+                                Op::GitRead {
+                                    repo,
+                                    args: git_args,
+                                }
+                            }
                             ["stat", p] => {
                                 let path = target(p)?;
                                 if path == Path::new("/private/tmp") {
@@ -199,7 +284,7 @@ impl PreparedRead {
                                 Op::Volume(paths.iter().map(|p| p.to_string()).collect(), human)
                             }
 
-                            ["git" | "sqlite3", ..] => return Err((stage, "adapter_unavailable")),
+                            ["sqlite3", ..] => return Err((stage, "adapter_unavailable")),
                             ["ps", ..] => return Err((stage, "process_visibility_denied")),
                             _ => return Err(invalid),
                         };
@@ -229,6 +314,9 @@ impl PreparedRead {
                 Op::Directory(p, ..)
                 | Op::Names(p, ..)
                 | Op::File(p)
+                | Op::AppendFile(p)
+                | Op::Search { path: p, .. }
+                | Op::GitRead { repo: p, .. }
                 | Op::Occupancy(p, _)
                 | Op::Children(p, _) => Some(json!({"directory":p})),
                 Op::Volume(v, _) => Some(json!({"localVolumes":v})),
@@ -251,6 +339,216 @@ struct Rows {
     directories: HashSet<String>,
     human: bool,
 }
+fn parse_readonly_git(
+    rest: &[&str],
+    cwd: &Path,
+    target: &impl Fn(&str) -> Result<PathBuf, Denial>,
+) -> Option<(PathBuf, Vec<String>)> {
+    let mut repo = cwd.to_path_buf();
+    let mut idx = 0;
+    while idx < rest.len() {
+        match rest[idx] {
+            "--no-pager" => idx += 1,
+            "-C" => {
+                let raw = rest.get(idx + 1)?;
+                repo = target(raw).ok()?;
+                idx += 2;
+            }
+            _ => break,
+        }
+    }
+    let sub = *rest.get(idx)?;
+    if !matches!(
+        sub,
+        "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files"
+    ) {
+        return None;
+    }
+    let tail = &rest[idx..];
+    for arg in tail {
+        if *arg == "--output"
+            || arg.starts_with("--output=")
+            || *arg == "--ext-diff"
+            || *arg == "--textconv"
+            || *arg == "--exec-path"
+            || arg.starts_with("--exec-path=")
+            || *arg == "--git-dir"
+            || arg.starts_with("--git-dir=")
+            || *arg == "--work-tree"
+            || arg.starts_with("--work-tree=")
+            || *arg == "-c"
+            || arg.starts_with("-c=")
+        {
+            return None;
+        }
+    }
+    let mut args = vec![
+        "-c".to_owned(),
+        "core.hooksPath=/dev/null".to_owned(),
+        "-c".to_owned(),
+        "core.pager=cat".to_owned(),
+        "-c".to_owned(),
+        "core.fsmonitor=false".to_owned(),
+        "-c".to_owned(),
+        "core.quotePath=false".to_owned(),
+    ];
+    args.extend(tail.iter().map(|s| (*s).to_owned()));
+    Some((repo, args))
+}
+
+fn run_readonly_git(
+    repo: &Path,
+    args: &[String],
+    deadline: Instant,
+) -> Result<String, &'static str> {
+    if Instant::now() >= deadline {
+        return Err("diagnostic_interrupted");
+    }
+    if !repo.is_dir() || repo.canonicalize().ok().as_deref() != Some(repo) {
+        return Err("directory_unavailable");
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(repo)
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|_| "adapter_unavailable")?;
+    let max_wait = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(5));
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if start.elapsed() < max_wait => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("diagnostic_interrupted");
+            }
+        }
+    };
+    use std::io::Read;
+    let mut buf = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        let _ = out.take(65536).read_to_end(&mut buf);
+    }
+    if !status.success() && buf.is_empty() {
+        return Err("adapter_unavailable");
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_path_readonly(
+    root: &Path,
+    home: &Path,
+    pattern: &regex::Regex,
+    number: bool,
+    invert: bool,
+    show_path: bool,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<(String, bool), &'static str> {
+    let mut out = String::new();
+    let mut privacy = false;
+    let mut stack = vec![root.to_path_buf()];
+    let mut bytes_read = 0usize;
+    let mut matches = 0usize;
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_MATCHES: usize = 500;
+    while let Some(current) = stack.pop() {
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            return Err("diagnostic_interrupted");
+        }
+        if matches >= MAX_MATCHES || bytes_read >= MAX_BYTES {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if protected(&current, home) {
+            privacy = true;
+            continue;
+        }
+        if meta.is_dir() {
+            let Ok(entries) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            let mut kids = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if matches!(name.to_str(), Some(".git" | "node_modules" | "target")) {
+                    continue;
+                }
+                kids.push(entry.path());
+            }
+            kids.sort();
+            for kid in kids.into_iter().rev() {
+                stack.push(kid);
+            }
+            continue;
+        }
+        if !meta.is_file() || meta.len() > 512 * 1024 {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                continue;
+            }
+        }
+        let Ok(data) = std::fs::read(&current) else {
+            continue;
+        };
+        if data.contains(&0) {
+            continue;
+        }
+        bytes_read = bytes_read.saturating_add(data.len());
+        let Ok(text) = std::str::from_utf8(&data) else {
+            continue;
+        };
+        let label = current.to_string_lossy();
+        for (i, line) in text.lines().enumerate() {
+            let hit = pattern.is_match(line);
+            if hit != invert {
+                matches += 1;
+                if show_path {
+                    if number {
+                        out.push_str(&format!("{label}:{}:{line}\n", i + 1));
+                    } else {
+                        out.push_str(&format!("{label}:{line}\n"));
+                    }
+                } else if number {
+                    out.push_str(&format!("{}:{line}\n", i + 1));
+                } else {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                if matches >= MAX_MATCHES {
+                    break;
+                }
+            }
+        }
+    }
+    Ok((out, privacy))
+}
+
 fn size(n: u64, human: bool) -> String {
     if !human {
         return format!("{} KiB", n.div_ceil(1024));
@@ -281,6 +579,7 @@ impl PreparedRead {
             if let Op::Directory(path, ..)
             | Op::Names(path, ..)
             | Op::File(path)
+            | Op::AppendFile(path)
             | Op::Occupancy(path, _)
             | Op::Children(path, _) = op
             {
@@ -496,8 +795,9 @@ impl PreparedRead {
 
                 Op::Pass => Ok(String::new()),
                 #[cfg(unix)]
-                Op::File(_) => {
+                Op::File(_) | Op::AppendFile(_) => {
                     use std::io::Read;
+                    let append = matches!(op, Op::AppendFile(_));
                     let Some(fd) = handles.remove(&index) else {
                         return EffectOutcome::not_dispatched("read_only_shell_denied");
                     };
@@ -514,10 +814,79 @@ impl PreparedRead {
                         budget -= bytes.len();
                         String::from_utf8(bytes)
                             .map(|data| {
-                                stream = data;
+                                if append {
+                                    if !stream.is_empty() && !stream.ends_with('\n') {
+                                        stream.push('\n');
+                                    }
+                                    stream.push_str(&data);
+                                } else {
+                                    stream = data;
+                                }
                                 String::new()
                             })
                             .map_err(|_| "input_unavailable")
+                    }
+                }
+                Op::Search {
+                    path,
+                    pattern,
+                    number,
+                    invert,
+                    show_path,
+                } => {
+                    if let Err(error) = port.read_scope(path.clone()).await {
+                        if error.0 == "directory_unavailable" {
+                            Err("directory_unavailable")
+                        } else {
+                            let mut out = EffectOutcome::not_dispatched("read_only_shell_denied");
+                            out.output = json!({"code":"read_only_shell_denied","dispatched":false,"stage":index+1,"reason":"path_denied"});
+                            return out;
+                        }
+                    } else {
+                        let home = self.home.clone();
+                        let token = cancel.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            search_path_readonly(
+                                &path, &home, &pattern, number, invert, show_path, deadline, &token,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok((found, hit_privacy))) => {
+                                privacy |= hit_privacy;
+                                if !stream.is_empty() && !stream.ends_with('\n') {
+                                    stream.push('\n');
+                                }
+                                stream.push_str(&found);
+                                Ok(String::new())
+                            }
+                            Ok(Err(code)) => Err(code),
+                            Err(_) => Err("input_unavailable"),
+                        }
+                    }
+                }
+                Op::GitRead { repo, args } => {
+                    if let Err(error) = port.read_scope(repo.clone()).await {
+                        if error.0 == "directory_unavailable" {
+                            Err("directory_unavailable")
+                        } else {
+                            let mut out = EffectOutcome::not_dispatched("read_only_shell_denied");
+                            out.output = json!({"code":"read_only_shell_denied","dispatched":false,"stage":index+1,"reason":"path_denied"});
+                            return out;
+                        }
+                    } else {
+                        match tokio::task::spawn_blocking(move || {
+                            run_readonly_git(&repo, &args, deadline)
+                        })
+                        .await
+                        {
+                            Ok(Ok(output)) => {
+                                stream = output;
+                                Ok(String::new())
+                            }
+                            Ok(Err(code)) => Err(code),
+                            Err(_) => Err("adapter_unavailable"),
+                        }
                     }
                 }
                 Op::Filter(filter) => {
@@ -882,5 +1251,61 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn r41_allows_multifile_cat_dir_rg_and_readonly_git() {
+        let temp = tempfile::tempdir_in("/private/tmp").unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("crates/demo/src/credentials")).unwrap();
+        std::fs::write(
+            root.join("crates/demo/src/credentials/mod.rs"),
+            "pub const TOKEN_MARKER: &str = \"ok\";\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("crates/demo/src/a.txt"), "first\n").unwrap();
+        std::fs::write(root.join("crates/demo/src/b.txt"), "second\n").unwrap();
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        std::fs::write(root.join(".ssh/id_rsa"), "SECRET_KEY_SENTINEL\n").unwrap();
+
+        let cat_r = execute("cat crates/demo/src/a.txt crates/demo/src/b.txt", root).await;
+        assert_eq!(cat_r.status, "success", "{}", cat_r.output);
+        let cat_out = cat_r.output["stdout"].as_str().unwrap();
+        assert!(
+            cat_out.contains("first") && cat_out.contains("second"),
+            "{cat_out}"
+        );
+
+        let rg_r = execute("rg -n TOKEN_MARKER crates/demo/src", root).await;
+        assert_eq!(rg_r.status, "success", "{}", rg_r.output);
+        let rg_out = rg_r.output["stdout"].as_str().unwrap();
+        assert!(rg_out.contains("TOKEN_MARKER"), "{rg_out}");
+        assert!(!rg_out.contains("SECRET_KEY_SENTINEL"));
+
+        let rg_secret = execute("rg -n SECRET_KEY_SENTINEL .", root).await;
+        assert_eq!(rg_secret.status, "success", "{}", rg_secret.output);
+        assert!(
+            !rg_secret.output["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("SECRET_KEY_SENTINEL")
+        );
+
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let git_r = execute("git status --short", root).await;
+        assert_eq!(git_r.status, "success", "{}", git_r.output);
+        let git_deny =
+            PreparedRead::parse("git push origin main", root, root, &root.join("private"));
+        assert!(
+            git_deny.is_err(),
+            "git push must be denied in read-only diagnostic mode"
+        );
     }
 }

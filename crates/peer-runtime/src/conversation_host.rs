@@ -339,6 +339,10 @@ pub enum ConversationEvent<'a> {
     Usage(&'a UsageSnapshot),
 }
 pub trait ConversationOutput {
+    /// Optionally associate the live stream with the stable persisted assistant
+    /// message ID and turn ID before `ConversationEvent::Started`.
+    fn bind_message(&mut self, _assistant_message_id: &str, _turn_id: Option<&str>) {}
+
     fn publish<'a>(
         &'a mut self,
         event: ConversationEvent<'a>,

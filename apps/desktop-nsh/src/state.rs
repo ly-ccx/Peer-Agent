@@ -70,7 +70,7 @@ pub(crate) mod failure;
 mod groups;
 mod history;
 mod shard;
-use shard::Shard;
+pub use shard::Shard;
 pub(crate) mod layout;
 mod pages;
 mod receipts;

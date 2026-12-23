@@ -207,6 +207,19 @@ impl SessionSupervisor {
         }
         let authority =
             || !local_cancel.is_cancelled() && owns() && access.snapshot().ok() == Some(policy);
+        let task_commit = (!read_only
+            && is_worktree
+            && plan["deliveryBinding"]["executionIsolation"] == "worktree"
+            && capabilities.allowlist.iter().any(|capability| {
+                matches!(capability.as_str(), "local.file.write" | "local.file.edit")
+            }))
+        .then(|| {
+            crate::worktree::TaskCommitProvider::new(
+                self.worktrees.clone(),
+                plan["deliveryBinding"].clone(),
+                &frozen,
+            )
+        });
         let turn = crate::runner::external_launch::ExternalTurn {
             home: &self.data_home,
             workspace,
@@ -218,6 +231,7 @@ impl SessionSupervisor {
             role: HarnessRole::Worker,
             steward: None,
             matter_host: None,
+            task_commit,
         };
         let launched = tokio::select! {
             biased;
@@ -491,6 +505,10 @@ impl SessionSupervisor {
         }
         let mut output = output;
         if let Some(out) = output.as_deref_mut() {
+            out.bind_message(
+                &format!("external-worker-{}", frozen.attempt_id),
+                Some(frozen.turn_id.as_str()),
+            );
             let _ = out
                 .publish(
                     peer_runtime::conversation_host::ConversationEvent::Started {
@@ -907,8 +925,12 @@ impl SessionSupervisor {
             Ok(None) => false,
         };
         let persist_external_transcript =
-            |builder: &ExternalTranscriptBuilder, interrupted_note: Option<&str>| {
-                if let Some(msg) = builder.to_assistant_message(&frozen, interrupted_note) {
+            |builder: &ExternalTranscriptBuilder,
+             interrupted_note: Option<&str>,
+             failure_code: Option<&str>| {
+                if let Some(msg) =
+                    builder.to_assistant_message(&frozen, interrupted_note, failure_code)
+                {
                     let at = msg["createdAt"].as_str().unwrap_or("").to_owned();
                     let _ = self
                         .conversations
@@ -921,12 +943,20 @@ impl SessionSupervisor {
                 .as_ref()
                 .is_err_and(|error| *error == "runtime_stop_unconfirmed")
         {
-            persist_external_transcript(&transcript_builder, Some("工具调用已中断（连接出错）"));
+            persist_external_transcript(
+                &transcript_builder,
+                Some("工具调用已中断（连接出错）"),
+                Some("execution_outcome_unknown"),
+            );
             drop(tools);
             return self.retain_external_unknown(plan, workspace, session, owns);
         }
         if Box::pin(tools.finish()).await.is_err() || lease_lost() && last_frozen.is_some() {
-            persist_external_transcript(&transcript_builder, Some("工具调用已中断（连接出错）"));
+            persist_external_transcript(
+                &transcript_builder,
+                Some("工具调用已中断（连接出错）"),
+                Some("execution_outcome_unknown"),
+            );
             return self.retain_external_unknown(plan, workspace, session, owns);
         }
         if let Some(lease) = &mut lease {
@@ -1039,7 +1069,7 @@ impl SessionSupervisor {
                         &Value::Null,
                     )?;
                     drop(lease);
-                    persist_external_transcript(&transcript_builder, None);
+                    persist_external_transcript(&transcript_builder, None, None);
                     result.status = "waiting_agent";
                     result.stop["status"] = json!("waiting_agent");
                     result.stop["matterWaitEventId"] = json!(event);
@@ -1104,12 +1134,18 @@ impl SessionSupervisor {
             Some("error_stub_rejected" | "delivery_error_suspected")
         );
         if !delivery_error_stub {
-            let interrupted_note = match result.status {
-                "completed" | "waiting_agent" => None,
-                "cancelled" => Some("工具调用已中断（生成停止）"),
-                _ => Some("工具调用已中断（连接出错）"),
+            let (interrupted_note, failure_code) = match result.status {
+                "completed" | "waiting_agent" => (None, None),
+                "cancelled" => (Some("工具调用已中断（生成停止）"), Some("CANCELLED")),
+                _ => (
+                    Some("工具调用已中断（连接出错）"),
+                    result.stop["failureReasonCode"]
+                        .as_str()
+                        .or_else(|| result.stop["error"].as_str())
+                        .or(Some("execution_failed")),
+                ),
             };
-            persist_external_transcript(&transcript_builder, interrupted_note);
+            persist_external_transcript(&transcript_builder, interrupted_note, failure_code);
         }
         *held_lease = lease;
         Ok(result)
@@ -1307,6 +1343,7 @@ impl ExternalTranscriptBuilder {
         &self,
         frozen: &RuntimeFrozenIdentity,
         interrupted_note: Option<&str>,
+        failure_code: Option<&str>,
     ) -> Option<Value> {
         if self.segments.is_empty() && self.text.is_empty() {
             return None;
@@ -1329,8 +1366,14 @@ impl ExternalTranscriptBuilder {
             "runtimeIdentity": frozen,
             "createdAt": at,
         });
-        if interrupted_note.is_some() {
+        if interrupted_note.is_some() || failure_code.is_some() {
             msg["interrupted"] = json!(true);
+            if let Some(code) = failure_code.filter(|c| !c.trim().is_empty()) {
+                msg["streamFailure"] = json!({
+                    "code": code,
+                    "causeCode": code,
+                });
+            }
         }
         Some(msg)
     }

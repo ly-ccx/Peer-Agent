@@ -222,6 +222,10 @@ pub(crate) fn control_model_call(
             "peer_control_matter_submit",
             json!({"matterId": matter_id, "runId": run_id, "shortSummary": short_summary, "reportBody": report_body, "operationId": operation_id}),
         ),
+        ControlCall::CommitTaskChanges { paths, message } => (
+            "commit_task_changes",
+            json!({"paths": paths, "message": message}),
+        ),
         ControlCall::MatterCancel {
             matter_id,
             operation_id,
@@ -363,6 +367,7 @@ pub fn project_control_capabilities(scope: &McpScopeSpec) -> Vec<String> {
             ControlTool::MatterDispatch => Some("local.peer_control.matter_dispatch"),
             ControlTool::MatterPost => Some("local.peer_control.matter_post"),
             ControlTool::MatterSubmit => Some("local.peer_control.matter_submit"),
+            ControlTool::CommitTaskChanges => Some(peer_store::vault_rules::TASK_COMMIT_CAPABILITY),
             ControlTool::MatterCancel => Some("local.peer_control.matter_cancel"),
             ControlTool::MatterResolve => Some("local.peer_control.matter_resolve"),
             ControlTool::MatterHandoffRun => Some("local.peer_control.matter_handoff_run"),
@@ -404,6 +409,45 @@ impl ControlBroker {
             received: Mutex::new(received),
             project_output,
         }
+    }
+}
+
+fn dispatch_actionable_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "active_dispatch" => Some(
+            "An active dispatch slot already exists for this turn and target. Pass parallel_split=true or a distinct subgoalId to launch another independent read-only investigation in the same turn.",
+        ),
+        "HANDOFF_BLOCKED_ACTIVE_RUN" => Some(
+            "An active Run is still executing on this Matter. Wait for it to settle or cancel it via matter_cancel before handing off.",
+        ),
+        "HANDOFF_BLOCKED_UNKNOWN_OUTCOME" => Some(
+            "The previous Run ended with an unknown execution outcome. Reconcile or inspect its record before starting a handoff.",
+        ),
+        "HANDOFF_BLOCKED_WORKTREE_UNSETTLED" => Some(
+            "The bound managed worktree has uncommitted or unsettled changes. Commit or resolve them before handing off.",
+        ),
+        "HANDOFF_RUNTIME_UNCHANGED" => Some(
+            "The target runtime instance and model match the existing Run. Select a different runtime or continue the current Run.",
+        ),
+        "SETTLEMENT_PENDING" => Some(
+            "A pending decision or unsettled dispatch intent blocks new execution on this Matter. Resolve or wait for settlement first.",
+        ),
+        "EXECUTION_CONFLICT" => Some(
+            "Another Run with conflicting write/review scope is active or has an unknown outcome on this Matter. Wait for it to finish or switch to a read-only investigation.",
+        ),
+        "MATTER_TARGET_FROZEN" => Some(
+            "Creating a new Matter is not allowed in this non-user/frozen turn context. Reply on the existing Matter or wait for a user turn.",
+        ),
+        "runtime_control_empty" => Some(
+            "No authorized control tools are available for this role and permission tier. Check permissions or engine configuration.",
+        ),
+        "runtime_control_approval_unavailable" => Some(
+            "The selected engine cannot safely forward approval prompts. Check engine settings or select a supported engine.",
+        ),
+        "runtime_control_mcp_unavailable" | "runtime_control_unavailable" => Some(
+            "The selected engine has no working peer_control MCP connection. Check engine configuration and connectivity.",
+        ),
+        _ => None,
     }
 }
 
@@ -512,6 +556,7 @@ impl Request {
                         | ControlCall::MatterDispatch { .. }
                         | ControlCall::MatterPost { .. }
                         | ControlCall::MatterSubmit { .. }
+                        | ControlCall::CommitTaskChanges { .. }
                         | ControlCall::MatterCancel { .. }
                         | ControlCall::MatterResolve { .. }
                         | ControlCall::MatterHandoffRun { .. }
@@ -520,9 +565,14 @@ impl Request {
                 if let Some(code) = result.result["error"]["code"].as_str() {
                     let mut failure = json!({
                         "ok": false,
+                        "code": code,
+                        "reason": code,
                         "error": code,
                         "evidenceRef": result.evidence_ref,
                     });
+                    if let Some(hint) = dispatch_actionable_hint(code) {
+                        failure["actionableHint"] = json!(hint);
+                    }
                     failure["effect"] = json!(match result.result["evidence"]["dispatchOutcome"]
                         .as_str()
                     {
@@ -693,5 +743,27 @@ mod mapping {
         })
         .unwrap();
         assert_eq!(name, "peer_control_routine_manage");
+    }
+}
+
+#[test]
+fn r41_dispatch_actionable_hints_cover_all_blockers() {
+    for code in [
+        "active_dispatch",
+        "HANDOFF_BLOCKED_ACTIVE_RUN",
+        "HANDOFF_BLOCKED_UNKNOWN_OUTCOME",
+        "HANDOFF_BLOCKED_WORKTREE_UNSETTLED",
+        "HANDOFF_RUNTIME_UNCHANGED",
+        "SETTLEMENT_PENDING",
+        "EXECUTION_CONFLICT",
+        "MATTER_TARGET_FROZEN",
+        "runtime_control_empty",
+        "runtime_control_approval_unavailable",
+        "runtime_control_mcp_unavailable",
+    ] {
+        assert!(
+            dispatch_actionable_hint(code).is_some_and(|h| !h.is_empty()),
+            "missing hint for {code}"
+        );
     }
 }

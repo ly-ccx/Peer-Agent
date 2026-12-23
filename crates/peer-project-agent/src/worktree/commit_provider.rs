@@ -74,12 +74,19 @@ fn commit_paths(args: &Value) -> Result<Vec<&str>, HostError> {
                 || Path::new(path)
                     .components()
                     .any(|component| match component {
-                        Component::Normal(name) => name
-                            .to_string_lossy()
-                            .trim_end_matches(['.', ' '])
-                            .eq_ignore_ascii_case(".git"),
+                        Component::Normal(name) => {
+                            let raw = name.to_string_lossy();
+                            let trimmed = raw.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+                            trimmed == ".git"
+                                || (trimmed.starts_with(".env")
+                                    && !matches!(
+                                        trimmed.as_str(),
+                                        ".env.example" | ".env.sample" | ".env.template"
+                                    ))
+                        }
                         _ => true,
                     })
+                || peer_runtime::harness::is_protected_runtime_path(Path::new(path))
             {
                 return Err(HostError("tool_arguments_invalid"));
             }
@@ -457,5 +464,29 @@ impl PreparedEffect for TaskCommit {
                 .await
                 .unwrap_or_else(|_| EffectOutcome::failed("execution_outcome_unknown"))
         }))
+    }
+}
+
+#[cfg(test)]
+mod r41_commit_guard_tests {
+    use super::*;
+    #[test]
+    fn commit_paths_rejects_sensitive_and_escape_paths() {
+        assert!(
+            commit_paths(&json!({"paths": ["crates/demo/src/lib.rs", ".env.example"]})).is_ok()
+        );
+        for bad in [
+            ".env",
+            ".env.local",
+            ".git/hooks/pre-commit",
+            "../outside.rs",
+            "/etc/passwd",
+            "credentials.vault.json",
+        ] {
+            assert!(
+                commit_paths(&json!({"paths": [bad]})).is_err(),
+                "should reject {bad}"
+            );
+        }
     }
 }

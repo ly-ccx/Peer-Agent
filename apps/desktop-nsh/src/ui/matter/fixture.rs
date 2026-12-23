@@ -6,7 +6,8 @@ pub(crate) fn suite(suffix: &str) -> bool {
             ((suffix.starts_with("r35-")
                 || suffix.starts_with("r36-")
                 || suffix.starts_with("r37-")
-                || suffix.starts_with("r38-"))
+                || suffix.starts_with("r38-")
+                || suffix.starts_with("r41-"))
                 && (v == suffix
                     || suffix == "r38-subagent-model-effort-local-time"
                         && v == "r39-regression-subagent-and-timeline"))
@@ -15,6 +16,66 @@ pub(crate) fn suite(suffix: &str) -> bool {
                 || v == format!("r29-{suffix}")
         })
 }
+pub(super) fn worker_with_tail() -> (Value, Value, Value) {
+    if suite("r41-subagent-cancelled-dedup-and-short-sha")
+        || suite("r41-subagent-awaiting-outcome-parity")
+    {
+        let awaiting = suite("r41-subagent-awaiting-outcome-parity");
+        let mut parts = Vec::new();
+        for i in 0..81 {
+            parts.push(json!({
+                "type": "tool-call",
+                "toolCallId": format!("call-{i}"),
+                "tool": if i % 3 == 0 { "read_file" } else { "bash" },
+                "args": {"path": format!("crates/mod_{i}.rs")},
+                "durationMs": 12 + (i % 17),
+                "result": "ok"
+            }));
+        }
+        let body = if awaiting {
+            "本轮执行在收尾前失去回执确认，宿主已保留现场供核对。请先核对已有改动和记录，避免重复执行。"
+        } else {
+            "已完成职责核对：补丁中的 14 项定向测试均通过。由于隔离工作区内的 Git 暂存权限被拒绝，我保留了可审查补丁。本轮已按请求取消。"
+        };
+        parts.push(json!({"type": "text", "content": body}));
+        let code = if awaiting {
+            "execution_outcome_unknown"
+        } else {
+            "CANCELLED"
+        };
+        let window = json!([
+            {"id":"brief-r41","role":"user","senderKind":"task_brief","content":"Delegated Task: 用执行预设和本轮职责替代界面上的「子 Agent」\nObjective:\n核对职责展示与收件人路径，并验证隔离工作区提交。"},
+            {
+                "id": "external-worker-a1",
+                "role": "assistant",
+                "turnId": "turn-69",
+                "createdAt": "2026-12-23T10:46:00Z",
+                "interrupted": true,
+                "streamFailure": {"code": code, "causeCode": code},
+                "content": body,
+                "segments": parts,
+            }
+        ]);
+        // Simulate the exact r40 terminal reattach duplicate tail (different stream ID, startedAt, 0 tool steps).
+        let tail = json!({
+            "streamId": "worker-u1",
+            "assistantMessageId": "worker-u1",
+            "isStreaming": false,
+            "interrupted": true,
+            "startedAt": 1798022765000_i64,
+            "accumulatedText": body,
+            "segments": [],
+        });
+        return (
+            json!({"sessionId":"r28-run"}),
+            json!({"window":window}),
+            tail,
+        );
+    }
+    let (s, p) = worker();
+    (s, p, Value::Null)
+}
+
 pub(super) fn worker() -> (Value, Value) {
     let completed =
         suite("task-workspace-completed-delivery") || suite("r36-subagent-done-orca-matter");

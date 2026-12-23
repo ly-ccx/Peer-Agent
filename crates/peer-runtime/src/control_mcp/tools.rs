@@ -28,6 +28,7 @@ pub enum ControlTool {
     MatterDispatch,
     MatterPost,
     MatterSubmit,
+    CommitTaskChanges,
     MatterCancel,
     MatterResolve,
     MatterHandoffRun,
@@ -94,7 +95,7 @@ impl ControlTool {
             .all(|d| d.availability == Availability::Available)
     }
 
-    pub const ALL: [Self; 57] = [
+    pub const ALL: [Self; 58] = [
         Self::WorkspaceRead,
         Self::MemoryRead,
         Self::MemoryPropose,
@@ -110,6 +111,7 @@ impl ControlTool {
         Self::MatterDispatch,
         Self::MatterPost,
         Self::MatterSubmit,
+        Self::CommitTaskChanges,
         Self::MatterCancel,
         Self::MatterResolve,
         Self::MatterHandoffRun,
@@ -211,6 +213,7 @@ impl ControlTool {
             Self::MatterDispatch => "matter_dispatch",
             Self::MatterPost => "matter_post",
             Self::MatterSubmit => "matter_submit",
+            Self::CommitTaskChanges => "commit_task_changes",
             Self::MatterCancel => "matter_cancel",
             Self::MatterResolve => "matter_resolve",
             Self::MatterHandoffRun => "matter_handoff_run",
@@ -390,12 +393,15 @@ impl ControlTool {
                 "Read Matter lifecycle, waiting owner, events and latest Run state. Workers may omit matter_id for their bound Matter or pass another same-Bot matter_id (e.g. '#30') for read-only history lookup. Request bounded report or spec text with include_report or include_spec."
             }
             Self::MatterDispatch => {
-                "Create a Matter, publish spec.md, and dispatch one background Worker Run (supports Peer, Codex, Claude Code, OpenCode, or ACP via runtime_spec). Use workspace_binding='in_place' for general/ops/cleanup/research/non-Git/multi-repo/Global Bot work and 'git_worktree' for isolated parallel Git code edits. Write goal, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can inspect them read-only via matter_list/matter_read), and external reference paths into spec_body; summarize key external specs when not in FullLocal."
+                "Create a Matter, publish spec.md, and dispatch one background Worker Run (supports Peer, Codex, Claude Code, OpenCode, or ACP via runtime_spec). When dispatching multiple independent read-only investigations in the same turn, pass parallel_split=true or a distinct subgoalId to avoid active_dispatch deduplication. Use workspace_binding='in_place' for general/ops/cleanup/research/non-Git/multi-repo/Global Bot work and 'git_worktree' for isolated parallel Git code edits. Write goal, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can inspect them read-only via matter_list/matter_read), and external reference paths into spec_body; summarize key external specs when not in FullLocal."
             }
             Self::MatterPost => {
                 "Post a message on a Matter: lead replies, revision requests, needs_you, or progress; workers post progress or questions."
             }
             Self::MatterSubmit => "Submit this run. The host writes report.md and diff.json.",
+            Self::CommitTaskChanges => {
+                "Commit the listed task-local paths onto the bound isolated git_worktree branch via the host. Use this instead of raw git add/commit inside a sandboxed shell."
+            }
             Self::MatterCancel => {
                 "Cancel an active Worker Run (scope='run_only') or stop its active Run and cancel the entire Matter (scope='matter')."
             }
@@ -618,6 +624,13 @@ impl ControlTool {
                 json!({"matter_id":{"type":"string","maxLength":128},"short_summary":{"type":"string","maxLength":1000},"report_body":{"type":"string"},"operation_id":{"type":"string","pattern":"^[A-Za-z0-9_:.-]{1,160}$","maxLength":160}}),
                 json!(["short_summary", "operation_id"]),
             ),
+            Self::CommitTaskChanges => (
+                json!({
+                    "paths":{"type":"array","items":{"type":"string","minLength":1,"maxLength":1024},"minItems":1,"maxItems":32},
+                    "message":{"type":"string","minLength":1,"maxLength":1024}
+                }),
+                json!(["paths", "message"]),
+            ),
             Self::MatterCancel => (
                 json!({
                     "matter_id":{"type":"string","maxLength":128,"description":"Matter UUID or number (e.g. '4' or '#4')."},
@@ -792,6 +805,10 @@ pub enum ControlCall {
         short_summary: String,
         report_body: Option<String>,
         operation_id: String,
+    },
+    CommitTaskChanges {
+        paths: Vec<String>,
+        message: String,
     },
     MatterCancel {
         matter_id: String,
@@ -1670,6 +1687,34 @@ pub(super) fn call(
                 report_body: input["report_body"].as_str().map(str::to_owned),
                 operation_id: operation_id.to_owned(),
             }
+        }
+        ControlTool::CommitTaskChanges => {
+            if matches!(scope.role, HarnessRole::Direct)
+                || scope.matter_id.is_none()
+                || scope.permission_tier
+                    == peer_protocol::runtime_manifest::RuntimePermissionLevel::Readonly
+            {
+                return Err(ControlError::ToolNotAllowed);
+            }
+            check_allowed_keys(&input, &["paths", "message"])?;
+            let paths = input["paths"]
+                .as_array()
+                .filter(|items| !items.is_empty() && items.len() <= 32)
+                .ok_or(ControlError::InvalidArguments)?
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .filter(|p| !p.is_empty() && p.len() <= 1024 && !p.contains('\0'))
+                        .map(str::to_owned)
+                        .ok_or(ControlError::InvalidArguments)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let message = input["message"]
+                .as_str()
+                .filter(|m| !m.trim().is_empty() && m.len() <= 1024 && !m.contains('\0'))
+                .ok_or(ControlError::InvalidArguments)?
+                .to_owned();
+            ControlCall::CommitTaskChanges { paths, message }
         }
         ControlTool::MatterCancel => {
             if !matches!(scope.role, HarnessRole::Direct) {

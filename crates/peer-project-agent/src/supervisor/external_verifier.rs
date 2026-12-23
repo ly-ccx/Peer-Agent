@@ -188,6 +188,7 @@ impl SessionSupervisor {
             role: HarnessRole::Worker,
             steward: None,
             matter_host: None,
+            task_commit: None,
         }
         .launch_resources(&instance, &identity, &local_cancel)
         .await?;

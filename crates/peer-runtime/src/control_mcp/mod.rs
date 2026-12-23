@@ -65,6 +65,13 @@ impl McpScopeSpec {
         {
             return false;
         }
+        if tool == ControlTool::CommitTaskChanges
+            && (matches!(self.role, HarnessRole::Direct)
+                || self.matter_id.is_none()
+                || self.permission_tier == RuntimePermissionLevel::Readonly)
+        {
+            return false;
+        }
         if matches!(
             tool,
             ControlTool::MatterList | ControlTool::MatterRead | ControlTool::MatterPost
@@ -524,8 +531,8 @@ mod visibility_tests {
     #[test]
     fn managed_mapping_has_no_orphans() {
         use peer_protocol::orchestration::{MANAGED, managed_route};
-        assert_eq!(MANAGED.len(), 57);
-        assert_eq!(MANAGED.iter().filter(|r| r.available()).count(), 56);
+        assert_eq!(MANAGED.len(), 58);
+        assert_eq!(MANAGED.iter().filter(|r| r.available()).count(), 57);
         for tool in ControlTool::ALL {
             let r = MANAGED.iter().find(|r| r.wire == tool.wire_name()).unwrap();
             assert_eq!(r.available(), tool != ControlTool::BrowserUse);

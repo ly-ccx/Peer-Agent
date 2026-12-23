@@ -53,7 +53,7 @@ pub fn work_panel_card(
     let projection = computed(move || {
         fields
             .zip(workspace.as_ref())
-            .and_then(|(f, ws)| f.live.with(|s| s.projections.get(&ws.0).cloned()))
+            .and_then(|(f, ws)| f.projections.with(|p| p.get(&ws.0).cloned()))
             .or_else(|| projection.clone())
     });
 

@@ -5,7 +5,12 @@ use super::*;
 pub(crate) fn ordinary_read(capability: &str) -> bool {
     matches!(
         capability,
-        "local.file.read" | "local.file.list" | "local.file.search" | "local.search.aggregate"
+        "local.file.read"
+            | "local.file.list"
+            | "local.file.search"
+            | "local.search.aggregate"
+            | "local.git.query"
+            | "local.image.read"
     )
 }
 
@@ -75,4 +80,20 @@ pub(crate) fn literal(base: &Path, raw: &str) -> Result<PathBuf, HostError> {
         }
     }
     Ok(path)
+}
+
+#[test]
+fn r41_ordinary_read_includes_git_query_and_image_read() {
+    for cap in [
+        "local.file.read",
+        "local.file.list",
+        "local.file.search",
+        "local.search.aggregate",
+        "local.git.query",
+        "local.image.read",
+    ] {
+        assert!(ordinary_read(cap), "expected ordinary_read({cap})");
+    }
+    assert!(!ordinary_read("local.file.write"));
+    assert!(!ordinary_read("local.shell.exec"));
 }
