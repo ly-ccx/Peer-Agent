@@ -509,10 +509,11 @@ pub struct MatterDetailSnapshot {
 
 impl MatterDetailSnapshot {
     pub fn display_heading(&self) -> String {
-        if self.number > 0 {
-            format!("#{} {}", self.number, self.title)
+        let clean = peer_state_kernel::strip_title_status_suffix(&self.title);
+        if self.number > 0 && !clean.starts_with(&format!("#{} ", self.number)) {
+            format!("#{} {clean}", self.number)
         } else {
-            self.title.clone()
+            clean
         }
     }
 

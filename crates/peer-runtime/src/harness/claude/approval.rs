@@ -277,7 +277,8 @@ impl CapabilityProvider for ClaudeApprovalBridge {
             && (!call.target.is_dir()
                 || !args["command"].as_str().is_some_and(|command| {
                     !command.is_empty()
-                        && !super::super::permissions::command_accesses_protected_resource(command)
+                        && !crate::manifest::contains_high_confidence_secret(command)
+                        && !peer_policy::command_references_protected_path(command)
                 }))
         {
             return Err(CapabilityError("runtime_scope_mismatch"));

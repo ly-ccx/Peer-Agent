@@ -528,8 +528,8 @@ fn is_readonly_git(args: &[String]) -> CommandVerdict {
         }
     }
     let ok = match sub {
-        "show" | "diff" | "log" | "cat-file" | "ls-tree" | "grep" | "blame" | "status"
-        | "rev-parse" | "rev-list" | "describe" | "shortlog" => true,
+        "show" | "diff" | "log" | "cat-file" | "ls-tree" | "ls-files" | "grep" | "blame"
+        | "status" | "rev-parse" | "rev-list" | "describe" | "shortlog" => true,
         "worktree" => tail.get(1).map(String::as_str) == Some("list"),
         "branch" => !tail[1..].iter().any(|a| {
             matches!(
@@ -636,7 +636,7 @@ pub fn classify_readonly_command(command: &str) -> CommandVerdict {
                 }
             }
             "rg" | "grep" | "nl" | "cut" | "uniq" | "cat" | "head" | "tail" | "sort" | "wc"
-            | "ls" | "stat" | "pwd" | "echo" | "printf" | "dirname" | "basename" => {}
+            | "ls" | "stat" | "du" | "pwd" | "echo" | "printf" | "dirname" | "basename" => {}
             _ => return CommandVerdict::Denied(CommandDenialCode::UnsupportedCommand),
         }
 
@@ -658,6 +658,94 @@ pub fn classify_readonly_command(command: &str) -> CommandVerdict {
         }
     }
     CommandVerdict::AllowedReadOnly
+}
+
+/// Single authoritative shell command check for references to protected local
+/// secrets or runtime directories (shared across `permissions.rs`,
+/// `acp_approval.rs`, `codex_approval.rs`, and `claude/approval.rs`).
+pub fn command_references_protected_path(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    // Adjacent shell fragments may form one protected path after quote removal.
+    let joined = lower.replace(['\'', '"', '\\'], "");
+    if joined != lower && command_references_protected_path(&joined) {
+        return true;
+    }
+    if [
+        ".ssh",
+        "credentials.json",
+        "credentials.vault.json",
+        ".git-credentials",
+        ".aws",
+        ".gnupg",
+        ".npmrc",
+        ".pypirc",
+        ".docker/",
+        ".docker\\",
+        ".kube/",
+        ".kube\\",
+        "gh/hosts.yml",
+        "gh\\hosts.yml",
+        "webhook-sources.json",
+        ".peer-agent",
+        ".netrc",
+        "id_rsa",
+    ]
+    .iter()
+    .any(|token| lower.contains(token))
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\'' | '"'
+                        | ';'
+                        | '&'
+                        | '|'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | '='
+                        | ':'
+                        | ','
+                        | '`'
+                        | '/'
+                        | '\\'
+                )
+        })
+        .any(|segment| {
+            matches!(segment, ".git" | ".claude")
+                || (segment.starts_with(".env") && !is_env_template_name(segment))
+        })
+}
+
+/// Gentle localized Chinese explanation for a read-only sandbox denial.
+pub fn readonly_denial_message_zh(code: CommandDenialCode) -> &'static str {
+    match code {
+        CommandDenialCode::EmptyCommand => "命令为空，未执行任何操作。",
+        CommandDenialCode::OutputRedirection => "只读沙箱不允许写入或重定向文件，仅支持只读查询。",
+        CommandDenialCode::MutatingCommand => {
+            "当前为只读沙箱模式，已阻止修改文件或仓库状态的命令。"
+        }
+        CommandDenialCode::NetworkCommand => "只读沙箱已禁用网络连接。",
+        CommandDenialCode::SensitivePathReferenced => {
+            "已阻止读取受保护的凭据、环境密钥（.env）或 .git 配置/钩子文件。"
+        }
+        CommandDenialCode::UnsafeGitFlag => {
+            "该 Git 参数可能改写配置或调用外部程序，已被只读沙箱拒绝。"
+        }
+        CommandDenialCode::UnsupportedCommand => {
+            "当前命令不在只读沙箱安全范围内，建议改用只读检索工具。"
+        }
+    }
+}
+
+/// True when sandbox stderr indicates a kernel-enforced `EPERM`/`EACCES` denial.
+pub fn is_kernel_eperm_stderr(stderr: &str) -> bool {
+    stderr.contains("Operation not permitted") || stderr.contains("Permission denied")
 }
 
 #[cfg(test)]

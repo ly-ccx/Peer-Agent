@@ -3670,6 +3670,7 @@ dependencies = [
  "objc2-core-graphics",
  "peer-core-rpc",
  "peer-project-agent",
+ "peer-state-kernel",
  "peer-store",
  "reqwest 0.12.24",
  "rust_decimal",

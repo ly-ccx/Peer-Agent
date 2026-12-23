@@ -852,41 +852,29 @@ fn looks_like_read(name: &str) -> bool {
 }
 
 fn is_env_template_name(lower_name: &str) -> bool {
-    matches!(lower_name, ".env.example" | ".env.sample" | ".env.template")
-}
-
-fn protected_acp_component(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if is_env_template_name(&lower) {
-        return false;
-    }
-    matches!(
-        lower.as_str(),
-        ".git"
-            | ".claude"
-            | ".peer-agent"
-            | ".gemini"
-            | ".ssh"
-            | "credentials"
-            | "credentials.json"
-            | "credentials.vault.json"
-            | ".git-credentials"
-            | ".netrc"
-            | ".aws"
-            | "id_rsa"
-    ) || lower.starts_with(".env")
-        || lower.starts_with("id_rsa.")
+    peer_policy::is_env_template_name(lower_name)
 }
 
 fn protected_acp_path(path: &Path) -> bool {
+    if path.components().any(|component| match component {
+        Component::Normal(name) => {
+            let lower = name.to_string_lossy().to_ascii_lowercase();
+            matches!(lower.as_str(), ".git" | ".gemini")
+        }
+        _ => false,
+    }) {
+        return true;
+    }
+    // Delegate the full path (including source-tree `src/credentials/` exemption
+    // and `.env` template exemption) directly to the single `peer_policy` source.
+    if peer_policy::is_protected_runtime_path(path) {
+        return true;
+    }
+    // Also preserve legacy single-component `.env*` rejection for non-template names.
     path.components().any(|component| match component {
         Component::Normal(name) => {
-            let text = name.to_string_lossy();
-            let lower = text.to_ascii_lowercase();
-            if is_env_template_name(&lower) {
-                return false;
-            }
-            protected_acp_component(&text) || protected_runtime_path(Path::new(name))
+            let lower = name.to_string_lossy().to_ascii_lowercase();
+            lower.starts_with(".env") && !is_env_template_name(&lower)
         }
         _ => false,
     })

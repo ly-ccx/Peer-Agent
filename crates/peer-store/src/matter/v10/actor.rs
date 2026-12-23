@@ -265,6 +265,8 @@ fn open_readonly_conn(path: &Path) -> std::result::Result<Connection, ActorError
          PRAGMA trusted_schema=OFF;",
     )
     .map_err(ActorError::from_sql)?;
+    conn.execute_batch(include_str!("compat.sql"))
+        .map_err(ActorError::from_sql)?;
     Ok(conn)
 }
 
@@ -295,6 +297,8 @@ fn open_writer_conn(data_home: &Path, path: &Path) -> std::result::Result<Connec
          BEGIN SELECT RAISE(ABORT,'immutable_activity'); END;",
     )
     .map_err(ActorError::from_sql)?;
+    conn.execute_batch(include_str!("compat.sql"))
+        .map_err(ActorError::from_sql)?;
     Ok(conn)
 }
 
@@ -480,6 +484,92 @@ impl MatterActor {
         let res = f(&conn);
         self.ro_pool.release(conn);
         res
+    }
+
+    /// Execute a read-only query using the pre-installed `compat.sql` temp views
+    /// on a persistent RO connection (zero `open_live`, zero `compat.sql` rebuild).
+    pub fn read_compat<T>(
+        &self,
+        bot: Option<&str>,
+        f: impl FnOnce(&Connection) -> std::result::Result<T, ActorError>,
+    ) -> std::result::Result<T, ActorError> {
+        let conn = self.ro_pool.acquire()?;
+        let setup = (|| -> std::result::Result<(), ActorError> {
+            conn.prepare_cached("DELETE FROM caller")
+                .and_then(|mut s| s.execute([]))
+                .map_err(ActorError::from_sql)?;
+            if let Some(b) = bot {
+                conn.prepare_cached("INSERT INTO caller VALUES(?1)")
+                    .and_then(|mut s| s.execute([b]))
+                    .map_err(ActorError::from_sql)?;
+            }
+            Ok(())
+        })();
+        let res = match setup {
+            Ok(()) => f(&conn),
+            Err(err) => Err(err),
+        };
+        self.ro_pool.release(conn);
+        res
+    }
+
+    /// Fast Write-Through lookup of `logical_conversation_id` (cross-process
+    /// safe via `PRAGMA data_version`, zero `open_live`).
+    pub fn read_logical_for_bot(
+        &self,
+        workspace_id: &str,
+        bot_id: &str,
+    ) -> std::result::Result<Option<String>, ActorError> {
+        let snap = self.snapshot_checked()?;
+        Ok(snap
+            .roster
+            .get(&(workspace_id.to_owned(), bot_id.to_owned()))
+            .cloned())
+    }
+
+    /// Fast Write-Through list of Matter summaries for a workspace.
+    pub fn list_matters_fast(
+        &self,
+        scope: &str,
+    ) -> std::result::Result<Vec<MatterSummary>, ActorError> {
+        let snap = self.snapshot_checked()?;
+        Ok(snap
+            .matters
+            .values()
+            .filter(|m| m.scope == scope)
+            .cloned()
+            .collect())
+    }
+
+    /// Fast Write-Through single Matter summary lookup.
+    pub fn get_matter_summary(
+        &self,
+        scope: &str,
+        matter_id: &str,
+    ) -> std::result::Result<Option<MatterSummary>, ActorError> {
+        let snap = self.snapshot_checked()?;
+        Ok(snap
+            .matters
+            .get(matter_id)
+            .filter(|m| m.scope == scope)
+            .cloned())
+    }
+
+    /// Refresh the Write-Through snapshot after a commit executed outside the
+    /// actor writer thread.
+    pub fn refresh_snapshot(&self) -> std::result::Result<(), ActorError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(ActorCmd::RefreshSnapshot { reply: reply_tx })
+            .map_err(|_| ActorError {
+                kind: ActorErrorKind::Shutdown,
+                message: "actor_shutdown".into(),
+            })?;
+        reply_rx.recv().map_err(|_| ActorError {
+            kind: ActorErrorKind::Shutdown,
+            message: "actor_reply_dropped".into(),
+        })??;
+        Ok(())
     }
 
     /// Submit a write closure to the single-writer group-commit loop.

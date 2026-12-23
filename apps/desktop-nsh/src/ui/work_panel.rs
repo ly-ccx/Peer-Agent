@@ -303,7 +303,14 @@ fn matter_row(
     let detail_text = item
         .presentation
         .as_ref()
-        .filter(|pr| pr.phase == crate::rpc::MatterPresentationPhase::Failed)
+        .filter(|pr| {
+            matches!(
+                pr.phase,
+                crate::rpc::MatterPresentationPhase::Failed
+                    | crate::rpc::MatterPresentationPhase::EffectUnknown
+                    | crate::rpc::MatterPresentationPhase::NeedsUser
+            )
+        })
         .and_then(|_| item.detail_line(locale))
         .map(str::to_owned);
     let tone = item.tone();

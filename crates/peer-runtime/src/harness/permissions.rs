@@ -304,74 +304,13 @@ fn is_single_link(path: &Path) -> bool {
     })
 }
 
-pub(super) fn is_env_template_name(lower_name: &str) -> bool {
-    peer_policy::is_env_template_name(lower_name)
-}
-
 pub(crate) fn protected_runtime_path(path: &Path) -> bool {
     peer_policy::is_protected_runtime_path(path)
 }
 
 pub(crate) fn command_accesses_protected_resource(command: &str) -> bool {
-    if crate::manifest::contains_high_confidence_secret(command) {
-        return true;
-    }
-    let lower = command.to_ascii_lowercase();
-    // Adjacent shell fragments may form one protected path after quote removal.
-    let joined = lower.replace(['\'', '"', '\\'], "");
-    if joined != lower && command_accesses_protected_resource(&joined) {
-        return true;
-    }
-    if [
-        ".ssh",
-        "credentials.json",
-        "credentials.vault.json",
-        ".git-credentials",
-        ".aws",
-        ".gnupg",
-        ".npmrc",
-        ".pypirc",
-        ".docker/",
-        ".docker\\",
-        ".kube/",
-        ".kube\\",
-        "gh/hosts.yml",
-        "gh\\hosts.yml",
-        "webhook-sources.json",
-        ".peer-agent",
-        ".netrc",
-        "id_rsa",
-    ]
-    .iter()
-    .any(|token| lower.contains(token))
-    {
-        return true;
-    }
-    lower
-        .split(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '\'' | '"'
-                        | ';'
-                        | '&'
-                        | '|'
-                        | '('
-                        | ')'
-                        | '<'
-                        | '>'
-                        | '='
-                        | ':'
-                        | ','
-                        | '`'
-                        | '/'
-                        | '\\'
-                )
-        })
-        .any(|segment| {
-            matches!(segment, ".git" | ".claude")
-                || segment.starts_with(".env") && !is_env_template_name(segment)
-        })
+    crate::manifest::contains_high_confidence_secret(command)
+        || peer_policy::command_references_protected_path(command)
 }
 
 #[cfg(test)]

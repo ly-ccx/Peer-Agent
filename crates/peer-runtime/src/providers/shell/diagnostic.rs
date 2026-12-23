@@ -68,6 +68,27 @@ pub(super) fn needs_projection(input: &str) -> bool {
     })
 }
 
+/// True when a read-only command invokes a macOS system/inventory command that
+/// `PreparedRead` projects in-process without spawning a shell.
+pub(super) fn uses_host_inventory_projection(input: &str) -> bool {
+    syntax::parse(input).is_ok_and(|commands| {
+        commands.iter().any(|c| {
+            matches!(
+                c.argv[0].as_str(),
+                "du" | "df" | "diskutil" | "lsof" | "ps" | "vm_stat" | "sw_vers" | "uname" | "date"
+            )
+        })
+    })
+}
+
+/// True when a command is a pure read-only disk/stat query safe to retry via
+/// OS Seatbelt `ReadOnlyExecKernel` when `PreparedRead` rejects a pipe/flag.
+pub(super) fn can_route_du_or_stat_to_kernel(input: &str) -> bool {
+    !input.contains("ps")
+        && !input.contains("sqlite3")
+        && peer_policy::classify_readonly_command(input).is_allowed()
+}
+
 pub(crate) fn is_readonly_git_argv(rest: &[&str]) -> bool {
     let mut idx = 0;
     while idx < rest.len() {

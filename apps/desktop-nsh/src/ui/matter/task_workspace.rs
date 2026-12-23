@@ -566,20 +566,42 @@ pub(crate) fn run_status_capsule(run: &MatterRunItem, active: bool) -> (StatusTo
     if run.state == "unknown" || run.host_status.as_deref() == Some("awaiting_outcome") {
         return (StatusTone::Warning, "待核对");
     }
-    if run.host_status.as_deref() == Some("cancelled") {
-        return (StatusTone::Idle, "已取消");
+    let normalized_outcome = match run.host_status.as_deref().or(Some(run.state.as_str())) {
+        Some("completed" | "accepted" | "result_ready") => Some("completed"),
+        other => other,
+    };
+    let outcome = peer_state_kernel::from_legacy_row(
+        "paused",
+        normalized_outcome,
+        run.failure_code.as_deref(),
+        0,
+    );
+    let mut agg = peer_state_kernel::MatterAggregate::new(&run.run_id, 0, "");
+    agg.last_outcome = Some(outcome);
+    let view = peer_state_kernel::project_matter_v2(&agg, peer_state_kernel::Locale::Zh);
+    match view.primary_state {
+        peer_state_kernel::MatterPrimaryState::Cancelled => (StatusTone::Idle, "已取消"),
+        peer_state_kernel::MatterPrimaryState::Interrupted => (StatusTone::Warning, "执行中断"),
+        peer_state_kernel::MatterPrimaryState::Failed => (StatusTone::Error, "执行异常"),
+        peer_state_kernel::MatterPrimaryState::EffectUnknown => (StatusTone::Warning, "待核对"),
+        peer_state_kernel::MatterPrimaryState::Completed
+            if matches!(
+                run.host_status.as_deref(),
+                Some("completed" | "accepted" | "result_ready")
+            ) || matches!(run.state.as_str(), "completed" | "settled" | "accepted") =>
+        {
+            (StatusTone::Idle, "已完成")
+        }
+        _ if run.is_failed() => (StatusTone::Error, "执行异常"),
+        _ if matches!(
+            run.host_status.as_deref(),
+            Some("completed" | "accepted" | "result_ready")
+        ) || matches!(run.state.as_str(), "completed" | "settled" | "accepted") =>
+        {
+            (StatusTone::Idle, "已完成")
+        }
+        _ => (StatusTone::Idle, "执行记录"),
     }
-    if run.is_failed() {
-        return (StatusTone::Error, "执行异常");
-    }
-    if matches!(
-        run.host_status.as_deref(),
-        Some("completed" | "accepted" | "result_ready")
-    ) || matches!(run.state.as_str(), "completed" | "settled" | "accepted")
-    {
-        return (StatusTone::Idle, "已完成");
-    }
-    (StatusTone::Idle, "执行记录")
 }
 
 pub(crate) fn format_worktree_subbar(
@@ -658,6 +680,23 @@ fn r41_status_capsule_and_subbar_matrix() {
         run_status_capsule(&make_run("settled", Some("cancelled"), None), false),
         (StatusTone::Idle, "已取消")
     );
+    assert_eq!(
+        run_status_capsule(
+            &make_run("settled", Some("cancelled"), Some("user_cancelled")),
+            false
+        ),
+        (StatusTone::Idle, "已取消")
+    );
+    for non_user in ["runtime_authority_changed", "lease_lost", "host_shutdown"] {
+        assert_eq!(
+            run_status_capsule(
+                &make_run("settled", Some("cancelled"), Some(non_user)),
+                false
+            ),
+            (StatusTone::Warning, "执行中断"),
+            "non-user code {non_user} must project as interrupted, never cancelled"
+        );
+    }
     assert_eq!(
         run_status_capsule(&make_run("settled", Some("failed"), Some("boom")), false),
         (StatusTone::Error, "执行异常")

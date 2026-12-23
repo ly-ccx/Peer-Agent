@@ -53,6 +53,8 @@ impl ShellProvider {
 }
 struct ShellEffect {
     diagnostic: Option<diagnostic::PreparedRead>,
+    readonly_kernel: Option<peer_sandbox::sandbox::readonly_kernel::ReadOnlyExecRequest>,
+    readonly_kernel_fallback: Option<peer_sandbox::sandbox::SandboxLimitation>,
     diagnostic_facts: Option<Value>,
     args: Value,
     cwd: PathBuf,
@@ -66,6 +68,165 @@ struct ShellEffect {
     port: Option<EffectAdmission>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     foreground: Option<(foreground::ForegroundShell, foreground::ShellScope)>,
+}
+
+fn resolve_git_common_dir(cwd: &Path, workspace: &Path) -> Option<PathBuf> {
+    for start in [cwd, workspace] {
+        let mut cursor = Some(start);
+        while let Some(dir) = cursor {
+            let dot_git = dir.join(".git");
+            if dot_git.is_dir() {
+                return dot_git.canonicalize().ok();
+            }
+            if dot_git.is_file()
+                && let Ok(text) = std::fs::read_to_string(&dot_git)
+                && let Some(raw) = text.trim().strip_prefix("gitdir:")
+            {
+                let gitdir = {
+                    let p = PathBuf::from(raw.trim());
+                    if p.is_absolute() { p } else { dir.join(p) }
+                };
+                if let Ok(canon_gitdir) = gitdir.canonicalize() {
+                    let commondir_file = canon_gitdir.join("commondir");
+                    if commondir_file.is_file()
+                        && let Ok(rel) = std::fs::read_to_string(&commondir_file)
+                        && let Ok(common) = canon_gitdir.join(rel.trim()).canonicalize()
+                    {
+                        return Some(common);
+                    }
+                    return Some(canon_gitdir);
+                }
+            }
+            cursor = dir.parent();
+        }
+    }
+    None
+}
+
+fn build_readonly_kernel_request(
+    command: &str,
+    cwd: &Path,
+    workspace: &Path,
+    home: &Path,
+    timeout: Duration,
+) -> peer_sandbox::sandbox::readonly_kernel::ReadOnlyExecRequest {
+    let mut authorized_read_roots = vec![workspace.to_path_buf()];
+    if cwd != workspace {
+        authorized_read_roots.push(cwd.to_path_buf());
+    }
+    let git_common_dir = resolve_git_common_dir(cwd, workspace);
+    peer_sandbox::sandbox::readonly_kernel::ReadOnlyExecRequest {
+        command: command.to_owned(),
+        cwd: cwd.to_path_buf(),
+        authorized_read_roots,
+        user_home: std::env::home_dir(),
+        data_home: Some(home.to_path_buf()),
+        git_common_dir,
+        extra_denied_paths: Vec::new(),
+        timeout: timeout.min(Duration::from_secs(15)),
+    }
+}
+
+async fn run_readonly_kernel(
+    req: peer_sandbox::sandbox::readonly_kernel::ReadOnlyExecRequest,
+    port: EffectAdmission,
+    cancel: CancellationToken,
+) -> EffectOutcome {
+    use peer_sandbox::sandbox::{RunExit, readonly_kernel::ReadOnlyExecOutcome};
+    if cancel.is_cancelled() || port.check().await.is_err() {
+        return EffectOutcome::not_dispatched("diagnostic_interrupted");
+    }
+    let outcome =
+        peer_sandbox::sandbox::readonly_kernel::ReadOnlyExecKernel::execute(&req, &cancel).await;
+    if cancel.is_cancelled() || port.check().await.is_err() {
+        return EffectOutcome::failed("diagnostic_interrupted");
+    }
+    match outcome {
+        ReadOnlyExecOutcome::Executed(receipt) => {
+            let stdout = peer_store::memory_markdown::redact_credential_text(
+                &String::from_utf8_lossy(&receipt.stdout),
+            );
+            let stderr = peer_store::memory_markdown::redact_credential_text(
+                &String::from_utf8_lossy(&receipt.stderr),
+            );
+            let (success, exit_code, timed_out, cancelled) = match receipt.exit {
+                RunExit::Exited { success, code } => (success, code, false, false),
+                RunExit::TimedOut => (false, None, true, false),
+                RunExit::Cancelled => (false, None, false, true),
+            };
+            let kernel_eperm = !success && peer_policy::is_kernel_eperm_stderr(&stderr);
+            let mut output = json!({
+                "stdout": stdout,
+                "stderr": stderr,
+                "exitCode": exit_code,
+                "timedOut": timed_out,
+                "cancelled": cancelled,
+                "truncated": receipt.output_truncated,
+                "readonlyKernel": true,
+                "sandbox": "macos_seatbelt_readonly",
+                "kernelEperm": kernel_eperm,
+            });
+            if kernel_eperm {
+                output["message"] = json!(
+                    "只读沙箱已阻止越权操作（系统内核返回 EPERM），请改用只读命令或调整权限。"
+                );
+            }
+            EffectOutcome {
+                status: if success { "success" } else { "failed" },
+                output,
+                error: if success {
+                    None
+                } else if kernel_eperm {
+                    Some("read_only_sandbox_eperm")
+                } else if timed_out {
+                    Some("diagnostic_interrupted")
+                } else {
+                    Some("diagnostic_failed")
+                },
+                artifacts: vec![],
+                ended: receipt.stopped_confirmed,
+                materialization: None,
+                input_diagnostic: None,
+                not_dispatched: false,
+            }
+        }
+        ReadOnlyExecOutcome::PolicyDenied(code) => {
+            let mut out = EffectOutcome::not_dispatched("read_only_shell_denied");
+            out.output = json!({
+                "code": "read_only_shell_denied",
+                "denialCode": format!("{code:?}"),
+                "message": peer_policy::readonly_denial_message_zh(code),
+                "suggestedTools": peer_policy::UNIFIED_READONLY_TOOLS,
+                "readonlyKernel": true,
+                "dispatched": false,
+            });
+            out
+        }
+        ReadOnlyExecOutcome::FallbackTypedTools {
+            reason,
+            suggested_tools,
+        } => {
+            let mut out = EffectOutcome::not_dispatched("read_only_sandbox_unavailable");
+            out.output = json!({
+                "code": "read_only_sandbox_unavailable",
+                "sandboxLimitation": format!("{reason:?}"),
+                "message": "当前环境未启用内核级只读沙箱，请改用类型化只读工具（读取文件、列出目录、搜索或 Git 查询）。",
+                "suggestedTools": suggested_tools,
+                "dispatched": false,
+            });
+            out
+        }
+        ReadOnlyExecOutcome::IoError(detail) => {
+            let mut out = EffectOutcome::failed("sandbox_unavailable");
+            out.output = json!({
+                "code": "sandbox_unavailable",
+                "readonlyKernel": true,
+                "detail": detail,
+                "message": "只读沙箱启动失败，已阻止无沙箱执行。",
+            });
+            out
+        }
+    }
 }
 impl CapabilityProvider for ShellProvider {
     fn manifests(&self) -> Vec<(String, Value)> {
@@ -209,27 +370,88 @@ impl CapabilityProvider for ShellProvider {
         let foreground = foreground
             .map(|actor| foreground::ShellScope::observe(&cwd).map(|scope| (actor, scope)))
             .transpose()?;
-        let (diagnostic, diagnostic_facts) = if !diagnostics_only {
-            (None, None)
-        } else {
-            let plan = if background || scoped.is_some() {
-                Err((1, "unsupported_scope"))
-            } else {
-                diagnostic::PreparedRead::parse(&command, &cwd, workspace, home)
-            };
-            match plan {
-                Ok(plan) => {
-                    let facts = plan.facts();
-                    (Some(plan), Some(facts))
-                }
-                Err((stage, reason)) => (
+        let (diagnostic, readonly_kernel, readonly_kernel_fallback, diagnostic_facts) =
+            if !diagnostics_only {
+                (None, None, None, None)
+            } else if background || scoped.is_some() {
+                (
                     None,
-                    Some(json!({"kind":"denied","stage":stage,"reason":reason,"dispatched":false})),
-                ),
-            }
-        };
+                    None,
+                    None,
+                    Some(
+                        json!({"kind":"denied","stage":1,"reason":"unsupported_scope","dispatched":false}),
+                    ),
+                )
+            } else {
+                use peer_sandbox::sandbox::readonly_kernel::{
+                    ReadOnlyExecKernel, ReadOnlyKernelStatus,
+                };
+                let status = ReadOnlyExecKernel::platform_status();
+                let wants_inventory = diagnostic::uses_host_inventory_projection(&command);
+                if self.diagnostics_only
+                    && matches!(status, ReadOnlyKernelStatus::KernelEnforced)
+                    && !wants_inventory
+                {
+                    let req =
+                        build_readonly_kernel_request(&command, &cwd, workspace, home, timeout);
+                    let facts = json!({
+                        "kind": "seatbelt_readonly",
+                        "readonlyKernel": true,
+                        "cwd": cwd,
+                        "workspace": workspace,
+                    });
+                    (None, Some(req), None, Some(facts))
+                } else {
+                    match diagnostic::PreparedRead::parse(&command, &cwd, workspace, home) {
+                        Ok(plan) => {
+                            let facts = plan.facts();
+                            (Some(plan), None, None, Some(facts))
+                        }
+                        Err((stage, reason)) => match status {
+                            ReadOnlyKernelStatus::KernelEnforced
+                                if self.diagnostics_only
+                                    && diagnostic::can_route_du_or_stat_to_kernel(&command) =>
+                            {
+                                let req = build_readonly_kernel_request(
+                                    &command, &cwd, workspace, home, timeout,
+                                );
+                                let facts = json!({
+                                    "kind": "seatbelt_readonly",
+                                    "readonlyKernel": true,
+                                    "cwd": cwd,
+                                    "workspace": workspace,
+                                });
+                                (None, Some(req), None, Some(facts))
+                            }
+                            ReadOnlyKernelStatus::FallbackTypedTools { reason: limit }
+                                if self.diagnostics_only =>
+                            {
+                                let facts = json!({
+                                    "kind": "fallback_typed_tools",
+                                    "reason": reason,
+                                    "stage": stage,
+                                    "sandboxLimitation": format!("{limit:?}"),
+                                    "suggestedTools": peer_policy::UNIFIED_READONLY_TOOLS,
+                                    "dispatched": false,
+                                });
+                                (None, None, Some(limit), Some(facts))
+                            }
+                            _ => (
+                                None,
+                                None,
+                                None,
+                                Some(
+                                    json!({"kind":"denied","stage":stage,"reason":reason,"dispatched":false}),
+                                ),
+                            ),
+                        },
+                    }
+                }
+            };
         Ok(Box::new(ShellEffect {
             diagnostic,
+            readonly_kernel,
+            readonly_kernel_fallback,
             diagnostic_facts,
             args,
             cwd,
@@ -248,14 +470,14 @@ impl CapabilityProvider for ShellProvider {
 }
 impl PreparedEffect for ShellEffect {
     fn prepared_read(&self) -> Option<PreparedReadProof> {
-        self.diagnostic.as_ref().map(|_| {
+        (self.diagnostic.is_some() || self.readonly_kernel.is_some()).then(|| {
             PreparedReadProof(crate::sandbox_runtime::digest(
                 self.args.to_string().as_bytes(),
             ))
         })
     }
     fn discovers_read_scopes(&self) -> bool {
-        self.diagnostic.is_some()
+        self.diagnostic.is_some() || self.readonly_kernel.is_some()
     }
 
     fn read_only_diagnostic(&self) -> Option<Value> {
@@ -318,6 +540,20 @@ impl PreparedEffect for ShellEffect {
         let timeout = self.timeout;
         if let Some(plan) = self.diagnostic.take() {
             return Ok(Box::pin(plan.run(port, cancel, timeout)));
+        }
+        if let Some(req) = self.readonly_kernel.take() {
+            return Ok(Box::pin(run_readonly_kernel(req, port, cancel)));
+        }
+        if let Some(reason) = self.readonly_kernel_fallback.take() {
+            let mut out = EffectOutcome::not_dispatched("read_only_sandbox_unavailable");
+            out.output = json!({
+                "code": "read_only_sandbox_unavailable",
+                "sandboxLimitation": format!("{reason:?}"),
+                "message": "当前环境未启用内核级只读沙箱，请改用类型化只读工具（读取文件、列出目录、搜索或 Git 查询）。",
+                "suggestedTools": peer_policy::UNIFIED_READONLY_TOOLS,
+                "dispatched": false,
+            });
+            return Ok(Box::pin(async move { out }));
         }
         if self.diagnostic_facts.is_some() {
             return Err(HostError("read_only_shell_denied"));
@@ -1077,5 +1313,122 @@ mod tests {
         assert_eq!(metadata["status"], "cancelled");
         assert_eq!(metadata["notDispatched"], true);
         assert_eq!(metadata["managedProcessEnded"], true);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn r43_shell_provider_readonly_uses_seatbelt_kernel_and_blocks_escapes() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        let home = root.join("data_home");
+        std::fs::create_dir_all(repo.join("src/credentials")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(repo.join("README.md"), "alpha\nneedle hit\ngamma\n").unwrap();
+        std::fs::write(
+            repo.join("src/credentials/helper.rs"),
+            "pub fn helper() {}\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".env"), "FAKE_ENV_SECRET=do_not_leak\n").unwrap();
+        std::fs::write(repo.join(".env.example"), "FAKE_ENV_EXAMPLE=safe\n").unwrap();
+        std::os::unix::fs::symlink(repo.join(".env"), repo.join("alias_env")).unwrap();
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("/usr/bin/git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@local")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@local")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&[
+            "add",
+            "README.md",
+            "src/credentials/helper.rs",
+            ".env.example",
+        ]);
+        git(&["commit", "-m", "init"]);
+        std::os::unix::fs::symlink(repo.join(".git/config"), repo.join("alias_git_cfg")).unwrap();
+
+        let run_ro = |cmd: &str| {
+            let repo = repo.clone();
+            let home = home.clone();
+            let cmd = cmd.to_owned();
+            async move {
+                let mut effect = ShellProvider::new(ShellHostMode::ReadOnlyConversation)
+                    .prepare("local.shell.exec", json!({"command": cmd}), &repo, &home)
+                    .unwrap();
+                assert!(effect.prepared_read().is_some());
+                let cancel = CancellationToken::new();
+                let (port, _host) = EffectAdmission::spawn_read_only_host(cancel.clone(), || true);
+                effect.admission(port);
+                effect
+                    .start(
+                        ProviderCall::new("ro", "call", "2026-12-24T00:00:00Z"),
+                        cancel,
+                    )
+                    .unwrap()
+                    .await
+            }
+        };
+
+        // 1. Complex read-only Git/pipelines execute through real macOS Seatbelt ReadOnlyExecKernel.
+        let mut allowed = vec![
+            "git show HEAD:README.md | sed -n '1,2p'",
+            "git cat-file -p HEAD",
+            "git ls-files | head -n 5",
+            "git diff HEAD -- README.md | nl",
+            "cat -n src/credentials/helper.rs",
+            "cat .env.example",
+            "stat README.md",
+            "du -sh src | head -n 1",
+        ];
+        if Path::new("/opt/homebrew/bin/rg").is_file() || Path::new("/usr/local/bin/rg").is_file() {
+            allowed.push("git ls-files | rg -C 1 helper");
+        }
+        for cmd in allowed {
+            let out = run_ro(cmd).await;
+            assert_eq!(out.status, "success", "cmd={cmd} output={}", out.output);
+            assert_eq!(out.output["exitCode"], 0, "cmd={cmd} output={}", out.output);
+        }
+        let proof = run_ro("git cat-file -p HEAD").await;
+        assert_eq!(proof.output["readonlyKernel"], true);
+        assert_eq!(proof.output["sandbox"], "macos_seatbelt_readonly");
+
+        // 2. Write, .git/config, and fake .env denied with gentle Chinese explanation and zero leak.
+        for cmd in ["echo nope > pwn.txt", "cat .git/config", "cat .env"] {
+            let out = run_ro(cmd).await;
+            assert!(out.not_dispatched, "cmd={cmd} output={}", out.output);
+            assert_eq!(out.error, Some("read_only_shell_denied"));
+            assert_eq!(out.output["readonlyKernel"], true);
+            let msg = out.output["message"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("只读") || msg.contains("已阻止"),
+                "missing gentle Chinese denial for {cmd}: {msg}"
+            );
+            assert!(!out.output.to_string().contains("do_not_leak"));
+        }
+        assert!(!repo.join("pwn.txt").exists());
+
+        // 3. Symlink aliases bypassing lexical path check MUST hit real macOS Seatbelt kernel EPERM!
+        for cmd in ["cat alias_env", "cat alias_git_cfg"] {
+            let out = run_ro(cmd).await;
+            assert_eq!(out.status, "failed", "cmd={cmd} output={}", out.output);
+            assert_eq!(out.error, Some("read_only_sandbox_eperm"));
+            assert_eq!(out.output["kernelEperm"], true);
+            assert!(
+                out.output["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("EPERM")
+            );
+            assert!(!out.output.to_string().contains("do_not_leak"));
+        }
     }
 }

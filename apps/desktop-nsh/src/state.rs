@@ -3000,7 +3000,15 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, mut act: BotActivityNo
             return;
         }
         // Tool-only frames omit the previously published text and steps.
-        if act.reply_text.is_empty() || current.reply_text.starts_with(&act.reply_text) {
+        // Prefer O(1) incremental `textDelta` append when base length matches.
+        if let (Some(base_len), Some(delta)) = (act.reply_text_base_len, act.text_delta.as_deref())
+            && base_len == current.reply_text.len()
+            && !delta.is_empty()
+        {
+            let mut merged = current.reply_text.clone();
+            merged.push_str(delta);
+            act.reply_text = merged;
+        } else if act.reply_text.is_empty() || current.reply_text.starts_with(&act.reply_text) {
             act.reply_text.clone_from(&current.reply_text);
         }
         if act.telemetry.is_none() {

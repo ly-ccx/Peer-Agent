@@ -25,6 +25,25 @@ pub(crate) fn attach(ctx: &ServerContext, items: &mut [BotListItem]) -> Result<(
     {
         return Ok(());
     }
+    if let Ok(actor) = peer_store::matter::v10::actor_for(&ctx.config.data_home) {
+        let mut all_resolved = true;
+        for item in items.iter_mut() {
+            if item.logical_conversation_id.is_none()
+                && let Some(bot) = &item.bot_id
+            {
+                match actor.read_logical_for_bot(&item.workspace_id, bot) {
+                    Ok(found) => item.logical_conversation_id = found,
+                    Err(_) => {
+                        all_resolved = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if all_resolved {
+            return Ok(());
+        }
+    }
     let kernel = open_kernel(ctx)?;
     for item in items {
         if item.logical_conversation_id.is_none()
@@ -259,7 +278,7 @@ pub(crate) fn action(ctx: &ServerContext, p: Value, kind: &str) -> Result<Value,
                 }
                 other => other,
             };
-            let value = result.map_err(|e| match e {
+            let mut value = result.map_err(|e| match e {
                 VNextError::PermissionDenied => denied(),
                 VNextError::Incompatible => RpcError::invalid_params("Invalid projection action"),
                 VNextError::Conflict | VNextError::StaleEpoch => RpcError {
@@ -269,6 +288,73 @@ pub(crate) fn action(ctx: &ServerContext, p: Value, kind: &str) -> Result<Value,
                 },
                 _ => RpcError::internal_error("Action unavailable"),
             })?;
+            // Single-hop decision commit receipt (ADR 171 §2): attach the latest
+            // gate status, affected matter summary, updated actions, and monotonic
+            // projectionSeq in the SAME response so the client never triggers a
+            // follow-up serial readProjectionV1 / matter.list / matter.get waterfall.
+            if kind == "decision_gate"
+                && value["status"] == "committed"
+                && let Some(gate_id) = value["receipt"].as_str().map(str::to_owned)
+            {
+                let req = ReadProjectionV1Request {
+                    workspace_id: q.workspace_id.clone(),
+                    bot_id: q.bot_id.clone(),
+                    logical_conversation_id: q.logical_conversation_id.clone(),
+                    after_seq: None,
+                    cursor: None,
+                    limit: 50,
+                    locale: "zh".into(),
+                };
+                if let Ok(updated) = projection::read(k, main, &req, vec![]) {
+                    let seq = updated.snapshot_seq;
+                    let gate_matter_id = k
+                        .read_bot_projection_snapshot_with_options(
+                            main.workspace,
+                            main.bot,
+                            main.logical,
+                            None,
+                            peer_store::matter::v10::ProjectionSnapshotOptions::for_read_projection_v1(),
+                        )
+                        .ok()
+                        .and_then(|snap| {
+                            snap.gates
+                                .into_iter()
+                                .find(|g| g.gate_id == gate_id)
+                                .map(|g| g.matter_id)
+                        });
+                    let summary = updated.items.iter().find(|it| {
+                        gate_matter_id.as_deref() == Some(it.matter_id.as_str())
+                            || it
+                                .action_ids
+                                .iter()
+                                .any(|aid| aid == &q.action_id || aid.contains(&gate_id))
+                    });
+                    let matter_id = gate_matter_id
+                        .or_else(|| summary.map(|it| it.matter_id.clone()))
+                        .unwrap_or_default();
+                    let delta = peer_protocol::ordered_delta::OrderedDeltaEnvelope {
+                        seq,
+                        event: peer_protocol::ordered_delta::OrderedDeltaEvent::GateAnswered {
+                            ws: q.workspace_id.clone(),
+                            matter_id: matter_id.clone(),
+                            gate_id: gate_id.clone(),
+                            version: q.expected_version.saturating_add(1) as u64,
+                        },
+                    };
+                    value["projectionSeq"] = json!(seq);
+                    value["gate"] = json!({
+                        "gateId": gate_id,
+                        "matterId": matter_id,
+                        "status": "answered",
+                        "version": q.expected_version.saturating_add(1),
+                    });
+                    if let Some(it) = summary {
+                        value["matterSummary"] = json!(it);
+                    }
+                    value["actions"] = json!(updated.actions);
+                    value["delta"] = json!(delta);
+                }
+            }
             Ok(value)
         },
     )?;

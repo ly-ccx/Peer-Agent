@@ -220,13 +220,41 @@ pub fn project_tray_snapshot(snap: &RuntimeSnapshot) -> TraySnapshot {
             continue;
         }
         let is_working = bot_is_working(bot);
-        if bot.state.needs_you > 0 {
-            needs_you_count += bot.state.needs_you as usize;
-            needs_you.push(build_tray_bot_entry(bot, snap, is_working));
+        let auth_needs_you =
+            snap.projections
+                .get(&bot.workspace_id)
+                .map(|proj| {
+                    let count = proj
+                        .active_items()
+                        .iter()
+                        .filter(|item| {
+                            item.presentation.as_ref().is_some_and(|p| {
+                                matches!(
+                                    p.phase,
+                                    crate::rpc::MatterPresentationPhase::NeedsUser
+                                        | crate::rpc::MatterPresentationPhase::EffectUnknown
+                                )
+                            })
+                        })
+                        .count() as u32;
+                    if proj.attempts.iter().any(|a| {
+                        a["state"] == "effect_unknown" && a["supersededByAttemptId"].is_null()
+                    }) {
+                        count.max(1)
+                    } else {
+                        count
+                    }
+                })
+                .unwrap_or(bot.state.needs_you);
+        if auth_needs_you > 0 {
+            needs_you_count += auth_needs_you as usize;
+            let mut entry = build_tray_bot_entry(bot, snap, is_working);
+            entry.needs_you_count = auth_needs_you;
+            needs_you.push(entry);
         }
         if is_working {
             working.push(build_tray_bot_entry(bot, snap, true));
-        } else if bot.state.needs_you == 0 {
+        } else if auth_needs_you == 0 {
             idle.push(build_tray_bot_entry(bot, snap, false))
         }
     }

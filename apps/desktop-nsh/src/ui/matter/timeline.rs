@@ -715,6 +715,7 @@ pub(super) fn feed(
                         && key == &id
                         && restore.replace(false)
                     {
+                        crate::ui::frost_scrollbar::mark_programmatic(handle);
                         handle.scroll_to_offset(px((y + delta).max(0.)), false);
                     }
                 })
@@ -777,6 +778,7 @@ pub(super) fn feed(
             body.on_layout(move |bounds: &nsh_core::Bounds<nsh_core::Points>| {
                 content.set(bounds.size.height.0);
                 if !capture && anchor.is_none() && restore.replace(false) {
+                    crate::ui::frost_scrollbar::mark_programmatic(handle);
                     handle.scroll_to_end(false);
                 }
             }),
@@ -854,6 +856,7 @@ pub(super) fn feed(
                     let i = next(selected.get_untracked(), count, forward);
                     selected.set(i);
                     let index = jumps[i];
+                    crate::ui::frost_scrollbar::mark_programmatic(handle);
                     handle.scroll_to_offset(
                         px((positions.borrow()[index].1 - 10.).max(0.)),
                         !crate::ui::motion::reduced(),

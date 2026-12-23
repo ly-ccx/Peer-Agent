@@ -226,9 +226,49 @@ pub(super) async fn submit(rpc: &PeerRpcClient, b: &RuntimeBridge, req: AnswerDe
             v["ok"] == true
         }
     });
+    let mut single_hop_applied = false;
     if accepted {
+        let receipt_payload = reply.as_ref().ok();
         b.update_snapshot(|s| {
             committed(s, &req);
+            if method == "project.bot.answerDecisionGate"
+                && let Some(v) = receipt_payload
+                && let Some(seq) = v["projectionSeq"].as_u64()
+            {
+                single_hop_applied = true;
+                if let Some(proj) = s.projections.get_mut(ws) {
+                    proj.snapshot_seq = proj.snapshot_seq.max(seq);
+                    if let Ok(updated_actions) =
+                        serde_json::from_value::<Vec<Value>>(v["actions"].clone())
+                    {
+                        proj.actions = updated_actions;
+                    }
+                    if let Ok(updated_item) =
+                        serde_json::from_value::<MatterProjectionItem>(v["matterSummary"].clone())
+                        && !updated_item.matter_id.is_empty()
+                    {
+                        if let Some(existing) = proj
+                            .items
+                            .iter_mut()
+                            .find(|it| it.matter_id == updated_item.matter_id)
+                        {
+                            *existing = updated_item;
+                        } else {
+                            proj.items.insert(0, updated_item);
+                        }
+                    }
+                }
+                if let Some(d) = s.matter_details.get_mut(&req.matter_id) {
+                    d.decision_syncing = false;
+                    if let Some(ver) = v["gate"]["version"].as_u64()
+                        && d.decision_source.is_object()
+                    {
+                        d.decision_source["version"] = json!(ver);
+                        d.decision_source["status"] = json!("answered");
+                    }
+                }
+                index::publish(s, ws);
+            }
         });
     } else {
         b.update_snapshot(|s| {
@@ -262,8 +302,12 @@ pub(super) async fn submit(rpc: &PeerRpcClient, b: &RuntimeBridge, req: AnswerDe
             )
         });
     }
-    // Single-target follow-up: skip redundant full-workspace `project.matter.list` scan
-    // and avoid duplicate `project.matter.get` calls.
+    // Single-hop fast path (ADR 171 §2): when the commit receipt already carries
+    // `projectionSeq` + updated entity delta, skip the serial follow-up RPC waterfall!
+    if single_hop_applied {
+        return;
+    }
+    // Legacy fallback when the server response omits `projectionSeq` or submission failed.
     b.decision_rpc_hops
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     hydrate_single_projection_inner(rpc, b, ws, false).await;

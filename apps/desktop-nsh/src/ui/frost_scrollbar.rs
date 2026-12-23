@@ -3,7 +3,7 @@
 //! respects top/bottom insets so it never overlaps floating docks.
 #![forbid(unsafe_code)]
 
-use std::time::Duration;
+use std::{cell::RefCell, collections::HashMap, time::Duration};
 
 use nsh_core::{
     NodeId,
@@ -14,6 +14,39 @@ use nsh_core::{
 };
 
 use crate::ui::{motion, theme::FrostTheme};
+
+const PROGRAMMATIC_SUPPRESS_MS: u64 = 160;
+
+thread_local! {
+    static PROGRAMMATIC_UNTIL: RefCell<HashMap<NodeId, Instant>> = RefCell::new(HashMap::new());
+}
+
+/// Mark the next scroll event(s) on `target` as programmatic so the calm
+/// overlay scrollbar stays hidden instead of flashing for ~900 ms.
+pub(crate) fn mark_programmatic(target: ElementRef) {
+    if let Some(node) = target.node() {
+        mark_programmatic_node(node);
+    }
+}
+
+fn mark_programmatic_node(node: NodeId) {
+    if let Some(until) = now().checked_add(Duration::from_millis(PROGRAMMATIC_SUPPRESS_MS)) {
+        PROGRAMMATIC_UNTIL.with(|map| {
+            let mut m = map.borrow_mut();
+            let current = now();
+            m.retain(|_, exp| *exp > current);
+            m.insert(node, until);
+        });
+    }
+}
+
+fn is_programmatic_suppressed(node: Option<NodeId>) -> bool {
+    let Some(node) = node else {
+        return false;
+    };
+    let current = now();
+    PROGRAMMATIC_UNTIL.with(|map| map.borrow().get(&node).is_some_and(|exp| *exp > current))
+}
 
 const TRACK_WIDTH: f32 = 10.0;
 const TRACK_RIGHT: f32 = 2.0;
@@ -168,11 +201,12 @@ pub(crate) fn vertical(
             ctl.metrics.set(Some(next));
             // Only reveal on real user scrolling — ignore initial mount positioning,
             // streaming content growth, and viewport/dock resizes.
-            let user_scrolled = before.is_some_and(|prev| {
-                (prev.offset.y.0 - next.offset.y.0).abs() > 0.5
-                    && (prev.content_size.height.0 - next.content_size.height.0).abs() < 0.5
-                    && (prev.size.height.0 - next.size.height.0).abs() < 0.5
-            });
+            let user_scrolled = !is_programmatic_suppressed(ctl.node())
+                && before.is_some_and(|prev| {
+                    (prev.offset.y.0 - next.offset.y.0).abs() > 0.5
+                        && (prev.content_size.height.0 - next.content_size.height.0).abs() < 0.5
+                        && (prev.size.height.0 - next.size.height.0).abs() < 0.5
+                });
             if user_scrolled {
                 ctl.touch();
             }
@@ -259,4 +293,18 @@ pub(crate) fn vertical(
             ctl.hovered.set(false);
         })
         .child(thumb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programmatic_scroll_suppress_window_tracks_node() {
+        let id: NodeId = 42_424;
+        assert!(!is_programmatic_suppressed(Some(id)));
+        mark_programmatic_node(id);
+        assert!(is_programmatic_suppressed(Some(id)));
+        assert!(!is_programmatic_suppressed(Some(42_425)));
+    }
 }

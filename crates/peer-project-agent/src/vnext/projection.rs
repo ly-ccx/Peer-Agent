@@ -579,14 +579,25 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
     if input.matter_status == "cancelled"
         || (input.execution_outcome == Some(O::Cancelled) && !has_active_gate_or_continuation)
     {
-        if input.matter_status != "cancelled"
-            && is_non_user_interruption_code(input.failure_code.as_deref())
-        {
+        let legacy = peer_state_kernel::from_legacy_row(
+            &input.matter_status,
+            Some("cancelled"),
+            input.failure_code.as_deref(),
+            duration_ms.unwrap_or(0),
+        );
+        if matches!(legacy, peer_state_kernel::RunOutcome::Interrupted { .. }) {
+            let v2_zh = to_matter_presentation_v2(input, "", peer_state_kernel::Locale::Zh);
+            let v2_en = to_matter_presentation_v2(input, "", peer_state_kernel::Locale::En);
             return MatterPresentationV1 {
                 phase: Phase::Failed,
                 tone: Tone::Danger,
-                badge_label: loc("执行中断", "Interrupted"),
-                detail_line: sanitized_failure_detail(input),
+                badge_label: loc(v2_zh.badge, v2_en.badge),
+                detail_line: sanitized_failure_detail(input).or_else(|| {
+                    v2_zh
+                        .detail_line
+                        .zip(v2_en.detail_line)
+                        .map(|(zh, en)| loc(zh, en))
+                }),
                 attention_flags: flags,
                 duration_ms,
                 actions: vec![rerun_matter(), open_detail(), close_matter()],
@@ -1296,7 +1307,10 @@ fn matter_title(s: &db::BotProjectionDbSnapshot, m: &db::MatterRecord) -> Option
 }
 
 fn format_matter_display(n: u64, title: Option<&str>, zh: &str, en: &str) -> ProjectionDisplay {
-    match title.map(str::trim).filter(|t| !t.is_empty()) {
+    let cleaned = title
+        .map(peer_state_kernel::strip_title_status_suffix)
+        .filter(|t| !t.is_empty());
+    match cleaned.as_deref() {
         Some(title) => display(
             &format!("#{n} {title} · {zh}"),
             &format!("#{n} {title} · {en}"),
@@ -1306,25 +1320,78 @@ fn format_matter_display(n: u64, title: Option<&str>, zh: &str, en: &str) -> Pro
 }
 
 fn is_non_user_interruption_code(code: Option<&str>) -> bool {
-    matches!(
-        code.map(|c| c.trim().to_ascii_lowercase()).as_deref(),
-        Some(
-            "host_shutdown"
-                | "host_lease_takeover"
-                | "host_handoff_replaced"
-                | "lease_lost"
-                | "authority_changed"
-                | "runtime_authority_changed"
-                | "policy_revoked"
-                | "authority_check_unavailable"
-                | "watcher_lost"
-                | "approval_interleaved"
-                | "runtime_approval_interleaved"
-                | "approval_expired"
-                | "runtime_approval_expired"
-                | "engine_interrupted"
+    code.is_some_and(|c| peer_state_kernel::classify_non_user_cause(c).is_some())
+}
+
+/// Bridge from `MatterPresentationInput` into the single pure-function
+/// `peer_state_kernel::MatterPresentationV2` (ADR 172 §1.2).
+pub fn to_matter_presentation_v2(
+    input: &MatterPresentationInput,
+    title: &str,
+    locale: peer_state_kernel::Locale,
+) -> peer_state_kernel::MatterPresentationV2 {
+    use peer_state_kernel::{
+        ActiveRunState, DecisionGateState, MatterAggregate, MessageId, RunId, RunIdentity,
+        RunOutcome, TurnId, from_legacy_row, project_matter_v2,
+    };
+    let mut agg = MatterAggregate::new(&input.matter_id, input.number, title);
+    agg.matter_cancelled_by_user = input.matter_status == "cancelled";
+    if input.has_open_gate && !agg.matter_cancelled_by_user {
+        agg.open_gate = Some(DecisionGateState {
+            gate_id: input
+                .open_gate_id
+                .clone()
+                .unwrap_or_else(|| format!("gate-{}", input.matter_id)),
+            version: 1,
+            summary: String::new(),
+        });
+    }
+    let elapsed_ms = input.explicit_duration_ms.unwrap_or(0);
+    if input.execution_outcome.is_none()
+        && matches!(
+            input.run_state.as_deref(),
+            Some("running" | "reserved" | "waiting" | "stopping")
         )
-    )
+    {
+        let rid = input
+            .run_id
+            .clone()
+            .unwrap_or_else(|| format!("run-{}", input.matter_id));
+        agg.active_run = Some(ActiveRunState {
+            identity: RunIdentity {
+                run_id: RunId(rid.clone()),
+                turn_id: TurnId(rid.clone()),
+                assistant_message_id: MessageId(rid),
+            },
+            started_at_ms: input.started_at_ms.unwrap_or(0).max(0) as u64,
+            last_heartbeat_ms: input.ended_at_ms.unwrap_or(0).max(0) as u64,
+            step_count: 0,
+            user_cancel_requested: false,
+            progress_digests: Default::default(),
+        });
+    } else if let Some(outcome) = input.execution_outcome {
+        let outcome_str = match outcome {
+            ProjectionOutcome::Completed => "completed",
+            ProjectionOutcome::Failed => "failed",
+            ProjectionOutcome::Cancelled => "cancelled",
+            ProjectionOutcome::Interrupted => "interrupted",
+            ProjectionOutcome::Unknown => "unknown",
+        };
+        let mapped = from_legacy_row(
+            &input.matter_status,
+            Some(outcome_str),
+            input.failure_code.as_deref(),
+            elapsed_ms,
+        );
+        agg.last_outcome = Some(mapped);
+        if matches!(
+            agg.last_outcome,
+            Some(RunOutcome::Interrupted { .. } | RunOutcome::Failed { .. })
+        ) {
+            agg.last_elapsed_ms = Some(elapsed_ms);
+        }
+    }
+    project_matter_v2(&agg, locale)
 }
 
 struct MatterSemanticInput<'a> {

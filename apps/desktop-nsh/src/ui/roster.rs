@@ -1009,7 +1009,7 @@ fn subtask_tree(
             .on_press_down(move || on_down())
             .child(status_dot(tone, 6.0, None, p))
             .child(
-                text(sess.title.clone())
+                text(peer_state_kernel::strip_title_status_suffix(&sess.title))
                     .text_size(px(FONT_SIZE_MICRO))
                     .truncate()
                     .flex_1()

@@ -18,7 +18,10 @@ if (computerUse.dependencies.some(d => d.source?.startsWith('git+') || /^(?:peer
 const ui = metadata.packages.find(p => p.name === 'peer-tui');
 if (ui.dependencies.some(d => /^peer-(?:cli|store|runtime|providers|project-agent|credential|core-rpc)/.test(d.name))) throw Error('TUI depends on a concrete privileged Host adapter');
 const sandbox = metadata.packages.find(p => p.name === 'peer-sandbox');
-if (sandbox.dependencies.some(d => d.name.startsWith('peer-'))) throw Error('peer-sandbox depends on a Peer host or feature crate');
+if (sandbox.dependencies.some(d => d.name.startsWith('peer-') && d.name !== 'peer-policy')) throw Error('peer-sandbox depends on a Peer host or feature crate');
+const policy = metadata.packages.find(p => p.name === 'peer-policy');
+if (!policy || policy.dependencies.some(d => d.name.startsWith('peer-'))) throw Error('peer-policy must remain a pure leaf policy crate');
+if (!/^#!\[forbid\(unsafe_code\)\]/m.test(readFileSync(resolve(root, 'crates/peer-policy/src/lib.rs'), 'utf8'))) throw Error('peer-policy missing crate-level unsafe prohibition');
 const coreRpc = metadata.packages.find(p => p.name === 'peer-core-rpc');
 if (coreRpc.dependencies.some(d => /^peer-(?:tui|cli)(?:-|$)/.test(d.name))) throw Error('peer-core-rpc depends on a concrete UI/CLI crate');
 const computerUseHelper = resolve(root, 'scripts/computer-use/helper.rs');

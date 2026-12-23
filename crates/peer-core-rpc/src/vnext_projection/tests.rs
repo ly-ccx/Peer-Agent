@@ -931,3 +931,142 @@ async fn exercise_action(case: &str) {
     conn.await.unwrap().unwrap();
     engine.shutdown_and_drain().await;
 }
+
+#[test]
+fn bench_ordered_delta_1000_events_under_300kb() {
+    use peer_protocol::ordered_delta::{
+        ApplyOutcome, OrderedDeltaEnvelope, OrderedDeltaEvent, OrderedDeltaState,
+    };
+
+    let ws = "ws-delta-bench";
+    let matters_count = 50usize;
+    let initial_messages = 5_000usize;
+
+    // Seed baseline authoritative state mirroring 50 Matters and 5,000 messages.
+    let mut db_state = OrderedDeltaState::default();
+    let mut seq = 0u64;
+    for i in 0..matters_count {
+        seq += 1;
+        let env = OrderedDeltaEnvelope {
+            seq,
+            event: OrderedDeltaEvent::MatterUpsert {
+                ws: ws.into(),
+                matter_id: format!("m-{i:03}"),
+                rev: 1,
+                status: if i % 5 == 0 { "waiting" } else { "in_progress" }.into(),
+                gate_open: i % 5 == 0,
+                active_run_id: Some(format!("r-{i:03}")),
+                changed_at_ms: 1_700_000_000_000 + i as i64,
+            },
+        };
+        assert_eq!(db_state.apply(&env), ApplyOutcome::Applied);
+    }
+    for m in 0..initial_messages {
+        db_state.messages.insert(format!("msg-{m:04}"), "x".into());
+    }
+    let baseline = db_state.clone();
+    let mut client = baseline.clone();
+
+    // Generate 1,000 mixed Ordered Delta events and measure exact wire bytes.
+    let mut events = Vec::with_capacity(1_000);
+    let mut total_bytes = 0usize;
+    for step in 0..1_000usize {
+        seq += 1;
+        let m_idx = step % matters_count;
+        let event = match step % 4 {
+            0 => OrderedDeltaEvent::MatterUpsert {
+                ws: ws.into(),
+                matter_id: format!("m-{m_idx:03}"),
+                rev: 2 + (step / matters_count) as u64,
+                status: if step % 8 == 0 {
+                    "waiting"
+                } else {
+                    "in_progress"
+                }
+                .into(),
+                gate_open: step % 8 == 0,
+                active_run_id: Some(format!("r-{m_idx:03}")),
+                changed_at_ms: 1_700_000_000_000 + step as i64,
+            },
+            1 => OrderedDeltaEvent::MessageDelta {
+                ws: ws.into(),
+                conv_id: "c-0".into(),
+                msg_id: format!("msg-{}", step % initial_messages),
+                text_delta: "tok_delta_123456".into(),
+            },
+            2 => OrderedDeltaEvent::RunProgress {
+                ws: ws.into(),
+                matter_id: format!("m-{m_idx:03}"),
+                run_id: format!("r-{m_idx:03}"),
+                step: step as u64,
+            },
+            _ => OrderedDeltaEvent::GateAnswered {
+                ws: ws.into(),
+                matter_id: format!("m-{m_idx:03}"),
+                gate_id: format!("g-{m_idx:03}"),
+                version: 2 + (step / matters_count) as u64,
+            },
+        };
+        let env = OrderedDeltaEnvelope { seq, event };
+        let encoded = env.encode_json().unwrap();
+        total_bytes += encoded.len();
+        let decoded = OrderedDeltaEnvelope::decode_json(&encoded).unwrap();
+        assert_eq!(db_state.apply(&decoded), ApplyOutcome::Applied);
+        events.push(decoded);
+    }
+
+    // Hard ADR 171 gate: 1,000 mixed single-entity deltas <= 300 KB total wire bytes.
+    assert!(
+        total_bytes <= 300 * 1024,
+        "ordered delta 1000 events exceeded 300 KB: {total_bytes} bytes"
+    );
+
+    // Deterministic 5% drop/reorder fault injection verifying automatic Replay/Reset convergence.
+    let mut replay_count = 0usize;
+    let mut duplicate_count = 0usize;
+    let mut idx = 0usize;
+    let mut last_good = baseline.clone();
+    let mut last_good_idx = 0usize;
+    while idx < events.len() {
+        let r = (idx.wrapping_mul(37) + 13) % 20;
+        if r == 0 && idx + 1 < events.len() {
+            // Simulate dropped frame -> client sees seq gap and requests Replay.
+            let next = &events[idx + 1];
+            match client.apply(next) {
+                ApplyOutcome::NeedsReplay { .. } => {
+                    replay_count += 1;
+                    client.replay_from(&last_good, &events[last_good_idx..=idx + 1]);
+                    last_good = client.clone();
+                    last_good_idx = idx + 2;
+                }
+                other => panic!("expected NeedsReplay on dropped frame at {idx}, got {other:?}"),
+            }
+            idx += 2;
+            continue;
+        }
+        if r == 7 && idx > 0 {
+            // Simulate duplicate/stale out-of-order frame.
+            assert_eq!(
+                client.apply(&events[idx - 1]),
+                ApplyOutcome::IgnoredDuplicate
+            );
+            duplicate_count += 1;
+        }
+        assert_eq!(client.apply(&events[idx]), ApplyOutcome::Applied);
+        if idx.is_multiple_of(25) {
+            last_good = client.clone();
+            last_good_idx = idx + 1;
+        }
+        idx += 1;
+    }
+
+    assert!(replay_count > 0 && duplicate_count > 0);
+    assert_eq!(
+        client, db_state,
+        "client mirror diverged from authoritative DB state after 5% drop/reorder replay"
+    );
+    println!(
+        "ORDERED_DELTA_BENCH events=1000 total_bytes={total_bytes} avg_bytes={:.1} replays={replay_count} duplicates={duplicate_count} exact_match=true",
+        total_bytes as f64 / 1000.0
+    );
+}

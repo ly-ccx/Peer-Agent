@@ -6,6 +6,7 @@ pub mod group_chat;
 pub mod handoff;
 pub mod model_routing;
 pub mod orchestration;
+pub mod ordered_delta;
 pub mod pages;
 pub mod presence;
 pub mod prompt_skill;

@@ -617,6 +617,9 @@ pub struct BotActivityNotification {
     pub conversation_id: String,
     pub turn_id: String,
     pub revision: u64,
+    pub seq: Option<u64>,
+    pub text_delta: Option<String>,
+    pub reply_text_base_len: Option<usize>,
     pub phase: String,
     pub reply_text: String,
     pub finished: bool,
@@ -740,6 +743,15 @@ impl BotActivityNotification {
             .unwrap_or_default()
             .to_owned();
         let revision = act.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        let seq = act.get("seq").and_then(Value::as_u64);
+        let text_delta = act
+            .get("textDelta")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let reply_text_base_len = act
+            .get("replyTextBaseLen")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
         let phase = act
             .get("phase")
             .and_then(Value::as_str)
@@ -799,6 +811,9 @@ impl BotActivityNotification {
             conversation_id,
             turn_id,
             revision,
+            seq,
+            text_delta,
+            reply_text_base_len,
             phase,
             reply_text,
             finished,

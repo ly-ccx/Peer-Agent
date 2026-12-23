@@ -163,6 +163,7 @@ pub fn matter_detail_card(
         drawer.set(true);
         raw.set(true);
         if split.get_untracked() {
+            crate::ui::frost_scrollbar::mark_programmatic(spec_scroll);
             spec_scroll.scroll_to_offset(px(0.), false);
         }
     };
@@ -258,24 +259,54 @@ pub fn matter_detail_card(
                 )
             })
             .unwrap_or_else(|| {
-                let tone = if d.open_gate.is_some() {
-                    StatusTone::Warning
-                } else if terminal {
-                    StatusTone::Success
-                } else if d.status == "waiting" {
-                    StatusTone::Idle
+                let mut agg = peer_state_kernel::MatterAggregate::new(
+                    &d.matter_id,
+                    u64::from(d.number),
+                    &d.title,
+                );
+                agg.matter_cancelled_by_user = d.status == "cancelled";
+                if d.open_gate.is_some() && !agg.matter_cancelled_by_user {
+                    agg.open_gate = Some(peer_state_kernel::DecisionGateState {
+                        gate_id: String::new(),
+                        version: 1,
+                        summary: String::new(),
+                    });
+                } else if terminal && d.status != "cancelled" {
+                    agg.last_outcome = Some(peer_state_kernel::RunOutcome::Completed {
+                        has_report: !d.report_markdown.is_empty(),
+                        worktree_digest: None,
+                    });
+                } else if matches!(d.status.as_str(), "in_progress" | "running") {
+                    agg.active_run = Some(peer_state_kernel::ActiveRunState {
+                        identity: peer_state_kernel::RunIdentity {
+                            run_id: peer_state_kernel::RunId(d.matter_id.clone()),
+                            turn_id: peer_state_kernel::TurnId(d.matter_id.clone()),
+                            assistant_message_id: peer_state_kernel::MessageId(d.matter_id.clone()),
+                        },
+                        started_at_ms: 0,
+                        last_heartbeat_ms: 0,
+                        step_count: 0,
+                        user_cancel_requested: false,
+                        progress_digests: Default::default(),
+                    });
+                }
+                let loc = if locale.is_zh() {
+                    peer_state_kernel::Locale::Zh
                 } else {
-                    StatusTone::from_status(&d.status)
+                    peer_state_kernel::Locale::En
                 };
-                let name = match tone {
-                    StatusTone::Success => "已完成",
-                    StatusTone::Running => "进行中",
-                    StatusTone::Warning => "需要你",
-                    StatusTone::Error => "异常",
-                    StatusTone::Idle if d.status == "waiting" => "等待中",
-                    _ => "未启动",
+                let v2 = peer_state_kernel::project_matter_v2(&agg, loc);
+                let tone = match v2.primary_state {
+                    peer_state_kernel::MatterPrimaryState::Completed => StatusTone::Success,
+                    peer_state_kernel::MatterPrimaryState::Running => StatusTone::Running,
+                    peer_state_kernel::MatterPrimaryState::NeedsUser
+                    | peer_state_kernel::MatterPrimaryState::EffectUnknown
+                    | peer_state_kernel::MatterPrimaryState::Interrupted => StatusTone::Warning,
+                    peer_state_kernel::MatterPrimaryState::Failed => StatusTone::Error,
+                    peer_state_kernel::MatterPrimaryState::Pending
+                    | peer_state_kernel::MatterPrimaryState::Cancelled => StatusTone::Idle,
                 };
-                (name.into(), tone)
+                (v2.badge, tone)
             })
     };
     let date = crate::local_time::instant(&d.created_at)

@@ -753,20 +753,20 @@ impl MatterProjectionItem {
     }
 
     pub fn pure_title(&self, locale: Locale) -> String {
-        let raw = self.title.trim();
+        let raw = peer_state_kernel::strip_title_status_suffix(&self.title);
         if !raw.is_empty() {
             return match self.number {
-                Some(n) => format!("#{n} {raw}"),
-                None => raw.to_owned(),
+                Some(n) if !raw.starts_with(&format!("#{n} ")) => format!("#{n} {raw}"),
+                _ => raw,
             };
         }
-        let full = self.display_title(locale);
+        let full = peer_state_kernel::strip_title_status_suffix(self.display_title(locale));
         if let Some((head, _tail)) = full.rsplit_once(" · ")
             && !head.trim().is_empty()
         {
-            return head.trim().to_owned();
+            return peer_state_kernel::strip_title_status_suffix(head);
         }
-        full.to_owned()
+        full
     }
 
     pub fn authoritative_badge(&self, locale: Locale) -> &str {

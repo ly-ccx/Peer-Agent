@@ -271,6 +271,7 @@ pub struct ProjectHostRuntime {
     recovery_status: Mutex<HashMap<String, Value>>,
     input_delivery_blockers: Mutex<HashMap<String, InputDeliveryBlocker>>,
     pub(crate) orphan_changes: tokio::sync::broadcast::Sender<OrphanSignal>,
+    delta_seq: std::sync::atomic::AtomicU64,
     observed_leases: Mutex<HashMap<String, peer_protocol::HostLeaseRecord>>,
     in_flight_retries: Mutex<HashSet<String>>,
     workspace_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -373,6 +374,7 @@ impl ProjectHostRuntime {
             recovery_status: Mutex::new(HashMap::new()),
             input_delivery_blockers: Mutex::new(HashMap::new()),
             orphan_changes: tokio::sync::broadcast::channel(1024).0,
+            delta_seq: std::sync::atomic::AtomicU64::new(0),
             observed_leases: Mutex::new(HashMap::new()),
             in_flight_retries: Mutex::new(HashSet::new()),
             workspace_locks: Mutex::new(HashMap::new()),
@@ -869,8 +871,14 @@ impl ProjectHostRuntime {
             workspace.to_owned(),
             matter.to_owned(),
         ));
+        let seq = self.delta_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let peer = self.peer.clone();
-        let payload = json!({"workspaceId":workspace,"matterId":matter,"revision":revision});
+        let payload = json!({
+            "workspaceId": workspace,
+            "matterId": matter,
+            "revision": revision,
+            "seq": seq,
+        });
         self.spawner.spawn_send(async move {
             let _ = peer.notify("project.matter.changed", payload).await;
         });

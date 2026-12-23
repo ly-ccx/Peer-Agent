@@ -386,7 +386,7 @@ impl MatterStore {
         if database_identity(&self.path)?.is_none() {
             return query(None);
         }
-        self.read_kernel(&mut self.kernel()?, scope, query)
+        self.read_ro_pool(scope, query)
     }
 
     /// Use SQLite's cross-process writer lock for sequence allocation, CAS,

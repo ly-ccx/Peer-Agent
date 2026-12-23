@@ -34,6 +34,24 @@ impl<'a> WaitLedger<'a> {
         ws: &str,
         query: impl FnOnce(Option<&MatterRead<'_>>) -> Stored<T>,
     ) -> Stored<T> {
+        if let Ok(actor) = super::actor::actor_for(self.home) {
+            let mut out: Option<Stored<T>> = None;
+            actor
+                .read_compat(None, |conn| {
+                    let res: Stored<T> = (|| {
+                        let tx = conn.unchecked_transaction()?;
+                        query(Some(&MatterRead {
+                            db: &tx,
+                            scope: ws,
+                            version: 10,
+                        }))
+                    })();
+                    out = Some(res);
+                    Ok(())
+                })
+                .map_err(unavailable)?;
+            return out.ok_or(StoreError::Unavailable)?;
+        }
         let k = MatterKernelV10::open_live(self.home).map_err(unavailable)?;
         k.admit(None)?;
         let tx = k.db.unchecked_transaction()?;

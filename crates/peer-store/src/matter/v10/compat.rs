@@ -192,8 +192,70 @@ impl MatterStore {
             .map_err(local)?;
         }
         tx.commit().map_err(E::from)?;
+        if let Ok(home) = self.home()
+            && let Ok(actor) = super::actor::actor_for(home)
+        {
+            let _ = actor.refresh_snapshot();
+        }
         crate::matter::observe_write(&k.db, &self.path, started.elapsed());
         Ok(result)
+    }
+    pub(in crate::matter) fn read_ro_pool<T, X: From<E>>(
+        &self,
+        scope: &str,
+        query: impl FnOnce(Option<&MatterRead<'_>>) -> std::result::Result<T, X>,
+    ) -> std::result::Result<T, X> {
+        let home = self.home()?;
+        let bot = match self.registration {
+            Some(lookup) => match lookup(home, scope) {
+                Some(id) => Some(id),
+                None => {
+                    let actor = super::actor::actor_for(home).map_err(|err| match err.kind {
+                        super::actor::ActorErrorKind::Busy
+                        | super::actor::ActorErrorKind::Locked => E::Busy,
+                        _ => E::Unavailable,
+                    })?;
+                    actor
+                        .read(|conn| {
+                            erasure::check_pending(conn).map_err(|_| super::actor::ActorError {
+                                kind: super::actor::ActorErrorKind::Fenced,
+                                message: "erasure_pending".into(),
+                            })
+                        })
+                        .map_err(|_| E::Unavailable)?;
+                    return query(None);
+                }
+            },
+            None => None,
+        };
+        let actor = match super::actor::actor_for(home) {
+            Ok(a) => a,
+            Err(_) => return self.read_kernel(&mut self.kernel()?, scope, query),
+        };
+        let mut out: Option<std::result::Result<T, X>> = None;
+        let actor_res = actor.read_compat(bot.as_deref(), |conn| {
+            let res: std::result::Result<T, X> = (|| {
+                let tx = conn.unchecked_transaction().map_err(E::from)?;
+                erasure::check_pending(&tx)?;
+                query(Some(&MatterRead {
+                    scope,
+                    version: 10,
+                    db: &tx,
+                }))
+            })();
+            out = Some(res);
+            Ok(())
+        });
+        if let Err(err) = actor_res {
+            return Err(match err.kind {
+                super::actor::ActorErrorKind::Busy | super::actor::ActorErrorKind::Locked => {
+                    E::Busy
+                }
+                _ => E::Unavailable,
+            }
+            .into());
+        }
+        out.ok_or(E::Unavailable)?
     }
     pub(in crate::matter) fn read_kernel<T, X: From<E>>(
         &self,
@@ -237,10 +299,20 @@ impl MatterKernelV10 {
         Ok(result)
     }
     pub(super) fn admit(&self, bot: Option<&str>) -> Stored<()> {
-        self.db.execute_batch(include_str!("compat.sql"))?;
-        self.db.execute("DELETE FROM caller", [])?;
+        let installed: bool = self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='caller')",
+            )?
+            .query_row([], |r| r.get(0))?;
+        if !installed {
+            self.db.execute_batch(include_str!("compat.sql"))?;
+        }
+        self.db.prepare_cached("DELETE FROM caller")?.execute([])?;
         if let Some(b) = bot {
-            self.db.execute("INSERT INTO caller VALUES(?)", [b])?;
+            self.db
+                .prepare_cached("INSERT INTO caller VALUES(?)")?
+                .execute([b])?;
         }
         Ok(())
     }

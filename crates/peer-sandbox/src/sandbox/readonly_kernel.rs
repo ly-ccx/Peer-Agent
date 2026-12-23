@@ -228,12 +228,22 @@ fn build_readonly_seatbelt_profile(req: &ReadOnlyExecRequest) -> std::io::Result
         }
     }
 
-    // Explicitly block non-template .env files inside authorized roots (even if
-    // the file lives directly in the workspace root).
-    for name in [".env", ".env.local", ".env.production", ".env.development"] {
-        let env_path = canon_cwd.join(name);
-        let lit = seatbelt_literal(&env_path)?;
-        profile.push_str(&format!("(deny file-read* file-write* (literal {lit}))\n"));
+    // Explicitly block non-template .env files inside cwd AND every authorized
+    // read root (so subdirectory `cwd` cannot bypass root `.env` protection).
+    let mut env_roots = vec![canon_cwd.clone()];
+    for root in &req.authorized_read_roots {
+        if let Ok(canon) = root.canonicalize()
+            && !env_roots.contains(&canon)
+        {
+            env_roots.push(canon);
+        }
+    }
+    for root in &env_roots {
+        for name in [".env", ".env.local", ".env.production", ".env.development"] {
+            let env_path = root.join(name);
+            let lit = seatbelt_literal(&env_path)?;
+            profile.push_str(&format!("(deny file-read* file-write* (literal {lit}))\n"));
+        }
     }
 
     // Re-affirm explicit write denial everywhere except /dev/null.

@@ -18,6 +18,7 @@ struct Mailbox {
     reliable: VecDeque<Event>,
     revisions: HashMap<Key, (u64, bool, u64, String)>,
     usage: HashMap<Key, peer_protocol::UsageAmounts>,
+    last_sent_text: HashMap<Key, (u64, String)>,
     sequence: u64,
     bytes: usize,
     dropped: u64,
@@ -161,14 +162,14 @@ impl Forwarder {
                 _ = cancel.cancelled() => break,
                 _ = rx.recv() => 0,
                 _ = tokio::time::sleep_until(deadline), if has_display => {
-                    deadline = tokio::time::Instant::now()+Duration::from_millis(32);
+                    deadline = tokio::time::Instant::now()+Duration::from_millis(8);
                     self.pending.lock().unwrap().display.len()
                 }
             };
             loop {
-                let next = {
+                let (next, delta_meta) = {
                     let mut q = self.pending.lock().unwrap();
-                    q.reliable.pop_front().or_else(|| {
+                    let popped = q.reliable.pop_front().or_else(|| {
                         if count == 0 {
                             return None;
                         }
@@ -176,7 +177,47 @@ impl Forwarder {
                         let (_, size, event) = q.display.pop_front()?;
                         q.bytes -= size;
                         Some(event)
-                    })
+                    });
+                    if let Some((ref act, _)) = popped {
+                        let key = (
+                            act.workspace_id.clone(),
+                            act.conversation_id.clone(),
+                            act.turn_id.clone(),
+                        );
+                        let meta = if let Some((prev_seq, prev_text)) = q.last_sent_text.get(&key) {
+                            if act.reply_text.starts_with(prev_text.as_str()) {
+                                let seq = prev_seq.saturating_add(1);
+                                let delta = act.reply_text[prev_text.len()..].to_owned();
+                                let base_len = prev_text.len();
+                                Some((seq, base_len, delta))
+                            } else {
+                                None
+                            }
+                        } else {
+                            Some((1, 0, act.reply_text.clone()))
+                        };
+                        let terminal = act.finished_at.is_some()
+                            || matches!(
+                                act.phase.as_str(),
+                                "done"
+                                    | "error"
+                                    | "stopped"
+                                    | "disposed"
+                                    | "cancelled"
+                                    | "canceled"
+                            );
+                        if terminal {
+                            q.last_sent_text.remove(&key);
+                        } else if let Some((seq, _, _)) = &meta {
+                            if q.last_sent_text.len() >= MAX_KEYS * 2 {
+                                q.last_sent_text.clear();
+                            }
+                            q.last_sent_text.insert(key, (*seq, act.reply_text.clone()));
+                        }
+                        (popped, meta)
+                    } else {
+                        (None, None)
+                    }
                 };
                 let Some((act, status)) = next else { break };
                 let mut params = serde_json::json!({
@@ -184,6 +225,11 @@ impl Forwarder {
                     "activity":act,
                     "status":status,
                 });
+                if let Some((seq, base_len, text_delta)) = delta_meta {
+                    params["activity"]["seq"] = serde_json::json!(seq);
+                    params["activity"]["replyTextBaseLen"] = serde_json::json!(base_len);
+                    params["activity"]["textDelta"] = serde_json::json!(text_delta);
+                }
                 if let Ok(start) = chrono::DateTime::parse_from_rfc3339(&act.started_at) {
                     let end = act
                         .finished_at
