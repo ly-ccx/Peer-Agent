@@ -1,5 +1,6 @@
 //! Failure copy is selected from known facts only. Free-form provider messages
 //! are neither presentation copy nor clipboard data.
+#[derive(Clone)]
 pub(crate) struct Failure {
     pub title: &'static str,
     pub detail: &'static str,

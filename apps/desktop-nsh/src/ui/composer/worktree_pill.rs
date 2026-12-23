@@ -158,6 +158,8 @@ pub fn worktree_baseline_trigger(
     let git = overview.clone();
     let bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>();
     let pending = Rc::new(std::cell::Cell::new(false));
+    let loading = signal(false);
+    let active_bg = p.control_active;
     let base = overview.active_base_ref();
     let count = overview.managed_worktrees.len();
     let caption = if compact {
@@ -175,7 +177,28 @@ pub fn worktree_baseline_trigger(
         .px(px(if compact { 8.0 } else { 10.0 }))
         .rounded(px(RADIUS_PILL))
         .bg(p.control_fill)
+        .role(AccessibilityRole::Button)
+        .origin_center()
+        .transition_colors()
+        .duration(move || {
+            if crate::ui::motion::reduced() {
+                0.0
+            } else {
+                crate::ui::motion::DURATION_HOVER_IN
+            }
+        })
+        .ease_out()
+        .disabled(move || loading.get())
+        .disabled_style(|s| s.opacity(0.6).cursor(nsh_core::Cursor::Default))
         .hover(move |s| s.bg(hover_bg))
+        .active(move |s| {
+            let s = s.bg(active_bg);
+            if crate::ui::motion::reduced() {
+                s
+            } else {
+                s.scale(0.975)
+            }
+        })
         .focus_visible(move |s| {
             s.outline(px(2.0))
                 .outline_offset(px(1.0))
@@ -192,6 +215,7 @@ pub fn worktree_baseline_trigger(
             if node.is_none() || pending.replace(true) {
                 return;
             }
+            loading.set(true);
             let pending = pending.clone();
             let bridge = bridge.clone();
             let ws = workspace_id.clone();
@@ -204,6 +228,7 @@ pub fn worktree_baseline_trigger(
                     None => Some(git), // Standalone composer fixture.
                 };
                 pending.set(false);
+                let _ = loading.try_set(false);
                 if button.node() != node || airspace.native.try_get() != Some(session) {
                     return;
                 }
@@ -225,7 +250,13 @@ pub fn worktree_baseline_trigger(
             });
         })
         .label(strings.worktree_chip_label(count, &base))
-        .child(peer_icon(PeerIconName::GitBranch, 13.5, p.graphite_soft))
+        .child(dynamic(move || {
+            if loading.get() {
+                crate::ui::controls::delayed_spinner(move || loading.get(), 13.0, p.graphite_soft)
+            } else {
+                peer_icon(PeerIconName::GitBranch, 13.5, p.graphite_soft)
+            }
+        }))
         .child(
             text(caption)
                 .max_w(px(if compact { 88. } else { 180. }))

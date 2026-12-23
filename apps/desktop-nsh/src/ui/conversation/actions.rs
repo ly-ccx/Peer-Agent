@@ -150,15 +150,36 @@ fn feedback(
     view()
         .w(px(24.))
         .h(px(24.))
+        .hit_slop(crate::ui::controls::min_hit_slop(24.))
         .rounded(px(RADIUS_CHIP))
         .items_center()
         .justify_center()
         .cursor_pointer()
+        .origin_center()
+        .transition_colors()
+        .duration(move || {
+            if crate::ui::motion::reduced() {
+                0_f32
+            } else {
+                100_f32
+            }
+        })
+        .ease_out()
         .hover(move |s| s.bg(theme.get().palette().control_hover))
+        .active(move |s| {
+            let s = s.bg(theme.get().palette().control_active);
+            if crate::ui::motion::reduced() {
+                s
+            } else {
+                s.scale(0.96)
+            }
+        })
         .focus_visible(move |s| {
             s.outline(px(2.))
                 .outline_color(theme.get().palette().focus_ring)
         })
+        .disabled(false)
+        .disabled_style(|s| s.opacity(0.45))
         .role(AccessibilityRole::Button)
         .label(move || {
             match state.get() {
@@ -207,6 +228,7 @@ pub(super) fn details(
         airspace.set_open("reply-details", false);
     };
 
+    let pop_motion = crate::ui::motion::Presence::popover(move || open.get());
     let button = icon_button(
         theme,
         Icon::Info,
@@ -225,7 +247,7 @@ pub(super) fn details(
     )
     .element_ref(&anchor);
     button.child(when(
-        move || open.get(),
+        move || pop_motion.mounted.get(),
         move || {
             cleanup(move || airspace.set_open("reply-details", false));
             let anchor_pos = signal(None);
@@ -316,7 +338,7 @@ pub(super) fn details(
                                 }
                             }))
                         })
-                        .child(card),
+                        .child(pop_motion.bind(card)),
                 )
                 .into_element()
         },

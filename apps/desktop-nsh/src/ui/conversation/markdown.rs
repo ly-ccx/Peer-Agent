@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use nsh_base::text_view::{
@@ -43,14 +44,29 @@ pub enum MessageSegment {
     },
 }
 
+/// Zero-allocation fast-path sanitizer: returns `Cow::Borrowed(raw)` when no
+/// internal protocol token is present (99.9% of prose).
+pub fn sanitize_visible_prose_cow(raw: &str) -> Cow<'_, str> {
+    if !raw.contains("WAITING_FOR_USER")
+        && !raw.contains("AWAITING_OWNER")
+        && !raw.contains("NEEDS_USER")
+        && !raw.contains("Peer 内置引擎")
+    {
+        return Cow::Borrowed(raw);
+    }
+    Cow::Owned(
+        raw.replace("WAITING_FOR_USER", "等待你确认")
+            .replace("AWAITING_OWNER", "等你确认")
+            .replace("NEEDS_USER", "等你确认")
+            .replace("Peer 内置引擎", "Peer Core"),
+    )
+}
+
 /// Sanitizes internal protocol tokens and untranslated English status enums out of
 /// user-visible prose so zero raw enums (`WAITING_FOR_USER`, `AWAITING_OWNER`,
 /// `Peer 内置引擎`) ever leak into rendered surfaces.
 pub fn sanitize_visible_prose(raw: &str) -> String {
-    raw.replace("WAITING_FOR_USER", "等待你确认")
-        .replace("AWAITING_OWNER", "等你确认")
-        .replace("NEEDS_USER", "等你确认")
-        .replace("Peer 内置引擎", "Peer Core")
+    sanitize_visible_prose_cow(raw).into_owned()
 }
 
 /// Returns `true` when `content` contains block-level wide elements (fences,
@@ -87,7 +103,7 @@ fn promotes_html_or_svg_to_canvas(lang: &str, info_rest: &str, content: &str) ->
 /// - All remaining Markdown (headings, lists, tables, inline/closed display KaTeX,
 ///   and highlighted code blocks) -> `Markdown`.
 pub fn split_markdown_segments(raw: &str, streaming: bool) -> Vec<MessageSegment> {
-    let cleaned = sanitize_visible_prose(raw);
+    let cleaned = sanitize_visible_prose_cow(raw);
     let mut segments: Vec<MessageSegment> = Vec::new();
     let mut md_buf = String::new();
 

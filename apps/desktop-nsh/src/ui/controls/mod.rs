@@ -1,6 +1,9 @@
-//! Frost v2 atomic UI primitives: floating cards, borderless segmented controls,
-//! G-tier neutral keycap buttons, boolean switch/checkbox controls, choice strips,
-//! status dots, and empty states.
+//! Frost v2 atomic UI primitives and unified micro-interaction library:
+//! - [`button`][] — `PeerButton` (`Primary`/`Secondary`/`Ghost`/`Danger`/`Icon`) + legacy button helpers
+//! - [`row`][] — `PeerSelectableRow` (5-state selectable rows, zero left accent bars)
+//! - [`async_action`][] — `PeerAsyncAction` / `async_button` (5-state async machine + 180ms spinner delay)
+//! - [`presence`][] — `PeerPresence` / `peer_collapse` / `peer_state_morph`
+//! - [`feedback`][] — `NoticeBus` / `peer_feedback_toast` / `inline_confirm_icon`
 //!
 //! All colors come exclusively from [`FrostPalette`] (zero bare hex literals,
 //! zero blue focus rings, zero Azure CTA fills, zero borders on segmented
@@ -8,9 +11,30 @@
 
 #![forbid(unsafe_code)]
 
+pub mod async_action;
+pub mod button;
+pub mod feedback;
+pub mod presence;
+pub mod row;
+
+pub use async_action::{AsyncActionState, PeerAsyncAction, async_button, delayed_spinner};
+pub(crate) use button::busy_button;
+pub use button::{
+    PeerButton, PeerButtonVariant, chrome_icon_button, danger_button, ghost_button, icon_button,
+    min_hit_slop, primary_button, secondary_button,
+};
+pub use feedback::{
+    NoticeAction, NoticeBus, NoticeEvent, NoticeTone, inline_confirm_icon, peer_feedback_toast,
+};
+pub use presence::{
+    PeerPresence, peer_collapse, peer_collapse_with_header, peer_inline_presence, peer_state_morph,
+};
+pub use row::{PeerSelectableRow, RowDensity, RowSurface};
+
 use std::rc::Rc;
 
 use nsh_core::{
+    AccessibilityState, Cursor,
     color::Hsla,
     element::{View, input},
     geometry::{px, relative},
@@ -19,6 +43,7 @@ use nsh_core::{
 
 use crate::ui::{
     icons::{PeerIconName, peer_icon},
+    motion::{DURATION_HOVER_IN, reduced},
     theme::{
         FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostPalette, FrostTheme,
         RADIUS_CHIP, RADIUS_CONTROL, RADIUS_DETAIL, RADIUS_PANEL, RADIUS_PILL, RADIUS_POPOVER,
@@ -120,215 +145,6 @@ pub fn raised_section_card(theme: Signal<FrostTheme>) -> View {
         .overflow_hidden()
 }
 
-/// Icon-only button for floating card headers (`28×28pt` default, zero hard border,
-/// hover soft fill, neutral Frost v2 focus ring, pure SVG icon).
-pub fn icon_button(
-    theme: Signal<FrostTheme>,
-    icon: PeerIconName,
-    icon_size: f32,
-    button_size: f32,
-    aria_label: impl Into<String>,
-    active: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> View {
-    let label_str = aria_label.into();
-    let hover_bg = move || theme.get().palette().control_hover;
-    let ring = move || theme.get().palette().focus_ring;
-
-    view()
-        .w(px(button_size))
-        .h(px(button_size))
-        .rounded(px(RADIUS_CHIP))
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .active(|s| s.opacity(0.8))
-        .bg(move || {
-            let p = theme.get().palette();
-            if active() {
-                p.control_fill
-            } else {
-                p.paper_sheet.opacity(0.0)
-            }
-        })
-        .hover(move |s| s.bg(hover_bg()))
-        .focus_visible(move |s| {
-            s.outline(px(2.0))
-                .outline_offset(px(1.0))
-                .outline_color(ring())
-        })
-        .on_press(on_press)
-        .label(label_str)
-        .child(dynamic(move || {
-            let p = theme.get().palette();
-            let color = if active() {
-                p.graphite_base
-            } else {
-                p.graphite_soft
-            };
-            peer_icon(icon, icon_size, color)
-        }))
-}
-
-/// Sidebar chrome utility button (`28×28pt`, `15pt` SVG icon, transparent rest state,
-/// `chrome_hover` on hover, zero hard border).
-pub fn chrome_icon_button(
-    theme: Signal<FrostTheme>,
-    icon: PeerIconName,
-    aria_label: impl Into<String>,
-    active: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> View {
-    let label_str = aria_label.into();
-    let hover_bg = move || theme.get().palette().chrome_hover;
-    let ring = move || theme.get().palette().focus_ring;
-
-    view()
-        .w(px(28.0))
-        .h(px(28.0))
-        .rounded(px(RADIUS_CHIP))
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .active(|s| s.opacity(0.8))
-        .bg(move || {
-            let p = theme.get().palette();
-            if active() {
-                p.chrome_active
-            } else {
-                p.chrome_canvas.opacity(0.0)
-            }
-        })
-        .hover(move |s| s.bg(hover_bg()))
-        .focus_visible(move |s| {
-            s.outline(px(2.0))
-                .outline_offset(px(1.0))
-                .outline_color(ring())
-        })
-        .on_press(on_press)
-        .label(label_str)
-        .child(dynamic(move || {
-            let p = theme.get().palette();
-            let color = if active() {
-                p.graphite_base
-            } else {
-                p.graphite_soft
-            };
-            peer_icon(icon, 15.0, color)
-        }))
-}
-
-/// Primary G-tier neutral keycap button (Paper `#1A1B1E`/`#FAFAFB`, Obsidian `#E6E8EC`/`#121316`).
-/// Strictly zero Azure fill and zero outer stroke.
-pub fn primary_button(
-    theme: Signal<FrostTheme>,
-    label: impl Into<String>,
-    icon: Option<PeerIconName>,
-    on_press: impl Fn() + 'static,
-) -> View {
-    let label_text = label.into();
-    let ring = move || theme.get().palette().focus_ring;
-    let mut btn = view()
-        .self_start()
-        .h(px(32.0))
-        .px(px(12.0))
-        .rounded(px(RADIUS_CONTROL))
-        .bg(move || theme.get().palette().keycap_bg)
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .cursor_pointer()
-        .active(|s| s.opacity(0.8))
-        .focus_visible(move |s| {
-            s.outline(px(2.0))
-                .outline_offset(px(2.0))
-                .outline_color(ring())
-        })
-        .on_press(on_press)
-        .label(label_text.clone());
-
-    if let Some(icon_name) = icon {
-        btn = btn.child(dynamic(move || {
-            peer_icon(icon_name, 14.0, theme.get().palette().keycap_fg)
-        }));
-    }
-
-    btn.child(
-        text(label_text)
-            .text_size(px(FONT_SIZE_META))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || theme.get().palette().keycap_fg),
-    )
-}
-
-/// Secondary recessed neutral button (`control_fill`, hover `control_hover`, zero border).
-pub fn secondary_button(
-    theme: Signal<FrostTheme>,
-    label: impl Into<String>,
-    icon: Option<PeerIconName>,
-    on_press: impl Fn() + 'static,
-) -> View {
-    let label_text = label.into();
-    let hover_bg = move || theme.get().palette().control_hover;
-    let ring = move || theme.get().palette().focus_ring;
-    let mut btn = secondary_surface(theme)
-        .self_start()
-        .hover(move |s| s.bg(hover_bg()))
-        .cursor_pointer()
-        .active(|s| s.opacity(0.8))
-        .focus_visible(move |s| {
-            s.outline(px(2.0))
-                .outline_offset(px(1.0))
-                .outline_color(ring())
-        })
-        .on_press(on_press)
-        .label(label_text.clone());
-
-    if let Some(icon_name) = icon {
-        btn = btn.child(dynamic(move || {
-            peer_icon(icon_name, 14.0, theme.get().palette().graphite_soft)
-        }));
-    }
-
-    btn.child(
-        text(label_text)
-            .text_size(px(FONT_SIZE_META))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || theme.get().palette().graphite_base),
-    )
-}
-
-fn secondary_surface(theme: Signal<FrostTheme>) -> View {
-    view()
-        .h(px(32.0))
-        .px(px(12.0))
-        .rounded(px(RADIUS_CONTROL))
-        .bg(move || theme.get().palette().control_fill)
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
-}
-
-/// Status only, without a press handler or hover treatment.
-pub(crate) fn busy_button(theme: Signal<FrostTheme>, label: &'static str) -> View {
-    let p = theme.get().palette();
-    secondary_surface(theme)
-        .self_center()
-        .flex_shrink_0()
-        .label(label)
-        .child(spinner(14., p.graphite_soft))
-        .child(
-            text(label)
-                .text_size(px(FONT_SIZE_META))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.graphite_soft),
-        )
-}
-
 /// Frost v2 segmented control: soft borderless track + solid active fill chip
 /// with subtle 1px lift and strictly zero stroke.
 pub fn segmented_control<T: Copy + Eq + 'static>(
@@ -374,7 +190,9 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
             move || if selected.get() == value { 1. } else { 0. },
             super::motion::DURATION_FAST,
         );
+        let hover_ms = move || if reduced() { 0.0 } else { DURATION_HOVER_IN };
         let chip = view()
+            .role(AccessibilityRole::Button)
             .bind_opacity(&highlight.interpolate(&[0., 1.], &[0.86, 1.]))
             .px(px(if label_text.chars().count() >= 5 {
                 14.
@@ -384,7 +202,12 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
             .py(px(4.0))
             .rounded(px(RADIUS_CHIP))
             .cursor_pointer()
-            .active(|s| s.opacity(0.8))
+            .origin_center()
+            .transition_colors()
+            .duration(hover_ms)
+            .ease_out()
+            .disabled(false)
+            .disabled_style(|s| s.opacity(0.45).cursor(Cursor::Default))
             .bg(move || {
                 let p = palette(theme.get());
                 if selected.get() == value {
@@ -392,6 +215,28 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
                 } else {
                     p.segment_track.opacity(0.0)
                 }
+            })
+            .hover(move |s| {
+                let p = palette(theme.get());
+                if selected.get() == value {
+                    s.bg(p.segment_active_bg)
+                } else {
+                    s.bg(p.control_hover)
+                }
+            })
+            .active(move |s| {
+                let p = palette(theme.get());
+                let s = s.bg(p.control_active);
+                if reduced() { s } else { s.scale(0.975) }
+            })
+            .focus_visible(move |s| {
+                s.outline(px(2.0))
+                    .outline_offset(px(1.0))
+                    .outline_color(palette(theme.get()).focus_ring)
+            })
+            .accessibility_state(move || AccessibilityState {
+                selected: selected.get() == value,
+                ..AccessibilityState::default()
             })
             .style_with(move |s| {
                 if selected.get() == value {
@@ -449,12 +294,19 @@ pub fn choice_strip_on_change<T: Copy + Eq + 'static>(
         .gap(px(6.0));
     for (value, label_text) in options {
         let cb = Rc::clone(&on_change);
+        let hover_ms = move || if reduced() { 0.0 } else { DURATION_HOVER_IN };
         let item = view()
+            .role(AccessibilityRole::Button)
             .px(px(12.0))
             .py(px(5.0))
             .rounded(px(RADIUS_PILL))
             .cursor_pointer()
-            .active(|s| s.opacity(0.8))
+            .origin_center()
+            .transition_colors()
+            .duration(hover_ms)
+            .ease_out()
+            .disabled(false)
+            .disabled_style(|s| s.opacity(0.45).cursor(Cursor::Default))
             .bg(move || {
                 let p = theme.get().palette();
                 if selected.get() == value {
@@ -462,6 +314,32 @@ pub fn choice_strip_on_change<T: Copy + Eq + 'static>(
                 } else {
                     p.control_fill
                 }
+            })
+            .hover(move |s| {
+                let p = theme.get().palette();
+                if selected.get() == value {
+                    s.opacity(0.88)
+                } else {
+                    s.bg(p.control_hover)
+                }
+            })
+            .active(move |s| {
+                let p = theme.get().palette();
+                let s = if selected.get() == value {
+                    s.opacity(0.80)
+                } else {
+                    s.bg(p.control_active)
+                };
+                if reduced() { s } else { s.scale(0.975) }
+            })
+            .focus_visible(move |s| {
+                s.outline(px(2.0))
+                    .outline_offset(px(1.0))
+                    .outline_color(theme.get().palette().focus_ring)
+            })
+            .accessibility_state(move || AccessibilityState {
+                selected: selected.get() == value,
+                ..AccessibilityState::default()
             })
             .on_press(move || {
                 selected.set(value);
@@ -507,13 +385,28 @@ pub fn frost_switch_on_change(
     let palette = theme.get_untracked().palette();
     let title = label_text.into();
     let ring = move || theme.get().palette().focus_ring;
+    let hover_ms = move || if reduced() { 0.0 } else { DURATION_HOVER_IN };
 
     view()
+        .role(AccessibilityRole::Button)
         .flex_row()
         .items_center()
         .gap(px(8.0))
+        .px(px(4.0))
+        .py(px(2.0))
+        .rounded(px(RADIUS_CHIP))
         .cursor_pointer()
-        .active(|s| s.opacity(0.8))
+        .origin_center()
+        .transition_colors()
+        .duration(hover_ms)
+        .ease_out()
+        .disabled(false)
+        .disabled_style(|s| s.opacity(0.45).cursor(Cursor::Default))
+        .hover(move |s| s.bg(theme.get().palette().control_hover.opacity(0.55)))
+        .active(move |s| {
+            let s = s.bg(theme.get().palette().control_active.opacity(0.75));
+            if reduced() { s } else { s.scale(0.985) }
+        })
         .on_press(move || {
             let next = !checked.get_untracked();
             checked.set(next);
@@ -523,6 +416,10 @@ pub fn frost_switch_on_change(
             s.outline(px(2.0))
                 .outline_offset(px(2.0))
                 .outline_color(ring())
+        })
+        .accessibility_state(move || AccessibilityState {
+            selected: checked.get(),
+            ..AccessibilityState::default()
         })
         .label(title.clone())
         .child(
@@ -562,18 +459,37 @@ pub fn frost_checkbox(
 ) -> View {
     let title = label_text.into();
     let ring = move || theme.get().palette().focus_ring;
+    let hover_ms = move || if reduced() { 0.0 } else { DURATION_HOVER_IN };
 
     view()
+        .role(AccessibilityRole::Button)
         .flex_row()
         .items_center()
         .gap(px(8.0))
+        .px(px(4.0))
+        .py(px(2.0))
+        .rounded(px(RADIUS_CHIP))
         .cursor_pointer()
-        .active(|s| s.opacity(0.8))
+        .origin_center()
+        .transition_colors()
+        .duration(hover_ms)
+        .ease_out()
+        .disabled(false)
+        .disabled_style(|s| s.opacity(0.45).cursor(Cursor::Default))
+        .hover(move |s| s.bg(theme.get().palette().control_hover.opacity(0.55)))
+        .active(move |s| {
+            let s = s.bg(theme.get().palette().control_active.opacity(0.75));
+            if reduced() { s } else { s.scale(0.985) }
+        })
         .on_press(move || checked.update(|v| *v = !*v))
         .focus_visible(move |s| {
             s.outline(px(2.0))
                 .outline_offset(px(2.0))
                 .outline_color(ring())
+        })
+        .accessibility_state(move || AccessibilityState {
+            selected: checked.get(),
+            ..AccessibilityState::default()
         })
         .label(title.clone())
         .child(dynamic(move || {
@@ -752,104 +668,6 @@ fn acquire_shared_pulse() -> nsh_core::element::AnimatedValue {
     opacity
 }
 
-#[cfg(test)]
-mod pulse_ledger_tests {
-    use super::PulseLedger;
-
-    #[test]
-    fn shared_pulse_refcount_never_restarts_and_stops_when_idle() {
-        let mut l = PulseLedger::default();
-        // 0 -> 1
-        assert!(l.acquire_ref());
-        assert!(l.enter_visible());
-        assert_eq!(
-            (
-                l.refs,
-                l.visible_refs,
-                l.running,
-                l.handle_id,
-                l.starts,
-                l.stops
-            ),
-            (1, 1, true, 1, 1, 0)
-        );
-        // 1 -> 2
-        assert!(!l.acquire_ref());
-        assert!(!l.enter_visible());
-        assert_eq!(
-            (
-                l.refs,
-                l.visible_refs,
-                l.running,
-                l.handle_id,
-                l.starts,
-                l.stops
-            ),
-            (2, 2, true, 1, 1, 0)
-        );
-        // Rebuild one dot while the other remains mounted: zero restart, zero handle churn.
-        assert!(!l.leave_visible());
-        assert_eq!(l.release_ref(), (false, false));
-        assert!(!l.acquire_ref());
-        assert!(!l.enter_visible());
-        assert_eq!(
-            (
-                l.refs,
-                l.visible_refs,
-                l.running,
-                l.handle_id,
-                l.starts,
-                l.stops
-            ),
-            (2, 2, true, 1, 1, 0)
-        );
-        // Window goes background: stops animation but preserves handle while refs > 0.
-        assert!(!l.leave_visible());
-        assert!(l.leave_visible());
-        assert_eq!(
-            (
-                l.refs,
-                l.visible_refs,
-                l.running,
-                l.handle_id,
-                l.starts,
-                l.stops
-            ),
-            (2, 0, false, 1, 1, 1)
-        );
-        // Back to foreground: restarts same handle once.
-        assert!(l.enter_visible());
-        assert!(!l.enter_visible());
-        assert_eq!(
-            (
-                l.refs,
-                l.visible_refs,
-                l.running,
-                l.handle_id,
-                l.starts,
-                l.stops
-            ),
-            (2, 2, true, 1, 2, 1)
-        );
-        // 2 -> 1 -> 0: stops immediately on zero and signals handle drop.
-        assert!(!l.leave_visible());
-        assert_eq!(l.release_ref(), (false, false));
-        assert!(l.leave_visible());
-        assert_eq!(l.release_ref(), (false, true));
-        assert_eq!(
-            (
-                l.refs,
-                l.visible_refs,
-                l.running,
-                l.handle_id,
-                l.starts,
-                l.stops
-            ),
-            (0, 0, false, 1, 2, 2)
-        );
-    }
-}
-
 /// Solid semantic status dot with optional surface cutout ring (for avatar corners
 /// and Matter status indicators).
 pub fn status_dot(
@@ -908,8 +726,10 @@ pub fn neutral_badge(theme: Signal<FrostTheme>, label_text: impl Into<String>) -
         )
 }
 
-/// Centered empty state (`EmptyState.tsx`) with subtle recessed icon tile and
-/// two-line graphite hierarchy.
+/// Two-step removal confirmation wired to [`PeerAsyncAction`]:
+/// clicking `"确认删除"` / `"确认卸载"` enters a locked in-flight state (with `180ms`
+/// delayed monochrome `Loader` SVG) instead of snapping back to `"删除"` immediately.
+/// Unlocks cleanly if an error arrives so the user can retry without losing context.
 pub(crate) fn confirm_removal(
     theme: Signal<FrostTheme>,
     zh: bool,
@@ -917,11 +737,29 @@ pub(crate) fn confirm_removal(
     cmd: crate::state::AppCommand,
 ) -> View {
     let dispatch = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
+    let fields = use_context::<crate::ui::runtime_fields::RuntimeFields>();
     let pending = signal(false);
+    let action = PeerAsyncAction::new();
+    let initial_err = fields.and_then(|f| f.error.get_untracked());
+    let watch_action = action.clone();
+    if let Some(f) = fields {
+        effect(move || {
+            let err = f.error.get();
+            if err.is_some()
+                && err != initial_err
+                && watch_action
+                    .state
+                    .with_untracked(AsyncActionState::is_locked)
+            {
+                watch_action.reset();
+            }
+        });
+    }
     view().child(dynamic(move || {
         let cmd = cmd.clone();
         let dispatch = dispatch.clone();
         let confirm = pending.get();
+        let action_btn = action.clone();
         let label = match (zh, confirm, uninstall) {
             (true, false, true) => "卸载",
             (true, false, false) => "删除",
@@ -931,10 +769,12 @@ pub(crate) fn confirm_removal(
             (false, false, true) => "Uninstall",
             (false, false, false) => "Delete",
         };
+        let locked = action.is_locked();
         view()
             .flex_row()
+            .items_center()
             .gap(px(4.))
-            .when(confirm, |v| {
+            .when(confirm && !locked, |v| {
                 v.child(secondary_button(
                     theme,
                     if zh { "取消" } else { "Cancel" },
@@ -942,14 +782,27 @@ pub(crate) fn confirm_removal(
                     move || pending.set(false),
                 ))
             })
-            .child(secondary_button(theme, label, None, move || {
-                pending.set(!confirm);
-                if confirm && let Some(cb) = &dispatch {
-                    (cb.0)(cmd.clone())
-                }
-            }))
+            .child(if confirm {
+                async_button(
+                    theme,
+                    PeerButtonVariant::Danger,
+                    action_btn,
+                    label,
+                    None,
+                    move |_op_id| {
+                        if let Some(cb) = &dispatch {
+                            (cb.0)(cmd.clone());
+                        }
+                    },
+                )
+            } else {
+                secondary_button(theme, label, None, move || pending.set(true))
+            })
     }))
 }
+
+/// Centered empty state (`EmptyState.tsx`) with subtle recessed icon tile and
+/// two-line graphite hierarchy.
 pub fn empty_state(
     theme: Signal<FrostTheme>,
     icon: PeerIconName,
@@ -1028,6 +881,7 @@ pub(crate) fn recessed_input_with_blur(
         |_| {},
     )
 }
+
 pub(crate) fn recessed_input_action(
     theme: Signal<FrostTheme>,
     value: impl Fn() -> String + Copy + 'static,
@@ -1101,6 +955,7 @@ pub fn frost_slider(
     let dec = adjust.clone();
     let restore = adjust.clone();
     let aria = format!("{title} {reset_label}");
+    let hover_ms = move || if reduced() { 0.0 } else { DURATION_HOVER_IN };
 
     view()
         .w_full()
@@ -1176,14 +1031,32 @@ pub fn frost_slider(
                 }))
                 .child(
                     view()
+                        .role(AccessibilityRole::Button)
                         .cursor_pointer()
                         .label(aria)
                         .h(px(26.))
                         .w(px(48.))
+                        .hit_slop(min_hit_slop(26.0))
                         .rounded(px(8.))
                         .justify_center()
                         .items_center()
+                        .origin_center()
+                        .transition_colors()
+                        .duration(hover_ms)
+                        .ease_out()
+                        .disabled(move || value.get() == reset)
+                        .disabled_style(|s| s.opacity(0.45).cursor(Cursor::Default))
                         .bg(move || theme.get().palette().control_fill)
+                        .hover(move |s| s.bg(theme.get().palette().control_hover))
+                        .active(move |s| {
+                            let s = s.bg(theme.get().palette().control_active);
+                            if reduced() { s } else { s.scale(0.975) }
+                        })
+                        .focus_visible(move |s| {
+                            s.outline(px(2.0))
+                                .outline_offset(px(1.0))
+                                .outline_color(theme.get().palette().focus_ring)
+                        })
                         .on_press(move || restore(reset - value.get_untracked()))
                         .child(text(reset_label).text_size(px(12.)).text_color(move || {
                             if value.get() == reset {
@@ -1341,6 +1214,104 @@ pub fn quota_meter_bar(theme: Signal<FrostTheme>, percent: f32, tone: StatusTone
 }
 
 #[cfg(test)]
+mod pulse_ledger_tests {
+    use super::PulseLedger;
+
+    #[test]
+    fn shared_pulse_refcount_never_restarts_and_stops_when_idle() {
+        let mut l = PulseLedger::default();
+        // 0 -> 1
+        assert!(l.acquire_ref());
+        assert!(l.enter_visible());
+        assert_eq!(
+            (
+                l.refs,
+                l.visible_refs,
+                l.running,
+                l.handle_id,
+                l.starts,
+                l.stops
+            ),
+            (1, 1, true, 1, 1, 0)
+        );
+        // 1 -> 2
+        assert!(!l.acquire_ref());
+        assert!(!l.enter_visible());
+        assert_eq!(
+            (
+                l.refs,
+                l.visible_refs,
+                l.running,
+                l.handle_id,
+                l.starts,
+                l.stops
+            ),
+            (2, 2, true, 1, 1, 0)
+        );
+        // Rebuild one dot while the other remains mounted: zero restart, zero handle churn.
+        assert!(!l.leave_visible());
+        assert_eq!(l.release_ref(), (false, false));
+        assert!(!l.acquire_ref());
+        assert!(!l.enter_visible());
+        assert_eq!(
+            (
+                l.refs,
+                l.visible_refs,
+                l.running,
+                l.handle_id,
+                l.starts,
+                l.stops
+            ),
+            (2, 2, true, 1, 1, 0)
+        );
+        // Window goes background: stops animation but preserves handle while refs > 0.
+        assert!(!l.leave_visible());
+        assert!(l.leave_visible());
+        assert_eq!(
+            (
+                l.refs,
+                l.visible_refs,
+                l.running,
+                l.handle_id,
+                l.starts,
+                l.stops
+            ),
+            (2, 0, false, 1, 1, 1)
+        );
+        // Back to foreground: restarts same handle once.
+        assert!(l.enter_visible());
+        assert!(!l.enter_visible());
+        assert_eq!(
+            (
+                l.refs,
+                l.visible_refs,
+                l.running,
+                l.handle_id,
+                l.starts,
+                l.stops
+            ),
+            (2, 2, true, 1, 2, 1)
+        );
+        // 2 -> 1 -> 0: stops immediately on zero and signals handle drop.
+        assert!(!l.leave_visible());
+        assert_eq!(l.release_ref(), (false, false));
+        assert!(l.leave_visible());
+        assert_eq!(l.release_ref(), (false, true));
+        assert_eq!(
+            (
+                l.refs,
+                l.visible_refs,
+                l.running,
+                l.handle_id,
+                l.starts,
+                l.stops
+            ),
+            (0, 0, false, 1, 2, 2)
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1404,7 +1375,50 @@ mod tests {
         let col_badge = find("col-badge");
         assert!(
             col_badge.size.width.0 < col.size.width.0 - 40.0,
-            "column badge with explicit .self_start() must stay fit-content: col={col:?} badge={col_badge:?}"
+            "neutral_badge with .self_start() must fit text content instead of stretching full column width: col={col:?} badge={col_badge:?}"
+        );
+    }
+
+    #[test]
+    fn confirm_removal_locks_in_flight_instead_of_snapping_back() {
+        #[component]
+        fn Harness() -> impl IntoElement {
+            let theme = signal(FrostTheme::Paper);
+            let calls = signal(0u32);
+            provide_context(crate::ui::shell_wave4::SettingsDispatch(Rc::new(
+                move |_| {
+                    calls.update(|v| *v += 1);
+                },
+            )));
+            view()
+                .child(confirm_removal(
+                    theme,
+                    true,
+                    false,
+                    crate::state::AppCommand::DeleteAutomation("r1".into(), 1),
+                ))
+                .child(text(move || format!("calls={}", calls.get())))
+        }
+
+        let mut config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<Harness>());
+        config.clock = nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("删除").unwrap();
+        app.press("删除").unwrap();
+        app.wait_for("确认删除").unwrap();
+        app.press("确认删除").unwrap();
+        assert!(
+            app.press("确认删除").is_err(),
+            "second press while deleting must be blocked as disabled"
+        );
+        app.wait_for("calls=1").unwrap();
+        assert!(
+            !app.shows("删除"),
+            "must stay locked in confirmation, never snap back to 删除"
+        );
+        assert!(
+            app.shows("确认删除"),
+            "must stay showing 确认删除 while waiting for Core"
         );
     }
 }

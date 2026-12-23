@@ -15,8 +15,18 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+pub const DURATION_HOVER_IN: f32 = 100.;
+pub const DURATION_HOVER_OUT: f32 = 120.;
 pub const DURATION_FAST: f32 = 120.;
 pub const DURATION_POPOVER: f32 = 140.;
+pub const DURATION_MORPH_MS: f32 = 140.;
+pub const DURATION_INLINE_IN: f32 = 150.;
+pub const DURATION_INLINE_OUT: f32 = 120.;
+pub const DURATION_TOAST_IN: f32 = 160.;
+pub const DURATION_TOAST_OUT: f32 = 130.;
+pub const DURATION_TOAST_SUCCESS_MS: u64 = 1800;
+pub const DURATION_SPINNER_DELAY_MS: u64 = 180;
+pub const DURATION_COLLAPSE_MS: f32 = 190.;
 pub const DURATION_MODAL_IN: f32 = 180.;
 pub const DURATION_MODAL_OUT: f32 = 130.;
 pub const DURATION_DRAWER_IN: f32 = 200.;
@@ -175,6 +185,12 @@ impl Presence {
     }
     pub fn popover(open: impl Fn() -> bool + 'static) -> Self {
         Self::new(open, false, 5.)
+    }
+    pub fn inline(open: impl Fn() -> bool + 'static) -> Self {
+        Self::panel(open, false, 4., DURATION_INLINE_IN, DURATION_INLINE_OUT)
+    }
+    pub fn toast(open: impl Fn() -> bool + 'static) -> Self {
+        Self::panel(open, false, 4., DURATION_TOAST_IN, DURATION_TOAST_OUT)
     }
     pub fn new(open: impl Fn() -> bool + 'static, horizontal: bool, distance: f32) -> Self {
         let (enter, exit) = if horizontal {

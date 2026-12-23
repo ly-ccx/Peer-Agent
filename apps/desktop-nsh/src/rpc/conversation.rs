@@ -195,6 +195,10 @@ pub struct DecisionGateCardModel {
     pub answered_summary: Option<String>,
     #[serde(default)]
     pub answered_time: Option<String>,
+    #[serde(skip)]
+    pub selected_option_id: Option<String>,
+    #[serde(skip)]
+    pub rejected: bool,
 }
 
 impl DecisionGateCardModel {

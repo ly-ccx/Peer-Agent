@@ -520,6 +520,7 @@ pub fn group_thread_view(
                         ),
                 )
                 .when(generating, |row| {
+                    let stopping = signal(false);
                     row.child(
                         view()
                             .flex_row()
@@ -531,15 +532,65 @@ pub fn group_thread_view(
                             .flex_shrink_0()
                             .items_center()
                             .justify_center()
+                            .role(AccessibilityRole::Button)
                             .cursor_pointer()
-                            .on_press(move || stop_cb(stop_turn_id.clone()))
-                            .label(strings.composer_stop)
-                            .child(peer_icon(PeerIconName::Stop, 12.0, p.keycap_fg))
-                            .child(
-                                text(if strings.composer_stop.is_ascii() {
-                                    "Stop"
+                            .origin_center()
+                            .transition_all()
+                            .duration(move || {
+                                if crate::ui::motion::reduced() {
+                                    0.0
                                 } else {
-                                    "停止"
+                                    crate::ui::motion::DURATION_MORPH_MS
+                                }
+                            })
+                            .ease_out()
+                            .disabled(move || stopping.get())
+                            .disabled_style(|s| s.opacity(0.55).cursor(nsh_core::Cursor::Default))
+                            .hover(|s| s.opacity(0.88))
+                            .active(move |s| {
+                                let s = s.opacity(0.80);
+                                if crate::ui::motion::reduced() {
+                                    s
+                                } else {
+                                    s.scale(0.95)
+                                }
+                            })
+                            .focus_visible(move |s| {
+                                s.outline(px(2.0))
+                                    .outline_offset(px(2.0))
+                                    .outline_color(p.focus_ring)
+                            })
+                            .on_press(move || {
+                                if !stopping.get_untracked() {
+                                    stopping.set(true);
+                                    stop_cb(stop_turn_id.clone());
+                                }
+                            })
+                            .label(strings.composer_stop)
+                            .child(dynamic(move || {
+                                if stopping.get() {
+                                    crate::ui::controls::delayed_spinner(
+                                        move || stopping.get(),
+                                        12.0,
+                                        p.keycap_fg,
+                                    )
+                                } else {
+                                    peer_icon(PeerIconName::Stop, 12.0, p.keycap_fg)
+                                }
+                            }))
+                            .child(
+                                text(move || {
+                                    if stopping.get() {
+                                        if strings.composer_stop.is_ascii() {
+                                            "Stopping…"
+                                        } else {
+                                            "正在停止…"
+                                        }
+                                    } else if strings.composer_stop.is_ascii() {
+                                        "Stop"
+                                    } else {
+                                        "停止"
+                                    }
                                 })
                                 .text_size(px(FONT_SIZE_META))
                                 .text_color(p.keycap_fg),
@@ -556,7 +607,32 @@ pub fn group_thread_view(
                             .flex_shrink_0()
                             .items_center()
                             .justify_center()
+                            .role(AccessibilityRole::Button)
                             .cursor_pointer()
+                            .origin_center()
+                            .transition_all()
+                            .duration(move || {
+                                if crate::ui::motion::reduced() {
+                                    0.0
+                                } else {
+                                    crate::ui::motion::DURATION_MORPH_MS
+                                }
+                            })
+                            .ease_out()
+                            .hover(|s| s.opacity(0.88))
+                            .active(move |s| {
+                                let s = s.opacity(0.80);
+                                if crate::ui::motion::reduced() {
+                                    s
+                                } else {
+                                    s.scale(0.95)
+                                }
+                            })
+                            .focus_visible(move |s| {
+                                s.outline(px(2.0))
+                                    .outline_offset(px(2.0))
+                                    .outline_color(p.focus_ring)
+                            })
                             .on_press(move || send_on_button())
                             .label(strings.composer_send)
                             .child(peer_icon(PeerIconName::ArrowUp, 14.5, p.keycap_fg)),

@@ -8,11 +8,11 @@ use crate::{
     state::{RuntimeBridge, approvals::Pending},
     ui::{
         cat_avatar::{AvatarCornerMarker, BotAvatarSpec, CatMood, bot_avatar_view},
-        controls::{icon_button, secondary_button},
+        controls::{icon_button, secondary_button, status_dot},
         i18n::Locale,
         icons::{PeerIconName as Icon, peer_icon},
         runtime_fields::RuntimeFields,
-        theme::{FONT_STACK_MONO, card_shadow},
+        theme::{FONT_STACK_MONO, StatusTone, card_shadow},
     },
 };
 use nsh_core::{
@@ -381,14 +381,39 @@ pub(super) fn feed(
             Kind::Run(r, false) => {
                 let select = c.on_select_run.clone();
                 let key = r.route_key(&d.workspace_id);
-                let start = process(
-                    theme,
-                    Icon::AgentOrbit,
-                    format!("{} 启动了子 Agent · {}", host.name, r.role_label),
-                    time,
-                )
-                .cursor_pointer()
-                .on_press(move || select(key.clone()));
+                let hover_bg = p.paper_hover;
+                let active_bg = p.paper_active;
+                let ring = p.focus_ring;
+                let start_label = format!("{} 启动了子 Agent · {}", host.name, r.role_label);
+                let start = process(theme, Icon::AgentOrbit, start_label.clone(), time)
+                    .role(AccessibilityRole::Button)
+                    .rounded(px(8.))
+                    .px(px(4.))
+                    .cursor_pointer()
+                    .origin_center()
+                    .transition_colors()
+                    .duration(move || {
+                        if crate::ui::motion::reduced() {
+                            0.
+                        } else {
+                            crate::ui::motion::DURATION_HOVER_IN
+                        }
+                    })
+                    .ease_out()
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| {
+                        let s = s.bg(active_bg);
+                        if crate::ui::motion::reduced() {
+                            s
+                        } else {
+                            s.scale(0.988)
+                        }
+                    })
+                    .focus_visible(move |s| {
+                        s.outline(px(2.)).outline_offset(px(1.)).outline_color(ring)
+                    })
+                    .label(start_label)
+                    .on_press(move || select(key.clone()));
                 let line = view()
                     .w_full()
                     .flex_row()
@@ -607,43 +632,49 @@ pub(super) fn feed(
             }
             Kind::Decision(g) => {
                 use crate::rpc::DecisionGateStatus as Status;
-                pending = matches!(g.status, Status::Open | Status::Staged);
+                pending = matches!(
+                    g.status,
+                    Status::Open | Status::Staged | Status::Pending | Status::UnknownPending
+                );
                 let card = paper(theme);
-                if g.status == Status::UnknownPending {
+                if pending {
                     let b =
                         use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
                     let ws = d.workspace_id.clone();
                     let mid = d.matter_id.clone();
-                    card.child(secondary_button(
-                        theme,
-                        "重新同步",
-                        Some(Icon::Refresh),
-                        move || {
+                    let mut focus_cbs = c.focus.clone();
+                    if g.status == Status::UnknownPending {
+                        focus_cbs.on_reopen = Rc::new(move || {
                             b.send_worker_command(crate::state::AppCommand::LoadMatterDetail {
                                 workspace_id: ws.clone(),
                                 matter_id: mid.clone(),
-                            })
-                        },
-                    ))
-                } else if pending {
+                            });
+                        });
+                    }
                     card.child(author(theme, host, None, time, None))
-                        .child(decision_badge(theme, false))
+                        .child(decision_badge(theme, g.status == Status::Staged))
                         .child(cards::decision_gate_focus_card(
-                            theme, strings, &g, &c.focus,
+                            theme, strings, &g, &focus_cbs,
                         ))
                 } else {
-                    let prefix = match g.status {
-                        Status::Answered => "已拍板",
-                        Status::Staged => "已选，等待其他问题",
-                        _ => "正在同步决定",
+                    let summary = g
+                        .answered_summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let label = match (g.status, summary) {
+                        (Status::Answered, Some(s)) => format!("已拍板 · {s}"),
+                        (Status::Answered, None) => "已拍板".to_owned(),
+                        (_, Some(s)) => format!("正在同步决定 · {s}"),
+                        (_, None) => "正在同步决定…".to_owned(),
                     };
                     card.child(
-                        text(format!(
-                            "{prefix} · {}",
-                            g.answered_summary.unwrap_or_default()
-                        ))
-                        .text_size(px(12.))
-                        .text_color(p.graphite_base),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(status_dot(StatusTone::Success, 6.5, None, p))
+                            .child(text(label).text_size(px(12.)).text_color(p.graphite_base)),
                     )
                 }
             }
@@ -778,6 +809,7 @@ pub(super) fn feed(
             || 4.0,
             "matter-timeline-scrollbar",
         ));
+    let jump_motion = crate::ui::motion::Presence::inline(move || away.get());
     let frame = view().flex_col().flex_1().min_h_0().child(feed_wrap).child(
         view()
             .w_full()
@@ -787,24 +819,29 @@ pub(super) fn feed(
             .items_center()
             .pr(px(16.))
             .h(px(36.))
-            .child(dynamic(move || {
-                away.get().then(|| {
-                    view()
-                        .test_id("matter-jump-bottom")
-                        .rounded(px(14.))
-                        .bg(p.paper_raised)
-                        .shadow(card_shadow(theme.get()))
-                        .child(icon_button(
-                            theme,
-                            Icon::ArrowDown,
-                            14.,
-                            28.,
-                            "回到最新",
-                            || false,
-                            move || handle.scroll_to_end(!crate::ui::motion::reduced()),
-                        ))
-                })
-            })),
+            .child(when(
+                move || jump_motion.mounted.get(),
+                move || {
+                    jump_motion
+                        .bind(
+                            view()
+                                .test_id("matter-jump-bottom")
+                                .rounded(px(14.))
+                                .bg(p.paper_raised)
+                                .shadow(card_shadow(theme.get()))
+                                .child(icon_button(
+                                    theme,
+                                    Icon::ArrowDown,
+                                    14.,
+                                    28.,
+                                    "回到最新",
+                                    || false,
+                                    move || handle.scroll_to_end(!crate::ui::motion::reduced()),
+                                )),
+                        )
+                        .into_element()
+                },
+            )),
     );
     let mut nav = view().flex_row().items_center();
     let count = jumps.len();
@@ -960,7 +997,7 @@ fn process(theme: Signal<FrostTheme>, icon: Icon, label: String, time: String) -
 fn collapsible(theme: Signal<FrostTheme>, strings: UiStrings, body: String) -> View {
     let open = signal(false);
     let long = signal(false);
-    let p = theme.get().palette();
+    let _p = theme.get().palette();
     view()
         .flex_col()
         .gap(px(4.))
@@ -979,27 +1016,17 @@ fn collapsible(theme: Signal<FrostTheme>, strings: UiStrings, body: String) -> V
         )
         .child(dynamic(move || {
             long.get().then(|| {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(3.))
-                    .cursor_pointer()
-                    .label("展开或收起")
-                    .on_press(move || open.update(|v| *v = !*v))
-                    .child(
-                        text(if open.get() { "收起" } else { "展开" })
-                            .text_size(px(11.5))
-                            .text_color(p.graphite_soft),
-                    )
-                    .child(peer_icon(
-                        if open.get() {
-                            Icon::ChevronUp
-                        } else {
-                            Icon::ChevronRight
-                        },
-                        11.,
-                        p.graphite_soft,
-                    ))
+                let is_open = open.get();
+                crate::ui::controls::ghost_button(
+                    theme,
+                    if is_open { "收起" } else { "展开" },
+                    Some(if is_open {
+                        Icon::ChevronUp
+                    } else {
+                        Icon::ChevronRight
+                    }),
+                    move || open.update(|v| *v = !*v),
+                )
             })
         }))
 }

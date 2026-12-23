@@ -22,6 +22,8 @@ pub(crate) mod frost_scrollbar;
 pub mod group;
 pub mod i18n;
 pub mod icons;
+#[cfg(test)]
+mod interaction_gates;
 pub mod matter;
 pub mod mermaid;
 pub mod modals;
@@ -33,7 +35,7 @@ pub mod resource_window;
 pub mod roster;
 pub mod roster_menu;
 pub mod roster_peek;
-mod runtime_fields;
+pub(crate) mod runtime_fields;
 pub mod settings;
 pub mod shell;
 pub mod shell_wave4;

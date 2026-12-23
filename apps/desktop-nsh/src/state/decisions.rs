@@ -63,6 +63,9 @@ pub(crate) fn request(
     };
     let source = &detail.decision_source;
     if source["requestId"] == req.gate_id && source["gateId"].is_null() {
+        detail
+            .decision_answers
+            .insert(req.question_id.clone(), answer.clone());
         answer["requestId"] = json!(req.gate_id);
         answer["decisionRevision"] = json!(source["revision"].as_u64().unwrap_or(1));
         let mut data = json!({"workspaceId":ws,"matterId":req.matter_id,"answer":answer});
@@ -206,6 +209,8 @@ pub(super) async fn submit(rpc: &PeerRpcClient, b: &RuntimeBridge, req: AnswerDe
         return;
     };
     let ws = &req.workspace_id;
+    b.decision_rpc_hops
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let reply = rpc.inner().request(method, data).await;
     let unknown = match &reply {
         Ok(_) => false,
@@ -243,26 +248,40 @@ pub(super) async fn submit(rpc: &PeerRpcClient, b: &RuntimeBridge, req: AnswerDe
             }
             s.command_error = Some(
                 if unknown {
-                    "提交结果待核对，请重新同步。"
+                    if s.locale.starts_with("zh") {
+                        "正在核对刚才的选择是否已生效，暂时不用重复点击。"
+                    } else {
+                        "Checking whether your last choice took effect. No need to submit again."
+                    }
                 } else if s.locale.starts_with("zh") {
-                    "决定未提交，请核对最新问题后重试。"
+                    "这次决定没提交成功，你的选择已保留，核对后可重试。"
                 } else {
-                    "Decision not submitted. Review the updated questions and retry."
+                    "Your choice wasn't submitted. It's still kept here—review and retry."
                 }
                 .into(),
             )
         });
     }
-    hydrate_single_projection(rpc, b, ws).await;
+    // Single-target follow-up: skip redundant full-workspace `project.matter.list` scan
+    // and avoid duplicate `project.matter.get` calls.
+    b.decision_rpc_hops
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    hydrate_single_projection_inner(rpc, b, ws, false).await;
     if b.snapshot()
         .matter_details
         .get(&req.matter_id)
         .is_some_and(|d| d.decision_only)
     {
+        b.decision_rpc_hops
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         index::reconcile(rpc, b, ws, Some(&req.matter_id)).await;
     } else {
+        b.decision_rpc_hops
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         hydrate_matter_detail(rpc, b, ws, &req.matter_id).await;
     }
+    b.decision_rpc_hops
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     hydrate_conversation_window(rpc, b, ws, None).await;
 }
 

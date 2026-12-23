@@ -117,20 +117,33 @@ fn clouds(key: Palette, sprites: Sprites, empty: bool, phase: Signal<f32>) -> Vi
             strength
         };
         let src = sprites[if i == 4 { 2 } else { i }].clone();
+        // Keep layout geometry (left/top/w/h) static so the 75ms phase tick
+        // drives GPU-only transform + opacity with zero Taffy relayout churn.
+        let base_left = Fr(x - w * 0.5);
+        let base_top = Fr(y - h * 0.5);
+        let base_w = Fr(w);
+        let base_h = Fr(h);
         layer = layer.child(
             image(src)
                 .object_fit(nsh_core::ResizeMode::Stretch)
                 .absolute()
+                .left(base_left)
+                .top(base_top)
+                .w(base_w)
+                .h(base_h)
+                .origin_center()
                 .style_with(move |s| {
                     let theta = phase.get() * std::f32::consts::TAU / (24. + 2. * i as f32)
                         + 2.1 * i as f32;
                     let (a, b) = theta.sin_cos();
-                    let w = w * (1. + 0.081 * a);
-                    let h = h * (1. + 0.065 * b);
-                    s.left(Fr(x - w * 0.5 + 0.083 * b))
-                        .top(Fr(y - h * 0.5 + 0.046 * a))
-                        .w(Fr(w))
-                        .h(Fr(h))
+                    let sx = 1. + 0.081 * a;
+                    let sy = 1. + 0.065 * b;
+                    let tx = 36. * b;
+                    let ty = 22. * a;
+                    s.translate_x(nsh_core::geometry::px(tx))
+                        .translate_y(nsh_core::geometry::px(ty))
+                        .scale_x(sx)
+                        .scale_y(sy)
                         .opacity(SOFT_INK * strength * (0.91 + 0.09 * b))
                 }),
         );

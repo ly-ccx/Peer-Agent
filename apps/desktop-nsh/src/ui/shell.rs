@@ -311,6 +311,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         .unwrap_or_else(|| signal(props.initial_theme));
     let fields = super::runtime_fields::RuntimeFields::new(&initial);
     provide_context(fields);
+    let notice_bus = super::controls::NoticeBus::provide();
     super::conversation::cards::provide_drafts();
     let sizes = super::conversation::markdown::ChatSizes(signal((
         initial.settings_state.body_font_size,
@@ -873,6 +874,9 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                 }
                 if !alive.load(Ordering::SeqCst) {
                     return;
+                }
+                for notice in sub_bridge.drain_notices() {
+                    notice_bus.push(notice);
                 }
                 let latest = sub_bridge.presentation_snapshot();
                 batch(|| fields.publish(snapshot, latest));
@@ -1893,6 +1897,19 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                 .inset_0()
                 .pointer_events(PointerEvents::BoxNone),
         )
+        .child(
+            view()
+                .absolute()
+                .top(px(56.0))
+                .right(px(20.0))
+                .pointer_events(PointerEvents::BoxNone)
+                .child(super::controls::peer_feedback_toast(
+                    theme,
+                    notice_bus,
+                    snapshot.with_untracked(|s| s.locale.starts_with("zh")),
+                    None,
+                )),
+        )
         .child(boot_overlay)
 }
 
@@ -2077,10 +2094,46 @@ fn center_paper_card(
                 })
                 .child(left_identity)
                 .when(bot_opt.is_some(), |v| {
-                    v.cursor_pointer().on_press(move || {
-                        bot_drawer_tab.set(BotDrawerTab::Overview);
-                        bot_drawer_open.set(true);
-                    })
+                    let hover_bg = p.control_hover;
+                    let active_bg = p.control_active;
+                    let ring = p.focus_ring;
+                    let identity_label = bot_opt
+                        .map(|b| b.display_name().to_owned())
+                        .unwrap_or_default();
+                    v.role(AccessibilityRole::Button)
+                        .rounded(px(RADIUS_CHIP))
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .cursor_pointer()
+                        .origin_center()
+                        .transition_colors()
+                        .duration(move || {
+                            if super::motion::reduced() {
+                                0.0
+                            } else {
+                                super::motion::DURATION_HOVER_IN
+                            }
+                        })
+                        .ease_out()
+                        .hover(move |s| s.bg(hover_bg))
+                        .active(move |s| {
+                            let s = s.bg(active_bg);
+                            if super::motion::reduced() {
+                                s
+                            } else {
+                                s.scale(0.985)
+                            }
+                        })
+                        .focus_visible(move |s| {
+                            s.outline(px(2.0))
+                                .outline_offset(px(1.0))
+                                .outline_color(ring)
+                        })
+                        .label(identity_label)
+                        .on_press(move || {
+                            bot_drawer_tab.set(BotDrawerTab::Overview);
+                            bot_drawer_open.set(true);
+                        })
                 }),
         )
         .child(

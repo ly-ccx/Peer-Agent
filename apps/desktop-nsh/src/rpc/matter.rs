@@ -763,6 +763,8 @@ pub(crate) fn decode_gate(val: &Value, matter_id: &str) -> Option<DecisionGateCa
                 .map(|o| o.label.clone())
         });
     Some(DecisionGateCardModel {
+        selected_option_id: None,
+        rejected: false,
         binding: String::new(),
         number: 0,
         created_at: val["createdAt"].as_str().unwrap_or_default().into(),

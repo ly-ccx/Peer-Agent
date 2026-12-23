@@ -496,6 +496,18 @@ pub fn settings_center_view(
             nav_back_cb,
         ))
         .child(view().flex_1().min_w_0().h_full().child(content_card))
+        .when_some(use_context::<crate::ui::controls::NoticeBus>(), |v, bus| {
+            v.child(
+                view()
+                    .absolute()
+                    .top(px(32.))
+                    .right(px(36.))
+                    .pointer_events(nsh_core::PointerEvents::BoxNone)
+                    .child(crate::ui::controls::peer_feedback_toast(
+                        theme, bus, zh_init, None,
+                    )),
+            )
+        })
         .child(dynamic(move || {
             let error = fields.error.get();
             let saved = snapshot.with(|s| s.settings_saved);

@@ -396,6 +396,8 @@ mod tests {
                 status: DecisionGateStatus::Open,
                 answered_summary: None,
                 answered_time: None,
+                selected_option_id: None,
+                rejected: false,
             }),
             failure_card: Some(FailureCardModel {
                 turn_id: String::new(),

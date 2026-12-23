@@ -536,75 +536,207 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                             narrow_three_pane,
                             None,
                         ))
-                        .child(when(
-                            move || generating.get(),
-                            move || {
-                                let stop = stop_on_button.clone();
-                                view()
-                                    .w(px(30.0))
-                                    .h(px(30.0))
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(move || {
-                                        if has_content.get() {
-                                            p.control_fill
-                                        } else {
-                                            p.keycap_bg
-                                        }
-                                    })
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .focus_visible(move |s| {
-                                        s.outline(px(2.0))
-                                            .outline_offset(px(2.0))
-                                            .outline_color(ring)
-                                    })
-                                    .on_press(move || stop())
-                                    .test_id("composer-stop")
-                                    .label(if strings.locale.is_zh() {
-                                        "停止回复"
+                        .child({
+                            let stop_dyn = stop_on_button.clone();
+                            let send_dyn = send_on_button.clone();
+                            let send_extra = send_on_button.clone();
+                            let stopping = signal(false);
+                            effect(move || {
+                                if !generating.get() && stopping.get_untracked() {
+                                    stopping.set(false);
+                                }
+                            });
+                            let show_stop = computed(move || generating.get());
+                            let show_send =
+                                computed(move || !generating.get() || has_content.get());
+                            let hover_ms = move || {
+                                if crate::ui::motion::reduced() {
+                                    0.0
+                                } else {
+                                    crate::ui::motion::DURATION_HOVER_IN
+                                }
+                            };
+                            let morph_ms = move || {
+                                if crate::ui::motion::reduced() {
+                                    0.0
+                                } else {
+                                    crate::ui::motion::DURATION_MORPH_MS
+                                }
+                            };
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .child(dynamic(move || {
+                                    let stop = stop_dyn.clone();
+                                    let send = send_dyn.clone();
+                                    if show_stop.get() {
+                                        view()
+                                            .w(px(30.0))
+                                            .h(px(30.0))
+                                            .rounded(px(RADIUS_PILL))
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .justify_center()
+                                            .role(AccessibilityRole::Button)
+                                            .cursor_pointer()
+                                            .origin_center()
+                                            .transition_all()
+                                            .duration(morph_ms)
+                                            .ease_out()
+                                            .bg(move || {
+                                                if has_content.get() {
+                                                    p.control_fill
+                                                } else {
+                                                    p.keycap_bg
+                                                }
+                                            })
+                                            .disabled(move || stopping.get())
+                                            .disabled_style(|s| {
+                                                s.opacity(0.55).cursor(nsh_core::Cursor::Default)
+                                            })
+                                            .hover(|s| s.opacity(0.88))
+                                            .active(move |s| {
+                                                let s = s.opacity(0.80);
+                                                if crate::ui::motion::reduced() {
+                                                    s
+                                                } else {
+                                                    s.scale(0.95)
+                                                }
+                                            })
+                                            .focus_visible(move |s| {
+                                                s.outline(px(2.0))
+                                                    .outline_offset(px(2.0))
+                                                    .outline_color(ring)
+                                            })
+                                            .on_press(move || {
+                                                if !stopping.get_untracked() {
+                                                    stopping.set(true);
+                                                    stop();
+                                                }
+                                            })
+                                            .test_id("composer-stop")
+                                            .label(move || {
+                                                if stopping.get() {
+                                                    if strings.locale.is_zh() {
+                                                        "正在停止…"
+                                                    } else {
+                                                        "Stopping…"
+                                                    }
+                                                } else if strings.locale.is_zh() {
+                                                    "停止回复"
+                                                } else {
+                                                    "Stop reply"
+                                                }
+                                                .to_owned()
+                                            })
+                                            .child(dynamic(move || {
+                                                if stopping.get() {
+                                                    crate::ui::controls::delayed_spinner(
+                                                        move || stopping.get(),
+                                                        13.0,
+                                                        if has_content.get() {
+                                                            p.graphite_base
+                                                        } else {
+                                                            p.keycap_fg
+                                                        },
+                                                    )
+                                                } else {
+                                                    peer_icon(
+                                                        PeerIconName::Stop,
+                                                        12.0,
+                                                        if has_content.get() {
+                                                            p.graphite_base
+                                                        } else {
+                                                            p.keycap_fg
+                                                        },
+                                                    )
+                                                }
+                                            }))
                                     } else {
-                                        "Stop reply"
-                                    })
-                                    .child(dynamic(move || {
-                                        peer_icon(
-                                            PeerIconName::Stop,
-                                            12.0,
-                                            if has_content.get() {
-                                                p.graphite_base
-                                            } else {
-                                                p.keycap_fg
-                                            },
-                                        )
-                                    }))
-                            },
-                        ))
-                        .child(when(
-                            move || !generating.get() || has_content.get(),
-                            move || {
-                                let send = send_on_button.clone();
-                                // Circular G-tier neutral keycap Send button (`ArrowUp` SVG, zero blue)
-                                view()
-                                    .w(px(30.0))
-                                    .h(px(30.0))
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(p.keycap_bg)
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .focus_visible(move |s| {
-                                        s.outline(px(2.0))
-                                            .outline_offset(px(2.0))
-                                            .outline_color(ring)
-                                    })
-                                    .on_press(move || send())
-                                    .test_id("composer-send")
-                                    .label(strings.composer_send)
-                                    .child(peer_icon(PeerIconName::ArrowUp, 14.5, p.keycap_fg))
-                            },
-                        )),
+                                        view()
+                                            .w(px(30.0))
+                                            .h(px(30.0))
+                                            .rounded(px(RADIUS_PILL))
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .justify_center()
+                                            .role(AccessibilityRole::Button)
+                                            .cursor_pointer()
+                                            .origin_center()
+                                            .transition_all()
+                                            .duration(morph_ms)
+                                            .ease_out()
+                                            .bg(p.keycap_bg)
+                                            .hover(|s| s.opacity(0.88))
+                                            .active(move |s| {
+                                                let s = s.opacity(0.80);
+                                                if crate::ui::motion::reduced() {
+                                                    s
+                                                } else {
+                                                    s.scale(0.95)
+                                                }
+                                            })
+                                            .focus_visible(move |s| {
+                                                s.outline(px(2.0))
+                                                    .outline_offset(px(2.0))
+                                                    .outline_color(ring)
+                                            })
+                                            .on_press(move || send())
+                                            .test_id("composer-send")
+                                            .label(strings.composer_send)
+                                            .child(peer_icon(
+                                                PeerIconName::ArrowUp,
+                                                14.5,
+                                                p.keycap_fg,
+                                            ))
+                                    }
+                                }))
+                                .child(when(
+                                    move || show_stop.get() && show_send.get(),
+                                    move || {
+                                        let send = send_extra.clone();
+                                        view()
+                                            .w(px(30.0))
+                                            .h(px(30.0))
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(p.keycap_bg)
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .justify_center()
+                                            .role(AccessibilityRole::Button)
+                                            .cursor_pointer()
+                                            .origin_center()
+                                            .transition_colors()
+                                            .duration(hover_ms)
+                                            .ease_out()
+                                            .hover(|s| s.opacity(0.88))
+                                            .active(move |s| {
+                                                let s = s.opacity(0.80);
+                                                if crate::ui::motion::reduced() {
+                                                    s
+                                                } else {
+                                                    s.scale(0.95)
+                                                }
+                                            })
+                                            .focus_visible(move |s| {
+                                                s.outline(px(2.0))
+                                                    .outline_offset(px(2.0))
+                                                    .outline_color(ring)
+                                            })
+                                            .on_press(move || send())
+                                            .test_id("composer-send")
+                                            .label(strings.composer_send)
+                                            .child(peer_icon(
+                                                PeerIconName::ArrowUp,
+                                                14.5,
+                                                p.keycap_fg,
+                                            ))
+                                            .into_element()
+                                    },
+                                ))
+                        }),
                 ),
         );
 

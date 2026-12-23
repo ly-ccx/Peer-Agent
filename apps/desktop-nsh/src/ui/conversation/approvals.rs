@@ -1,10 +1,14 @@
 use crate::{
     state::{AppCommand, RuntimeBridge},
     ui::{
-        controls::{primary_button, raised_section_card, secondary_button},
+        controls::{
+            PeerButton, delayed_spinner, ghost_button, peer_collapse_with_header,
+            raised_section_card, secondary_button,
+        },
         i18n::UiStrings,
+        icons::PeerIconName,
         runtime_fields::RuntimeFields,
-        theme::{FONT_SIZE_BODY, FONT_SIZE_META, FrostTheme},
+        theme::{FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_STACK_MONO, FrostTheme},
     },
 };
 use nsh_core::{geometry::px, prelude::*};
@@ -122,6 +126,7 @@ pub(crate) fn approval_card(
     let total = size(&plan["totalBytes"]);
     let group = &review["groupReview"];
     let is_group = group["version"] == 1;
+    let mut tech_detail: Option<String> = None;
     let summary = if is_group {
         let members = group["members"]
             .as_array()
@@ -180,9 +185,42 @@ pub(crate) fn approval_card(
             });
         }
         if write {
-            lines.push(review["arguments"].to_string());
+            if let Some(args) = review.get("arguments").filter(|v| !v.is_null()) {
+                tech_detail =
+                    Some(serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string()));
+            }
+            lines.push(if zh {
+                "写入范围已列在上方，确认后再执行。".into()
+            } else {
+                "Write targets are listed above. Confirm before running.".into()
+            });
         }
         lines.join("\n")
+    } else if review.is_object() {
+        tech_detail =
+            Some(serde_json::to_string_pretty(&review).unwrap_or_else(|_| row.review.clone()));
+        let mut parts = Vec::new();
+        if let Some(op) = review["operation"]
+            .as_str()
+            .or_else(|| review["action"].as_str())
+        {
+            parts.push(op.to_owned());
+        }
+        if let Some(path) = review["path"]
+            .as_str()
+            .or_else(|| review["target"].as_str())
+        {
+            parts.push(path.to_owned());
+        }
+        if parts.is_empty() {
+            if zh {
+                "此操作需要你确认后才会继续，可在下方展开查看技术详情。".into()
+            } else {
+                "This action needs your confirmation before continuing. Expand below for technical details.".into()
+            }
+        } else {
+            parts.join(" · ")
+        }
     } else {
         row.review.clone()
     };
@@ -258,13 +296,29 @@ pub(crate) fn approval_card(
                 });
             });
         };
-        actions = if matches!(decision.as_str(), "allow_once" | "confirm") {
-            actions.child(primary_button(theme, label, None, click))
+        let p_btn = theme.get().palette();
+        let is_primary = matches!(decision.as_str(), "allow_once" | "confirm");
+        let spinner_fg = if is_primary {
+            p_btn.keycap_fg
         } else {
-            actions.child(secondary_button(theme, label, None, click))
+            p_btn.graphite_soft
         };
+        let builder = if is_primary {
+            PeerButton::primary(theme, label)
+        } else {
+            PeerButton::secondary(theme, label)
+        };
+        actions = actions.child(
+            builder
+                .disabled_when(move || busy.get())
+                .busy_when(move || busy.get())
+                .on_press(click)
+                .build()
+                .child(delayed_spinner(move || busy.get(), 12.5, spinner_fg)),
+        );
     }
     let p = theme.get().palette();
+    let tech_open = signal(false);
     view().child(
         raised_section_card(theme)
             .w_full()
@@ -290,6 +344,35 @@ pub(crate) fn approval_card(
                     .text_size(px(FONT_SIZE_META))
                     .text_color(p.graphite_soft),
             )
+            .when_some(tech_detail, |card, raw_detail| {
+                let header = ghost_button(
+                    theme,
+                    if zh {
+                        "查看技术详情"
+                    } else {
+                        "Technical details"
+                    },
+                    Some(PeerIconName::ChevronRight),
+                    move || tech_open.update(|v| *v = !*v),
+                );
+                card.child(peer_collapse_with_header(
+                    move || tech_open.get(),
+                    header,
+                    move || {
+                        view()
+                            .w_full()
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(p.paper_sunken)
+                            .child(
+                                text(raw_detail.clone())
+                                    .font_family(FONT_STACK_MONO)
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .text_color(p.graphite_soft),
+                            )
+                    },
+                ))
+            })
             .when(can_remember, |card| {
                 card.child(crate::ui::controls::frost_checkbox(
                     theme,
@@ -301,17 +384,6 @@ pub(crate) fn approval_card(
                     },
                 ))
             })
-            .child(dynamic(move || {
-                busy.get().then(|| {
-                    text(if zh {
-                        "正在提交…"
-                    } else {
-                        "Submitting…"
-                    })
-                    .text_size(px(FONT_SIZE_META))
-                    .text_color(p.graphite_soft)
-                })
-            }))
             .child(actions),
     )
 }

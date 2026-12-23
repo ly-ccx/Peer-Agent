@@ -11,6 +11,11 @@ use crate::{
 use nsh_core::prelude::*;
 use std::collections::HashMap;
 
+pub(crate) static FIRST_READY_PUBLISHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub(crate) static FRAME_REMOUNT_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Clone, Copy)]
 pub(super) struct RuntimeFields {
     owner: Owner,
@@ -436,7 +441,11 @@ impl RuntimeFields {
         }
         let unchanged = frame.with_untracked(|old| same_layout(old, &latest));
         if !unchanged {
+            FRAME_REMOUNT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             frame.set(latest.clone());
+        }
+        if latest.ready {
+            FIRST_READY_PUBLISHED.store(true, std::sync::atomic::Ordering::Release);
         }
         if self
             .subagents

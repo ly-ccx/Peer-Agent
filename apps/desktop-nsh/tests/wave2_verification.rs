@@ -554,6 +554,8 @@ fn structured_cards_decision_gate_approval_failure_and_needs_you_bar() {
                 status: DecisionGateStatus::Open,
                 answered_summary: None,
                 answered_time: None,
+                selected_option_id: None,
+                rejected: false,
             }),
             ConversationCard::ToolApproval(ToolApprovalCardModel {
                 approval_id: "apr-1".to_owned(),

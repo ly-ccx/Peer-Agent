@@ -864,6 +864,8 @@ pub struct RuntimeBridge {
     pub(crate) last_probe: Mutex<Option<(u64, u64, std::time::Instant)>>,
     pub(crate) usage_generation: std::sync::atomic::AtomicU64,
     pub(crate) settings_loaded: Mutex<Option<std::time::Instant>>,
+    notices: Mutex<std::collections::VecDeque<crate::ui::controls::feedback::NoticeEvent>>,
+    pub(crate) decision_rpc_hops: std::sync::atomic::AtomicU64,
 }
 
 static BRIDGE: OnceLock<Arc<RuntimeBridge>> = OnceLock::new();
@@ -900,7 +902,55 @@ impl RuntimeBridge {
             last_probe: Default::default(),
             usage_generation: Default::default(),
             settings_loaded: Mutex::new(None),
+            notices: Default::default(),
+            decision_rpc_hops: Default::default(),
         })
+    }
+
+    pub(crate) fn push_notice(&self, event: crate::ui::controls::feedback::NoticeEvent) {
+        if let Ok(mut queue) = self.notices.lock() {
+            if queue.len() >= 16 {
+                queue.pop_front();
+            }
+            queue.push_back(event);
+        }
+        self.ui_wake.notify_one();
+    }
+
+    pub(crate) fn push_notice_localized(
+        &self,
+        tone: crate::ui::controls::feedback::NoticeTone,
+        zh: &str,
+        en: &str,
+    ) {
+        let is_zh = self
+            .snapshot
+            .lock()
+            .map(|s| s.locale.starts_with("zh"))
+            .unwrap_or(true);
+        let msg = if is_zh { zh } else { en };
+        let event = match tone {
+            crate::ui::controls::feedback::NoticeTone::Success => {
+                crate::ui::controls::feedback::NoticeEvent::success(msg)
+            }
+            crate::ui::controls::feedback::NoticeTone::Info => {
+                crate::ui::controls::feedback::NoticeEvent::info(msg)
+            }
+            crate::ui::controls::feedback::NoticeTone::Warning => {
+                crate::ui::controls::feedback::NoticeEvent::warning(msg, None)
+            }
+            crate::ui::controls::feedback::NoticeTone::Error => {
+                crate::ui::controls::feedback::NoticeEvent::error(msg, None)
+            }
+        };
+        self.push_notice(event);
+    }
+
+    pub(crate) fn drain_notices(&self) -> Vec<crate::ui::controls::feedback::NoticeEvent> {
+        self.notices
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
     }
 
     /// Returns the event-driven wakeup notifier fired whenever a snapshot or UI command arrives
@@ -1961,11 +2011,12 @@ impl RuntimeBridge {
                                     }) => {
                                         if delivery::group(&bridge, rpc
                                             .archive_group_chat(&ArchiveGroupChatRequest {
-                                                group_chat_id,
+                                                group_chat_id: group_chat_id.clone(),
                                                 operation_id,
                                                 expected_revision,
                                             })
                                             .await).is_some() {
+                                            bridge.send_ui_command(AppCommand::CloseGroupEditor(Some(group_chat_id)));
                                             let snap = match rpc.bootstrap().await {
                                                 Ok(s) => s,
                                                 Err(e) => {
@@ -3501,6 +3552,15 @@ async fn hydrate_single_projection(
     bridge: &RuntimeBridge,
     workspace_id: &str,
 ) {
+    hydrate_single_projection_inner(rpc, bridge, workspace_id, true).await;
+}
+
+async fn hydrate_single_projection_inner(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    workspace_id: &str,
+    reconcile_all: bool,
+) {
     let snap = bridge.snapshot();
     let Some(bot) = snap.bots.iter().find(|b| b.workspace_id == workspace_id) else {
         return;
@@ -3521,7 +3581,9 @@ async fn hydrate_single_projection(
             delivery::accept(s, key, proj)
         });
     }
-    decisions::index::reconcile(rpc, bridge, workspace_id, None).await;
+    if reconcile_all {
+        decisions::index::reconcile(rpc, bridge, workspace_id, None).await;
+    }
     delivery::probe(rpc, bridge, workspace_id).await;
 }
 
@@ -4465,6 +4527,8 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                     status: DecisionGateStatus::Open,
                     answered_summary: None,
                     answered_time: None,
+                    selected_option_id: None,
+                    rejected: false,
                 })],
                 streaming: false,
                 runtime_kind: Some("peer".to_owned()),

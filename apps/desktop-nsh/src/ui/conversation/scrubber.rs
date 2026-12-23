@@ -363,27 +363,53 @@ pub fn scrubber_overlay(
         search_open.set(true);
     }
 
-    // Only rebuild the turn index when user-message anchors change, never on
-    // assistant streaming tokens (zero O(N) Vec<ConversationMessage> clones).
+    // O(1) incremental turn-index key: skips scanning history when assistant tokens
+    // stream in place (hist length unchanged and tail message is unchanged Assistant).
+    let turn_cache = std::rc::Rc::new(std::cell::RefCell::new(
+        None::<(usize, String, String, (usize, usize, String, String))>,
+    ));
+    let scrubber_rebuilds = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let rebuild_counter = std::rc::Rc::clone(&scrubber_rebuilds);
     let turn_key = computed(move || {
         messages.with(|hist| {
+            let len = hist.len();
+            let first_msg_id = hist.get(0).map(|m| m.id.as_str()).unwrap_or("");
+            let last_msg = hist.last();
+            let last_msg_id = last_msg.map(|m| m.id.as_str()).unwrap_or("");
+            let last_is_assistant = last_msg.is_some_and(|m| m.role != ConversationRole::User);
+            if last_is_assistant
+                && let Some((clen, cfirst, clast, key)) = turn_cache.borrow().as_ref()
+                && *clen == len
+                && cfirst == first_msg_id
+                && clast == last_msg_id
+            {
+                return key.clone();
+            }
             let mut count = 0usize;
-            let mut last_id = String::new();
-            let mut first_id = String::new();
+            let mut last_user_id = String::new();
+            let mut first_user_id = String::new();
             for m in hist.iter() {
                 if m.role == ConversationRole::User {
-                    if first_id.is_empty() {
-                        first_id.clone_from(&m.id);
+                    if first_user_id.is_empty() {
+                        first_user_id.clone_from(&m.id);
                     }
-                    last_id.clone_from(&m.id);
+                    last_user_id.clone_from(&m.id);
                     count += 1;
                 }
             }
-            (hist.len(), count, first_id, last_id)
+            let key = (len, count, first_user_id, last_user_id);
+            *turn_cache.borrow_mut() = Some((
+                len,
+                first_msg_id.to_owned(),
+                last_msg_id.to_owned(),
+                key.clone(),
+            ));
+            key
         })
     });
     let turns = computed(move || {
         let _ = turn_key.get();
+        rebuild_counter.set(rebuild_counter.get() + 1);
         messages.with_untracked(|hist| build_turn_index_iter(hist.iter()))
     });
     let focus = signal(if capture_lens { 13_usize } else { usize::MAX });

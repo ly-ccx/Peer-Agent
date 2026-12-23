@@ -630,8 +630,11 @@ fn pinned_hero_tile(
     let on_leave = cb.on_hover_leave_item.clone();
     let on_menu = cb.on_open_context_menu.clone();
     let hover_bg = p.chrome_glass_hover;
+    let active_bg = p.chrome_active;
+    let ring = p.focus_ring;
 
     view()
+        .role(AccessibilityRole::Button)
         .w_full()
         .py(px(10.0))
         .px(px(10.0))
@@ -640,8 +643,31 @@ fn pinned_hero_tile(
         .items_center()
         .gap(px(7.0))
         .cursor_pointer()
+        .origin_center()
+        .transition_colors()
+        .duration(move || {
+            if crate::ui::motion::reduced() {
+                0.0_f32
+            } else {
+                100.0_f32
+            }
+        })
+        .ease_out()
         .test_id("pinned-cat")
         .when(!is_selected, |v| v.hover(move |s| s.bg(hover_bg)))
+        .active(move |s| {
+            let s = s.bg(active_bg);
+            if crate::ui::motion::reduced() {
+                s
+            } else {
+                s.scale(0.985)
+            }
+        })
+        .focus_visible(move |s| {
+            s.outline(px(2.0))
+                .outline_offset(px(1.0))
+                .outline_color(ring)
+        })
         .on_press_down(move || on_down())
         .on_press(move || on_select(ws_id.clone()))
         .on_mouse_enter(move |ev: &nsh_core::MouseEvent| {
@@ -716,8 +742,11 @@ fn pinned_grid_tile(
     let on_leave = cb.on_hover_leave_item.clone();
     let on_menu = cb.on_open_context_menu.clone();
     let hover_bg = p.chrome_glass_hover;
+    let active_bg = p.chrome_active;
+    let ring = p.focus_ring;
 
     view()
+        .role(AccessibilityRole::Button)
         .flex_1()
         .min_w_0()
         .py(px(8.0))
@@ -727,9 +756,32 @@ fn pinned_grid_tile(
         .items_center()
         .gap(px(5.0))
         .cursor_pointer()
+        .origin_center()
+        .transition_colors()
+        .duration(move || {
+            if crate::ui::motion::reduced() {
+                0.0_f32
+            } else {
+                100.0_f32
+            }
+        })
+        .ease_out()
         .test_id("pinned-cat")
         .bg(super::surface_effects::pin_highlight(dark, is_selected))
         .when(!is_selected, |v| v.hover(move |s| s.bg(hover_bg)))
+        .active(move |s| {
+            let s = s.bg(active_bg);
+            if crate::ui::motion::reduced() {
+                s
+            } else {
+                s.scale(0.985)
+            }
+        })
+        .focus_visible(move |s| {
+            s.outline(px(2.0))
+                .outline_offset(px(1.0))
+                .outline_color(ring)
+        })
         .on_press_down(move || on_down())
         .on_press(move || on_select(ws_id.clone()))
         .on_mouse_enter(move |ev: &nsh_core::MouseEvent| {
@@ -831,8 +883,11 @@ fn regular_bot_row(
     let on_leave = cb.on_hover_leave_item.clone();
     let on_menu = cb.on_open_context_menu.clone();
     let hover_bg = p.chrome_glass_hover;
+    let active_bg = p.chrome_active;
+    let ring = p.focus_ring;
 
     view()
+        .role(AccessibilityRole::Button)
         .test_id(&format!("roster-row-{hover_key}"))
         .w_full()
         .px(px(8.0))
@@ -849,12 +904,35 @@ fn regular_bot_row(
         .items_center()
         .gap(px(10.0))
         .cursor_pointer()
+        .origin_center()
+        .transition_colors()
+        .duration(move || {
+            if crate::ui::motion::reduced() {
+                0.0_f32
+            } else {
+                100.0_f32
+            }
+        })
+        .ease_out()
         .bg(if is_selected {
             p.row_active_bg
         } else {
             p.chrome_canvas.opacity(0.0)
         })
         .when(!is_selected, |v| v.hover(move |s| s.bg(hover_bg)))
+        .active(move |s| {
+            let s = s.bg(active_bg);
+            if crate::ui::motion::reduced() {
+                s
+            } else {
+                s.scale(0.988)
+            }
+        })
+        .focus_visible(move |s| {
+            s.outline(px(2.0))
+                .outline_offset(px(1.0))
+                .outline_color(ring)
+        })
         .on_press_down(move || on_down())
         .on_press(move || on_select(ws_id.clone()))
         .on_mouse_enter(move |ev: &nsh_core::MouseEvent| {
@@ -954,6 +1032,8 @@ fn subtask_tree(
     let visible = &sessions[..sessions.len().min(limit)];
     let hidden_count = sessions.len().saturating_sub(visible.len());
     let hover_bg = p.chrome_glass_hover;
+    let active_bg = p.chrome_active;
+    let ring = p.focus_ring;
 
     let mut rows = view().flex_1().min_w_0().flex_col().gap(px(2.0));
     for sess in visible {
@@ -969,6 +1049,7 @@ fn subtask_tree(
 
         rows = rows.child(
             view()
+                .role(AccessibilityRole::Button)
                 .h(px(24.0))
                 .px(px(6.0))
                 .rounded(px(RADIUS_CHIP))
@@ -976,7 +1057,30 @@ fn subtask_tree(
                 .items_center()
                 .gap(px(6.0))
                 .cursor_pointer()
+                .origin_center()
+                .transition_colors()
+                .duration(move || {
+                    if crate::ui::motion::reduced() {
+                        0.0_f32
+                    } else {
+                        100.0_f32
+                    }
+                })
+                .ease_out()
                 .hover(move |s| s.bg(hover_bg))
+                .active(move |s| {
+                    let s = s.bg(active_bg);
+                    if crate::ui::motion::reduced() {
+                        s
+                    } else {
+                        s.scale(0.988)
+                    }
+                })
+                .focus_visible(move |s| {
+                    s.outline(px(2.0))
+                        .outline_offset(px(1.0))
+                        .outline_color(ring)
+                })
                 .on_press_down(move || on_down())
                 .on_press(move || on_subtask(ws_id.clone(), matter_id.clone()))
                 .label(sess.title.clone())
@@ -1007,8 +1111,10 @@ fn subtask_tree(
 
     if hidden_count > 0 {
         let ws_toggle = bot.workspace_id.clone();
+        let more_label = strings.more_subtasks(hidden_count);
         rows = rows.child(
             view()
+                .role(AccessibilityRole::Button)
                 .h(px(22.0))
                 .px(px(6.0))
                 .rounded(px(RADIUS_CHIP))
@@ -1016,7 +1122,31 @@ fn subtask_tree(
                 .items_center()
                 .gap(px(4.0))
                 .cursor_pointer()
+                .origin_center()
+                .transition_colors()
+                .duration(move || {
+                    if crate::ui::motion::reduced() {
+                        0.0_f32
+                    } else {
+                        100.0_f32
+                    }
+                })
+                .ease_out()
                 .hover(move |s| s.bg(hover_bg))
+                .active(move |s| {
+                    let s = s.bg(active_bg);
+                    if crate::ui::motion::reduced() {
+                        s
+                    } else {
+                        s.scale(0.985)
+                    }
+                })
+                .focus_visible(move |s| {
+                    s.outline(px(2.0))
+                        .outline_offset(px(1.0))
+                        .outline_color(ring)
+                })
+                .label(more_label.clone())
                 .on_press(move || {
                     expanded_subtasks.update(|set| {
                         set.insert(ws_toggle.clone());
@@ -1024,7 +1154,7 @@ fn subtask_tree(
                 })
                 .child(peer_icon(PeerIconName::ChevronDown, 11.0, p.graphite_mute))
                 .child(
-                    text(strings.more_subtasks(hidden_count))
+                    text(more_label)
                         .text_size(px(10.5))
                         .text_color(p.graphite_mute),
                 ),
@@ -1059,6 +1189,8 @@ fn group_chat_section(
     let expanded = groups_expanded.get();
     let on_new_group = cb.on_new_group.clone();
     let hover_bg = p.chrome_glass_hover;
+    let active_bg = p.chrome_active;
+    let ring = p.focus_ring;
 
     let header = view()
         .h(px(28.0))
@@ -1068,6 +1200,7 @@ fn group_chat_section(
         .justify_between()
         .child(
             view()
+                .role(AccessibilityRole::Button)
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
@@ -1075,7 +1208,30 @@ fn group_chat_section(
                 .py(px(3.0))
                 .rounded(px(RADIUS_CHIP))
                 .cursor_pointer()
+                .origin_center()
+                .transition_colors()
+                .duration(move || {
+                    if crate::ui::motion::reduced() {
+                        0.0_f32
+                    } else {
+                        100.0_f32
+                    }
+                })
+                .ease_out()
                 .hover(move |s| s.bg(hover_bg))
+                .active(move |s| {
+                    let s = s.bg(active_bg);
+                    if crate::ui::motion::reduced() {
+                        s
+                    } else {
+                        s.scale(0.985)
+                    }
+                })
+                .focus_visible(move |s| {
+                    s.outline(px(2.0))
+                        .outline_offset(px(1.0))
+                        .outline_color(ring)
+                })
                 .on_press(move || groups_expanded.update(|v| *v = !*v))
                 .label(strings.group_chats)
                 .child(peer_icon(
@@ -1096,13 +1252,38 @@ fn group_chat_section(
         )
         .child(
             view()
+                .role(AccessibilityRole::Button)
                 .w(px(24.0))
                 .h(px(24.0))
+                .hit_slop(crate::ui::controls::min_hit_slop(24.0))
                 .rounded(px(RADIUS_CHIP))
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
+                .origin_center()
+                .transition_colors()
+                .duration(move || {
+                    if crate::ui::motion::reduced() {
+                        0.0_f32
+                    } else {
+                        100.0_f32
+                    }
+                })
+                .ease_out()
                 .hover(move |s| s.bg(hover_bg))
+                .active(move |s| {
+                    let s = s.bg(active_bg);
+                    if crate::ui::motion::reduced() {
+                        s
+                    } else {
+                        s.scale(0.96)
+                    }
+                })
+                .focus_visible(move |s| {
+                    s.outline(px(2.0))
+                        .outline_offset(px(1.0))
+                        .outline_color(ring)
+                })
                 .on_press(move || on_new_group())
                 .label(strings.create_group_chat)
                 .child(peer_icon(PeerIconName::Plus, 13.0, p.graphite_soft)),
@@ -1147,6 +1328,7 @@ fn group_chat_section(
 
             section = section.child(
                 view()
+                    .role(AccessibilityRole::Button)
                     .w_full()
                     .px(px(8.0))
                     .py(px(7.0))
@@ -1155,12 +1337,35 @@ fn group_chat_section(
                     .items_center()
                     .gap(px(10.0))
                     .cursor_pointer()
+                    .origin_center()
+                    .transition_colors()
+                    .duration(move || {
+                        if crate::ui::motion::reduced() {
+                            0.0_f32
+                        } else {
+                            100.0_f32
+                        }
+                    })
+                    .ease_out()
                     .bg(if is_selected {
                         p.row_active_bg
                     } else {
                         p.chrome_canvas.opacity(0.0)
                     })
                     .when(!is_selected, |v| v.hover(move |s| s.bg(hover_bg)))
+                    .active(move |s| {
+                        let s = s.bg(active_bg);
+                        if crate::ui::motion::reduced() {
+                            s
+                        } else {
+                            s.scale(0.988)
+                        }
+                    })
+                    .focus_visible(move |s| {
+                        s.outline(px(2.0))
+                            .outline_offset(px(1.0))
+                            .outline_color(ring)
+                    })
                     .on_press_down(move || on_down())
                     .on_press(move || on_select(gid.clone()))
                     .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {

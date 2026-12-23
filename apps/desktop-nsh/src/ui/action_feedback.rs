@@ -1,13 +1,14 @@
 //! Non-blocking feedback for native menus and workbench commands.
-use super::workbench::open_target::OpenTargetSelection;
+use super::{controls::feedback::NoticeTone, workbench::open_target::OpenTargetSelection};
 use crate::state::RuntimeBridge;
 use nsh_core::{element::ClipboardWrite, prelude::*};
 use std::{rc::Rc, sync::Arc};
 
 pub(super) fn notice(b: &RuntimeBridge, zh: &str, en: &str) {
-    b.update_snapshot(|s| {
-        s.command_error = Some(if s.locale.starts_with("zh") { zh } else { en }.into())
-    })
+    b.push_notice_localized(NoticeTone::Warning, zh, en);
+}
+pub(super) fn notice_success(b: &RuntimeBridge, zh: &str, en: &str) {
+    b.push_notice_localized(NoticeTone::Success, zh, en);
 }
 pub(super) fn copy(b: Arc<RuntimeBridge>, value: String) {
     copy_with_feedback(b, value, None);
@@ -32,9 +33,13 @@ pub(super) fn copy_with_feedback(
                 feedback.try_set(false);
             }
         } else if ok {
-            notice(&b, "已复制到剪贴板", "Copied to clipboard")
+            notice_success(&b, "已复制到剪贴板", "Copied to clipboard")
         } else {
-            notice(&b, "复制失败，请重试", "Copy failed. Try again.")
+            b.push_notice_localized(
+                NoticeTone::Error,
+                "复制未成功，可手动选中文本复制。",
+                "Copy didn't finish. Select the text to copy manually.",
+            )
         }
     });
 }

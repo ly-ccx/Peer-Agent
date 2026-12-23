@@ -343,11 +343,14 @@ pub fn task_workspace_card(
             bar = bar.child(label("正在停止子 Agent".into()));
         }
     } else if detail.finalization_retryable {
-        bar = bar.child(secondary_button(
+        let retry_act = crate::ui::controls::PeerAsyncAction::new();
+        bar = bar.child(crate::ui::controls::async_button(
             theme,
+            crate::ui::controls::PeerButtonVariant::Secondary,
+            retry_act,
             "重试收尾",
             Some(Icon::Refresh),
-            move || {
+            move |_op_id| {
                 b.send_worker_command(AppCommand::RetryMatterFinalization {
                     workspace_id: ws.clone(),
                     matter_id: mid.clone(),
@@ -365,13 +368,21 @@ pub fn task_workspace_card(
             let bridge = b.clone();
             let workspace_id = ws.clone();
             let matter_id = mid.clone();
-            secondary_button(theme, "重新核验", Some(Icon::Refresh), move || {
-                bridge.send_worker_command(AppCommand::ReverifyMatterSession {
-                    workspace_id: workspace_id.clone(),
-                    matter_id: matter_id.clone(),
-                    params: params.clone(),
-                });
-            })
+            let verify_act = crate::ui::controls::PeerAsyncAction::new();
+            crate::ui::controls::async_button(
+                theme,
+                crate::ui::controls::PeerButtonVariant::Secondary,
+                verify_act,
+                "重新核验",
+                Some(Icon::Refresh),
+                move |_op_id| {
+                    bridge.send_worker_command(AppCommand::ReverifyMatterSession {
+                        workspace_id: workspace_id.clone(),
+                        matter_id: matter_id.clone(),
+                        params: params.clone(),
+                    });
+                },
+            )
         }));
         if !matches!(
             run.host_status.as_deref(),

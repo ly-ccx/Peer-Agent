@@ -311,9 +311,31 @@ fn run_silent_perf_probe() -> ExitCode {
     }
     let core_ready_ms = process_start.elapsed().as_secs_f64() * 1000.0;
 
+    // Wait until the UI thread has actually published a `ready == true` frame
+    // through `RuntimeFields::publish` AND completed at least one coalesced
+    // run-loop presentation turn before stamping `firstFrameMs` (avoids the
+    // fake `coreReadyMs + 0.1ms` measurement before `nsh-engine` commits).
+    let publish_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < publish_deadline {
+        if ui::runtime_fields::FIRST_READY_PUBLISHED.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        wait_run_loop_once(&app, Duration::from_millis(2));
+    }
+    let first_publish_ms = process_start.elapsed().as_secs_f64() * 1000.0;
+    pump_run_loop(&app, Duration::from_millis(16));
     view.layoutSubtreeIfNeeded();
     view.displayIfNeeded();
     let first_frame_ms = process_start.elapsed().as_secs_f64() * 1000.0;
+    if env::var_os("PEER_NSH_BENCH_STATS").is_some() {
+        eprintln!(
+            "PEER_NSH_BENCH_STATS first_publish_ms={first_publish_ms:.2} first_frame_ms={first_frame_ms:.2} remount_count={} decision_rpc_hops={}",
+            ui::runtime_fields::FRAME_REMOUNT_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+            bridge
+                .decision_rpc_hops
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+    }
 
     let idle_hold_secs = env::var("PEER_NSH_IDLE_HOLD_SECS")
         .ok()

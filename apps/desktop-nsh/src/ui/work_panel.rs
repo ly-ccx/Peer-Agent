@@ -292,8 +292,11 @@ fn matter_row(
     let elapsed_sig =
         use_context::<super::runtime_fields::RuntimeFields>().map(|f| f.matter_elapsed(&matter_id));
     let hover_bg = p.paper_hover;
+    let active_bg = p.paper_active;
+    let ring = p.focus_ring;
 
     view()
+        .role(AccessibilityRole::Button)
         .w_full()
         .px(px(8.0))
         .py(px(8.0))
@@ -302,12 +305,35 @@ fn matter_row(
         .items_center()
         .gap(px(9.0))
         .cursor_pointer()
+        .origin_center()
+        .transition_colors()
+        .duration(move || {
+            if crate::ui::motion::reduced() {
+                0.0
+            } else {
+                crate::ui::motion::DURATION_HOVER_IN
+            }
+        })
+        .ease_out()
         .bg(if is_selected {
             p.paper_hover
         } else {
             p.paper_raised.opacity(0.0)
         })
         .hover(move |s| s.bg(hover_bg))
+        .active(move |s| {
+            let s = s.bg(active_bg);
+            if crate::ui::motion::reduced() {
+                s
+            } else {
+                s.scale(0.988)
+            }
+        })
+        .focus_visible(move |s| {
+            s.outline(px(2.0))
+                .outline_offset(px(1.0))
+                .outline_color(ring)
+        })
         .on_press(move || {
             highlighted_matter_id.set(Some(matter_id.clone()));
             on_open_matter(matter_id.clone());
@@ -379,9 +405,12 @@ fn workbench_section(
     p: FrostPalette,
 ) -> View {
     let hover_bg = p.paper_hover;
+    let active_bg = p.paper_active;
+    let ring = p.focus_ring;
     let open_docs = Rc::clone(&on_open_workbench);
     let entry_row = |leading: View, label_str: &'static str, on_click: Rc<dyn Fn()>| {
         view()
+            .role(AccessibilityRole::Button)
             .w_full()
             .h(px(36.0))
             .px(px(8.0))
@@ -390,7 +419,30 @@ fn workbench_section(
             .items_center()
             .justify_between()
             .cursor_pointer()
+            .origin_center()
+            .transition_colors()
+            .duration(move || {
+                if crate::ui::motion::reduced() {
+                    0.0
+                } else {
+                    crate::ui::motion::DURATION_HOVER_IN
+                }
+            })
+            .ease_out()
             .hover(move |s| s.bg(hover_bg))
+            .active(move |s| {
+                let s = s.bg(active_bg);
+                if crate::ui::motion::reduced() {
+                    s
+                } else {
+                    s.scale(0.988)
+                }
+            })
+            .focus_visible(move |s| {
+                s.outline(px(2.0))
+                    .outline_offset(px(1.0))
+                    .outline_color(ring)
+            })
             .on_press(move || on_click())
             .label(label_str)
             .child(
@@ -468,91 +520,125 @@ fn archive_section(
 ) -> View {
     let expanded = archive_expanded.get();
     let hover_bg = p.paper_hover;
+    let active_bg = p.paper_active;
+    let ring = p.focus_ring;
+    let dark = theme.get().is_dark();
+    let archived_items: Vec<MatterProjectionItem> = archived.iter().copied().cloned().collect();
+    let empty_msg = if archived_count == 0 {
+        strings.no_history
+    } else if locale.is_zh() {
+        "暂时无法读取归档内容"
+    } else {
+        "Archived items unavailable"
+    };
+    let header = view()
+        .role(AccessibilityRole::Button)
+        .w_full()
+        .h(px(28.0))
+        .px(px(6.0))
+        .rounded(px(RADIUS_CHIP))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .cursor_pointer()
+        .origin_center()
+        .transition_colors()
+        .duration(move || {
+            if crate::ui::motion::reduced() {
+                0.0
+            } else {
+                crate::ui::motion::DURATION_HOVER_IN
+            }
+        })
+        .ease_out()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| {
+            let s = s.bg(active_bg);
+            if crate::ui::motion::reduced() {
+                s
+            } else {
+                s.scale(0.988)
+            }
+        })
+        .focus_visible(move |s| {
+            s.outline(px(2.0))
+                .outline_offset(px(1.0))
+                .outline_color(ring)
+        })
+        .on_press(move || archive_expanded.update(|v| *v = !*v))
+        .label(strings.archive_heading)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(peer_icon(
+                    if expanded {
+                        PeerIconName::ChevronDown
+                    } else {
+                        PeerIconName::ChevronRight
+                    },
+                    13.0,
+                    p.graphite_soft,
+                ))
+                .child(
+                    text(strings.archive_heading)
+                        .text_size(px(FONT_SIZE_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.graphite_base),
+                )
+                .child(
+                    text(if expanded {
+                        strings.archive_expanded
+                    } else {
+                        strings.archive_collapsed
+                    })
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .text_color(p.graphite_fade),
+                ),
+        )
+        .child(neutral_badge(theme, archived_count.to_string()));
 
-    let mut card = super::surface_effects::sheet(theme)
+    let items_cell = std::rc::Rc::new(archived_items);
+    let open_cb = open.clone();
+    super::surface_effects::sheet(theme)
         .p(px(10.0))
         .flex_col()
         .gap(px(6.0))
-        .child(
-            view()
-                .w_full()
-                .h(px(28.0))
-                .px(px(6.0))
-                .rounded(px(RADIUS_CHIP))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_press(move || archive_expanded.update(|v| *v = !*v))
-                .label(strings.archive_heading)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(peer_icon(
-                            if expanded {
-                                PeerIconName::ChevronDown
-                            } else {
-                                PeerIconName::ChevronRight
-                            },
-                            13.0,
-                            p.graphite_soft,
-                        ))
-                        .child(
-                            text(strings.archive_heading)
-                                .text_size(px(FONT_SIZE_META))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.graphite_base),
-                        )
-                        .child(
-                            text(if expanded {
-                                strings.archive_expanded
-                            } else {
-                                strings.archive_collapsed
-                            })
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .text_color(p.graphite_fade),
-                        ),
-                )
-                .child(neutral_badge(theme, archived_count.to_string())),
-        );
-
-    if expanded && !archived.is_empty() {
-        for item in archived {
-            card = card.child(matter_row(
-                item,
-                locale,
-                highlighted.get().as_ref() == Some(&item.matter_id),
-                highlighted,
-                open.clone(),
-                theme.get().is_dark(),
-                p,
-            ));
-        }
-    } else if expanded {
-        card = card.child(
-            view()
-                .px(px(8.0))
-                .py(px(8.0))
-                .rounded(px(RADIUS_CHIP))
-                .bg(p.paper_sunken)
-                .child(
-                    text(if archived_count == 0 {
-                        strings.no_history
-                    } else if locale.is_zh() {
-                        "暂时无法读取归档内容"
-                    } else {
-                        "Archived items unavailable"
-                    })
-                    .text_size(px(FONT_SIZE_MICRO))
-                    .text_color(p.graphite_soft),
-                ),
-        );
-    }
-
-    card
+        .child(crate::ui::controls::peer_collapse_with_header(
+            move || archive_expanded.get(),
+            header,
+            move || {
+                let mut col = view().w_full().pt(px(4.0)).flex_col().gap(px(4.0));
+                if items_cell.is_empty() {
+                    col = col.child(
+                        view()
+                            .px(px(8.0))
+                            .py(px(8.0))
+                            .rounded(px(RADIUS_CHIP))
+                            .bg(p.paper_sunken)
+                            .child(
+                                text(empty_msg)
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .text_color(p.graphite_soft),
+                            ),
+                    );
+                } else {
+                    for item in items_cell.iter() {
+                        col = col.child(matter_row(
+                            item,
+                            locale,
+                            highlighted.get().as_ref() == Some(&item.matter_id),
+                            highlighted,
+                            open_cb.clone(),
+                            dark,
+                            p,
+                        ));
+                    }
+                }
+                col
+            },
+        ))
 }
 
 #[derive(Clone, Copy)]

@@ -83,13 +83,17 @@ pub(crate) fn cards(d: &MatterDetailSnapshot) -> Vec<DecisionGateCardModel> {
     }
     for card in &mut cards {
         card.number = d.number;
+        if let Some(v) = d.decision_answers.get(&card.question_id) {
+            card.selected_option_id = v["optionId"].as_str().map(str::to_owned);
+            card.answered_summary = label(card, v);
+        }
+        card.rejected = matches!(d.submission, Phase::Rejected);
         if matches!(d.submission, Phase::UnknownPending(_)) {
             card.status = DecisionGateStatus::UnknownPending;
         } else if matches!(d.submission, Phase::Submitting(_)) {
             card.status = DecisionGateStatus::Pending
-        } else if let Some(v) = d.decision_answers.get(&card.question_id) {
+        } else if d.decision_answers.contains_key(&card.question_id) {
             card.status = DecisionGateStatus::Staged;
-            card.answered_summary = label(card, v);
         }
     }
     cards

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Rust Frost v2 static UI conventions gate for apps/desktop-nsh/src/.
+"""Rust Frost v2 static UI conventions & zero-dead-control gate for apps/desktop-nsh/src/.
 
-Enforces six ADR 166 / Frost v2 invariants:
+Enforces ten ADR 166 / Frost v2 / Item #727 invariants:
 1. Zero Emoji / Unicode symbol glyphs in UI source strings (use SVG icons instead).
 2. Zero blue focus rings (focus rings must stay neutral graphite / warm white).
 3. Zero forbidden hardcoded borders on segmented controls, menu items, chips, or badges.
@@ -12,11 +12,18 @@ Enforces six ADR 166 / Frost v2 invariants:
    (`keycap_bg`, `primary_button`, `row_active_bg`).
 6. Zero internal engineering jargon (`ADR <N>`, `Frost v2`, `19°`, `nsh-updater`,
    `Item #<N>`) inside user-visible production string literals.
+7. Ratchet: business UI (`src/ui/` outside `src/ui/controls/`) must not add bare
+   `.on_press` calls bypassing `ui/controls/*` (or explicit `nsh-ui-allow: dead-control=<reason>`).
+8. Ratchet: raw button closures must not add unwrapped mutating `AppCommand::*` dispatches.
+9. Zero positive success literals ("已复制", "已保存", "Copied", "Saved") written to `command_error`.
+10. Every visible interactive primitive defined in `src/ui/controls/` must declare
+    `hover`, `active`, `focus_visible`, `disabled_style`, and `label`.
 
 Python 3.9+ stdlib only.
 """
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -49,12 +56,10 @@ SEGMENT_OR_BADGE_FN_RE = re.compile(
 )
 BORDER_CALL_RE = re.compile(r"\.border(?:_[0-9]+|_color|_width)?\s*\(")
 STRING_LITERAL_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
-# Rule 6: Zero internal engineering terminology or raw RPC method names inside user-visible production strings.
 FORBIDDEN_INTERNAL_TERMS_RE = re.compile(
     r"(?:\bADR[\s_-]*\d+\b|\bFrost\s+v2\b|19°|\bnsh-updater\b|\bItem\s*#\d+\b)",
     re.I,
 )
-# Raw internal RPC method / protocol names forbidden inside user-visible UI files (`src/ui/**/*.rs`).
 FORBIDDEN_UI_RPC_NAMES_RE = re.compile(
     r"(?:\boauth\.prompt\b|\bclassic\.(?:llm|usage|skills|mcp)\.[A-Za-z0-9_.]+"
     r"|\bproject\.(?:bot|profile|matter|git|files|documents|terminal)\.[A-Za-z0-9_.]+"
@@ -63,12 +68,33 @@ FORBIDDEN_UI_RPC_NAMES_RE = re.compile(
     r"|\bvault\.(?:rules|summary|global_rules)\b|\bsandbox\.hooks\b)",
 )
 
-# Only these three single-source palette / artwork files may define raw hex color literals.
+# Rule 9: positive confirmation phrases forbidden inside command_error assignments.
+SUCCESS_IN_COMMAND_ERROR_RE = re.compile(
+    r'command_error\s*=\s*Some\([^;]*(?:已复制|已保存|"Copied|"Saved)[^;]*',
+    re.S,
+)
+# Rule 7: bare `.on_press(` call detection.
+BARE_ON_PRESS_RE = re.compile(r"\.on_press\s*\(")
+# Rule 8: mutating AppCommand dispatch directly inside button callback without feedback contract.
+MUTATING_CMD_BTN_RE = re.compile(
+    r"(?:primary_button|secondary_button|icon_button)\s*\([^;]{0,360}AppCommand::"
+    r"(?:Delete|Uninstall|Archive|Forget|Remove|CloseMatter|ResolveWorktreeHandoff|"
+    r"AnswerDecisionGate|DecideToolApproval|ActHandoff|Create|Update|Save|Install|"
+    r"ToggleAllAutomations|RunAutomation|Stop|Retry|Reset|Revoke|Confirm)",
+    re.S,
+)
+# Rule 10: primitives in src/ui/controls/ that must define all 5 interaction requirements.
+CONTROL_PRIMITIVE_FN_RE = re.compile(
+    r"(?:pub(?:\(crate\))?\s+)?fn\s+(segmented_with_palette|choice_strip_on_change|"
+    r"frost_switch_on_change|frost_checkbox|busy_button|inline_confirm_icon)\b"
+)
+
 HEX_ALLOWLIST_SUFFIXES = (
     "src/ui/theme.rs",
     "src/ui/cat_avatar.rs",
     "src/ui/icons.rs",
 )
+RATCHET_PATH = Path(__file__).resolve().parent / "ui-conventions-ratchet.json"
 
 
 def is_blue_rgb(hex6: str) -> bool:
@@ -87,10 +113,127 @@ def is_blue_rgb(hex6: str) -> bool:
     return 165.0 <= hue <= 260.0
 
 
-def strip_cfg_test_tail(source: str) -> str:
-    """Exclude inline #[cfg(test)] mod tests { ... } blocks from UI production checks."""
-    marker = re.search(r"(?m)^\s*#\[cfg\(test\)\]\s*$", source)
-    return source[: marker.start()] if marker else source
+def _skip_string_or_comment(source: str, i: int, n: int):
+    """If source[i] begins a comment, string, raw string, or char literal, return end index."""
+    ch = source[i]
+    if ch == "/" and i + 1 < n:
+        nxt = source[i + 1]
+        if nxt == "/":
+            nl = source.find("\n", i + 2)
+            return n if nl == -1 else nl
+        if nxt == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if source[j] == "/" and j + 1 < n and source[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif source[j] == "*" and j + 1 < n and source[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            return j
+    if ch == "r" and i + 1 < n and (source[i + 1] == '"' or source[i + 1] == "#"):
+        j = i + 1
+        hashes = 0
+        while j < n and source[j] == "#":
+            hashes += 1
+            j += 1
+        if j < n and source[j] == '"':
+            end_pat = '"' + ("#" * hashes)
+            end = source.find(end_pat, j + 1)
+            return n if end == -1 else end + len(end_pat)
+    if ch == '"':
+        j = i + 1
+        while j < n:
+            if source[j] == "\\":
+                j += 2
+                continue
+            if source[j] == '"':
+                return j + 1
+            j += 1
+        return n
+    if ch == "'":
+        # Avoid confusing lifetimes like `'static` with char literals.
+        if i + 2 < n and source[i + 1] == "\\" and source.find("'", i + 2) <= i + 6:
+            end = source.find("'", i + 2)
+            return end + 1 if end != -1 else i + 1
+        if i + 2 < n and source[i + 2] == "'":
+            return i + 3
+    return None
+
+
+def _blank_preserving_newlines(text: str) -> str:
+    return re.sub(r"[^\n]", " ", text)
+
+
+def _find_item_end(source: str, start: int) -> int:
+    """Given offset immediately after an attribute block, return end offset of the Rust item."""
+    n = len(source)
+    i = start
+    depth = 0
+    seen_brace = False
+    while i < n:
+        skipped = _skip_string_or_comment(source, i, n)
+        if skipped is not None:
+            i = skipped
+            continue
+        ch = source[i]
+        if ch == "{":
+            depth += 1
+            seen_brace = True
+        elif ch == "}":
+            if seen_brace:
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+        elif ch == ";" and not seen_brace and depth == 0:
+            return i + 1
+        i += 1
+    return n
+
+
+def strip_cfg_test_items(source: str) -> str:
+    """Mask ONLY individual #[cfg(test)] items and standalone #[test] functions,
+    preserving exact line numbers and scanning all subsequent production code.
+
+    Fixes the historical strip_cfg_test_tail truncation bug that blinded ui:check
+    to the bottom 98% of controls.rs and matter/timeline.rs.
+    """
+    out = []
+    n = len(source)
+    i = 0
+    attr_re = re.compile(r"#\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]")
+    while i < n:
+        skipped = _skip_string_or_comment(source, i, n)
+        if skipped is not None:
+            out.append(source[i:skipped])
+            i = skipped
+            continue
+        m = attr_re.match(source, i)
+        if m:
+            # Skip any stacked attributes immediately preceding the item.
+            j = m.end()
+            while j < n:
+                while j < n and source[j] in " \t\r\n":
+                    j += 1
+                if source[j : j + 2] == "//":
+                    nl = source.find("\n", j)
+                    j = n if nl == -1 else nl + 1
+                    continue
+                if source[j : j + 2] == "#[":
+                    end_attr = source.find("]", j + 2)
+                    j = n if end_attr == -1 else end_attr + 1
+                    continue
+                break
+            item_end = _find_item_end(source, j)
+            out.append(_blank_preserving_newlines(source[i:item_end]))
+            i = item_end
+            continue
+        out.append(source[i])
+        i += 1
+    return "".join(out)
 
 
 def is_hex_allowed_path(rel_path: str) -> bool:
@@ -103,12 +246,83 @@ def is_ui_source_path(rel_path: str) -> bool:
     return norm.startswith("src/ui/") or "/src/ui/" in norm
 
 
+def is_controls_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/")
+    return "/src/ui/controls/" in norm or norm.startswith("src/ui/controls/")
+
+
+def is_test_only_file(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/")
+    return (
+        norm.endswith("_tests.rs")
+        or norm.endswith("/tests.rs")
+        or norm.endswith("/fixture.rs")
+        or norm.endswith("/interaction_gates.rs")
+    )
+
+
+def count_rule_7_and_8(rel_path: str, prod: str) -> tuple:
+    """Count Rule 7 (bare .on_press) and Rule 8 (raw AppCommand button) per business UI file."""
+    if not is_ui_source_path(rel_path) or is_controls_path(rel_path) or is_test_only_file(rel_path):
+        return (0, 0)
+    bare_press = 0
+    for line in prod.splitlines():
+        if "nsh-ui-allow:" in line and "dead-control" in line:
+            continue
+        code_part = line.split("//", 1)[0]
+        if BARE_ON_PRESS_RE.search(code_part):
+            bare_press += 1
+    mut_cmd = len(MUTATING_CMD_BTN_RE.findall(prod))
+    return (bare_press, mut_cmd)
+
+
+def check_controls_completeness(rel_path: str, prod: str) -> list:
+    """Rule 10: every visible interactive primitive in src/ui/controls/ must define
+    hover, active, focus_visible, disabled_style, and label."""
+    if not is_controls_path(rel_path):
+        return []
+    errors = []
+    for m in CONTROL_PRIMITIVE_FN_RE.finditer(prod):
+        fn_name = m.group(1)
+        end = _find_item_end(prod, m.end())
+        body = prod[m.start() : end]
+        missing = [
+            req
+            for req, pat in (
+                ("hover", r"\.hover\s*\("),
+                ("active", r"\.active\s*\("),
+                ("focus_visible", r"\.focus_visible\s*\("),
+                ("disabled_style", r"\.disabled_style\s*\("),
+                ("label", r"\.label\s*\("),
+            )
+            if not re.search(pat, body)
+        ]
+        if missing:
+            lineno = prod.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"{rel_path}:{lineno}: Rule 10: primitive {fn_name!r} missing required interaction states: {', '.join(missing)}"
+            )
+    return errors
+
+
 def check_rust_source(rel_path: str, source: str) -> list:
     errors = []
-    prod = strip_cfg_test_tail(source)
+    if is_test_only_file(rel_path):
+        return errors
+    prod = strip_cfg_test_items(source)
     lines = prod.splitlines()
     allow_hex = is_hex_allowed_path(rel_path)
     is_ui_file = is_ui_source_path(rel_path)
+
+    # Rule 9: forbid writing positive confirmation phrases to command_error.
+    for m in SUCCESS_IN_COMMAND_ERROR_RE.finditer(prod):
+        lineno = prod.count("\n", 0, m.start()) + 1
+        errors.append(
+            f"{rel_path}:{lineno}: Rule 9: positive success phrase must NOT be written to command_error; use NoticeBus::success"
+        )
+
+    # Rule 10: controls/* primitive completeness.
+    errors.extend(check_controls_completeness(rel_path, prod))
 
     in_borderless_fn = False
     seen_borderless_open = False
@@ -225,6 +439,12 @@ def check_rust_source(rel_path: str, source: str) -> list:
     return errors
 
 
+def load_ratchet(path: Path) -> dict:
+    if not path.is_file():
+        return {"rule7_bare_on_press": {}, "rule8_raw_mutating_cmd": {}}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def run_self_tests() -> None:
     assert check_rust_source("src/ui/shell.rs", 'let x = text("Peer Agent");') == []
     assert len(check_rust_source("src/ui/shell.rs", 'let x = text("Cat \U0001F431");')) == 1
@@ -235,18 +455,15 @@ def run_self_tests() -> None:
     assert len(check_rust_source("src/ui/controls.rs", seg_bad)) == 1
     seg_ok = "fn theme_segmented_control() -> View {\n    view().bg(fill)\n}\n"
     assert check_rust_source("src/ui/controls.rs", seg_ok) == []
-    # Rule 4: bare hex forbidden outside allowlisted files.
     assert len(check_rust_source("src/ui/roster.rs", "let bad = rgb(0x1A1B1E);")) == 1
     assert check_rust_source("src/ui/theme.rs", "let ok = rgb(0x1A1B1E);") == []
     assert check_rust_source("src/ui/cat_avatar.rs", 'const INK: &str = "#241F1E";') == []
     assert check_rust_source("src/ui/icons.rs", "let hex = 0x18191B;") == []
-    # Rule 5: Azure/blue forbidden on keycap_bg / row_active_bg / primary_button.
     assert len(check_rust_source("src/ui/theme.rs", "keycap_bg: c(0x2563EB),")) == 1
     assert len(check_rust_source("src/ui/theme.rs", "row_active_bg: c(0x1D4ED8),")) == 1
     cta_bad = "fn primary_button() -> View {\n    view().bg(p.state_info)\n}\n"
     assert len(check_rust_source("src/ui/controls.rs", cta_bad)) == 1
     assert check_rust_source("src/ui/theme.rs", "keycap_bg: c(0x1A1B1E),") == []
-    # Rule 6: Zero internal engineering jargon in user-visible strings (comments & #[cfg(test)] allowed).
     for jargon in (
         'let x = text("Qoder 市场（ADR 136）");',
         'let x = text("ADR 142 Channel Budget");',
@@ -260,7 +477,6 @@ def run_self_tests() -> None:
         'let x = text("等待 project.bot.send 响应");',
     ):
         assert len(check_rust_source("src/ui/settings/personal.rs", jargon)) == 1, jargon
-    # RPC method names remain allowed inside src/rpc/ and src/state*.rs (non-UI layer).
     assert (
         check_rust_source(
             "src/rpc/settings.rs",
@@ -268,27 +484,74 @@ def run_self_tests() -> None:
         )
         == []
     )
-    assert (
-        check_rust_source(
-            "src/ui/settings/personal.rs",
-            '// ADR 166 / Frost v2 / nsh-updater / Item #593 comment allowed\n'
-            'let ok = text("Qoder 技能市场 · 渠道预算与隔离账单校准");\n'
-            '#[cfg(test)]\n'
-            'mod tests {\n'
-            '    const OK_TEST: &str = "ADR 166 Frost v2 19° nsh-updater Item #593";\n'
-            '}\n',
-        )
-        == []
+    # Verify strip_cfg_test_items skips ONLY the #[cfg(test)] item and keeps later production code!
+    mixed = (
+        "#[cfg(test)]\n"
+        "static COUNTER: usize = 0;\n"
+        'fn prod_after_cfg_test() { let x = text("Bad \u2192"); }\n'
+        "#[cfg(test)]\n"
+        'mod tests { const OK: &str = "ADR 166 \u2192"; }\n'
     )
+    mixed_errs = check_rust_source("src/ui/controls/mod.rs", mixed)
+    assert len(mixed_errs) == 1 and "U+2192" in mixed_errs[0], mixed_errs
+    # Rule 9 self-test.
+    assert (
+        len(
+            check_rust_source(
+                "src/ui/action_feedback.rs",
+                's.command_error = Some("已复制到剪贴板".into());',
+            )
+        )
+        == 1
+    )
+    # Rule 10 self-test.
+    bad_prim = "pub fn frost_checkbox() -> View { view().hover(|s| s) }\n"
+    assert len(check_controls_completeness("src/ui/controls/mod.rs", bad_prim)) == 1
 
 
-def check_directory(src_dir: Path) -> list:
+def check_directory(src_dir: Path, write_ratchet: bool = False) -> list:
     if not src_dir.is_dir():
         return [f"Source directory not found: {src_dir}"]
     errors = []
+    r7_counts = {}
+    r8_counts = {}
     for path in sorted(src_dir.rglob("*.rs")):
         rel = path.relative_to(src_dir.parent.parent.parent).as_posix()
-        errors.extend(check_rust_source(rel, path.read_text(encoding="utf-8")))
+        source = path.read_text(encoding="utf-8")
+        errors.extend(check_rust_source(rel, source))
+        if not is_test_only_file(rel):
+            prod = strip_cfg_test_items(source)
+            r7, r8 = count_rule_7_and_8(rel, prod)
+            if r7 > 0:
+                r7_counts[rel] = r7
+            if r8 > 0:
+                r8_counts[rel] = r8
+
+    if write_ratchet:
+        payload = {
+            "rule7_bare_on_press": dict(sorted(r7_counts.items())),
+            "rule8_raw_mutating_cmd": dict(sorted(r8_counts.items())),
+        }
+        RATCHET_PATH.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        return errors
+
+    ratchet = load_ratchet(RATCHET_PATH)
+    r7_base = ratchet.get("rule7_bare_on_press", {})
+    r8_base = ratchet.get("rule8_raw_mutating_cmd", {})
+    for rel, count in sorted(r7_counts.items()):
+        allowed = r7_base.get(rel, 0)
+        if count > allowed:
+            errors.append(
+                f"{rel}: Rule 7 ratchet exceeded: {count} bare .on_press (max allowed {allowed}); use ui/controls/* or nsh-ui-allow: dead-control=<reason>"
+            )
+    for rel, count in sorted(r8_counts.items()):
+        allowed = r8_base.get(rel, 0)
+        if count > allowed:
+            errors.append(
+                f"{rel}: Rule 8 ratchet exceeded: {count} unwrapped mutating AppCommand button(s) (max allowed {allowed}); wrap with PeerAsyncAction"
+            )
     return errors
 
 
@@ -304,13 +567,18 @@ def main() -> int:
         default=None,
         help="Path to apps/desktop-nsh/src",
     )
+    parser.add_argument(
+        "--update-ratchet",
+        action="store_true",
+        help="Record current Rule 7/8 counts into ui-conventions-ratchet.json",
+    )
     args = parser.parse_args()
 
     run_self_tests()
     nsh_dir = Path(__file__).resolve().parents[1]
     src_dir = Path(args.src_dir) if args.src_dir else nsh_dir / "src"
 
-    errors = check_directory(src_dir)
+    errors = check_directory(src_dir, write_ratchet=args.update_ratchet)
     if errors:
         print("NSH UI convention check FAILED:", file=sys.stderr)
         for err in errors:
@@ -318,7 +586,13 @@ def main() -> int:
         return 1
 
     rs_count = len(list(src_dir.rglob("*.rs")))
-    print(f"NSH Frost v2 UI conventions passed ({rs_count} Rust files scanned, 0 violations).")
+    ratchet = load_ratchet(RATCHET_PATH)
+    r7_total = sum(ratchet.get("rule7_bare_on_press", {}).values())
+    r8_total = sum(ratchet.get("rule8_raw_mutating_cmd", {}).values())
+    print(
+        f"NSH Frost v2 UI conventions passed ({rs_count} Rust files scanned, "
+        f"0 violations; ratchet R7={r7_total}, R8={r8_total})."
+    )
     return 0
 
 

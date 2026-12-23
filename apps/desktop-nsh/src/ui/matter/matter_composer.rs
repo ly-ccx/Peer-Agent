@@ -376,7 +376,14 @@ pub(super) fn composer(
                         )
                     }),
             )
-            .child(
+            .child({
+                let stopping = signal(false);
+                let stop_btn = stop;
+                effect(move || {
+                    if !stop_btn && stopping.get_untracked() {
+                        stopping.set(false);
+                    }
+                });
                 view()
                     .w(px(32.))
                     .h(px(32.))
@@ -384,13 +391,53 @@ pub(super) fn composer(
                     .bg(p.graphite_base)
                     .items_center()
                     .justify_center()
+                    .role(AccessibilityRole::Button)
                     .cursor_pointer()
-                    .label(if stop { "停止子 Agent" } else { "发送" })
+                    .origin_center()
+                    .transition_all()
+                    .duration(move || {
+                        if crate::ui::motion::reduced() {
+                            0.
+                        } else {
+                            crate::ui::motion::DURATION_MORPH_MS
+                        }
+                    })
+                    .ease_out()
+                    .disabled(move || stop_btn && stopping.get())
+                    .disabled_style(|s| s.opacity(0.55).cursor(nsh_core::Cursor::Default))
+                    .hover(|s| s.opacity(0.88))
+                    .active(move |s| {
+                        let s = s.opacity(0.80);
+                        if crate::ui::motion::reduced() {
+                            s
+                        } else {
+                            s.scale(0.95)
+                        }
+                    })
+                    .focus_visible(move |s| {
+                        s.outline(px(2.))
+                            .outline_offset(px(2.))
+                            .outline_color(p.focus_ring)
+                    })
+                    .label(move || {
+                        if stop_btn {
+                            if stopping.get() {
+                                "正在停止…"
+                            } else {
+                                "停止子 Agent"
+                            }
+                        } else {
+                            "发送"
+                        }
+                        .to_owned()
+                    })
                     .on_press(move || {
-                        if stop {
-                            if let Some((id, true, _, session)) = &key
+                        if stop_btn {
+                            if !stopping.get_untracked()
+                                && let Some((id, true, _, session)) = &key
                                 && !session.get_untracked().is_null()
                             {
+                                stopping.set(true);
                                 b.send_worker_command(AppCommand::StopMatterSession(
                                     w.clone(),
                                     m.clone(),
@@ -401,12 +448,22 @@ pub(super) fn composer(
                             send()
                         }
                     })
-                    .child(crate::ui::icons::peer_icon(
-                        if stop { Icon::Stop } else { Icon::ArrowUp },
-                        16.,
-                        p.paper_sheet,
-                    )),
-            )
+                    .child(dynamic(move || {
+                        if stop_btn && stopping.get() {
+                            crate::ui::controls::delayed_spinner(
+                                move || stopping.get(),
+                                13.,
+                                p.paper_sheet,
+                            )
+                        } else {
+                            crate::ui::icons::peer_icon(
+                                if stop_btn { Icon::Stop } else { Icon::ArrowUp },
+                                16.,
+                                p.paper_sheet,
+                            )
+                        }
+                    }))
+            })
     });
     let visible = computed(move || draft.with(|d| d.expanded));
     let status = computed(move || draft.with(|d| d.status.clone()));

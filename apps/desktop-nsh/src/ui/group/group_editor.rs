@@ -25,7 +25,10 @@ use crate::{
     },
     ui::{
         cat_avatar::{AvatarCornerMarker, bot_avatar_view},
-        controls::{icon_button, popover_card, primary_button, secondary_button},
+        controls::{
+            PeerAsyncAction, PeerButtonVariant, async_button, icon_button, popover_card,
+            primary_button, secondary_button,
+        },
         i18n::UiStrings,
         icons::{PeerIconName, peer_icon},
         theme::{
@@ -94,6 +97,23 @@ pub fn group_editor_modal(
     let selected_sig = signal(init_members);
     let coord_sig = signal(init_coord);
     let confirm_delete_sig = signal(false);
+    let delete_action = PeerAsyncAction::new();
+    let fields_ctx = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    let init_err = fields_ctx.and_then(|f| f.error.get_untracked());
+    let delete_watch = delete_action.clone();
+    if let Some(f) = fields_ctx {
+        effect(move || {
+            let err = f.error.get();
+            if err.is_some()
+                && err != init_err
+                && delete_watch
+                    .state
+                    .with_untracked(crate::ui::controls::AsyncActionState::is_locked)
+            {
+                delete_watch.reset();
+            }
+        });
+    }
 
     let p = theme.get().palette();
     let dark = theme.get().is_dark();
@@ -352,33 +372,60 @@ pub fn group_editor_modal(
                             ),
                     )
                     .when(is_checked, |v| {
+                        let coord_label = if is_coord {
+                            strings.group_coordinator_badge
+                        } else {
+                            strings.group_editor_set_coordinator
+                        };
                         v.child(
                             view()
+                                .role(AccessibilityRole::Button)
                                 .px(px(8.0))
                                 .py(px(3.0))
                                 .rounded(px(6.0))
                                 .cursor_pointer()
+                                .origin_center()
+                                .transition_colors()
+                                .duration(move || {
+                                    if crate::ui::motion::reduced() {
+                                        0.0
+                                    } else {
+                                        crate::ui::motion::DURATION_HOVER_IN
+                                    }
+                                })
+                                .ease_out()
                                 .bg(if is_coord {
                                     pal.keycap_bg
                                 } else {
                                     pal.badge_neutral_bg
                                 })
+                                .hover(|s| s.opacity(0.86))
+                                .active(move |s| {
+                                    let s = s.opacity(0.76);
+                                    if crate::ui::motion::reduced() {
+                                        s
+                                    } else {
+                                        s.scale(0.96)
+                                    }
+                                })
+                                .focus_visible(move |s| {
+                                    s.outline(px(2.0))
+                                        .outline_offset(px(1.0))
+                                        .outline_color(pal.focus_ring)
+                                })
+                                .label(coord_label)
                                 .on_press(move || {
                                     coord_sig.set(Some(ws_coord.clone()));
                                 })
                                 .child(
-                                    text(if is_coord {
-                                        strings.group_coordinator_badge
-                                    } else {
-                                        strings.group_editor_set_coordinator
-                                    })
-                                    .text_size(px(FONT_SIZE_MICRO))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if is_coord {
-                                        pal.keycap_fg
-                                    } else {
-                                        pal.badge_neutral_fg
-                                    }),
+                                    text(coord_label)
+                                        .text_size(px(FONT_SIZE_MICRO))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_coord {
+                                            pal.keycap_fg
+                                        } else {
+                                            pal.badge_neutral_fg
+                                        }),
                                 ),
                         )
                     });
@@ -398,44 +445,39 @@ pub fn group_editor_modal(
             let on_update = Rc::clone(&callbacks.on_update);
             let on_archive = Rc::clone(&callbacks.on_archive);
 
-            let on_close_del = Rc::clone(&callbacks.on_close);
+            let _on_close_del = Rc::clone(&callbacks.on_close);
             let cancel_cb = Rc::clone(&close_cancel);
             let edit_meta = editing_meta.clone();
             let edit_meta_del = editing_meta.clone();
+            let delete_action = delete_action.clone();
 
             let left_delete = if let Some((gid, rev)) = edit_meta_del {
                 if confirm_delete_sig.get() {
+                    let locked = delete_action.is_locked();
                     view()
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .child(
-                            view()
-                                .h(px(32.0))
-                                .px(px(12.0))
-                                .rounded(px(RADIUS_CONTROL))
-                                .bg(pal.state_danger)
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .on_press(move || {
-                                    on_archive(gid.clone(), rev);
-                                    on_close_del();
-                                })
-                                .label(strings.group_editor_confirm_delete)
-                                .child(
-                                    text(strings.group_editor_confirm_delete)
-                                        .text_size(px(FONT_SIZE_META))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.paper_raised),
-                                ),
-                        )
-                        .child(secondary_button(
+                        .child(async_button(
                             theme,
-                            strings.group_editor_cancel,
+                            PeerButtonVariant::Danger,
+                            delete_action,
+                            strings.group_editor_confirm_delete,
                             None,
-                            move || confirm_delete_sig.set(false),
+                            move |_op_id| {
+                                // Keep modal open until Core confirms archive success
+                                // (state.rs emits CloseGroupEditor on confirmed success).
+                                on_archive(gid.clone(), rev);
+                            },
                         ))
+                        .when(!locked, |row| {
+                            row.child(secondary_button(
+                                theme,
+                                strings.group_editor_cancel,
+                                None,
+                                move || confirm_delete_sig.set(false),
+                            ))
+                        })
                 } else {
                     secondary_button(
                         theme,

@@ -165,15 +165,31 @@ pub(super) fn live(
         .child(feed.flex_1().min_h_0().w_full())
         .child(dynamic(move || {
             let retry = retry.clone();
-            if let Some(error) = transcript.with(|t| t.error.clone()) {
-                crate::ui::controls::secondary_button(
-                    theme,
-                    format!("{error} · 重试"),
-                    Some(Icon::Refresh),
-                    move || {
-                        let _ = retry.try_send(false);
-                    },
-                )
+            if transcript.with(|t| t.error.is_some()) {
+                let zh = strings.locale.is_zh();
+                let p = theme.get().palette();
+                view()
+                    .p(px(12.))
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        text(if zh {
+                            "历史记录暂时没拉下来，点击重试即可恢复查看。"
+                        } else {
+                            "History couldn't load right now. Retry to resume reading."
+                        })
+                        .text_size(px(12.))
+                        .text_color(p.graphite_soft),
+                    )
+                    .child(crate::ui::controls::secondary_button(
+                        theme,
+                        if zh { "重试" } else { "Retry" },
+                        Some(Icon::Refresh),
+                        move || {
+                            let _ = retry.try_send(false);
+                        },
+                    ))
             } else if away.get() {
                 view()
                     .absolute()
