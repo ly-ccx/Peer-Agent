@@ -160,61 +160,63 @@ pub fn workbench_changes_view(
     for file in &snap.files {
         let cb = Rc::clone(&on_open_file_diff);
         let path = file.path.clone();
+        let _ = hover_bg;
         file_rows = file_rows.child(
-            view()
-                .w_full()
-                .px(px(9.0))
-                .py(px(7.0))
-                .rounded(px(RADIUS_ROW))
-                .bg(p.paper_sunken)
-                .hover(move |s| s.bg(hover_bg))
-                .cursor_pointer()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .on_press(move || cb(path.clone()))
-                .label(file.path.clone())
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .min_w_0()
-                        .child(neutral_badge(theme, file.status.clone()))
-                        .child(
-                            text(file.path.clone())
-                                .font_family(FONT_STACK_MONO)
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .truncate()
-                                .text_color(p.graphite_base),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .flex_shrink_0()
-                        .when(
-                            !snap.base_sha.is_empty() || file.insertions + file.deletions > 0,
-                            |v| {
-                                v.child(
-                                    text(format!("+{}", file.insertions))
-                                        .font_family(FONT_STACK_MONO)
-                                        .text_size(px(FONT_SIZE_MICRO))
-                                        .text_color(p.diff_add_fg),
-                                )
-                                .child(
-                                    text(format!("-{}", file.deletions))
-                                        .font_family(FONT_STACK_MONO)
-                                        .text_size(px(FONT_SIZE_MICRO))
-                                        .text_color(p.diff_del_fg),
-                                )
-                            },
-                        )
-                        .child(peer_icon(PeerIconName::ChevronRight, 12.0, p.graphite_mute)),
-                ),
+            crate::ui::controls::PeerSelectableRow::new(
+                theme,
+                crate::ui::controls::RowSurface::Paper,
+                file.path.clone(),
+            )
+            .radius(RADIUS_ROW)
+            .on_press(move || cb(path.clone()))
+            .build()
+            .px(px(9.0))
+            .py(px(7.0))
+            .bg(p.paper_sunken)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .child(neutral_badge(theme, file.status.clone()))
+                    .child(
+                        text(file.path.clone())
+                            .font_family(FONT_STACK_MONO)
+                            .text_size(px(FONT_SIZE_MICRO))
+                            .truncate()
+                            .text_color(p.graphite_base),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .flex_shrink_0()
+                    .when(
+                        !snap.base_sha.is_empty() || file.insertions + file.deletions > 0,
+                        |v| {
+                            v.child(
+                                text(format!("+{}", file.insertions))
+                                    .font_family(FONT_STACK_MONO)
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .text_color(p.diff_add_fg),
+                            )
+                            .child(
+                                text(format!("-{}", file.deletions))
+                                    .font_family(FONT_STACK_MONO)
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .text_color(p.diff_del_fg),
+                            )
+                        },
+                    )
+                    .child(peer_icon(PeerIconName::ChevronRight, 12.0, p.graphite_mute)),
+            ),
         );
     }
 

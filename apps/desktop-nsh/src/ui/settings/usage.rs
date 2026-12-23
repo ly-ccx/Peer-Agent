@@ -198,8 +198,8 @@ pub(crate) fn quota_board(
                         .p(px(10.0))
                         .flex_col()
                         .gap(px(10.0))
-                        .child(
-                            view()
+                        .child({
+                            let header_body = view()
                                 .w_full()
                                 .h(px(40.))
                                 .flex_shrink_0()
@@ -207,20 +207,6 @@ pub(crate) fn quota_board(
                                 .items_center()
                                 .justify_between()
                                 .gap(px(10.0))
-                                .when(!ch.windows.is_empty(), |v| {
-                                    v.cursor_pointer()
-                                        .rounded(px(RADIUS_CHIP))
-                                        .hover(move |s| s.bg(hover_bg))
-                                        .on_press(move || {
-                                            expanded_ids.update(|set| {
-                                                if !set.remove(&cid_toggle) {
-                                                    set.insert(cid_toggle.clone());
-                                                }
-                                            });
-                                        })
-                                        .test_id(&format!("quota-toggle-{cid}"))
-                                        .label(ch.name.clone())
-                                })
                                 .child(
                                     view()
                                         .flex_row()
@@ -301,8 +287,28 @@ pub(crate) fn quota_board(
                                                 pal.graphite_mute,
                                             ))
                                         }),
-                                ),
-                        );
+                                );
+                            let _ = hover_bg;
+                            if ch.windows.is_empty() {
+                                header_body
+                            } else {
+                                crate::ui::controls::peer_pressable(
+                                    theme,
+                                    ch.name.clone(),
+                                    move || {
+                                        expanded_ids.update(|set| {
+                                            if !set.remove(&cid_toggle) {
+                                                set.insert(cid_toggle.clone());
+                                            }
+                                        });
+                                    },
+                                )
+                                .w_full()
+                                .rounded(px(RADIUS_CHIP))
+                                .test_id(&format!("quota-toggle-{cid}"))
+                                .child(header_body)
+                            }
+                        });
 
                     if is_expanded && !ch.windows.is_empty() {
                         let mut win_col = view().w_full().flex_col().gap(px(8.0));
@@ -592,38 +598,40 @@ pub fn daily_activity_chart_view(
                 };
 
                 bars_row = bars_row.child(
-                    view()
-                        .flex_1()
-                        .min_w_0()
-                        .flex_col()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(5.0))
-                        .cursor_pointer()
-                        .on_press(move || selected_idx.set(idx))
-                        .label(format!("{} bar", pt.date))
-                        .child(
-                            view()
-                                .w_full()
-                                .max_w(px(26.0))
-                                .h(px(if raw == 0 { 1. } else { bar_h }))
-                                .rounded(px(RADIUS_DETAIL))
-                                .bg(if active {
-                                    pal.chart_bar_active
-                                } else {
-                                    pal.chart_bar
-                                }),
-                        )
-                        .child(
-                            text(date_lbl)
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .whitespace_nowrap()
-                                .text_color(if active {
-                                    pal.graphite_base
-                                } else {
-                                    pal.graphite_fade
-                                }),
-                        ),
+                    crate::ui::controls::peer_pressable(
+                        theme,
+                        format!("{} bar", pt.date),
+                        move || selected_idx.set(idx),
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .rounded(px(RADIUS_DETAIL))
+                    .flex_col()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(5.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(26.0))
+                            .h(px(if raw == 0 { 1. } else { bar_h }))
+                            .rounded(px(RADIUS_DETAIL))
+                            .bg(if active {
+                                pal.chart_bar_active
+                            } else {
+                                pal.chart_bar
+                            }),
+                    )
+                    .child(
+                        text(date_lbl)
+                            .text_size(px(FONT_SIZE_MICRO))
+                            .whitespace_nowrap()
+                            .text_color(if active {
+                                pal.graphite_base
+                            } else {
+                                pal.graphite_fade
+                            }),
+                    ),
                 );
             }
 

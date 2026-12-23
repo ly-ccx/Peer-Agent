@@ -59,6 +59,8 @@ pub struct PeerButton {
     has_popup: bool,
     height: Option<f32>,
     padding_x: Option<f32>,
+    radius: Option<f32>,
+    fill_width: bool,
     on_press: Option<Rc<dyn Fn()>>,
 }
 
@@ -121,6 +123,8 @@ impl PeerButton {
             has_popup: false,
             height: None,
             padding_x: None,
+            radius: None,
+            fill_width: false,
             on_press: None,
         }
     }
@@ -172,6 +176,16 @@ impl PeerButton {
 
     pub fn padding_x(mut self, px_val: f32) -> Self {
         self.padding_x = Some(px_val);
+        self
+    }
+
+    pub fn radius(mut self, r: f32) -> Self {
+        self.radius = Some(r);
+        self
+    }
+
+    pub fn fill_width(mut self) -> Self {
+        self.fill_width = true;
         self
     }
 
@@ -246,10 +260,11 @@ impl PeerButton {
 
         btn = match variant {
             PeerButtonVariant::Primary => btn
-                .self_start()
+                .when(!self.fill_width, View::self_start)
+                .when(self.fill_width, View::w_full)
                 .h(px(self.height.unwrap_or(32.0)))
                 .px(px(self.padding_x.unwrap_or(12.0)))
-                .rounded(px(RADIUS_CONTROL))
+                .rounded(px(self.radius.unwrap_or(RADIUS_CONTROL)))
                 .flex_row()
                 .gap(px(6.0))
                 .bg(move || theme.get().palette().keycap_bg)
@@ -259,10 +274,11 @@ impl PeerButton {
                     if reduced() { s } else { s.scale(0.975) }
                 }),
             PeerButtonVariant::Secondary => btn
-                .self_start()
+                .when(!self.fill_width, View::self_start)
+                .when(self.fill_width, View::w_full)
                 .h(px(self.height.unwrap_or(32.0)))
                 .px(px(self.padding_x.unwrap_or(12.0)))
-                .rounded(px(RADIUS_CONTROL))
+                .rounded(px(self.radius.unwrap_or(RADIUS_CONTROL)))
                 .flex_row()
                 .gap(px(6.0))
                 .bg(move || {
@@ -279,10 +295,11 @@ impl PeerButton {
                     if reduced() { s } else { s.scale(0.98) }
                 }),
             PeerButtonVariant::Ghost => btn
-                .self_start()
+                .when(!self.fill_width, View::self_start)
+                .when(self.fill_width, View::w_full)
                 .h(px(self.height.unwrap_or(30.0)))
                 .px(px(self.padding_x.unwrap_or(10.0)))
-                .rounded(px(RADIUS_CHIP))
+                .rounded(px(self.radius.unwrap_or(RADIUS_CHIP)))
                 .flex_row()
                 .gap(px(6.0))
                 .bg(move || {
@@ -299,10 +316,11 @@ impl PeerButton {
                     if reduced() { s } else { s.scale(0.98) }
                 }),
             PeerButtonVariant::Danger => btn
-                .self_start()
+                .when(!self.fill_width, View::self_start)
+                .when(self.fill_width, View::w_full)
                 .h(px(self.height.unwrap_or(32.0)))
                 .px(px(self.padding_x.unwrap_or(12.0)))
-                .rounded(px(RADIUS_CONTROL))
+                .rounded(px(self.radius.unwrap_or(RADIUS_CONTROL)))
                 .flex_row()
                 .gap(px(6.0))
                 .bg(move || theme.get().palette().state_danger)
@@ -524,4 +542,40 @@ pub(crate) fn busy_button(theme: Signal<FrostTheme>, label: &'static str) -> Vie
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.graphite_soft),
         )
+}
+
+/// Complete 5-state Frost v2 pressable container for custom multi-child triggers,
+/// capsules, tiles, and summary headers that cannot be expressed as a plain text
+/// [`PeerButton`] or full-width [`PeerSelectableRow`](crate::ui::controls::PeerSelectableRow).
+///
+/// Guarantees `role(Button)`, hover fill transition (`100ms ease-out`), Frame-0
+/// `active` fill + subtle press scale, neutral `2pt` `focus_visible` ring, native
+/// `disabled` + `disabled_style`, and a non-empty accessibility `label`.
+pub fn peer_pressable(
+    theme: Signal<FrostTheme>,
+    label: impl Into<String>,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let hover_ms = move || if reduced() { 0.0 } else { DURATION_HOVER_IN };
+    view()
+        .role(AccessibilityRole::Button)
+        .cursor_pointer()
+        .origin_center()
+        .transition_colors()
+        .duration(hover_ms)
+        .ease_out()
+        .disabled(false)
+        .disabled_style(|s| s.opacity(0.45).cursor(Cursor::Default))
+        .hover(move |s| s.bg(theme.get().palette().control_hover))
+        .active(move |s| {
+            let s = s.bg(theme.get().palette().control_active);
+            if reduced() { s } else { s.scale(0.98) }
+        })
+        .focus_visible(move |s| {
+            s.outline(px(2.0))
+                .outline_offset(px(1.0))
+                .outline_color(theme.get().palette().focus_ring)
+        })
+        .label(label.into())
+        .on_press(on_press)
 }

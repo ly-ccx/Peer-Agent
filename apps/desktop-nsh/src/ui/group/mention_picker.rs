@@ -182,7 +182,7 @@ pub fn mention_picker_popover(
     }
 
     let hover_bg = p.paper_hover;
-    let ring = p.focus_ring;
+    let _ring = p.focus_ring;
 
     for (idx, bot) in candidates.iter().enumerate() {
         let is_selected = idx == selected_index.min(candidates.len().saturating_sub(1));
@@ -202,61 +202,55 @@ pub fn mention_picker_popover(
         let select_cb = Rc::clone(&on_select);
         let name = bot.display_name().to_owned();
 
-        let mut row = view()
-            .w_full()
-            .px(px(10.0))
-            .py(px(7.0))
-            .rounded(px(RADIUS_ROW))
-            .flex_row()
-            .items_center()
-            .gap(px(9.0))
-            .cursor_pointer()
-            .bg(if is_selected {
-                p.control_fill
-            } else {
-                p.paper_raised.opacity(0.0)
-            })
-            .hover(move |s| s.bg(hover_bg))
-            .focus_visible(move |s| {
-                s.outline(px(2.0))
-                    .outline_offset(px(1.0))
-                    .outline_color(ring)
-            })
-            .on_press(move || select_cb(bot_owned.clone()))
-            .label(format!("@{name}"))
-            .child(bot_avatar_view(
-                bot.avatar_spec(),
-                custom_avatars.get(&bot.workspace_id).map(String::as_str),
-                24.0,
-                7.0,
-                dark,
-                bot.mood(),
-                exec_kind,
-                manifest_id,
-                AvatarCornerMarker::None,
-                p.paper_raised,
-                p,
-            ))
-            .child(
-                view()
-                    .flex_1()
-                    .min_w_0()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .child(
-                        text(name)
-                            .text_size(px(FONT_SIZE_BODY))
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .text_color(p.graphite_base),
-                    )
-                    .child(
-                        text(role.to_owned())
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .truncate()
-                            .text_color(p.graphite_soft),
-                    ),
-            );
+        let mut row = crate::ui::controls::PeerSelectableRow::new(
+            theme,
+            crate::ui::controls::RowSurface::Paper,
+            format!("@{name}"),
+        )
+        .selected(is_selected)
+        .radius(RADIUS_ROW)
+        .on_press(move || select_cb(bot_owned.clone()))
+        .build()
+        .px(px(10.0))
+        .py(px(7.0))
+        .flex_row()
+        .items_center()
+        .gap(px(9.0))
+        .when(is_selected, |r| r.bg(p.control_fill))
+        .hover(move |s| s.bg(hover_bg))
+        .child(bot_avatar_view(
+            bot.avatar_spec(),
+            custom_avatars.get(&bot.workspace_id).map(String::as_str),
+            24.0,
+            7.0,
+            dark,
+            bot.mood(),
+            exec_kind,
+            manifest_id,
+            AvatarCornerMarker::None,
+            p.paper_raised,
+            p,
+        ))
+        .child(
+            view()
+                .flex_1()
+                .min_w_0()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    text(name)
+                        .text_size(px(FONT_SIZE_BODY))
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .text_color(p.graphite_base),
+                )
+                .child(
+                    text(role.to_owned())
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .truncate()
+                        .text_color(p.graphite_soft),
+                ),
+        );
 
         if is_coord {
             row = row.child(

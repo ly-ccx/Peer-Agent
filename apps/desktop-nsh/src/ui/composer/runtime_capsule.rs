@@ -171,102 +171,94 @@ pub fn unified_runtime_capsule_trigger(
                 format!("{model_label} · {effort_label}")
             };
 
-            view()
-                .when(slot.is_some(), |v| v.w(px(284.)).justify_between())
-                .h(px(if slot.is_some() { 34. } else { 30. }))
-                .px(px(if compact { 8.0 } else { 10.0 }))
-                .rounded(px(if slot.is_some() {
-                    RADIUS_ROW
-                } else {
-                    RADIUS_PILL
-                }))
-                .bg(
-                    if !dark && use_context::<crate::ui::controls::RosterForm>().is_some() {
-                        p.control_composer
-                    } else {
-                        p.control_fill
-                    },
+            let _ = (hover_bg, ring);
+            let is_form = !dark && use_context::<crate::ui::controls::RosterForm>().is_some();
+            let has_slot = slot.is_some();
+            crate::ui::controls::peer_pressable(theme, aria, move || {
+                if let Some((active, id)) = &slot {
+                    anchor.set(button);
+                    active.set(Some(id.clone()));
+                }
+                let next = !popover_open.get_untracked();
+                popover_open.set(next);
+                airspace.set_open(OVERLAY_RUNTIME_CAPSULE, next);
+            })
+            .when(has_slot, |v| v.w(px(284.)).justify_between())
+            .when(routing, |v| v.w_full())
+            .h(px(if has_slot { 34. } else { 30. }))
+            .px(px(if compact { 8.0 } else { 10.0 }))
+            .rounded(px(if has_slot { RADIUS_ROW } else { RADIUS_PILL }))
+            .element_ref(&button)
+            .bg(if selected && popover_open.get() {
+                p.control_active
+            } else if is_form || routing {
+                p.control_composer
+            } else {
+                p.control_fill
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .min_w_0()
+            .test_id("runtime-capsule")
+            .child(executor_brand_icon(&kind, manifest.as_deref(), 14.0, dark))
+            .when(routing, |r| {
+                r.child(
+                    text(
+                        catalog
+                            .engine_for_binding(binding.as_ref())
+                            .map(|e| e.display_name.clone())
+                            .unwrap_or_else(|| kind.clone()),
+                    )
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .text_color(p.graphite_soft)
+                    .max_w(px(90.))
+                    .truncate(),
                 )
-                .hover(move |s| s.bg(hover_bg))
-                .focus_visible(move |s| {
-                    s.outline(px(2.0))
-                        .outline_offset(px(1.0))
-                        .outline_color(ring)
-                })
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .min_w_0()
-                .cursor_pointer()
-                .on_press(move || {
-                    if let Some((active, id)) = &slot {
-                        anchor.set(button);
-                        active.set(Some(id.clone()));
-                    }
-                    let next = !popover_open.get_untracked();
-                    popover_open.set(next);
-                    airspace.set_open(OVERLAY_RUNTIME_CAPSULE, next);
-                })
-                .test_id("runtime-capsule")
-                .label(aria)
-                .child(executor_brand_icon(&kind, manifest.as_deref(), 14.0, dark))
-                .when(routing, |r| {
-                    r.child(
-                        text(
-                            catalog
-                                .engine_for_binding(binding.as_ref())
-                                .map(|e| e.display_name.clone())
-                                .unwrap_or_else(|| kind.clone()),
-                        )
+                .child(view().w(px(1.)).h(px(12.)).bg(p.hairline))
+            })
+            .child(
+                text(model_label)
+                    .when(routing, |t| t.flex_1())
+                    .text_size(px(FONT_SIZE_META))
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate()
+                    .text_color(p.graphite_base),
+            )
+            .when(!effort_label.is_empty(), |r| {
+                r.child(
+                    text(format!("· {effort_label}"))
                         .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_soft)
-                        .max_w(px(90.))
-                        .truncate(),
-                    )
-                    .child(view().w(px(1.)).h(px(12.)).bg(p.hairline))
-                })
-                .child(
-                    text(model_label)
-                        .when(routing, |t| t.flex_1())
-                        .text_size(px(FONT_SIZE_META))
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .text_color(p.graphite_base),
+                        .whitespace_nowrap()
+                        .text_color(p.graphite_soft),
                 )
-                .when(!effort_label.is_empty(), |r| {
-                    r.child(
-                        text(format!("· {effort_label}"))
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .whitespace_nowrap()
-                            .text_color(p.graphite_soft),
-                    )
-                })
-                .when(
-                    binding.as_ref().is_some_and(|b| {
-                        b.fast_mode == Some(true)
-                            && catalog.engine_for_binding(Some(b)).is_some_and(|e| {
-                                e.models.iter().any(|m| {
-                                    m.supports_fast_mode
-                                        && b.model.as_deref().is_some_and(|id| m.matches_key(id))
-                                })
+            })
+            .when(
+                binding.as_ref().is_some_and(|b| {
+                    b.fast_mode == Some(true)
+                        && catalog.engine_for_binding(Some(b)).is_some_and(|e| {
+                            e.models.iter().any(|m| {
+                                m.supports_fast_mode
+                                    && b.model.as_deref().is_some_and(|id| m.matches_key(id))
                             })
-                    }),
-                    |v| {
-                        v.child(
-                            peer_icon(PeerIconName::Bolt, 14., p.graphite_base)
-                                .test_id("fast-indicator"),
-                        )
-                    },
-                )
-                .child(peer_icon(
-                    if selected && popover_open.get() {
-                        PeerIconName::ChevronUp
-                    } else {
-                        PeerIconName::ChevronDown
-                    },
-                    12.0,
-                    p.graphite_soft,
-                ))
+                        })
+                }),
+                |v| {
+                    v.child(
+                        peer_icon(PeerIconName::Bolt, 14., p.graphite_base)
+                            .test_id("fast-indicator"),
+                    )
+                },
+            )
+            .child(peer_icon(
+                if selected && popover_open.get() {
+                    PeerIconName::ChevronUp
+                } else {
+                    PeerIconName::ChevronDown
+                },
+                12.0,
+                p.graphite_soft,
+            ))
         }))
 }
 
@@ -333,7 +325,11 @@ pub fn unified_runtime_popover_overlay(
     });
     overlay().w_full().h_full().pointer_events(move||presence.pointer()).accessibility_elements_hidden(move||!presence.interactive.get())
         .on_cancel(dismiss)
-        .child(view().absolute().inset_0().on_press(dismiss))
+        .child(
+            crate::ui::controls::PeerOverlayBackdrop::transparent(dismiss)
+                .interactive_when(move || presence.interactive.get())
+                .build(),
+        )
         .child(
             presence.bind(view().absolute())
                 .w(move ||px(480_f32.min(nsh_core::element::window().width.0-20.)))
@@ -386,49 +382,50 @@ pub fn unified_runtime_popover_overlay(
                         let selected = eid == active_eid;
                         let hover_bg = p.menu_item_hover;
                         left_col = left_col.child(
-                            view()
-                                .w_full()
-                                .px(px(8.0))
-                                .py(px(6.0))
-                                .rounded(px(RADIUS_ROW))
-                                .bg(if selected {
-                                    p.control_fill
-                                } else {
-                                    p.control_fill.opacity(0.0)
-                                })
-                                .hover(move |s| s.bg(hover_bg))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(7.0))
-                                .cursor_pointer()
-                                .on_press(move || {
-                                    if let Some(previous)=choice.get_untracked().filter(|binding|binding.kind==kind && binding.instance_id==instance){
-                                        active_model_sig.set(previous.model.unwrap_or_default());
-                                    }else if !default_mid.is_empty() {
-                                        active_model_sig.set(default_mid.clone());
-                                    }
-                                    browsing_engine_id.set(eid.clone());
-                                })
-                                .test_id(&format!("runtime-engine-{}",eng.id))
-                                .label(eng.display_name.clone())
-                                .child(executor_brand_icon(
-                                    &eng.kind,
-                                    eng.acp_product_id.as_deref(),
-                                    14.0,
-                                    dark,
-                                ))
-                                .child(
-                                    text(eng.display_name.clone())
-                                        .text_size(px(FONT_SIZE_META))
-                                        .font_weight(if selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .truncate()
-                                        .flex_1()
-                                        .text_color(p.graphite_base),
-                                ),
+                            crate::ui::controls::PeerSelectableRow::new(
+                                theme,
+                                crate::ui::controls::RowSurface::Paper,
+                                eng.display_name.clone(),
+                            )
+                            .selected(selected)
+                            .radius(RADIUS_ROW)
+                            .on_press(move || {
+                                if let Some(previous) = choice.get_untracked().filter(|binding| {
+                                    binding.kind == kind && binding.instance_id == instance
+                                }) {
+                                    active_model_sig.set(previous.model.unwrap_or_default());
+                                } else if !default_mid.is_empty() {
+                                    active_model_sig.set(default_mid.clone());
+                                }
+                                browsing_engine_id.set(eid.clone());
+                            })
+                            .build()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .when(selected, |r| r.bg(p.control_fill))
+                            .hover(move |s| s.bg(hover_bg))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .test_id(&format!("runtime-engine-{}", eng.id))
+                            .child(executor_brand_icon(
+                                &eng.kind,
+                                eng.acp_product_id.as_deref(),
+                                14.0,
+                                dark,
+                            ))
+                            .child(
+                                text(eng.display_name.clone())
+                                    .text_size(px(FONT_SIZE_META))
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .truncate()
+                                    .flex_1()
+                                    .text_color(p.graphite_base),
+                            ),
                         );
                     }
 
@@ -447,7 +444,7 @@ pub fn unified_runtime_popover_overlay(
  let commit=on_commit.clone();
  let next=RuntimeBinding{kind:eng.kind.clone(),instance_id:eng.instance_id.clone(),acp_product_id:eng.acp_product_id.clone(),model:None,effort:None,fast_mode:None}.sanitized_for_rpc();
  let label=if strings.locale.is_zh(){"引擎自动选模"}else{"Automatic model selection"};
- right_col=right_col.child(view().w_full().p(px(8.)).rounded(px(RADIUS_ROW)).bg(p.control_fill).cursor_pointer().label(label).on_press(move||commit(next.clone())).child(text(label).text_size(px(FONT_SIZE_META)).text_color(p.graphite_base)));
+ right_col=right_col.child(crate::ui::controls::PeerSelectableRow::new(theme,crate::ui::controls::RowSurface::OptionStrip,label).radius(RADIUS_ROW).on_press(move||commit(next.clone())).build().p(px(8.)).child(text(label).text_size(px(FONT_SIZE_META)).text_color(p.graphite_base)));
  } else if eng.models.is_empty() {
                             right_col = right_col.child(
                                 text(match (eng.diagnostic.as_deref(),strings.locale.is_zh()){
@@ -503,61 +500,67 @@ pub fn unified_runtime_popover_overlay(
                                     !prov.is_empty() && !safe_label.contains(prov.as_str())
                                 });
                                 right_col = right_col.child(
-                                    view().when(subtitle_prov.is_none(),|r|r.h(px(27.)).flex_shrink_0())
-                                        .w_full()
-                                        .px(px(8.0))
-                                        .py(px(6.0))
-                                        .rounded(px(RADIUS_ROW))
-                                        .bg(move||if is_selected.get() {
+                                    crate::ui::controls::PeerSelectableRow::new(
+                                        theme,
+                                        crate::ui::controls::RowSurface::Paper,
+                                        safe_label.clone(),
+                                    )
+                                    .selected_when(move || is_selected.get())
+                                    .radius(RADIUS_ROW)
+                                    .on_press(move || commit_cb(next_binding.clone()))
+                                    .build()
+                                    .when(subtitle_prov.is_none(), |r| r.h(px(27.)).flex_shrink_0())
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .bg(move || {
+                                        if is_selected.get() {
                                             p.control_fill
                                         } else {
                                             p.paper_raised.opacity(0.0)
-                                        })
-                                        .hover(move |s| s.bg(hover_bg))
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(7.0))
-                                        .cursor_pointer()
-                                        .on_press(move || commit_cb(next_binding.clone()))
-                                        .label(safe_label.clone())
-                                        .when(is_peer, |r| {
-                                            r.child(llm_provider_brand_icon(
-                                                None,
-                                                model.provider_label.as_deref(),
-                                                None,
-                                                None,
-                                                model.model_slug.as_deref(),
-                                                14.0,
-                                                dark,
-                                            ))
-                                        })
-                                        .child(
-                                            view()
-                                                .flex_col()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .child(
-                                                    text(safe_label)
-                                                        .text_size(px(FONT_SIZE_META))
-                                                        .font_weight(FontWeight::MEDIUM)
+                                        }
+                                    })
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(7.0))
+                                    .when(is_peer, |r| {
+                                        r.child(llm_provider_brand_icon(
+                                            None,
+                                            model.provider_label.as_deref(),
+                                            None,
+                                            None,
+                                            model.model_slug.as_deref(),
+                                            14.0,
+                                            dark,
+                                        ))
+                                    })
+                                    .child(
+                                        view()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                text(safe_label)
+                                                    .text_size(px(FONT_SIZE_META))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .truncate()
+                                                    .text_color(p.graphite_base),
+                                            )
+                                            .when_some(subtitle_prov, |c, prov| {
+                                                c.child(
+                                                    text(prov)
+                                                        .text_size(px(FONT_SIZE_MICRO))
                                                         .truncate()
-                                                        .text_color(p.graphite_base),
+                                                        .text_color(p.graphite_mute),
                                                 )
-                                                .when_some(subtitle_prov, |c, prov| {
-                                                    c.child(
-                                                        text(prov)
-                                                            .text_size(px(FONT_SIZE_MICRO))
-                                                            .truncate()
-                                                            .text_color(p.graphite_mute),
-                                                    )
-                                                }),
-                                        )
-                                        .child(when(move||is_selected.get(),move||peer_icon(
-                                                PeerIconName::Check,
-                                                13.0,
-                                                p.graphite_base,
-                                            ))),
+                                            }),
+                                    )
+                                    .child(when(move || is_selected.get(), move || peer_icon(
+                                        PeerIconName::Check,
+                                        13.0,
+                                        p.graphite_base,
+                                    ))),
                                 );
                             }
                         }
@@ -640,12 +643,27 @@ pub fn unified_runtime_popover_overlay(
                         }.sanitized_for_rpc();
                         let commit=on_commit.clone();
                         let label=if strings.locale.is_zh(){"快速"}else{"Fast"};
-                        let (bg,fg)=if enabled {(p.keycap_bg,p.keycap_fg)}else{(p.control_fill,p.graphite_soft)};
-                        footer=footer.child(view().flex_1()).child(view().test_id("fast-mode").flex_row().flex_shrink_0().items_center().gap(px(4.)).rounded(px(RADIUS_PILL)).px(px(10.)).h(px(28.)).bg(bg).cursor_pointer()
-                            .hover(move|s|s.bg(if enabled {bg.opacity(0.9)}else{p.control_hover})).active(|s|s.opacity(0.8))
-                            .label(label).project_checked(enabled).on_press(move||commit(next.clone()))
-                            .child(peer_icon(PeerIconName::Bolt,14.,fg))
-                            .child(text(label).text_color(fg).font_weight(FontWeight::MEDIUM).text_size(px(FONT_SIZE_META))));
+                        let (_bg, _fg) = if enabled {
+                            (p.keycap_bg, p.keycap_fg)
+                        } else {
+                            (p.control_fill, p.graphite_soft)
+                        };
+                        footer = footer.child(view().flex_1()).child(
+                            if enabled {
+                                crate::ui::controls::PeerButton::primary(theme, label)
+                            } else {
+                                crate::ui::controls::PeerButton::secondary(theme, label)
+                            }
+                            .height(28.0)
+                            .padding_x(10.0)
+                            .radius(RADIUS_PILL)
+                            .icon_leading(PeerIconName::Bolt, 14.0)
+                            .selected_when(move || enabled)
+                            .on_press(move || commit(next.clone()))
+                            .build()
+                            .test_id("fast-mode")
+                            .project_checked(enabled),
+                        );
                     }
                     if supports_fast || !effort_segments.is_empty(){footer}else{view()}
                     });

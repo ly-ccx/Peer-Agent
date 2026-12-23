@@ -9,7 +9,7 @@ mod titles;
 use titles::{preview, verb};
 
 #[derive(Clone, PartialEq)]
-pub(super) struct PanelData {
+pub(crate) struct PanelData {
     pub tone: StatusTone,
     pub timing: TraceTiming,
     pub steps: Vec<QuietStepItem>,
@@ -177,64 +177,65 @@ fn entry(
     let highlight = selected.get() == Some(index);
     let id = key.clone();
     let expanded = computed(move || open.with(|v| v.contains(&id)));
-    let mut row = view()
-        .flex_row()
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .min_h(px(32.))
-        .py(px(4.))
-        .px(px(8.))
-        .gap(px(6.))
-        .rounded(px(8.))
-        .when(highlight, |r| {
-            r.bg(p.control_fill)
-                .border_1()
-                .border_color(p.graphite_mute)
-        })
-        .when(s.status == QuietStepStatus::Failed, |r| {
-            r.bg(p.state_danger_soft)
-        })
-        .hover(move |r| r.bg(p.control_fill))
-        .cursor_pointer()
-        .role(AccessibilityRole::Button)
-        .test_id(&format!("process-step-{index}"))
-        .label(format!("{v} {}", index + 1))
-        .on_press(move || {
-            selected.set(None);
-            toggle(open, &key)
-        })
-        .when(highlight && jump.get_untracked() == Some(index), |row| {
-            let target = element_ref();
-            jump.set(None);
-            let job = set_timeout(std::time::Duration::from_millis(32), move || {
-                target.focus();
-                target.reveal(
-                    nsh_core::RevealOptions::default()
-                        .vertical(nsh_core::ScrollAlignment::Center)
-                        .animated(false),
-                );
-            });
-            cleanup(move || job.cancel());
-            row.element_ref(&target).focusable(true)
-        })
-        .child(status_dot(tone_for_step(s.status), 6., None, p))
-        .child(peer_icon(icon(s, &v), 13., p.graphite_soft))
-        .child(
-            text(v.clone())
-                .max_w(px(155.))
-                .truncate()
-                .text_size(px(11.))
-                .text_color(p.graphite_base),
-        )
-        .child(
-            text(label.clone())
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(11.))
-                .text_color(p.graphite_soft),
-        );
+    let mut row = crate::ui::controls::PeerSelectableRow::new(
+        theme,
+        crate::ui::controls::RowSurface::Paper,
+        format!("{v} {}", index + 1),
+    )
+    .selected(highlight)
+    .radius(8.0)
+    .on_press(move || {
+        selected.set(None);
+        toggle(open, &key)
+    })
+    .build()
+    .flex_row()
+    .min_w_0()
+    .items_center()
+    .min_h(px(32.))
+    .py(px(4.))
+    .px(px(8.))
+    .gap(px(6.))
+    .when(highlight, |r| {
+        r.bg(p.control_fill)
+            .border_1()
+            .border_color(p.graphite_mute)
+    })
+    .when(s.status == QuietStepStatus::Failed, |r| {
+        r.bg(p.state_danger_soft)
+    })
+    .test_id(&format!("process-step-{index}"))
+    .when(highlight && jump.get_untracked() == Some(index), |row| {
+        let target = element_ref();
+        jump.set(None);
+        let job = set_timeout(std::time::Duration::from_millis(32), move || {
+            target.focus();
+            target.reveal(
+                nsh_core::RevealOptions::default()
+                    .vertical(nsh_core::ScrollAlignment::Center)
+                    .animated(false),
+            );
+        });
+        cleanup(move || job.cancel());
+        row.element_ref(&target).focusable(true)
+    })
+    .child(status_dot(tone_for_step(s.status), 6., None, p))
+    .child(peer_icon(icon(s, &v), 13., p.graphite_soft))
+    .child(
+        text(v.clone())
+            .max_w(px(155.))
+            .truncate()
+            .text_size(px(11.))
+            .text_color(p.graphite_base),
+    )
+    .child(
+        text(label.clone())
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(px(11.))
+            .text_color(p.graphite_soft),
+    );
     if !duration.is_empty() {
         row = row.child(
             view().flex_shrink_0().child(
@@ -331,16 +332,13 @@ fn chip(
     selected: impl Fn() -> bool + 'static,
     press: impl Fn() + 'static,
 ) -> View {
-    view()
+    crate::ui::controls::peer_pressable(theme, title.clone(), press)
         .flex_row()
         .items_center()
         .rounded(px(12.))
         .px(px(8.))
         .py(px(4.))
-        .cursor_pointer()
         .focusable(true)
-        .role(AccessibilityRole::Button)
-        .label(title.clone())
         .bg(move || {
             if selected() {
                 theme.get().palette().control_fill
@@ -348,8 +346,6 @@ fn chip(
                 theme.get().palette().control_fill.opacity(0.)
             }
         })
-        .hover(move |s| s.bg(theme.get().palette().control_hover))
-        .on_press(press)
         .child(
             text(title)
                 .text_size(px(11.))
@@ -375,6 +371,30 @@ fn sheet(theme: Signal<FrostTheme>) -> View {
         .gap(px(8.))
         .rounded(px(16.))
 }
+pub(crate) static TRACE_ROW_MOUNT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Clone, PartialEq, Eq)]
+enum TraceDisplayRow {
+    Group {
+        key: String,
+        start: usize,
+        count: usize,
+    },
+    Step {
+        key: String,
+        index: usize,
+    },
+}
+
+impl TraceDisplayRow {
+    fn key(&self) -> &str {
+        match self {
+            Self::Group { key, .. } | Self::Step { key, .. } => key,
+        }
+    }
+}
+
 pub(super) fn show_steps(steps: &[QuietStepItem]) -> bool {
     !steps.is_empty()
 }
@@ -400,6 +420,7 @@ pub(super) fn body(
     let groups = signal(BTreeSet::new());
     let selected = signal(None::<usize>);
     let jump = signal(None::<usize>);
+    let trace_list_ref = element_ref();
     let select = move |i: usize| {
         if let Some(key) = data.with_untracked(|d| d.as_ref()?.steps.get(i).map(|s| row_key(s, i)))
         {
@@ -411,6 +432,9 @@ pub(super) fn body(
                 v.insert(key);
             });
             selected.set(Some(i));
+            if let Ok(idx_u32) = u32::try_from(i) {
+                trace_list_ref.scroll_to_index(idx_u32, percentage(0.35), px(0.), false);
+            }
         }
     };
     let now = || chrono::Utc::now().timestamp_millis().max(0) as u64;
@@ -532,6 +556,115 @@ pub(super) fn body(
                 .child(waterfall::waterfall(theme, zh, data, time, select))
                 .child(chips)
         }));
+    let display_rows = computed(move || {
+        let mut out: Vec<TraceDisplayRow> = Vec::new();
+        let Some(d) = data.get() else { return out };
+        let term = query.get().trim().to_lowercase();
+        let f = filter.get();
+        let fold = !all.get() && term.is_empty() && f == 0;
+        let mut i = 0;
+        while i < d.steps.len() {
+            let s = &d.steps[i];
+            if fold && readonly(s) {
+                let n = d.steps[i..].iter().take_while(|s| readonly(s)).count();
+                if n >= 2 {
+                    let k = format!("group-{i}");
+                    let shown = groups.with(|v: &BTreeSet<String>| v.contains(&k));
+                    out.push(TraceDisplayRow::Group {
+                        key: k,
+                        start: i,
+                        count: n,
+                    });
+                    if shown {
+                        for j in i..i + n {
+                            out.push(TraceDisplayRow::Step {
+                                key: format!("step-{}", row_key(&d.steps[j], j)),
+                                index: j,
+                            });
+                        }
+                    }
+                    i += n;
+                    continue;
+                }
+            }
+            if matches_filter(s, f)
+                && (term.is_empty()
+                    || format!(
+                        "{} {} {} {} {}",
+                        verb(s),
+                        s.tool_name,
+                        s.args_summary,
+                        s.result_summary,
+                        s.trace
+                    )
+                    .to_lowercase()
+                    .contains(&term))
+            {
+                out.push(TraceDisplayRow::Step {
+                    key: format!("step-{}", row_key(s, i)),
+                    index: i,
+                });
+            }
+            i += 1;
+        }
+        out
+    });
+    let virtual_rows = nsh_core::element::list(
+        move || display_rows.with(Vec::len),
+        move |at: Position| {
+            TRACE_ROW_MOUNT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(test)]
+            if let Some(probe) = use_context::<crate::ui::runtime_fields::MountProbe>() {
+                probe
+                    .trace_row_mounts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let row_item =
+                computed(move || display_rows.with(|rows| rows.get(at.index()).cloned()));
+            view().w_full().min_w_0().pb(px(2.)).child(dynamic(move || {
+                let Some(row) = row_item.get() else {
+                    return view();
+                };
+                match row {
+                    TraceDisplayRow::Group { key, count, .. } => {
+                        let k_toggle = key.clone();
+                        let label = if zh {
+                            format!("已查看 {count} 处文件或代码定义，未作修改")
+                        } else {
+                            format!("Viewed {count} files or definitions without changes")
+                        };
+                        chip(
+                            theme,
+                            label,
+                            move || groups.with(|v: &BTreeSet<String>| v.contains(&key)),
+                            move || toggle(groups, &k_toggle),
+                        )
+                    }
+                    TraceDisplayRow::Step { index, .. } => {
+                        let step_opt = data.with(|d| d.as_ref()?.steps.get(index).cloned());
+                        let Some(step) = step_opt else {
+                            return view();
+                        };
+                        entry(theme, strings, &step, index, open, selected, jump)
+                    }
+                }
+            }))
+        },
+    )
+    .test_id("trace-virtual-list")
+    .element_ref(&trace_list_ref)
+    .key_at(move |idx| {
+        display_rows.with(|rows| {
+            rows.get(idx)
+                .map(|r| (false, r.key().to_owned()))
+                .unwrap_or_else(|| (false, format!("trace-{idx}")))
+        })
+    })
+    .estimated_item_size(px(36.))
+    .flex_1()
+    .min_h_0()
+    .w_full();
+
     let tools = computed(move || data.with(|d| d.as_ref().is_some_and(|d| d.steps.len() >= 4)));
     let rows = sheet(theme)
         .style_with(move |s| {
@@ -541,6 +674,8 @@ pub(super) fn body(
                 s.hidden()
             }
         })
+        .flex_1()
+        .min_h_0()
         .p(px(10.))
         .child(when(
             move || tools.get(),
@@ -548,6 +683,7 @@ pub(super) fn body(
                 let title = tr("搜索命令、文件、报错码…", "Search commands, files, errors…");
                 view()
                     .flex_col()
+                    .flex_shrink_0()
                     .gap(px(6.))
                     .child(recessed_input(
                         theme,
@@ -581,78 +717,16 @@ pub(super) fn body(
                     )
             },
         ))
-        .child(dynamic(move || {
-            let mut list = view().flex_col().gap(px(2.)).w_full().min_w_0();
-            let Some(d) = data.get() else { return list };
-            let term = query.get().trim().to_lowercase();
-            let f = filter.get();
-            let fold = !all.get() && term.is_empty() && f == 0;
-            let mut i = 0;
-            while i < d.steps.len() {
-                let s = &d.steps[i];
-                if fold && readonly(s) {
-                    let n = d.steps[i..].iter().take_while(|s| readonly(s)).count();
-                    if n >= 2 {
-                        let k = format!("group-{i}");
-                        let shown = groups.with(|v: &BTreeSet<String>| v.contains(&k));
-                        let label = if zh {
-                            format!("已查看 {n} 处文件或代码定义，未作修改")
-                        } else {
-                            format!("Viewed {n} files or definitions without changes")
-                        };
-                        list = list.child(chip(
-                            theme,
-                            label,
-                            move || shown,
-                            move || toggle(groups, &k),
-                        ));
-                        if shown {
-                            for j in i..i + n {
-                                list = list.child(entry(
-                                    theme,
-                                    strings,
-                                    &d.steps[j],
-                                    j,
-                                    open,
-                                    selected,
-                                    jump,
-                                ))
-                            }
-                        }
-                        i += n;
-                        continue;
-                    }
-                }
-                if matches_filter(s, f)
-                    && (term.is_empty()
-                        || format!(
-                            "{} {} {} {} {}",
-                            verb(s),
-                            s.tool_name,
-                            s.args_summary,
-                            s.result_summary,
-                            s.trace
-                        )
-                        .to_lowercase()
-                        .contains(&term))
-                {
-                    list = list.child(entry(theme, strings, s, i, open, selected, jump));
-                }
-                i += 1;
-            }
-            list
-        }));
-    view().flex_1().min_h_0().child(
-        nsh_core::element::scroll().flex_1().child(
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(10.))
-                .pb(px(4.))
-                .child(header)
-                .child(rows),
-        ),
-    )
+        .child(virtual_rows);
+    view()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex_col()
+        .gap(px(10.))
+        .pb(px(4.))
+        .child(header.flex_shrink_0())
+        .child(rows)
 }
 
 #[test]
@@ -971,19 +1045,30 @@ mod waterfall {
             };
             if !model {
                 let step = &d.steps[i];
-                segment = segment
-                    .cursor_pointer()
-                    .role(AccessibilityRole::Button)
-                    .focusable(true)
-                    .test_id(&format!("trace-bar-{i}"))
-                    .label(format!(
+                segment = crate::ui::controls::peer_pressable(
+                    theme,
+                    format!(
                         "{} · {} · {}",
                         verb(step),
                         preview(step),
                         axis_label(bar.end - bar.start)
-                    ))
-                    .hover(move |s| s.bg(color.opacity(0.72)))
-                    .on_press(move || select(i));
+                    ),
+                    move || select(i),
+                )
+                .absolute()
+                .top(px(0.))
+                .h(px(8.))
+                .w(relative(width))
+                .min_w(px(3.))
+                .rounded(px(2.))
+                .bg(color)
+                .when(left > 0.96, |s| {
+                    s.right(relative((1. - left - width).max(0.)))
+                })
+                .when(left <= 0.96, |s| s.left(relative(left)))
+                .focusable(true)
+                .test_id(&format!("trace-bar-{i}"))
+                .hover(move |s| s.bg(color.opacity(0.72)));
             }
             track = track.child(segment);
         }

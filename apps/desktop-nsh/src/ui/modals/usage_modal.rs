@@ -148,32 +148,35 @@ pub fn usage_quota_modal_overlay(
                     crate::ui::icons::peer_icon(PeerIconName::UsageChart, 16., p.graphite_base)
                 };
                 menu = menu.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.))
-                        .p(px(9.))
-                        .rounded(px(9.))
-                        .cursor_pointer()
-                        .when(picked, |r| r.bg(p.paper_raised))
-                        .hover(move |r| if picked { r } else { r.bg(p.control_hover) })
-                        .label(format!("{} · {}", label, if zh { "查看" } else { "View" }))
-                        .on_press(move || {
-                            selected.set(id.clone());
-                        })
-                        .child(icon)
-                        .child(
-                            text(label)
-                                .truncate()
-                                .flex_1()
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(p.graphite_base),
-                        )
-                        .child(
-                            text(pct)
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(p.graphite_soft),
-                        ),
+                    crate::ui::controls::PeerSelectableRow::new(
+                        theme,
+                        crate::ui::controls::RowSurface::Paper,
+                        format!("{} · {}", label, if zh { "查看" } else { "View" }),
+                    )
+                    .selected(picked)
+                    .radius(9.0)
+                    .on_press(move || {
+                        selected.set(id.clone());
+                    })
+                    .build()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.))
+                    .p(px(9.))
+                    .when(picked, |r| r.bg(p.paper_raised))
+                    .child(icon)
+                    .child(
+                        text(label)
+                            .truncate()
+                            .flex_1()
+                            .text_size(px(FONT_SIZE_META))
+                            .text_color(p.graphite_base),
+                    )
+                    .child(
+                        text(pct)
+                            .text_size(px(FONT_SIZE_META))
+                            .text_color(p.graphite_soft),
+                    ),
                 );
             }
             menu
@@ -391,18 +394,15 @@ pub fn usage_quota_modal_overlay(
             view()
                 .absolute()
                 .inset_0()
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .bg(p.modal_scrim)
-                        .bind_opacity(&presence.scrim)
-                        .pointer_events(nsh_core::PointerEvents::None),
-                )
                 .items_center()
                 .justify_center()
-                .on_press(move || close_bg())
-                .child(presence.bind(view().on_press(|| {}).child(modal_card))),
+                .child(
+                    crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_bg())
+                        .scrim_opacity(presence.scrim)
+                        .interactive_when(move || presence.interactive.get())
+                        .build(),
+                )
+                .child(presence.bind(crate::ui::controls::peer_overlay_content(modal_card))),
         )
         .into_element()
 }

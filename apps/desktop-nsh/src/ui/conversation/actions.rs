@@ -147,25 +147,14 @@ fn feedback(
             }
         })));
     };
-    view()
+    let _ = (theme, state, icon, label, success, zh, opacity);
+    crate::ui::controls::peer_pressable(theme, label, press)
         .w(px(24.))
         .h(px(24.))
         .hit_slop(crate::ui::controls::min_hit_slop(24.))
         .rounded(px(RADIUS_CHIP))
         .items_center()
         .justify_center()
-        .cursor_pointer()
-        .origin_center()
-        .transition_colors()
-        .duration(move || {
-            if crate::ui::motion::reduced() {
-                0_f32
-            } else {
-                100_f32
-            }
-        })
-        .ease_out()
-        .hover(move |s| s.bg(theme.get().palette().control_hover))
         .active(move |s| {
             let s = s.bg(theme.get().palette().control_active);
             if crate::ui::motion::reduced() {
@@ -174,13 +163,6 @@ fn feedback(
                 s.scale(0.96)
             }
         })
-        .focus_visible(move |s| {
-            s.outline(px(2.))
-                .outline_color(theme.get().palette().focus_ring)
-        })
-        .disabled(false)
-        .disabled_style(|s| s.opacity(0.45))
-        .role(AccessibilityRole::Button)
         .label(move || {
             match state.get() {
                 None => label,
@@ -196,7 +178,6 @@ fn feedback(
             .to_owned()
         })
         .bind_opacity(&opacity)
-        .on_press(press)
         .child(dynamic(move || {
             let p = theme.get().palette();
             match state.get() {
@@ -296,11 +277,9 @@ pub(super) fn details(
                 .h_full()
                 .on_cancel(close)
                 .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .test_id("details-dismiss")
-                        .on_press(close),
+                    crate::ui::controls::PeerOverlayBackdrop::transparent(close)
+                        .build()
+                        .test_id("details-dismiss"),
                 )
                 .child(
                     view()

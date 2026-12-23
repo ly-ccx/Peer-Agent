@@ -10,7 +10,7 @@ use crate::{
         },
         controls::{frost_switch_on_change, raised_section_card, recessed_input, secondary_button},
         i18n::UiStrings,
-        icons::{PeerIconName, executor_brand_icon, peer_icon},
+        icons::{PeerIconName, executor_brand_icon},
         runtime_fields::RuntimeFields,
         shell_wave4::SettingsDispatch,
         theme::{FONT_STACK_MONO, FrostTheme},
@@ -317,18 +317,10 @@ pub(super) fn card(
                                 .text_color(p.graphite_base),
                         )
                         .child(
-                            view()
-                                .h(px(28.))
-                                .flex_shrink_0()
-                                .px(px(10.))
-                                .rounded(px(8.))
-                                .bg(p.control_fill)
-                                .flex_row()
-                                .gap(px(4.))
-                                .items_center()
-                                .cursor_pointer()
-                                .label("添加")
-                                .hover(move |s| s.bg(p.control_hover))
+                            crate::ui::controls::PeerButton::secondary(theme, "添加")
+                                .height(28.0)
+                                .padding_x(10.0)
+                                .icon_leading(PeerIconName::Plus, 11.0)
                                 .on_press(move || {
                                     if !draft.open.get_untracked()
                                         && live.get_untracked().data["revision"].is_u64()
@@ -340,17 +332,11 @@ pub(super) fn card(
                                         )
                                     }
                                 })
-                                .child(peer_icon(PeerIconName::Plus, 11., p.graphite_soft))
-                                .child(
-                                    text("添加")
-                                        .whitespace_nowrap()
-                                        .text_size(px(12.))
-                                        .text_color(p.graphite_base),
-                                ),
+                                .build(),
                         ),
                 )
                 .child(
-                    text("本 Bot 专属，派发子 Agent 时按任务特征自动选派，不影响其他 Bot")
+                    text("仅对当前助手生效，派发子助手时按任务特征自动选派，不影响其他助手")
                         .text_size(px(11.))
                         .text_color(p.graphite_soft),
                 ),

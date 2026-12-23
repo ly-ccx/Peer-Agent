@@ -68,22 +68,9 @@ pub fn open_target_split_button(
 
     let path_primary = target_path.clone();
     let cb_primary = on_action.clone();
-    let primary_half = view()
-        .h(px(28.0))
-        .px(px(9.0))
-        .rounded_l(px(RADIUS_CONTROL))
-        .bg(p.control_fill)
-        .hover(move |s| s.bg(hover_bg))
-        .focus_visible(move |s| {
-            s.outline(px(2.0))
-                .outline_offset(px(1.0))
-                .outline_color(ring)
-        })
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .cursor_pointer()
-        .on_press(move || {
+    let _ = (hover_bg, ring);
+    let primary_half =
+        crate::ui::controls::peer_pressable(theme, strings.wb_open_in_editor, move || {
             let eid = preferred_id.get_untracked().unwrap_or_default();
             if let Some(ref cb) = cb_primary {
                 cb(OpenTargetSelection::OpenInEditor {
@@ -94,7 +81,13 @@ pub fn open_target_split_button(
                 let _ = launch_in_editor((!eid.is_empty()).then_some(eid.as_str()), &path_primary);
             }
         })
-        .label(strings.wb_open_in_editor)
+        .h(px(28.0))
+        .px(px(9.0))
+        .rounded_l(px(RADIUS_CONTROL))
+        .bg(p.control_fill)
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
         .child(peer_icon(PeerIconName::ExternalLink, 12.5, p.graphite_soft))
         .child(dynamic(move || {
             let pal = theme.get().palette();
@@ -105,17 +98,8 @@ pub fn open_target_split_button(
                 .text_color(pal.graphite_base)
         }));
 
-    let chevron_half = view()
-        .w(px(24.0))
-        .h(px(28.0))
-        .rounded_r(px(RADIUS_CONTROL))
-        .bg(p.control_fill)
-        .hover(move |s| s.bg(hover_bg))
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .element_ref(&button)
-        .on_press(move || {
+    let chevron_half =
+        crate::ui::controls::peer_pressable(theme, strings.wb_open_in_editor, move || {
             let mut entries = Vec::new();
             let pref = preferred_id.get_untracked();
             for ed in &editors_list {
@@ -188,6 +172,13 @@ pub fn open_target_split_button(
                 || {},
             );
         })
+        .w(px(24.0))
+        .h(px(28.0))
+        .rounded_r(px(RADIUS_CONTROL))
+        .bg(p.control_fill)
+        .items_center()
+        .justify_center()
+        .element_ref(&button)
         .label(strings.matter_more_actions)
         .child(peer_icon(PeerIconName::ChevronDown, 12., p.graphite_soft));
 

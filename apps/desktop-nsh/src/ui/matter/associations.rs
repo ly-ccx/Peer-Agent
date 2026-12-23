@@ -17,48 +17,38 @@ pub(super) fn menu_button(
     items: Vec<Item>,
 ) -> View {
     let button = element_ref();
-    view()
-        .element_ref(&button)
-        .flex_row()
-        .items_center()
-        .gap(px(4.))
-        .cursor_pointer()
-        .label(label)
-        .on_press(move || {
-            let entries = items
-                .iter()
-                .map(|i| {
-                    Some(Item {
-                        label: i.label.clone(),
-                        disabled: i.disabled,
-                        checked: i.checked,
-                        action: i.action.clone(),
-                    })
+    let theme = use_context::<Signal<FrostTheme>>().unwrap_or_else(|| signal(FrostTheme::Paper));
+    crate::ui::controls::peer_pressable(theme, label, move || {
+        let entries = items
+            .iter()
+            .map(|i| {
+                Some(Item {
+                    label: i.label.clone(),
+                    disabled: i.disabled,
+                    checked: i.checked,
+                    action: i.action.clone(),
                 })
-                .collect();
-            native_menu::show(air, label.into(), Anchor::Button(button), entries, || {});
-        })
+            })
+            .collect();
+        native_menu::show(air, label.into(), Anchor::Button(button), entries, || {});
+    })
+    .element_ref(&button)
+    .rounded(px(7.))
+    .flex_row()
+    .items_center()
+    .gap(px(4.))
 }
 pub(super) fn action(
     theme: Signal<FrostTheme>,
     name: impl Into<String>,
     cb: impl Fn() + 'static,
 ) -> View {
-    let name = name.into();
-    let p = theme.get().palette();
-    view()
-        .px(px(7.))
-        .h(px(26.))
-        .items_center()
-        .justify_center()
-        .rounded(px(7.))
-        .bg(p.control_fill)
-        .focus_visible(move |s| s.outline(px(1.)).outline_color(p.focus_ring))
-        .hover(move |s| s.bg(p.control_hover))
-        .cursor_pointer()
-        .label(name.clone())
+    crate::ui::controls::PeerButton::secondary(theme, name)
+        .height(26.0)
+        .padding_x(7.0)
+        .radius(7.0)
         .on_press(cb)
-        .child(text(name).text_size(px(11.5)).text_color(p.graphite_base))
+        .build()
 }
 pub(super) fn summary_label(d: &Detail) -> String {
     if d.done_means.is_empty() {
@@ -280,17 +270,17 @@ pub(super) fn strip(
         let stop = c.focus.on_stop_run.clone();
         let sid = r.session_id.clone();
         let mut node = chip(Some(&r.run_id)).flex_1().child(
-            view()
-                .flex_1()
-                .min_w_0()
-                .flex_row()
-                .items_center()
-                .gap(px(5.))
-                .cursor_pointer()
-                .label("查看执行现场")
-                .on_press(move || select(route.clone()))
-                .child(crate::ui::controls::spinner(13., p.state_info))
-                .child(name(r.role_label.clone())),
+            crate::ui::controls::peer_pressable(theme, "查看执行现场", move || {
+                select(route.clone())
+            })
+            .flex_1()
+            .min_w_0()
+            .rounded(px(6.))
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .child(crate::ui::controls::spinner(13., p.state_info))
+            .child(name(r.role_label.clone())),
         );
         if !sid.is_empty() && r.state != "stopping" {
             node = node.child(
@@ -327,24 +317,37 @@ pub(super) fn strip(
             (Icon::Clock, p.graphite_mute)
         };
         strip = strip.child(
-            chip(Some(&r.run_id))
-                .flex_1()
-                .cursor_pointer()
-                .on_press(move || select(key.clone()))
-                .child(peer_icon(icon, 13., color))
-                .child(name(r.role_label.clone())),
+            crate::ui::controls::peer_pressable(theme, r.role_label.clone(), move || {
+                select(key.clone())
+            })
+            .flex_1()
+            .min_w_0()
+            .h(px(24.))
+            .px(px(7.))
+            .rounded(px(8.))
+            .bg(p.control_fill)
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .child(peer_icon(icon, 13., color))
+            .child(name(r.role_label.clone())),
         );
     }
     if let Some(i) = primary {
         let (icon, item, hint) = &links[i];
         let open = item.action.clone();
         strip = strip.child(
-            chip(None)
+            crate::ui::controls::peer_pressable(theme, hint.clone(), move || open())
                 .flex_1()
-                .cursor_pointer()
-                .label(hint.clone())
+                .min_w_0()
+                .h(px(24.))
+                .px(px(7.))
+                .rounded(px(8.))
+                .bg(p.control_fill)
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
                 .tooltip(tooltip(theme, hint.clone()))
-                .on_press(move || open())
                 .child(peer_icon(*icon, 13., p.graphite_soft))
                 .child(name(item.label.clone())),
         );
@@ -441,35 +444,38 @@ pub(super) fn spec(
             col = col.child(heading("任务书原文（spec.md）"));
         } else {
             col = col.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.))
-                    .label("任务书原文")
-                    .cursor_pointer()
-                    .on_press(move || raw.update(|v| *v = !*v))
-                    .child(dynamic(move || {
-                        peer_icon(
-                            if raw.get() {
-                                Icon::ChevronDown
-                            } else {
-                                Icon::ChevronRight
-                            },
-                            12.,
-                            p.graphite_soft,
-                        )
-                    }))
-                    .child(
-                        text(move || {
-                            if raw.get() {
-                                "收起任务书原文（spec.md）"
-                            } else {
-                                "展开任务书原文（spec.md）"
-                            }
-                        })
-                        .text_color(p.graphite_soft)
-                        .text_size(px(11.5)),
-                    ),
+                crate::ui::controls::peer_pressable(theme, "任务书原文", move || {
+                    raw.update(|v| *v = !*v)
+                })
+                .self_start()
+                .px(px(4.))
+                .py(px(2.))
+                .rounded(px(6.))
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .child(dynamic(move || {
+                    peer_icon(
+                        if raw.get() {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        },
+                        12.,
+                        p.graphite_soft,
+                    )
+                }))
+                .child(
+                    text(move || {
+                        if raw.get() {
+                            "收起任务书原文（spec.md）"
+                        } else {
+                            "展开任务书原文（spec.md）"
+                        }
+                    })
+                    .text_color(p.graphite_soft)
+                    .text_size(px(11.5)),
+                ),
             );
         }
         col = col.child(dynamic(move || {
@@ -482,9 +488,32 @@ pub(super) fn spec(
             col = col.child(heading("关联产物与工作树"));
         }
         for (icon, item, hint) in links {
-            let row = view()
-                .label(hint.clone())
+            col = col.child(if item.disabled {
+                view()
+                    .label(hint.clone())
+                    .tooltip(tooltip(theme, hint))
+                    .flex_row()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(peer_icon(icon, 14., p.graphite_soft))
+                    .child(
+                        text(item.label)
+                            .truncate()
+                            .text_color(p.graphite_base)
+                            .text_size(px(12.)),
+                    )
+            } else {
+                crate::ui::controls::PeerSelectableRow::new(
+                    theme,
+                    crate::ui::controls::RowSurface::Paper,
+                    hint.clone(),
+                )
+                .radius(7.0)
+                .on_press(move || (item.action)())
+                .build()
                 .tooltip(tooltip(theme, hint))
+                .px(px(6.))
+                .py(px(4.))
                 .flex_row()
                 .gap(px(6.))
                 .items_center()
@@ -494,11 +523,7 @@ pub(super) fn spec(
                         .truncate()
                         .text_color(p.graphite_base)
                         .text_size(px(12.)),
-                );
-            col = col.child(if item.disabled {
-                row
-            } else {
-                row.cursor_pointer().on_press(move || (item.action)())
+                )
             });
         }
     }

@@ -334,71 +334,65 @@ pub fn native_resource_window_surface(
         let hover_bg = p.chrome_hover;
 
         tab_strip = tab_strip.child(
-            view()
-                .h(px(30.0))
-                .pl(px(10.0))
-                .pr(px(6.0))
-                .rounded(px(RADIUS_CHIP))
-                .bg(if is_active {
+            crate::ui::controls::peer_pressable(theme, tab.title.clone(), move || {
+                active_wb_tab.set(kind_a);
+                act_cb(tid_a.clone());
+            })
+            .h(px(30.0))
+            .pl(px(10.0))
+            .pr(px(6.0))
+            .rounded(px(RADIUS_CHIP))
+            .bg(if is_active {
+                p.segment_active_bg
+            } else {
+                p.chrome_canvas.opacity(0.0)
+            })
+            .when(is_active, |v| {
+                v.style_with(move |s| s.shadow(segment_active_shadow(t)))
+            })
+            .hover(move |s| {
+                s.bg(if is_active {
                     p.segment_active_bg
                 } else {
-                    p.chrome_canvas.opacity(0.0)
+                    hover_bg
                 })
-                .when(is_active, |v| {
-                    v.style_with(move |s| s.shadow(segment_active_shadow(t)))
-                })
-                .hover(move |s| {
-                    s.bg(if is_active {
-                        p.segment_active_bg
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(peer_icon(
+                tab.kind.icon(),
+                12.5,
+                if is_active {
+                    p.graphite_base
+                } else {
+                    p.graphite_soft
+                },
+            ))
+            .child(
+                text(tab.title.clone())
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .font_weight(if is_active {
+                        FontWeight::SEMIBOLD
                     } else {
-                        hover_bg
+                        FontWeight::MEDIUM
                     })
-                })
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .on_press(move || {
-                    active_wb_tab.set(kind_a);
-                    act_cb(tid_a.clone());
-                })
-                .label(tab.title.clone())
-                .child(peer_icon(
-                    tab.kind.icon(),
-                    12.5,
-                    if is_active {
+                    .whitespace_nowrap()
+                    .text_color(if is_active {
                         p.graphite_base
                     } else {
                         p.graphite_soft
-                    },
-                ))
-                .child(
-                    text(tab.title.clone())
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .font_weight(if is_active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .whitespace_nowrap()
-                        .text_color(if is_active {
-                            p.graphite_base
-                        } else {
-                            p.graphite_soft
-                        }),
-                )
-                .child(
-                    view()
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .rounded(px(RADIUS_CHIP))
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_press(move || cls_cb(tid_c.clone()))
-                        .label(format!("关闭 {}", tab.title))
-                        .child(peer_icon(PeerIconName::Close, 11.0, p.graphite_mute)),
-                ),
+                    }),
+            )
+            .child(icon_button(
+                theme,
+                PeerIconName::Close,
+                11.0,
+                18.0,
+                format!("关闭 {}", tab.title),
+                || false,
+                move || cls_cb(tid_c.clone()),
+            )),
         );
     }
 

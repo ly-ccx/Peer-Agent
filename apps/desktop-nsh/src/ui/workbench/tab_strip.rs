@@ -80,57 +80,54 @@ pub fn workbench_tab_strip(
     for &tab in WorkbenchTabId::ALL {
         let label_text = tab.label(strings);
         let icon = tab.icon();
-        let tab_btn = view()
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(RADIUS_CHIP))
-            .cursor_pointer()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .bg(move || {
-                let p = theme.get().palette();
-                if active_tab.get() == tab {
-                    p.segment_active_bg
-                } else {
-                    p.segment_track.opacity(0.0)
-                }
-            })
-            .style_with(move |s| {
-                if active_tab.get() == tab {
-                    s.shadow(segment_active_shadow(theme.get()))
-                } else {
-                    s
-                }
-            })
-            .on_press(move || {
-                active_tab.set(tab);
-                on_select(tab);
-            })
-            .label(label_text)
-            .child(dynamic(move || {
-                let p = theme.get().palette();
-                let color = if active_tab.get() == tab {
-                    p.segment_active_fg
-                } else {
-                    p.graphite_soft
-                };
-                peer_icon(icon, 12.0, color)
-            }))
-            .child(
-                text(label_text)
-                    .text_size(px(FONT_SIZE_MICRO))
-                    .font_weight(FontWeight::MEDIUM)
-                    .whitespace_nowrap()
-                    .text_color(move || {
-                        let p = theme.get().palette();
-                        if active_tab.get() == tab {
-                            p.segment_active_fg
-                        } else {
-                            p.graphite_soft
-                        }
-                    }),
-            );
+        let tab_btn = crate::ui::controls::peer_pressable(theme, label_text, move || {
+            active_tab.set(tab);
+            on_select(tab);
+        })
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(RADIUS_CHIP))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .bg(move || {
+            let p = theme.get().palette();
+            if active_tab.get() == tab {
+                p.segment_active_bg
+            } else {
+                p.segment_track.opacity(0.0)
+            }
+        })
+        .style_with(move |s| {
+            if active_tab.get() == tab {
+                s.shadow(segment_active_shadow(theme.get()))
+            } else {
+                s
+            }
+        })
+        .child(dynamic(move || {
+            let p = theme.get().palette();
+            let color = if active_tab.get() == tab {
+                p.segment_active_fg
+            } else {
+                p.graphite_soft
+            };
+            peer_icon(icon, 12.0, color)
+        }))
+        .child(
+            text(label_text)
+                .text_size(px(FONT_SIZE_MICRO))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .text_color(move || {
+                    let p = theme.get().palette();
+                    if active_tab.get() == tab {
+                        p.segment_active_fg
+                    } else {
+                        p.graphite_soft
+                    }
+                }),
+        );
         track = track.child(tab_btn);
     }
 
@@ -157,7 +154,7 @@ pub(super) fn compact(
         .flex_shrink_0();
     for t in main {
         row = row.child(
-            view()
+            crate::ui::controls::peer_pressable(theme, t.label(strings), move || tab.set(t))
                 .px(px(10.))
                 .h(px(30.))
                 .rounded(px(RADIUS_CHIP))
@@ -169,10 +166,6 @@ pub(super) fn compact(
                         theme.get().palette().paper_sheet.opacity(0.)
                     }
                 })
-                .hover(move |s| s.bg(theme.get().palette().control_hover))
-                .cursor_pointer()
-                .label(t.label(strings))
-                .on_press(move || tab.set(t))
                 .child(
                     text(t.label(strings))
                         .text_size(px(13.))

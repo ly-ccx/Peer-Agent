@@ -24,9 +24,9 @@ use crate::{
     },
     ui::{
         controls::{
-            icon_button, neutral_badge, popover_card, primary_button, raised_section_card,
-            recessed_input, secondary_button, segmented_control, settings_row,
-            settings_section_card, status_dot,
+            PeerButton, PeerOverlayBackdrop, icon_button, neutral_badge, peer_overlay_content,
+            popover_card, primary_button, raised_section_card, recessed_input, secondary_button,
+            segmented_control, settings_row, settings_section_card, status_dot,
         },
         icons::{PeerIconName, peer_icon},
         theme::{
@@ -703,18 +703,15 @@ pub fn capability_workbench_overlay(
             view()
                 .absolute()
                 .inset_0()
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .bg(p.modal_scrim)
-                        .bind_opacity(&presence.scrim)
-                        .pointer_events(nsh_core::PointerEvents::None),
-                )
                 .items_center()
                 .justify_center()
-                .on_press(move || close_bg())
-                .child(presence.bind(view().on_press(|| {}).child(modal_card))),
+                .child(
+                    PeerOverlayBackdrop::scrim(theme, move || close_bg())
+                        .scrim_opacity(presence.scrim)
+                        .interactive_when(move || presence.interactive.get())
+                        .build(),
+                )
+                .child(presence.bind(peer_overlay_content(modal_card))),
         )
         .into_element()
 }
@@ -742,23 +739,20 @@ fn render_market_tab(
         let is_sel = *cat == cur_cat;
         let c_val = cat.clone();
         cat_strip = cat_strip.child(
-            view()
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(RADIUS_PILL))
-                .bg(if is_sel { p.keycap_bg } else { p.control_fill })
-                .cursor_pointer()
-                .on_press(move || {
-                    category_sig.set(c_val.clone());
-                    page_sig.set(1);
-                })
-                .label(cat.clone())
-                .child(
-                    text(cat.clone())
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_sel { p.keycap_fg } else { p.graphite_soft }),
-                ),
+            if is_sel {
+                PeerButton::primary(theme, cat.clone())
+            } else {
+                PeerButton::secondary(theme, cat.clone())
+            }
+            .height(24.0)
+            .padding_x(10.0)
+            .radius(RADIUS_PILL)
+            .selected_when(move || is_sel)
+            .on_press(move || {
+                category_sig.set(c_val.clone());
+                page_sig.set(1);
+            })
+            .build(),
         );
     }
 

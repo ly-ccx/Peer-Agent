@@ -3,8 +3,9 @@
 #![forbid(unsafe_code)]
 use crate::{
     rpc::{
-        MatterDetailSnapshot, ModelRoutingState, ProjectionSnapshot, RuntimeBinding,
-        RuntimeCatalogState, RuntimeDirectoryState,
+        BotListItem, ConversationCard, ConversationMessage, DecisionGateCardModel,
+        MatterDetailSnapshot, MatterProjectionItem, ModelRoutingState, ProjectionSnapshot,
+        RuntimeBinding, RuntimeCatalogState, RuntimeDirectoryState,
     },
     state::{ConversationThreadState, RuntimeSnapshot},
 };
@@ -15,6 +16,17 @@ pub(crate) static FIRST_READY_PUBLISHED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 pub(crate) static FRAME_REMOUNT_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+pub(crate) static SHELL_FRAME_MOUNT_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct MountProbe {
+    pub glass_mounts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub shell_mounts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub prefix_block_mounts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub trace_row_mounts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct RuntimeFields {
@@ -32,6 +44,11 @@ pub(super) struct RuntimeFields {
     pub column_widths: Signal<Option<[u16; 2]>>,
     matter_details: Stored<HashMap<String, Signal<Option<MatterDetailSnapshot>>>>,
     matter_elapsed: Stored<HashMap<String, Signal<String>>>,
+    matter_by_id: Stored<HashMap<String, Signal<Option<MatterProjectionItem>>>>,
+    bot_rows_by_ws: Stored<HashMap<String, Signal<Option<BotListItem>>>>,
+    decision_by_gate: Stored<HashMap<String, Signal<Option<DecisionGateCardModel>>>>,
+    active_thread_tail: Stored<HashMap<String, Signal<Option<ConversationMessage>>>>,
+    streaming_tail: Stored<HashMap<String, Signal<String>>>,
     ws_projections: Stored<HashMap<String, Signal<Option<ProjectionSnapshot>>>>,
     ws_conversations: Stored<HashMap<String, Signal<Option<ConversationThreadState>>>>,
 }
@@ -208,14 +225,50 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
         ..Default::default()
     }
 }
+fn collect_decision_gates(s: &RuntimeSnapshot) -> HashMap<String, DecisionGateCardModel> {
+    let mut gates = HashMap::new();
+    for conv in s.conversations.values() {
+        for g in &conv.decisions {
+            if !g.gate_id.is_empty() {
+                gates.insert(g.gate_id.clone(), g.clone());
+            }
+        }
+        for msg in &conv.messages {
+            for card in &msg.cards {
+                if let ConversationCard::DecisionGate(g) = card
+                    && !g.gate_id.is_empty()
+                {
+                    gates.insert(g.gate_id.clone(), g.clone());
+                }
+            }
+        }
+    }
+    gates
+}
+
+fn thread_tail_message(c: &ConversationThreadState) -> Option<&ConversationMessage> {
+    c.messages.last()
+}
+
+fn thread_streaming_text(c: &ConversationThreadState) -> String {
+    c.messages
+        .last()
+        .filter(|m| m.streaming)
+        .map(|m| m.content.clone())
+        .or_else(|| c.live_turn.as_ref().map(|t| t.reply_text.clone()))
+        .unwrap_or_default()
+}
+
 impl RuntimeFields {
     pub fn new(s: &RuntimeSnapshot) -> Self {
         let owner = Owner::current();
+        let next_roster = roster_frame(s);
         let mut detail_map = HashMap::new();
         for (mid, d) in s.matter_details.iter() {
             detail_map.insert(mid.clone(), owned_signal(owner, Some(d.clone())));
         }
         let mut elapsed_map = HashMap::new();
+        let mut matter_map = HashMap::new();
         let mut proj_map = HashMap::new();
         for (ws, p) in s.projections.iter() {
             proj_map.insert(ws.clone(), owned_signal(owner, Some(p.clone())));
@@ -224,17 +277,39 @@ impl RuntimeFields {
                     item.matter_id.clone(),
                     owned_signal(owner, item.formatted_duration()),
                 );
+                matter_map.insert(
+                    item.matter_id.clone(),
+                    owned_signal(owner, Some(item.clone())),
+                );
             }
         }
+        let mut bot_map = HashMap::new();
+        for bot in &next_roster.bots {
+            bot_map.insert(
+                bot.workspace_id.clone(),
+                owned_signal(owner, Some(bot.clone())),
+            );
+        }
+        let mut gate_map = HashMap::new();
+        for (gid, gate) in collect_decision_gates(s) {
+            gate_map.insert(gid, owned_signal(owner, Some(gate)));
+        }
         let mut conv_map = HashMap::new();
+        let mut tail_map = HashMap::new();
+        let mut stream_map = HashMap::new();
         for (ws, c) in s.conversations.iter() {
+            tail_map.insert(
+                ws.clone(),
+                owned_signal(owner, thread_tail_message(c).cloned()),
+            );
+            stream_map.insert(ws.clone(), owned_signal(owner, thread_streaming_text(c)));
             conv_map.insert(ws.clone(), owned_signal(owner, Some(c.clone())));
         }
         Self {
             owner,
             live: owned_signal(owner, s.clone()),
             subagents: owned_signal(owner, s.subagent_rosters.clone()),
-            roster: owned_signal(owner, roster_frame(s)),
+            roster: owned_signal(owner, next_roster),
             projections: owned_signal(owner, s.projections.clone()),
             bindings: owned_signal(owner, bindings(s)),
             routing: owned_signal(owner, s.model_routing.clone()),
@@ -245,6 +320,11 @@ impl RuntimeFields {
             column_widths: owned_signal(owner, s.column_widths),
             matter_details: stored(detail_map),
             matter_elapsed: stored(elapsed_map),
+            matter_by_id: stored(matter_map),
+            bot_rows_by_ws: stored(bot_map),
+            decision_by_gate: stored(gate_map),
+            active_thread_tail: stored(tail_map),
+            streaming_tail: stored(stream_map),
             ws_projections: stored(proj_map),
             ws_conversations: stored(conv_map),
         }
@@ -259,6 +339,123 @@ impl RuntimeFields {
                 owned_signal(owner, init)
             })
         })
+    }
+    #[cfg(test)]
+    pub fn matter_item(self, matter_id: &str) -> Signal<Option<MatterProjectionItem>> {
+        let owner = self.owner;
+        self.matter_by_id.with(|map| {
+            *map.entry(matter_id.to_owned()).or_insert_with(|| {
+                let init = self.live.with_untracked(|s| {
+                    s.projections
+                        .values()
+                        .flat_map(|p| p.items.iter())
+                        .find(|m| m.matter_id == matter_id)
+                        .cloned()
+                });
+                owned_signal(owner, init)
+            })
+        })
+    }
+    #[cfg(test)]
+    pub fn bot_row(self, ws_id: &str) -> Signal<Option<BotListItem>> {
+        let owner = self.owner;
+        self.bot_rows_by_ws.with(|map| {
+            *map.entry(ws_id.to_owned()).or_insert_with(|| {
+                let init = self
+                    .roster
+                    .with_untracked(|s| s.bots.iter().find(|b| b.workspace_id == ws_id).cloned());
+                owned_signal(owner, init)
+            })
+        })
+    }
+    #[cfg(test)]
+    pub fn decision_gate(self, gate_id: &str) -> Signal<Option<DecisionGateCardModel>> {
+        let owner = self.owner;
+        self.decision_by_gate.with(|map| {
+            *map.entry(gate_id.to_owned()).or_insert_with(|| {
+                let init = self
+                    .live
+                    .with_untracked(|s| collect_decision_gates(s).remove(gate_id));
+                owned_signal(owner, init)
+            })
+        })
+    }
+    #[cfg(test)]
+    pub fn active_thread_tail(self, ws_id: &str) -> Signal<Option<ConversationMessage>> {
+        let owner = self.owner;
+        self.active_thread_tail.with(|map| {
+            *map.entry(ws_id.to_owned()).or_insert_with(|| {
+                let init = self.live.with_untracked(|s| {
+                    s.conversations
+                        .get(ws_id)
+                        .and_then(thread_tail_message)
+                        .cloned()
+                });
+                owned_signal(owner, init)
+            })
+        })
+    }
+    #[cfg(test)]
+    pub fn streaming_tail(self, ws_id: &str) -> Signal<String> {
+        let owner = self.owner;
+        self.streaming_tail.with(|map| {
+            *map.entry(ws_id.to_owned()).or_insert_with(|| {
+                let init = self.live.with_untracked(|s| {
+                    s.conversations
+                        .get(ws_id)
+                        .map(thread_streaming_text)
+                        .unwrap_or_default()
+                });
+                owned_signal(owner, init)
+            })
+        })
+    }
+    /// O(1) incremental streaming-delta fast path: updates only the target workspace's
+    /// `streaming_tail` (and optional `active_thread_tail`) without cloning `RuntimeSnapshot`
+    /// or waking `live`, `roster`, `projections`, `frame`, or unrelated workspaces.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn publish_streaming_tail(
+        self,
+        ws_id: &str,
+        content: String,
+        tail_msg: Option<ConversationMessage>,
+    ) {
+        let owner = self.owner;
+        self.streaming_tail.with(|map| {
+            if let Some(sig) = map.get(ws_id) {
+                if sig.with_untracked(|old| old != &content) {
+                    sig.set(content);
+                }
+            } else {
+                map.insert(ws_id.to_owned(), owned_signal(owner, content));
+            }
+        });
+        if let Some(msg) = tail_msg {
+            self.active_thread_tail.with(|map| {
+                if let Some(sig) = map.get(ws_id) {
+                    if sig.with_untracked(|old| old.as_ref() != Some(&msg)) {
+                        sig.set(Some(msg));
+                    }
+                } else {
+                    map.insert(ws_id.to_owned(), owned_signal(owner, Some(msg)));
+                }
+            });
+        }
+    }
+    /// O(1) incremental single-matter detail fast path: updates strictly `matter_details[matter_id]`
+    /// without cloning `RuntimeSnapshot` or waking `live`, `roster`, `frame`, or sibling matters.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn publish_matter_detail(self, matter_id: &str, detail: MatterDetailSnapshot) {
+        let owner = self.owner;
+        self.matter_details.with(|map| {
+            if let Some(sig) = map.get(matter_id) {
+                if sig.with_untracked(|old| old.as_ref() != Some(&detail)) {
+                    sig.set(Some(detail));
+                }
+            } else {
+                map.insert(matter_id.to_owned(), owned_signal(owner, Some(detail)));
+            }
+        });
     }
     pub fn matter_elapsed(self, matter_id: &str) -> Signal<String> {
         let owner = self.owner;
@@ -318,7 +515,8 @@ impl RuntimeFields {
     }
     pub fn publish(self, frame: Signal<RuntimeSnapshot>, latest: RuntimeSnapshot) {
         let owner = self.owner;
-        // 1. Update leaf elapsed timers without touching roster/projection structure.
+        // 1. Update leaf elapsed timers & exact per-matter projection signals
+        // without touching roster/projection structure or unrelated matters.
         self.matter_elapsed.with(|map| {
             for p in latest.projections.values() {
                 for item in &p.items {
@@ -330,6 +528,29 @@ impl RuntimeFields {
                     } else {
                         map.insert(item.matter_id.clone(), owned_signal(owner, next));
                     }
+                }
+            }
+        });
+        self.matter_by_id.with(|map| {
+            let mut present = std::collections::HashSet::new();
+            for p in latest.projections.values() {
+                for item in &p.items {
+                    present.insert(item.matter_id.as_str());
+                    if let Some(sig) = map.get(&item.matter_id) {
+                        if sig.with_untracked(|old| old.as_ref() != Some(item)) {
+                            sig.set(Some(item.clone()));
+                        }
+                    } else {
+                        map.insert(
+                            item.matter_id.clone(),
+                            owned_signal(owner, Some(item.clone())),
+                        );
+                    }
+                }
+            }
+            for (mid, sig) in map.iter() {
+                if !present.contains(mid.as_str()) && sig.with_untracked(Option::is_some) {
+                    sig.set(None);
                 }
             }
         });
@@ -350,7 +571,25 @@ impl RuntimeFields {
                 }
             }
         });
-        // 3. Update per-workspace projections only on real structural changes.
+        // 3. Update per-gate decision signals independently.
+        let gates = collect_decision_gates(&latest);
+        self.decision_by_gate.with(|map| {
+            for (gid, g) in &gates {
+                if let Some(sig) = map.get(gid) {
+                    if sig.with_untracked(|old| old.as_ref() != Some(g)) {
+                        sig.set(Some(g.clone()));
+                    }
+                } else {
+                    map.insert(gid.clone(), owned_signal(owner, Some(g.clone())));
+                }
+            }
+            for (gid, sig) in map.iter() {
+                if !gates.contains_key(gid) && sig.with_untracked(Option::is_some) {
+                    sig.set(None);
+                }
+            }
+        });
+        // 4. Update per-workspace projections only on real structural changes.
         let mut proj_struct_changed = false;
         self.ws_projections.with(|map| {
             for (ws, p) in latest.projections.iter() {
@@ -374,7 +613,41 @@ impl RuntimeFields {
                 }
             }
         });
-        // 4. Update per-workspace conversation slices independently.
+        // 5. Update per-workspace conversation, tail, and streaming delta slices independently.
+        self.active_thread_tail.with(|map| {
+            for (ws, c) in latest.conversations.iter() {
+                let tail = thread_tail_message(c);
+                if let Some(sig) = map.get(ws) {
+                    if sig.with_untracked(|old| old.as_ref() != tail) {
+                        sig.set(tail.cloned());
+                    }
+                } else {
+                    map.insert(ws.clone(), owned_signal(owner, tail.cloned()));
+                }
+            }
+            for (ws, sig) in map.iter() {
+                if !latest.conversations.contains_key(ws) && sig.with_untracked(Option::is_some) {
+                    sig.set(None);
+                }
+            }
+        });
+        self.streaming_tail.with(|map| {
+            for (ws, c) in latest.conversations.iter() {
+                let stream_txt = thread_streaming_text(c);
+                if let Some(sig) = map.get(ws) {
+                    if sig.with_untracked(|old| old != &stream_txt) {
+                        sig.set(stream_txt);
+                    }
+                } else {
+                    map.insert(ws.clone(), owned_signal(owner, stream_txt));
+                }
+            }
+            for (ws, sig) in map.iter() {
+                if !latest.conversations.contains_key(ws) && sig.with_untracked(|s| !s.is_empty()) {
+                    sig.set(String::new());
+                }
+            }
+        });
         self.ws_conversations.with(|map| {
             for (ws, c) in latest.conversations.iter() {
                 if let Some(sig) = map.get(ws) {
@@ -392,6 +665,27 @@ impl RuntimeFields {
             }
         });
         let next_roster = roster_frame(&latest);
+        self.bot_rows_by_ws.with(|map| {
+            let mut present = std::collections::HashSet::new();
+            for bot in &next_roster.bots {
+                present.insert(bot.workspace_id.as_str());
+                if let Some(sig) = map.get(&bot.workspace_id) {
+                    if sig.with_untracked(|old| old.as_ref() != Some(bot)) {
+                        sig.set(Some(bot.clone()));
+                    }
+                } else {
+                    map.insert(
+                        bot.workspace_id.clone(),
+                        owned_signal(owner, Some(bot.clone())),
+                    );
+                }
+            }
+            for (ws, sig) in map.iter() {
+                if !present.contains(ws.as_str()) && sig.with_untracked(Option::is_some) {
+                    sig.set(None);
+                }
+            }
+        });
         if self.roster.with_untracked(|old| old != &next_roster) {
             self.roster.set(next_roster);
         }

@@ -175,35 +175,31 @@ pub(in crate::ui) fn menu_button(
     let airspace = use_context::<OverlayAirspaceCoordinator>().unwrap_or_default();
     let p = theme.get().palette();
     let id = label.clone();
-    view()
-        .element_ref(&button)
-        .h(px(30.))
-        .px(px(9.))
-        .min_w_0()
-        .max_w(px(145.))
-        .rounded(px(8.))
-        .bg(p.control_fill)
-        .hover(move |s| s.bg(p.control_hover))
-        .cursor_pointer()
-        .label(label.clone())
-        .flex_row()
-        .items_center()
-        .gap(px(5.))
-        .child(
-            text(label)
-                .truncate()
-                .min_w_0()
-                .text_size(px(FONT_SIZE_META))
-                .text_color(p.graphite_base),
-        )
-        .child(crate::ui::icons::peer_icon(
-            PeerIconName::ChevronDown,
-            12.,
-            p.graphite_soft,
-        ))
-        .on_press(move || {
-            show(airspace, id.clone(), Anchor::Button(button), items(), || {});
-        })
+    crate::ui::controls::peer_pressable(theme, label.clone(), move || {
+        show(airspace, id.clone(), Anchor::Button(button), items(), || {});
+    })
+    .element_ref(&button)
+    .h(px(30.))
+    .px(px(9.))
+    .min_w_0()
+    .max_w(px(145.))
+    .rounded(px(8.))
+    .bg(p.control_fill)
+    .flex_row()
+    .items_center()
+    .gap(px(5.))
+    .child(
+        text(label)
+            .truncate()
+            .min_w_0()
+            .text_size(px(FONT_SIZE_META))
+            .text_color(p.graphite_base),
+    )
+    .child(crate::ui::icons::peer_icon(
+        PeerIconName::ChevronDown,
+        12.,
+        p.graphite_soft,
+    ))
 }
 
 pub(in crate::ui) fn picker(

@@ -522,120 +522,93 @@ pub fn group_thread_view(
                 .when(generating, |row| {
                     let stopping = signal(false);
                     row.child(
-                        view()
-                            .flex_row()
-                            .gap(px(5.))
-                            .px(px(10.))
-                            .h(px(30.0))
-                            .rounded(px(RADIUS_PILL))
-                            .bg(p.keycap_bg)
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_center()
-                            .role(AccessibilityRole::Button)
-                            .cursor_pointer()
-                            .origin_center()
-                            .transition_all()
-                            .duration(move || {
-                                if crate::ui::motion::reduced() {
-                                    0.0
-                                } else {
-                                    crate::ui::motion::DURATION_MORPH_MS
-                                }
-                            })
-                            .ease_out()
-                            .disabled(move || stopping.get())
-                            .disabled_style(|s| s.opacity(0.55).cursor(nsh_core::Cursor::Default))
-                            .hover(|s| s.opacity(0.88))
-                            .active(move |s| {
-                                let s = s.opacity(0.80);
-                                if crate::ui::motion::reduced() {
-                                    s
-                                } else {
-                                    s.scale(0.95)
-                                }
-                            })
-                            .focus_visible(move |s| {
-                                s.outline(px(2.0))
-                                    .outline_offset(px(2.0))
-                                    .outline_color(p.focus_ring)
-                            })
-                            .on_press(move || {
+                        crate::ui::controls::peer_pressable(
+                            theme,
+                            strings.composer_stop,
+                            move || {
                                 if !stopping.get_untracked() {
                                     stopping.set(true);
                                     stop_cb(stop_turn_id.clone());
                                 }
-                            })
-                            .label(strings.composer_stop)
-                            .child(dynamic(move || {
+                            },
+                        )
+                        .flex_row()
+                        .gap(px(5.))
+                        .px(px(10.))
+                        .h(px(30.0))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(p.keycap_bg)
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .disabled(move || stopping.get())
+                        .hover(|s| s.opacity(0.88))
+                        .active(move |s| {
+                            let s = s.opacity(0.80);
+                            if crate::ui::motion::reduced() {
+                                s
+                            } else {
+                                s.scale(0.95)
+                            }
+                        })
+                        .child(dynamic(move || {
+                            if stopping.get() {
+                                crate::ui::controls::delayed_spinner(
+                                    move || stopping.get(),
+                                    12.0,
+                                    p.keycap_fg,
+                                )
+                            } else {
+                                peer_icon(PeerIconName::Stop, 12.0, p.keycap_fg)
+                            }
+                        }))
+                        .child(
+                            text(move || {
                                 if stopping.get() {
-                                    crate::ui::controls::delayed_spinner(
-                                        move || stopping.get(),
-                                        12.0,
-                                        p.keycap_fg,
-                                    )
-                                } else {
-                                    peer_icon(PeerIconName::Stop, 12.0, p.keycap_fg)
-                                }
-                            }))
-                            .child(
-                                text(move || {
-                                    if stopping.get() {
-                                        if strings.composer_stop.is_ascii() {
-                                            "Stopping…"
-                                        } else {
-                                            "正在停止…"
-                                        }
-                                    } else if strings.composer_stop.is_ascii() {
-                                        "Stop"
+                                    if strings.composer_stop.is_ascii() {
+                                        "Stopping…"
                                     } else {
-                                        "停止"
+                                        "正在停止…"
                                     }
-                                })
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(p.keycap_fg),
-                            ),
+                                } else if strings.composer_stop.is_ascii() {
+                                    "Stop"
+                                } else {
+                                    "停止"
+                                }
+                            })
+                            .text_size(px(FONT_SIZE_META))
+                            .text_color(p.keycap_fg),
+                        ),
                     )
                 })
                 .when(!generating || answering, |row| {
                     row.child(
-                        view()
-                            .w(px(30.0))
-                            .h(px(30.0))
-                            .rounded(px(RADIUS_PILL))
-                            .bg(p.keycap_bg)
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_center()
-                            .role(AccessibilityRole::Button)
-                            .cursor_pointer()
-                            .origin_center()
-                            .transition_all()
-                            .duration(move || {
-                                if crate::ui::motion::reduced() {
-                                    0.0
-                                } else {
-                                    crate::ui::motion::DURATION_MORPH_MS
-                                }
-                            })
-                            .ease_out()
-                            .hover(|s| s.opacity(0.88))
-                            .active(move |s| {
-                                let s = s.opacity(0.80);
-                                if crate::ui::motion::reduced() {
-                                    s
-                                } else {
-                                    s.scale(0.95)
-                                }
-                            })
-                            .focus_visible(move |s| {
-                                s.outline(px(2.0))
-                                    .outline_offset(px(2.0))
-                                    .outline_color(p.focus_ring)
-                            })
-                            .on_press(move || send_on_button())
-                            .label(strings.composer_send)
-                            .child(peer_icon(PeerIconName::ArrowUp, 14.5, p.keycap_fg)),
+                        crate::ui::controls::peer_pressable(
+                            theme,
+                            strings.composer_send,
+                            move || send_on_button(),
+                        )
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(p.keycap_bg)
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.opacity(0.88))
+                        .active(move |s| {
+                            let s = s.opacity(0.80);
+                            if crate::ui::motion::reduced() {
+                                s
+                            } else {
+                                s.scale(0.95)
+                            }
+                        })
+                        .child(peer_icon(
+                            PeerIconName::ArrowUp,
+                            14.5,
+                            p.keycap_fg,
+                        )),
                     )
                 }),
         );
@@ -997,18 +970,15 @@ fn group_images(
         .flex_col()
         .gap(px(4.))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .cursor_pointer()
-                .on_press(move || open.update(|o| *o = !*o))
-                .child(peer_icon(PeerIconName::Image, 14., p.graphite_soft))
-                .child(dynamic(move || {
-                    text(format!("成员会话图片 ({})", selected.with(Vec::len)))
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_soft)
-                })),
+            crate::ui::controls::PeerButton::ghost(
+                theme,
+                format!("成员会话图片 ({})", selected.with_untracked(Vec::len)),
+            )
+            .icon_leading(PeerIconName::Image, 14.0)
+            .height(24.0)
+            .padding_x(6.0)
+            .on_press(move || open.update(|o| *o = !*o))
+            .build(),
         )
         .child(dynamic(move || {
             if !open.get() {
@@ -1026,29 +996,25 @@ fn group_images(
                 let active = selected.with(|v| v.contains(image));
                 let key = image.clone();
                 list = list.child(
-                    view()
-                        .rounded(px(RADIUS_ROW))
-                        .p(px(6.))
-                        .bg(if active {
-                            p.control_fill
-                        } else {
-                            p.paper_sunken
+                    if active {
+                        crate::ui::controls::PeerButton::primary(theme, name.clone())
+                    } else {
+                        crate::ui::controls::PeerButton::secondary(theme, name.clone())
+                    }
+                    .height(26.0)
+                    .padding_x(8.0)
+                    .radius(RADIUS_ROW)
+                    .selected_when(move || active)
+                    .on_press(move || {
+                        selected.update(|v| {
+                            if let Some(i) = v.iter().position(|r| r == &key) {
+                                v.remove(i);
+                            } else if v.len() < 8 {
+                                v.push(key.clone());
+                            }
                         })
-                        .cursor_pointer()
-                        .on_press(move || {
-                            selected.update(|v| {
-                                if let Some(i) = v.iter().position(|r| r == &key) {
-                                    v.remove(i);
-                                } else if v.len() < 8 {
-                                    v.push(key.clone());
-                                }
-                            })
-                        })
-                        .child(
-                            text(name.clone())
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(p.graphite_base),
-                        ),
+                    })
+                    .build(),
                 );
             }
             list

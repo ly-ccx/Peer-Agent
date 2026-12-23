@@ -484,7 +484,6 @@ pub fn scrubber_overlay(
             let t = theme.get();
             let p = t.palette();
             let zh = strings.locale.is_zh();
-            let hover_bg = p.scrubber_search_btn_hover_bg;
             view()
                 .absolute()
                 .top(px(58.0))
@@ -543,45 +542,33 @@ pub fn scrubber_overlay(
                             .text_color(p.graphite_soft),
                     )
                 }))
-                .child(
-                    view()
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded(px(7.0))
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .label(if zh { "上一处" } else { "Previous match" })
-                        .on_press(move || step_hit(false))
-                        .child(peer_icon(PeerIconName::ChevronUp, 13.0, p.graphite_soft)),
-                )
-                .child(
-                    view()
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded(px(7.0))
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .label(if zh { "下一处" } else { "Next match" })
-                        .on_press(move || step_hit(true))
-                        .child(peer_icon(PeerIconName::ChevronDown, 13.0, p.graphite_soft)),
-                )
-                .child(
-                    view()
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded(px(7.0))
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .label(if zh { "关闭搜索" } else { "Close search" })
-                        .on_press(close_search)
-                        .child(peer_icon(PeerIconName::Close, 13.0, p.graphite_soft)),
-                )
+                .child(crate::ui::controls::icon_button(
+                    theme,
+                    PeerIconName::ChevronUp,
+                    13.0,
+                    24.0,
+                    if zh { "上一处" } else { "Previous match" },
+                    || false,
+                    move || step_hit(false),
+                ))
+                .child(crate::ui::controls::icon_button(
+                    theme,
+                    PeerIconName::ChevronDown,
+                    13.0,
+                    24.0,
+                    if zh { "下一处" } else { "Next match" },
+                    || false,
+                    move || step_hit(true),
+                ))
+                .child(crate::ui::controls::icon_button(
+                    theme,
+                    PeerIconName::Close,
+                    13.0,
+                    24.0,
+                    if zh { "关闭搜索" } else { "Close search" },
+                    || false,
+                    close_search,
+                ))
                 .into_element()
         },
     );
@@ -622,7 +609,7 @@ pub fn scrubber_overlay(
                 let cur_focus = focus.get().min(total - 1);
                 let matched = matched_turns.get();
                 let ticks = tick_window(total, cur_focus, &matched, MAX_VISIBLE_TICKS);
-                let hover_bg = p.scrubber_search_btn_hover_bg;
+                let _hover_bg = p.scrubber_search_btn_hover_bg;
                 let rail_bg = if open {
                     p.scrubber_rail_hover_bg
                 } else {
@@ -649,24 +636,27 @@ pub fn scrubber_overlay(
                         _ => p.graphite_mute,
                     };
                     ticks_col = ticks_col.child(
-                        view()
-                            .w(px(26.0))
-                            .h(px(11.0))
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_mouse_enter(move |_: &nsh_core::MouseEvent| {
-                                focus.set(turn_idx);
-                                hover_open.set(true);
-                            })
-                            .on_press(move || jump_to_turn(turn_idx))
-                            .child(
-                                view()
-                                    .w(px(w))
-                                    .h(px(h))
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(color.opacity(op)),
-                            ),
+                        crate::ui::controls::peer_pressable(
+                            theme,
+                            format!("{}", turn_idx + 1),
+                            move || jump_to_turn(turn_idx),
+                        )
+                        .w(px(26.0))
+                        .h(px(11.0))
+                        .rounded(px(4.0))
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_enter(move |_: &nsh_core::MouseEvent| {
+                            focus.set(turn_idx);
+                            hover_open.set(true);
+                        })
+                        .child(
+                            view()
+                                .w(px(w))
+                                .h(px(h))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(color.opacity(op)),
+                        ),
                     );
                 }
 
@@ -680,43 +670,26 @@ pub fn scrubber_overlay(
                     .flex_col()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        view()
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded(px(8.0))
-                            .bg(if s_open {
-                                p.scrubber_search_btn_active_bg
-                            } else {
-                                p.control_fill.opacity(0.0)
-                            })
-                            .hover(move |s| s.bg(hover_bg))
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .label(if strings.locale.is_zh() {
-                                "搜索当前对话"
-                            } else {
-                                "Search conversation"
-                            })
-                            .on_press(move || {
-                                let next = !search_open.get_untracked();
-                                search_open.set(next);
-                                if !next {
-                                    query.set(String::new());
-                                    active_hit.set(None);
-                                }
-                            })
-                            .child(peer_icon(
-                                PeerIconName::Search,
-                                14.0,
-                                if s_open {
-                                    p.graphite_base
-                                } else {
-                                    p.graphite_soft
-                                },
-                            )),
-                    )
+                    .child(crate::ui::controls::icon_button(
+                        theme,
+                        PeerIconName::Search,
+                        14.0,
+                        26.0,
+                        if strings.locale.is_zh() {
+                            "搜索当前对话"
+                        } else {
+                            "Search conversation"
+                        },
+                        move || s_open,
+                        move || {
+                            let next = !search_open.get_untracked();
+                            search_open.set(next);
+                            if !next {
+                                query.set(String::new());
+                                active_hit.set(None);
+                            }
+                        },
+                    ))
                     .child(
                         text(format!("{}", cur_focus + 1))
                             .text_size(px(10.5))
@@ -766,24 +739,30 @@ pub fn scrubber_overlay(
                             };
                             let op = lens_row_opacity(dist);
                             let is_active = dist == 0;
-                            let mut row = view()
-                                .w_full()
-                                .rounded(px(RADIUS_ROW))
-                                .px(px(if is_active { 12.0 } else { 11.0 }))
-                                .py(px(match dist {
-                                    0 => 9.0,
-                                    1 => 6.0,
-                                    2 => 5.0,
-                                    _ => 4.0,
-                                }))
-                                .flex_row()
-                                .items_start()
-                                .gap(px(8.0))
-                                .cursor_pointer()
-                                .on_mouse_enter(move |_: &nsh_core::MouseEvent| {
+                            let mut row = crate::ui::controls::PeerSelectableRow::new(
+                                theme,
+                                crate::ui::controls::RowSurface::Paper,
+                                entry.summary.clone(),
+                            )
+                            .selected(is_active)
+                            .radius(RADIUS_ROW)
+                            .on_press(move || jump_to_turn(turn_idx))
+                            .build()
+                            .px(px(if is_active { 12.0 } else { 11.0 }))
+                            .py(px(match dist {
+                                0 => 9.0,
+                                1 => 6.0,
+                                2 => 5.0,
+                                _ => 4.0,
+                            }))
+                            .flex_row()
+                            .items_start()
+                            .gap(px(8.0))
+                            .on_mouse_enter(
+                                move |_: &nsh_core::MouseEvent| {
                                     focus.set(turn_idx);
-                                })
-                                .on_press(move || jump_to_turn(turn_idx));
+                                },
+                            );
                             if is_active {
                                 row = row.bg(active_bg).my(px(2.0));
                             } else {

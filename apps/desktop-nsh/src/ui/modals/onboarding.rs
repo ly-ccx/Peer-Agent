@@ -244,14 +244,22 @@ pub fn bot_onboarding_modal_overlay(
             let mut swatches = view().flex_row().items_center().gap(px(6.0));
             for &bg in CatBgTheme::ALL {
                 swatches = swatches.child(
-                    view()
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(RADIUS_PILL))
-                        .border_1().border_color(if cur.theme==bg{pal.graphite_base}else{pal.hairline.opacity(0.)}).bg(bg.swatch_hsla())
-                        .cursor_pointer()
+                    crate::ui::controls::PeerButton::ghost(theme, bg.label(zh))
+                        .height(22.0)
+                        .padding_x(0.0)
+                        .radius(RADIUS_PILL)
+                        .selected_when(move || cur.theme == bg)
                         .on_press(move || spec_sig.update(|s| s.theme = bg))
-                        .label(bg.label(zh)),
+                        .build()
+                        .w(px(22.0))
+                        .border_1()
+                        .border_color(if cur.theme == bg {
+                            pal.graphite_base
+                        } else {
+                            pal.hairline.opacity(0.)
+                        })
+                        .bg(bg.swatch_hsla())
+                        .child(view()),
                 );
             }
             settings_section_card(
@@ -362,18 +370,15 @@ pub fn bot_onboarding_modal_overlay(
             view()
                 .absolute()
                 .inset_0()
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .bg(p.modal_scrim)
-                        .bind_opacity(&presence.scrim)
-                        .pointer_events(nsh_core::PointerEvents::None),
-                )
                 .items_center()
                 .justify_center()
-                .on_press(move || close_bg())
-                .child(presence.bind(view().on_press(|| {}).child(modal_card))),
+                .child(
+                    crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_bg())
+                        .scrim_opacity(presence.scrim)
+                        .interactive_when(move || presence.interactive.get())
+                        .build(),
+                )
+                .child(presence.bind(crate::ui::controls::peer_overlay_content(modal_card))),
         )
         .into_element()
 }

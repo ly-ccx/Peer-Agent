@@ -189,33 +189,34 @@ pub(super) fn user_message_bubble(
                 name => name,
             };
             Some(
-                super::quote::bar(p, author, &quote.excerpt, None)
-                    .test_id("user-quote")
-                    .self_start()
-                    .max_w(percentage(1.))
-                    .h(px(30.))
-                    .px(px(9.))
-                    .rounded(px(RADIUS_CHIP))
-                    .overflow_hidden()
-                    .bg(p.graphite_base.opacity(0.06))
-                    .hover(move |s| s.bg(p.graphite_base.opacity(0.10)))
-                    .focus_visible(move |s| {
-                        s.bg(p.graphite_base.opacity(0.10))
-                            .outline(px(2.))
-                            .outline_color(p.focus_ring)
-                    })
-                    .cursor_pointer()
-                    .label(format!("{} · {}", author, quote.excerpt))
-                    .on_press(move || jump_cb(quote.message_id.clone()))
-                    .child(peer_icon(PeerIconName::ArrowUpRight, 12., p.graphite_fade))
-                    // Cap the nowrap contribution without overriding the narrow column limit.
-                    .when(reply.trim().chars().count() <= 8, |bar| {
-                        view()
-                            .flex_row()
-                            .self_start()
-                            .max_w(percentage(1.))
-                            .child(bar.max_w(px(260.)).flex_shrink(1.))
-                    }),
+                crate::ui::controls::peer_pressable(
+                    theme,
+                    format!("{} · {}", author, quote.excerpt),
+                    move || jump_cb(quote.message_id.clone()),
+                )
+                .test_id("user-quote")
+                .self_start()
+                .max_w(percentage(1.))
+                .h(px(30.))
+                .px(px(9.))
+                .rounded(px(RADIUS_CHIP))
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .bg(p.graphite_base.opacity(0.06))
+                .hover(move |s| s.bg(p.graphite_base.opacity(0.10)))
+                .active(|s| s.bg(p.graphite_base.opacity(0.14)))
+                .child(super::quote::bar(p, author, &quote.excerpt, None).flex_shrink(1.))
+                .child(peer_icon(PeerIconName::ArrowUpRight, 12., p.graphite_fade))
+                // Cap the nowrap contribution without overriding the narrow column limit.
+                .when(reply.trim().chars().count() <= 8, |bar| {
+                    view()
+                        .flex_row()
+                        .self_start()
+                        .max_w(percentage(1.))
+                        .child(bar.max_w(px(260.)).flex_shrink(1.))
+                }),
             )
         }))
         .child(dynamic(move || {
@@ -438,7 +439,7 @@ fn user_footer(
 pub(crate) struct LiveMarkdown {
     pub(super) wide: bool,
     pub(super) source: Memo<Option<String>>,
-    pub(super) prefix: Memo<Vec<super::markdown::MessageSegment>>,
+    pub(super) prefix: Memo<Vec<super::markdown::KeyedSegment>>,
     pub(super) raw: Memo<String>,
 }
 /// Renders a Bot reply row:

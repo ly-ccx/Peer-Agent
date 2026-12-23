@@ -73,8 +73,11 @@ SUCCESS_IN_COMMAND_ERROR_RE = re.compile(
     r'command_error\s*=\s*Some\([^;]*(?:已复制|已保存|"Copied|"Saved)[^;]*',
     re.S,
 )
-# Rule 7: bare `.on_press(` call detection.
+# Rule 7: bare `.on_press(` call detection (excluding `ui/controls/*` builders).
 BARE_ON_PRESS_RE = re.compile(r"\.on_press\s*\(")
+CONTROL_BUILDER_RE = re.compile(
+    r"(?:PeerButton|PeerSelectableRow|PeerOverlayBackdrop)::[A-Za-z_][A-Za-z0-9_]*"
+)
 # Rule 8: mutating AppCommand dispatch directly inside button callback without feedback contract.
 MUTATING_CMD_BTN_RE = re.compile(
     r"(?:primary_button|secondary_button|icon_button)\s*\([^;]{0,360}AppCommand::"
@@ -86,7 +89,7 @@ MUTATING_CMD_BTN_RE = re.compile(
 # Rule 10: primitives in src/ui/controls/ that must define all 5 interaction requirements.
 CONTROL_PRIMITIVE_FN_RE = re.compile(
     r"(?:pub(?:\(crate\))?\s+)?fn\s+(segmented_with_palette|choice_strip_on_change|"
-    r"frost_switch_on_change|frost_checkbox|busy_button|inline_confirm_icon)\b"
+    r"frost_switch_on_change|frost_checkbox|busy_button|inline_confirm_icon|peer_pressable)\b"
 )
 
 HEX_ALLOWLIST_SUFFIXES = (
@@ -261,17 +264,59 @@ def is_test_only_file(rel_path: str) -> bool:
     )
 
 
+def _is_control_builder_on_press(prod: str, match_start: int) -> bool:
+    """Return True when `.on_press(` is chained directly onto a `ui/controls/*` builder
+    (`PeerButton::*`, `PeerSelectableRow::*`, `PeerOverlayBackdrop::*`)."""
+    # Walk backwards tracking delimiter depth until we hit the start of the expression.
+    depth = 0
+    i = match_start - 1
+    while i >= 0:
+        ch = prod[i]
+        if ch in ")]}":
+            depth += 1
+        elif ch in "([{":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and ch in ";=,\n":
+            # Keep scanning across newlines if the next non-space token before it continues the chain.
+            if ch == "\n":
+                j = i - 1
+                while j >= 0 and prod[j] in " \t\r":
+                    j -= 1
+                if j >= 0 and prod[j] in ")}":
+                    i -= 1
+                    continue
+                # Or if the line itself starts with `.` (method chain continuation).
+                k = i + 1
+                while k < match_start and prod[k] in " \t\r":
+                    k += 1
+                if k < match_start and prod[k] == ".":
+                    i -= 1
+                    continue
+            break
+        i -= 1
+    expr = prod[i + 1 : match_start]
+    return bool(CONTROL_BUILDER_RE.search(expr)) and ".build()" not in expr
+
+
 def count_rule_7_and_8(rel_path: str, prod: str) -> tuple:
     """Count Rule 7 (bare .on_press) and Rule 8 (raw AppCommand button) per business UI file."""
     if not is_ui_source_path(rel_path) or is_controls_path(rel_path) or is_test_only_file(rel_path):
         return (0, 0)
     bare_press = 0
-    for line in prod.splitlines():
+    for m in BARE_ON_PRESS_RE.finditer(prod):
+        line_start = prod.rfind("\n", 0, m.start()) + 1
+        line_end = prod.find("\n", m.start())
+        line = prod[line_start : len(prod) if line_end == -1 else line_end]
         if "nsh-ui-allow:" in line and "dead-control" in line:
             continue
         code_part = line.split("//", 1)[0]
-        if BARE_ON_PRESS_RE.search(code_part):
-            bare_press += 1
+        if m.start() - line_start >= len(code_part):
+            continue
+        if _is_control_builder_on_press(prod, m.start()):
+            continue
+        bare_press += 1
     mut_cmd = len(MUTATING_CMD_BTN_RE.findall(prod))
     return (bare_press, mut_cmd)
 
@@ -507,6 +552,16 @@ def run_self_tests() -> None:
     # Rule 10 self-test.
     bad_prim = "pub fn frost_checkbox() -> View { view().hover(|s| s) }\n"
     assert len(check_controls_completeness("src/ui/controls/mod.rs", bad_prim)) == 1
+    # Rule 7 self-test: bare view().on_press flagged; PeerButton/PeerSelectableRow builder allowed.
+    assert count_rule_7_and_8("src/ui/foo.rs", "view().on_press(|| {});") == (1, 0)
+    assert count_rule_7_and_8(
+        "src/ui/foo.rs",
+        "PeerButton::primary(theme, \"Ok\").on_press(|| {}).build();",
+    ) == (0, 0)
+    assert count_rule_7_and_8(
+        "src/ui/foo.rs",
+        "PeerButton::primary(theme, \"Ok\").build().on_press(|| {});",
+    ) == (1, 0)
 
 
 def check_directory(src_dir: Path, write_ratchet: bool = False) -> list:

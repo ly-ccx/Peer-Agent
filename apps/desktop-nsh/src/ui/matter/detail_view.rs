@@ -93,11 +93,11 @@ fn metadata(
         ))
         .child(row(
             "所属对话",
-            view()
-                .flex_row()
-                .gap(px(6.))
-                .cursor_pointer()
+            crate::ui::controls::PeerButton::ghost(theme, "所属对话")
+                .height(22.0)
+                .padding_x(4.0)
                 .on_press(move || close())
+                .build()
                 .child(owner())
                 .child(peer_icon(Icon::ChevronRight, 12., p.graphite_soft)),
         ));
@@ -228,20 +228,13 @@ pub fn matter_detail_card(
         .items_center()
         .gap(px(4.))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(4.))
-                .cursor_pointer()
-                .test_id("matter-back")
-                .label(strings.work_panel_title)
+            crate::ui::controls::PeerButton::ghost(theme, strings.work_panel_title)
+                .height(26.0)
+                .padding_x(6.0)
+                .icon_leading(Icon::ChevronLeft, 13.0)
                 .on_press(move || back())
-                .child(peer_icon(Icon::ChevronLeft, 13., p.graphite_soft))
-                .child(
-                    text(strings.work_panel_title)
-                        .text_size(px(12.))
-                        .text_color(p.graphite_soft),
-                ),
+                .build()
+                .test_id("matter-back"),
         )
         .child(view().flex_1())
         .child(crate::ui::work_panel::expand_button(theme, locale))
@@ -319,43 +312,42 @@ pub fn matter_detail_card(
             ),
         );
     meta = meta.child(
-        view()
-            .style_with(move |s| if split.get() { s.hidden() } else { s })
-            .rounded(px(12.))
-            .px(px(7.))
-            .h(px(22.))
-            .flex_shrink_0()
-            .flex_row()
-            .items_center()
-            .gap(px(4.))
-            .cursor_pointer()
-            .label("任务说明")
-            .on_press(move || drawer.update(|v| *v = !*v))
-            .bg(move || {
-                if drawer.get() {
-                    p.graphite_base
-                } else {
-                    p.control_hover
-                }
-            })
-            .child(
-                text(summary_label(detail))
-                    .text_size(px(11.))
-                    .text_color(move || {
-                        if drawer.get() {
-                            p.paper_sheet
-                        } else {
-                            p.graphite_soft
-                        }
-                    }),
-            )
-            .child(dynamic(move || {
-                if drawer.get() {
-                    peer_icon(Icon::ChevronUp, 11., p.paper_sheet)
-                } else {
-                    peer_icon(Icon::ChevronDown, 11., p.graphite_soft)
-                }
-            })),
+        crate::ui::controls::peer_pressable(theme, "任务说明", move || {
+            drawer.update(|v| *v = !*v)
+        })
+        .style_with(move |s| if split.get() { s.hidden() } else { s })
+        .rounded(px(12.))
+        .px(px(7.))
+        .h(px(22.))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .bg(move || {
+            if drawer.get() {
+                p.graphite_base
+            } else {
+                p.control_hover
+            }
+        })
+        .child(
+            text(summary_label(detail))
+                .text_size(px(11.))
+                .text_color(move || {
+                    if drawer.get() {
+                        p.paper_sheet
+                    } else {
+                        p.graphite_soft
+                    }
+                }),
+        )
+        .child(dynamic(move || {
+            if drawer.get() {
+                peer_icon(Icon::ChevronUp, 11., p.paper_sheet)
+            } else {
+                peer_icon(Icon::ChevronDown, 11., p.graphite_soft)
+            }
+        })),
     );
     let header = view()
         .px(px(14.))

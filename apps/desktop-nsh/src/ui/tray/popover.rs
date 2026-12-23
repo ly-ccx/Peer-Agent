@@ -460,69 +460,66 @@ fn tray_bot_row(
         }
     };
     let hover_bg = p.paper_hover;
-    let ring = p.focus_ring;
+    let _ring = p.focus_ring;
 
-    view()
-        .w_full()
-        .px(px(10.0))
-        .py(px(8.0))
-        .rounded(px(RADIUS_ROW))
-        .bg(p.paper_sunken)
-        .flex_row()
-        .items_center()
-        .gap(px(10.0))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .focus_visible(move |s| {
-            s.outline(px(2.0))
-                .outline_offset(px(1.0))
-                .outline_color(ring)
-        })
-        .on_press(move || {
-            on_action(TrayAction::OpenBot {
-                workspace_id: ws_id.clone(),
-                matter_id: matter_id.clone(),
-            });
-        })
-        .label(bot.name.clone())
-        .child(bot_avatar_view(
-            bot.avatar_spec,
-            bot.custom_avatar_data_url.as_deref(),
-            32.0,
-            10.0,
-            cur_theme.is_dark(),
-            bot.mood,
-            Some(bot.runtime_kind.as_str()),
-            bot.runtime_manifest_id.as_deref(),
-            AvatarCornerMarker::StatusDot(tone),
-            p.paper_sunken,
-            p,
-        ))
-        .child(
-            view()
-                .flex_1()
-                .min_w_0()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    text(bot.name.clone())
-                        .text_size(px(FONT_SIZE_BODY))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.graphite_base)
+    crate::ui::controls::PeerSelectableRow::new(
+        theme,
+        crate::ui::controls::RowSurface::Paper,
+        bot.name.clone(),
+    )
+    .radius(RADIUS_ROW)
+    .on_press(move || {
+        on_action(TrayAction::OpenBot {
+            workspace_id: ws_id.clone(),
+            matter_id: matter_id.clone(),
+        });
+    })
+    .build()
+    .px(px(10.0))
+    .py(px(8.0))
+    .bg(p.paper_sunken)
+    .hover(move |s| s.bg(hover_bg))
+    .flex_row()
+    .items_center()
+    .gap(px(10.0))
+    .child(bot_avatar_view(
+        bot.avatar_spec,
+        bot.custom_avatar_data_url.as_deref(),
+        32.0,
+        10.0,
+        cur_theme.is_dark(),
+        bot.mood,
+        Some(bot.runtime_kind.as_str()),
+        bot.runtime_manifest_id.as_deref(),
+        AvatarCornerMarker::StatusDot(tone),
+        p.paper_sunken,
+        p,
+    ))
+    .child(
+        view()
+            .flex_1()
+            .min_w_0()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                text(bot.name.clone())
+                    .text_size(px(FONT_SIZE_BODY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.graphite_base)
+                    .number_of_lines(1),
+            )
+            .when(!bot.summary.is_empty(), |col| {
+                col.child(
+                    text(bot.summary.clone())
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .text_color(p.graphite_soft)
                         .number_of_lines(1),
                 )
-                .when(!bot.summary.is_empty(), |col| {
-                    col.child(
-                        text(bot.summary.clone())
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .text_color(p.graphite_soft)
-                            .number_of_lines(1),
-                    )
-                }),
-        )
-        .when(bot.needs_you_count > 0, |r| {
-            r.child(neutral_badge(theme, bot.needs_you_count.to_string()))
-        })
+            }),
+    )
+    .when(bot.needs_you_count > 0, |r| {
+        r.child(neutral_badge(theme, bot.needs_you_count.to_string()))
+    })
 }
 
 /// Renders the complete Frost v2 Tray Status Popover surface (used inside both the real
@@ -617,32 +614,35 @@ pub fn tray_popover_card(
         let upd_cb = Rc::clone(&on_action);
         let label_text = upd_label.clone();
         body = body.child(
-            view()
-                .w_full()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(RADIUS_ROW))
-                .bg(p.paper_sunken)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .cursor_pointer()
-                .on_press(move || upd_cb(TrayAction::OpenUpdates))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(peer_icon(PeerIconName::Download, 13.0, p.graphite_base))
-                        .child(
-                            text(label_text)
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.graphite_base),
-                        ),
-                )
-                .child(peer_icon(PeerIconName::ChevronRight, 13.0, p.graphite_soft)),
+            crate::ui::controls::PeerSelectableRow::new(
+                theme,
+                crate::ui::controls::RowSurface::Paper,
+                label_text.clone(),
+            )
+            .radius(RADIUS_ROW)
+            .on_press(move || upd_cb(TrayAction::OpenUpdates))
+            .build()
+            .px(px(10.0))
+            .py(px(8.0))
+            .bg(p.paper_sunken)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(peer_icon(PeerIconName::Download, 13.0, p.graphite_base))
+                    .child(
+                        text(label_text)
+                            .text_size(px(FONT_SIZE_MICRO))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.graphite_base),
+                    ),
+            )
+            .child(peer_icon(PeerIconName::ChevronRight, 13.0, p.graphite_soft)),
         );
     }
 
@@ -659,22 +659,27 @@ pub fn tray_popover_card(
             .justify_between()
             .gap(px(8.0))
             .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .cursor_pointer()
-                    .on_press(move || open_auto_cb(TrayAction::OpenAutomations))
-                    .child(peer_icon(PeerIconName::Clock, 13.0, p.graphite_soft))
-                    .child(
-                        text(if zh {
-                            format!("自动化 · {} 项运行中", snap.automation_active_count)
-                        } else {
-                            format!("Automations · {} active", snap.automation_active_count)
-                        })
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_soft),
-                    ),
+                crate::ui::controls::peer_pressable(
+                    theme,
+                    if zh { "自动化" } else { "Automations" },
+                    move || open_auto_cb(TrayAction::OpenAutomations),
+                )
+                .px(px(4.0))
+                .py(px(2.0))
+                .rounded(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(peer_icon(PeerIconName::Clock, 13.0, p.graphite_soft))
+                .child(
+                    text(if zh {
+                        format!("自动化 · {} 项运行中", snap.automation_active_count)
+                    } else {
+                        format!("Automations · {} active", snap.automation_active_count)
+                    })
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .text_color(p.graphite_soft),
+                ),
             )
             .when(snap.automation_active_count > 0 || auto_paused, |row| {
                 row.child(secondary_button(

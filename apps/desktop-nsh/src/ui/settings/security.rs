@@ -416,8 +416,14 @@ pub fn security_settings_view(
                 Some(if zh{"点击键帽录制新组合，按 Esc 取消。"}else{"Click the keys to record. Press Esc to cancel."}.into()),
                 view().flex_row().items_center().gap(px(8.)).child({
                     let recording=use_context::<super::session::OtherDraft>().map(|d|d.recording).unwrap_or_else(||signal(false));
-                    view().flex_row().gap(px(4.)).cursor_pointer().focusable(true).label("emergency-stop-hotkey")
-                    .on_press(move||recording.set(!recording.get_untracked()))
+                    crate::ui::controls::peer_pressable(theme, "emergency-stop-hotkey", move || {
+                        recording.set(!recording.get_untracked())
+                    })
+                    .flex_row()
+                    .gap(px(4.))
+                    .p(px(2.))
+                    .rounded(px(6.))
+                    .focusable(true)
                     .on_key_down(move|ev:&KeyEvent|{
                         if !recording.get_untracked(){return}
                         if ev.key=="Escape"{recording.set(false);return}

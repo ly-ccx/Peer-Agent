@@ -166,14 +166,15 @@ fn zero_dead_control_gate() {
                 )
                 .child(peer_feedback_toast(theme, bus, true, None))
                 .child(text(move || {
+                    // Use thread-local active_count() (this engine thread) rather than the
+                    // process-global motion::counters().1, which sibling tests mutate in parallel.
                     format!(
-                        "calls={} early={} late={} draft={} active={} inflight={}",
+                        "calls={} early={} late={} draft={} active={}",
                         calls.get(),
                         early_spin.get(),
                         late_spin.get(),
                         draft.get(),
                         motion::active_count(),
-                        motion::counters().1
                     )
                 }))
         }
@@ -196,15 +197,16 @@ fn zero_dead_control_gate() {
             "second press while in-flight must be blocked as disabled"
         );
         app.wait(Duration::from_millis(60)).unwrap();
-        app.wait_for("calls=1 early=false late=false draft=保留我的输入草稿 active=0 inflight=0")
+        app.wait_for("calls=1 early=false late=false draft=保留我的输入草稿 active=0")
             .unwrap();
         app.wait(Duration::from_millis(200)).unwrap();
-        app.wait_for("calls=1 early=false late=true draft=保留我的输入草稿 active=0 inflight=0")
+        app.wait_for("calls=1 early=false late=true draft=保留我的输入草稿 active=0")
             .unwrap();
         app.wait_for("已复制").unwrap();
         app.wait(Duration::from_millis(1950)).unwrap();
         assert!(!app.shows("已复制"), "success toast must auto-dismiss");
-        assert_eq!(motion::active_count(), 0);
+        app.wait_for("calls=1 early=false late=true draft=保留我的输入草稿 active=0")
+            .unwrap();
     }
 }
 
@@ -486,4 +488,450 @@ fn token_fanout_bench() {
     assert_eq!(turns.len(), 250);
     let hits = search_matches_iter(msgs.iter(), "微交互", &turns);
     assert_eq!(hits.len(), 250);
+}
+
+#[test]
+fn shell_bot_switch_zero_glass_remount() {
+    use std::sync::atomic::Ordering;
+
+    let mut snap = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh".into(),
+        ..Default::default()
+    };
+    for i in 0..16usize {
+        let ws = format!("ws-bot-{i:02}");
+        snap.bots.push(crate::rpc::BotListItem {
+            workspace_id: ws.clone(),
+            bot_id: format!("bot-{i:02}"),
+            name: Some(format!("助手 {i:02}")),
+            path: format!("/tmp/bot-{i:02}"),
+            ..Default::default()
+        });
+        snap.conversations.insert(
+            ws.clone(),
+            crate::state::ConversationThreadState {
+                messages: vec![ConversationMessage {
+                    id: format!("m-init-{i}"),
+                    role: ConversationRole::Assistant,
+                    content: format!("你好，我是助手 {i:02}"),
+                    ..Default::default()
+                }]
+                .into(),
+                ..Default::default()
+            },
+        );
+        let mut proj = crate::rpc::ProjectionSnapshot::default();
+        proj.items.push(crate::rpc::MatterProjectionItem {
+            matter_id: format!("matter-{i:02}"),
+            number: Some((i + 1) as u32),
+            title: format!("后台任务 {i:02}"),
+            ..Default::default()
+        });
+        snap.projections.insert(ws, proj);
+    }
+
+    let probe = crate::ui::runtime_fields::MountProbe::default();
+    let probe_harness = probe.clone();
+    let bridge = RuntimeBridge::new_isolated();
+    bridge.update_snapshot(|s| *s = snap.clone());
+    let bridge_harness = bridge.clone();
+    let bridge_drive = bridge.clone();
+
+    type ShellSlot = Option<(
+        RuntimeSnapshot,
+        crate::ui::runtime_fields::MountProbe,
+        std::sync::Arc<RuntimeBridge>,
+    )>;
+    static SHELL_INPUT: std::sync::Mutex<ShellSlot> = std::sync::Mutex::new(None);
+    *SHELL_INPUT.lock().unwrap() = Some((snap, probe_harness, bridge_harness));
+    #[component]
+    fn ShellHarness() -> impl IntoElement {
+        let (snap, probe, bridge) = SHELL_INPUT.lock().unwrap().take().unwrap();
+        provide_context(probe);
+        crate::ui::shell::peer_shell_with_bridge(
+            crate::ui::shell::ShellProps {
+                initial_snapshot: Some(snap),
+                subscribe_bridge: true,
+                initial_work_panel_open: true,
+                ..crate::ui::shell::ShellProps::default()
+            },
+            bridge,
+        )
+    }
+
+    let root = nsh_testing::windowed_root::<ShellHarness>();
+    let mut cfg = nsh_engine::EngineConfig::new(root);
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.environment.window = nsh_core::geometry::size(px(1280.0), px(860.0));
+    cfg.clock = nsh_engine::Clock::manual(SystemTime::UNIX_EPOCH);
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.wait_for("助手 00").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+
+    assert_eq!(
+        probe.shell_mounts.load(Ordering::SeqCst),
+        1,
+        "outer three-pane shell must mount strictly once"
+    );
+    assert_eq!(
+        probe.glass_mounts.load(Ordering::SeqCst),
+        1,
+        "NSGlassEffectView carrier must mount strictly once"
+    );
+
+    let frame_before = crate::ui::runtime_fields::FRAME_REMOUNT_COUNT.load(Ordering::Relaxed);
+    // Switch across Bots while pushing concurrent background matter & streaming updates.
+    for i in 0..16usize {
+        bridge_drive.send_ui_command(crate::state::AppCommand::SelectBot(i));
+        let bg_ws = format!("ws-bot-{:02}", (i + 7) % 16);
+        let mid = format!("matter-{:02}", (i + 7) % 16);
+        bridge_drive.update_snapshot(|s| {
+            s.matter_details.insert(
+                mid.clone(),
+                MatterDetailSnapshot {
+                    workspace_id: bg_ws.clone(),
+                    matter_id: mid,
+                    number: (i + 1) as u32,
+                    revision: (i + 2) as u64,
+                    ..Default::default()
+                },
+            );
+            if let Some(p) = s.projections.get_mut(&bg_ws)
+                && let Some(item) = p.items.first_mut()
+            {
+                item.elapsed_label = Some(format!("{}s", 10 + i));
+            }
+        });
+        app.wait(Duration::from_millis(20)).unwrap();
+    }
+    // Also toggle theme and sidebar — glass & three-pane skeleton must stay mounted!
+    bridge_drive.send_ui_command(crate::state::AppCommand::ToggleTheme);
+    bridge_drive.send_ui_command(crate::state::AppCommand::ToggleWorkPanel);
+    bridge_drive.send_ui_command(crate::state::AppCommand::ToggleWorkPanel);
+    app.wait(Duration::from_millis(260)).unwrap();
+
+    assert_eq!(
+        probe.shell_mounts.load(Ordering::SeqCst),
+        1,
+        "outer three-pane shell must never remount across 16-bot switching & background updates"
+    );
+    assert_eq!(
+        probe.glass_mounts.load(Ordering::SeqCst),
+        1,
+        "NSGlassEffectView must never remount across 16-bot switching, theme toggle & updates"
+    );
+    assert_eq!(
+        crate::ui::runtime_fields::FRAME_REMOUNT_COUNT.load(Ordering::Relaxed),
+        frame_before,
+        "FRAME_REMOUNT_COUNT must stay unchanged during bot switching & background updates"
+    );
+}
+
+#[test]
+fn streaming_multi_segment_closed_block_zero_remount() {
+    use crate::ui::conversation::markdown::{
+        KeyedSegment, MessageSegment, provide_frost_text_view_theme, split_streaming_segments,
+        streaming_segments_view,
+    };
+    use std::sync::atomic::Ordering;
+
+    // Build a 16KB+ multi-segment response with headings, prose, code blocks, table, and tail.
+    let block1 = "# 架构复盘\n\n第一段说明系统边界与不变量。";
+    let block2 = "```rust\nfn verify_invariant(x: usize) -> bool {\n    x > 0\n}\n```";
+    let block3 = "| 模块 | 状态 |\n| --- | --- |\n| shell | 零重建 |\n| trace | 虚拟列表 |";
+    let block4 = "```rust\npub fn fast_path() {\n    // zero-clone delta update\n}\n```";
+    let tail_unit = "正在继续流式补充性能剖析与收敛结论。";
+    let full_16k = format!(
+        "{block1}\n\n{block2}\n\n{block3}\n\n{block4}\n\n{}",
+        tail_unit.repeat(320)
+    );
+    assert!(full_16k.len() >= 16_000, "payload must be >= 16KB");
+
+    // Verify stable keys for closed prefix blocks across incremental appends.
+    let early = split_streaming_segments(
+        &format!("{block1}\n\n{block2}\n\n{block3}\n\n{block4}\n\n{tail_unit}"),
+        true,
+    );
+    let late = split_streaming_segments(&full_16k, true);
+    let early_prefix = &early[..early.len() - 1];
+    let late_prefix = &late[..late.len() - 1];
+    assert_eq!(early_prefix.len(), late_prefix.len());
+    for (a, b) in early_prefix.iter().zip(late_prefix.iter()) {
+        assert_eq!(a.key, b.key);
+        assert_eq!(a.segment, b.segment);
+    }
+
+    let probe = crate::ui::runtime_fields::MountProbe::default();
+    let probe_h = probe.clone();
+    let initial_full = format!("{block1}\n\n{block2}\n\n{block3}\n\n{block4}\n\n{tail_unit}");
+    type StreamSlot = Option<(crate::ui::runtime_fields::MountProbe, String, String)>;
+    static STREAM_INPUT: std::sync::Mutex<StreamSlot> = std::sync::Mutex::new(None);
+    *STREAM_INPUT.lock().unwrap() = Some((probe_h, initial_full, tail_unit.repeat(20)));
+    #[component]
+    fn StreamHarness() -> impl IntoElement {
+        let (probe, init_text, tail_chunk) = STREAM_INPUT.lock().unwrap().take().unwrap();
+        provide_context(probe);
+        let theme = signal(FrostTheme::Paper);
+        provide_frost_text_view_theme(theme);
+        let strings = UiStrings::for_locale(Locale::ZhCn);
+        let raw = signal(init_text);
+        let parts = computed(move || split_streaming_segments(&raw.get(), true));
+        let prefix: Memo<Vec<KeyedSegment>> = computed(move || {
+            parts.with(|list| {
+                if matches!(
+                    list.last().map(|s| &s.segment),
+                    Some(MessageSegment::Markdown(_))
+                ) {
+                    list[..list.len() - 1].to_vec()
+                } else {
+                    list.clone()
+                }
+            })
+        });
+        let tail = computed(move || {
+            parts.with(|list| match list.last().map(|s| &s.segment) {
+                Some(MessageSegment::Markdown(t)) => Some(t.clone()),
+                _ => None,
+            })
+        });
+        let step = signal(0usize);
+        let advance = move || {
+            let n = step.get_untracked() + 1;
+            step.set(n);
+            raw.update(|buf| buf.push_str(&tail_chunk));
+        };
+        view()
+            .flex_col()
+            .child(
+                PeerButton::secondary(theme, "append-delta")
+                    .on_press(advance)
+                    .build(),
+            )
+            .child(text(move || format!("step={}", step.get())))
+            .child(streaming_segments_view(
+                theme,
+                strings,
+                prefix,
+                tail,
+                crate::ui::airspace::OverlayAirspaceCoordinator::new(),
+                Rc::new(|_| {}),
+                None,
+            ))
+    }
+    let root = nsh_testing::windowed_root::<StreamHarness>();
+    let mut cfg = nsh_engine::EngineConfig::new(root);
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.environment.window = nsh_core::geometry::size(px(900.0), px(900.0));
+    cfg.clock = nsh_engine::Clock::manual(SystemTime::UNIX_EPOCH);
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.wait_for("append-delta").unwrap();
+    let mounted_initial = probe.prefix_block_mounts.load(Ordering::SeqCst);
+    assert!(
+        mounted_initial >= 4,
+        "expected closed heading/prose/code/table prefix blocks mounted, got {mounted_initial}"
+    );
+    // Stream 16 more chunks (~16KB total) and assert ZERO remounts of closed prefix blocks.
+    for s in 1..=16 {
+        app.press("append-delta").unwrap();
+        app.wait_for(&format!("step={s}")).unwrap();
+    }
+    assert_eq!(
+        probe.prefix_block_mounts.load(Ordering::SeqCst),
+        mounted_initial,
+        "closed leading paragraphs/code blocks/tables must have 0 remounts while tail streams"
+    );
+}
+
+#[test]
+fn trace_81_steps_virtualized_render_budget() {
+    use crate::rpc::{QuietStepItem, QuietStepStatus};
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    let probe = crate::ui::runtime_fields::MountProbe::default();
+    let probe_h = probe.clone();
+    let steps: Vec<QuietStepItem> = (0..81)
+        .map(|i| QuietStepItem {
+            id: format!("step-{i:03}"),
+            tool_name: if i % 3 == 0 {
+                "read_file".into()
+            } else if i % 3 == 1 {
+                "run_command".into()
+            } else {
+                "thinking".into()
+            },
+            args_summary: format!(r#"{{"path":"/tmp/file_{i}.rs"}}"#),
+            result_summary: format!("step {i} ok"),
+            status: QuietStepStatus::Done,
+            duration_ms: Some(120 + (i as u64) * 5),
+            ..Default::default()
+        })
+        .collect();
+
+    let start = Instant::now();
+    type TraceSlot = Option<(crate::ui::runtime_fields::MountProbe, Vec<QuietStepItem>)>;
+    static TRACE_INPUT: std::sync::Mutex<TraceSlot> = std::sync::Mutex::new(None);
+    *TRACE_INPUT.lock().unwrap() = Some((probe_h, steps));
+    #[component]
+    fn TraceHarness() -> impl IntoElement {
+        let (probe, steps) = TRACE_INPUT.lock().unwrap().take().unwrap();
+        provide_context(probe);
+        let theme = signal(FrostTheme::Paper);
+        let strings = UiStrings::for_locale(Locale::ZhCn);
+        let data = signal(Some(crate::ui::conversation::quiet_rail::trace_panel_data(
+            steps,
+        )));
+        let memo = computed(move || data.get());
+        view().w(px(400.0)).h(px(680.0)).flex_col().child(
+            crate::ui::conversation::quiet_rail::trace_body_for_test(theme, strings, memo),
+        )
+    }
+    let root = nsh_testing::windowed_root::<TraceHarness>();
+    let mut cfg = nsh_engine::EngineConfig::new(root);
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.environment.window = nsh_core::geometry::size(px(400.0), px(680.0));
+    cfg.clock = nsh_engine::Clock::manual(SystemTime::UNIX_EPOCH);
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.wait_for("全部事件").unwrap();
+    app.press("全部事件").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    let elapsed = start.elapsed();
+    let mounted = probe.trace_row_mounts.load(Ordering::SeqCst);
+    assert!(
+        mounted > 0 && mounted < 81,
+        "81-step trace must sparsely virtualize via list (mounted={mounted}, expected < 81)"
+    );
+    assert!(
+        elapsed < Duration::from_millis(2000),
+        "81-step trace virtual render exceeded budget: {elapsed:?}"
+    );
+}
+
+#[test]
+fn entity_signals_and_work_panel_checkout_dedupe() {
+    let mut s = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        ..Default::default()
+    };
+    let ws1 = "ws-entity-1".to_owned();
+    let ws2 = "ws-entity-2".to_owned();
+    for ws in [&ws1, &ws2] {
+        s.bots.push(crate::rpc::BotListItem {
+            workspace_id: ws.clone(),
+            name: Some(ws.clone()),
+            ..Default::default()
+        });
+        s.conversations.insert(ws.clone(), Default::default());
+        let mut p = crate::rpc::ProjectionSnapshot::default();
+        p.items.push(crate::rpc::MatterProjectionItem {
+            matter_id: format!("m-{ws}"),
+            number: Some(1),
+            title: format!("Task {ws}"),
+            ..Default::default()
+        });
+        s.projections.insert(ws.clone(), p);
+    }
+    let gate_1 = sample_gate(DecisionGateStatus::Open, false);
+    s.conversations
+        .get_mut(&ws1)
+        .unwrap()
+        .decisions
+        .push(gate_1);
+
+    type EntitySlot = Option<(RuntimeSnapshot, String, String)>;
+    static ENTITY_INPUT: std::sync::Mutex<EntitySlot> = std::sync::Mutex::new(None);
+    *ENTITY_INPUT.lock().unwrap() = Some((s, ws1, ws2));
+    #[component]
+    fn EntityHarness() -> impl IntoElement {
+        let (s, ws1_c, ws2_c) = ENTITY_INPUT.lock().unwrap().take().unwrap();
+        let fields = RuntimeFields::new(&s);
+        let tail_1 = fields.streaming_tail(&ws1_c);
+        let tail_2 = fields.streaming_tail(&ws2_c);
+        let thread_tail_1 = fields.active_thread_tail(&ws1_c);
+        let detail_1 = fields.matter_detail("m-ws-entity-1");
+        let detail_2 = fields.matter_detail("m-ws-entity-2");
+        let gate_sig = fields.decision_gate("gate-1");
+        let bot_1 = fields.bot_row(&ws1_c);
+        let bot_2 = fields.bot_row(&ws2_c);
+        let m_1 = fields.matter_item("m-ws-entity-1");
+        let m_2 = fields.matter_item("m-ws-entity-2");
+        let live_hits = signal(0u32);
+        let tail2_hits = signal(0u32);
+        let detail2_hits = signal(0u32);
+        let bot2_hits = signal(0u32);
+        let m2_hits = signal(0u32);
+        effect(move || {
+            let _ = fields.live.get();
+            live_hits.update(|v| *v += 1);
+        });
+        effect(move || {
+            let _ = tail_2.get();
+            tail2_hits.update(|v| *v += 1);
+        });
+        effect(move || {
+            let _ = detail_2.get();
+            detail2_hits.update(|v| *v += 1);
+        });
+        effect(move || {
+            let _ = bot_2.get();
+            bot2_hits.update(|v| *v += 1);
+        });
+        effect(move || {
+            let _ = m_2.get();
+            m2_hits.update(|v| *v += 1);
+        });
+        let _ = (bot_1, m_1);
+        let check = signal(false);
+        let ws1_f = ws1_c.clone();
+        set_timeout(Duration::from_millis(5), move || {
+            let live_0 = live_hits.get_untracked();
+            let t2_0 = tail2_hits.get_untracked();
+            let d2_0 = detail2_hits.get_untracked();
+            let b2_0 = bot2_hits.get_untracked();
+            let m2_0 = m2_hits.get_untracked();
+            // O(1) streaming tail update must NOT wake live or unrelated workspace tail!
+            fields.publish_streaming_tail(
+                &ws1_f,
+                "delta-hello".into(),
+                Some(ConversationMessage {
+                    id: "tail-1".into(),
+                    role: ConversationRole::Assistant,
+                    content: "delta-hello".into(),
+                    streaming: true,
+                    ..Default::default()
+                }),
+            );
+            assert_eq!(tail_1.get_untracked(), "delta-hello");
+            assert_eq!(thread_tail_1.get_untracked().unwrap().id.as_str(), "tail-1");
+            assert_eq!(live_hits.get_untracked(), live_0);
+            assert_eq!(tail2_hits.get_untracked(), t2_0);
+            // O(1) single-matter detail update must NOT wake live or sibling matter detail!
+            fields.publish_matter_detail(
+                "m-ws-entity-1",
+                MatterDetailSnapshot {
+                    workspace_id: ws1_f,
+                    matter_id: "m-ws-entity-1".into(),
+                    revision: 42,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(detail_1.get_untracked().unwrap().revision, 42);
+            assert_eq!(live_hits.get_untracked(), live_0);
+            assert_eq!(detail2_hits.get_untracked(), d2_0);
+            assert_eq!(bot2_hits.get_untracked(), b2_0);
+            assert_eq!(m2_hits.get_untracked(), m2_0);
+            assert!(gate_sig.get_untracked().is_some());
+            check.set(true);
+        });
+        text(move || if check.get() { "entity-ok" } else { "pending" })
+    }
+    let root = nsh_testing::windowed_root::<EntityHarness>();
+    let mut cfg = nsh_engine::EngineConfig::new(root);
+    cfg.clock = nsh_engine::Clock::manual(SystemTime::UNIX_EPOCH);
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.wait(Duration::from_millis(20)).unwrap();
+    app.wait_for("entity-ok").unwrap();
 }

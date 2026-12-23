@@ -96,63 +96,60 @@ pub fn new_bot_defaults(
         }
     });
     let label = if zh { "默认与备选" } else { "Defaults" };
-    let trigger = view()
-        .element_ref(&button)
-        .test_id("engine-defaults-trigger")
-        .label(label)
-        .cursor_pointer()
-        .flex_row()
-        .items_center()
-        .gap(px(7.))
-        .px(px(11.))
-        .h(px(30.))
-        .rounded(px(9.))
-        .bg(move || {
-            if open.get() {
-                p.paper_raised
-            } else {
-                p.control_fill
-            }
-        })
-        .hover(move |s| s.bg(p.control_hover))
-        .on_press(move || open.set(!open.get_untracked()))
-        .child(text(label).text_size(px(11.5)).text_color(p.graphite_soft))
-        .child(view().w(px(1.)).h(px(11.)).bg(p.hairline))
-        .child(dynamic(move || {
-            let (kind, manifest, model, _) =
-                crate::ui::composer::runtime_capsule::resolve_capsule_summary(
-                    &catalog,
-                    primary_binding.get().as_ref(),
-                    strings,
-                );
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(5.))
-                .child(executor_brand_icon(
-                    &kind,
-                    manifest.as_deref(),
-                    15.,
-                    theme.get().is_dark(),
-                ))
-                .child(
-                    text(model)
-                        .max_w(px(200.))
-                        .truncate()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.graphite_base),
-                )
-                .child(peer_icon(
-                    if open.get() {
-                        PeerIconName::ChevronUp
-                    } else {
-                        PeerIconName::ChevronDown
-                    },
-                    12.,
-                    p.graphite_soft,
-                ))
-        }));
+    let trigger =
+        crate::ui::controls::peer_pressable(theme, label, move || open.set(!open.get_untracked()))
+            .element_ref(&button)
+            .test_id("engine-defaults-trigger")
+            .flex_row()
+            .items_center()
+            .gap(px(7.))
+            .px(px(11.))
+            .h(px(30.))
+            .rounded(px(9.))
+            .bg(move || {
+                if open.get() {
+                    p.paper_raised
+                } else {
+                    p.control_fill
+                }
+            })
+            .child(text(label).text_size(px(11.5)).text_color(p.graphite_soft))
+            .child(view().w(px(1.)).h(px(11.)).bg(p.hairline))
+            .child(dynamic(move || {
+                let (kind, manifest, model, _) =
+                    crate::ui::composer::runtime_capsule::resolve_capsule_summary(
+                        &catalog,
+                        primary_binding.get().as_ref(),
+                        strings,
+                    );
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(executor_brand_icon(
+                        &kind,
+                        manifest.as_deref(),
+                        15.,
+                        theme.get().is_dark(),
+                    ))
+                    .child(
+                        text(model)
+                            .max_w(px(200.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.graphite_base),
+                    )
+                    .child(peer_icon(
+                        if open.get() {
+                            PeerIconName::ChevronUp
+                        } else {
+                            PeerIconName::ChevronDown
+                        },
+                        12.,
+                        p.graphite_soft,
+                    ))
+            }));
     let presence = crate::ui::motion::Presence::popover(move || open.get());
     let layer = when(
         move || presence.mounted.get(),
@@ -195,7 +192,11 @@ pub fn new_bot_defaults(
                 .h_full()
                 .on_cancel(dismiss)
                 .pointer_events(move || presence.pointer())
-                .child(view().absolute().inset_0().on_press(dismiss))
+                .child(
+                    crate::ui::controls::PeerOverlayBackdrop::transparent(dismiss)
+                        .interactive_when(move || presence.interactive.get())
+                        .build(),
+                )
                 .child(
                     presence
                         .bind(view().absolute())

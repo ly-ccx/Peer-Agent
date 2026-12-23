@@ -467,69 +467,67 @@ pub fn global_search_modal_overlay(
                     let mut col = view().w_full().flex_col().gap(px(2.0));
                     for (idx, hit) in hits.iter().enumerate() {
                         let is_active = idx == cur_idx;
-                        let hover_bg = pal.menu_item_hover;
+                        let _hover_bg = pal.menu_item_hover;
                         let jump_cb = Rc::clone(&jump_click);
                         let close_cb = Rc::clone(&close_click);
                         let action_opt = hit_to_jump_action(hit);
 
                         col = col.child(
-                            view()
-                                .w_full()
-                                .px(px(10.0))
-                                .py(px(8.0))
-                                .rounded(px(RADIUS_ROW))
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(10.0))
-                                .cursor_pointer()
-                                .bg(if is_active {
-                                    pal.control_fill
-                                } else {
-                                    pal.paper_raised.opacity(0.0)
-                                })
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_press(move || {
-                                    if let Some(ref act) = action_opt {
-                                        jump_cb(act.clone());
-                                        close_cb();
-                                    }
-                                })
-                                .label(hit.title.clone())
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(9.0))
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(peer_icon(
-                                            category_icon(hit.category),
-                                            14.0,
-                                            pal.graphite_soft,
-                                        ))
-                                        .child(
-                                            view()
-                                                .flex_col()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .gap(px(2.0))
-                                                .child(
-                                                    text(hit.title.clone())
-                                                        .text_size(px(FONT_SIZE_BODY))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .truncate()
-                                                        .text_color(pal.graphite_base),
-                                                )
-                                                .child(
-                                                    text(hit.subtitle.clone())
-                                                        .text_size(px(FONT_SIZE_MICRO))
-                                                        .truncate()
-                                                        .text_color(pal.graphite_soft),
-                                                ),
-                                        ),
-                                )
-                                .child(neutral_badge(theme, category_label(hit.category, is_zh))),
+                            crate::ui::controls::PeerSelectableRow::new(
+                                theme,
+                                crate::ui::controls::RowSurface::Paper,
+                                hit.title.clone(),
+                            )
+                            .selected(is_active)
+                            .radius(RADIUS_ROW)
+                            .on_press(move || {
+                                if let Some(ref act) = action_opt {
+                                    jump_cb(act.clone());
+                                    close_cb();
+                                }
+                            })
+                            .build()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .when(is_active, |v| v.bg(pal.control_fill))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(9.0))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(peer_icon(
+                                        category_icon(hit.category),
+                                        14.0,
+                                        pal.graphite_soft,
+                                    ))
+                                    .child(
+                                        view()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .gap(px(2.0))
+                                            .child(
+                                                text(hit.title.clone())
+                                                    .text_size(px(FONT_SIZE_BODY))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .truncate()
+                                                    .text_color(pal.graphite_base),
+                                            )
+                                            .child(
+                                                text(hit.subtitle.clone())
+                                                    .text_size(px(FONT_SIZE_MICRO))
+                                                    .truncate()
+                                                    .text_color(pal.graphite_soft),
+                                            ),
+                                    ),
+                            )
+                            .child(neutral_badge(theme, category_label(hit.category, is_zh))),
                         );
                     }
                     col
@@ -564,18 +562,15 @@ pub fn global_search_modal_overlay(
             view()
                 .absolute()
                 .inset_0()
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .bg(p.modal_scrim)
-                        .bind_opacity(&presence.scrim)
-                        .pointer_events(nsh_core::PointerEvents::None),
-                )
                 .items_center()
                 .pt(px(96.0))
-                .on_press(move || close_bg())
-                .child(presence.bind(view().on_press(|| {}).child(palette_card))),
+                .child(
+                    crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_bg())
+                        .scrim_opacity(presence.scrim)
+                        .interactive_when(move || presence.interactive.get())
+                        .build(),
+                )
+                .child(presence.bind(crate::ui::controls::peer_overlay_content(palette_card))),
         )
         .into_element()
 }

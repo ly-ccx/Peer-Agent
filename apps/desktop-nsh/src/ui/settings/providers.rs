@@ -198,7 +198,7 @@ pub fn providers_settings_view(
     for prov in &providers {
         let gid = prov.group_id.clone();
         let prov_clone = prov.clone();
-        let hover_bg = p.paper_hover;
+        let _hover_bg = p.paper_hover;
         let (subtitle_text, tone) = provider_directory_subtitle(prov, zh);
 
         list_rows = list_rows.child(dynamic(move || {
@@ -208,103 +208,98 @@ pub fn providers_settings_view(
             let snap = prov_clone.clone();
             let sub = subtitle_text.clone();
 
-            view()
-                .w_full()
-                .px(px(10.0))
-                .py(px(9.0))
-                .rounded(px(RADIUS_ROW))
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .cursor_pointer()
-                .bg(if is_sel {
-                    theme.get().selected_on_card()
-                } else {
-                    pal.paper_sunken.opacity(0.0)
-                })
-                .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
-                .on_press(move || {
-                    adding.set(None);
-                    selected_group_id.set(snap.group_id.clone());
-                    editing_name.set(snap.name.clone());
-                    editing_url.set(snap.base_url.clone());
-                    editing_key.set(String::new());
-                    new_model_draft.set(String::new());
-                    budget_draft.set(snap.monthly_budget_limit.clone().unwrap_or_default());
-                    dirty.set(false);
-                })
-                .label(prov_clone.name.clone())
-                .child(
-                    view()
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .rounded(px(8.0))
-                        .bg(if is_sel {
-                            pal.control_fill
-                        } else {
-                            pal.paper_sunken
-                        })
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .child(llm_provider_brand_icon(
-                            Some(prov_clone.channel_id.as_str()),
-                            Some(prov_clone.name.as_str()),
-                            prov_clone.service_template_id.as_deref(),
-                            Some(prov_clone.base_url.as_str()),
-                            None,
-                            18.0,
-                            dark,
-                        )),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w_0()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .child(
-                                    text(prov_clone.name.clone())
-                                        .text_size(px(FONT_SIZE_BODY))
-                                        .font_weight(if is_sel {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .truncate()
-                                        .flex_1()
-                                        .text_color(pal.graphite_base),
-                                )
-                                .when(prov_clone.is_default, |r| {
-                                    r.child(neutral_badge(
-                                        theme,
-                                        if zh { "默认" } else { "Default" },
-                                    ))
-                                }),
-                        )
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(status_dot(tone, 6.0, None, pal))
-                                .child(
-                                    text(sub)
-                                        .text_size(px(FONT_SIZE_MICRO))
-                                        .truncate()
-                                        .flex_1()
-                                        .text_color(pal.graphite_soft),
-                                ),
-                        ),
-                )
+            crate::ui::controls::PeerSelectableRow::new(
+                theme,
+                crate::ui::controls::RowSurface::Paper,
+                prov_clone.name.clone(),
+            )
+            .selected(is_sel)
+            .radius(RADIUS_ROW)
+            .on_press(move || {
+                adding.set(None);
+                selected_group_id.set(snap.group_id.clone());
+                editing_name.set(snap.name.clone());
+                editing_url.set(snap.base_url.clone());
+                editing_key.set(String::new());
+                new_model_draft.set(String::new());
+                budget_draft.set(snap.monthly_budget_limit.clone().unwrap_or_default());
+                dirty.set(false);
+            })
+            .build()
+            .px(px(10.0))
+            .py(px(9.0))
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .when(is_sel, |r| r.bg(theme.get().selected_on_card()))
+            .child(
+                view()
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded(px(8.0))
+                    .bg(if is_sel {
+                        pal.control_fill
+                    } else {
+                        pal.paper_sunken
+                    })
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(llm_provider_brand_icon(
+                        Some(prov_clone.channel_id.as_str()),
+                        Some(prov_clone.name.as_str()),
+                        prov_clone.service_template_id.as_deref(),
+                        Some(prov_clone.base_url.as_str()),
+                        None,
+                        18.0,
+                        dark,
+                    )),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                text(prov_clone.name.clone())
+                                    .text_size(px(FONT_SIZE_BODY))
+                                    .font_weight(if is_sel {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .truncate()
+                                    .flex_1()
+                                    .text_color(pal.graphite_base),
+                            )
+                            .when(prov_clone.is_default, |r| {
+                                r.child(neutral_badge(theme, if zh { "默认" } else { "Default" }))
+                            }),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(status_dot(tone, 6.0, None, pal))
+                            .child(
+                                text(sub)
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .truncate()
+                                    .flex_1()
+                                    .text_color(pal.graphite_soft),
+                            ),
+                    ),
+            )
         }));
     }
 

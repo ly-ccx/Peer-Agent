@@ -27,8 +27,8 @@ use crate::{
         icons::{PeerIconName, peer_icon},
         theme::{
             FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostTheme,
-            RADIUS_CONTROL, RADIUS_INSET, RADIUS_PANEL, RADIUS_PILL, RADIUS_POPOVER, RADIUS_ROW,
-            StatusTone, popover_shadow,
+            RADIUS_INSET, RADIUS_PANEL, RADIUS_PILL, RADIUS_POPOVER, RADIUS_ROW, StatusTone,
+            popover_shadow,
         },
     },
 };
@@ -147,23 +147,19 @@ pub fn fda_drag_guide_card(
 
     if compact_popup {
         let on_close = on_action.clone();
-        header = header.child(
-            view()
-                .w(px(26.0))
-                .h(px(26.0))
-                .rounded(px(RADIUS_CONTROL))
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.control_hover))
-                .on_press(move || on_close(FdaGuideAction::Dismiss))
-                .label(if zh {
-                    "关闭引导浮窗"
-                } else {
-                    "Close FDA guide"
-                })
-                .child(peer_icon(PeerIconName::Close, 13.0, p.graphite_soft)),
-        );
+        header = header.child(crate::ui::controls::icon_button(
+            signal(theme),
+            PeerIconName::Close,
+            13.0,
+            26.0,
+            if zh {
+                "关闭引导浮窗"
+            } else {
+                "Close FDA guide"
+            },
+            || false,
+            move || on_close(FdaGuideAction::Dismiss),
+        ));
     }
 
     let on_reveal = on_action.clone();
@@ -212,35 +208,20 @@ pub fn fda_drag_guide_card(
                 ),
         )
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(RADIUS_CONTROL))
-                .bg(p.control_fill)
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.control_hover))
-                .focus_visible(move |s| {
-                    s.outline(px(2.0))
-                        .outline_offset(px(1.0))
-                        .outline_color(p.focus_ring)
-                })
-                .test_id(if compact_popup {
-                    "guide-reveal"
-                } else {
-                    "card-reveal"
-                })
-                .on_press(move || on_reveal(FdaGuideAction::RevealAppInFinder))
-                .label(if zh { "定位应用" } else { "Reveal App" })
-                .child(peer_icon(PeerIconName::FolderOpen, 13.0, p.graphite_base))
-                .child(
-                    text(if zh { "定位应用" } else { "Reveal App" })
-                        .text_size(px(FONT_SIZE_META))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.graphite_base),
-                ),
+            crate::ui::controls::PeerButton::secondary(
+                signal(theme),
+                if zh { "定位应用" } else { "Reveal App" },
+            )
+            .icon_leading(PeerIconName::FolderOpen, 13.0)
+            .height(28.0)
+            .padding_x(10.0)
+            .on_press(move || on_reveal(FdaGuideAction::RevealAppInFinder))
+            .build()
+            .test_id(if compact_popup {
+                "guide-reveal"
+            } else {
+                "card-reveal"
+            }),
         );
 
     let steps_list: [(&str, &str); 3] = if zh {
@@ -340,101 +321,53 @@ pub fn fda_drag_guide_card(
         .flex_wrap()
         .gap(px(8.0))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(12.0))
-                .py(px(7.0))
-                .rounded(px(RADIUS_CONTROL))
-                .bg(p.keycap_bg)
-                .cursor_pointer()
-                .focus_visible(move |s| {
-                    s.outline(px(2.0))
-                        .outline_offset(px(1.0))
-                        .outline_color(p.focus_ring)
-                })
-                .test_id(if compact_popup {
-                    "guide-settings"
-                } else {
-                    "card-settings"
-                })
-                .on_press(move || on_open_settings(FdaGuideAction::OpenSystemSettings))
-                .label(if zh {
+            crate::ui::controls::PeerButton::primary(
+                signal(theme),
+                if zh {
                     "打开系统设置"
                 } else {
                     "Open System Settings"
-                })
-                .child(peer_icon(PeerIconName::ExternalLink, 13.0, p.keycap_fg))
-                .child(
-                    text(if zh {
-                        "打开系统设置"
-                    } else {
-                        "Open System Settings"
-                    })
-                    .text_size(px(FONT_SIZE_META))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.keycap_fg),
-                ),
+                },
+            )
+            .icon_leading(PeerIconName::ExternalLink, 13.0)
+            .height(30.0)
+            .padding_x(12.0)
+            .on_press(move || on_open_settings(FdaGuideAction::OpenSystemSettings))
+            .build()
+            .test_id(if compact_popup {
+                "guide-settings"
+            } else {
+                "card-settings"
+            }),
         )
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(12.0))
-                .py(px(7.0))
-                .rounded(px(RADIUS_CONTROL))
-                .bg(p.control_fill)
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.control_hover))
-                .focus_visible(move |s| {
-                    s.outline(px(2.0))
-                        .outline_offset(px(1.0))
-                        .outline_color(p.focus_ring)
-                })
-                .test_id(if compact_popup {
-                    "guide-probe"
-                } else {
-                    "card-probe"
-                })
-                .on_press(move || on_recheck(FdaGuideAction::RecheckPermissions))
-                .label(if zh { "立即复检" } else { "Re-check Now" })
-                .child(peer_icon(PeerIconName::Refresh, 13.0, p.graphite_base))
-                .child(
-                    text(if zh { "立即复检" } else { "Re-check Now" })
-                        .text_size(px(FONT_SIZE_META))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.graphite_base),
-                ),
+            crate::ui::controls::PeerButton::secondary(
+                signal(theme),
+                if zh { "立即复检" } else { "Re-check Now" },
+            )
+            .icon_leading(PeerIconName::Refresh, 13.0)
+            .height(30.0)
+            .padding_x(12.0)
+            .on_press(move || on_recheck(FdaGuideAction::RecheckPermissions))
+            .build()
+            .test_id(if compact_popup {
+                "guide-probe"
+            } else {
+                "card-probe"
+            }),
         );
 
     if !compact_popup {
         actions = actions.child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(RADIUS_CONTROL))
-                .bg(p.control_fill)
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.control_hover))
-                .focus_visible(move |s| {
-                    s.outline(px(2.0))
-                        .outline_offset(px(1.0))
-                        .outline_color(p.focus_ring)
-                })
-                .on_press(move || on_float(FdaGuideAction::TogglePopup))
-                .label(if zh { "浮窗引导" } else { "Floating Guide" })
-                .child(peer_icon(PeerIconName::Monitor, 13.0, p.graphite_soft))
-                .child(
-                    text(if zh { "浮窗引导" } else { "Floating Guide" })
-                        .text_size(px(FONT_SIZE_META))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.graphite_base),
-                ),
+            crate::ui::controls::PeerButton::secondary(
+                signal(theme),
+                if zh { "浮窗引导" } else { "Floating Guide" },
+            )
+            .icon_leading(PeerIconName::Monitor, 13.0)
+            .height(30.0)
+            .padding_x(10.0)
+            .on_press(move || on_float(FdaGuideAction::TogglePopup))
+            .build(),
         );
     }
 

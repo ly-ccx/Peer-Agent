@@ -6,13 +6,20 @@
 
 #![forbid(unsafe_code)]
 
+use std::rc::Rc;
+
 use nsh_base::collapsible;
 use nsh_core::{
-    element::{ElementRef, LayoutTransition, Spring, View},
+    PointerEvents,
+    color::Hsla,
+    element::{AnimatedValue, ElementRef, LayoutTransition, Spring, View, overlay},
     prelude::*,
 };
 
-use crate::ui::motion::{DURATION_COLLAPSE_MS, DURATION_MORPH_MS, Presence, reduced};
+use crate::ui::{
+    motion::{DURATION_COLLAPSE_MS, DURATION_MORPH_MS, Presence, reduced},
+    theme::FrostTheme,
+};
 
 /// Thin Frost alias over [`Presence`] with `inline()` (`150/120ms`) and `toast()` (`160/130ms`).
 pub use crate::ui::motion::Presence as PeerPresence;
@@ -78,6 +85,127 @@ pub fn peer_inline_presence(
         move || presence.mounted.get(),
         move || presence.bind(content()).into_element(),
     ))
+}
+
+/// Unified Frost v2 overlay backdrop primitive (`PeerOverlayBackdrop`) for modals,
+/// drawers, and floating popovers.
+///
+/// Centralizes:
+/// - `Escape` dismissal (`on_cancel`)
+/// - Optional scrim fade opacity (`Presence::scrim`)
+/// - Accessibility hiding so screen readers remain inside the dialog
+/// - Pointer capture preventing click-through to underlying surfaces
+/// - Click-outside dismissal paired with [`peer_overlay_content`].
+pub struct PeerOverlayBackdrop {
+    bg: Option<Rc<dyn Fn() -> Hsla>>,
+    scrim_opacity: Option<AnimatedValue>,
+    interactive: Option<Rc<dyn Fn() -> bool>>,
+    on_dismiss: Rc<dyn Fn()>,
+}
+
+impl PeerOverlayBackdrop {
+    /// Theme-aware modal/drawer scrim backdrop (`FrostPalette::modal_scrim`).
+    pub fn scrim(theme: Signal<FrostTheme>, on_dismiss: impl Fn() + 'static) -> Self {
+        Self {
+            bg: Some(Rc::new(move || theme.get().palette().modal_scrim)),
+            scrim_opacity: None,
+            interactive: None,
+            on_dismiss: Rc::new(on_dismiss),
+        }
+    }
+
+    /// Transparent click-outside dismissal layer for anchored popovers and menus.
+    pub fn transparent(on_dismiss: impl Fn() + 'static) -> Self {
+        Self {
+            bg: None,
+            scrim_opacity: None,
+            interactive: None,
+            on_dismiss: Rc::new(on_dismiss),
+        }
+    }
+
+    /// Overrides the backdrop fill color (e.g. subtle tinted inline guide scrim).
+    pub fn color(mut self, bg: impl Fn() -> Hsla + 'static) -> Self {
+        self.bg = Some(Rc::new(bg));
+        self
+    }
+
+    /// Binds backdrop opacity to a finite [`Presence::scrim`] driver.
+    pub fn scrim_opacity(mut self, value: AnimatedValue) -> Self {
+        self.scrim_opacity = Some(value);
+        self
+    }
+
+    /// Controls whether the backdrop accepts pointer events and stays visible to AT.
+    pub fn interactive_when(mut self, f: impl Fn() -> bool + 'static) -> Self {
+        self.interactive = Some(Rc::new(f));
+        self
+    }
+
+    /// Builds the full-bleed backdrop layer (safe to place beneath modal or popover cards).
+    pub fn build(self) -> View {
+        let dismiss = self.on_dismiss;
+        let interactive_ptr = self.interactive.clone();
+        let interactive_at = self.interactive;
+        let mut layer = view()
+            .absolute()
+            .inset_0()
+            .accessibility_elements_hidden(move || interactive_at.as_ref().is_none_or(|f| !f()));
+        if let Some(bg) = self.bg {
+            layer = layer.bg(move || bg());
+        }
+        if let Some(opacity) = self.scrim_opacity {
+            layer = layer.bind_opacity(&opacity);
+        }
+        if let Some(interactive) = interactive_ptr {
+            layer = layer.pointer_events(move || {
+                if interactive() {
+                    PointerEvents::Auto
+                } else {
+                    PointerEvents::None
+                }
+            });
+        } else {
+            layer = layer.pointer_events(PointerEvents::Auto);
+        }
+        layer.on_press(move || dismiss())
+    }
+
+    /// Convenience host combining the backdrop with a centered, click-absorbing modal card.
+    pub fn wrap_modal(self, content: impl IntoElement) -> nsh_core::element::Overlay {
+        let dismiss_esc = Rc::clone(&self.on_dismiss);
+        let interactive = self.interactive.clone();
+        let interactive_at = self.interactive.clone();
+        let mut host = overlay()
+            .w_full()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .on_cancel(move || dismiss_esc());
+        if let Some(inter) = interactive {
+            host = host.pointer_events(move || {
+                if inter() {
+                    PointerEvents::Auto
+                } else {
+                    PointerEvents::None
+                }
+            });
+        }
+        if let Some(inter) = interactive_at {
+            host = host.accessibility_elements_hidden(move || !inter());
+        }
+        host.child(self.build())
+            .child(peer_overlay_content(content))
+    }
+}
+
+/// Click-absorbing wrapper for modal/drawer card content layered over
+/// [`PeerOverlayBackdrop`] so clicks inside the dialog never bleed through.
+pub fn peer_overlay_content(content: impl IntoElement) -> View {
+    view()
+        .pointer_events(PointerEvents::Auto)
+        .on_press(|| {})
+        .child(content)
 }
 
 #[cfg(test)]

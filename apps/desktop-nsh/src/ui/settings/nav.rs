@@ -135,8 +135,8 @@ pub fn settings_nav_sidebar(
     on_back: Rc<dyn Fn()>,
 ) -> View {
     let p = crate::ui::surface_effects::sidebar(theme.get());
-    let hover_bg = p.chrome_glass_hover;
-    let ring = p.focus_ring;
+    let _hover_bg = p.chrome_glass_hover;
+    let _ring = p.focus_ring;
     let back_cb = Rc::clone(&on_back);
 
     view()
@@ -155,29 +155,24 @@ pub fn settings_nav_sidebar(
                 .items_center()
                 .window_drag(true)
                 .child(
-                    view()
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(RADIUS_CHIP))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .focus_visible(move |s| {
-                            s.outline(px(2.0))
-                                .outline_offset(px(1.0))
-                                .outline_color(ring)
-                        })
-                        .on_press(move || back_cb())
-                        .label(if zh { "返回对话" } else { "Back" })
-                        .child(peer_icon(PeerIconName::Back, 15.0, p.graphite_soft))
-                        .child(
-                            text(if zh { "设置" } else { "Settings" })
-                                .text_size(px(FONT_SIZE_TITLE))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.graphite_base),
-                        ),
+                    crate::ui::controls::peer_pressable(
+                        theme,
+                        if zh { "返回对话" } else { "Back" },
+                        move || back_cb(),
+                    )
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(RADIUS_CHIP))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(peer_icon(PeerIconName::Back, 15.0, p.graphite_soft))
+                    .child(
+                        text(if zh { "设置" } else { "Settings" })
+                            .text_size(px(FONT_SIZE_TITLE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.graphite_base),
+                    ),
                 ),
         )
         // Borderless concave search box
@@ -256,45 +251,37 @@ pub fn settings_nav_sidebar(
                         for (sec, label) in grp.items {
                             let is_active = sec == current;
                             let sel_cb = Rc::clone(&on_select);
-                            let row_hover = pal.chrome_glass_hover;
-                            let row_ring = pal.focus_ring;
+                            let _row_hover = pal.chrome_glass_hover;
+                            let _row_ring = pal.focus_ring;
                             grp_col = grp_col.child(
-                                view()
-                                    .w_full()
-                                    .h(px(32.0))
-                                    .px(px(10.0))
-                                    .rounded(px(RADIUS_ROW))
-                                    .flex_row()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .bg(if is_active {
-                                        pal.chrome_glass_row_active
-                                    } else {
-                                        pal.chrome_canvas.opacity(0.0)
-                                    })
-                                    .hover(move |s| if is_active { s } else { s.bg(row_hover) })
-                                    .focus_visible(move |s| {
-                                        s.outline(px(2.0))
-                                            .outline_offset(px(1.0))
-                                            .outline_color(row_ring)
-                                    })
-                                    .on_press(move || sel_cb(sec))
-                                    .label(label.clone())
-                                    .child(
-                                        text(label)
-                                            .text_size(px(FONT_SIZE_BODY))
-                                            .font_weight(if is_active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .truncate()
-                                            .text_color(if is_active {
-                                                pal.graphite_base
-                                            } else {
-                                                pal.graphite_soft
-                                            }),
-                                    ),
+                                crate::ui::controls::PeerSelectableRow::new(
+                                    theme,
+                                    crate::ui::controls::RowSurface::ChromeGlass,
+                                    label.clone(),
+                                )
+                                .selected(is_active)
+                                .radius(RADIUS_ROW)
+                                .on_press(move || sel_cb(sec))
+                                .build()
+                                .h(px(32.0))
+                                .px(px(10.0))
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    text(label)
+                                        .text_size(px(FONT_SIZE_BODY))
+                                        .font_weight(if is_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .truncate()
+                                        .text_color(if is_active {
+                                            pal.graphite_base
+                                        } else {
+                                            pal.graphite_soft
+                                        }),
+                                ),
                             );
                         }
                         col = col.child(grp_col);

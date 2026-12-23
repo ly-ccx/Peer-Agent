@@ -117,7 +117,7 @@ pub fn group_editor_modal(
 
     let p = theme.get().palette();
     let dark = theme.get().is_dark();
-    let hover_bg = p.paper_hover;
+    let _hover_bg = p.paper_hover;
     let heading = if editing_meta.is_some() {
         strings.group_editor_edit_title
     } else {
@@ -299,136 +299,97 @@ pub fn group_editor_modal(
                         .flex_shrink_0()
                 };
 
-                let row = view()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(RADIUS_ROW))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(9.0))
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if is_checked {
-                        pal.graphite_base
-                    } else {
-                        pal.hairline.opacity(0.)
-                    })
-                    .bg(if is_checked {
-                        pal.control_fill
-                    } else {
-                        pal.paper_raised.opacity(0.0)
-                    })
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_press(move || {
-                        selected_sig.update(|ids| {
-                            if let Some(pos) = ids.iter().position(|x| x == &ws_toggle) {
-                                ids.remove(pos);
-                                if coord_sig.get_untracked().as_deref() == Some(ws_toggle.as_str())
-                                {
-                                    coord_sig.set(ids.first().cloned());
-                                }
-                            } else if ids.len() < GROUP_MAX_MEMBERS {
-                                ids.push(ws_toggle.clone());
-                                if coord_sig.get_untracked().is_none() {
-                                    coord_sig.set(Some(ws_toggle.clone()));
-                                }
+                let row = crate::ui::controls::PeerSelectableRow::new(
+                    theme,
+                    crate::ui::controls::RowSurface::Paper,
+                    name.clone(),
+                )
+                .selected(is_checked)
+                .radius(RADIUS_ROW)
+                .on_press(move || {
+                    selected_sig.update(|ids| {
+                        if let Some(pos) = ids.iter().position(|x| x == &ws_toggle) {
+                            ids.remove(pos);
+                            if coord_sig.get_untracked().as_deref() == Some(ws_toggle.as_str()) {
+                                coord_sig.set(ids.first().cloned());
                             }
-                        });
-                    })
-                    .label(name.clone())
-                    .child(check_box)
-                    .child(bot_avatar_view(
-                        bot.avatar_spec(),
-                        custom_avatars.get(&bot.workspace_id).map(String::as_str),
-                        26.0,
-                        7.0,
-                        dark,
-                        bot.mood(),
-                        exec_kind,
-                        manifest_id,
-                        AvatarCornerMarker::None,
-                        pal.paper_raised,
-                        pal,
-                    ))
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w_0()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                text(name)
-                                    .text_size(px(FONT_SIZE_BODY))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .text_color(pal.graphite_base),
-                            )
-                            .child(
-                                text(role)
-                                    .text_size(px(FONT_SIZE_MICRO))
-                                    .truncate()
-                                    .text_color(pal.graphite_soft),
-                            ),
-                    )
-                    .when(is_checked, |v| {
-                        let coord_label = if is_coord {
-                            strings.group_coordinator_badge
-                        } else {
-                            strings.group_editor_set_coordinator
-                        };
-                        v.child(
-                            view()
-                                .role(AccessibilityRole::Button)
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .origin_center()
-                                .transition_colors()
-                                .duration(move || {
-                                    if crate::ui::motion::reduced() {
-                                        0.0
-                                    } else {
-                                        crate::ui::motion::DURATION_HOVER_IN
-                                    }
-                                })
-                                .ease_out()
-                                .bg(if is_coord {
-                                    pal.keycap_bg
-                                } else {
-                                    pal.badge_neutral_bg
-                                })
-                                .hover(|s| s.opacity(0.86))
-                                .active(move |s| {
-                                    let s = s.opacity(0.76);
-                                    if crate::ui::motion::reduced() {
-                                        s
-                                    } else {
-                                        s.scale(0.96)
-                                    }
-                                })
-                                .focus_visible(move |s| {
-                                    s.outline(px(2.0))
-                                        .outline_offset(px(1.0))
-                                        .outline_color(pal.focus_ring)
-                                })
-                                .label(coord_label)
-                                .on_press(move || {
-                                    coord_sig.set(Some(ws_coord.clone()));
-                                })
-                                .child(
-                                    text(coord_label)
-                                        .text_size(px(FONT_SIZE_MICRO))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if is_coord {
-                                            pal.keycap_fg
-                                        } else {
-                                            pal.badge_neutral_fg
-                                        }),
-                                ),
-                        )
+                        } else if ids.len() < GROUP_MAX_MEMBERS {
+                            ids.push(ws_toggle.clone());
+                            if coord_sig.get_untracked().is_none() {
+                                coord_sig.set(Some(ws_toggle.clone()));
+                            }
+                        }
                     });
+                })
+                .build()
+                .px(px(10.0))
+                .py(px(7.0))
+                .flex_row()
+                .items_center()
+                .gap(px(9.0))
+                .border_1()
+                .border_color(if is_checked {
+                    pal.graphite_base
+                } else {
+                    pal.hairline.opacity(0.)
+                })
+                .when(is_checked, |v| v.bg(pal.control_fill))
+                .child(check_box)
+                .child(bot_avatar_view(
+                    bot.avatar_spec(),
+                    custom_avatars.get(&bot.workspace_id).map(String::as_str),
+                    26.0,
+                    7.0,
+                    dark,
+                    bot.mood(),
+                    exec_kind,
+                    manifest_id,
+                    AvatarCornerMarker::None,
+                    pal.paper_raised,
+                    pal,
+                ))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            text(name)
+                                .text_size(px(FONT_SIZE_BODY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate()
+                                .text_color(pal.graphite_base),
+                        )
+                        .child(
+                            text(role)
+                                .text_size(px(FONT_SIZE_MICRO))
+                                .truncate()
+                                .text_color(pal.graphite_soft),
+                        ),
+                )
+                .when(is_checked, |v| {
+                    let coord_label = if is_coord {
+                        strings.group_coordinator_badge
+                    } else {
+                        strings.group_editor_set_coordinator
+                    };
+                    v.child(
+                        if is_coord {
+                            crate::ui::controls::PeerButton::primary(theme, coord_label)
+                        } else {
+                            crate::ui::controls::PeerButton::secondary(theme, coord_label)
+                        }
+                        .height(22.0)
+                        .padding_x(8.0)
+                        .radius(6.0)
+                        .selected_when(move || is_coord)
+                        .on_press(move || {
+                            coord_sig.set(Some(ws_coord.clone()));
+                        })
+                        .build(),
+                    )
+                });
 
                 col = col.child(row);
             }
@@ -559,12 +520,11 @@ pub fn group_editor_modal(
         .w_full()
         .h_full()
         .child(
-            view()
-                .absolute()
-                .inset_0()
-                .bg(p.graphite_base.opacity(if dark { 0.45 } else { 0.18 }))
-                .bind_opacity(&presence.scrim)
-                .on_press(move || close_backdrop()),
+            crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_backdrop())
+                .color(move || p.graphite_base.opacity(if dark { 0.45 } else { 0.18 }))
+                .scrim_opacity(presence.scrim)
+                .interactive_when(move || presence.interactive.get())
+                .build(),
         )
         .child(
             view()
@@ -572,7 +532,8 @@ pub fn group_editor_modal(
                 .inset_0()
                 .items_center()
                 .justify_center()
-                .child(presence.bind(view().child(modal_card))),
+                .pointer_events(nsh_core::PointerEvents::BoxNone)
+                .child(presence.bind(crate::ui::controls::peer_overlay_content(modal_card))),
         )
         .into_element()
 }

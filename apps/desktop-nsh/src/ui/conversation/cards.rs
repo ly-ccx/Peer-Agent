@@ -31,7 +31,6 @@ use crate::{
         conversation::markdown::sanitize_visible_prose,
         i18n::UiStrings,
         icons::{CraftedObjectKind, PeerIconName, crafted_object_icon, peer_icon},
-        motion::reduced,
         theme::{
             FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_CONTROL, StatusTone,
         },
@@ -906,32 +905,22 @@ pub fn matter_anchor_card(
         _ => StatusTone::Idle,
     };
 
-    raised_section_card(theme)
+    let _ = (hover_bg, active_bg, ring);
+    PeerSelectableRow::new(theme, RowSurface::Paper, title.clone())
+        .radius(crate::ui::theme::RADIUS_SHEET)
+        .on_press(move || on_open_matter(mid.clone()))
+        .build()
         .w_full()
         .px(px(12.0))
         .py(px(10.0))
+        .bg(move || theme.get().palette().paper_raised)
+        .border_1()
+        .border_color(move || theme.get().palette().hairline)
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(10.0))
-        .role(AccessibilityRole::Button)
-        .cursor_pointer()
-        .origin_center()
-        .transition_colors()
-        .duration(move || if reduced() { 0.0_f32 } else { 100.0_f32 })
-        .ease_out()
-        .hover(move |s| s.bg(hover_bg))
-        .active(move |s| {
-            let s = s.bg(active_bg);
-            if reduced() { s } else { s.scale(0.988) }
-        })
-        .focus_visible(move |s| {
-            s.outline(px(2.0))
-                .outline_offset(px(1.0))
-                .outline_color(ring)
-        })
-        .on_press(move || on_open_matter(mid.clone()))
-        .label(title.clone())
         .child(
             view()
                 .flex_row()

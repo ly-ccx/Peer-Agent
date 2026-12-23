@@ -187,43 +187,43 @@ pub fn quiet_orchestration_rail(
         && let Some(inspector) = use_context::<Inspector>()
     {
         let selected_id = id.clone();
+        let id_press = id.clone();
         row = row.child(
-            view()
-                .self_start()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .px(px(7.))
-                .py(px(4.))
-                .rounded(px(RADIUS_CHIP))
-                .cursor_pointer()
-                .role(AccessibilityRole::Button)
-                .test_id(&format!("inspect-{id}"))
-                .label(format!("{} · {}", label, strings.view_process_trace))
-                .bg(move || {
-                    if inspector
-                        .selected
-                        .with(|v| v.as_ref().is_some_and(|(key, _)| *key == selected_id))
-                    {
-                        p.control_fill
-                    } else {
-                        p.control_fill.opacity(0.)
-                    }
-                })
-                .hover(move |s| s.bg(p.control_hover))
-                .on_press(move || inspector.select(id.clone(), turn_id.clone(), follow))
-                .child(status_dot(tone, 6., None, p))
-                .child(
-                    text(label)
-                        .text_size(px(FONT_SIZE_META))
-                        .text_color(p.graphite_soft),
-                )
-                .child(
-                    text(strings.view_process_trace)
-                        .text_size(px(FONT_SIZE_META))
-                        .text_color(p.graphite_fade),
-                )
-                .child(peer_icon(PeerIconName::ChevronRight, 12., p.graphite_mute)),
+            crate::ui::controls::peer_pressable(
+                theme,
+                format!("{} · {}", label, strings.view_process_trace),
+                move || inspector.select(id_press.clone(), turn_id.clone(), follow),
+            )
+            .self_start()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .px(px(7.))
+            .py(px(4.))
+            .rounded(px(RADIUS_CHIP))
+            .test_id(&format!("inspect-{id}"))
+            .bg(move || {
+                if inspector
+                    .selected
+                    .with(|v| v.as_ref().is_some_and(|(key, _)| *key == selected_id))
+                {
+                    p.control_fill
+                } else {
+                    p.control_fill.opacity(0.)
+                }
+            })
+            .child(status_dot(tone, 6., None, p))
+            .child(
+                text(label)
+                    .text_size(px(FONT_SIZE_META))
+                    .text_color(p.graphite_soft),
+            )
+            .child(
+                text(strings.view_process_trace)
+                    .text_size(px(FONT_SIZE_META))
+                    .text_color(p.graphite_fade),
+            )
+            .child(peer_icon(PeerIconName::ChevronRight, 12., p.graphite_mute)),
         );
     }
     row.when_some(live_placeholder_chars, |v, n| {
@@ -468,36 +468,22 @@ fn render_panel(
                         .gap(px(6.))
                         .when(inspector.back.get(), |v| {
                             v.child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(3.))
-                                    .cursor_pointer()
-                                    .label(if zh {
+                                crate::ui::controls::PeerButton::ghost(
+                                    theme,
+                                    if zh {
                                         "返回工作现场"
                                     } else {
                                         "Back to work panel"
-                                    })
-                                    .on_press(move || {
-                                        wide.set(false);
-                                        inspector.selected.set(None)
-                                    })
-                                    .child(dynamic(move || {
-                                        peer_icon(
-                                            PeerIconName::ChevronLeft,
-                                            13.,
-                                            theme.get().palette().graphite_soft,
-                                        )
-                                    }))
-                                    .child(
-                                        text(if zh {
-                                            "返回工作现场"
-                                        } else {
-                                            "Back to work panel"
-                                        })
-                                        .text_color(move || theme.get().palette().graphite_soft)
-                                        .text_size(px(FONT_SIZE_META)),
-                                    ),
+                                    },
+                                )
+                                .height(26.0)
+                                .padding_x(6.0)
+                                .icon_leading(PeerIconName::ChevronLeft, 13.0)
+                                .on_press(move || {
+                                    wide.set(false);
+                                    inspector.selected.set(None)
+                                })
+                                .build(),
                             )
                         })
                         .child(dynamic(move || {
@@ -598,6 +584,28 @@ fn resolve_turn<'a>(
         m.id == key.0 && (turn.is_none() || (key.1.is_none() && m.turn_id.is_none() && m.streaming))
     })
 }
+#[cfg(test)]
+pub(crate) fn trace_panel_data(steps: Vec<QuietStepItem>) -> trace::PanelData {
+    trace::PanelData {
+        tone: StatusTone::Success,
+        timing: Default::default(),
+        steps,
+        running: false,
+        elapsed: Some("12.4s".into()),
+        bot: "助手".into(),
+        context: None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn trace_body_for_test(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    data: Memo<Option<trace::PanelData>>,
+) -> View {
+    trace::body(theme, strings, data, None)
+}
+
 #[cfg(test)]
 mod transition_tests {
     use super::*;

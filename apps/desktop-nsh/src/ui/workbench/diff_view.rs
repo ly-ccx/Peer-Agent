@@ -249,83 +249,80 @@ fn render_unified_row(
     };
     let excerpt_line = row.text.clone();
 
-    view()
-        .w_full()
-        .min_h(px(21.0))
-        .bg(effective_bg)
-        .flex_row()
-        .items_center()
-        .cursor_pointer()
-        .on_press(move || {
-            let next_range = match selected_range.get_untracked() {
-                Some((start, end)) if start == end && start != idx && idx.abs_diff(start) <= 40 => {
-                    (start.min(idx), start.max(idx))
-                }
-                _ => (idx, idx),
-            };
-            selected_range.set(Some(next_range));
-            let line_delta = (next_range.1.saturating_sub(next_range.0)) as u32;
-            on_select_feedback(ActiveSelectionDraft {
-                file_path: target_file.clone(),
-                start_line: line_num.saturating_sub(line_delta).max(1),
-                end_line: line_num,
-                excerpt: excerpt_line.clone(),
-                source_label: "Diff".to_owned(),
-            });
-        })
-        .label(format!("diff-line-{line_num}"))
-        .child(
-            view()
-                .w(px(38.0))
-                .px(px(4.0))
-                .bg(gutter_bg)
-                .justify_end()
-                .flex_shrink_0()
-                .child(
-                    text(old_txt)
-                        .font_family(FONT_STACK_MONO)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_soft),
-                ),
-        )
-        .child(
-            view()
-                .w(px(38.0))
-                .px(px(4.0))
-                .bg(gutter_bg)
-                .justify_end()
-                .flex_shrink_0()
-                .child(
-                    text(new_txt)
-                        .font_family(FONT_STACK_MONO)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_soft),
-                ),
-        )
-        .child(
-            view()
-                .w(px(16.0))
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .child(
-                    text(marker)
-                        .font_family(FONT_STACK_MONO)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fg),
-                ),
-        )
-        .child(
-            text(row.text)
-                .flex_1()
-                .min_w_0()
-                .pr(px(8.0))
-                .font_family(FONT_STACK_MONO)
-                .text_size(px(FONT_SIZE_MICRO))
-                .truncate()
-                .text_color(fg),
-        )
+    crate::ui::controls::peer_pressable(theme, format!("diff-line-{line_num}"), move || {
+        let next_range = match selected_range.get_untracked() {
+            Some((start, end)) if start == end && start != idx && idx.abs_diff(start) <= 40 => {
+                (start.min(idx), start.max(idx))
+            }
+            _ => (idx, idx),
+        };
+        selected_range.set(Some(next_range));
+        let line_delta = (next_range.1.saturating_sub(next_range.0)) as u32;
+        on_select_feedback(ActiveSelectionDraft {
+            file_path: target_file.clone(),
+            start_line: line_num.saturating_sub(line_delta).max(1),
+            end_line: line_num,
+            excerpt: excerpt_line.clone(),
+            source_label: "Diff".to_owned(),
+        });
+    })
+    .w_full()
+    .min_h(px(21.0))
+    .bg(effective_bg)
+    .flex_row()
+    .items_center()
+    .child(
+        view()
+            .w(px(38.0))
+            .px(px(4.0))
+            .bg(gutter_bg)
+            .justify_end()
+            .flex_shrink_0()
+            .child(
+                text(old_txt)
+                    .font_family(FONT_STACK_MONO)
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .text_color(p.graphite_soft),
+            ),
+    )
+    .child(
+        view()
+            .w(px(38.0))
+            .px(px(4.0))
+            .bg(gutter_bg)
+            .justify_end()
+            .flex_shrink_0()
+            .child(
+                text(new_txt)
+                    .font_family(FONT_STACK_MONO)
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .text_color(p.graphite_soft),
+            ),
+    )
+    .child(
+        view()
+            .w(px(16.0))
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(
+                text(marker)
+                    .font_family(FONT_STACK_MONO)
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg),
+            ),
+    )
+    .child(
+        text(row.text)
+            .flex_1()
+            .min_w_0()
+            .pr(px(8.0))
+            .font_family(FONT_STACK_MONO)
+            .text_size(px(FONT_SIZE_MICRO))
+            .truncate()
+            .text_color(fg),
+    )
 }
 
 fn split_virtual_list(
@@ -427,77 +424,75 @@ fn render_split_row(
         row.left_text.clone()
     };
 
-    view()
-        .w_full()
-        .min_h(px(21.0))
-        .flex_row()
-        .cursor_pointer()
-        .on_press(move || {
-            selected_range.set(Some((idx, idx)));
-            on_select_feedback(ActiveSelectionDraft {
-                file_path: target_file.clone(),
-                start_line: line_num,
-                end_line: line_num,
-                excerpt: excerpt.clone(),
-                source_label: "Diff".to_owned(),
-            });
-        })
-        .child(
-            view()
-                .flex_1()
-                .min_w_0()
-                .bg(if is_selected { p.diff_select_bg } else { l_bg })
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .px(px(6.0))
-                .child(
-                    text(
-                        row.left_line
-                            .map(|n| format!("{n:>4}"))
-                            .unwrap_or_else(|| "    ".to_owned()),
-                    )
+    crate::ui::controls::peer_pressable(theme, format!("diff-split-{line_num}"), move || {
+        selected_range.set(Some((idx, idx)));
+        on_select_feedback(ActiveSelectionDraft {
+            file_path: target_file.clone(),
+            start_line: line_num,
+            end_line: line_num,
+            excerpt: excerpt.clone(),
+            source_label: "Diff".to_owned(),
+        });
+    })
+    .w_full()
+    .min_h(px(21.0))
+    .flex_row()
+    .child(
+        view()
+            .flex_1()
+            .min_w_0()
+            .bg(if is_selected { p.diff_select_bg } else { l_bg })
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .px(px(6.0))
+            .child(
+                text(
+                    row.left_line
+                        .map(|n| format!("{n:>4}"))
+                        .unwrap_or_else(|| "    ".to_owned()),
+                )
+                .font_family(FONT_STACK_MONO)
+                .text_size(px(FONT_SIZE_MICRO))
+                .text_color(p.graphite_soft),
+            )
+            .child(
+                text(row.left_text)
+                    .flex_1()
+                    .min_w_0()
                     .font_family(FONT_STACK_MONO)
                     .text_size(px(FONT_SIZE_MICRO))
-                    .text_color(p.graphite_soft),
+                    .truncate()
+                    .text_color(l_fg),
+            ),
+    )
+    .child(
+        view()
+            .flex_1()
+            .min_w_0()
+            .bg(if is_selected { p.diff_select_bg } else { r_bg })
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .px(px(6.0))
+            .child(
+                text(
+                    row.right_line
+                        .map(|n| format!("{n:>4}"))
+                        .unwrap_or_else(|| "    ".to_owned()),
                 )
-                .child(
-                    text(row.left_text)
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(FONT_STACK_MONO)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .truncate()
-                        .text_color(l_fg),
-                ),
-        )
-        .child(
-            view()
-                .flex_1()
-                .min_w_0()
-                .bg(if is_selected { p.diff_select_bg } else { r_bg })
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .px(px(6.0))
-                .child(
-                    text(
-                        row.right_line
-                            .map(|n| format!("{n:>4}"))
-                            .unwrap_or_else(|| "    ".to_owned()),
-                    )
+                .font_family(FONT_STACK_MONO)
+                .text_size(px(FONT_SIZE_MICRO))
+                .text_color(p.graphite_soft),
+            )
+            .child(
+                text(row.right_text)
+                    .flex_1()
+                    .min_w_0()
                     .font_family(FONT_STACK_MONO)
                     .text_size(px(FONT_SIZE_MICRO))
-                    .text_color(p.graphite_soft),
-                )
-                .child(
-                    text(row.right_text)
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(FONT_STACK_MONO)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .truncate()
-                        .text_color(r_fg),
-                ),
-        )
+                    .truncate()
+                    .text_color(r_fg),
+            ),
+    )
 }

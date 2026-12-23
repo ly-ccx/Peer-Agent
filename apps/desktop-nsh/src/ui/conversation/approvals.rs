@@ -303,18 +303,17 @@ pub(crate) fn approval_card(
         } else {
             p_btn.graphite_soft
         };
-        let builder = if is_primary {
-            PeerButton::primary(theme, label)
-        } else {
-            PeerButton::secondary(theme, label)
-        };
         actions = actions.child(
-            builder
-                .disabled_when(move || busy.get())
-                .busy_when(move || busy.get())
-                .on_press(click)
-                .build()
-                .child(delayed_spinner(move || busy.get(), 12.5, spinner_fg)),
+            if is_primary {
+                PeerButton::primary(theme, label)
+            } else {
+                PeerButton::secondary(theme, label)
+            }
+            .disabled_when(move || busy.get())
+            .busy_when(move || busy.get())
+            .on_press(click)
+            .build()
+            .child(delayed_spinner(move || busy.get(), 12.5, spinner_fg)),
         );
     }
     let p = theme.get().palette();

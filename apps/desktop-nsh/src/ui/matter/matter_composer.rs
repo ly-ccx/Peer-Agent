@@ -261,7 +261,7 @@ pub(super) fn composer(
                     })),
             )
             .child(
-                view()
+                crate::ui::controls::peer_pressable(theme, "评论模式", toggle)
                     .px(px(6.))
                     .h(px(22.))
                     .rounded(px(8.))
@@ -269,9 +269,6 @@ pub(super) fn composer(
                     .flex_row()
                     .items_center()
                     .gap(px(3.))
-                    .cursor_pointer()
-                    .label("评论模式")
-                    .on_press(toggle)
                     .child(
                         text(move || match mode.get() {
                             Mode::Note => "仅留备注",
@@ -289,16 +286,15 @@ pub(super) fn composer(
             )
             .child(nav)
             .child(
-                view()
+                crate::ui::controls::peer_pressable(theme, "发送评论", move || send())
                     .w(px(25.))
                     .h(px(25.))
                     .rounded(px(13.))
                     .bg(p.graphite_base)
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
-                    .label("发送评论")
-                    .on_press(move || send())
+                    .hover(|s| s.opacity(0.88))
+                    .active(|s| s.opacity(0.78))
                     .child(crate::ui::icons::peer_icon(
                         Icon::ArrowUp,
                         15.,
@@ -384,54 +380,14 @@ pub(super) fn composer(
                         stopping.set(false);
                     }
                 });
-                view()
-                    .w(px(32.))
-                    .h(px(32.))
-                    .rounded(px(16.))
-                    .bg(p.graphite_base)
-                    .items_center()
-                    .justify_center()
-                    .role(AccessibilityRole::Button)
-                    .cursor_pointer()
-                    .origin_center()
-                    .transition_all()
-                    .duration(move || {
-                        if crate::ui::motion::reduced() {
-                            0.
-                        } else {
-                            crate::ui::motion::DURATION_MORPH_MS
-                        }
-                    })
-                    .ease_out()
-                    .disabled(move || stop_btn && stopping.get())
-                    .disabled_style(|s| s.opacity(0.55).cursor(nsh_core::Cursor::Default))
-                    .hover(|s| s.opacity(0.88))
-                    .active(move |s| {
-                        let s = s.opacity(0.80);
-                        if crate::ui::motion::reduced() {
-                            s
-                        } else {
-                            s.scale(0.95)
-                        }
-                    })
-                    .focus_visible(move |s| {
-                        s.outline(px(2.))
-                            .outline_offset(px(2.))
-                            .outline_color(p.focus_ring)
-                    })
-                    .label(move || {
-                        if stop_btn {
-                            if stopping.get() {
-                                "正在停止…"
-                            } else {
-                                "停止子 Agent"
-                            }
-                        } else {
-                            "发送"
-                        }
-                        .to_owned()
-                    })
-                    .on_press(move || {
+                crate::ui::controls::peer_pressable(
+                    theme,
+                    if stop_btn {
+                        "停止子 Agent"
+                    } else {
+                        "发送"
+                    },
+                    move || {
                         if stop_btn {
                             if !stopping.get_untracked()
                                 && let Some((id, true, _, session)) = &key
@@ -447,22 +403,51 @@ pub(super) fn composer(
                         } else {
                             send()
                         }
-                    })
-                    .child(dynamic(move || {
-                        if stop_btn && stopping.get() {
-                            crate::ui::controls::delayed_spinner(
-                                move || stopping.get(),
-                                13.,
-                                p.paper_sheet,
-                            )
+                    },
+                )
+                .w(px(32.))
+                .h(px(32.))
+                .rounded(px(16.))
+                .bg(p.graphite_base)
+                .items_center()
+                .justify_center()
+                .disabled(move || stop_btn && stopping.get())
+                .hover(|s| s.opacity(0.88))
+                .active(move |s| {
+                    let s = s.opacity(0.80);
+                    if crate::ui::motion::reduced() {
+                        s
+                    } else {
+                        s.scale(0.95)
+                    }
+                })
+                .label(move || {
+                    if stop_btn {
+                        if stopping.get() {
+                            "正在停止…"
                         } else {
-                            crate::ui::icons::peer_icon(
-                                if stop_btn { Icon::Stop } else { Icon::ArrowUp },
-                                16.,
-                                p.paper_sheet,
-                            )
+                            "停止子 Agent"
                         }
-                    }))
+                    } else {
+                        "发送"
+                    }
+                    .to_owned()
+                })
+                .child(dynamic(move || {
+                    if stop_btn && stopping.get() {
+                        crate::ui::controls::delayed_spinner(
+                            move || stopping.get(),
+                            13.,
+                            p.paper_sheet,
+                        )
+                    } else {
+                        crate::ui::icons::peer_icon(
+                            if stop_btn { Icon::Stop } else { Icon::ArrowUp },
+                            16.,
+                            p.paper_sheet,
+                        )
+                    }
+                }))
             })
     });
     let visible = computed(move || draft.with(|d| d.expanded));
@@ -511,35 +496,32 @@ pub(super) fn composer(
                             "发给主持 Bot"
                         };
                         row = row.child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.))
-                                .rounded(px(14.))
-                                .px(px(10.))
-                                .py(px(5.))
-                                .bg(p.control_hover)
-                                .cursor_pointer()
-                                .label(name)
-                                .on_press(move || {
-                                    let mut v = draft.get_untracked();
-                                    if !v.pending {
-                                        v.mode = if v.mode == Mode::Note {
-                                            Mode::Bot
-                                        } else {
-                                            Mode::Note
-                                        };
-                                        v.op.clear();
-                                        v.status.clear();
-                                        cb(v);
-                                    }
-                                })
-                                .child(text(name).text_size(px(12.)).text_color(p.graphite_base))
-                                .child(crate::ui::icons::peer_icon(
-                                    Icon::ChevronDown,
-                                    12.,
-                                    p.graphite_soft,
-                                )),
+                            crate::ui::controls::peer_pressable(theme, name, move || {
+                                let mut v = draft.get_untracked();
+                                if !v.pending {
+                                    v.mode = if v.mode == Mode::Note {
+                                        Mode::Bot
+                                    } else {
+                                        Mode::Note
+                                    };
+                                    v.op.clear();
+                                    v.status.clear();
+                                    cb(v);
+                                }
+                            })
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded(px(14.))
+                            .px(px(10.))
+                            .py(px(5.))
+                            .bg(p.control_hover)
+                            .child(text(name).text_size(px(12.)).text_color(p.graphite_base))
+                            .child(crate::ui::icons::peer_icon(
+                                Icon::ChevronDown,
+                                12.,
+                                p.graphite_soft,
+                            )),
                         );
                     }
                     for (ty, name) in [
@@ -566,17 +548,11 @@ pub(super) fn composer(
                         }
                         let cb = mode_change.clone();
                         row = row.child(
-                            view()
-                                .px(px(7.))
-                                .py(px(4.))
-                                .rounded(px(9.))
-                                .bg(if mode.get() == ty {
-                                    p.control_hover
-                                } else {
-                                    p.control_hover.opacity(0.)
-                                })
-                                .cursor_pointer()
-                                .label(name)
+                            crate::ui::controls::PeerButton::ghost(theme, name)
+                                .height(24.0)
+                                .padding_x(7.0)
+                                .radius(9.0)
+                                .selected_when(move || mode.get() == ty)
                                 .on_press(move || {
                                     let mut v = draft.get_untracked();
                                     if !v.pending && v.mode != ty {
@@ -586,16 +562,7 @@ pub(super) fn composer(
                                         cb(v);
                                     }
                                 })
-                                .child(
-                                    text(name)
-                                        .text_size(px(12.))
-                                        .text_color(if mode.get() == ty {
-                                            p.graphite_base
-                                        } else {
-                                            p.graphite_mute
-                                        })
-                                        .font_weight(FontWeight::MEDIUM),
-                                ),
+                                .build(),
                         );
                     }
                     row.child(

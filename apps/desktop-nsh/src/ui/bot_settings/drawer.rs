@@ -708,11 +708,9 @@ runtime_anchor,
         .w_full()
         .h_full()
         .child(
-            view()
-                .absolute()
-                .inset_0()
-                .bg(move || theme.get().palette().modal_scrim)
-                .on_press(move || close_backdrop()),
+            crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_backdrop())
+                .interactive_when(move || presence.interactive.get())
+                .build(),
         )
         .child(
             view()

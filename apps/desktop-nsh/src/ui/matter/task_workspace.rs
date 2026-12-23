@@ -126,27 +126,30 @@ pub fn task_workspace_card(
                 .min_w_0()
                 .max_w(px(510.))
                 .child(
-                    view()
+                    crate::ui::controls::peer_pressable(theme, bot.clone(), move || close_cb())
                         .flex_row()
                         .items_center()
                         .gap(px(6.))
-                        .child(peer_icon(Icon::ArrowLeft, 15., p.graphite_soft))
-                        .child(super::worker_transcript::avatar(theme, &host, 18.))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .rounded(px(6.))
                         .max_w(px(180.))
                         .min_w_0()
-                        .cursor_pointer()
-                        .on_press(move || close_cb())
+                        .child(peer_icon(Icon::ArrowLeft, 15., p.graphite_soft))
+                        .child(super::worker_transcript::avatar(theme, &host, 18.))
                         .child(label(bot)),
                 )
                 .child(peer_icon(Icon::ChevronRight, 12., p.graphite_mute))
                 .child(
-                    view()
-                        .flex_1()
-                        .min_w_0()
-                        .cursor_pointer()
-                        .label("返回任务书")
-                        .on_press(move || back_cb())
-                        .child(label(detail.display_heading())),
+                    crate::ui::controls::peer_pressable(theme, "返回任务书", move || {
+                        back_cb()
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(4.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .child(label(detail.display_heading())),
                 ),
         )
         .justify_between();
@@ -236,41 +239,42 @@ pub fn task_workspace_card(
         let subbar_label = format_worktree_subbar(workspace_fallback_path, base_raw, branch);
         let expanded = signal(false);
         stage = stage.child(
-            view()
-                .px(px(16.))
-                .py(px(4.))
-                .flex_col()
-                .gap(px(4.))
-                .cursor_pointer()
-                .on_press(move || expanded.update(|x| *x = !*x))
-                .child(
-                    view()
-                        .flex_row()
-                        .gap(px(8.))
-                        .items_center()
-                        .child(peer_icon(Icon::GitBranch, 14., p.graphite_soft))
-                        .child(
-                            view().flex_1().min_w_0().child(
-                                text(subbar_label)
-                                    .font_family(FONT_STACK_MONO)
-                                    .text_size(px(11.))
-                                    .truncate()
-                                    .text_color(p.graphite_soft),
-                            ),
-                        )
-                        .child(peer_icon(Icon::ChevronDown, 12., p.graphite_soft)),
-                )
-                .child(dynamic(move || {
-                    if expanded.get() {
-                        view().child(
-                            text(path.clone())
+            crate::ui::controls::peer_pressable(theme, "工作树详情", move || {
+                expanded.update(|x| *x = !*x)
+            })
+            .px(px(16.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(peer_icon(Icon::GitBranch, 14., p.graphite_soft))
+                    .child(
+                        view().flex_1().min_w_0().child(
+                            text(subbar_label)
+                                .font_family(FONT_STACK_MONO)
                                 .text_size(px(11.))
+                                .truncate()
                                 .text_color(p.graphite_soft),
-                        )
-                    } else {
-                        view()
-                    }
-                })),
+                        ),
+                    )
+                    .child(peer_icon(Icon::ChevronDown, 12., p.graphite_soft)),
+            )
+            .child(dynamic(move || {
+                if expanded.get() {
+                    view().child(
+                        text(path.clone())
+                            .text_size(px(11.))
+                            .text_color(p.graphite_soft),
+                    )
+                } else {
+                    view()
+                }
+            })),
         );
     }
     let ws = detail.workspace_id.clone();
@@ -294,30 +298,30 @@ pub fn task_workspace_card(
             if plan["epoch"] != epoch || !active {
                 return view();
             }
-            let mut v = view()
-                .px(px(20.))
-                .py(px(6.))
-                .gap(px(5.))
-                .cursor_pointer()
-                .label("工作计划")
-                .on_press(move || plan_open.update(|v| *v = !*v))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(peer_icon(Icon::ListPanel, 14., p.graphite_soft))
-                        .child(
-                            text(format!(
-                                "工作计划  {} / {}  {}",
-                                plan["completed"],
-                                plan["total"],
-                                plan["summary"].as_str().unwrap_or_default()
-                            ))
-                            .text_size(px(12.))
-                            .text_color(p.graphite_soft),
-                        ),
-                );
+            let mut v = crate::ui::controls::peer_pressable(theme, "工作计划", move || {
+                plan_open.update(|v| *v = !*v)
+            })
+            .px(px(20.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .gap(px(5.))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(peer_icon(Icon::ListPanel, 14., p.graphite_soft))
+                    .child(
+                        text(format!(
+                            "工作计划  {} / {}  {}",
+                            plan["completed"],
+                            plan["total"],
+                            plan["summary"].as_str().unwrap_or_default()
+                        ))
+                        .text_size(px(12.))
+                        .text_color(p.graphite_soft),
+                    ),
+            );
             if plan_open.get() {
                 let mut list = view().flex_col();
                 for item in plan["steps"].as_array().into_iter().flatten() {

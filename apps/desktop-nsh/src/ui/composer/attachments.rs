@@ -13,7 +13,7 @@ use std::{
 };
 
 use nsh_core::{
-    element::{ImageSrc, View, image, overlay},
+    element::{ImageSrc, View, image},
     geometry::px,
     picker::{PickedFile, PickedStatus},
     prelude::*,
@@ -555,44 +555,43 @@ pub(crate) fn thumbnail(
         .h(px(side))
         .flex_shrink_0()
         .child(
-            view()
-                .w_full()
-                .h_full()
-                .rounded(px(10.))
-                .border_curve(crate::ui::theme::CURVE)
-                .overflow_hidden()
-                .border_1()
-                .border_color(p.hairline)
-                .bg(p.control_fill)
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .label(a.name.clone())
-                .on_press(move || preview.set(loaded.get_untracked()))
-                .child(dynamic(move || match src.get() {
-                    Some(url) if !failed.get() => image(url)
-                        .test_id(&image_id)
-                        .on_load(
-                            move |_: &nsh_core::Size<nsh_core::geometry::DevicePixels>| {
-                                loaded.set(true)
-                            },
-                        )
-                        .on_error(move |_: &str| failed.set(true))
-                        .object_fit(nsh_core::ResizeMode::Cover)
-                        .w(px(side - 2.))
-                        .h(px(side - 2.))
-                        .into_element(),
-                    _ => peer_icon(
-                        PeerIconName::Image,
-                        18.,
-                        if failed.get() {
-                            p.state_danger
-                        } else {
-                            p.graphite_mute
+            crate::ui::controls::peer_pressable(theme, a.name.clone(), move || {
+                preview.set(loaded.get_untracked())
+            })
+            .w_full()
+            .h_full()
+            .rounded(px(10.))
+            .border_curve(crate::ui::theme::CURVE)
+            .overflow_hidden()
+            .border_1()
+            .border_color(p.hairline)
+            .bg(p.control_fill)
+            .items_center()
+            .justify_center()
+            .child(dynamic(move || match src.get() {
+                Some(url) if !failed.get() => image(url)
+                    .test_id(&image_id)
+                    .on_load(
+                        move |_: &nsh_core::Size<nsh_core::geometry::DevicePixels>| {
+                            loaded.set(true)
                         },
                     )
+                    .on_error(move |_: &str| failed.set(true))
+                    .object_fit(nsh_core::ResizeMode::Cover)
+                    .w(px(side - 2.))
+                    .h(px(side - 2.))
                     .into_element(),
-                })),
+                _ => peer_icon(
+                    PeerIconName::Image,
+                    18.,
+                    if failed.get() {
+                        p.state_danger
+                    } else {
+                        p.graphite_mute
+                    },
+                )
+                .into_element(),
+            })),
         );
     if let Some(cb) = remove {
         let id = a.id.clone();
@@ -623,18 +622,13 @@ pub(crate) fn thumbnail(
                 cleanup(move || airspace.set_open("image_preview", false));
             }
             let close = move || preview.set(false);
-            overlay()
-                .on_cancel(close)
-                .w_full()
-                .h_full()
-                .child(
+            crate::ui::controls::PeerOverlayBackdrop::scrim(theme, close)
+                .wrap_modal(
                     view()
-                        .absolute()
-                        .inset_0()
-                        .bg(p.modal_scrim)
+                        .w_full()
+                        .h_full()
                         .items_center()
                         .justify_center()
-                        .on_press(close)
                         .child(
                             image(src.get_untracked().expect("loaded image"))
                                 .w(move || px((nsh_core::element::window().width.0 - 112.).max(1.)))

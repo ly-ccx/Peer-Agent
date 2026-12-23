@@ -409,13 +409,131 @@ pub fn rich_markdown_view(
     col
 }
 
+pub(crate) static PREFIX_BLOCK_MOUNT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Keyed segment produced for flicker-free incremental streaming via `each`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyedSegment {
+    pub key: String,
+    pub segment: MessageSegment,
+}
+
+/// Splits a streaming Markdown message into stable, individually keyed blocks so
+/// already-closed paragraphs, tables, and fenced code blocks never unmount/remount
+/// while subsequent segments continue streaming.
+pub fn split_streaming_segments(raw: &str, streaming: bool) -> Vec<KeyedSegment> {
+    let base = split_markdown_segments(raw, streaming);
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    for seg in base {
+        match seg {
+            MessageSegment::Markdown(md) => {
+                for block in split_markdown_blocks(&md) {
+                    out.push(KeyedSegment {
+                        key: format!("{idx}:md"),
+                        segment: MessageSegment::Markdown(block),
+                    });
+                    idx += 1;
+                }
+            }
+            MessageSegment::UnclosedMathSource(src) => {
+                out.push(KeyedSegment {
+                    key: format!("{idx}:math"),
+                    segment: MessageSegment::UnclosedMathSource(src),
+                });
+                idx += 1;
+            }
+            MessageSegment::CanvasBlock {
+                title,
+                content,
+                is_svg,
+                closed,
+            } => {
+                out.push(KeyedSegment {
+                    key: format!("{idx}:canvas:{closed}"),
+                    segment: MessageSegment::CanvasBlock {
+                        title,
+                        content,
+                        is_svg,
+                        closed,
+                    },
+                });
+                idx += 1;
+            }
+            MessageSegment::CanvasFileDirective(d) => {
+                out.push(KeyedSegment {
+                    key: format!("{idx}:directive"),
+                    segment: MessageSegment::CanvasFileDirective(d),
+                });
+                idx += 1;
+            }
+            MessageSegment::MermaidBlock { source, closed } => {
+                out.push(KeyedSegment {
+                    key: format!("{idx}:mermaid:{closed}"),
+                    segment: MessageSegment::MermaidBlock { source, closed },
+                });
+                idx += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Splits plain Markdown text into top-level blocks on blank lines outside code
+/// fences (` ``` `) and display math (`$$...$$`).
+fn split_markdown_blocks(md: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut cur = String::new();
+    let mut in_fence = false;
+    let mut in_math = false;
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            let was_fence = in_fence;
+            in_fence = !in_fence;
+            if !cur.is_empty() {
+                cur.push('\n');
+            }
+            cur.push_str(line);
+            if was_fence {
+                blocks.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if !in_fence && trimmed.contains("$$") {
+            let count = trimmed.matches("$$").count();
+            if count % 2 == 1 {
+                in_math = !in_math;
+            }
+        }
+        if !in_fence && !in_math && trimmed.is_empty() {
+            if !cur.trim().is_empty() {
+                blocks.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            continue;
+        }
+        if !cur.is_empty() {
+            cur.push('\n');
+        }
+        cur.push_str(line);
+    }
+    if !cur.trim().is_empty() {
+        blocks.push(cur);
+    }
+    blocks
+}
+
 /// Renders a streaming assistant body whose closed prefix segments remain mounted
-/// untouched while only the trailing Markdown segment receives token deltas.
+/// untouched via keyed [`each`] reconciliation while only the trailing Markdown
+/// segment receives token deltas.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn streaming_segments_view(
+pub(crate) fn streaming_segments_view(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
-    prefix: Memo<Vec<MessageSegment>>,
+    prefix: Memo<Vec<KeyedSegment>>,
     tail_source: Memo<Option<String>>,
     airspace: OverlayAirspaceCoordinator,
     link: Rc<dyn Fn(String)>,
@@ -426,11 +544,19 @@ pub(super) fn streaming_segments_view(
         .flex_col()
         .gap(px(8.0))
         .min_w_0()
-        .child(dynamic(move || {
-            let segs = prefix.get();
-            let mut col = view().flex_col().gap(px(8.0)).min_w_0();
-            for seg in segs {
-                col = col.child(render_segment(
+        .child(view().flex_col().gap(px(8.0)).min_w_0().child(each(
+            move || prefix.get(),
+            |item| item.key.clone(),
+            move |item, _idx| {
+                let seg = item.get_untracked().segment;
+                PREFIX_BLOCK_MOUNT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(test)]
+                if let Some(probe) = use_context::<crate::ui::runtime_fields::MountProbe>() {
+                    probe
+                        .prefix_block_mounts
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                render_segment(
                     theme,
                     strings,
                     seg,
@@ -438,10 +564,9 @@ pub(super) fn streaming_segments_view(
                     airspace,
                     Rc::clone(&prefix_link),
                     expand.clone(),
-                ));
-            }
-            col
-        }))
+                )
+            },
+        )))
         .child(markdown_content(
             strings,
             move || tail_source.get().unwrap_or_default(),

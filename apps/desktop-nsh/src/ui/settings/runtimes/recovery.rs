@@ -499,19 +499,24 @@ pub(super) fn guidance(
         let instance = discovered(e);
         let dispatch = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
         actions = actions.child(
-            primary_button(
-                theme,
-                tr("保存并启用检测", "Save and enable checks"),
-                Some(PeerIconName::Check),
-                move || {
-                    if let Some(send) = &dispatch {
-                        (send.0)(crate::state::AppCommand::SaveRuntime {
-                            revision,
-                            instance: instance.clone(),
-                        });
-                    }
-                },
-            )
+            {
+                let action = crate::ui::controls::PeerAsyncAction::new();
+                crate::ui::controls::async_button(
+                    theme,
+                    crate::ui::controls::PeerButtonVariant::Primary,
+                    action,
+                    tr("保存并启用检测", "Save and enable checks"),
+                    Some(PeerIconName::Check),
+                    move |_op_id| {
+                        if let Some(send) = &dispatch {
+                            (send.0)(crate::state::AppCommand::SaveRuntime {
+                                revision,
+                                instance: instance.clone(),
+                            });
+                        }
+                    },
+                )
+            }
             .test_id("enable-discovered"),
         );
     } else if repair && e.managed_install_supported {
@@ -748,29 +753,8 @@ fn removal_card(
                     cancel,
                 ))
                 .child(
-                    view()
-                        .test_id("runtime-delete-confirm")
-                        .h(px(32.))
-                        .px(px(12.))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(RADIUS_INSET))
-                        .bg(p.state_danger)
-                        .cursor_pointer()
-                        .focus_visible(move |s| {
-                            s.outline(px(2.))
-                                .outline_offset(px(1.))
-                                .outline_color(p.focus_ring)
-                        })
-                        .active(|s| s.opacity(0.8))
-                        .on_press(delete)
-                        .label(label)
-                        .child(
-                            text(label)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(p.paper_base),
-                        ),
+                    crate::ui::controls::danger_button(theme, label, None, delete)
+                        .test_id("runtime-delete-confirm"),
                 ),
         )
 }

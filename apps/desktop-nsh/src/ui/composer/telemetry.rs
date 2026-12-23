@@ -485,23 +485,26 @@ pub(super) fn indicator(
     dynamic(move || {
         let s = data.get()?;
         let p = theme.get().palette();
-        let mut control = view()
-            .element_ref(&anchor)
-            .label(if zh {
+        let mut control = crate::ui::controls::peer_pressable(
+            theme,
+            if zh {
                 "上下文用量"
             } else {
                 "Context usage"
-            })
-            .test_id("context-usage")
-            .h(px(28.))
-            .flex_row()
-            .items_center()
-            .gap(px(4.))
-            .cursor_pointer()
-            .on_press(move || {
+            },
+            move || {
                 open.set(true);
                 air.set_open(SLOT, true);
-            });
+            },
+        )
+        .element_ref(&anchor)
+        .test_id("context-usage")
+        .h(px(28.))
+        .px(px(4.))
+        .rounded(px(crate::ui::theme::RADIUS_CHIP))
+        .flex_row()
+        .items_center()
+        .gap(px(4.));
         if let Some((used, size)) = s.window {
             let n = used as f64 * 100. / size as f64;
             let length = std::f64::consts::TAU * 8.;
@@ -556,7 +559,11 @@ pub(super) fn indicator(
                     .w_full()
                     .h_full()
                     .on_cancel(close)
-                    .child(view().absolute().inset_0().on_press(close))
+                    .child(
+                        crate::ui::controls::PeerOverlayBackdrop::transparent(close)
+                            .interactive_when(move || presence.interactive.get())
+                            .build(),
+                    )
                     .child(
                         presence
                             .bind(view())

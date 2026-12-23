@@ -14,10 +14,10 @@ use crate::{
     ui::{
         controls::chrome_icon_button,
         i18n::UiStrings,
-        icons::{PeerIconName, peer_icon},
+        icons::PeerIconName,
         theme::{
-            FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_CHIP, RADIUS_PILL, SIDEBAR_GUTTER,
-            StatusTone, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS_CLEARANCE,
+            FONT_SIZE_MICRO, FrostTheme, RADIUS_CHIP, RADIUS_PILL, SIDEBAR_GUTTER, StatusTone,
+            TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS_CLEARANCE,
         },
     },
     updater::{UpdaterPhase, UpdaterSnapshot},
@@ -162,7 +162,8 @@ pub fn sidebar_footer_tools(
 
     let trailing = if show_ring {
         let label_for_a11y = ring_tooltip.clone();
-        view()
+        let _ = (hover_bg, ring);
+        crate::ui::controls::peer_pressable(theme, label_for_a11y, on_open_updates)
             .h(px(26.0))
             .px(px(7.0))
             .rounded(px(RADIUS_PILL))
@@ -170,13 +171,7 @@ pub fn sidebar_footer_tools(
             .flex_row()
             .items_center()
             .gap(px(5.0))
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg()))
-            .focus_visible(move |s| {
-                s.outline(px(2.0))
-                    .outline_offset(px(1.0))
-                    .outline_color(ring())
-            })
+            .hover(move |s| s.bg(theme.get().palette().chrome_hover))
             .tooltip(
                 view()
                     .px(px(8.0))
@@ -189,8 +184,6 @@ pub fn sidebar_footer_tools(
                             .text_color(move || theme.get().palette().graphite_base),
                     ),
             )
-            .label(label_for_a11y)
-            .on_press(on_open_updates)
             .child(dynamic(move || {
                 let markup = updater_progress_ring_svg(ring_percent, theme.get(), ring_phase);
                 svg(ImageSrc::svg_markup(&markup)).w(px(15.0)).h(px(15.0))
@@ -219,35 +212,12 @@ pub fn sidebar_footer_tools(
         .gap(px(4.0))
         .flex_shrink_0()
         .child(
-            view()
-                .h(px(28.0))
-                .px(px(8.0))
-                .rounded(px(RADIUS_CHIP))
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg()))
-                .focus_visible(move |s| {
-                    s.outline(px(2.0))
-                        .outline_offset(px(1.0))
-                        .outline_color(ring())
-                })
+            crate::ui::controls::PeerButton::ghost(theme, strings.settings)
+                .height(28.0)
+                .padding_x(8.0)
+                .icon_leading(PeerIconName::Settings, 14.0)
                 .on_press(on_settings)
-                .label(strings.settings)
-                .child(dynamic(move || {
-                    peer_icon(
-                        PeerIconName::Settings,
-                        14.0,
-                        theme.get().palette().graphite_soft,
-                    )
-                }))
-                .child(
-                    text(strings.settings)
-                        .text_size(px(FONT_SIZE_META))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme.get().palette().graphite_soft),
-                ),
+                .build(),
         )
         .child(chrome_icon_button(
             theme,

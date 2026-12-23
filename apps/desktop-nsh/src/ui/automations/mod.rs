@@ -18,9 +18,9 @@ use crate::{
     rpc::{AutomationCenterState, AutomationRoutineItem, BotListItem},
     ui::{
         controls::{
-            icon_button, neutral_badge, popover_card, primary_button, raised_section_card,
-            recessed_input, secondary_button, segmented_control, settings_row,
-            settings_section_card, status_dot,
+            PeerOverlayBackdrop, icon_button, neutral_badge, peer_overlay_content, popover_card,
+            primary_button, raised_section_card, recessed_input, secondary_button,
+            segmented_control, settings_row, settings_section_card, status_dot,
         },
         icons::{PeerIconName, peer_icon},
         theme::{
@@ -539,18 +539,15 @@ pub fn automation_center_overlay(
             view()
                 .absolute()
                 .inset_0()
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .bg(p.modal_scrim)
-                        .bind_opacity(&presence.scrim)
-                        .pointer_events(nsh_core::PointerEvents::None),
-                )
                 .items_center()
                 .justify_center()
-                .on_press(move || close_bg())
-                .child(presence.bind(view().on_press(|| {}).child(modal_card))),
+                .child(
+                    PeerOverlayBackdrop::scrim(theme, move || close_bg())
+                        .scrim_opacity(presence.scrim)
+                        .interactive_when(move || presence.interactive.get())
+                        .build(),
+                )
+                .child(presence.bind(peer_overlay_content(modal_card))),
         )
         .into_element()
 }

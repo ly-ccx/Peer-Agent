@@ -21,13 +21,14 @@ pub use async_action::{AsyncActionState, PeerAsyncAction, async_button, delayed_
 pub(crate) use button::busy_button;
 pub use button::{
     PeerButton, PeerButtonVariant, chrome_icon_button, danger_button, ghost_button, icon_button,
-    min_hit_slop, primary_button, secondary_button,
+    min_hit_slop, peer_pressable, primary_button, secondary_button,
 };
 pub use feedback::{
     NoticeAction, NoticeBus, NoticeEvent, NoticeTone, inline_confirm_icon, peer_feedback_toast,
 };
 pub use presence::{
-    PeerPresence, peer_collapse, peer_collapse_with_header, peer_inline_presence, peer_state_morph,
+    PeerOverlayBackdrop, PeerPresence, peer_collapse, peer_collapse_with_header,
+    peer_inline_presence, peer_overlay_content, peer_state_morph,
 };
 pub use row::{PeerSelectableRow, RowDensity, RowSurface};
 

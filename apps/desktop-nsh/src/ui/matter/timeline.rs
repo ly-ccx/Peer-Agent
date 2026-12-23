@@ -385,35 +385,20 @@ pub(super) fn feed(
                 let active_bg = p.paper_active;
                 let ring = p.focus_ring;
                 let start_label = format!("{} 启动了子 Agent · {}", host.name, r.role_label);
-                let start = process(theme, Icon::AgentOrbit, start_label.clone(), time)
-                    .role(AccessibilityRole::Button)
+                let _ = (hover_bg, active_bg, ring);
+                let start =
+                    crate::ui::controls::peer_pressable(theme, start_label.clone(), move || {
+                        select(key.clone())
+                    })
+                    .w_full()
                     .rounded(px(8.))
                     .px(px(4.))
-                    .cursor_pointer()
-                    .origin_center()
-                    .transition_colors()
-                    .duration(move || {
-                        if crate::ui::motion::reduced() {
-                            0.
-                        } else {
-                            crate::ui::motion::DURATION_HOVER_IN
-                        }
-                    })
-                    .ease_out()
-                    .hover(move |s| s.bg(hover_bg))
-                    .active(move |s| {
-                        let s = s.bg(active_bg);
-                        if crate::ui::motion::reduced() {
-                            s
-                        } else {
-                            s.scale(0.988)
-                        }
-                    })
-                    .focus_visible(move |s| {
-                        s.outline(px(2.)).outline_offset(px(1.)).outline_color(ring)
-                    })
-                    .label(start_label)
-                    .on_press(move || select(key.clone()));
+                    .child(process(
+                        theme,
+                        Icon::AgentOrbit,
+                        start_label,
+                        time,
+                    ));
                 let line = view()
                     .w_full()
                     .flex_row()

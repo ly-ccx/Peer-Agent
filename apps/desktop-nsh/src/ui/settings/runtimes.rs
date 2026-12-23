@@ -140,113 +140,108 @@ pub fn runtimes_settings_view(
         let acp_id = entry.acp_product_id.clone();
         let is_default = entry.is_default;
         let tone = entry_tone(entry);
-        let hover_bg = p.paper_hover;
+        let _hover_bg = p.paper_hover;
 
         master_list = master_list.child(dynamic(move || {
             let pal = theme.get().palette();
             let is_sel = selected_id.get() == eid;
             let press_id = eid_press.clone();
 
-            view()
-                .w_full()
-                .px(px(10.0))
-                .py(px(10.0))
-                .rounded(px(RADIUS_ROW))
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .cursor_pointer()
-                .bg(if is_sel {
-                    theme.get().selected_on_card()
-                } else {
-                    pal.paper_sunken.opacity(0.0)
-                })
-                .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
-                .on_press(move || {
-                    wizard_open.set(false);
-                    editor.set(None);
-                    selected_id.set(press_id.clone());
-                })
-                .label(entry_name.clone())
-                .child(
-                    view()
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .rounded(px(RADIUS_CHIP))
-                        .bg(pal.paper_sunken)
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .child(executor_brand_icon(&kind, acp_id.as_deref(), 16.0, dark)),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w_0()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .child(
-                                    text(entry_name.clone())
-                                        .text_size(px(FONT_SIZE_BODY))
-                                        .font_weight(if is_sel {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .truncate()
-                                        .flex_1()
-                                        .text_color(pal.graphite_base),
-                                )
-                                .when(is_default, |r| {
-                                    r.child(neutral_badge(
-                                        theme,
-                                        if zh { "默认" } else { "Default" },
-                                    ))
-                                }),
-                        )
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .child(
-                                    text(version_lbl.clone())
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(FONT_SIZE_MICRO))
-                                        .whitespace_nowrap()
-                                        .text_color(pal.graphite_fade),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .flex_shrink_0()
-                                        .child(if checking {
-                                            crate::ui::controls::spinner(12., pal.graphite_soft)
-                                        } else {
-                                            status_dot(tone, 6., None, pal)
-                                        })
-                                        .child(
-                                            text(status_lbl.clone())
-                                                .text_size(px(FONT_SIZE_MICRO))
-                                                .whitespace_nowrap()
-                                                .text_color(pal.graphite_soft),
-                                        ),
-                                ),
-                        ),
-                )
+            crate::ui::controls::PeerSelectableRow::new(
+                theme,
+                crate::ui::controls::RowSurface::Paper,
+                entry_name.clone(),
+            )
+            .selected(is_sel)
+            .radius(RADIUS_ROW)
+            .on_press(move || {
+                wizard_open.set(false);
+                editor.set(None);
+                selected_id.set(press_id.clone());
+            })
+            .build()
+            .px(px(10.0))
+            .py(px(10.0))
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .when(is_sel, |r| r.bg(theme.get().selected_on_card()))
+            .child(
+                view()
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded(px(RADIUS_CHIP))
+                    .bg(pal.paper_sunken)
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(executor_brand_icon(&kind, acp_id.as_deref(), 16.0, dark)),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                text(entry_name.clone())
+                                    .text_size(px(FONT_SIZE_BODY))
+                                    .font_weight(if is_sel {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .truncate()
+                                    .flex_1()
+                                    .text_color(pal.graphite_base),
+                            )
+                            .when(is_default, |r| {
+                                r.child(neutral_badge(theme, if zh { "默认" } else { "Default" }))
+                            }),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                text(version_lbl.clone())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .whitespace_nowrap()
+                                    .text_color(pal.graphite_fade),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .flex_shrink_0()
+                                    .child(if checking {
+                                        crate::ui::controls::spinner(12., pal.graphite_soft)
+                                    } else {
+                                        status_dot(tone, 6., None, pal)
+                                    })
+                                    .child(
+                                        text(status_lbl.clone())
+                                            .text_size(px(FONT_SIZE_MICRO))
+                                            .whitespace_nowrap()
+                                            .text_color(pal.graphite_soft),
+                                    ),
+                            ),
+                    ),
+            )
         }));
     }
 
@@ -889,14 +884,14 @@ fn render_runtime_detail(
                                 if entry.status_diagnostic.is_some() {
                                     "状态查询未通过"
                                 } else {
-                                    "优先使用 JSON 核验"
+                                    "优先使用结构化状态核验"
                                 }
                                 .into(),
                             ),
                         ))
                         .child(stat_summary_cell(
                             theme,
-                            "ACP 会话",
+                            "会话通道",
                             if stage.contains("session_new") {
                                 "建会话未通过"
                             } else if stage.contains("initialize") {

@@ -654,6 +654,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
             wake_cleanup.notify_waiters();
         });
         let _task = spawn(async move {
+            let mut last_snap_ver = 0u64;
+            let mut first = true;
             loop {
                 let notified = wake.notified();
                 tokio::pin!(notified);
@@ -878,12 +880,20 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                 for notice in sub_bridge.drain_notices() {
                     notice_bus.push(notice);
                 }
-                let latest = sub_bridge.presentation_snapshot();
-                batch(|| fields.publish(snapshot, latest));
+                let cur_ver = sub_bridge.snapshot_version();
+                if first || cur_ver != last_snap_ver {
+                    first = false;
+                    last_snap_ver = cur_ver;
+                    let latest = sub_bridge.presentation_snapshot();
+                    batch(|| fields.publish(snapshot, latest));
+                }
+                if sub_bridge.snapshot_version() != last_snap_ver {
+                    // Coalesce burst wakes arriving during this turn onto the next
+                    // display frame without adding a blind 16ms sleep after idle.
+                    let _ = nsh_core::element::next_frame().await;
+                    continue;
+                }
                 notified.await;
-                // One presentation per display frame, only after an event. The next
-                // snapshot includes all activity pushed during this frame.
-                nsh_core::element::timer(std::time::Duration::from_millis(16)).await;
             }
         });
     }
@@ -1290,14 +1300,14 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                 base
             }
         })
-        .child(dynamic(move || {
-            let theme = theme.get();
-            if !boot.ready.get() {
+        .child(when(
+            move || !boot.ready.get(),
+            move || {
                 if super::surface_effects::capture()
                     && std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref()
                         == Ok("startup-glass-texture")
                 {
-                    let p = theme.palette();
+                    let p = theme.get().palette();
                     let tone =
                         |ink: nsh_core::color::Hsla| p.chrome_canvas.blend(ink.opacity(0.28));
                     return view()
@@ -1316,12 +1326,16 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                                 .bg_linear_to_b()
                                 .gradient_from(tone(from))
                                 .gradient_to(tone(to))
-                        }));
+                        }))
+                        .into_element();
                 }
-                return view().absolute();
-            }
-            super::surface_effects::window_glass(theme)
-        }))
+                view().absolute().into_element()
+            },
+        ))
+        .child(when(
+            move || boot.ready.get(),
+            move || super::surface_effects::window_glass(theme).into_element(),
+        ))
         .label("Peer Agent")
         .on_mouse_move(move |_: &MouseEvent| ambient.wake())
         .on_mouse_up(move |_: &MouseEvent| ambient.wake())
@@ -1369,512 +1383,625 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                 }
             }
         })
-        .child(dynamic(move || {
-            if !boot.ready.get() {
-                return view();
-            }
-            let cur_mode = view_mode.get();
-            if cur_mode == ShellViewMode::Showcase {
-                return showcase_view(theme);
-            }
-
-            if settings_motion.mounted.get() || cur_mode == ShellViewMode::SettingsCenter {
-                let _ = display_locale.get();
-                let cbs = build_settings_center_callbacks(
-                    theme,
-                    snapshot,
-                    view_mode,
-                    work_panel_open,
-                    archive_expanded,
-                    settings_bridge.clone(),
-                );
-                return settings_motion.bind(settings_center_view(
-                    theme,
-                    glass_opacity,
-                    snapshot,
-                    settings_section,
-                    settings_locate_git,
-                    recording_shortcut,
-                    airspace,
-                    webview_available_override,
-                    cbs,
-                ));
-            }
-
-            // The modal owns its draft. Refresh the underlying row once on dismissal.
-            let snap = if drawer_motion.mounted.get() {
-                let _ = display_locale.get();
-                snapshot.get_untracked()
-            } else {
-                snapshot.get()
-            };
-            let locale = Locale::from_code(&snap.locale);
-
-            if cur_mode == ShellViewMode::ResourceWindowPreview {
-                let fallback_ws_id = snap
-                    .workbench_workspaces
-                    .keys()
-                    .next()
-                    .cloned()
-                    .unwrap_or_else(|| "ws-global".to_owned());
-                let instance = snap
-                    .resource_windows
-                    .windows
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        let mut mgr = crate::ui::resource_window::ResourceWindowManager::default();
-                        mgr.open_window(
-                            fallback_ws_id.clone(),
-                            "Diff · diff_view.rs",
-                            ResourceWindowTab {
-                                id: "tab-preview-diff".to_owned(),
-                                title: "diff_view.rs · 对比".to_owned(),
-                                kind: WorkbenchTabId::Documents,
-                                file_path: Some(
-                                    "apps/desktop-nsh/src/ui/workbench/diff_view.rs".to_owned(),
-                                ),
-                                matter_id: None,
-                            },
-                        );
-                        mgr.windows
-                            .into_iter()
-                            .next()
-                            .unwrap_or(ResourceWindowInstance {
-                                window_id: "resource-window-preview".to_owned(),
-                                workspace_id: fallback_ws_id.clone(),
-                                title: "Diff".to_owned(),
-                                tabs: Vec::new(),
-                                active_tab_id: String::new(),
-                                history: Default::default(),
-                                open: true,
-                                focused: true,
-                            })
-                    });
-                let ws_state = snap
-                    .workbench_workspaces
-                    .get(&instance.workspace_id)
-                    .cloned()
-                    .unwrap_or_else(|| WorkbenchWorkspaceState {
-                        workspace_root: instance.workspace_id.clone(),
-                        ..WorkbenchWorkspaceState::default()
-                    });
-                let initial_feedback =
-                    ws_state
-                        .active_document
-                        .as_ref()
-                        .map(|doc| ActiveSelectionDraft {
-                            file_path: doc.path.clone(),
-                            start_line: 14,
-                            end_line: 21,
-                            excerpt:
-                                "const VIRTUAL_OVERSCAN_ROWS: usize = 6; // O(1) bounded windowing"
-                                    .to_owned(),
-                            source_label: "对比".to_owned(),
-                        });
-                let win_id = instance.window_id.clone();
-                let ws_for_cb = instance.workspace_id.clone();
-                let b_act = right_bridge.clone();
-                let b_cls = right_bridge.clone();
-                let b_new = right_bridge.clone();
-                let b_back = right_bridge.clone();
-                let b_fwd = right_bridge.clone();
-                let wid_a = win_id.clone();
-                let wid_c = win_id.clone();
-                let wid_n = win_id.clone();
-                let wid_b = win_id.clone();
-                let wid_f = win_id.clone();
-                let wb_cbs =
-                    build_workbench_callbacks(right_bridge.clone(), ws_for_cb, Some(snapshot));
-                return native_resource_window_surface(
-                    theme,
-                    locale,
-                    &instance,
-                    &ws_state,
-                    DocumentViewMode::Diff,
-                    default_diff.get_untracked(),
-                    initial_feedback,
-                    airspace,
-                    ResourceWindowCallbacks {
-                        on_activate_tab: Rc::new(move |tab_id| {
-                            b_act.send_worker_command(AppCommand::ActivateResourceWindowTab {
-                                window_id: wid_a.clone(),
-                                tab_id,
-                            });
-                        }),
-                        on_close_tab: Rc::new(move |tab_id| {
-                            b_cls.send_worker_command(AppCommand::CloseResourceWindowTab {
-                                window_id: wid_c.clone(),
-                                tab_id,
-                            });
-                        }),
-                        on_new_tab: Rc::new(move || {
-                            b_new.send_worker_command(AppCommand::AddResourceWindowTab {
-                                window_id: wid_n.clone(),
-                                tab: ResourceWindowTab {
-                                    id: next_op_id("tab"),
-                                    title: "工作区文件".to_owned(),
-                                    kind: WorkbenchTabId::Files,
-                                    file_path: None,
-                                    matter_id: None,
-                                },
-                            });
-                        }),
-                        on_back: Rc::new(move || {
-                            b_back.send_worker_command(AppCommand::NavigateResourceWindowBack(
-                                wid_b.clone(),
-                            ));
-                        }),
-                        on_forward: Rc::new(move || {
-                            b_fwd.send_worker_command(AppCommand::NavigateResourceWindowForward(
-                                wid_f.clone(),
-                            ));
-                        }),
-                        on_toggle_theme: Rc::new(move || {
-                            theme.update(|t| *t = t.toggle());
-                        }),
-                        workbench: wb_cbs,
-                    },
-                );
-            }
-
-            let left_open = sidebar_motion.mounted.get();
-            let panel_bridge = right_bridge.clone();
-            let sel = selection.get();
-            let active_ws_id = link_workspace(&snap, &sel)
-                .map(|b| b.workspace_id.clone())
-                .unwrap_or_else(|| "ws-global".to_owned());
-            let active_ws_path = snap
-                .bots
-                .iter()
-                .find(|b| b.workspace_id == active_ws_id)
-                .map(|b| b.path.clone())
-                .unwrap_or_default();
-            let active_projection = active_bot(&snap, &sel)
-                .and_then(|b| snap.projections.get(&b.workspace_id).cloned())
-                .or_else(|| {
-                    // When viewing a group chat, surface the global coordinator's projection
-                    // in the right Work Panel so active matters remain visible.
-                    active_group(&snap, &sel).and_then(|g| {
-                        g.meta
-                            .coordinator_bot_id
-                            .as_ref()
-                            .and_then(|cid| snap.projections.get(cid).cloned())
-                            .or_else(|| snap.projections.values().next().cloned())
-                    })
+        // Lifetime-persistent steady-state three-pane shell: once `boot.ready` flips
+        // true, the outer three-pane skeleton, left roster glass column, center paper
+        // card carrier, and right panel container mount strictly once. Bot switches,
+        // background matter updates, decisions, approvals, and resizes never tear them down.
+        .child(when(
+            move || boot.ready.get(),
+            move || {
+                super::runtime_fields::SHELL_FRAME_MOUNT_COUNT
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(test)]
+                if let Some(probe) = use_context::<super::runtime_fields::MountProbe>() {
+                    probe
+                        .shell_mounts
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let takeover = computed(move || {
+                    inspector.selected.get().is_none()
+                        && matches!(right_route.get(), RightPanelRoute::TaskWorkspace { .. })
+                        && work_panel_open.get()
                 });
+                let is_main = computed(move || {
+                    view_mode.get() == ShellViewMode::Main && !settings_motion.mounted.get()
+                });
+                let center_bridge_shell = center_bridge.clone();
+                let center_link = local_link.clone();
+                let panel_bridge_shell = right_bridge.clone();
 
-            let takeover = computed(move || {
-                inspector.selected.get().is_none()
-                    && matches!(right_route.get(), RightPanelRoute::TaskWorkspace { .. })
-                    && work_panel_open.get()
-            });
-            let stage = view()
-                .flex_1()
-                .min_w_0()
-                .flex_row()
-                .child(
-                    center_paper_card(
-                        local_link.clone(),
+                let left_pane = view()
+                    .test_id("left-roster-shell")
+                    .flex_row()
+                    .min_h_0()
+                    .style_with(move |s| {
+                        if sidebar_motion.mounted.get() {
+                            s
+                        } else {
+                            s.hidden()
+                        }
+                    })
+                    .child(sidebar_motion.bind(workspace_roster(
                         theme,
-                        snapshot,
+                        fields.roster,
                         selection,
-                        sidebar_open,
-                        work_panel_open,
-                        right_route,
-                        workbench_tab,
-                        highlighted_matter_id,
-                        show_canvas,
-                        runtime_popover_open,
-                        capture_popover_mode,
-                        group_editor_mode,
-                        airspace,
-                        web_ref,
-                        bot_drawer_open,
-                        bot_drawer_tab,
-                        capabilities_open,
-                        center_bridge.clone(),
-                    )
+                        pin_order,
+                        expanded_subtasks,
+                        groups_expanded,
+                        search_open,
+                        roster_callbacks.clone(),
+                    )))
+                    .child(super::columns::handle(columns, theme, true));
+
+                let center_pane = view()
+                    .test_id("center-paper-shell")
+                    .relative()
+                    .overflow_hidden()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .bg_linear_to_b()
+                    .gradient_from(move || theme.get().palette().paper_sheet)
+                    .gradient_to(move || super::theme::stage(theme.get()))
                     .style_with(move |s| {
                         if wide.get() || takeover.get() {
                             s.hidden()
                         } else {
                             s
                         }
-                    }),
-                )
-                .child(dynamic(move || {
-                    if !panel_motion.mounted.get() {
-                        return view();
-                    }
-                    let v = panel_motion
-                        .bind(view())
-                        .flex_row()
-                        .min_h_0()
-                        .style_with(move |s| {
-                            if wide.get() || takeover.get() {
-                                s.flex_1().min_w_0().w_full()
-                            } else {
-                                s.flex_shrink_0()
-                            }
-                        })
-                        .child(super::columns::handle(columns, theme, false).style_with(
-                            move |s| {
-                                if wide.get() || takeover.get() {
-                                    s.hidden()
-                                } else {
-                                    s
-                                }
-                            },
-                        ));
-                    if inspector.selected.get().is_some() {
-                        return v.child(super::conversation::quiet_rail::panel(
+                    })
+                    .child(dynamic(move || {
+                        if drawer_motion.mounted.get() {
+                            snapshot.with_untracked(|_| {});
+                        } else {
+                            snapshot.with(|_| {});
+                        }
+                        let _ = selection.get();
+                        center_paper_card(
+                            center_link.clone(),
                             theme,
-                            UiStrings::for_locale(locale),
-                            inspector,
-                            active_ws_id.clone(),
-                            fields.live,
-                        ));
-                    }
-                    v.child(
-                        right_panel_host(
-                            theme,
-                            locale,
-                            &snap,
-                            &active_ws_id,
-                            &active_ws_path,
-                            active_projection.clone(),
                             snapshot,
+                            selection,
+                            sidebar_open,
+                            work_panel_open,
                             right_route,
                             workbench_tab,
-                            workbench_doc_mode,
-                            workbench_diff_mode,
                             highlighted_matter_id,
-                            archive_expanded,
-                            work_panel_open,
-                            automations_open,
-                            capabilities_open,
+                            show_canvas,
+                            runtime_popover_open,
+                            capture_popover_mode,
+                            group_editor_mode,
                             airspace,
-                            panel_bridge.clone(),
+                            web_ref,
+                            bot_drawer_open,
+                            bot_drawer_tab,
+                            capabilities_open,
+                            center_bridge_shell.clone(),
                         )
-                        .bind_translate_x(&canvas_offset),
-                    )
-                }));
+                    }));
 
-            let mut root_row = view().flex_1().flex_row().min_h_0();
-            if left_open {
-                root_row = root_row.child(sidebar_motion.bind(workspace_roster(
-                    theme,
-                    fields.roster,
-                    selection,
-                    pin_order,
-                    expanded_subtasks,
-                    groups_expanded,
-                    search_open,
-                    roster_callbacks.clone(),
-                )));
-            }
-            if left_open {
-                root_row = root_row.child(super::columns::handle(columns, theme, true));
-            }
-            root_row = root_row.child(stage);
+                let right_pane = view()
+                    .test_id("right-panel-shell")
+                    .flex_row()
+                    .min_h_0()
+                    .style_with(move |s| {
+                        if !panel_motion.mounted.get() {
+                            s.hidden()
+                        } else if wide.get() || takeover.get() {
+                            s.flex_1().min_w_0().w_full()
+                        } else {
+                            s.flex_shrink_0()
+                        }
+                    })
+                    .child(super::columns::handle(columns, theme, false).style_with(
+                        move |s| {
+                            if wide.get() || takeover.get() {
+                                s.hidden()
+                            } else {
+                                s
+                            }
+                        },
+                    ))
+                    .child(
+                        panel_motion
+                            .bind(view())
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex_row()
+                            .bind_translate_x(&canvas_offset)
+                            .child(dynamic(move || {
+                                let snap = if drawer_motion.mounted.get() {
+                                    let _ = display_locale.get();
+                                    snapshot.get_untracked()
+                                } else {
+                                    snapshot.get()
+                                };
+                                let locale = Locale::from_code(&snap.locale);
+                                let sel = selection.get();
+                                let active_ws_id = link_workspace(&snap, &sel)
+                                    .map(|b| b.workspace_id.clone())
+                                    .unwrap_or_else(|| "ws-global".to_owned());
+                                if inspector.selected.get().is_some() {
+                                    return super::conversation::quiet_rail::panel(
+                                        theme,
+                                        UiStrings::for_locale(locale),
+                                        inspector,
+                                        active_ws_id,
+                                        fields.live,
+                                    );
+                                }
+                                let active_ws_path = snap
+                                    .bots
+                                    .iter()
+                                    .find(|b| b.workspace_id == active_ws_id)
+                                    .map(|b| b.path.clone())
+                                    .unwrap_or_default();
+                                let active_projection = active_bot(&snap, &sel)
+                                    .and_then(|b| snap.projections.get(&b.workspace_id).cloned())
+                                    .or_else(|| {
+                                        active_group(&snap, &sel).and_then(|g| {
+                                            g.meta
+                                                .coordinator_bot_id
+                                                .as_ref()
+                                                .and_then(|cid| snap.projections.get(cid).cloned())
+                                                .or_else(|| snap.projections.values().next().cloned())
+                                        })
+                                    });
+                                right_panel_host(
+                                    theme,
+                                    locale,
+                                    &snap,
+                                    &active_ws_id,
+                                    &active_ws_path,
+                                    active_projection,
+                                    snapshot,
+                                    right_route,
+                                    workbench_tab,
+                                    workbench_doc_mode,
+                                    workbench_diff_mode,
+                                    highlighted_matter_id,
+                                    archive_expanded,
+                                    work_panel_open,
+                                    automations_open,
+                                    capabilities_open,
+                                    airspace,
+                                    panel_bridge_shell.clone(),
+                                )
+                            })),
+                    );
 
-            // Floating `RosterPeekCard` overlay (only mounted when state machine permits & menu closed).
-            let peek_overlay = when(
-                move || peek_motion.mounted.get(),
-                move || {
-                    let st = peek_key.get();
-                    let snap_cur = fields.roster.get();
-                    let Some(key) = st.as_deref() else {
-                        return view().into_element();
-                    };
-                    let Some(bot) = snap_cur.bots.iter().find(|b| b.roster_key() == key) else {
-                        return view().into_element();
-                    };
-                    let strings = UiStrings::for_locale(Locale::from_code(&snap_cur.locale));
-                    peek_plane(
-                        peek_motion.bind(roster_peek_card(
+                let root_row = view()
+                    .test_id("three-pane-shell")
+                    .flex_1()
+                    .flex_row()
+                    .min_h_0()
+                    .child(left_pane)
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_row()
+                            .child(center_pane)
+                            .child(right_pane),
+                    );
+
+                // Floating `RosterPeekCard` overlay (only mounted when state machine permits & menu closed).
+                let peek_overlay = when(
+                    move || peek_motion.mounted.get(),
+                    move || {
+                        let st = peek_key.get();
+                        let snap_cur = fields.roster.get();
+                        let Some(key) = st.as_deref() else {
+                            return view().into_element();
+                        };
+                        let Some(bot) = snap_cur.bots.iter().find(|b| b.roster_key() == key) else {
+                            return view().into_element();
+                        };
+                        let strings = UiStrings::for_locale(Locale::from_code(&snap_cur.locale));
+                        peek_plane(
+                            peek_motion.bind(roster_peek_card(
+                                theme,
+                                strings,
+                                bot,
+                                snap_cur
+                                    .custom_avatars
+                                    .get(&bot.workspace_id)
+                                    .map(String::as_str),
+                                move || peek_state.update(RosterPeekState::on_card_enter),
+                                move || {
+                                    peek_state.update(|s| s.on_card_leave(now_epoch_ms()));
+                                    schedule_peek_close(peek_state);
+                                },
+                            )),
+                            peek_position,
+                            columns,
+                        )
+                        .into_element()
+                    },
+                );
+
+                // Floating `GroupEditorModal` overlay (2–6 Bot group creation & editing).
+                let editor_bridge_inner = editor_bridge.clone();
+                let group_editor_overlay = when(
+                    move || editor_motion.mounted.get(),
+                    move || {
+                        let Some(mode) = retained_editor.get() else {
+                            return view().into_element();
+                        };
+                        let snap_cur = snapshot.get();
+                        let strings = UiStrings::for_locale(Locale::from_code(&snap_cur.locale));
+                        let b_create = editor_bridge_inner.clone();
+                        let b_update = editor_bridge_inner.clone();
+                        let b_archive = editor_bridge_inner.clone();
+                        group_editor_modal(
+                            editor_motion,
                             theme,
                             strings,
-                            bot,
-                            snap_cur
-                                .custom_avatars
-                                .get(&bot.workspace_id)
-                                .map(String::as_str),
-                            move || peek_state.update(RosterPeekState::on_card_enter),
-                            move || {
-                                peek_state.update(|s| s.on_card_leave(now_epoch_ms()));
-                                schedule_peek_close(peek_state);
-                            },
-                        )),
-                        peek_position,
-                        columns,
-                    )
-                    .into_element()
-                },
-            );
-
-            // Floating `GroupEditorModal` overlay (2–6 Bot group creation & editing).
-            let editor_bridge_inner = editor_bridge.clone();
-            let group_editor_overlay = when(
-                move || editor_motion.mounted.get(),
-                move || {
-                    let Some(mode) = retained_editor.get() else {
-                        return view().into_element();
-                    };
-                    let snap_cur = snapshot.get();
-                    let strings = UiStrings::for_locale(Locale::from_code(&snap_cur.locale));
-                    let b_create = editor_bridge_inner.clone();
-                    let b_update = editor_bridge_inner.clone();
-                    let b_archive = editor_bridge_inner.clone();
-                    group_editor_modal(
-                        editor_motion,
-                        theme,
-                        strings,
-                        mode,
-                        snap_cur.bots.clone(),
-                        (*snap_cur.custom_avatars).clone(),
-                        GroupEditorCallbacks {
-                            on_create: Rc::new(move |sub: GroupEditorSubmit| {
-                                b_create.send_worker_command(AppCommand::CreateGroupChat {
-                                    operation_id: next_op_id("grp-create"),
-                                    title: sub.title,
-                                    description: sub.description,
-                                    member_bot_ids: sub.member_bot_ids,
-                                    coordinator_bot_id: sub.coordinator_bot_id,
-                                });
-                            }),
-                            on_update: Rc::new(
-                                move |gid: String, rev: u64, sub: GroupEditorSubmit| {
-                                    b_update.send_worker_command(AppCommand::UpdateGroupChat {
-                                        group_chat_id: gid,
-                                        operation_id: next_op_id("grp-upd"),
-                                        expected_revision: rev,
+                            mode,
+                            snap_cur.bots.clone(),
+                            (*snap_cur.custom_avatars).clone(),
+                            GroupEditorCallbacks {
+                                on_create: Rc::new(move |sub: GroupEditorSubmit| {
+                                    b_create.send_worker_command(AppCommand::CreateGroupChat {
+                                        operation_id: next_op_id("grp-create"),
                                         title: sub.title,
                                         description: sub.description,
                                         member_bot_ids: sub.member_bot_ids,
                                         coordinator_bot_id: sub.coordinator_bot_id,
                                     });
-                                },
-                            ),
-                            on_archive: Rc::new(move |gid: String, rev: u64| {
-                                b_archive.send_worker_command(AppCommand::ArchiveGroupChat {
-                                    group_chat_id: gid,
-                                    operation_id: next_op_id("grp-arc"),
-                                    expected_revision: rev,
-                                });
-                            }),
-                            on_close: Rc::new(move || group_editor_mode.set(None)),
-                        },
-                    )
-                },
-            );
-
-            // Deterministic Wave 5 TrayPopover visual QA overlay (anchored top-right
-            // over the live main shell with the sidebar footer download ring visible).
-            let tray_bridge = overlays_bridge.clone();
-            let tray_popover_overlay = when(
-                move || capture_popover_mode.get() == CapturePopoverMode::TrayPopover,
-                move || {
-                    let snap_cur = snapshot.get();
-                    let tray_snap = project_tray_snapshot(&snap_cur);
-                    let tray_mode = resolve_tray_icon_mode(
-                        tray_snap.needs_you_count,
-                        tray_snap.working_count,
-                        false,
-                        false,
-                    );
-                    let b_act = tray_bridge.clone();
-                    overlay()
-                        .w_full()
-                        .h_full()
-                        .child(
-                            view()
-                                .absolute()
-                                .top(px(54.0))
-                                .right(px(16.0))
-                                .when(
-                                    std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref()
-                                        == Ok("r32-tray"),
-                                    |v| v.p(px(14.)).bg(theme.get().palette().state_warn),
-                                )
-                                .child(tray_popover_card(
-                                    theme,
-                                    &tray_snap,
-                                    tray_mode,
-                                    Rc::new(move |act: TrayAction| match act {
-                                        TrayAction::OpenBot {
-                                            workspace_id,
-                                            matter_id,
-                                        } => {
-                                            capture_popover_mode.set(CapturePopoverMode::None);
-                                            selection.set(Some(RosterSelection::Bot(workspace_id)));
-                                            if let Some(mid) = matter_id {
-                                                right_route.set(RightPanelRoute::MatterDetail(mid));
-                                                work_panel_open.set(true);
-                                            }
-                                        }
-                                        TrayAction::OpenSettings => {
-                                            capture_popover_mode.set(CapturePopoverMode::None);
-                                            view_mode.set(ShellViewMode::SettingsCenter);
-                                        }
-                                        TrayAction::OpenUpdates => {
-                                            capture_popover_mode.set(CapturePopoverMode::None);
-                                            settings_section.set(SettingsSection::Updates);
-                                            view_mode.set(ShellViewMode::SettingsCenter);
-                                        }
-                                        TrayAction::CheckUpdates => {
-                                            b_act.send_worker_command(AppCommand::CheckForUpdates);
-                                        }
-                                        TrayAction::OpenUsage => {
-                                            capture_popover_mode.set(CapturePopoverMode::None);
-                                            usage_modal_open.set(true);
-                                        }
-                                        TrayAction::OpenAutomations => {
-                                            capture_popover_mode.set(CapturePopoverMode::None);
-                                            automations_open.set(true);
-                                        }
-                                        TrayAction::ToggleAutomations(paused) => {
-                                            b_act.send_worker_command(
-                                                AppCommand::ToggleAllAutomations(paused),
-                                            );
-                                        }
-                                        TrayAction::NewConversation => {
-                                            capture_popover_mode.set(CapturePopoverMode::None);
-                                            b_act.send_ui_command(
-                                                AppCommand::StartCurrentConversation,
-                                            );
-                                        }
-                                        TrayAction::OpenMain | TrayAction::Dismiss => {
-                                            capture_popover_mode.set(CapturePopoverMode::None);
-                                        }
-                                        TrayAction::Quit => {
-                                            capture_popover_mode.set(CapturePopoverMode::None);
-                                        }
-                                    }),
-                                )),
+                                }),
+                                on_update: Rc::new(
+                                    move |gid: String, rev: u64, sub: GroupEditorSubmit| {
+                                        b_update.send_worker_command(AppCommand::UpdateGroupChat {
+                                            group_chat_id: gid,
+                                            operation_id: next_op_id("grp-upd"),
+                                            expected_revision: rev,
+                                            title: sub.title,
+                                            description: sub.description,
+                                            member_bot_ids: sub.member_bot_ids,
+                                            coordinator_bot_id: sub.coordinator_bot_id,
+                                        });
+                                    },
+                                ),
+                                on_archive: Rc::new(move |gid: String, rev: u64| {
+                                    b_archive.send_worker_command(AppCommand::ArchiveGroupChat {
+                                        group_chat_id: gid,
+                                        operation_id: next_op_id("grp-arc"),
+                                        expected_revision: rev,
+                                    });
+                                }),
+                                on_close: Rc::new(move || group_editor_mode.set(None)),
+                            },
                         )
-                        .into_element()
-                },
-            );
+                    },
+                );
 
-            view()
-                .flex_1()
-                .flex_col()
-                .child(root_row)
-                .child(peek_overlay)
-                .child(group_editor_overlay)
-                .child(tray_popover_overlay)
-                .child(wave4_overlays_layer(
-                    theme,
-                    snapshot,
-                    selection,
-                    right_route,
-                    work_panel_open,
-                    wave4_signals,
-                    overlays_bridge.clone(),
-                ))
-        }))
+                // Deterministic TrayPopover visual QA overlay.
+                let tray_bridge = overlays_bridge.clone();
+                let tray_popover_overlay = when(
+                    move || capture_popover_mode.get() == CapturePopoverMode::TrayPopover,
+                    move || {
+                        let snap_cur = snapshot.get();
+                        let tray_snap = project_tray_snapshot(&snap_cur);
+                        let tray_mode = resolve_tray_icon_mode(
+                            tray_snap.needs_you_count,
+                            tray_snap.working_count,
+                            false,
+                            false,
+                        );
+                        let b_act = tray_bridge.clone();
+                        overlay()
+                            .w_full()
+                            .h_full()
+                            .child(
+                                view()
+                                    .absolute()
+                                    .top(px(54.0))
+                                    .right(px(16.0))
+                                    .when(
+                                        std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref()
+                                            == Ok("r32-tray"),
+                                        |v| v.p(px(14.)).bg(theme.get().palette().state_warn),
+                                    )
+                                    .child(tray_popover_card(
+                                        theme,
+                                        &tray_snap,
+                                        tray_mode,
+                                        Rc::new(move |act: TrayAction| match act {
+                                            TrayAction::OpenBot {
+                                                workspace_id,
+                                                matter_id,
+                                            } => {
+                                                capture_popover_mode.set(CapturePopoverMode::None);
+                                                selection
+                                                    .set(Some(RosterSelection::Bot(workspace_id)));
+                                                if let Some(mid) = matter_id {
+                                                    right_route
+                                                        .set(RightPanelRoute::MatterDetail(mid));
+                                                    work_panel_open.set(true);
+                                                }
+                                            }
+                                            TrayAction::OpenSettings => {
+                                                capture_popover_mode.set(CapturePopoverMode::None);
+                                                view_mode.set(ShellViewMode::SettingsCenter);
+                                            }
+                                            TrayAction::OpenUpdates => {
+                                                capture_popover_mode.set(CapturePopoverMode::None);
+                                                settings_section.set(SettingsSection::Updates);
+                                                view_mode.set(ShellViewMode::SettingsCenter);
+                                            }
+                                            TrayAction::CheckUpdates => {
+                                                b_act.send_worker_command(
+                                                    AppCommand::CheckForUpdates,
+                                                );
+                                            }
+                                            TrayAction::OpenUsage => {
+                                                capture_popover_mode.set(CapturePopoverMode::None);
+                                                usage_modal_open.set(true);
+                                            }
+                                            TrayAction::OpenAutomations => {
+                                                capture_popover_mode.set(CapturePopoverMode::None);
+                                                automations_open.set(true);
+                                            }
+                                            TrayAction::ToggleAutomations(paused) => {
+                                                b_act.send_worker_command(
+                                                    AppCommand::ToggleAllAutomations(paused),
+                                                );
+                                            }
+                                            TrayAction::NewConversation => {
+                                                capture_popover_mode.set(CapturePopoverMode::None);
+                                                b_act.send_ui_command(
+                                                    AppCommand::StartCurrentConversation,
+                                                );
+                                            }
+                                            TrayAction::OpenMain | TrayAction::Dismiss => {
+                                                capture_popover_mode.set(CapturePopoverMode::None);
+                                            }
+                                            TrayAction::Quit => {
+                                                capture_popover_mode.set(CapturePopoverMode::None);
+                                            }
+                                        }),
+                                    )),
+                            )
+                            .into_element()
+                    },
+                );
+
+                let settings_bridge_layer = settings_bridge.clone();
+                let preview_bridge_layer = right_bridge.clone();
+                let main_shell = view()
+                    .flex_1()
+                    .flex_col()
+                    .min_h_0()
+                    .style_with(move |s| if is_main.get() { s } else { s.hidden() })
+                    .child(root_row)
+                    .child(peek_overlay)
+                    .child(group_editor_overlay)
+                    .child(tray_popover_overlay)
+                    .child(wave4_overlays_layer(
+                        theme,
+                        snapshot,
+                        selection,
+                        right_route,
+                        work_panel_open,
+                        wave4_signals,
+                        overlays_bridge.clone(),
+                    ));
+
+                let settings_layer = when(
+                    move || {
+                        settings_motion.mounted.get()
+                            || view_mode.get() == ShellViewMode::SettingsCenter
+                    },
+                    move || {
+                        let settings_bridge_layer = settings_bridge_layer.clone();
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .flex_col()
+                            .child(dynamic(move || {
+                                let _ = display_locale.get();
+                                let cbs = build_settings_center_callbacks(
+                                    theme,
+                                    snapshot,
+                                    view_mode,
+                                    work_panel_open,
+                                    archive_expanded,
+                                    settings_bridge_layer.clone(),
+                                );
+                                settings_motion.bind(settings_center_view(
+                                    theme,
+                                    glass_opacity,
+                                    snapshot,
+                                    settings_section,
+                                    settings_locate_git,
+                                    recording_shortcut,
+                                    airspace,
+                                    webview_available_override,
+                                    cbs,
+                                ))
+                            }))
+                            .into_element()
+                    },
+                );
+
+                let alt_mode_layer = when(
+                    move || {
+                        matches!(
+                            view_mode.get(),
+                            ShellViewMode::Showcase | ShellViewMode::ResourceWindowPreview
+                        )
+                    },
+                    move || {
+                        let cur_mode = view_mode.get();
+                        if cur_mode == ShellViewMode::Showcase {
+                            return view()
+                                .absolute()
+                                .inset_0()
+                                .flex_col()
+                                .child(showcase_view(theme))
+                                .into_element();
+                        }
+                        let snap = snapshot.get();
+                        let locale = Locale::from_code(&snap.locale);
+                        let fallback_ws_id = snap
+                            .workbench_workspaces
+                            .keys()
+                            .next()
+                            .cloned()
+                            .unwrap_or_else(|| "ws-global".to_owned());
+                        let instance = snap
+                            .resource_windows
+                            .windows
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                let mut mgr =
+                                    crate::ui::resource_window::ResourceWindowManager::default();
+                                mgr.open_window(
+                                    fallback_ws_id.clone(),
+                                    "Diff · diff_view.rs",
+                                    ResourceWindowTab {
+                                        id: "tab-preview-diff".to_owned(),
+                                        title: "diff_view.rs · 对比".to_owned(),
+                                        kind: WorkbenchTabId::Documents,
+                                        file_path: Some(
+                                            "apps/desktop-nsh/src/ui/workbench/diff_view.rs"
+                                                .to_owned(),
+                                        ),
+                                        matter_id: None,
+                                    },
+                                );
+                                mgr.windows
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or(ResourceWindowInstance {
+                                        window_id: "resource-window-preview".to_owned(),
+                                        workspace_id: fallback_ws_id.clone(),
+                                        title: "Diff".to_owned(),
+                                        tabs: Vec::new(),
+                                        active_tab_id: String::new(),
+                                        history: Default::default(),
+                                        open: true,
+                                        focused: true,
+                                    })
+                            });
+                        let ws_state = snap
+                            .workbench_workspaces
+                            .get(&instance.workspace_id)
+                            .cloned()
+                            .unwrap_or_else(|| WorkbenchWorkspaceState {
+                                workspace_root: instance.workspace_id.clone(),
+                                ..WorkbenchWorkspaceState::default()
+                            });
+                        let initial_feedback =
+                            ws_state
+                                .active_document
+                                .as_ref()
+                                .map(|doc| ActiveSelectionDraft {
+                                    file_path: doc.path.clone(),
+                                    start_line: 14,
+                                    end_line: 21,
+                                    excerpt:
+                                        "const VIRTUAL_OVERSCAN_ROWS: usize = 6; // O(1) bounded windowing"
+                                            .to_owned(),
+                                    source_label: "对比".to_owned(),
+                                });
+                        let win_id = instance.window_id.clone();
+                        let ws_for_cb = instance.workspace_id.clone();
+                        let b_act = preview_bridge_layer.clone();
+                        let b_cls = preview_bridge_layer.clone();
+                        let b_new = preview_bridge_layer.clone();
+                        let b_back = preview_bridge_layer.clone();
+                        let b_fwd = preview_bridge_layer.clone();
+                        let wid_a = win_id.clone();
+                        let wid_c = win_id.clone();
+                        let wid_n = win_id.clone();
+                        let wid_b = win_id.clone();
+                        let wid_f = win_id.clone();
+                        let wb_cbs = build_workbench_callbacks(
+                            preview_bridge_layer.clone(),
+                            ws_for_cb,
+                            Some(snapshot),
+                        );
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .flex_col()
+                            .child(native_resource_window_surface(
+                                theme,
+                                locale,
+                                &instance,
+                                &ws_state,
+                                DocumentViewMode::Diff,
+                                default_diff.get_untracked(),
+                                initial_feedback,
+                                airspace,
+                                ResourceWindowCallbacks {
+                                    on_activate_tab: Rc::new(move |tab_id| {
+                                        b_act.send_worker_command(
+                                            AppCommand::ActivateResourceWindowTab {
+                                                window_id: wid_a.clone(),
+                                                tab_id,
+                                            },
+                                        );
+                                    }),
+                                    on_close_tab: Rc::new(move |tab_id| {
+                                        b_cls.send_worker_command(
+                                            AppCommand::CloseResourceWindowTab {
+                                                window_id: wid_c.clone(),
+                                                tab_id,
+                                            },
+                                        );
+                                    }),
+                                    on_new_tab: Rc::new(move || {
+                                        b_new.send_worker_command(
+                                            AppCommand::AddResourceWindowTab {
+                                                window_id: wid_n.clone(),
+                                                tab: ResourceWindowTab {
+                                                    id: next_op_id("tab"),
+                                                    title: "工作区文件".to_owned(),
+                                                    kind: WorkbenchTabId::Files,
+                                                    file_path: None,
+                                                    matter_id: None,
+                                                },
+                                            },
+                                        );
+                                    }),
+                                    on_back: Rc::new(move || {
+                                        b_back.send_worker_command(
+                                            AppCommand::NavigateResourceWindowBack(wid_b.clone()),
+                                        );
+                                    }),
+                                    on_forward: Rc::new(move || {
+                                        b_fwd.send_worker_command(
+                                            AppCommand::NavigateResourceWindowForward(
+                                                wid_f.clone(),
+                                            ),
+                                        );
+                                    }),
+                                    on_toggle_theme: Rc::new(move || {
+                                        theme.update(|t| *t = t.toggle());
+                                    }),
+                                    workbench: wb_cbs,
+                                },
+                            ))
+                            .into_element()
+                    },
+                );
+
+                view()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex_col()
+                    .child(main_shell)
+                    .child(settings_layer)
+                    .child(alt_mode_layer)
+                    .into_element()
+            },
+        ))
         .child(super::shell_wave4::usage_overlay(
             theme,
             snapshot,
@@ -2030,42 +2157,36 @@ fn center_paper_card(
 
         // Work Panel toggle button: pure icon matching sibling header icon buttons,
         // expanding to a pill only when the ADR 147 Item #228 active count badge is shown.
-        view()
-            .test_id("work-panel-toggle")
-            .h(px(28.0))
-            .when(show_badge, |v| v.px(px(8.0)).gap(px(5.0)))
-            .when(!show_badge, |v| v.w(px(28.0)))
-            .rounded(px(if show_badge { 14.0 } else { RADIUS_CHIP }))
-            .flex_shrink_0()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .bg(if wp_open {
-                p.control_fill
+        let _ = (wp_hover, wp_ring);
+        super::controls::peer_pressable(theme, strings.work_panel_title, move || {
+            work_panel_open.update(|v| *v = !*v)
+        })
+        .test_id("work-panel-toggle")
+        .h(px(28.0))
+        .when(show_badge, |v| v.px(px(8.0)).gap(px(5.0)))
+        .when(!show_badge, |v| v.w(px(28.0)))
+        .rounded(px(if show_badge { 14.0 } else { RADIUS_CHIP }))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .bg(if wp_open {
+            p.control_fill
+        } else {
+            p.paper_sheet.opacity(0.0)
+        })
+        .child(peer_icon(
+            PeerIconName::ListPanel,
+            15.0,
+            if wp_open {
+                p.graphite_base
             } else {
-                p.paper_sheet.opacity(0.0)
-            })
-            .hover(move |s| s.bg(wp_hover))
-            .focus_visible(move |s| {
-                s.outline(px(2.0))
-                    .outline_offset(px(1.0))
-                    .outline_color(wp_ring)
-            })
-            .on_press(move || work_panel_open.update(|v| *v = !*v))
-            .label(strings.work_panel_title)
-            .child(peer_icon(
-                PeerIconName::ListPanel,
-                15.0,
-                if wp_open {
-                    p.graphite_base
-                } else {
-                    p.graphite_soft
-                },
-            ))
-            .when(show_badge, |v| {
-                v.child(neutral_badge(theme, active_matter_count.to_string()))
-            })
+                p.graphite_soft
+            },
+        ))
+        .when(show_badge, |v| {
+            v.child(neutral_badge(theme, active_matter_count.to_string()))
+        })
     });
 
     let group_edit_target = group_opt.cloned();
@@ -2100,40 +2221,20 @@ fn center_paper_card(
                     let identity_label = bot_opt
                         .map(|b| b.display_name().to_owned())
                         .unwrap_or_default();
-                    v.role(AccessibilityRole::Button)
-                        .rounded(px(RADIUS_CHIP))
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .cursor_pointer()
-                        .origin_center()
-                        .transition_colors()
-                        .duration(move || {
-                            if super::motion::reduced() {
-                                0.0
-                            } else {
-                                super::motion::DURATION_HOVER_IN
-                            }
-                        })
-                        .ease_out()
-                        .hover(move |s| s.bg(hover_bg))
-                        .active(move |s| {
-                            let s = s.bg(active_bg);
-                            if super::motion::reduced() {
-                                s
-                            } else {
-                                s.scale(0.985)
-                            }
-                        })
-                        .focus_visible(move |s| {
-                            s.outline(px(2.0))
-                                .outline_offset(px(1.0))
-                                .outline_color(ring)
-                        })
-                        .label(identity_label)
-                        .on_press(move || {
+                    let _ = (hover_bg, active_bg, ring);
+                    v.child(
+                        super::controls::peer_pressable(theme, identity_label, move || {
                             bot_drawer_tab.set(BotDrawerTab::Overview);
                             bot_drawer_open.set(true);
                         })
+                        .rounded(px(RADIUS_CHIP))
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(9.0))
+                        .min_w_0(),
+                    )
                 }),
         )
         .child(
@@ -2264,9 +2365,13 @@ fn center_paper_card(
             canvas::offline_canvas_view(dark, &web_ref, |_kind| {}, |_err| {}).unwrap_or_else(
                 |err| {
                     view().p(px(14.0)).child(
-                        text(format!("Canvas sandbox error: {err}"))
-                            .text_size(px(FONT_SIZE_META))
-                            .text_color(p.state_danger),
+                        text(if strings.locale.is_zh() {
+                            format!("画布暂时无法打开，请稍后重试（{err}）")
+                        } else {
+                            format!("Canvas could not open right now. Try again ({err}).")
+                        })
+                        .text_size(px(FONT_SIZE_META))
+                        .text_color(p.state_danger),
                     )
                 },
             ),
@@ -3242,7 +3347,7 @@ pub(super) fn right_panel_host(
                     },
                 });
             };
-            let hover_bg = p.control_hover;
+            let _hover_bg = p.control_hover;
 
             let panel = super::columns::current();
             return crate::ui::surface_effects::inspector(theme)
@@ -3271,29 +3376,17 @@ pub(super) fn right_panel_host(
                                 .gap(px(5.0))
                                 .min_w_0()
                                 .child(
-                                    view()
-                                        .px(px(6.0))
-                                        .py(px(4.0))
-                                        .rounded(px(RADIUS_CHIP))
-                                        .hover(move |s| s.bg(hover_bg))
-                                        .cursor_pointer()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .on_press(move || {
-                                            right_route.set(RightPanelRoute::Overview);
-                                        })
-                                        .label(strings.work_panel_title)
-                                        .child(peer_icon(
-                                            PeerIconName::ChevronLeft,
-                                            13.0,
-                                            p.graphite_soft,
-                                        ))
-                                        .child(
-                                            text(strings.work_panel_title)
-                                                .text_size(px(FONT_SIZE_MICRO))
-                                                .text_color(p.graphite_soft),
-                                        ),
+                                    super::controls::PeerButton::ghost(
+                                        theme,
+                                        strings.work_panel_title,
+                                    )
+                                    .height(26.0)
+                                    .padding_x(6.0)
+                                    .icon_leading(PeerIconName::ChevronLeft, 13.0)
+                                    .on_press(move || {
+                                        right_route.set(RightPanelRoute::Overview);
+                                    })
+                                    .build(),
                                 )
                                 .child(
                                     text("/")

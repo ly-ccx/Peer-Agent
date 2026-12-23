@@ -854,6 +854,7 @@ pub struct RuntimeBridge {
     native_tx: Sender<AppCommand>,
     native_rx: Receiver<AppCommand>,
     ui_wake: Arc<tokio::sync::Notify>,
+    snapshot_version: std::sync::atomic::AtomicU64,
     worker_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<AppCommand>>>,
     started: AtomicBool,
     shutdown_done: AtomicBool,
@@ -890,6 +891,7 @@ impl RuntimeBridge {
             native_tx,
             native_rx,
             ui_wake: Arc::new(tokio::sync::Notify::new()),
+            snapshot_version: std::sync::atomic::AtomicU64::new(1),
             worker_tx: Mutex::new(None),
             started: AtomicBool::new(false),
             shutdown_done: AtomicBool::new(false),
@@ -959,6 +961,11 @@ impl RuntimeBridge {
         Arc::clone(&self.ui_wake)
     }
 
+    /// Monotonic version bumped whenever snapshot contents or pending runtime picks change.
+    pub(crate) fn snapshot_version(&self) -> u64 {
+        self.snapshot_version.load(Ordering::Acquire)
+    }
+
     pub fn set_embedded_capture(&self, enabled: bool) {
         self.embedded_capture.store(enabled, Ordering::SeqCst);
     }
@@ -986,6 +993,7 @@ impl RuntimeBridge {
         {
             s.revision = s.revision.saturating_add(1);
             drop(s);
+            self.snapshot_version.fetch_add(1, Ordering::Release);
             self.ui_wake.notify_waiters();
         }
     }
@@ -1037,6 +1045,7 @@ impl RuntimeBridge {
             }
             guard.revision = before.revision.saturating_add(1);
         }
+        self.snapshot_version.fetch_add(1, Ordering::Release);
         self.ui_wake.notify_waiters();
     }
 
@@ -1392,6 +1401,7 @@ impl RuntimeBridge {
                         );
                     }
                 }
+                self.snapshot_version.fetch_add(1, Ordering::Release);
                 self.ui_wake.notify_waiters();
                 return;
             }
@@ -1412,6 +1422,7 @@ impl RuntimeBridge {
                             .map(|m| &m.1)
                             .unwrap_or(active);
                         s.command_error = Some(format!("当前正在安装 {name}，请稍候"));
+                        self.snapshot_version.fetch_add(1, Ordering::Release);
                         self.ui_wake.notify_waiters();
                         return;
                     }
@@ -1426,6 +1437,7 @@ impl RuntimeBridge {
                             Some(Installation::Failed(manifest_id.clone(), "offline".into()));
                     }
                 }
+                self.snapshot_version.fetch_add(1, Ordering::Release);
                 self.ui_wake.notify_waiters();
                 return;
             }
@@ -1438,6 +1450,7 @@ impl RuntimeBridge {
                         s.recovering.remove(ws);
                     }
                 }
+                self.snapshot_version.fetch_add(1, Ordering::Release);
                 self.ui_wake.notify_waiters();
                 return;
             }
@@ -1451,6 +1464,7 @@ impl RuntimeBridge {
                 && tx.send(cmd.clone()).is_ok()
             {
                 queue.push_back(cmd);
+                self.snapshot_version.fetch_add(1, Ordering::Release);
                 self.ui_wake.notify_waiters();
                 return;
             }
@@ -1491,6 +1505,7 @@ impl RuntimeBridge {
 
     pub(crate) fn settle_pick(&self) {
         self.pending_picks.lock().unwrap().pop_front();
+        self.snapshot_version.fetch_add(1, Ordering::Release);
         self.ui_wake.notify_waiters();
     }
 

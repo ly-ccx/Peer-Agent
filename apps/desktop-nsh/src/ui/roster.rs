@@ -460,6 +460,7 @@ pub fn workspace_roster(
                                 pin_block = pin_block.child(
                                     drag.bind(
                                         pinned_hero_tile(
+                                            theme,
                                             bot,
                                             snap.custom_avatars
                                                 .get(&bot.workspace_id)
@@ -478,6 +479,7 @@ pub fn workspace_roster(
                                     && (is_selected || expanded_set.contains(&bot.workspace_id))
                                 {
                                     pin_block = pin_block.child(subtask_tree(
+                                        theme,
                                         bot,
                                         &bot.active_sessions,
                                         expanded_set.contains(&bot.workspace_id),
@@ -495,6 +497,7 @@ pub fn workspace_roster(
                                         let is_selected = current_sel
                                             == Some(RosterSelection::Bot(bot.workspace_id.clone()));
                                         let tile = pinned_grid_tile(
+                                            theme,
                                             bot,
                                             snap.custom_avatars
                                                 .get(&bot.workspace_id)
@@ -537,6 +540,7 @@ pub fn workspace_roster(
                                         || expanded_set.contains(&bot.workspace_id)
                                         || bot.state.needs_you > 0);
                                 let row_view = regular_bot_row(
+                                    theme,
                                     bot,
                                     snap.custom_avatars
                                         .get(&bot.workspace_id)
@@ -550,6 +554,7 @@ pub fn workspace_roster(
                                 list = list.child(drag.bind(row_view, bot, &pins));
                                 if show_tasks {
                                     list = list.child(subtask_tree(
+                                        theme,
                                         bot,
                                         &bot.active_sessions,
                                         expanded_set.contains(&bot.workspace_id),
@@ -565,6 +570,7 @@ pub fn workspace_roster(
 
                         // ── 3. Collapsible `群聊` Section ──
                         container = container.child(group_chat_section(
+                            theme,
                             &snap.groups,
                             &current_sel,
                             groups_expanded,
@@ -603,6 +609,7 @@ pub fn workspace_roster(
 
 /// Single-pin centered hero tile (`ws-pins` single-pin layout, `60pt` cat avatar + centered name).
 fn pinned_hero_tile(
+    theme: Signal<FrostTheme>,
     bot: &BotListItem,
     custom_avatar: Option<&str>,
     is_selected: bool,
@@ -633,88 +640,68 @@ fn pinned_hero_tile(
     let active_bg = p.chrome_active;
     let ring = p.focus_ring;
 
-    view()
-        .role(AccessibilityRole::Button)
-        .w_full()
-        .py(px(10.0))
-        .px(px(10.0))
-        .rounded(px(RADIUS_PANEL))
-        .flex_col()
-        .items_center()
-        .gap(px(7.0))
-        .cursor_pointer()
-        .origin_center()
-        .transition_colors()
-        .duration(move || {
-            if crate::ui::motion::reduced() {
-                0.0_f32
+    let _ = (hover_bg, active_bg, ring);
+    crate::ui::controls::PeerSelectableRow::new(
+        theme,
+        crate::ui::controls::RowSurface::ChromeGlass,
+        title.clone(),
+    )
+    .selected(is_selected)
+    .radius(RADIUS_PANEL)
+    .on_press(move || on_select(ws_id.clone()))
+    .build()
+    .py(px(10.0))
+    .px(px(10.0))
+    .flex_col()
+    .items_center()
+    .gap(px(7.0))
+    .test_id("pinned-cat")
+    .on_press_down(move || on_down())
+    .on_mouse_enter(move |ev: &nsh_core::MouseEvent| {
+        on_enter(hover_key.clone(), ev.page_position.y.0 - ev.position.y.0)
+    })
+    .on_mouse_leave(move |_: &nsh_core::MouseEvent| on_leave())
+    .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
+        on_menu(ContextMenuRequest {
+            kind: RosterEntryKind::Bot,
+            id: ws_id_menu.clone(),
+            roster_key: roster_key.clone(),
+            position: ev.page_position,
+        });
+    })
+    .child(dynamic(move || {
+        let (exec_kind, manifest_id) = badge.get();
+        let bot = &avatar_bot;
+        bot_avatar_view(
+            bot.avatar_spec(),
+            custom_avatar.as_deref(),
+            60.0,
+            16.0,
+            dark,
+            bot.mood(),
+            exec_kind.as_deref(),
+            manifest_id.as_deref(),
+            if bot.is_global() {
+                AvatarCornerMarker::GlobalStar
             } else {
-                100.0_f32
-            }
-        })
-        .ease_out()
-        .test_id("pinned-cat")
-        .when(!is_selected, |v| v.hover(move |s| s.bg(hover_bg)))
-        .active(move |s| {
-            let s = s.bg(active_bg);
-            if crate::ui::motion::reduced() {
-                s
-            } else {
-                s.scale(0.985)
-            }
-        })
-        .focus_visible(move |s| {
-            s.outline(px(2.0))
-                .outline_offset(px(1.0))
-                .outline_color(ring)
-        })
-        .on_press_down(move || on_down())
-        .on_press(move || on_select(ws_id.clone()))
-        .on_mouse_enter(move |ev: &nsh_core::MouseEvent| {
-            on_enter(hover_key.clone(), ev.page_position.y.0 - ev.position.y.0)
-        })
-        .on_mouse_leave(move |_: &nsh_core::MouseEvent| on_leave())
-        .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
-            on_menu(ContextMenuRequest {
-                kind: RosterEntryKind::Bot,
-                id: ws_id_menu.clone(),
-                roster_key: roster_key.clone(),
-                position: ev.page_position,
-            });
-        })
-        .label(title.clone())
-        .child(dynamic(move || {
-            let (exec_kind, manifest_id) = badge.get();
-            let bot = &avatar_bot;
-            bot_avatar_view(
-                bot.avatar_spec(),
-                custom_avatar.as_deref(),
-                60.0,
-                16.0,
-                dark,
-                bot.mood(),
-                exec_kind.as_deref(),
-                manifest_id.as_deref(),
-                if bot.is_global() {
-                    AvatarCornerMarker::GlobalStar
-                } else {
-                    AvatarCornerMarker::StatusDot(bot.status_tone())
-                },
-                ring_color,
-                p,
-            )
-        }))
-        .child(
-            text(title)
-                .text_size(px(FONT_SIZE_BODY))
-                .font_weight(FontWeight::SEMIBOLD)
-                .truncate()
-                .text_color(p.graphite_base),
+                AvatarCornerMarker::StatusDot(bot.status_tone())
+            },
+            ring_color,
+            p,
         )
+    }))
+    .child(
+        text(title)
+            .text_size(px(FONT_SIZE_BODY))
+            .font_weight(FontWeight::SEMIBOLD)
+            .truncate()
+            .text_color(p.graphite_base),
+    )
 }
 
 /// Compact pinned tile used when 2 or more Bots are pinned (`52pt` cat avatar).
 fn pinned_grid_tile(
+    theme: Signal<FrostTheme>,
     bot: &BotListItem,
     custom_avatar: Option<&str>,
     is_selected: bool,
@@ -745,91 +732,73 @@ fn pinned_grid_tile(
     let active_bg = p.chrome_active;
     let ring = p.focus_ring;
 
-    view()
-        .role(AccessibilityRole::Button)
-        .flex_1()
-        .min_w_0()
-        .py(px(8.0))
-        .px(px(4.0))
-        .rounded(px(RADIUS_INSET))
-        .flex_col()
-        .items_center()
-        .gap(px(5.0))
-        .cursor_pointer()
-        .origin_center()
-        .transition_colors()
-        .duration(move || {
-            if crate::ui::motion::reduced() {
-                0.0_f32
+    let _ = (hover_bg, active_bg, ring);
+    crate::ui::controls::PeerSelectableRow::new(
+        theme,
+        crate::ui::controls::RowSurface::ChromeGlass,
+        title.clone(),
+    )
+    .selected(is_selected)
+    .radius(RADIUS_INSET)
+    .on_press(move || on_select(ws_id.clone()))
+    .build()
+    .flex_1()
+    .min_w_0()
+    .py(px(8.0))
+    .px(px(4.0))
+    .flex_col()
+    .items_center()
+    .gap(px(5.0))
+    .test_id("pinned-cat")
+    .bg(super::surface_effects::pin_highlight(dark, is_selected))
+    .on_press_down(move || on_down())
+    .on_mouse_enter(move |ev: &nsh_core::MouseEvent| {
+        on_enter(hover_key.clone(), ev.page_position.y.0 - ev.position.y.0)
+    })
+    .on_mouse_leave(move |_: &nsh_core::MouseEvent| on_leave())
+    .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
+        on_menu(ContextMenuRequest {
+            kind: RosterEntryKind::Bot,
+            id: ws_id_menu.clone(),
+            roster_key: roster_key.clone(),
+            position: ev.page_position,
+        });
+    })
+    .child(dynamic(move || {
+        let (exec_kind, manifest_id) = badge.get();
+        let bot = &avatar_bot;
+        bot_avatar_view(
+            bot.avatar_spec(),
+            custom_avatar.as_deref(),
+            52.0,
+            14.0,
+            dark,
+            bot.mood(),
+            exec_kind.as_deref(),
+            manifest_id.as_deref(),
+            if bot.is_global() {
+                AvatarCornerMarker::GlobalStar
             } else {
-                100.0_f32
-            }
-        })
-        .ease_out()
-        .test_id("pinned-cat")
-        .bg(super::surface_effects::pin_highlight(dark, is_selected))
-        .when(!is_selected, |v| v.hover(move |s| s.bg(hover_bg)))
-        .active(move |s| {
-            let s = s.bg(active_bg);
-            if crate::ui::motion::reduced() {
-                s
-            } else {
-                s.scale(0.985)
-            }
-        })
-        .focus_visible(move |s| {
-            s.outline(px(2.0))
-                .outline_offset(px(1.0))
-                .outline_color(ring)
-        })
-        .on_press_down(move || on_down())
-        .on_press(move || on_select(ws_id.clone()))
-        .on_mouse_enter(move |ev: &nsh_core::MouseEvent| {
-            on_enter(hover_key.clone(), ev.page_position.y.0 - ev.position.y.0)
-        })
-        .on_mouse_leave(move |_: &nsh_core::MouseEvent| on_leave())
-        .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
-            on_menu(ContextMenuRequest {
-                kind: RosterEntryKind::Bot,
-                id: ws_id_menu.clone(),
-                roster_key: roster_key.clone(),
-                position: ev.page_position,
-            });
-        })
-        .label(title.clone())
-        .child(dynamic(move || {
-            let (exec_kind, manifest_id) = badge.get();
-            let bot = &avatar_bot;
-            bot_avatar_view(
-                bot.avatar_spec(),
-                custom_avatar.as_deref(),
-                52.0,
-                14.0,
-                dark,
-                bot.mood(),
-                exec_kind.as_deref(),
-                manifest_id.as_deref(),
-                if bot.is_global() {
-                    AvatarCornerMarker::GlobalStar
-                } else {
-                    AvatarCornerMarker::StatusDot(bot.status_tone())
-                },
-                ring_color,
-                p,
-            )
-        }))
-        .child(
-            text(title)
-                .text_size(px(FONT_SIZE_MICRO))
-                .font_weight(FontWeight::MEDIUM)
-                .truncate()
-                .text_color(p.graphite_base),
+                AvatarCornerMarker::StatusDot(bot.status_tone())
+            },
+            ring_color,
+            p,
         )
+    }))
+    .child(
+        text(title)
+            .text_size(px(FONT_SIZE_MICRO))
+            .font_weight(FontWeight::MEDIUM)
+            .truncate()
+            .text_color(p.graphite_base),
+    )
 }
 
 /// Regular Bot row (`BotRow.tsx` 1:1): `36pt` cat avatar, name, right timestamp or
 /// borderless `BotAttentionBadge` capsule, 1-line stripped preview, zero shadow.
+#[allow(clippy::too_many_arguments)]
 fn regular_bot_row(
+    theme: Signal<FrostTheme>,
     bot: &BotListItem,
     custom_avatar: Option<&str>,
     is_selected: bool,
@@ -886,115 +855,89 @@ fn regular_bot_row(
     let active_bg = p.chrome_active;
     let ring = p.focus_ring;
 
-    view()
-        .role(AccessibilityRole::Button)
-        .test_id(&format!("roster-row-{hover_key}"))
-        .w_full()
-        .px(px(8.0))
-        .py(px(7.0))
-        .rounded(px(11.))
-        .when(is_selected, |v| {
-            v.shadow(super::theme::rim(if dark {
-                FrostTheme::Obsidian
-            } else {
-                FrostTheme::Paper
-            }))
-        })
-        .flex_row()
-        .items_center()
-        .gap(px(10.0))
-        .cursor_pointer()
-        .origin_center()
-        .transition_colors()
-        .duration(move || {
-            if crate::ui::motion::reduced() {
-                0.0_f32
-            } else {
-                100.0_f32
-            }
-        })
-        .ease_out()
-        .bg(if is_selected {
-            p.row_active_bg
+    let _ = (hover_bg, active_bg, ring);
+    crate::ui::controls::PeerSelectableRow::new(
+        theme,
+        crate::ui::controls::RowSurface::Chrome,
+        title.clone(),
+    )
+    .selected(is_selected)
+    .radius(11.0)
+    .on_press(move || on_select(ws_id.clone()))
+    .build()
+    .test_id(&format!("roster-row-{hover_key}"))
+    .px(px(8.0))
+    .py(px(7.0))
+    .when(is_selected, |v| {
+        v.shadow(super::theme::rim(if dark {
+            FrostTheme::Obsidian
         } else {
-            p.chrome_canvas.opacity(0.0)
-        })
-        .when(!is_selected, |v| v.hover(move |s| s.bg(hover_bg)))
-        .active(move |s| {
-            let s = s.bg(active_bg);
-            if crate::ui::motion::reduced() {
-                s
-            } else {
-                s.scale(0.988)
-            }
-        })
-        .focus_visible(move |s| {
-            s.outline(px(2.0))
-                .outline_offset(px(1.0))
-                .outline_color(ring)
-        })
-        .on_press_down(move || on_down())
-        .on_press(move || on_select(ws_id.clone()))
-        .on_mouse_enter(move |ev: &nsh_core::MouseEvent| {
-            on_enter(hover_key.clone(), ev.page_position.y.0 - ev.position.y.0)
-        })
-        .on_mouse_leave(move |_: &nsh_core::MouseEvent| on_leave())
-        .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
-            on_menu(ContextMenuRequest {
-                kind: RosterEntryKind::Bot,
-                id: ws_id_menu.clone(),
-                roster_key: roster_key.clone(),
-                position: ev.page_position,
-            });
-        })
-        .label(title.clone())
-        .child(dynamic(move || {
-            let (exec_kind, manifest_id) = badge.get();
-            let bot = &avatar_bot;
-            bot_avatar_view(
-                bot.avatar_spec(),
-                custom_avatar.as_deref(),
-                36.0,
-                RADIUS_ROW,
-                dark,
-                bot.mood(),
-                exec_kind.as_deref(),
-                manifest_id.as_deref(),
-                AvatarCornerMarker::StatusDot(bot.status_tone()),
-                ring_color,
-                p,
-            )
+            FrostTheme::Paper
         }))
-        .child(
-            view()
-                .flex_1()
-                .min_w_0()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            text(title)
-                                .min_w(px(72.))
-                                .text_size(px(FONT_SIZE_BODY))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .truncate()
-                                .flex_1()
-                                .text_color(p.graphite_base),
-                        )
-                        .child(right_meta),
-                )
-                .child(
-                    text(preview_text)
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .truncate()
-                        .text_color(p.graphite_soft),
-                ),
+    })
+    .flex_row()
+    .items_center()
+    .gap(px(10.0))
+    .on_press_down(move || on_down())
+    .on_mouse_enter(move |ev: &nsh_core::MouseEvent| {
+        on_enter(hover_key.clone(), ev.page_position.y.0 - ev.position.y.0)
+    })
+    .on_mouse_leave(move |_: &nsh_core::MouseEvent| on_leave())
+    .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
+        on_menu(ContextMenuRequest {
+            kind: RosterEntryKind::Bot,
+            id: ws_id_menu.clone(),
+            roster_key: roster_key.clone(),
+            position: ev.page_position,
+        });
+    })
+    .child(dynamic(move || {
+        let (exec_kind, manifest_id) = badge.get();
+        let bot = &avatar_bot;
+        bot_avatar_view(
+            bot.avatar_spec(),
+            custom_avatar.as_deref(),
+            36.0,
+            RADIUS_ROW,
+            dark,
+            bot.mood(),
+            exec_kind.as_deref(),
+            manifest_id.as_deref(),
+            AvatarCornerMarker::StatusDot(bot.status_tone()),
+            ring_color,
+            p,
         )
+    }))
+    .child(
+        view()
+            .flex_1()
+            .min_w_0()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        text(title)
+                            .min_w(px(72.))
+                            .text_size(px(FONT_SIZE_BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .flex_1()
+                            .text_color(p.graphite_base),
+                    )
+                    .child(right_meta),
+            )
+            .child(
+                text(preview_text)
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .truncate()
+                    .text_color(p.graphite_soft),
+            ),
+    )
 }
 
 /// Borderless warm-amber attention capsule (`BotAttentionBadge.tsx` 1:1, SVG icon + count).
@@ -1019,7 +962,9 @@ fn attention_capsule(count: u32, p: FrostPalette) -> View {
 
 /// Expandable active subtask tree (`PinnedSidebarSubtasks.tsx` + `SidebarSubtaskDisclosure.tsx`):
 /// vertical hairline guide on left + up to 3 active subtask items with dot, title, and elapsed.
+#[allow(clippy::too_many_arguments)]
 fn subtask_tree(
+    theme: Signal<FrostTheme>,
     bot: &BotListItem,
     sessions: &[BotListSession],
     expanded_all: bool,
@@ -1048,116 +993,67 @@ fn subtask_tree(
         });
 
         rows = rows.child(
-            view()
-                .role(AccessibilityRole::Button)
-                .h(px(24.0))
-                .px(px(6.0))
-                .rounded(px(RADIUS_CHIP))
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .origin_center()
-                .transition_colors()
-                .duration(move || {
-                    if crate::ui::motion::reduced() {
-                        0.0_f32
+            crate::ui::controls::PeerSelectableRow::new(
+                theme,
+                crate::ui::controls::RowSurface::ChromeGlass,
+                sess.title.clone(),
+            )
+            .density(crate::ui::controls::RowDensity::Compact)
+            .on_press(move || on_subtask(ws_id.clone(), matter_id.clone()))
+            .build()
+            .h(px(24.0))
+            .px(px(6.0))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .on_press_down(move || on_down())
+            .child(status_dot(tone, 6.0, None, p))
+            .child(
+                text(sess.title.clone())
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .truncate()
+                    .flex_1()
+                    .text_color(if tone == StatusTone::Warning {
+                        p.graphite_base
                     } else {
-                        100.0_f32
-                    }
+                        p.graphite_soft
+                    }),
+            )
+            .child(
+                text(move || {
+                    elapsed_sig
+                        .map(|s| s.get())
+                        .unwrap_or_else(|| elapsed_fallback.clone())
                 })
-                .ease_out()
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| {
-                    let s = s.bg(active_bg);
-                    if crate::ui::motion::reduced() {
-                        s
-                    } else {
-                        s.scale(0.988)
-                    }
-                })
-                .focus_visible(move |s| {
-                    s.outline(px(2.0))
-                        .outline_offset(px(1.0))
-                        .outline_color(ring)
-                })
-                .on_press_down(move || on_down())
-                .on_press(move || on_subtask(ws_id.clone(), matter_id.clone()))
-                .label(sess.title.clone())
-                .child(status_dot(tone, 6.0, None, p))
-                .child(
-                    text(sess.title.clone())
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .truncate()
-                        .flex_1()
-                        .text_color(if tone == StatusTone::Warning {
-                            p.graphite_base
-                        } else {
-                            p.graphite_soft
-                        }),
-                )
-                .child(
-                    text(move || {
-                        elapsed_sig
-                            .map(|s| s.get())
-                            .unwrap_or_else(|| elapsed_fallback.clone())
-                    })
-                    .text_size(px(10.5))
-                    .whitespace_nowrap()
-                    .text_color(p.graphite_mute),
-                ),
+                .text_size(px(10.5))
+                .whitespace_nowrap()
+                .text_color(p.graphite_mute),
+            ),
         );
     }
 
     if hidden_count > 0 {
         let ws_toggle = bot.workspace_id.clone();
         let more_label = strings.more_subtasks(hidden_count);
+        let _ = (hover_bg, active_bg, ring);
         rows = rows.child(
-            view()
-                .role(AccessibilityRole::Button)
-                .h(px(22.0))
-                .px(px(6.0))
-                .rounded(px(RADIUS_CHIP))
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .cursor_pointer()
-                .origin_center()
-                .transition_colors()
-                .duration(move || {
-                    if crate::ui::motion::reduced() {
-                        0.0_f32
-                    } else {
-                        100.0_f32
-                    }
-                })
-                .ease_out()
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| {
-                    let s = s.bg(active_bg);
-                    if crate::ui::motion::reduced() {
-                        s
-                    } else {
-                        s.scale(0.985)
-                    }
-                })
-                .focus_visible(move |s| {
-                    s.outline(px(2.0))
-                        .outline_offset(px(1.0))
-                        .outline_color(ring)
-                })
-                .label(more_label.clone())
-                .on_press(move || {
-                    expanded_subtasks.update(|set| {
-                        set.insert(ws_toggle.clone());
-                    });
-                })
-                .child(peer_icon(PeerIconName::ChevronDown, 11.0, p.graphite_mute))
-                .child(
-                    text(more_label)
-                        .text_size(px(10.5))
-                        .text_color(p.graphite_mute),
-                ),
+            crate::ui::controls::peer_pressable(theme, more_label.clone(), move || {
+                expanded_subtasks.update(|set| {
+                    set.insert(ws_toggle.clone());
+                });
+            })
+            .h(px(22.0))
+            .px(px(6.0))
+            .rounded(px(RADIUS_CHIP))
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(peer_icon(PeerIconName::ChevronDown, 11.0, p.graphite_mute))
+            .child(
+                text(more_label)
+                    .text_size(px(10.5))
+                    .text_color(p.graphite_mute),
+            ),
         );
     }
 
@@ -1179,6 +1075,7 @@ fn subtask_tree(
 /// Collapsible `群聊` section (`WorkspaceRoster.tsx`): chevron + title + `+` button,
 /// followed by group chat rows from Core `group.chat.list`.
 fn group_chat_section(
+    theme: Signal<FrostTheme>,
     groups: &[GroupChatView],
     selection: &Option<RosterSelection>,
     groups_expanded: Signal<bool>,
@@ -1192,6 +1089,7 @@ fn group_chat_section(
     let active_bg = p.chrome_active;
     let ring = p.focus_ring;
 
+    let _ = (hover_bg, active_bg, ring);
     let header = view()
         .h(px(28.0))
         .px(px(6.0))
@@ -1199,94 +1097,42 @@ fn group_chat_section(
         .items_center()
         .justify_between()
         .child(
-            view()
-                .role(AccessibilityRole::Button)
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .px(px(4.0))
-                .py(px(3.0))
-                .rounded(px(RADIUS_CHIP))
-                .cursor_pointer()
-                .origin_center()
-                .transition_colors()
-                .duration(move || {
-                    if crate::ui::motion::reduced() {
-                        0.0_f32
-                    } else {
-                        100.0_f32
-                    }
-                })
-                .ease_out()
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| {
-                    let s = s.bg(active_bg);
-                    if crate::ui::motion::reduced() {
-                        s
-                    } else {
-                        s.scale(0.985)
-                    }
-                })
-                .focus_visible(move |s| {
-                    s.outline(px(2.0))
-                        .outline_offset(px(1.0))
-                        .outline_color(ring)
-                })
-                .on_press(move || groups_expanded.update(|v| *v = !*v))
-                .label(strings.group_chats)
-                .child(peer_icon(
-                    if expanded {
-                        PeerIconName::ChevronDown
-                    } else {
-                        PeerIconName::ChevronRight
-                    },
-                    12.0,
-                    p.graphite_mute,
-                ))
-                .child(
-                    text(strings.group_chats)
-                        .text_size(px(FONT_SIZE_META))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.graphite_soft),
-                ),
+            crate::ui::controls::peer_pressable(theme, strings.group_chats, move || {
+                groups_expanded.update(|v| *v = !*v)
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(4.0))
+            .py(px(3.0))
+            .rounded(px(RADIUS_CHIP))
+            .child(peer_icon(
+                if expanded {
+                    PeerIconName::ChevronDown
+                } else {
+                    PeerIconName::ChevronRight
+                },
+                12.0,
+                p.graphite_mute,
+            ))
+            .child(
+                text(strings.group_chats)
+                    .text_size(px(FONT_SIZE_META))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.graphite_soft),
+            ),
         )
         .child(
-            view()
-                .role(AccessibilityRole::Button)
-                .w(px(24.0))
-                .h(px(24.0))
-                .hit_slop(crate::ui::controls::min_hit_slop(24.0))
-                .rounded(px(RADIUS_CHIP))
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .origin_center()
-                .transition_colors()
-                .duration(move || {
-                    if crate::ui::motion::reduced() {
-                        0.0_f32
-                    } else {
-                        100.0_f32
-                    }
-                })
-                .ease_out()
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| {
-                    let s = s.bg(active_bg);
-                    if crate::ui::motion::reduced() {
-                        s
-                    } else {
-                        s.scale(0.96)
-                    }
-                })
-                .focus_visible(move |s| {
-                    s.outline(px(2.0))
-                        .outline_offset(px(1.0))
-                        .outline_color(ring)
-                })
-                .on_press(move || on_new_group())
-                .label(strings.create_group_chat)
-                .child(peer_icon(PeerIconName::Plus, 13.0, p.graphite_soft)),
+            crate::ui::controls::PeerButton::icon(
+                theme,
+                PeerIconName::Plus,
+                13.0,
+                24.0,
+                strings.create_group_chat,
+                true,
+            )
+            .on_press(move || on_new_group())
+            .build(),
         );
 
     let mut section = view().pt(px(4.0)).flex_col().gap(px(3.0)).child(header);
@@ -1327,103 +1173,76 @@ fn group_chat_section(
             let on_menu = cb.on_open_context_menu.clone();
 
             section = section.child(
-                view()
-                    .role(AccessibilityRole::Button)
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(7.0))
-                    .rounded(px(RADIUS_ROW))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .cursor_pointer()
-                    .origin_center()
-                    .transition_colors()
-                    .duration(move || {
-                        if crate::ui::motion::reduced() {
-                            0.0_f32
-                        } else {
-                            100.0_f32
-                        }
-                    })
-                    .ease_out()
-                    .bg(if is_selected {
-                        p.row_active_bg
-                    } else {
-                        p.chrome_canvas.opacity(0.0)
-                    })
-                    .when(!is_selected, |v| v.hover(move |s| s.bg(hover_bg)))
-                    .active(move |s| {
-                        let s = s.bg(active_bg);
-                        if crate::ui::motion::reduced() {
-                            s
-                        } else {
-                            s.scale(0.988)
-                        }
-                    })
-                    .focus_visible(move |s| {
-                        s.outline(px(2.0))
-                            .outline_offset(px(1.0))
-                            .outline_color(ring)
-                    })
-                    .on_press_down(move || on_down())
-                    .on_press(move || on_select(gid.clone()))
-                    .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
-                        on_menu(ContextMenuRequest {
-                            kind: RosterEntryKind::Group,
-                            id: gid_menu.clone(),
-                            roster_key: rkey.clone(),
-                            position: ev.page_position,
-                        });
-                    })
-                    .label(title.clone())
-                    .child(
-                        view()
-                            .w(px(32.0))
-                            .h(px(32.0))
-                            .rounded(px(RADIUS_ROW))
-                            .bg(p.chrome_sunken)
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_center()
-                            .child(peer_icon(PeerIconName::Users, 15.0, p.graphite_soft)),
-                    )
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w_0()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .child(
-                                        text(title)
-                                            .text_size(px(FONT_SIZE_META))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .truncate()
-                                            .flex_1()
-                                            .text_color(p.graphite_base),
+                crate::ui::controls::PeerSelectableRow::new(
+                    theme,
+                    crate::ui::controls::RowSurface::Chrome,
+                    title.clone(),
+                )
+                .selected(is_selected)
+                .radius(RADIUS_ROW)
+                .on_press(move || on_select(gid.clone()))
+                .build()
+                .px(px(8.0))
+                .py(px(7.0))
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .on_press_down(move || on_down())
+                .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
+                    on_menu(ContextMenuRequest {
+                        kind: RosterEntryKind::Group,
+                        id: gid_menu.clone(),
+                        roster_key: rkey.clone(),
+                        position: ev.page_position,
+                    });
+                })
+                .child(
+                    view()
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .rounded(px(RADIUS_ROW))
+                        .bg(p.chrome_sunken)
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .child(peer_icon(PeerIconName::Users, 15.0, p.graphite_soft)),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    text(title)
+                                        .text_size(px(FONT_SIZE_META))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .truncate()
+                                        .flex_1()
+                                        .text_color(p.graphite_base),
+                                )
+                                .when(!ts.is_empty(), |v| {
+                                    v.child(
+                                        text(ts)
+                                            .text_size(px(FONT_SIZE_MICRO))
+                                            .whitespace_nowrap()
+                                            .text_color(p.graphite_mute),
                                     )
-                                    .when(!ts.is_empty(), |v| {
-                                        v.child(
-                                            text(ts)
-                                                .text_size(px(FONT_SIZE_MICRO))
-                                                .whitespace_nowrap()
-                                                .text_color(p.graphite_mute),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                text(subtitle)
-                                    .text_size(px(FONT_SIZE_MICRO))
-                                    .truncate()
-                                    .text_color(p.graphite_soft),
-                            ),
-                    ),
+                                }),
+                        )
+                        .child(
+                            text(subtitle)
+                                .text_size(px(FONT_SIZE_MICRO))
+                                .truncate()
+                                .text_color(p.graphite_soft),
+                        ),
+                ),
             );
         }
     }

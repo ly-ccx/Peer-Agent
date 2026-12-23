@@ -568,12 +568,24 @@ fn opaque_edge(theme: FrostTheme, top: bool) -> View {
     }
 }
 
-pub(crate) fn window_glass(theme: FrostTheme) -> View {
+pub(crate) static GLASS_MOUNT_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn window_glass(theme: Signal<FrostTheme>) -> View {
+    GLASS_MOUNT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    if let Some(probe) = use_context::<crate::ui::runtime_fields::MountProbe>() {
+        probe
+            .glass_mounts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    let glass_active = SurfaceEffectPolicy::current(theme.get_untracked()).glass();
     view()
+        .test_id("window-glass-layer")
         .absolute()
         .inset_0()
         .pointer_events(nsh_core::PointerEvents::None)
-        .when(SurfaceEffectPolicy::current(theme).glass(), |v| {
+        .when(glass_active, |v| {
             v.glass_effect(GlassEffect::Clear)
                 .glass_tint_color(None)
                 .opacity(0.20)

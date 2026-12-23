@@ -1156,7 +1156,7 @@ pub fn shortcuts_settings_view(
                     key_names(&sc.accelerator,cfg!(target_os="macos")).join(" ")
                 };
                 let hover_bg = pal.control_hover;
-                let ring = pal.focus_ring;
+                let _ring = pal.focus_ring;
 
                 card = card.child(settings_row(
                     theme,
@@ -1166,36 +1166,61 @@ pub fn shortcuts_settings_view(
                     } else {
                         format!("Default: {}", key_names(&sc.default_accelerator,cfg!(target_os="macos")).join(" "))
                     }),
-                    view()
-                        .flex_row().items_center().gap(px(4.)).p(px(4.)).rounded(px(9.))
-                        .bg(if is_rec {pal.control_fill} else {pal.control_fill.opacity(0.)})
-                        .hover(move |s| if is_rec { s } else { s.bg(hover_bg) })
-                        .focus_visible(move |s| {
-                            s.outline(px(2.0))
-                                .outline_offset(px(1.0))
-                                .outline_color(ring)
-                        })
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_press(move || {
-                            if is_rec {
-                                recording_id.set(None);
-                                recording_shortcut.set(false);
-                            } else {
-                                conflict_notice.set(None);
-                                recording_id.set(Some(sid.clone()));
-                                recording_shortcut.set(true);
-                            }
-                        })
-                        .label(btn_label.clone())
-                        .children(if is_rec {vec![btn_label]} else {key_names(&sc.accelerator,cfg!(target_os="macos"))}.into_iter().map(move |key|{
-                        view().h(px(24.)).min_w(px(24.)).px(px(5.)).rounded(px(6.)).border_1().border_color(pal.hairline)
-                        .bg(if theme.get().is_dark(){pal.control_fill}else{pal.paper_raised})
-                        .style_with(move |s|s.shadow(crate::ui::theme::segment_active_shadow(theme.get())))
-                        .items_center().justify_center()
-                        .child(text(key).text_size(px(FONT_SIZE_BODY)).font_weight(FontWeight::MEDIUM).text_color(pal.graphite_base))
-                        })),
+                    crate::ui::controls::peer_pressable(theme, btn_label.clone(), move || {
+                        if is_rec {
+                            recording_id.set(None);
+                            recording_shortcut.set(false);
+                        } else {
+                            conflict_notice.set(None);
+                            recording_id.set(Some(sid.clone()));
+                            recording_shortcut.set(true);
+                        }
+                    })
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .p(px(4.))
+                    .rounded(px(9.))
+                    .bg(if is_rec {
+                        pal.control_fill
+                    } else {
+                        pal.control_fill.opacity(0.)
+                    })
+                    .hover(move |s| if is_rec { s } else { s.bg(hover_bg) })
+                    .children(
+                        if is_rec {
+                            vec![btn_label]
+                        } else {
+                            key_names(&sc.accelerator, cfg!(target_os = "macos"))
+                        }
+                        .into_iter()
+                        .map(move |key| {
+                            view()
+                                .h(px(24.))
+                                .min_w(px(24.))
+                                .px(px(5.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(pal.hairline)
+                                .bg(if theme.get().is_dark() {
+                                    pal.control_fill
+                                } else {
+                                    pal.paper_raised
+                                })
+                                .style_with(move |s| {
+                                    s.shadow(crate::ui::theme::segment_active_shadow(theme.get()))
+                                })
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    text(key)
+                                        .text_size(px(FONT_SIZE_BODY))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.graphite_base),
+                                )
+                        }),
+                    ),
                 ));
             }
             card

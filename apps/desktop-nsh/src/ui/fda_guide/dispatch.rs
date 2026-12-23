@@ -23,7 +23,7 @@ impl Guide {
             run: Arc::new(move |action| {
                 // Embedded capture must never open applications or settings.
                 if embedded && !matches!(action, GuideRequest::Probe(..)) {
-                    return Err("Offscreen".into());
+                    return Err("当前预览模式无法直接打开系统窗口".into());
                 }
                 permissions::run_guide_request(action)
             }),
@@ -58,8 +58,8 @@ impl Guide {
             self.note.set(format!(
                 "{prefix} · {}",
                 choose(
-                    "无法定位应用或系统不支持",
-                    "App unavailable or unsupported system"
+                    "找不到应用位置，或当前系统不支持直接打开权限设置",
+                    "Could not locate the app, or this system cannot open the permission pane directly"
                 )
             ));
             return;
@@ -129,20 +129,9 @@ pub(crate) fn embedded(
         move || {
             let g = guide.clone();
             let b = bridge.clone();
-            nsh_core::element::overlay()
-                .w_full()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .on_cancel(move || open.set(false))
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .bg(theme.get().palette().graphite_base.opacity(0.16))
-                        .on_press(move || open.set(false)),
-                )
-                .child(dynamic(move || {
+            crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || open.set(false))
+                .color(move || theme.get().palette().graphite_base.opacity(0.16))
+                .wrap_modal(dynamic(move || {
                     let g = g.clone();
                     let b = b.clone();
                     let s = snapshot.get();

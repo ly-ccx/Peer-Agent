@@ -123,11 +123,11 @@ pub fn virtualized_message_list(
                 })
             });
             let parts =
-                computed(move || super::markdown::split_markdown_segments(&raw.get(), true));
+                computed(move || super::markdown::split_streaming_segments(&raw.get(), true));
             let prefix = computed(move || {
                 parts.with(|list| {
                     if matches!(
-                        list.last(),
+                        list.last().map(|s| &s.segment),
                         Some(super::markdown::MessageSegment::Markdown(_))
                     ) {
                         list[..list.len() - 1].to_vec()
@@ -137,7 +137,7 @@ pub fn virtualized_message_list(
                 })
             });
             let source = computed(move || {
-                parts.with(|list| match list.last() {
+                parts.with(|list| match list.last().map(|s| &s.segment) {
                     Some(super::markdown::MessageSegment::Markdown(text)) => Some(text.clone()),
                     _ => None,
                 })
@@ -367,7 +367,7 @@ pub fn virtualized_message_list(
         move || has_older.get(),
         move || {
             let p = theme.get().palette();
-            let hover_bg = p.control_hover;
+            let _hover_bg = p.control_hover;
             let cb = Rc::clone(&load_older_btn);
             view()
                 .w_full()
@@ -375,20 +375,12 @@ pub fn virtualized_message_list(
                 .items_center()
                 .justify_center()
                 .child(
-                    view()
-                        .px(px(12.0))
-                        .py(px(5.0))
-                        .rounded(px(RADIUS_ROW))
-                        .bg(p.control_fill)
-                        .hover(move |s| s.bg(hover_bg))
-                        .cursor_pointer()
+                    crate::ui::controls::PeerButton::secondary(theme, strings.load_older_messages)
+                        .height(28.0)
+                        .padding_x(12.0)
+                        .radius(RADIUS_ROW)
                         .on_press(move || cb())
-                        .label(strings.load_older_messages)
-                        .child(
-                            text(strings.load_older_messages)
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(p.graphite_soft),
-                        ),
+                        .build(),
                 )
                 .into_element()
         },
@@ -405,47 +397,39 @@ pub fn virtualized_message_list(
             let p = t.palette();
             let hover_bg = p.control_hover;
             let ring = p.focus_ring;
-            view()
-                .absolute()
-                .bottom(move || px(dock.map_or(14., |h| h.0.get() + BOTTOM_MARGIN + 10.)))
-                .style_with(move |s| {
-                    let right = if scrubber_visible.is_some_and(|v| v.0.get()) {
-                        super::scrubber::SCRUBBER_CONTENT_RIGHT_INSET
-                    } else {
-                        20.0
-                    };
-                    s.right(px(right))
-                })
-                .px(px(12.0))
-                .py(px(6.0))
-                .rounded(px(RADIUS_PILL))
-                .bg(p.paper_raised)
-                .map(|card| crate::ui::surface_effects::floating(card, theme.get()))
-                .hover(move |s| s.bg(hover_bg))
-                .focus_visible(move |s| {
-                    s.outline(px(2.0))
-                        .outline_offset(px(1.0))
-                        .outline_color(ring)
-                })
-                .style_with(move |s| s.shadow(popover_shadow(t)))
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .cursor_pointer()
-                .on_press(move || {
-                    list_ref.scroll_to_end(true);
-                    scrolled_away.set(false);
-                })
-                .test_id("back-to-bottom")
-                .label(strings.back_to_bottom)
-                .child(peer_icon(PeerIconName::ArrowDown, 13.0, p.graphite_base))
-                .child(
-                    text(strings.back_to_bottom)
-                        .text_size(px(FONT_SIZE_META))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.graphite_base),
-                )
-                .into_element()
+            let _ = (hover_bg, ring);
+            crate::ui::controls::peer_pressable(theme, strings.back_to_bottom, move || {
+                list_ref.scroll_to_end(true);
+                scrolled_away.set(false);
+            })
+            .absolute()
+            .bottom(move || px(dock.map_or(14., |h| h.0.get() + BOTTOM_MARGIN + 10.)))
+            .style_with(move |s| {
+                let right = if scrubber_visible.is_some_and(|v| v.0.get()) {
+                    super::scrubber::SCRUBBER_CONTENT_RIGHT_INSET
+                } else {
+                    20.0
+                };
+                s.right(px(right))
+            })
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(RADIUS_PILL))
+            .bg(p.paper_raised)
+            .map(|card| crate::ui::surface_effects::floating(card, theme.get()))
+            .style_with(move |s| s.shadow(popover_shadow(t)))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .test_id("back-to-bottom")
+            .child(peer_icon(PeerIconName::ArrowDown, 13.0, p.graphite_base))
+            .child(
+                text(strings.back_to_bottom)
+                    .text_size(px(FONT_SIZE_META))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.graphite_base),
+            )
+            .into_element()
         },
     );
 

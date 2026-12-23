@@ -572,66 +572,61 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                                     let stop = stop_dyn.clone();
                                     let send = send_dyn.clone();
                                     if show_stop.get() {
-                                        view()
-                                            .w(px(30.0))
-                                            .h(px(30.0))
-                                            .rounded(px(RADIUS_PILL))
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .justify_center()
-                                            .role(AccessibilityRole::Button)
-                                            .cursor_pointer()
-                                            .origin_center()
-                                            .transition_all()
-                                            .duration(morph_ms)
-                                            .ease_out()
-                                            .bg(move || {
-                                                if has_content.get() {
-                                                    p.control_fill
-                                                } else {
-                                                    p.keycap_bg
-                                                }
-                                            })
-                                            .disabled(move || stopping.get())
-                                            .disabled_style(|s| {
-                                                s.opacity(0.55).cursor(nsh_core::Cursor::Default)
-                                            })
-                                            .hover(|s| s.opacity(0.88))
-                                            .active(move |s| {
-                                                let s = s.opacity(0.80);
-                                                if crate::ui::motion::reduced() {
-                                                    s
-                                                } else {
-                                                    s.scale(0.95)
-                                                }
-                                            })
-                                            .focus_visible(move |s| {
-                                                s.outline(px(2.0))
-                                                    .outline_offset(px(2.0))
-                                                    .outline_color(ring)
-                                            })
-                                            .on_press(move || {
+                                        let _ = (morph_ms, ring);
+                                        crate::ui::controls::peer_pressable(
+                                            theme,
+                                            if strings.locale.is_zh() {
+                                                "停止回复"
+                                            } else {
+                                                "Stop reply"
+                                            },
+                                            move || {
                                                 if !stopping.get_untracked() {
                                                     stopping.set(true);
                                                     stop();
                                                 }
-                                            })
-                                            .test_id("composer-stop")
-                                            .label(move || {
-                                                if stopping.get() {
-                                                    if strings.locale.is_zh() {
-                                                        "正在停止…"
-                                                    } else {
-                                                        "Stopping…"
-                                                    }
-                                                } else if strings.locale.is_zh() {
-                                                    "停止回复"
+                                            },
+                                        )
+                                        .w(px(30.0))
+                                        .h(px(30.0))
+                                        .rounded(px(RADIUS_PILL))
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(move || {
+                                            if has_content.get() {
+                                                p.control_fill
+                                            } else {
+                                                p.keycap_bg
+                                            }
+                                        })
+                                        .disabled(move || stopping.get())
+                                        .hover(|s| s.opacity(0.88))
+                                        .active(move |s| {
+                                            let s = s.opacity(0.80);
+                                            if crate::ui::motion::reduced() {
+                                                s
+                                            } else {
+                                                s.scale(0.95)
+                                            }
+                                        })
+                                        .test_id("composer-stop")
+                                        .label(move || {
+                                            if stopping.get() {
+                                                if strings.locale.is_zh() {
+                                                    "正在停止…"
                                                 } else {
-                                                    "Stop reply"
+                                                    "Stopping…"
                                                 }
-                                                .to_owned()
-                                            })
-                                            .child(dynamic(move || {
+                                            } else if strings.locale.is_zh() {
+                                                "停止回复"
+                                            } else {
+                                                "Stop reply"
+                                            }
+                                            .to_owned()
+                                        })
+                                        .child(dynamic(
+                                            move || {
                                                 if stopping.get() {
                                                     crate::ui::controls::delayed_spinner(
                                                         move || stopping.get(),
@@ -653,87 +648,67 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                                                         },
                                                     )
                                                 }
-                                            }))
+                                            },
+                                        ))
                                     } else {
-                                        view()
-                                            .w(px(30.0))
-                                            .h(px(30.0))
-                                            .rounded(px(RADIUS_PILL))
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .justify_center()
-                                            .role(AccessibilityRole::Button)
-                                            .cursor_pointer()
-                                            .origin_center()
-                                            .transition_all()
-                                            .duration(morph_ms)
-                                            .ease_out()
-                                            .bg(p.keycap_bg)
-                                            .hover(|s| s.opacity(0.88))
-                                            .active(move |s| {
-                                                let s = s.opacity(0.80);
-                                                if crate::ui::motion::reduced() {
-                                                    s
-                                                } else {
-                                                    s.scale(0.95)
-                                                }
-                                            })
-                                            .focus_visible(move |s| {
-                                                s.outline(px(2.0))
-                                                    .outline_offset(px(2.0))
-                                                    .outline_color(ring)
-                                            })
-                                            .on_press(move || send())
-                                            .test_id("composer-send")
-                                            .label(strings.composer_send)
-                                            .child(peer_icon(
-                                                PeerIconName::ArrowUp,
-                                                14.5,
-                                                p.keycap_fg,
-                                            ))
+                                        crate::ui::controls::peer_pressable(
+                                            theme,
+                                            strings.composer_send,
+                                            move || send(),
+                                        )
+                                        .w(px(30.0))
+                                        .h(px(30.0))
+                                        .rounded(px(RADIUS_PILL))
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(p.keycap_bg)
+                                        .hover(|s| s.opacity(0.88))
+                                        .active(move |s| {
+                                            let s = s.opacity(0.80);
+                                            if crate::ui::motion::reduced() {
+                                                s
+                                            } else {
+                                                s.scale(0.95)
+                                            }
+                                        })
+                                        .test_id("composer-send")
+                                        .child(peer_icon(
+                                            PeerIconName::ArrowUp,
+                                            14.5,
+                                            p.keycap_fg,
+                                        ))
                                     }
                                 }))
                                 .child(when(
                                     move || show_stop.get() && show_send.get(),
                                     move || {
                                         let send = send_extra.clone();
-                                        view()
-                                            .w(px(30.0))
-                                            .h(px(30.0))
-                                            .rounded(px(RADIUS_PILL))
-                                            .bg(p.keycap_bg)
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .justify_center()
-                                            .role(AccessibilityRole::Button)
-                                            .cursor_pointer()
-                                            .origin_center()
-                                            .transition_colors()
-                                            .duration(hover_ms)
-                                            .ease_out()
-                                            .hover(|s| s.opacity(0.88))
-                                            .active(move |s| {
-                                                let s = s.opacity(0.80);
-                                                if crate::ui::motion::reduced() {
-                                                    s
-                                                } else {
-                                                    s.scale(0.95)
-                                                }
-                                            })
-                                            .focus_visible(move |s| {
-                                                s.outline(px(2.0))
-                                                    .outline_offset(px(2.0))
-                                                    .outline_color(ring)
-                                            })
-                                            .on_press(move || send())
-                                            .test_id("composer-send")
-                                            .label(strings.composer_send)
-                                            .child(peer_icon(
-                                                PeerIconName::ArrowUp,
-                                                14.5,
-                                                p.keycap_fg,
-                                            ))
-                                            .into_element()
+                                        let _ = hover_ms;
+                                        crate::ui::controls::peer_pressable(
+                                            theme,
+                                            strings.composer_send,
+                                            move || send(),
+                                        )
+                                        .w(px(30.0))
+                                        .h(px(30.0))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(p.keycap_bg)
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.opacity(0.88))
+                                        .active(move |s| {
+                                            let s = s.opacity(0.80);
+                                            if crate::ui::motion::reduced() {
+                                                s
+                                            } else {
+                                                s.scale(0.95)
+                                            }
+                                        })
+                                        .test_id("composer-send")
+                                        .child(peer_icon(PeerIconName::ArrowUp, 14.5, p.keycap_fg))
+                                        .into_element()
                                     },
                                 ))
                         }),

@@ -162,85 +162,83 @@ pub fn workbench_files_view(
             let abs_for_click = entry.abs_path.clone();
             let is_dir = entry.is_dir;
 
-            let row = view()
-                .w_full()
-                .h(px(28.0))
-                .pl(px(indent))
-                .pr(px(8.0))
-                .rounded(px(RADIUS_ROW))
-                .bg(if is_selected {
-                    active_bg
-                } else {
-                    pal.paper_base.opacity(0.0)
-                })
-                .hover(move |s| s.bg(hover_bg))
-                .cursor_pointer()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .on_press(move || {
-                    if is_dir && !loaded {
-                        load(rel_for_click.clone());
-                    } else if is_dir {
-                        collapsed_dirs.update(|set| {
-                            if set.contains(&rel_for_click) {
-                                set.remove(&rel_for_click);
-                            } else {
-                                set.insert(rel_for_click.clone());
-                            }
-                        });
-                    } else {
-                        selected_path.set(Some(rel_for_click.clone()));
-                        let target = if !abs_for_click.is_empty() {
-                            abs_for_click.clone()
+            let _ = (active_bg, hover_bg);
+            let row = crate::ui::controls::PeerSelectableRow::new(
+                theme,
+                crate::ui::controls::RowSurface::Paper,
+                entry.name.clone(),
+            )
+            .selected(is_selected)
+            .radius(RADIUS_ROW)
+            .on_press(move || {
+                if is_dir && !loaded {
+                    load(rel_for_click.clone());
+                } else if is_dir {
+                    collapsed_dirs.update(|set| {
+                        if set.contains(&rel_for_click) {
+                            set.remove(&rel_for_click);
                         } else {
-                            rel_for_click.clone()
-                        };
-                        open_cb(target);
-                    }
-                })
-                .label(entry.name.clone())
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .min_w_0()
-                        .when(entry.is_dir, |r| {
-                            r.child(peer_icon(
-                                if is_collapsed {
-                                    PeerIconName::ChevronRight
-                                } else {
-                                    PeerIconName::ChevronDown
-                                },
-                                12.0,
-                                pal.graphite_mute,
-                            ))
-                            .child(peer_icon(
-                                if is_collapsed {
-                                    PeerIconName::Folder
-                                } else {
-                                    PeerIconName::FolderOpen
-                                },
-                                13.5,
-                                pal.graphite_soft,
-                            ))
-                        })
-                        .when(!entry.is_dir, |r| {
-                            r.child(peer_icon(PeerIconName::FileText, 13.0, pal.graphite_soft))
-                        })
-                        .child(
-                            text(entry.name.clone())
-                                .font_family(FONT_STACK_MONO)
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .truncate()
-                                .text_color(pal.graphite_base),
-                        ),
-                )
-                .when_some(entry.git_status.clone(), |r, st| {
-                    r.child(neutral_badge(theme, st))
-                });
+                            set.insert(rel_for_click.clone());
+                        }
+                    });
+                } else {
+                    selected_path.set(Some(rel_for_click.clone()));
+                    let target = if !abs_for_click.is_empty() {
+                        abs_for_click.clone()
+                    } else {
+                        rel_for_click.clone()
+                    };
+                    open_cb(target);
+                }
+            })
+            .build()
+            .h(px(28.0))
+            .pl(px(indent))
+            .pr(px(8.0))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .when(entry.is_dir, |r| {
+                        r.child(peer_icon(
+                            if is_collapsed {
+                                PeerIconName::ChevronRight
+                            } else {
+                                PeerIconName::ChevronDown
+                            },
+                            12.0,
+                            pal.graphite_mute,
+                        ))
+                        .child(peer_icon(
+                            if is_collapsed {
+                                PeerIconName::Folder
+                            } else {
+                                PeerIconName::FolderOpen
+                            },
+                            13.5,
+                            pal.graphite_soft,
+                        ))
+                    })
+                    .when(!entry.is_dir, |r| {
+                        r.child(peer_icon(PeerIconName::FileText, 13.0, pal.graphite_soft))
+                    })
+                    .child(
+                        text(entry.name.clone())
+                            .font_family(FONT_STACK_MONO)
+                            .text_size(px(FONT_SIZE_MICRO))
+                            .truncate()
+                            .text_color(pal.graphite_base),
+                    ),
+            )
+            .when_some(entry.git_status.clone(), |r, st| {
+                r.child(neutral_badge(theme, st))
+            });
 
             list_col = list_col.child(row);
         }

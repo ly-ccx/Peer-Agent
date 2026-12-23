@@ -97,30 +97,36 @@ pub fn workbench_pages_view(
             let is_cur = active_id == Some(page.id.as_str());
             let cb = Rc::clone(&on_select_page);
             let pid = page.id.clone();
+            let _ = hover_bg;
             list_row = list_row.child(
-                view()
-                    .px(px(9.0))
-                    .py(px(5.0))
-                    .rounded(px(RADIUS_CHIP))
-                    .bg(if is_cur { p.keycap_bg } else { p.control_fill })
-                    .hover(move |s| s.bg(if is_cur { p.keycap_bg } else { hover_bg }))
-                    .cursor_pointer()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .on_press(move || cb(pid.clone()))
-                    .label(page.title.clone())
-                    .child(
-                        text(page.title.clone())
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_cur { p.keycap_fg } else { p.graphite_base }),
-                    )
-                    .child(
-                        text(format!("r{}", page.revision))
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .text_color(if is_cur { p.keycap_fg } else { p.graphite_soft }),
-                    ),
+                crate::ui::controls::peer_pressable(theme, page.title.clone(), move || {
+                    cb(pid.clone())
+                })
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(RADIUS_CHIP))
+                .bg(if is_cur { p.keycap_bg } else { p.control_fill })
+                .hover(move |s| {
+                    if is_cur {
+                        s.opacity(0.9)
+                    } else {
+                        s.bg(theme.get().palette().control_hover)
+                    }
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    text(page.title.clone())
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_cur { p.keycap_fg } else { p.graphite_base }),
+                )
+                .child(
+                    text(format!("r{}", page.revision))
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .text_color(if is_cur { p.keycap_fg } else { p.graphite_soft }),
+                ),
             );
         }
         col = col.child(list_row);

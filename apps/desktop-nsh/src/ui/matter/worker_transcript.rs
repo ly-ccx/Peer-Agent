@@ -235,10 +235,13 @@ pub(super) fn row(
             let short = content.lines().take(2).collect::<Vec<_>>().join(" · ");
             return body
                 .child(
-                    head.cursor_pointer()
-                        .label("展开完整规格")
-                        .on_press(move || open.update(|v| *v = !*v))
-                        .child(
+                    crate::ui::controls::peer_pressable(theme, "展开完整规格", move || {
+                        open.update(|v| *v = !*v)
+                    })
+                    .w_full()
+                    .rounded(px(6.))
+                    .child(
+                        head.child(
                             text(move || {
                                 if open.get() {
                                     "收起规格"
@@ -260,6 +263,7 @@ pub(super) fn row(
                                 p.graphite_soft,
                             )
                         })),
+                    ),
                 )
                 .child(dynamic(move || {
                     if open.get() {

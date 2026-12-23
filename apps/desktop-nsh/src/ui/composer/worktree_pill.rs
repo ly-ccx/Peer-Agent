@@ -56,86 +56,83 @@ pub fn access_scope_trigger(
     let button = element_ref();
     let label_str = access_label(level, strings);
 
-    view()
-        .h(px(30.0))
-        .px(px(if compact { 8.0 } else { 10.0 }))
-        .rounded(px(RADIUS_PILL))
-        .bg(p.control_fill)
-        .hover(move |s| s.bg(hover_bg))
-        .focus_visible(move |s| {
-            s.outline(px(2.0))
-                .outline_offset(px(1.0))
-                .outline_color(ring)
-        })
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .flex_shrink_0()
-        .cursor_pointer()
-        .element_ref(&button)
-        .on_press(move || {
-            let items = [
-                WorkspaceAccessLevel::ReadOnly,
-                WorkspaceAccessLevel::AskBeforeLocal,
-                WorkspaceAccessLevel::SessionOnly,
-                WorkspaceAccessLevel::FullAccess,
-            ]
-            .into_iter()
-            .map(|opt| {
-                let cb = on_select.clone();
-                let hint = match (strings.locale.is_zh(), opt) {
-                    (true, WorkspaceAccessLevel::ReadOnly) => {
-                        "可查看非敏感文件和磁盘占用，不能更改文件。"
-                    }
-                    (true, WorkspaceAccessLevel::AskBeforeLocal) => {
-                        "查看无需确认，修改前询问，已记住的目录除外。"
-                    }
-                    (true, WorkspaceAccessLevel::SessionOnly) => {
-                        "可直接修改工作目录和已记住的目录，其他位置先询问。"
-                    }
-                    (true, WorkspaceAccessLevel::FullAccess) => {
-                        "可按你的指令跨目录操作，隐私目录和高危操作仍受保护。"
-                    }
-                    (false, WorkspaceAccessLevel::ReadOnly) => {
-                        "View ordinary files and disk usage without making changes."
-                    }
-                    (false, WorkspaceAccessLevel::AskBeforeLocal) => {
-                        "Ask before changes outside remembered folders."
-                    }
-                    (false, WorkspaceAccessLevel::SessionOnly) => {
-                        "Edit working and remembered folders. Ask elsewhere."
-                    }
-                    (false, WorkspaceAccessLevel::FullAccess) => {
-                        "Follow your instructions across folders. Privacy and safety limits apply."
-                    }
-                };
-                let mut item = Item::new(
-                    format!("{}    {hint}", access_label(opt, strings)),
-                    move || cb(opt),
-                );
-                item.checked = level == opt;
-                Some(item)
-            })
-            .collect();
-            native_menu::show(
-                airspace,
-                "access".into(),
-                Anchor::Button(button),
-                items,
-                || {},
+    crate::ui::controls::peer_pressable(theme, label_str, move || {
+        let items = [
+            WorkspaceAccessLevel::ReadOnly,
+            WorkspaceAccessLevel::AskBeforeLocal,
+            WorkspaceAccessLevel::SessionOnly,
+            WorkspaceAccessLevel::FullAccess,
+        ]
+        .into_iter()
+        .map(|opt| {
+            let cb = on_select.clone();
+            let hint = match (strings.locale.is_zh(), opt) {
+                (true, WorkspaceAccessLevel::ReadOnly) => {
+                    "可查看非敏感文件和磁盘占用，不能更改文件。"
+                }
+                (true, WorkspaceAccessLevel::AskBeforeLocal) => {
+                    "查看无需确认，修改前询问，已记住的目录除外。"
+                }
+                (true, WorkspaceAccessLevel::SessionOnly) => {
+                    "可直接修改工作目录和已记住的目录，其他位置先询问。"
+                }
+                (true, WorkspaceAccessLevel::FullAccess) => {
+                    "可按你的指令跨目录操作，隐私目录和高危操作仍受保护。"
+                }
+                (false, WorkspaceAccessLevel::ReadOnly) => {
+                    "View ordinary files and disk usage without making changes."
+                }
+                (false, WorkspaceAccessLevel::AskBeforeLocal) => {
+                    "Ask before changes outside remembered folders."
+                }
+                (false, WorkspaceAccessLevel::SessionOnly) => {
+                    "Edit working and remembered folders. Ask elsewhere."
+                }
+                (false, WorkspaceAccessLevel::FullAccess) => {
+                    "Follow your instructions across folders. Privacy and safety limits apply."
+                }
+            };
+            let mut item = Item::new(
+                format!("{}    {hint}", access_label(opt, strings)),
+                move || cb(opt),
             );
+            item.checked = level == opt;
+            Some(item)
         })
-        .label(label_str)
-        .child(peer_icon(access_icon(level), 13.5, p.graphite_soft))
-        .when(!compact, |r| {
-            r.child(
-                text(label_str)
-                    .text_size(px(FONT_SIZE_META))
-                    .whitespace_nowrap()
-                    .text_color(p.graphite_base),
-            )
-            .child(peer_icon(PeerIconName::ChevronDown, 12., p.graphite_soft))
-        })
+        .collect();
+        native_menu::show(
+            airspace,
+            "access".into(),
+            Anchor::Button(button),
+            items,
+            || {},
+        );
+    })
+    .h(px(30.0))
+    .px(px(if compact { 8.0 } else { 10.0 }))
+    .rounded(px(RADIUS_PILL))
+    .bg(p.control_fill)
+    .hover(move |s| s.bg(hover_bg))
+    .focus_visible(move |s| {
+        s.outline(px(2.0))
+            .outline_offset(px(1.0))
+            .outline_color(ring)
+    })
+    .flex_row()
+    .items_center()
+    .gap(px(5.0))
+    .flex_shrink_0()
+    .element_ref(&button)
+    .child(peer_icon(access_icon(level), 13.5, p.graphite_soft))
+    .when(!compact, |r| {
+        r.child(
+            text(label_str)
+                .text_size(px(FONT_SIZE_META))
+                .whitespace_nowrap()
+                .text_color(p.graphite_base),
+        )
+        .child(peer_icon(PeerIconName::ChevronDown, 12., p.graphite_soft))
+    })
 }
 
 /// Borderless Git worktree & baseline branch trigger (`2 工作树 · main` / compact branch badge).
@@ -172,98 +169,71 @@ pub fn worktree_baseline_trigger(
         strings.worktree_chip_label(count, &base)
     };
 
-    view()
-        .h(px(30.0))
-        .px(px(if compact { 8.0 } else { 10.0 }))
-        .rounded(px(RADIUS_PILL))
-        .bg(p.control_fill)
-        .role(AccessibilityRole::Button)
-        .origin_center()
-        .transition_colors()
-        .duration(move || {
-            if crate::ui::motion::reduced() {
-                0.0
-            } else {
-                crate::ui::motion::DURATION_HOVER_IN
-            }
-        })
-        .ease_out()
-        .disabled(move || loading.get())
-        .disabled_style(|s| s.opacity(0.6).cursor(nsh_core::Cursor::Default))
-        .hover(move |s| s.bg(hover_bg))
-        .active(move |s| {
-            let s = s.bg(active_bg);
-            if crate::ui::motion::reduced() {
-                s
-            } else {
-                s.scale(0.975)
-            }
-        })
-        .focus_visible(move |s| {
-            s.outline(px(2.0))
-                .outline_offset(px(1.0))
-                .outline_color(ring)
-        })
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .flex_shrink_0()
-        .cursor_pointer()
-        .element_ref(&button)
-        .on_press(move || {
-            let node = button.node();
-            if node.is_none() || pending.replace(true) {
+    let _ = (hover_bg, active_bg, ring);
+    crate::ui::controls::peer_pressable(theme, caption.clone(), move || {
+        let node = button.node();
+        if node.is_none() || pending.replace(true) {
+            return;
+        }
+        loading.set(true);
+        let pending = pending.clone();
+        let bridge = bridge.clone();
+        let ws = workspace_id.clone();
+        let git = git.clone();
+        let select = on_select.clone();
+        let session = airspace.native.get_untracked();
+        nsh_core::element::spawn(async move {
+            let fresh = match bridge {
+                Some(bridge) => bridge.git_menu(ws, git).await,
+                None => Some(git), // Standalone composer fixture.
+            };
+            pending.set(false);
+            let _ = loading.try_set(false);
+            if button.node() != node || airspace.native.try_get() != Some(session) {
                 return;
             }
-            loading.set(true);
-            let pending = pending.clone();
-            let bridge = bridge.clone();
-            let ws = workspace_id.clone();
-            let git = git.clone();
-            let select = on_select.clone();
-            let session = airspace.native.get_untracked();
-            nsh_core::element::spawn(async move {
-                let fresh = match bridge {
-                    Some(bridge) => bridge.git_menu(ws, git).await,
-                    None => Some(git), // Standalone composer fixture.
-                };
-                pending.set(false);
-                let _ = loading.try_set(false);
-                if button.node() != node || airspace.native.try_get() != Some(session) {
-                    return;
+            let rows = match fresh {
+                Some(git) => branch_items(&git, strings, select),
+                None => {
+                    let mut error = Item::new(strings.worktree_refresh_failed, || {});
+                    error.disabled = true;
+                    vec![Some(error)]
                 }
-                let rows = match fresh {
-                    Some(git) => branch_items(&git, strings, select),
-                    None => {
-                        let mut error = Item::new(strings.worktree_refresh_failed, || {});
-                        error.disabled = true;
-                        vec![Some(error)]
-                    }
-                };
-                native_menu::show(
-                    airspace,
-                    "worktree".into(),
-                    Anchor::Button(button),
-                    rows,
-                    || {},
-                );
-            });
-        })
-        .label(strings.worktree_chip_label(count, &base))
-        .child(dynamic(move || {
-            if loading.get() {
-                crate::ui::controls::delayed_spinner(move || loading.get(), 13.0, p.graphite_soft)
-            } else {
-                peer_icon(PeerIconName::GitBranch, 13.5, p.graphite_soft)
-            }
-        }))
-        .child(
-            text(caption)
-                .max_w(px(if compact { 88. } else { 180. }))
-                .truncate()
-                .text_size(px(FONT_SIZE_META))
-                .text_color(p.graphite_base),
-        )
+            };
+            native_menu::show(
+                airspace,
+                "worktree".into(),
+                Anchor::Button(button),
+                rows,
+                || {},
+            );
+        });
+    })
+    .h(px(30.0))
+    .px(px(if compact { 8.0 } else { 10.0 }))
+    .rounded(px(RADIUS_PILL))
+    .bg(p.control_fill)
+    .disabled(move || loading.get())
+    .flex_row()
+    .items_center()
+    .gap(px(5.0))
+    .flex_shrink_0()
+    .element_ref(&button)
+    .label(strings.worktree_chip_label(count, &base))
+    .child(dynamic(move || {
+        if loading.get() {
+            crate::ui::controls::delayed_spinner(move || loading.get(), 13.0, p.graphite_soft)
+        } else {
+            peer_icon(PeerIconName::GitBranch, 13.5, p.graphite_soft)
+        }
+    }))
+    .child(
+        text(caption)
+            .max_w(px(if compact { 88. } else { 180. }))
+            .truncate()
+            .text_size(px(FONT_SIZE_META))
+            .text_color(p.graphite_base),
+    )
 }
 
 fn branch_items(

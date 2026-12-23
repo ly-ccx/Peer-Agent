@@ -127,53 +127,35 @@ pub fn cat_avatar_workshop_view(
                 if cur_spec.head != CatHeadAccessory::None {
                     let rm_head_cb = Rc::clone(&clear_cb);
                     equipped_row = equipped_row.child(
-                        view()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(RADIUS_PILL))
-                            .bg(pal.paper_sunken)
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .cursor_pointer()
+                        crate::ui::controls::PeerButton::secondary(theme, cur_spec.head.label(zh))
+                            .height(22.0)
+                            .padding_x(8.0)
+                            .radius(RADIUS_PILL)
+                            .icon_leading(PeerIconName::Close, 10.0)
                             .on_press(move || {
                                 let mut next = spec_sig.get_untracked();
                                 next.head = CatHeadAccessory::None;
                                 spec_sig.set(next);
                                 rm_head_cb(next);
                             })
-                            .child(
-                                text(cur_spec.head.label(zh))
-                                    .text_size(px(FONT_SIZE_MICRO))
-                                    .text_color(pal.graphite_base),
-                            )
-                            .child(peer_icon(PeerIconName::Close, 10.0, pal.graphite_mute)),
+                            .build(),
                     );
                 }
                 if cur_spec.neck != CatNeckAccessory::None {
                     let rm_neck_cb = Rc::clone(&clear_cb);
                     equipped_row = equipped_row.child(
-                        view()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(RADIUS_PILL))
-                            .bg(pal.paper_sunken)
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .cursor_pointer()
+                        crate::ui::controls::PeerButton::secondary(theme, cur_spec.neck.label(zh))
+                            .height(22.0)
+                            .padding_x(8.0)
+                            .radius(RADIUS_PILL)
+                            .icon_leading(PeerIconName::Close, 10.0)
                             .on_press(move || {
                                 let mut next = spec_sig.get_untracked();
                                 next.neck = CatNeckAccessory::None;
                                 spec_sig.set(next);
                                 rm_neck_cb(next);
                             })
-                            .child(
-                                text(cur_spec.neck.label(zh))
-                                    .text_size(px(FONT_SIZE_MICRO))
-                                    .text_color(pal.graphite_base),
-                            )
-                            .child(peer_icon(PeerIconName::Close, 10.0, pal.graphite_mute)),
+                            .build(),
                     );
                 }
             }
@@ -300,14 +282,11 @@ pub fn cat_avatar_workshop_view(
                 let selected = bg_opt == cur_bg;
                 let cb = Rc::clone(&spec_cb_colors);
                 swatches = swatches.child(
-                    view()
-                        .w(px(28.0))
-                        .h(px(28.0))
-                        .rounded(px(RADIUS_PILL))
-                        .bg(bg_opt.swatch_hsla())
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
+                    crate::ui::controls::PeerButton::ghost(theme, bg_opt.label(zh))
+                        .height(28.0)
+                        .padding_x(0.0)
+                        .radius(RADIUS_PILL)
+                        .selected_when(move || selected)
                         .on_press(move || {
                             let mut next = spec_sig.get_untracked();
                             next.theme = bg_opt;
@@ -315,7 +294,9 @@ pub fn cat_avatar_workshop_view(
                             spec_sig.set(next);
                             cb(next);
                         })
-                        .label(bg_opt.label(zh))
+                        .build()
+                        .w(px(28.0))
+                        .bg(bg_opt.swatch_hsla())
                         .when(selected, |v| {
                             v.child(peer_icon(PeerIconName::Check, 13.0, pal.qr_bg))
                         }),
@@ -362,30 +343,17 @@ pub fn cat_avatar_workshop_view(
                 let active = mood == cur_mood;
                 let lbl = if zh { mood.label_zh() } else { mood.label_en() };
                 row = row.child(
-                    view()
-                        .h(px(28.0))
-                        .px(px(10.0))
-                        .rounded(px(RADIUS_PILL))
-                        .bg(if active {
-                            pal.keycap_bg
-                        } else {
-                            pal.control_fill
-                        })
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_press(move || mood_sig.set(mood))
-                        .label(lbl)
-                        .child(
-                            text(lbl)
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if active {
-                                    pal.keycap_fg
-                                } else {
-                                    pal.graphite_soft
-                                }),
-                        ),
+                    if active {
+                        crate::ui::controls::PeerButton::primary(theme, lbl)
+                    } else {
+                        crate::ui::controls::PeerButton::secondary(theme, lbl)
+                    }
+                    .height(28.0)
+                    .padding_x(10.0)
+                    .radius(RADIUS_PILL)
+                    .selected_when(move || active)
+                    .on_press(move || mood_sig.set(mood))
+                    .build(),
                 );
             }
             view()
@@ -431,56 +399,60 @@ pub fn cat_avatar_workshop_view(
                         let tile_spec = BotAvatarSpec { coat, ..cur };
                         let lbl = if zh { coat.label_zh() } else { coat.label_en() };
                         grid = grid.child(
-                            view()
-                                .w(px(88.0))
-                                .p(px(8.0))
-                                .rounded(px(RADIUS_INSET))
-                                .border_1()
-                                .border_color(if selected {
-                                    pal.graphite_base
-                                } else {
-                                    pal.hairline.opacity(0.)
-                                })
-                                .bg(if selected {
-                                    pal.control_fill
-                                } else {
-                                    pal.paper_sunken
-                                })
-                                .flex_col()
-                                .items_center()
-                                .gap(px(5.0))
-                                .cursor_pointer()
-                                .on_press(move || {
-                                    let mut next = spec_sig.get_untracked();
-                                    next.coat = coat;
-                                    custom_image_sig.set(None);
-                                    spec_sig.set(next);
-                                    cb(next);
-                                })
-                                .label(lbl)
-                                .child(bot_avatar_view(
-                                    tile_spec,
-                                    None,
-                                    44.0,
-                                    10.0,
-                                    dark,
-                                    cur_mood,
-                                    None,
-                                    None,
-                                    AvatarCornerMarker::None,
-                                    pal.paper_sunken,
-                                    pal,
-                                ))
-                                .child(
-                                    text(lbl)
-                                        .text_size(px(FONT_SIZE_MICRO))
-                                        .font_weight(if selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(pal.graphite_base),
-                                ),
+                            crate::ui::controls::PeerSelectableRow::new(
+                                theme,
+                                crate::ui::controls::RowSurface::Paper,
+                                lbl,
+                            )
+                            .selected(selected)
+                            .radius(RADIUS_INSET)
+                            .on_press(move || {
+                                let mut next = spec_sig.get_untracked();
+                                next.coat = coat;
+                                custom_image_sig.set(None);
+                                spec_sig.set(next);
+                                cb(next);
+                            })
+                            .build()
+                            .w(px(88.0))
+                            .p(px(8.0))
+                            .border_1()
+                            .border_color(if selected {
+                                pal.graphite_base
+                            } else {
+                                pal.hairline.opacity(0.)
+                            })
+                            .bg(if selected {
+                                pal.control_fill
+                            } else {
+                                pal.paper_sunken
+                            })
+                            .flex_col()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(bot_avatar_view(
+                                tile_spec,
+                                None,
+                                44.0,
+                                10.0,
+                                dark,
+                                cur_mood,
+                                None,
+                                None,
+                                AvatarCornerMarker::None,
+                                pal.paper_sunken,
+                                pal,
+                            ))
+                            .child(
+                                text(lbl)
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(pal.graphite_base),
+                            ),
                         );
                     }
                 }
@@ -491,56 +463,60 @@ pub fn cat_avatar_workshop_view(
                         let tile_spec = BotAvatarSpec { head, ..cur };
                         let lbl = head.label(zh);
                         grid = grid.child(
-                            view()
-                                .w(px(88.0))
-                                .p(px(8.0))
-                                .rounded(px(RADIUS_INSET))
-                                .border_1()
-                                .border_color(if selected {
-                                    pal.graphite_base
-                                } else {
-                                    pal.hairline.opacity(0.)
-                                })
-                                .bg(if selected {
-                                    pal.control_fill
-                                } else {
-                                    pal.paper_sunken
-                                })
-                                .flex_col()
-                                .items_center()
-                                .gap(px(5.0))
-                                .cursor_pointer()
-                                .on_press(move || {
-                                    let mut next = spec_sig.get_untracked();
-                                    next.head = head;
-                                    custom_image_sig.set(None);
-                                    spec_sig.set(next);
-                                    cb(next);
-                                })
-                                .label(lbl)
-                                .child(bot_avatar_view(
-                                    tile_spec,
-                                    None,
-                                    44.0,
-                                    10.0,
-                                    dark,
-                                    cur_mood,
-                                    None,
-                                    None,
-                                    AvatarCornerMarker::None,
-                                    pal.paper_sunken,
-                                    pal,
-                                ))
-                                .child(
-                                    text(lbl)
-                                        .text_size(px(FONT_SIZE_MICRO))
-                                        .font_weight(if selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(pal.graphite_base),
-                                ),
+                            crate::ui::controls::PeerSelectableRow::new(
+                                theme,
+                                crate::ui::controls::RowSurface::Paper,
+                                lbl,
+                            )
+                            .selected(selected)
+                            .radius(RADIUS_INSET)
+                            .on_press(move || {
+                                let mut next = spec_sig.get_untracked();
+                                next.head = head;
+                                custom_image_sig.set(None);
+                                spec_sig.set(next);
+                                cb(next);
+                            })
+                            .build()
+                            .w(px(88.0))
+                            .p(px(8.0))
+                            .border_1()
+                            .border_color(if selected {
+                                pal.graphite_base
+                            } else {
+                                pal.hairline.opacity(0.)
+                            })
+                            .bg(if selected {
+                                pal.control_fill
+                            } else {
+                                pal.paper_sunken
+                            })
+                            .flex_col()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(bot_avatar_view(
+                                tile_spec,
+                                None,
+                                44.0,
+                                10.0,
+                                dark,
+                                cur_mood,
+                                None,
+                                None,
+                                AvatarCornerMarker::None,
+                                pal.paper_sunken,
+                                pal,
+                            ))
+                            .child(
+                                text(lbl)
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(pal.graphite_base),
+                            ),
                         );
                     }
                 }
@@ -551,56 +527,60 @@ pub fn cat_avatar_workshop_view(
                         let tile_spec = BotAvatarSpec { neck, ..cur };
                         let lbl = neck.label(zh);
                         grid = grid.child(
-                            view()
-                                .w(px(88.0))
-                                .p(px(8.0))
-                                .rounded(px(RADIUS_INSET))
-                                .border_1()
-                                .border_color(if selected {
-                                    pal.graphite_base
-                                } else {
-                                    pal.hairline.opacity(0.)
-                                })
-                                .bg(if selected {
-                                    pal.control_fill
-                                } else {
-                                    pal.paper_sunken
-                                })
-                                .flex_col()
-                                .items_center()
-                                .gap(px(5.0))
-                                .cursor_pointer()
-                                .on_press(move || {
-                                    let mut next = spec_sig.get_untracked();
-                                    next.neck = neck;
-                                    custom_image_sig.set(None);
-                                    spec_sig.set(next);
-                                    cb(next);
-                                })
-                                .label(lbl)
-                                .child(bot_avatar_view(
-                                    tile_spec,
-                                    None,
-                                    44.0,
-                                    10.0,
-                                    dark,
-                                    cur_mood,
-                                    None,
-                                    None,
-                                    AvatarCornerMarker::None,
-                                    pal.paper_sunken,
-                                    pal,
-                                ))
-                                .child(
-                                    text(lbl)
-                                        .text_size(px(FONT_SIZE_MICRO))
-                                        .font_weight(if selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(pal.graphite_base),
-                                ),
+                            crate::ui::controls::PeerSelectableRow::new(
+                                theme,
+                                crate::ui::controls::RowSurface::Paper,
+                                lbl,
+                            )
+                            .selected(selected)
+                            .radius(RADIUS_INSET)
+                            .on_press(move || {
+                                let mut next = spec_sig.get_untracked();
+                                next.neck = neck;
+                                custom_image_sig.set(None);
+                                spec_sig.set(next);
+                                cb(next);
+                            })
+                            .build()
+                            .w(px(88.0))
+                            .p(px(8.0))
+                            .border_1()
+                            .border_color(if selected {
+                                pal.graphite_base
+                            } else {
+                                pal.hairline.opacity(0.)
+                            })
+                            .bg(if selected {
+                                pal.control_fill
+                            } else {
+                                pal.paper_sunken
+                            })
+                            .flex_col()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(bot_avatar_view(
+                                tile_spec,
+                                None,
+                                44.0,
+                                10.0,
+                                dark,
+                                cur_mood,
+                                None,
+                                None,
+                                AvatarCornerMarker::None,
+                                pal.paper_sunken,
+                                pal,
+                            ))
+                            .child(
+                                text(lbl)
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(pal.graphite_base),
+                            ),
                         );
                     }
                 }
