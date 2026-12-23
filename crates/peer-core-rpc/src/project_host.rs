@@ -115,6 +115,7 @@ struct ActiveTurnEntry {
 struct ActiveWorkerEntry {
     workspace_id: String,
     cancel: CancellationToken,
+    cancel_cause: Arc<Mutex<Option<&'static str>>>,
 }
 
 pub(crate) struct LiveApprovalWaiter {
@@ -2021,6 +2022,7 @@ impl ProjectHostRuntime {
             .and_then(|g| g.clone())
             .unwrap_or_else(|| self.peer.shutdown_child_token())
             .child_token();
+        let cancel_cause = Arc::new(Mutex::new(None::<&'static str>));
         {
             let mut active = self
                 .active_workers
@@ -2034,6 +2036,7 @@ impl ProjectHostRuntime {
             entry.insert(ActiveWorkerEntry {
                 workspace_id: workspace_id.to_owned(),
                 cancel: cancel.clone(),
+                cancel_cause: cancel_cause.clone(),
             });
         }
         let rt = Arc::clone(self);
@@ -2055,17 +2058,22 @@ impl ProjectHostRuntime {
                 );
                 let notify = Arc::clone(&rt);
                 let target = ws.clone();
-                let joined = tokio::task::spawn_local(peer_runtime::model::REQUEST_PHASE.scope(
-                    Box::new(move |phase| {
-                        live.publish(phase);
-                        notify.emit_changed(vec![target.clone()]);
-                    }),
-                    async move {
-                        worker
-                            .run_worker_task(&worker_ws, &worker_sid, &worker_cancel)
-                            .await;
-                    },
-                ))
+                let joined = tokio::task::spawn_local(
+                    peer_runtime::harness::worker::WORKER_CANCEL_CAUSE.scope(
+                        cancel_cause.clone(),
+                        peer_runtime::model::REQUEST_PHASE.scope(
+                            Box::new(move |phase| {
+                                live.publish(phase);
+                                notify.emit_changed(vec![target.clone()]);
+                            }),
+                            async move {
+                                worker
+                                    .run_worker_task(&worker_ws, &worker_sid, &worker_cancel)
+                                    .await;
+                            },
+                        ),
+                    ),
+                )
                 .await;
                 if joined.is_ok() && !cancel.is_cancelled() {
                     rt.host.settle_worker_matter_async(&ws, &cancel).await;
@@ -2306,15 +2314,28 @@ impl ProjectHostRuntime {
                 };
                 let error = match &result {
                     Err(err) => Some(err.code),
-                    Ok(out) if out.status == "cancelled" => Some("CANCELLED"),
+                    Ok(out) if out.status == "cancelled" => Some(
+                        out.stop["failureReasonCode"]
+                            .as_str()
+                            .unwrap_or("user_cancelled"),
+                    ),
+                    Ok(out) if out.status == "interrupted" => Some(
+                        out.stop["failureReasonCode"]
+                            .as_str()
+                            .or_else(|| out.stop["error"].as_str())
+                            .unwrap_or("engine_interrupted"),
+                    ),
                     Ok(out) if out.status == "awaiting_outcome" => Some(
                         out.stop["error"]
                             .as_str()
                             .unwrap_or("execution_outcome_unknown"),
                     ),
-                    Ok(out) if out.status == "failed" => {
-                        Some(out.stop["error"].as_str().unwrap_or("worker_failed"))
-                    }
+                    Ok(out) if out.status == "failed" => Some(
+                        out.stop["failureReasonCode"]
+                            .as_str()
+                            .or_else(|| out.stop["error"].as_str())
+                            .unwrap_or("worker_failed"),
+                    ),
                     _ => None,
                 };
                 output.finish(error).await;
@@ -2820,6 +2841,10 @@ impl ProjectHostRuntime {
         if let Ok(workers) = self.active_workers.lock() {
             for entry in workers.values() {
                 if entry.workspace_id == workspace_id {
+                    peer_runtime::harness::worker::record_worker_cancel_cause(
+                        &entry.cancel_cause,
+                        "host_lease_takeover",
+                    );
                     entry.cancel.cancel();
                 }
             }
@@ -2959,6 +2984,10 @@ impl ProjectHostRuntime {
         }
         if let Ok(workers) = self.active_workers.lock() {
             for entry in workers.values() {
+                peer_runtime::harness::worker::record_worker_cancel_cause(
+                    &entry.cancel_cause,
+                    "host_shutdown",
+                );
                 entry.cancel.cancel();
             }
         }

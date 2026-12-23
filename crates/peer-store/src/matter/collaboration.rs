@@ -4,6 +4,13 @@ use super::{MatterRead, MatterStore, MatterStoreError, MatterStoreResult, Matter
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseBeatStatus {
+    Ok,
+    TransientBusy,
+    FenceLost,
+}
+
 const EVENT_KINDS: &[&str] = &[
     "run_started",
     "progress",
@@ -389,42 +396,66 @@ impl MatterStore {
         now_ms: i64,
     ) -> MatterStoreResult<MatterRunLease> {
         self.write(scope, |tx| {
-            let active: Option<String> = tx
+            Self::heartbeat_run_lease_in_tx(tx, scope, run_id, token, now_ms)
+        })
+    }
+
+    pub fn heartbeat_run_lease_status(
+        &self,
+        scope: &str,
+        run_id: &str,
+        token: i64,
+        now_ms: i64,
+    ) -> LeaseBeatStatus {
+        match self.command_classified(scope, |tx| {
+            Self::heartbeat_run_lease_in_tx(tx, scope, run_id, token, now_ms)
+        }) {
+            Ok(_) => LeaseBeatStatus::Ok,
+            Err(super::v10::RawCommandError::Busy) => LeaseBeatStatus::TransientBusy,
+            Err(super::v10::RawCommandError::Store) => LeaseBeatStatus::FenceLost,
+        }
+    }
+
+    fn heartbeat_run_lease_in_tx(
+        tx: &MatterWrite<'_>,
+        scope: &str,
+        run_id: &str,
+        token: i64,
+        now_ms: i64,
+    ) -> MatterStoreResult<MatterRunLease> {
+        let active: Option<String> = tx
+            .db
+            .query_row(
+                "SELECT r.run_id FROM authorized_run_slots r
+            WHERE r.scope=? AND (r.session_id=?2 OR r.run_id=?2)",
+                params![scope, run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if active.is_none()
+            && tx
                 .db
-                .query_row(
-                    "SELECT r.run_id FROM authorized_run_slots r
-                WHERE r.scope=? AND (r.session_id=?2 OR r.run_id=?2)",
-                    params![scope, run_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if active.is_none()
-                && tx
-                    .db
-                    .prepare(
-                        "SELECT 1 FROM matter_runs WHERE scope=? AND (run_id=? OR session_id=?)",
-                    )?
-                    .exists(params![scope, run_id, run_id])?
-            {
-                return Err(MatterStoreError::Invalid);
-            }
-            let run_id = active.as_deref().unwrap_or(run_id);
-            let lease = load_lease(tx.read.db, run_id)?.ok_or(MatterStoreError::NotFound)?;
-            require_matter(&tx.read, &lease.matter_id)?;
-            if lease.fencing_token != token
-                || lease.state != "active"
-                || lease.heartbeat_at_ms.saturating_add(lease.ttl_ms) <= now_ms
-            {
-                return Err(MatterStoreError::Invalid);
-            }
-            tx.read.db.execute(
-                "UPDATE matter_run_leases SET heartbeat_at_ms=?1, updated_at=?2 WHERE run_id=?3",
-                params![now_ms, now_ms.to_string(), run_id],
-            )?;
-            Ok(MatterRunLease {
-                heartbeat_at_ms: now_ms,
-                ..lease
-            })
+                .prepare("SELECT 1 FROM matter_runs WHERE scope=? AND (run_id=? OR session_id=?)")?
+                .exists(params![scope, run_id, run_id])?
+        {
+            return Err(MatterStoreError::Invalid);
+        }
+        let run_id = active.as_deref().unwrap_or(run_id);
+        let lease = load_lease(tx.read.db, run_id)?.ok_or(MatterStoreError::NotFound)?;
+        require_matter(&tx.read, &lease.matter_id)?;
+        if lease.fencing_token != token
+            || lease.state != "active"
+            || lease.heartbeat_at_ms.saturating_add(lease.ttl_ms) <= now_ms
+        {
+            return Err(MatterStoreError::Invalid);
+        }
+        tx.read.db.execute(
+            "UPDATE matter_run_leases SET heartbeat_at_ms=?1, updated_at=?2 WHERE run_id=?3",
+            params![now_ms, now_ms.to_string(), run_id],
+        )?;
+        Ok(MatterRunLease {
+            heartbeat_at_ms: now_ms,
+            ..lease
         })
     }
 

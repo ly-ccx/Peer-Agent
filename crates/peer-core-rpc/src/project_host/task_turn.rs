@@ -764,10 +764,47 @@ fn build_autonomous_wake_prompt(
     )
 }
 
+fn failure_reason_label_zh(code: &str) -> Option<&'static str> {
+    match code {
+        "user_cancelled" | "cancelled" | "canceled" => Some("本轮已取消"),
+        "engine_interrupted" => Some("执行引擎中途中断"),
+        "host_shutdown" => Some("本地服务重启中断"),
+        "host_lease_takeover" => Some("工作区租约切换中断"),
+        "host_handoff_replaced" => Some("旧执行已被新的接力任务替代"),
+        "lease_lost" => Some("执行租约已失效"),
+        "authority_changed" | "runtime_authority_changed" => Some("运行授权已变更"),
+        "approval_interleaved" | "runtime_approval_interleaved" => Some("审批请求并发超出上限"),
+        "approval_expired" | "runtime_approval_expired" => Some("审批等待超时"),
+        "infra_unavailable" => Some("核验服务暂不可用"),
+        _ => None,
+    }
+}
+
+fn progress_reason_label_zh(reason: &str) -> &'static str {
+    match reason {
+        "repeated_identical_result" => "提交了与上一轮完全相同的报告与证据，未产生新改动",
+        "zero_tool_execution" => "宿主未观测到有效本地工具执行",
+        "verification_rejected" => "核验未通过或受阻",
+        "execution_failed" => "执行失败",
+        other => failure_reason_label_zh(other).unwrap_or("未取得可核验的新进展"),
+    }
+}
+
+fn build_interruption_summary(number: i64, title: &str, reason: &str) -> String {
+    if reason == "user_cancelled" {
+        return format!("任务 #{number}「{title}」已按你的要求取消，本轮已结束。");
+    }
+    let label = failure_reason_label_zh(reason).unwrap_or("执行中途中断");
+    format!(
+        "任务 #{number}「{title}」因「{label}」已暂停。该情况未计入「连续无实质进展」空转计数；如需继续，请核对已有记录后重新派发或回复指令。"
+    )
+}
+
 fn build_breaker_summary(
     number: i64,
     title: &str,
     result: &db::ResultRecord,
+    chain: &db::AutonomousChainState,
     reason: db::AutonomousBreakerReason,
 ) -> String {
     let reason_text = match reason {
@@ -777,16 +814,20 @@ fn build_breaker_summary(
         db::AutonomousBreakerReason::TotalChainLimit => "已触发「连续 6 轮自主推进上限」熔断",
     };
     let (_, flags) = summarize_host_execution_evidence(result);
+    let reason_code = db::extract_failure_reason_code(&result.verification_json);
     let mut caveats = Vec::new();
     if result.execution_outcome != "completed" {
-        let outcome_zh = match result.execution_outcome.as_str() {
-            "failed" => "执行失败",
-            "cancelled" => "已取消",
-            "interrupted" => "已中断",
-            "unknown" => "执行状态未确认",
-            _ => "未正常完成",
-        };
-        caveats.push(format!("本轮{outcome_zh}"));
+        let outcome_zh = reason_code
+            .as_deref()
+            .and_then(failure_reason_label_zh)
+            .unwrap_or(match result.execution_outcome.as_str() {
+                "failed" => "本轮执行失败",
+                "cancelled" => "本轮已取消",
+                "interrupted" => "执行引擎中途中断",
+                "unknown" => "执行状态未确认",
+                _ => "本轮未正常完成",
+            });
+        caveats.push(outcome_zh.to_owned());
     }
     if let Some(verification_zh) = match result.verification_status.as_str() {
         "blocked" => Some("核验受阻"),
@@ -805,13 +846,31 @@ fn build_breaker_summary(
     if flags.iter().any(|f| f == "uncommitted_worktree_changes") {
         caveats.push("工作树存在未提交改动".into());
     }
+    let detail_line = if matches!(reason, db::AutonomousBreakerReason::ConsecutiveNoProgress) {
+        let mut round_reasons: Vec<String> = chain.matter_prior_idle_reasons.clone();
+        if !chain.current_progress && chain.counts_as_idle {
+            round_reasons.push(chain.progress_reason.clone());
+        }
+        if !round_reasons.is_empty() {
+            let formatted: Vec<String> = round_reasons
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| format!("第 {} 轮{}", idx + 1, progress_reason_label_zh(r)))
+                .collect();
+            format!("本任务原因明细：{}。", formatted.join("；"))
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
     let caveat_line = if caveats.is_empty() {
         String::new()
     } else {
         format!("客观证据提示：{}。", caveats.join("；"))
     };
     format!(
-        "任务 #{number}「{title}」已结算，但{reason_text}。{caveat_line}宿主已暂停自动派发下一步，并在该任务上挂起「需要你拍板」卡片：选择「继续自主推进（清零计数）」或直接在主聊回复即可重置计数并恢复推进。"
+        "任务 #{number}「{title}」已结算，但{reason_text}。{detail_line}{caveat_line}宿主已暂停自动派发下一步，并在该任务上挂起「需要你拍板」卡片：选择「继续自主推进（清零计数）」或引用本任务回复即可重置该任务计数并恢复推进。"
     )
 }
 
@@ -893,8 +952,31 @@ fn try_autonomous_wake_handoff(
                 version: mail_version,
             };
             let chain = k.evaluate_autonomous_chain(&scope, &bot, &logical, &result)?;
+            if let Some(interrupted_reason) = chain.interrupted_reason.as_deref() {
+                let summary = build_interruption_summary(number, &title, interrupted_reason);
+                let key = format!(
+                    "non-idle-stop:{}:{}:{}:{}",
+                    run.run, run.epoch, mail_seq, mail_lease_generation
+                );
+                k.commit_finalization(
+                    db::Operation { key: &key, fence },
+                    run,
+                    &result.result_id,
+                    result.version,
+                    lease,
+                    &db::Conclusion {
+                        status: "completed",
+                        summary: Some(&summary),
+                        error: None,
+                        action: None,
+                    },
+                )?;
+                rt.emit_conversation_changed(&scope, Some(&logical));
+                rt.emit_changed(vec![scope]);
+                return Ok(());
+            }
             if let Some(reason) = chain.breaker_reason {
-                let summary = build_breaker_summary(number, &title, &result, reason);
+                let summary = build_breaker_summary(number, &title, &result, &chain, reason);
                 let key = format!(
                     "auto-breaker:{}:{}:{}:{}",
                     run.run, run.epoch, mail_seq, mail_lease_generation
@@ -947,6 +1029,10 @@ fn try_autonomous_wake_handoff(
                     prompt_text: &prompt,
                     evidence_digest: &result.evidence_digest,
                     source_progress: chain.current_progress,
+                    progress_reason: &chain.progress_reason,
+                    counts_as_idle: chain.counts_as_idle,
+                    worktree_fingerprint: chain.worktree_fingerprint.as_deref(),
+                    verification_status: &result.verification_status,
                     admission: &admission,
                 },
             )?;
@@ -1031,5 +1117,89 @@ impl ProjectHostRuntime {
             return Err(fault(Cause::HelperInvalidReply, ()));
         }
         Ok(TaskOutput::Text(text.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod r42_summary_tests {
+    use super::*;
+
+    #[test]
+    fn breaker_summary_explains_rounds_and_matches_r38_copy() {
+        let result = db::ResultRecord {
+            result_id: "res-1".into(),
+            workspace_id: "w".into(),
+            matter_id: "m-71".into(),
+            brief_revision: 1,
+            run_id: "r-71".into(),
+            session_id: "s-71".into(),
+            epoch: 0,
+            attempt_no: 1,
+            evidence_digest: "d".into(),
+            ended_at: 100,
+            execution_outcome: "completed".into(),
+            verification_status: "passed".into(),
+            verification_json: "{}".into(),
+            review_revision: 1,
+            finalization_status: "running".into(),
+            finalization_reply_message_id: None,
+            finalization_summary: None,
+            finalization_error_json: None,
+            timeline_delivery_status: "none".into(),
+            timeline_message_id: None,
+            needs_user_action_kind: None,
+            needs_user_action_json: None,
+            version: 1,
+        };
+        let chain = db::AutonomousChainState {
+            chain_total: 2,
+            trailing_idle: 2,
+            current_progress: false,
+            counts_as_idle: true,
+            progress_reason: "repeated_identical_result".into(),
+            interrupted_reason: None,
+            worktree_fingerprint: None,
+            matter_prior_idle_reasons: vec![
+                "repeated_identical_result".into(),
+                "repeated_identical_result".into(),
+            ],
+            effective_idle: 3,
+            matter_retry_idle: 0,
+            matter_retry_total: 0,
+            breaker_reason: Some(db::AutonomousBreakerReason::ConsecutiveNoProgress),
+            other_active_count: 0,
+            other_active_matters: vec![],
+        };
+        let summary = build_breaker_summary(
+            71,
+            "排查变更对比",
+            &result,
+            &chain,
+            db::AutonomousBreakerReason::ConsecutiveNoProgress,
+        );
+        assert!(summary.contains("第 1 轮提交了与上一轮完全相同的报告与证据"));
+        assert!(summary.contains("第 3 轮提交了与上一轮完全相同的报告与证据"));
+        assert!(summary.contains("引用本任务回复即可重置该任务计数"));
+        assert!(!summary.contains("直接在主聊回复"));
+        assert!(!summary.contains("本轮已取消"));
+
+        for code in [
+            "engine_interrupted",
+            "host_shutdown",
+            "host_lease_takeover",
+            "host_handoff_replaced",
+            "lease_lost",
+            "authority_changed",
+            "approval_interleaved",
+            "approval_expired",
+        ] {
+            let text = build_interruption_summary(71, "排查变更对比", code);
+            assert!(
+                !text.contains("本轮已取消") && !text.contains("已按你的要求取消"),
+                "{code} must not render as cancelled: {text}"
+            );
+            assert!(text.contains("未计入「连续无实质进展」"));
+        }
+        assert!(build_interruption_summary(71, "排查变更对比", "user_cancelled").contains("取消"));
     }
 }

@@ -240,6 +240,9 @@ impl SessionSupervisor {
             ("running" | "waiting" | "stopping", "cancelled", Some(lease_token)) => {
                 Some(WorkerCancelled { lease_token })
             }
+            ("running" | "waiting" | "stopping", "interrupted", Some(lease_token)) => {
+                Some(WorkerInterrupted { lease_token })
+            }
             _ => None,
         };
         let report = if !uncertain
@@ -261,6 +264,15 @@ impl SessionSupervisor {
         } else {
             None
         };
+        let failure_reason_code = plan["failure"]["diagnostic"]["failureReasonCode"]
+            .as_str()
+            .or_else(|| plan["failure"]["diagnostic"]["deliveryReasonCode"].as_str())
+            .or_else(|| plan["failure"]["code"].as_str())
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 96
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            });
         self.release_path_lease(session);
         if let (Some(report), Some(lease_token)) = (report, token) {
             // Collect host evidence and optional worktree facts BEFORE settle_run so no
@@ -340,6 +352,11 @@ impl SessionSupervisor {
                 }
                 verified["attentionFlags"] = json!(details.attention_flags);
             }
+            if outcome != "completed"
+                && let Some(code) = failure_reason_code
+            {
+                verified["failureReasonCode"] = json!(code);
+            }
             k.record_verification(
                 db::Operation {
                     fence,
@@ -376,11 +393,7 @@ impl SessionSupervisor {
                 session,
                 attempt,
                 kind,
-                failure_code: plan["failure"]["code"].as_str().filter(|s| {
-                    !s.is_empty()
-                        && s.len() <= 96
-                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                }),
+                failure_code: failure_reason_code,
                 checkout_failure,
                 receipt_digest: &digest,
             };
@@ -394,8 +407,32 @@ impl SessionSupervisor {
                 proof,
             )
             .map_err(|_| unconfirmed())?;
-            k.terminate_without_report(op, run, &receipt, proof)
+            let settled_id = k
+                .terminate_without_report(op, run, &receipt, proof)
                 .map_err(|_| unconfirmed())?;
+            let produces_result = matches!(
+                kind,
+                ParkedCancelled { .. }
+                    | WorkerFailed { .. }
+                    | WorkerCancelled { .. }
+                    | WorkerInterrupted { .. }
+            );
+            if produces_result && let Some(code) = failure_reason_code {
+                let _ = k.record_verification(
+                    db::Operation {
+                        fence,
+                        key: &format!("review-term:{settled_id}"),
+                    },
+                    db::Run {
+                        version: run.version + 1,
+                        ..run
+                    },
+                    &settled_id,
+                    1,
+                    "skipped",
+                    &json!({ "failureReasonCode": code }),
+                );
+            }
         } else {
             k.retain_unknown_execution(
                 db::Operation {

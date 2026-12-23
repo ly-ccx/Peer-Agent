@@ -44,6 +44,11 @@ pub struct AutonomousChainState {
     pub chain_total: u32,
     pub trailing_idle: u32,
     pub current_progress: bool,
+    pub counts_as_idle: bool,
+    pub progress_reason: String,
+    pub interrupted_reason: Option<String>,
+    pub worktree_fingerprint: Option<String>,
+    pub matter_prior_idle_reasons: Vec<String>,
     pub effective_idle: u32,
     pub matter_retry_idle: u32,
     pub matter_retry_total: u32,
@@ -63,6 +68,10 @@ pub struct AutonomousWakeHandoff<'a> {
     pub prompt_text: &'a str,
     pub evidence_digest: &'a str,
     pub source_progress: bool,
+    pub progress_reason: &'a str,
+    pub counts_as_idle: bool,
+    pub worktree_fingerprint: Option<&'a str>,
+    pub verification_status: &'a str,
     pub admission: &'a InputAdmission,
 }
 
@@ -93,13 +102,91 @@ fn has_no_progress_attention_flag(verification_json: &str) -> bool {
         return false;
     };
     parsed["attentionFlags"].as_array().is_some_and(|flags| {
-        flags.iter().any(|flag| {
-            matches!(
-                flag.as_str(),
-                Some("zero_tool_execution" | "partial_execution_with_denials")
-            )
-        })
+        flags
+            .iter()
+            .any(|flag| matches!(flag.as_str(), Some("zero_tool_execution")))
     })
+}
+
+pub fn extract_failure_reason_code(verification_json: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<Value>(verification_json).ok()?;
+    parsed["failureReasonCode"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+pub fn extract_worktree_fingerprint(verification_json: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<Value>(verification_json).ok()?;
+    let wf = parsed.get("worktreeFacts")?;
+    if !wf.is_object() {
+        return None;
+    }
+    let head = wf["headCommit"].as_str().unwrap_or_default();
+    let ahead = wf["aheadCommits"].as_u64().unwrap_or(0);
+    let dirty = wf["dirtyCount"].as_u64().unwrap_or(0);
+    let untracked = wf["untrackedCount"].as_u64().unwrap_or(0);
+    let unfinished = wf["unfinishedGitOp"].as_str().unwrap_or_default();
+    let mut changed: Vec<&str> = wf["changedFiles"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    changed.sort_unstable();
+    changed.dedup();
+    let canonical = json!([head, ahead, dirty, untracked, unfinished, changed]).to_string();
+    Some(hash(canonical.as_bytes()))
+}
+
+pub fn classify_non_idle_interruption(
+    execution_outcome: &str,
+    verification_status: &str,
+    failure_reason_code: Option<&str>,
+) -> Option<&'static str> {
+    if execution_outcome == "cancelled"
+        && matches!(
+            failure_reason_code,
+            None | Some("user_cancelled" | "cancelled" | "canceled")
+        )
+    {
+        return Some("user_cancelled");
+    }
+    if let Some(code) = failure_reason_code {
+        match code {
+            "host_shutdown" => return Some("host_shutdown"),
+            "host_lease_takeover" => return Some("host_lease_takeover"),
+            "host_handoff_replaced" => return Some("host_handoff_replaced"),
+            "authority_changed" | "runtime_authority_changed" => {
+                return Some("authority_changed");
+            }
+            "lease_lost" => return Some("lease_lost"),
+            "approval_interleaved" | "runtime_approval_interleaved" => {
+                return Some("approval_interleaved");
+            }
+            "approval_expired" | "runtime_approval_expired" => return Some("approval_expired"),
+            "engine_interrupted" => return Some("engine_interrupted"),
+            "infra_unavailable" => return Some("infra_unavailable"),
+            "user_cancelled" => return Some("user_cancelled"),
+            _ => {}
+        }
+    }
+    if execution_outcome == "interrupted" {
+        return Some("engine_interrupted");
+    }
+    if verification_status == "infra_unavailable" {
+        return Some("infra_unavailable");
+    }
+    None
+}
+
+struct PriorAutonomousHop {
+    source_matter: String,
+    source_digest: String,
+    source_progress: bool,
+    source_counts_as_idle: bool,
+    source_progress_reason: String,
+    source_worktree_fingerprint: Option<String>,
+    source_verification_status: String,
 }
 
 fn clip_utf8_bytes(s: &str, max_bytes: usize) -> &str {
@@ -305,7 +392,8 @@ impl MatterKernelV10 {
         };
 
         // Prior auto-wake hops on L since the latest owner intervention boundary.
-        let mut prior_hops: Vec<(String, String, bool)> = Vec::new();
+        // `TotalChainLimit` spans L; `ConsecutiveNoProgress` is strictly scoped to `result.matter_id`.
+        let mut prior_hops: Vec<PriorAutonomousHop> = Vec::new();
         {
             let mut stmt = tx.prepare(
                 "SELECT a.created_at, t.payload_json
@@ -341,30 +429,103 @@ impl MatterKernelV10 {
                     .unwrap_or_default()
                     .to_owned();
                 let source_progress = payload["sourceProgress"].as_bool().unwrap_or(false);
-                prior_hops.push((source_matter, source_digest, source_progress));
+                let source_counts_as_idle = payload["sourceCountsAsIdle"].as_bool().unwrap_or(true);
+                let source_progress_reason = payload["sourceProgressReason"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if source_progress {
+                            "ok".to_owned()
+                        } else {
+                            "no_progress".to_owned()
+                        }
+                    });
+                let source_worktree_fingerprint = payload["sourceWorktreeFingerprint"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let source_verification_status = payload["sourceVerificationStatus"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                prior_hops.push(PriorAutonomousHop {
+                    source_matter,
+                    source_digest,
+                    source_progress,
+                    source_counts_as_idle,
+                    source_progress_reason,
+                    source_worktree_fingerprint,
+                    source_verification_status,
+                });
             }
         }
 
+        let delivery_contract: String = tx
+            .query_row(
+                "SELECT delivery_contract FROM matter_runs WHERE scope=?1 AND run_id=?2",
+                params![workspace, result.run_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "code_patch".to_owned());
+        let failure_reason_code = extract_failure_reason_code(&result.verification_json);
+        let worktree_fingerprint = extract_worktree_fingerprint(&result.verification_json);
+        let interrupted_reason = classify_non_idle_interruption(
+            &result.execution_outcome,
+            &result.verification_status,
+            failure_reason_code.as_deref(),
+        )
+        .map(str::to_owned);
+
         let chain_total = prior_hops.len() as u32;
-        let trailing_idle = prior_hops
+        let matter_prior_idle_reasons: Vec<String> = prior_hops
             .iter()
             .rev()
-            .take_while(|(_, _, progress)| !*progress)
-            .count() as u32;
-        let repeated_identical_digest = prior_hops.last().is_some_and(|(m, digest, _)| {
-            m == &result.matter_id && !digest.is_empty() && digest == &result.evidence_digest
+            .filter(|h| h.source_matter == result.matter_id && h.source_counts_as_idle)
+            .take_while(|h| !h.source_progress)
+            .map(|h| h.source_progress_reason.clone())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let trailing_idle = matter_prior_idle_reasons.len() as u32;
+        let last_matter_hop = prior_hops
+            .iter()
+            .rev()
+            .find(|h| h.source_matter == result.matter_id);
+        let repeated_identical = last_matter_hop.is_some_and(|prev| {
+            let digest_same =
+                !result.evidence_digest.is_empty() && prev.source_digest == result.evidence_digest;
+            if delivery_contract == "research_report" {
+                digest_same
+            } else {
+                let worktree_same = prev.source_worktree_fingerprint == worktree_fingerprint;
+                let verification_same = prev.source_verification_status.is_empty()
+                    || prev.source_verification_status == result.verification_status;
+                digest_same && worktree_same && verification_same
+            }
         });
-        let current_progress = result.execution_outcome == "completed"
-            && !matches!(
-                result.verification_status.as_str(),
-                "blocked" | "rejected" | "infra_unavailable"
-            )
-            && !has_no_progress_attention_flag(&result.verification_json)
-            && !repeated_identical_digest;
+
+        let (current_progress, counts_as_idle, progress_reason) =
+            if let Some(reason) = interrupted_reason.as_deref() {
+                (false, false, reason.to_owned())
+            } else if result.execution_outcome != "completed" {
+                (false, true, "execution_failed".to_owned())
+            } else if matches!(result.verification_status.as_str(), "blocked" | "rejected") {
+                (false, true, "verification_rejected".to_owned())
+            } else if has_no_progress_attention_flag(&result.verification_json) {
+                (false, true, "zero_tool_execution".to_owned())
+            } else if repeated_identical {
+                (false, true, "repeated_identical_result".to_owned())
+            } else {
+                (true, true, "ok".to_owned())
+            };
         let effective_idle = if current_progress {
             0
-        } else {
+        } else if counts_as_idle {
             trailing_idle.saturating_add(1)
+        } else {
+            trailing_idle
         };
 
         let (matter_retry_idle, matter_retry_total): (u32, u32) = tx
@@ -381,7 +542,9 @@ impl MatterKernelV10 {
             .optional()?
             .unwrap_or((0, 0));
 
-        let breaker_reason = if effective_idle >= AUTONOMOUS_IDLE_LIMIT
+        let breaker_reason = if interrupted_reason.is_some() {
+            None
+        } else if effective_idle >= AUTONOMOUS_IDLE_LIMIT
             || matter_retry_idle >= AUTONOMOUS_IDLE_LIMIT
         {
             Some(AutonomousBreakerReason::ConsecutiveNoProgress)
@@ -443,6 +606,11 @@ impl MatterKernelV10 {
             chain_total,
             trailing_idle,
             current_progress,
+            counts_as_idle,
+            progress_reason,
+            interrupted_reason,
+            worktree_fingerprint,
+            matter_prior_idle_reasons,
             effective_idle,
             matter_retry_idle,
             matter_retry_total,
@@ -478,7 +646,11 @@ impl MatterKernelV10 {
             req.result_version,
             req.input_id,
             req.evidence_digest,
-            req.source_progress
+            req.source_progress,
+            req.progress_reason,
+            req.counts_as_idle,
+            req.worktree_fingerprint,
+            req.verification_status
         ]);
         self.write_tx(
             op,
@@ -542,7 +714,7 @@ impl MatterKernelV10 {
                     return Ok(existing);
                 }
                 let at = crate::lease::stamp(f.now).map_err(|_| Error::Invalid)?;
-                let body = json!({
+                let mut body = json!({
                     "input": req.input_id,
                     "text": req.prompt_text,
                     "createdAt": at,
@@ -552,7 +724,13 @@ impl MatterKernelV10 {
                     "sourceResultId": req.result_id,
                     "sourceEvidenceDigest": req.evidence_digest,
                     "sourceProgress": req.source_progress,
+                    "sourceProgressReason": req.progress_reason,
+                    "sourceCountsAsIdle": req.counts_as_idle,
+                    "sourceVerificationStatus": req.verification_status,
                 });
+                if let Some(fp) = req.worktree_fingerprint.filter(|s| !s.is_empty()) {
+                    body["sourceWorktreeFingerprint"] = json!(fp);
+                }
                 let entity = hash(json!([req.logical, req.input_id]).to_string().as_bytes());
                 let message = v10_timeline::enqueue(
                     db,

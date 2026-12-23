@@ -4848,6 +4848,10 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
         prompt_text: "[Autonomous Progression Wake]\nProceed to step 2.",
         evidence_digest: &result.evidence_digest,
         source_progress: true,
+        progress_reason: "ok",
+        counts_as_idle: true,
+        worktree_fingerprint: None,
+        verification_status: "passed",
         admission: &admission,
     };
     let attempt_1 = k.handoff_settled_to_autonomous_wake(op("handoff-1"), handoff())?;
@@ -5018,6 +5022,10 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
             prompt_text: "[Autonomous Progression Wake]\nWrap up.",
             evidence_digest: &result2.evidence_digest,
             source_progress: true,
+            progress_reason: "ok",
+            counts_as_idle: true,
+            worktree_fingerprint: None,
+            verification_status: "passed",
             admission: &admission,
         },
     )?;
@@ -5170,7 +5178,108 @@ fn autonomous_chain_dual_breaker_thresholds_and_owner_watermark_resets() -> Resu
         ))
     };
 
-    // Part A: 3 consecutive no-progress settlements -> 1st & 2nd allowed, 3rd trips ConsecutiveNoProgress!
+    // Part A: 3 consecutive no-progress settlements on the SAME Matter -> 1st & 2nd allowed, 3rd trips ConsecutiveNoProgress!
+    let spawn_on_matter = |k: &mut MatterKernelV10,
+                           m: &'static str,
+                           tag: &str,
+                           now: i64,
+                           outcome: &str,
+                           verification_json: Value|
+     -> Result<(Run<'static>, Lease<'static>, ResultRecord)> {
+        let r_id: &'static str = Box::leak(format!("r-{tag}").into_boxed_str());
+        let s_id = format!("s-{tag}");
+        let f = Fence { now, ..F };
+        let run = Run {
+            matter: m,
+            run: r_id,
+            epoch: 0,
+            version: 1,
+        };
+        let exists: bool = k.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM matters WHERE scope='w' AND matter_id=?1)",
+            [m],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            k.initialize_run(
+                Operation { key: &format!("init-{tag}"), fence: f },
+                &l,
+                run,
+                &s_id,
+                &json!({"deliveryContract":"research_report","executionMode":"read_only","isolation":"none"}),
+                50_000,
+            )?;
+        } else {
+            k.db.execute(
+                "INSERT INTO matter_session_owners VALUES('w',?1,?2)",
+                params![s_id, m],
+            )?;
+            k.db.execute(
+                "INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,execution_mode,isolation,delivery_contract,contract_json,contract_digest,state,version,started_at)
+                 VALUES(?1,'w',?2,1,?3,0,1,'read_only','none','research_report','{\"deliveryContract\":\"research_report\"}','d','running',1,?4)",
+                params![r_id, m, s_id, now],
+            )?;
+            k.db.execute(
+                "INSERT INTO matter_run_leases VALUES(?1,?2,1,?3,60000,'active',?3,0)",
+                params![r_id, m, now],
+            )?;
+            k.db.execute(
+                "UPDATE matters SET active_run_id=?1, changed_at=?2 WHERE scope='w' AND matter_id=?3",
+                params![r_id, now, m],
+            )?;
+        }
+        let res_id = k.settle_run(
+            Operation {
+                key: &format!("settle-{tag}"),
+                fence: f,
+            },
+            run,
+            Evidence {
+                report_digest: &format!("dig-{tag}"),
+                commit: None,
+                evidence_refs: vec!["proof".into()],
+                outcome,
+                lease_token: 1,
+            },
+        )?;
+        k.record_verification(
+            Operation {
+                key: &format!("ver-{tag}"),
+                fence: f,
+            },
+            Run { version: 2, ..run },
+            &res_id,
+            1,
+            if outcome == "completed" {
+                "passed"
+            } else {
+                "blocked"
+            },
+            &verification_json,
+        )?;
+        let snap = k.claim_task_turn(
+            Operation {
+                key: &format!("claim-{tag}"),
+                fence: f,
+            },
+            "bot",
+            &json!([r_id, 0, 1]).to_string(),
+            now + 5000,
+        )?;
+        let mail = snap.target.unwrap();
+        let res = snap.result.unwrap();
+        Ok((
+            Run { version: 2, ..run },
+            Lease {
+                seq: mail.seq,
+                owner: "host",
+                generation: mail.lease_generation,
+                version: mail.version,
+            },
+            res,
+        ))
+    };
+
     for (idx, (outcome, ver)) in [
         ("failed", json!({})),
         (
@@ -5182,7 +5291,8 @@ fn autonomous_chain_dual_breaker_thresholds_and_owner_watermark_resets() -> Resu
     .enumerate()
     {
         let now = 200 + (idx as i64) * 10;
-        let (run, lease, res) = spawn_and_claim(&mut k, &format!("idle-{idx}"), now, outcome, ver)?;
+        let (run, lease, res) =
+            spawn_on_matter(&mut k, "m-idle", &format!("idle-{idx}"), now, outcome, ver)?;
         let chain = k.evaluate_autonomous_chain("w", "bot", &l, &res)?;
         assert!(!chain.current_progress);
         assert_eq!(chain.effective_idle, (idx as u32) + 1);
@@ -5203,13 +5313,18 @@ fn autonomous_chain_dual_breaker_thresholds_and_owner_watermark_resets() -> Resu
                 prompt_text: "No-progress retry",
                 evidence_digest: &res.evidence_digest,
                 source_progress: chain.current_progress,
+                progress_reason: &chain.progress_reason,
+                counts_as_idle: chain.counts_as_idle,
+                worktree_fingerprint: chain.worktree_fingerprint.as_deref(),
+                verification_status: &res.verification_status,
                 admission: &admission,
             },
         )?;
     }
 
-    let (run3, lease3, res3) = spawn_and_claim(
+    let (run3, lease3, res3) = spawn_on_matter(
         &mut k,
+        "m-idle",
         "idle-2",
         250,
         "completed",
@@ -5301,6 +5416,10 @@ fn autonomous_chain_dual_breaker_thresholds_and_owner_watermark_resets() -> Resu
                 prompt_text: "Next hop",
                 evidence_digest: &res.evidence_digest,
                 source_progress: true,
+                progress_reason: &chain.progress_reason,
+                counts_as_idle: chain.counts_as_idle,
+                worktree_fingerprint: chain.worktree_fingerprint.as_deref(),
+                verification_status: &res.verification_status,
                 admission: &admission,
             },
         )?;
@@ -5425,5 +5544,515 @@ fn r35_settlement_pages_resolve_only_the_matching_result_without_rewriting_histo
         ),
         1
     );
+    Ok(())
+}
+
+#[test]
+fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result<()> {
+    let (_dir, mut k, l) = fixture()?;
+    let admission = test_admission();
+    k.enqueue_admitted_input(
+        Operation {
+            key: "r42-owner-1",
+            fence: Fence { now: 10, ..F },
+        },
+        &l,
+        "owner-r42-1",
+        "Start investigation",
+        None,
+        Some(&admission),
+    )?;
+
+    let create_matter = |k: &mut MatterKernelV10,
+                         mid: &str,
+                         num: i64,
+                         contract: &str|
+     -> Result<()> {
+        k.db.execute(
+            "INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,brief_revision,brief_json,status,delivery_contract,created_at,changed_at)
+             VALUES(?1,'w','bot',?2,?3,1,'{\"title\":\"R42\"}','in_progress',?4,10,10)",
+            params![mid, l, num, contract],
+        )?;
+        Ok(())
+    };
+
+    let mut run_seq = 0i64;
+    let mut spawn_result = |k: &mut MatterKernelV10,
+                            mid: &str,
+                            contract: &str,
+                            now: i64,
+                            outcome: &str,
+                            vstatus: &str,
+                            ver: Value,
+                            report_tag: &str|
+     -> Result<(Run<'static>, Lease<'static>, ResultRecord)> {
+        run_seq += 1;
+        let sid: &'static str = Box::leak(format!("r42-s-{run_seq}").into_boxed_str());
+        let rid: &'static str = Box::leak(format!("r42-r-{run_seq}").into_boxed_str());
+        let mid_static: &'static str = Box::leak(mid.to_owned().into_boxed_str());
+        let f = Fence { now, ..F };
+        k.db.execute(
+            "INSERT INTO matter_session_owners VALUES('w',?1,?2)",
+            params![sid, mid],
+        )?;
+        let mode = if contract == "research_report" {
+            "read_only"
+        } else {
+            "write"
+        };
+        let contract_json = json!({"deliveryContract": contract}).to_string();
+        k.db.execute(
+            "INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,execution_mode,isolation,delivery_contract,contract_json,contract_digest,state,version,started_at)
+             VALUES(?1,'w',?2,1,?3,0,1,?4,'none',?5,?6,'d','running',1,?7)",
+            params![rid, mid, sid, mode, contract, contract_json, now],
+        )?;
+        k.db.execute(
+            "INSERT INTO matter_run_leases VALUES(?1,?2,1,?3,60000,'active',?3,0)",
+            params![rid, mid, now],
+        )?;
+        k.db.execute(
+            "UPDATE matters SET active_run_id=?1, changed_at=?2 WHERE scope='w' AND matter_id=?3",
+            params![rid, now, mid],
+        )?;
+        let run = Run {
+            matter: mid_static,
+            run: rid,
+            epoch: 0,
+            version: 1,
+        };
+        let res_id = k.settle_run(
+            Operation {
+                key: &format!("r42-settle-{run_seq}"),
+                fence: f,
+            },
+            run,
+            Evidence {
+                report_digest: report_tag,
+                commit: None,
+                evidence_refs: vec![format!("ev:{report_tag}")],
+                outcome,
+                lease_token: 1,
+            },
+        )?;
+        if ver != json!({}) || vstatus != "pending" {
+            k.record_verification(
+                Operation {
+                    key: &format!("r42-ver-{run_seq}"),
+                    fence: f,
+                },
+                Run { version: 2, ..run },
+                &res_id,
+                1,
+                vstatus,
+                &ver,
+            )?;
+        }
+        let snap = k.claim_task_turn(
+            Operation {
+                key: &format!("r42-claim-{run_seq}"),
+                fence: f,
+            },
+            "bot",
+            &json!([rid, 0, 1]).to_string(),
+            now + 5000,
+        )?;
+        let mail = snap.target.unwrap();
+        let res = snap.result.unwrap();
+        Ok((
+            Run { version: 2, ..run },
+            Lease {
+                seq: mail.seq,
+                owner: "host",
+                generation: mail.lease_generation,
+                version: mail.version,
+            },
+            res,
+        ))
+    };
+
+    // Case 1: research_report with partial_execution_with_denials & new reports -> ALWAYS progress!
+    create_matter(&mut k, "m-ro", 61, "research_report")?;
+    for idx in 0..3 {
+        let now = 100 + idx * 10;
+        let (run, lease, res) = spawn_result(
+            &mut k,
+            "m-ro",
+            "research_report",
+            now,
+            "completed",
+            "passed",
+            json!({"attentionFlags":["partial_execution_with_denials"]}),
+            &format!("ro-report-{idx}"),
+        )?;
+        let chain = k.evaluate_autonomous_chain("w", "bot", &l, &res)?;
+        assert!(chain.current_progress, "round {idx} must count as progress");
+        assert_eq!(chain.progress_reason, "ok");
+        assert_eq!(chain.effective_idle, 0);
+        assert!(chain.breaker_reason.is_none());
+        k.handoff_settled_to_autonomous_wake(
+            Operation {
+                key: &format!("ro-handoff-{idx}"),
+                fence: Fence { now, ..F },
+            },
+            AutonomousWakeHandoff {
+                bot: "bot",
+                logical: &l,
+                run,
+                lease,
+                result_id: &res.result_id,
+                result_version: res.version,
+                input_id: &format!("auto-wake:ro-{idx}"),
+                prompt_text: "next",
+                evidence_digest: &res.evidence_digest,
+                source_progress: chain.current_progress,
+                progress_reason: &chain.progress_reason,
+                counts_as_idle: chain.counts_as_idle,
+                worktree_fingerprint: chain.worktree_fingerprint.as_deref(),
+                verification_status: &res.verification_status,
+                admission: &admission,
+            },
+        )?;
+    }
+
+    // Case 2: code_patch with 0 commits + changed worktreeFacts dirty fingerprint -> progress!
+    create_matter(&mut k, "m-patch", 62, "code_patch")?;
+    let (r_p1, l_p1, res_p1) = spawn_result(
+        &mut k,
+        "m-patch",
+        "code_patch",
+        200,
+        "completed",
+        "passed",
+        json!({
+            "attentionFlags": ["partial_execution_with_denials", "uncommitted_worktree_changes"],
+            "worktreeFacts": { "aheadCommits": 0, "dirtyCount": 1, "untrackedCount": 0, "changedFiles": ["a.rs"] }
+        }),
+        "same-report",
+    )?;
+    let c_p1 = k.evaluate_autonomous_chain("w", "bot", &l, &res_p1)?;
+    assert!(c_p1.current_progress);
+    k.handoff_settled_to_autonomous_wake(
+        Operation {
+            key: "patch-handoff-1",
+            fence: Fence { now: 200, ..F },
+        },
+        AutonomousWakeHandoff {
+            bot: "bot",
+            logical: &l,
+            run: r_p1,
+            lease: l_p1,
+            result_id: &res_p1.result_id,
+            result_version: res_p1.version,
+            input_id: "auto-wake:patch-1",
+            prompt_text: "next",
+            evidence_digest: &res_p1.evidence_digest,
+            source_progress: c_p1.current_progress,
+            progress_reason: &c_p1.progress_reason,
+            counts_as_idle: c_p1.counts_as_idle,
+            worktree_fingerprint: c_p1.worktree_fingerprint.as_deref(),
+            verification_status: &res_p1.verification_status,
+            admission: &admission,
+        },
+    )?;
+    // Same report_digest, still 0 commits, but worktree changed from a.rs -> a.rs + b.rs -> STILL progress!
+    let (_r_p2, _l_p2, res_p2) = spawn_result(
+        &mut k,
+        "m-patch",
+        "code_patch",
+        210,
+        "completed",
+        "passed",
+        json!({
+            "attentionFlags": ["uncommitted_worktree_changes"],
+            "worktreeFacts": { "aheadCommits": 0, "dirtyCount": 2, "untrackedCount": 0, "changedFiles": ["a.rs", "b.rs"] }
+        }),
+        "same-report",
+    )?;
+    let c_p2 = k.evaluate_autonomous_chain("w", "bot", &l, &res_p2)?;
+    assert!(c_p2.current_progress);
+    assert_eq!(c_p2.effective_idle, 0);
+
+    // Case 3: Cross-Matter isolation (#A and #B idle do NOT contaminate #C!).
+    // Reset L's TotalChainLimit watermark first so we isolate ConsecutiveNoProgress from TotalChainLimit.
+    k.enqueue_admitted_input(
+        Operation {
+            key: "r42-owner-case3",
+            fence: Fence { now: 250, ..F },
+        },
+        &l,
+        "owner-r42-case3",
+        "Check cross-matter isolation",
+        None,
+        Some(&admission),
+    )?;
+    create_matter(&mut k, "m-a", 63, "code_patch")?;
+    create_matter(&mut k, "m-b", 64, "code_patch")?;
+    create_matter(&mut k, "m-c", 65, "code_patch")?;
+    for (idx, mid) in ["m-a", "m-b"].into_iter().enumerate() {
+        let now = 300 + (idx as i64) * 10;
+        let (run, lease, res) = spawn_result(
+            &mut k,
+            mid,
+            "code_patch",
+            now,
+            "completed",
+            "passed",
+            json!({"attentionFlags":["zero_tool_execution"]}),
+            &format!("idle-{mid}"),
+        )?;
+        let chain = k.evaluate_autonomous_chain("w", "bot", &l, &res)?;
+        assert_eq!(chain.effective_idle, 1);
+        assert!(chain.breaker_reason.is_none());
+        k.handoff_settled_to_autonomous_wake(
+            Operation {
+                key: &format!("cross-handoff-{idx}"),
+                fence: Fence { now, ..F },
+            },
+            AutonomousWakeHandoff {
+                bot: "bot",
+                logical: &l,
+                run,
+                lease,
+                result_id: &res.result_id,
+                result_version: res.version,
+                input_id: &format!("auto-wake:cross-{idx}"),
+                prompt_text: "next",
+                evidence_digest: &res.evidence_digest,
+                source_progress: chain.current_progress,
+                progress_reason: &chain.progress_reason,
+                counts_as_idle: chain.counts_as_idle,
+                worktree_fingerprint: chain.worktree_fingerprint.as_deref(),
+                verification_status: &res.verification_status,
+                admission: &admission,
+            },
+        )?;
+    }
+    let (_rc, _lc, res_c) = spawn_result(
+        &mut k,
+        "m-c",
+        "code_patch",
+        330,
+        "completed",
+        "passed",
+        json!({"attentionFlags":["zero_tool_execution"]}),
+        "idle-m-c",
+    )?;
+    let chain_c = k.evaluate_autonomous_chain("w", "bot", &l, &res_c)?;
+    assert_eq!(
+        chain_c.effective_idle, 1,
+        "#C must NOT inherit #A/#B idle count"
+    );
+    assert!(chain_c.breaker_reason.is_none());
+
+    // Case 4: Same Matter 3 consecutive identical evidence_digest -> trips ConsecutiveNoProgress!
+    // Reset watermark first via owner foreground message.
+    k.enqueue_admitted_input(
+        Operation {
+            key: "r42-owner-2",
+            fence: Fence { now: 350, ..F },
+        },
+        &l,
+        "owner-r42-2",
+        "Fresh start",
+        None,
+        Some(&admission),
+    )?;
+    create_matter(&mut k, "m-dup", 66, "research_report")?;
+    for idx in 0..3 {
+        let now = 400 + idx * 10;
+        let (run, lease, res) = spawn_result(
+            &mut k,
+            "m-dup",
+            "research_report",
+            now,
+            "completed",
+            "passed",
+            json!({}),
+            "identical-report",
+        )?;
+        let chain = k.evaluate_autonomous_chain("w", "bot", &l, &res)?;
+        if idx == 0 {
+            // Round 0 is the baseline, then simulate 3 repeated idle rounds below.
+            assert!(chain.current_progress);
+        } else {
+            assert!(!chain.current_progress);
+            assert_eq!(chain.progress_reason, "repeated_identical_result");
+            assert_eq!(chain.effective_idle, idx as u32);
+        }
+        k.handoff_settled_to_autonomous_wake(
+            Operation {
+                key: &format!("dup-handoff-{idx}"),
+                fence: Fence { now, ..F },
+            },
+            AutonomousWakeHandoff {
+                bot: "bot",
+                logical: &l,
+                run,
+                lease,
+                result_id: &res.result_id,
+                result_version: res.version,
+                input_id: &format!("auto-wake:dup-{idx}"),
+                prompt_text: "repeat",
+                evidence_digest: &res.evidence_digest,
+                source_progress: chain.current_progress,
+                progress_reason: &chain.progress_reason,
+                counts_as_idle: chain.counts_as_idle,
+                worktree_fingerprint: chain.worktree_fingerprint.as_deref(),
+                verification_status: &res.verification_status,
+                admission: &admission,
+            },
+        )?;
+    }
+    let (_r_dup3, _l_dup3, res_dup3) = spawn_result(
+        &mut k,
+        "m-dup",
+        "research_report",
+        440,
+        "completed",
+        "passed",
+        json!({}),
+        "identical-report",
+    )?;
+    let chain_dup3 = k.evaluate_autonomous_chain("w", "bot", &l, &res_dup3)?;
+    assert_eq!(chain_dup3.effective_idle, 3);
+    assert_eq!(chain_dup3.progress_reason, "repeated_identical_result");
+    assert_eq!(
+        chain_dup3.matter_prior_idle_reasons,
+        vec!["repeated_identical_result", "repeated_identical_result"]
+    );
+    assert_eq!(
+        chain_dup3.breaker_reason,
+        Some(AutonomousBreakerReason::ConsecutiveNoProgress)
+    );
+
+    // Case 10: Non-idle interruptions NEVER increment ConsecutiveNoProgress or trip breaker!
+    create_matter(&mut k, "m-int", 67, "code_patch")?;
+    for (idx, (outcome, vstatus, code, expected)) in [
+        (
+            "interrupted",
+            "skipped",
+            "engine_interrupted",
+            "engine_interrupted",
+        ),
+        ("interrupted", "skipped", "host_shutdown", "host_shutdown"),
+        (
+            "interrupted",
+            "skipped",
+            "host_handoff_replaced",
+            "host_handoff_replaced",
+        ),
+        (
+            "interrupted",
+            "skipped",
+            "host_lease_takeover",
+            "host_lease_takeover",
+        ),
+        ("failed", "skipped", "lease_lost", "lease_lost"),
+        (
+            "failed",
+            "skipped",
+            "authority_changed",
+            "authority_changed",
+        ),
+        (
+            "failed",
+            "skipped",
+            "approval_interleaved",
+            "approval_interleaved",
+        ),
+        ("failed", "skipped", "approval_expired", "approval_expired"),
+        (
+            "completed",
+            "infra_unavailable",
+            "infra_unavailable",
+            "infra_unavailable",
+        ),
+        ("cancelled", "skipped", "user_cancelled", "user_cancelled"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (ri, li, res_i) = spawn_result(
+            &mut k,
+            "m-int",
+            "code_patch",
+            500 + (idx as i64) * 10,
+            outcome,
+            vstatus,
+            json!({"failureReasonCode": code}),
+            &format!("int-{idx}"),
+        )?;
+        let chain_i = k.evaluate_autonomous_chain("w", "bot", &l, &res_i)?;
+        assert!(!chain_i.counts_as_idle, "{code} must not count as idle");
+        assert_eq!(chain_i.effective_idle, 0);
+        assert_eq!(chain_i.interrupted_reason.as_deref(), Some(expected));
+        assert!(chain_i.breaker_reason.is_none());
+        k.commit_finalization(
+            Operation {
+                key: &format!("r42-int-fin-{idx}"),
+                fence: Fence {
+                    now: 500 + (idx as i64) * 10,
+                    ..F
+                },
+            },
+            ri,
+            &res_i.result_id,
+            res_i.version,
+            li,
+            &Conclusion {
+                status: "no_reply",
+                summary: None,
+                error: None,
+                action: None,
+            },
+        )?;
+    }
+
+    // Case 6: Unbound main-chat message does NOT clear matters.retry_idle; bound reply DOES (ADR 163 r38)!
+    create_matter(&mut k, "m-retry", 68, "code_patch")?;
+    k.db.execute(
+        "UPDATE matters SET retry_idle=3 WHERE scope='w' AND matter_id='m-retry'",
+        [],
+    )?;
+    k.enqueue_admitted_input(
+        Operation {
+            key: "r42-unbound-msg",
+            fence: Fence { now: 700, ..F },
+        },
+        &l,
+        "owner-unbound",
+        "Unbound chat",
+        None,
+        Some(&admission),
+    )?;
+    let retry_after_unbound: i64 = k.db.query_row(
+        "SELECT retry_idle FROM matters WHERE scope='w' AND matter_id='m-retry'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(retry_after_unbound, 3);
+
+    k.enqueue_admitted_input(
+        Operation {
+            key: "r42-bound-msg",
+            fence: Fence { now: 710, ..F },
+        },
+        &l,
+        "owner-bound",
+        "Reply bound to #68",
+        Some(TaskInput {
+            bot: "bot",
+            matter: "m-retry",
+            surface: "main_chat",
+            expected_version: None,
+        }),
+        Some(&admission),
+    )?;
+    let retry_after_bound: i64 = k.db.query_row(
+        "SELECT retry_idle FROM matters WHERE scope='w' AND matter_id='m-retry'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(retry_after_bound, 0);
     Ok(())
 }

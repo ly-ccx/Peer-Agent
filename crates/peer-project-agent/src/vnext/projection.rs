@@ -54,6 +54,7 @@ pub struct ExtractedVerificationEvidence {
     pub worktree_facts: Option<WorktreeFacts>,
     pub attention_flags: Vec<AttentionFlag>,
     pub failure_detail: Option<String>,
+    pub failure_reason_code: Option<String>,
 }
 
 pub fn extract_verification_evidence(
@@ -86,11 +87,18 @@ pub fn extract_verification_evidence(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
         .map(|s| s.chars().take(160).collect());
+    let failure_reason_code = value
+        .get("failureReasonCode")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     ExtractedVerificationEvidence {
         evidence_facts,
         worktree_facts,
         attention_flags,
         failure_detail,
+        failure_reason_code,
     }
 }
 
@@ -166,6 +174,57 @@ fn sanitized_failure_detail(input: &MatterPresentationInput) -> Option<Localized
                 "任务报告为空或未完整保存，未产生有效交付",
                 "Task report missing or empty; no valid delivery",
             ));
+        }
+        if lower == "engine_interrupted" {
+            return Some(loc(
+                "执行引擎中途中断，未产生完整交付",
+                "Execution engine stopped mid-turn; no complete delivery",
+            ));
+        }
+        if lower == "host_shutdown" {
+            return Some(loc(
+                "本地服务重启中断了本轮执行",
+                "Interrupted by a local service restart",
+            ));
+        }
+        if lower == "host_lease_takeover" {
+            return Some(loc(
+                "工作区租约切换中断了本轮执行",
+                "Interrupted by a workspace lease switch",
+            ));
+        }
+        if lower == "host_handoff_replaced" {
+            return Some(loc(
+                "旧执行已被新的接力任务替代",
+                "Replaced by a newer handoff run",
+            ));
+        }
+        if lower == "lease_lost" {
+            return Some(loc(
+                "执行租约已失效，本轮已安全停止",
+                "Execution lease expired; stopped safely",
+            ));
+        }
+        if lower == "authority_changed" || lower == "runtime_authority_changed" {
+            return Some(loc(
+                "运行授权已变更，本轮已安全停止",
+                "Runtime authorization changed; stopped safely",
+            ));
+        }
+        if lower == "approval_interleaved" || lower == "runtime_approval_interleaved" {
+            return Some(loc(
+                "审批请求并发超出上限，本轮已安全中断",
+                "Too many concurrent approval requests; stopped safely",
+            ));
+        }
+        if lower == "approval_expired" || lower == "runtime_approval_expired" {
+            return Some(loc(
+                "审批等待超时，本轮已安全中断",
+                "Approval timed out; stopped safely",
+            ));
+        }
+        if lower == "user_cancelled" {
+            return Some(loc("已按你的要求取消", "Cancelled at your request"));
         }
     }
     if let Some(summary) =
@@ -478,8 +537,24 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
         };
     }
 
-    // 2. Cancelled
-    if input.matter_status == "cancelled" || input.execution_outcome == Some(O::Cancelled) {
+    // 2. Cancelled — never shadow an open decision gate or post-decision continuation
+    // when the Matter itself has not been cancelled (e.g., a prior run settled as
+    // `cancelled` before tripping the autonomous chain breaker).
+    let has_active_gate_or_continuation = input.matter_status != "cancelled"
+        && (input.has_open_gate
+            || (input.matter_status == "waiting"
+                && !matches!(
+                    input.run_state.as_deref(),
+                    Some("running" | "reserved" | "stopping")
+                )
+                && (input.resuming_after_decision
+                    || matches!(
+                        input.gate_continuation_state.as_deref(),
+                        Some("pending" | "leased" | "unknown")
+                    ))));
+    if input.matter_status == "cancelled"
+        || (input.execution_outcome == Some(O::Cancelled) && !has_active_gate_or_continuation)
+    {
         return MatterPresentationV1 {
             phase: Phase::Cancelled,
             tone: Tone::Neutral,
@@ -1144,7 +1219,9 @@ pub fn build_matter_presentation_from_records_with_home(
         evidence_facts: evidence_facts.clone(),
         worktree_facts: extracted.worktree_facts.clone(),
         attention_flags: extracted.attention_flags,
-        failure_code: failure_code.map(str::to_owned),
+        failure_code: failure_code
+            .map(str::to_owned)
+            .or(extracted.failure_reason_code),
         failure_summary: extracted.failure_detail,
         started_at_ms: run.and_then(|x| x.started_at),
         ended_at_ms,
@@ -1731,7 +1808,7 @@ fn item(
         evidence_facts,
         worktree_facts: extracted.worktree_facts,
         attention_flags: extracted.attention_flags,
-        failure_code: None,
+        failure_code: extracted.failure_reason_code,
         failure_summary: extracted.failure_detail,
         started_at_ms: run.and_then(|x| x.started_at),
         ended_at_ms,
@@ -2301,5 +2378,115 @@ mod tests {
         });
         assert_eq!(normal_done.phase, MatterPresentationPhase::Done);
         assert_eq!(normal_done.badge_label.zh, "已完成 · 未观测到工具执行");
+    }
+
+    #[test]
+    fn r42_cancelled_prior_run_never_shadows_open_gate_or_post_decision_continuation() {
+        // 1. waiting + O::Cancelled + open_gate -> NeedsUser (never Cancelled) with AnswerGate action.
+        let open_gate = build_matter_presentation(&MatterPresentationInput {
+            matter_id: "m-71".into(),
+            number: 71,
+            matter_status: "waiting".into(),
+            run_state: Some("settled".into()),
+            has_open_gate: true,
+            open_gate_id: Some("gate-71".into()),
+            execution_outcome: Some(ProjectionOutcome::Cancelled),
+            verification_status: ProjectionStatus::Skipped,
+            delivery_validity: ProjectionValidity::Valid,
+            finalization_status: FinalizationState::Completed,
+            timeline_status: TimelineState::Acked,
+            ..Default::default()
+        });
+        assert_eq!(open_gate.phase, MatterPresentationPhase::NeedsUser);
+        assert_eq!(open_gate.tone, MatterPresentationTone::Warn);
+        assert_eq!(open_gate.badge_label.zh, "需要你");
+        assert!(
+            open_gate
+                .actions
+                .iter()
+                .any(|a| a.kind == PresentationActionKind::AnswerGate)
+        );
+
+        // 2. waiting + O::Cancelled + resuming_after_decision -> Running("推进中").
+        let resuming = build_matter_presentation(&MatterPresentationInput {
+            matter_id: "m-71".into(),
+            number: 71,
+            matter_status: "waiting".into(),
+            run_state: Some("settled".into()),
+            has_open_gate: false,
+            resuming_after_decision: true,
+            execution_outcome: Some(ProjectionOutcome::Cancelled),
+            verification_status: ProjectionStatus::Skipped,
+            delivery_validity: ProjectionValidity::Valid,
+            finalization_status: FinalizationState::Completed,
+            timeline_status: TimelineState::Acked,
+            ..Default::default()
+        });
+        assert_eq!(resuming.phase, MatterPresentationPhase::Running);
+        assert_eq!(resuming.tone, MatterPresentationTone::Active);
+        assert_eq!(resuming.badge_label.zh, "推进中");
+
+        // 3. waiting + O::Cancelled + gate_continuation=unknown -> Failed("续跑受阻").
+        let blocked = build_matter_presentation(&MatterPresentationInput {
+            matter_id: "m-71".into(),
+            number: 71,
+            matter_status: "waiting".into(),
+            run_state: Some("settled".into()),
+            has_open_gate: false,
+            gate_continuation_state: Some("unknown".into()),
+            execution_outcome: Some(ProjectionOutcome::Cancelled),
+            verification_status: ProjectionStatus::Skipped,
+            delivery_validity: ProjectionValidity::Valid,
+            finalization_status: FinalizationState::Completed,
+            timeline_status: TimelineState::Acked,
+            ..Default::default()
+        });
+        assert_eq!(blocked.phase, MatterPresentationPhase::Failed);
+        assert_eq!(blocked.tone, MatterPresentationTone::Danger);
+        assert_eq!(blocked.badge_label.zh, "续跑受阻");
+
+        // 4. Truly cancelled Matter or O::Cancelled without gate/continuation stays Cancelled.
+        let matter_cancelled = build_matter_presentation(&MatterPresentationInput {
+            matter_id: "m-cancelled".into(),
+            number: 72,
+            matter_status: "cancelled".into(),
+            has_open_gate: true,
+            execution_outcome: Some(ProjectionOutcome::Cancelled),
+            ..Default::default()
+        });
+        assert_eq!(matter_cancelled.phase, MatterPresentationPhase::Cancelled);
+
+        let run_cancelled_no_gate = build_matter_presentation(&MatterPresentationInput {
+            matter_id: "m-cancelled-2".into(),
+            number: 74,
+            matter_status: "in_progress".into(),
+            run_state: Some("settled".into()),
+            has_open_gate: false,
+            execution_outcome: Some(ProjectionOutcome::Cancelled),
+            ..Default::default()
+        });
+        assert_eq!(
+            run_cancelled_no_gate.phase,
+            MatterPresentationPhase::Cancelled
+        );
+
+        // 5. Fine-grained interruption codes render honest localized copy.
+        let engine_int = build_matter_presentation(&MatterPresentationInput {
+            matter_id: "m-int".into(),
+            number: 75,
+            matter_status: "in_progress".into(),
+            run_state: Some("settled".into()),
+            execution_outcome: Some(ProjectionOutcome::Interrupted),
+            failure_code: Some("engine_interrupted".into()),
+            ..Default::default()
+        });
+        assert_eq!(engine_int.phase, MatterPresentationPhase::Failed);
+        assert_eq!(engine_int.badge_label.zh, "执行中断");
+        assert!(
+            engine_int
+                .detail_line
+                .as_ref()
+                .is_some_and(|d| d.zh.contains("执行引擎中途中断"))
+        );
     }
 }

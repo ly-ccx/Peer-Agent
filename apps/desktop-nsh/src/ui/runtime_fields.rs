@@ -449,3 +449,79 @@ fn r41_streaming_message_delta_does_not_change_roster_bindings_or_projections() 
     assert_eq!(bindings(&s1), bindings(&s2));
     assert_eq!(s1.projections, s2.projections);
 }
+
+#[test]
+fn r42_needs_you_and_running_coexist_across_work_panel_roster_and_tray() {
+    use crate::rpc::{
+        BotListItem, MatterPresentationPhase, MatterPresentationTone, MatterPresentationV1,
+        MatterProjectionItem, ProjectionSnapshot,
+    };
+    use crate::ui::theme::StatusTone;
+    let mut snap = RuntimeSnapshot::default();
+    let ws = "ws-dapi".to_owned();
+    snap.locale = "zh".into();
+    snap.bots.push(BotListItem {
+        workspace_id: ws.clone(),
+        name: Some("大皮".into()),
+        ..Default::default()
+    });
+    let mut proj = ProjectionSnapshot::default();
+    proj.items.push(MatterProjectionItem {
+        matter_id: "m-71".into(),
+        number: Some(71),
+        title: "排查变更对比".into(),
+        presentation: Some(MatterPresentationV1 {
+            phase: MatterPresentationPhase::NeedsUser,
+            tone: MatterPresentationTone::Warn,
+            badge_label: crate::rpc::LocalizedText {
+                zh: "需要你".into(),
+                en: "Needs you".into(),
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    proj.items.push(MatterProjectionItem {
+        matter_id: "m-73".into(),
+        number: Some(73),
+        title: "持续跟进修复".into(),
+        presentation: Some(MatterPresentationV1 {
+            phase: MatterPresentationPhase::Running,
+            tone: MatterPresentationTone::Active,
+            badge_label: crate::rpc::LocalizedText {
+                zh: "执行中".into(),
+                en: "Running".into(),
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    snap.projections.insert(ws.clone(), proj);
+
+    let active = snap.projections.get(&ws).unwrap().active_items();
+    assert_eq!(active.len(), 2);
+    assert!(active.iter().any(|m| m.matter_id == "m-71"));
+    assert!(active.iter().any(|m| m.matter_id == "m-73"));
+
+    let roster = roster_frame(&snap);
+    let bot = &roster.bots[0];
+    assert_eq!(bot.state.needs_you, 1);
+    assert_eq!(bot.state.running, 1);
+    assert_eq!(bot.active_sessions.len(), 2);
+    assert!(
+        bot.active_sessions
+            .iter()
+            .any(|s| s.matter_id.as_deref() == Some("m-71")
+                && s.status_tone() == StatusTone::Warning)
+    );
+    assert!(
+        bot.active_sessions
+            .iter()
+            .any(|s| s.matter_id.as_deref() == Some("m-73")
+                && s.status_tone() == StatusTone::Running)
+    );
+
+    let tray = crate::ui::tray::project_tray_snapshot(&roster);
+    assert_eq!(tray.needs_you_count, 1);
+    assert_eq!(tray.needs_you.len(), 1);
+}

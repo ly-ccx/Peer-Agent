@@ -35,6 +35,7 @@ mod gates;
 pub use foreground::{ForegroundHead, FrozenRuntime};
 pub use gates::{GateLease, HealedWorkerGate, StrandedGateHealReport, StrandedMainBotGate};
 mod compat;
+pub(in crate::matter) use compat::RawCommandError;
 mod effects;
 mod preparation;
 mod progress;

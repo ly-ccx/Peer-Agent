@@ -151,10 +151,50 @@ pub struct WorkerEpisode<'a, 'host> {
     pub observe: &'a mut (dyn FnMut(WorkerObservation) + Send),
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum WorkerCompletion {
     Completed,
     Failed,
     Cancelled,
+    Interrupted(&'static str),
+}
+
+tokio::task_local! {
+    /// Host-recorded reason why a worker run's cancellation token was triggered.
+    pub static WORKER_CANCEL_CAUSE: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>;
+}
+
+/// Record a host cancellation cause for the currently scoped worker task.
+pub fn record_worker_cancel_cause(
+    slot: &std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
+    cause: &'static str,
+) {
+    if let Ok(mut guard) = slot.lock()
+        && guard.is_none()
+    {
+        *guard = Some(cause);
+    }
+}
+
+/// Read the recorded host cancellation cause (if any) from the current task scope.
+pub fn current_worker_cancel_cause() -> Option<&'static str> {
+    WORKER_CANCEL_CAUSE
+        .try_with(|slot| slot.lock().ok().and_then(|g| *g))
+        .ok()
+        .flatten()
+}
+
+fn revoked_authority_result(
+    result: Result<WorkerCompletion, &'static str>,
+) -> Result<WorkerCompletion, &'static str> {
+    match result {
+        Ok(
+            WorkerCompletion::Completed
+            | WorkerCompletion::Cancelled
+            | WorkerCompletion::Interrupted(_),
+        ) => Err("runtime_authority_changed"),
+        other => other,
+    }
 }
 
 async fn drive_episode<T>(
@@ -200,10 +240,7 @@ impl WorkerTransport<'_> {
             _ = guard.revoked(authority) => {
                 cancel.cancel();
                 // Drain the bridge before returning. A cancel signal is no stop receipt.
-                match run.await {
-                    Ok(WorkerCompletion::Completed) => Err("runtime_authority_changed"),
-                    other => other,
-                }
+                revoked_authority_result(run.await)
             }
             result = &mut run => {
                 if matches!(result,Ok(WorkerCompletion::Completed)) {
@@ -284,7 +321,10 @@ impl WorkerTransport<'_> {
                     CodexObservation::Completed { status, .. } => {
                         return Ok(match status.as_str() {
                             "completed" => WorkerCompletion::Completed,
-                            "interrupted" => WorkerCompletion::Cancelled,
+                            "interrupted" if episode.cancel.is_cancelled() => {
+                                WorkerCompletion::Cancelled
+                            }
+                            "interrupted" => WorkerCompletion::Interrupted("engine_interrupted"),
                             _ => WorkerCompletion::Failed,
                         });
                     }
@@ -487,7 +527,11 @@ impl WorkerTransport<'_> {
                 };
                 match event {
                     AcpEvent::Completed { reason } => {
-                        let (reason, completion) = acp_terminal(&reason);
+                        let (reason, completion) = acp_terminal(
+                            &reason,
+                            acp_collector.saw_permission_denied(),
+                            episode.cancel.is_cancelled(),
+                        );
                         (episode.observe)(WorkerObservation::ProtocolTerminal(reason));
                         return Ok(completion);
                     }
@@ -748,11 +792,12 @@ impl CodexFactCollector {
                         && extract_exit_code(&merged).is_none_or(|code| code == 0))
                 {
                     ExternalToolOutcome::Success
-                } else if matches!(
-                    raw_status,
-                    "failed" | "error" | "cancelled" | "canceled" | "interrupted"
-                ) {
+                } else if matches!(raw_status, "failed" | "error") {
                     ExternalToolOutcome::Failed
+                } else if matches!(raw_status, "cancelled" | "canceled" | "interrupted") {
+                    // Distinguish interrupted commands from hard execution failures while
+                    // preserving `exit_code` on the emitted `ExternalToolFact`.
+                    ExternalToolOutcome::Unknown
                 } else {
                     ExternalToolOutcome::Unknown
                 };
@@ -791,6 +836,10 @@ struct AcpFactCollector {
 }
 
 impl AcpFactCollector {
+    fn saw_permission_denied(&self) -> bool {
+        !self.denied_ids.is_empty()
+    }
+
     fn observe(&mut self, event: AcpEvent, observe: &mut dyn FnMut(WorkerObservation)) {
         match event {
             AcpEvent::Text(text) => observe(WorkerObservation::Text(text)),
@@ -1677,10 +1726,21 @@ mod resume_tests {
     }
 }
 
-fn acp_terminal(reason: &str) -> (&'static str, WorkerCompletion) {
+fn acp_terminal(
+    reason: &str,
+    permission_denied: bool,
+    cancel_requested: bool,
+) -> (&'static str, WorkerCompletion) {
     let failure = match reason {
         "end_turn" => return ("end_turn", WorkerCompletion::Completed),
-        "cancelled" => return ("cancelled", WorkerCompletion::Cancelled),
+        "cancelled" if permission_denied => "permission_denied",
+        "cancelled" if cancel_requested => return ("cancelled", WorkerCompletion::Cancelled),
+        "cancelled" => {
+            return (
+                "engine_interrupted",
+                WorkerCompletion::Interrupted("engine_interrupted"),
+            );
+        }
         "max_tokens" => "max_tokens",
         "max_turn_requests" => "max_turn_requests",
         "refusal" => "refusal",
@@ -1700,12 +1760,47 @@ fn only_end_turn_can_publish() {
         "completed",
     ] {
         assert!(!matches!(
-            acp_terminal(reason).1,
+            acp_terminal(reason, false, false).1,
             WorkerCompletion::Completed
         ));
     }
     assert!(matches!(
-        acp_terminal("end_turn").1,
+        acp_terminal("end_turn", false, false).1,
         WorkerCompletion::Completed
     ));
+    assert!(matches!(
+        acp_terminal("cancelled", true, false),
+        ("permission_denied", WorkerCompletion::Failed)
+    ));
+    assert!(matches!(
+        acp_terminal("cancelled", false, true),
+        ("cancelled", WorkerCompletion::Cancelled)
+    ));
+    assert!(matches!(
+        acp_terminal("cancelled", false, false),
+        (
+            "engine_interrupted",
+            WorkerCompletion::Interrupted("engine_interrupted")
+        )
+    ));
+}
+
+#[test]
+fn r42_revoked_authority_never_disguises_as_cancelled_or_interrupted() {
+    assert_eq!(
+        revoked_authority_result(Ok(WorkerCompletion::Completed)),
+        Err("runtime_authority_changed")
+    );
+    assert_eq!(
+        revoked_authority_result(Ok(WorkerCompletion::Cancelled)),
+        Err("runtime_authority_changed")
+    );
+    assert_eq!(
+        revoked_authority_result(Ok(WorkerCompletion::Interrupted("engine_interrupted"))),
+        Err("runtime_authority_changed")
+    );
+    assert_eq!(
+        revoked_authority_result(Err("runtime_disconnected")),
+        Err("runtime_disconnected")
+    );
 }

@@ -2,6 +2,10 @@
 use super::*;
 pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
     let (paper, dark) = match suite {
+        "r42-needs-you-breaker-visible-all-surfaces" => (
+            "r42-needs-you-breaker-visible-all-surfaces-paper-2x.png",
+            "r42-needs-you-breaker-visible-all-surfaces-obsidian-2x.png",
+        ),
         "r41-subagent-cancelled-dedup-and-short-sha" => (
             "r41-subagent-cancelled-dedup-and-short-sha-paper-2x.png",
             "r41-subagent-cancelled-dedup-and-short-sha-obsidian-2x.png",
@@ -487,7 +491,10 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
             select_bot_idx: Some(
                 if matches!(
                     suite,
-                    "pinned-single-selected" | "r26-approval-and-gate" | "r26-main-align"
+                    "pinned-single-selected"
+                        | "r26-approval-and-gate"
+                        | "r26-main-align"
+                        | "r42-needs-you-breaker-visible-all-surfaces"
                 ) {
                     0
                 } else {
@@ -571,6 +578,10 @@ fn scene(suite: &str) -> &str {
 }
 pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
     let suite = scene(suite);
+    if suite == "r42-needs-you-breaker-visible-all-surfaces" {
+        prepare_r42_needs_you(s);
+        return;
+    }
     if suite.starts_with("r41-scrubber-") {
         prepare_r41_scrubber(s);
         return;
@@ -1902,6 +1913,149 @@ fn prepare_r41_scrubber(s: &mut crate::state::RuntimeSnapshot) {
     let thread = s.conversations.entry(ws).or_default();
     thread.messages = decoded.messages.into();
     thread.has_older = false;
+}
+
+fn prepare_r42_needs_you(s: &mut crate::state::RuntimeSnapshot) {
+    use crate::rpc::{
+        BotListSession, DecisionGateCardModel, DecisionGateOption, DecisionGateStatus,
+        LocalizedText, MatterPresentationPhase, MatterPresentationTone, MatterPresentationV1,
+        MatterProjectionItem, NeedsYouBanner, ProjectionSnapshot,
+    };
+    use serde_json::json;
+
+    let ws = s.bots[0].workspace_id.clone();
+    s.locale = "zh".into();
+    s.bots[0].name = Some("大皮".into());
+    s.bots[0].profile.display_name = "大皮".into();
+    s.bots[0].preview = "需要你拍板 · #71 连续 3 轮无实质进展".into();
+    s.bots[0].state.needs_you = 1;
+    s.bots[0].state.running = 1;
+    s.bots[0].active_sessions = vec![
+        BotListSession {
+            matter_id: Some("m-71".into()),
+            title: "排查 #68 查看变更对比无法定位未提交改动".into(),
+            status: "needs_user".into(),
+            needs_you: 1,
+            updated_at: Some("2026-12-23T12:04:00Z".into()),
+            ..Default::default()
+        },
+        BotListSession {
+            matter_id: Some("m-73".into()),
+            title: "核验 r42 取消原因细分与心跳退避".into(),
+            status: "running".into(),
+            needs_you: 0,
+            updated_at: Some("2026-12-23T12:05:00Z".into()),
+            ..Default::default()
+        },
+    ];
+
+    let mut proj = ProjectionSnapshot {
+        archived_total: 64,
+        ..Default::default()
+    };
+    proj.items.push(MatterProjectionItem {
+        matter_id: "m-71".into(),
+        number: Some(71),
+        title: "排查 #68 查看变更对比无法定位未提交改动".into(),
+        action_ids: vec!["gate-71".into()],
+        presentation: Some(MatterPresentationV1 {
+            phase: MatterPresentationPhase::NeedsUser,
+            tone: MatterPresentationTone::Warn,
+            badge_label: LocalizedText {
+                zh: "需要你".into(),
+                en: "Needs you".into(),
+            },
+            detail_line: Some(LocalizedText {
+                zh: "等待你拍板确认".into(),
+                en: "Waiting for your decision".into(),
+            }),
+            duration_ms: Some(42_000),
+        }),
+        updated_at: Some("2026-12-23T12:04:00Z".into()),
+        elapsed_label: Some("42s".into()),
+        ..Default::default()
+    });
+    proj.items.push(MatterProjectionItem {
+        matter_id: "m-73".into(),
+        number: Some(73),
+        title: "核验 r42 取消原因细分与心跳退避".into(),
+        presentation: Some(MatterPresentationV1 {
+            phase: MatterPresentationPhase::Running,
+            tone: MatterPresentationTone::Active,
+            badge_label: LocalizedText {
+                zh: "执行中".into(),
+                en: "Running".into(),
+            },
+            detail_line: None,
+            duration_ms: None,
+        }),
+        updated_at: Some("2026-12-23T12:05:00Z".into()),
+        elapsed_label: Some("18s".into()),
+        ..Default::default()
+    });
+    proj.actions.push(json!({
+        "actionId": "gate-71",
+        "kind": "decision_gate",
+        "version": 1,
+        "subject": { "gateId": "gate-71" }
+    }));
+    s.projections.insert(ws.clone(), proj);
+
+    let gate = DecisionGateCardModel {
+        binding: "b-71".into(),
+        number: 71,
+        created_at: "2026-12-23T12:04:00Z".into(),
+        source_turn: Some("a-71".into()),
+        gate_id: "gate-71".into(),
+        matter_id: "m-71".into(),
+        question_id: "autonomous_chain_continue".into(),
+        prompt: "连续 3 轮自主推进未取得实质进展，已暂停自动派发，是否继续？".into(),
+        context_md: Some(
+            "本任务原因明细：第 1 轮提交了与上一轮完全相同的报告与证据；第 2 轮提交了与上一轮完全相同的报告与证据；第 3 轮提交了与上一轮完全相同的报告与证据。".into(),
+        ),
+        options: vec![
+            DecisionGateOption {
+                id: "continue_autonomous".into(),
+                label: "继续自主推进（清零计数）".into(),
+                recommended: true,
+            },
+            DecisionGateOption {
+                id: "pause_for_review".into(),
+                label: "先停下，由我查看当前进展".into(),
+                recommended: false,
+            },
+        ],
+        allow_free_text: true,
+        status: DecisionGateStatus::Open,
+        ..Default::default()
+    };
+
+    let decoded = crate::rpc::decode_read_conversation(&json!({
+        "messages": [
+            {
+                "id": "u-71",
+                "kind": "user_input",
+                "createdAt": "2026-12-23T12:00:00Z",
+                "content": "继续排查 #68 查看变更对比无法定位未提交改动的问题，并同步跟进 #73 心跳退避。"
+            },
+            {
+                "id": "a-71",
+                "kind": "agent_reply",
+                "createdAt": "2026-12-23T12:04:00Z",
+                "content": "任务 #71「排查 #68 查看变更对比无法定位未提交改动」已结算，但已触发「连续 3 轮无实质进展」防空转熔断。本任务原因明细：第 1 轮提交了与上一轮完全相同的报告与证据，未产生新改动；第 2 轮提交了与上一轮完全相同的报告与证据，未产生新改动；第 3 轮提交了与上一轮完全相同的报告与证据，未产生新改动。宿主已暂停自动派发下一步，并在该任务上挂起「需要你拍板」卡片：选择「继续自主推进（清零计数）」或引用本任务回复即可重置该任务计数并恢复推进。"
+            }
+        ]
+    }));
+    let thread = s.conversations.entry(ws).or_default();
+    thread.messages = decoded.messages.into();
+    thread.has_older = false;
+    thread.needs_you_banner = Some(NeedsYouBanner {
+        matter_id: "m-71".into(),
+        action_id: gate.row_id(),
+        summary: "· #71 连续 3 轮自主推进未取得实质进展，已暂停自动派发，是否继续？".into(),
+        focus_decision: true,
+    });
+    thread.decisions = vec![gate];
 }
 
 fn prepare_r41_subagent(s: &mut crate::state::RuntimeSnapshot, suite: &str) {

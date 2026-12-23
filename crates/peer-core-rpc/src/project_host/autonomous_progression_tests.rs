@@ -783,46 +783,38 @@ async fn e2e_3a_consecutive_no_progress_breaker_halts_and_gate_answer_resets_and
                 );
             }
             if last.contains("[Autonomous Progression Wake]") {
-                if last.contains("Idle Step 1") {
-                    return sse_tool_call(
-                        "call-dispatch-m2",
-                        "matter_dispatch",
-                        &json!({
-                            "operationId": "op-m2",
-                            "title": "Idle Step 2",
-                            "goal": "No-progress step 2",
-                            "doneMeans": "step 2",
-                            "specBody": "IDLE_WORKER_SPEC_2",
-                            "taskKind": "code",
-                            "accessMode": "workspace_write",
-                            "workspaceBinding": "in_place",
-                            "deliveryContract": "conditional_fix"
-                        }),
-                    );
-                }
-                if last.contains("Idle Step 2") {
-                    return sse_tool_call(
-                        "call-dispatch-m3",
-                        "matter_dispatch",
-                        &json!({
-                            "operationId": "op-m3",
-                            "title": "Idle Step 3",
-                            "goal": "No-progress step 3",
-                            "doneMeans": "step 3",
-                            "specBody": "IDLE_WORKER_SPEC_3",
-                            "taskKind": "code",
-                            "accessMode": "workspace_write",
-                            "workspaceBinding": "in_place",
-                            "deliveryContract": "conditional_fix"
-                        }),
-                    );
-                }
                 if last.contains("Step 4 Real Check") {
                     assert!(
                         last.contains("autonomousHop: 1/6, consecutiveNoProgress: 0/3"),
                         "after gate answer, hop counters must reset to 1/6 and 0/3: {last}"
                     );
                     return sse_text("拍板清零后第 4 步已用真实工具验证完成。");
+                }
+                let matter_id =
+                    extract_wake_matter_id(&last).expect("matterId in autonomous wake prompt");
+                if last.contains("autonomousHop: 1/6") {
+                    return sse_tool_call(
+                        "call-handoff-m1-r2",
+                        "matter_handoff_run",
+                        &json!({
+                            "matterId": matter_id,
+                            "operationId": "op-m1-r2",
+                            "brief": "IDLE_WORKER_SPEC_2: retry without tools",
+                            "deliveryContract": "conditional_fix"
+                        }),
+                    );
+                }
+                if last.contains("autonomousHop: 2/6") {
+                    return sse_tool_call(
+                        "call-handoff-m1-r3",
+                        "matter_handoff_run",
+                        &json!({
+                            "matterId": matter_id,
+                            "operationId": "op-m1-r3",
+                            "brief": "IDLE_WORKER_SPEC_3: retry without tools",
+                            "deliveryContract": "conditional_fix"
+                        }),
+                    );
                 }
                 panic!(
                     "Breaker MUST have halted before waking Main Bot for Idle Step 3! prompt={last}"
@@ -832,7 +824,7 @@ async fn e2e_3a_consecutive_no_progress_breaker_halts_and_gate_answer_resets_and
                 if blob.contains("op-m4-after-reset") {
                     return sse_text("收到拍板，已清零计数并派发第 4 步核实。");
                 }
-                if blob.contains("op-m2") || blob.contains("op-m3") {
+                if blob.contains("op-m1-r2") || blob.contains("op-m1-r3") {
                     return sse_text("NO_REPLY");
                 }
                 return sse_text("收到，开始自动推进。");
@@ -1664,6 +1656,10 @@ async fn e2e_5_negative_security_fences_restricted_askbefore_zero_leak_and_idemp
                     prompt_text: "[Autonomous Progression Wake] secret internal text",
                     evidence_digest: &res.evidence_digest,
                     source_progress: true,
+                    progress_reason: "ok",
+                    counts_as_idle: true,
+                    worktree_fingerprint: None,
+                    verification_status: "passed",
                     admission: &admission,
                 },
             )
@@ -1685,6 +1681,10 @@ async fn e2e_5_negative_security_fences_restricted_askbefore_zero_leak_and_idemp
                     prompt_text: "[Autonomous Progression Wake] secret internal text",
                     evidence_digest: &res.evidence_digest,
                     source_progress: true,
+                    progress_reason: "ok",
+                    counts_as_idle: true,
+                    worktree_fingerprint: None,
+                    verification_status: "passed",
                     admission: &admission,
                 },
             )
@@ -1930,4 +1930,189 @@ async fn e2e_5_negative_security_fences_restricted_askbefore_zero_leak_and_idemp
 
         engine.shutdown_and_drain().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r42_cancelled_run_breaker_projects_needs_you_and_stays_active_on_resume() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    seed_injected_model(home.path());
+    let engine = start_engine_for_e2e(home.path(), None);
+    let rt = &engine.project_host;
+    let (entry, profile) = rt.host.bind_workspace(ws.path(), Some("大皮")).unwrap();
+    let workspace = entry.workspace_id;
+    let bot_id = profile.registration_id.clone().unwrap();
+    let logical = rt.host.logical_main(&profile).unwrap();
+    let _lease_guard = rt.host.ensure_lease(&workspace).unwrap();
+
+    let mut k = MatterKernelV10::open_live(home.path()).unwrap();
+    let writer = k.workspace_writer_state(&workspace).unwrap().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let fence = db::Fence {
+        workspace: &workspace,
+        owner: rt.host.host_id(),
+        generation: writer.generation,
+        now,
+    };
+    let run = db::Run {
+        matter: "m-71",
+        run: "r-71",
+        epoch: 0,
+        version: 1,
+    };
+    k.initialize_run(
+        db::Operation {
+            key: "r42-71-init",
+            fence,
+        },
+        &logical,
+        run,
+        "s-71",
+        &json!({"deliveryContract":"research_report","executionMode":"read_only","isolation":"none"}),
+        60_000,
+    )
+    .unwrap();
+    let res_id = k
+        .settle_run(
+            db::Operation {
+                key: "r42-71-settle",
+                fence,
+            },
+            run,
+            db::Evidence {
+                report_digest: "rep-71",
+                commit: None,
+                evidence_refs: vec!["ev:71".into()],
+                outcome: "cancelled",
+                lease_token: 1,
+            },
+        )
+        .unwrap();
+    let snap = k
+        .claim_task_turn(
+            db::Operation {
+                key: "r42-71-claim",
+                fence,
+            },
+            &bot_id,
+            &json!(["r-71", 0, 1]).to_string(),
+            now + 5000,
+        )
+        .unwrap();
+    let mail = snap.target.unwrap();
+    let res = snap.result.unwrap();
+    let gate_id = k
+        .trip_autonomous_chain_breaker(
+            db::Operation {
+                key: "r42-71-breaker",
+                fence,
+            },
+            db::AutonomousBreakerTrip {
+                bot: &bot_id,
+                logical: &logical,
+                run: db::Run { version: 2, ..run },
+                lease: db::Lease {
+                    seq: mail.seq,
+                    owner: rt.host.host_id(),
+                    generation: mail.lease_generation,
+                    version: mail.version,
+                },
+                result_id: &res_id,
+                result_version: res.version,
+                reason: db::AutonomousBreakerReason::ConsecutiveNoProgress,
+                summary: "任务 #71 已暂停并挂起「需要你拍板」卡片。",
+            },
+        )
+        .unwrap();
+
+    let proj = rpc_call(
+        &engine,
+        "project.bot.readProjectionV1",
+        json!({
+            "workspaceId": workspace,
+            "botId": bot_id,
+            "logicalConversationId": logical,
+            "limit": 32,
+            "locale": "zh"
+        }),
+    )
+    .await;
+    let item = proj["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["matterId"] == "m-71")
+        .expect("#71 must appear in active projection items");
+    assert_eq!(item["presentation"]["phase"], "needs_user", "{item}");
+    assert_eq!(item["presentation"]["badgeLabel"]["zh"], "需要你", "{item}");
+    assert_eq!(proj["result"]["archivedTotal"], 0);
+    let gate_action = proj["result"]["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["kind"] == "decision_gate" && a["subject"]["gateId"] == gate_id)
+        .expect("decision_gate action must be present")
+        .clone();
+    let listed = rpc_call(
+        &engine,
+        "project.matter.list",
+        json!({"workspaceId": workspace}),
+    )
+    .await;
+    assert!(
+        listed["result"]["needsYou"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["matterId"] == "m-71"),
+        "project.matter.list needsYou must include #71: {listed}"
+    );
+
+    // Answer gate -> prior run outcome is STILL frozen as `cancelled`, yet presentation must show `推进中` (Running)!
+    let answered = rpc_call(
+        &engine,
+        "project.bot.answerDecisionGate",
+        json!({
+            "workspaceId": workspace,
+            "botId": bot_id,
+            "logicalConversationId": logical,
+            "actionId": gate_action["actionId"],
+            "operationId": "r42-71-answer",
+            "expectedVersion": gate_action["version"],
+            "answers": [{
+                "questionId": "autonomous_chain_continue",
+                "optionId": "continue_autonomous"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(answered["result"]["status"], "committed", "{answered}");
+
+    let proj_after = rpc_call(
+        &engine,
+        "project.bot.readProjectionV1",
+        json!({
+            "workspaceId": workspace,
+            "botId": bot_id,
+            "logicalConversationId": logical,
+            "limit": 32,
+            "locale": "zh"
+        }),
+    )
+    .await;
+    let item_after = proj_after["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["matterId"] == "m-71")
+        .expect("#71 must remain in projection items after answering gate");
+    assert_eq!(
+        item_after["presentation"]["phase"], "running",
+        "post-decision continuation must not bounce back to cancelled: {item_after}"
+    );
+    assert_eq!(
+        item_after["presentation"]["badgeLabel"]["zh"], "推进中",
+        "{item_after}"
+    );
+    engine.shutdown_and_drain().await;
 }

@@ -5096,6 +5096,7 @@ impl SessionSupervisor {
             let mut final_status = match outcome.status {
                 "completed" => "completed",
                 "cancelled" => "cancelled",
+                "interrupted" => "interrupted",
                 _ => "failed",
             };
             updated["updatedAt"] = json!(at);
@@ -5322,6 +5323,21 @@ impl SessionSupervisor {
             } else {
                 updated["status"] = json!(final_status);
                 updated["delegationOrigin"]["phase"] = json!(final_status);
+                if final_status != "failed"
+                    && let Some(reason_code) = outcome.stop["failureReasonCode"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                {
+                    updated["failure"] = json!({
+                        "code": reason_code,
+                        "at": at,
+                        "diagnostic": {
+                            "failureStage": outcome.stop["failureStage"].as_str().unwrap_or("execution"),
+                            "failureReasonCode": reason_code,
+                            "deliveryReasonCode": reason_code,
+                        },
+                    });
+                }
                 if final_status == "failed" {
                     let denial =
                         outcome.stop["workerDiagnostic"]["permissionDenials"][0]["denial"].clone();

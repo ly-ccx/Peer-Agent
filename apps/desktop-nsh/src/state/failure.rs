@@ -116,8 +116,40 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "已暂停自动重试，请确认是否继续检查这个任务。",
             "Automatic retries paused. Review whether to continue.",
         ),
-        "cancelled" | "canceled" => ("已取消", "Cancelled"),
+        "user_cancelled" | "cancelled" | "canceled" => ("已取消", "Cancelled"),
         "interrupted" => ("本轮已中断。", "This turn was interrupted."),
+        "engine_interrupted" => (
+            "执行引擎中途中断。",
+            "The execution engine stopped mid-turn.",
+        ),
+        "host_shutdown" => (
+            "本地服务重启中断。",
+            "Interrupted by a local service restart.",
+        ),
+        "host_lease_takeover" => (
+            "工作区租约切换中断。",
+            "Interrupted by a workspace lease switch.",
+        ),
+        "host_handoff_replaced" => (
+            "旧执行已被新的接力任务替代。",
+            "Replaced by a newer handoff run.",
+        ),
+        "lease_lost" => (
+            "执行租约已失效，已安全停止。",
+            "Execution lease expired; stopped safely.",
+        ),
+        "authority_changed" | "runtime_authority_changed" => (
+            "运行授权已变更，已安全停止。",
+            "Runtime authorization changed; stopped safely.",
+        ),
+        "approval_interleaved" | "runtime_approval_interleaved" => (
+            "审批请求并发超出上限，已安全中断。",
+            "Too many concurrent approval requests; stopped safely.",
+        ),
+        "approval_expired" | "runtime_approval_expired" => (
+            "审批等待超时，已安全中断。",
+            "Approval timed out; stopped safely.",
+        ),
         "missing_delivery" | "missing_delivery_report" => (
             "本轮未收到完整交付报告。",
             "No complete delivery report was submitted.",
@@ -147,7 +179,24 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
         } else {
             "The action may have taken effect. Check the records before repeating it."
         }
-    } else if matches!(key.as_str(), "cancelled" | "canceled" | "interrupted") {
+    } else if matches!(
+        key.as_str(),
+        "user_cancelled"
+            | "cancelled"
+            | "canceled"
+            | "interrupted"
+            | "engine_interrupted"
+            | "host_shutdown"
+            | "host_lease_takeover"
+            | "host_handoff_replaced"
+            | "lease_lost"
+            | "authority_changed"
+            | "runtime_authority_changed"
+            | "approval_interleaved"
+            | "runtime_approval_interleaved"
+            | "approval_expired"
+            | "runtime_approval_expired"
+    ) {
         if zh {
             "本次执行已提前停止。如需继续，请先查看已有记录，再重新派发。"
         } else {
@@ -209,6 +258,35 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
         detail,
         copy,
         unknown,
+    }
+}
+
+#[cfg(test)]
+mod r42_tests {
+    use super::*;
+
+    #[test]
+    fn non_user_interruption_codes_never_render_as_cancelled() {
+        for code in [
+            "engine_interrupted",
+            "host_shutdown",
+            "host_lease_takeover",
+            "host_handoff_replaced",
+            "lease_lost",
+            "authority_changed",
+            "approval_interleaved",
+            "approval_expired",
+        ] {
+            let f = present(code, "", true, true);
+            assert!(
+                !f.title.contains("已取消"),
+                "{code} must not render as 已取消: {}",
+                f.title
+            );
+            assert!(!f.unknown);
+        }
+        let user = present("user_cancelled", "", true, true);
+        assert_eq!(user.title, "已取消");
     }
 }
 

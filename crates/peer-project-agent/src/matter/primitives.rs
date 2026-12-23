@@ -3568,6 +3568,18 @@ pub(crate) fn beat_external_lease(
     Ok(())
 }
 
+pub(crate) fn beat_external_lease_status(
+    home: &Path,
+    scope: &str,
+    _matter_id: &str,
+    run_id: &str,
+    token: i64,
+) -> peer_store::matter::LeaseBeatStatus {
+    MatterService::new(home)
+        .store
+        .heartbeat_run_lease_status(scope, run_id, token, now_ms())
+}
+
 pub(crate) fn release_external_lease(
     home: &Path,
     scope: &str,

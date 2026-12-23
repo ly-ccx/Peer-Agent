@@ -57,8 +57,8 @@ mod thread;
 pub use primitives::LiveDispatch;
 pub(crate) use primitives::{
     ExternalDelivery, ResumeChoice, admit_external_run, auto_submit_external_bound,
-    beat_external_lease, cancel_cleanup_flags, external_resume, normalize_matter_read_offsets,
-    release_external_lease, remember_external_session,
+    beat_external_lease, beat_external_lease_status, cancel_cleanup_flags, external_resume,
+    normalize_matter_read_offsets, release_external_lease, remember_external_session,
 };
 pub(crate) mod tools;
 pub(crate) use projection::summarize_run;

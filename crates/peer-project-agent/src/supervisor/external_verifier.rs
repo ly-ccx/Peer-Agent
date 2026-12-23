@@ -295,6 +295,7 @@ impl SessionSupervisor {
                 return Err(ProjectError::code("verifier_cancelled_and_closed"));
             }
             WorkerCompletion::Cancelled => return Err(ProjectError::code("CANCELLED")),
+            WorkerCompletion::Interrupted(code) => return Err(ProjectError::code(code)),
             _ => return Err(ProjectError::code("verifier_engine_failed")),
         }
         let frozen = frozen.ok_or_else(|| ProjectError::code("verifier_engine_failed"))?;

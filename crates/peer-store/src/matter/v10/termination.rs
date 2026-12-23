@@ -18,6 +18,9 @@ pub enum TerminationKind {
     WorkerCancelled {
         lease_token: i64,
     },
+    WorkerInterrupted {
+        lease_token: i64,
+    },
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -84,7 +87,9 @@ impl HostTermination<'_> {
                     return Err(Error::Conflict)
                 }
             }
-            TerminationKind::WorkerFailed{lease_token} | TerminationKind::WorkerCancelled{lease_token} => {
+            TerminationKind::WorkerFailed{lease_token}
+            | TerminationKind::WorkerCancelled{lease_token}
+            | TerminationKind::WorkerInterrupted{lease_token}=> {
                 if !matches!(state.as_str(),"running"|"waiting"|"stopping") || started.is_none() || !db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM matter_run_leases WHERE run_id=? AND matter_id=? AND follow_up_epoch=?
                        AND state='active' AND fencing_token=? AND heartbeat_at_ms+ttl_ms>?)",
@@ -132,6 +137,9 @@ impl MatterKernelV10 {
             WorkerFailed { lease_token } => ("settle_without_report", "failed", Some(lease_token)),
             WorkerCancelled { lease_token } => {
                 ("settle_without_report", "cancelled", Some(lease_token))
+            }
+            WorkerInterrupted { lease_token } => {
+                ("settle_without_report", "interrupted", Some(lease_token))
             }
         };
         self.write_tx(op,method,Some(r.matter),(r,receipt,proof),|db|{

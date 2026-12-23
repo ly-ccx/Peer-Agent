@@ -6,6 +6,18 @@ use crate::matter::{
     erasure,
 };
 
+pub(in crate::matter) enum RawCommandError {
+    Busy,
+    Store,
+}
+
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 fn local(e: Error) -> E {
     match e {
         Error::Version(found) => E::Schema {
@@ -13,6 +25,13 @@ fn local(e: Error) -> E {
             supported: 10,
         },
         _ => E::Unavailable,
+    }
+}
+
+fn local_raw(e: Error) -> RawCommandError {
+    match e {
+        Error::Sql(ref sql_err) if is_sqlite_busy(sql_err) => RawCommandError::Busy,
+        _ => RawCommandError::Store,
     }
 }
 impl MatterStore {
@@ -27,6 +46,72 @@ impl MatterStore {
             return Ok(None);
         };
         lookup(self.home()?, scope).map(Some).ok_or(E::NotFound)
+    }
+    pub(in crate::matter) fn command_classified<T>(
+        &self,
+        scope: &str,
+        apply: impl FnOnce(&MatterWrite<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, RawCommandError> {
+        let bot = self.bot(scope).map_err(|_| RawCommandError::Store)?;
+        let mut k = MatterKernelV10::open_live(self.home().map_err(|_| RawCommandError::Store)?)
+            .map_err(local_raw)?;
+        let lease = crate::HostLeaseStore::new(self.home().map_err(|_| RawCommandError::Store)?)
+            .inspect(scope)
+            .map_err(|_| RawCommandError::Store)?
+            .filter(|l| l.pid == std::process::id())
+            .ok_or(RawCommandError::Store)?;
+        let state = k
+            .workspace_writer_state(scope)
+            .map_err(local_raw)?
+            .ok_or(RawCommandError::Store)?;
+        let f = Fence {
+            workspace: scope,
+            owner: &lease.host_id,
+            generation: state.generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        k.admit(bot.as_deref())
+            .map_err(|_| RawCommandError::Store)?;
+        let tx =
+            k.db.transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| {
+                    if is_sqlite_busy(&err) {
+                        RawCommandError::Busy
+                    } else {
+                        RawCommandError::Store
+                    }
+                })?;
+        erasure::check_pending(&tx).map_err(|_| RawCommandError::Store)?;
+        f.check(&tx).map_err(local_raw)?;
+        let started = std::time::Instant::now();
+        let before = tx.total_changes();
+        let result = apply(&MatterWrite {
+            fence: Some(f),
+            read: MatterRead {
+                scope,
+                version: 10,
+                db: &tx,
+            },
+            hook: self.hook,
+        })
+        .map_err(|_| RawCommandError::Store)?;
+        if tx.total_changes() != before {
+            Fence {
+                now: chrono::Utc::now().timestamp_millis(),
+                ..f
+            }
+            .advance(&tx)
+            .map_err(local_raw)?;
+        }
+        tx.commit().map_err(|err| {
+            if is_sqlite_busy(&err) {
+                RawCommandError::Busy
+            } else {
+                RawCommandError::Store
+            }
+        })?;
+        crate::matter::observe_write(&k.db, &self.path, started.elapsed());
+        Ok(result)
     }
     pub(in crate::matter) fn command<T, X: From<E>>(
         &self,

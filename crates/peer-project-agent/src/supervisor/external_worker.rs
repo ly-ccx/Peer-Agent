@@ -987,14 +987,68 @@ impl SessionSupervisor {
         }
         let mut result = match result {
             Ok(WorkerCompletion::Completed) => outcome("completed", content, tool_calls, None),
+            Ok(WorkerCompletion::Interrupted(code)) => {
+                let mut res = outcome("interrupted", content, tool_calls, Some(code));
+                res.stop["failureReasonCode"] = json!(code);
+                res
+            }
             Ok(WorkerCompletion::Cancelled) => {
-                outcome("cancelled", content, tool_calls, Some("CANCELLED"))
+                let latest_cancel_reason = self
+                    .read_plan(plan_id)
+                    .ok()
+                    .and_then(|p| {
+                        p["delegationOrigin"]["cancellation"]["reason"]
+                            .as_str()
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        plan["delegationOrigin"]["cancellation"]["reason"]
+                            .as_str()
+                            .map(str::to_owned)
+                    });
+                let raw_cause = peer_runtime::harness::worker::current_worker_cancel_cause()
+                    .or(latest_cancel_reason.as_deref());
+                let cause = if lease_lost() {
+                    "lease_lost"
+                } else {
+                    match raw_cause {
+                        Some("matter handoff" | "host_handoff_replaced") => "host_handoff_replaced",
+                        Some("host_shutdown") => "host_shutdown",
+                        Some("host_lease_takeover") => "host_lease_takeover",
+                        Some("lease_lost") => "lease_lost",
+                        Some("authority_changed" | "runtime_authority_changed") => {
+                            "authority_changed"
+                        }
+                        Some("approval_interleaved" | "runtime_approval_interleaved") => {
+                            "approval_interleaved"
+                        }
+                        Some("approval_expired" | "runtime_approval_expired") => "approval_expired",
+                        Some("engine_interrupted") => "engine_interrupted",
+                        _ => "user_cancelled",
+                    }
+                };
+                let status = if cause == "user_cancelled" {
+                    "cancelled"
+                } else {
+                    "interrupted"
+                };
+                let mut res = outcome(status, content, tool_calls, Some(cause));
+                res.stop["failureReasonCode"] = json!(cause);
+                res
             }
             Ok(WorkerCompletion::Failed) => {
                 outcome("failed", content, tool_calls, Some("runtime_turn_failed"))
             }
             Err(error) => {
+                let reason_code = match error {
+                    "runtime_authority_changed" => "authority_changed",
+                    "runtime_approval_interleaved" => "approval_interleaved",
+                    "runtime_approval_expired" => "approval_expired",
+                    "lease_lost" => "lease_lost",
+                    other => other,
+                };
                 let mut result = outcome("failed", content, tool_calls, Some(error));
+                result.stop["failureReasonCode"] = json!(reason_code);
                 if last_frozen.is_none() {
                     result.stop["failureStage"] = json!("launch");
                 }
@@ -1136,7 +1190,19 @@ impl SessionSupervisor {
         if !delivery_error_stub {
             let (interrupted_note, failure_code) = match result.status {
                 "completed" | "waiting_agent" => (None, None),
-                "cancelled" => (Some("工具调用已中断（生成停止）"), Some("CANCELLED")),
+                "cancelled" => (
+                    Some("工具调用已中断（生成停止）"),
+                    result.stop["failureReasonCode"]
+                        .as_str()
+                        .or(Some("user_cancelled")),
+                ),
+                "interrupted" => (
+                    Some("工具调用已中断"),
+                    result.stop["failureReasonCode"]
+                        .as_str()
+                        .or_else(|| result.stop["error"].as_str())
+                        .or(Some("engine_interrupted")),
+                ),
                 _ => (
                     Some("工具调用已中断（连接出错）"),
                     result.stop["failureReasonCode"]
@@ -1599,14 +1665,13 @@ impl WorkerRunLease {
             run.to_owned(),
         );
         let heartbeat = spawn_lease_heartbeat(heartbeat_lost, cancel, move || {
-            crate::matter::beat_external_lease(
+            crate::matter::beat_external_lease_status(
                 &beat_home,
                 &beat_scope,
                 &beat_matter,
                 &beat_run,
                 token,
             )
-            .is_ok()
         });
         Self {
             home: home.to_owned(),
@@ -1638,26 +1703,62 @@ impl Drop for WorkerRunLease {
     }
 }
 
+const LEASE_HEARTBEAT_PERIOD: Duration = Duration::from_secs(15);
+const LEASE_TTL_WINDOW: Duration = Duration::from_secs(60);
+const LEASE_SAFETY_MARGIN: Duration = Duration::from_secs(5);
+const LEASE_BUSY_BACKOFFS: [Duration; 3] = [
+    Duration::from_secs(3),
+    Duration::from_secs(6),
+    Duration::from_secs(10),
+];
+
 fn spawn_lease_heartbeat(
     lost: CancellationToken,
     cancel: CancellationToken,
-    mut beat: impl FnMut() -> bool + Send + 'static,
+    mut beat: impl FnMut() -> peer_store::matter::LeaseBeatStatus + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
-    let period = Duration::from_secs(30);
-    let first_beat = tokio::time::Instant::now() + period;
+    use peer_store::matter::LeaseBeatStatus;
+    let mut last_ok = tokio::time::Instant::now();
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval_at(first_beat, period);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut wait = LEASE_HEARTBEAT_PERIOD;
+        let mut busy_attempt = 0usize;
+        let mut next_tick = last_ok + wait;
         loop {
             tokio::select! {
                 biased;
-                _=cancel.cancelled()=>break,
-                _=ticker.tick()=>{}
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep_until(next_tick) => {}
             }
-            if !beat() {
-                lost.cancel();
-                cancel.cancel();
+            if cancel.is_cancelled() {
                 break;
+            }
+            match beat() {
+                LeaseBeatStatus::Ok => {
+                    last_ok = tokio::time::Instant::now();
+                    busy_attempt = 0;
+                    wait = LEASE_HEARTBEAT_PERIOD;
+                    next_tick = last_ok + wait;
+                }
+                LeaseBeatStatus::TransientBusy => {
+                    let deadline = last_ok + LEASE_TTL_WINDOW.saturating_sub(LEASE_SAFETY_MARGIN);
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        lost.cancel();
+                        cancel.cancel();
+                        break;
+                    }
+                    let backoff =
+                        LEASE_BUSY_BACKOFFS[busy_attempt.min(LEASE_BUSY_BACKOFFS.len() - 1)];
+                    busy_attempt = busy_attempt.saturating_add(1);
+                    let remaining = deadline.saturating_duration_since(now);
+                    wait = backoff.min(remaining);
+                    next_tick = now + wait;
+                }
+                LeaseBeatStatus::FenceLost => {
+                    lost.cancel();
+                    cancel.cancel();
+                    break;
+                }
             }
         }
     })
@@ -1740,14 +1841,20 @@ mod tests {
         let (beats, mut observed) = tokio::sync::mpsc::unbounded_channel();
         let task = spawn_lease_heartbeat(lost.clone(), local_cancel.clone(), move || {
             let at = start + started.elapsed().as_millis() as i64;
-            let beat = peer_store::matter::MatterStore::new(&data_home)
-                .heartbeat_run_lease(&worker_scope, &worker_run, token, at)
-                .is_ok();
-            let _ = beats.send((at, beat));
-            beat
+            let status = peer_store::matter::MatterStore::new(&data_home)
+                .heartbeat_run_lease_status(&worker_scope, &worker_run, token, at);
+            let _ = beats.send((at, status == peer_store::matter::LeaseBeatStatus::Ok));
+            status
         });
-        for sec in [start + 30_000, start + 60_000, start + 90_000] {
-            tokio::time::advance(Duration::from_secs(30)).await;
+        for sec in [
+            start + 15_000,
+            start + 30_000,
+            start + 45_000,
+            start + 60_000,
+            start + 75_000,
+            start + 90_000,
+        ] {
+            tokio::time::advance(Duration::from_secs(15)).await;
             assert_eq!(observed.recv().await, Some((sec, true)));
             assert_eq!(store.reclaim_expired_run_leases(sec).unwrap(), 0);
             assert!(!local_cancel.is_cancelled());
@@ -1761,8 +1868,8 @@ mod tests {
                 .acquire_worker_run_lease(&scope, matter, run, 0, start + 90_002)
                 .is_err()
         );
-        tokio::time::advance(Duration::from_secs(30)).await;
-        assert_eq!(observed.recv().await, Some((start + 120_000, false)));
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert_eq!(observed.recv().await, Some((start + 105_000, false)));
         task.await.unwrap();
         assert!(lost.is_cancelled());
         assert!(local_cancel.is_cancelled());
@@ -1784,5 +1891,49 @@ mod tests {
         let readonly_caps = filter_worker_bridge_capabilities(&projected, &write_allowlist, true);
         assert!(readonly_caps.iter().all(|cap| cap == "local.file.read"));
         assert!(readonly_caps.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r42_heartbeat_retries_transient_busy_without_cancelling_and_fails_closed_on_fence_loss()
+     {
+        use peer_store::matter::LeaseBeatStatus;
+        let lost = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let task = spawn_lease_heartbeat(lost.clone(), cancel.clone(), move || {
+            match calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 | 1 => LeaseBeatStatus::TransientBusy,
+                2 => LeaseBeatStatus::Ok,
+                _ => LeaseBeatStatus::FenceLost,
+            }
+        });
+
+        // 1st beat at 15s -> TransientBusy (retries after 3s, NOT cancelled)
+        tokio::time::advance(Duration::from_secs(15)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!lost.is_cancelled());
+        assert!(!cancel.is_cancelled());
+
+        // 2nd beat at +3s -> TransientBusy (retries after 6s, NOT cancelled)
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(!lost.is_cancelled());
+        assert!(!cancel.is_cancelled());
+
+        // 3rd beat at +6s -> Ok (resets period back to 15s)
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(!lost.is_cancelled());
+
+        // 4th beat at +15s -> FenceLost (immediately fails closed!)
+        tokio::time::advance(Duration::from_secs(15)).await;
+        task.await.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(lost.is_cancelled());
+        assert!(cancel.is_cancelled());
     }
 }

@@ -387,6 +387,8 @@ fn codex_approval_binds_every_wire_identity() {
     pending.ticket = uuid::Uuid::new_v4();
     assert_ne!(key, pending.identity("thread", "turn").unwrap());
 }
+const MAX_QUEUED_APPROVALS: usize = 8;
+
 pub struct CodexAppServerHarness {
     interruption: Option<(
         peer_protocol::projection::CauseCode,
@@ -406,6 +408,7 @@ pub struct CodexAppServerHarness {
     seen: BTreeSet<String>,
     items: BTreeMap<String, Value>,
     frames: VecDeque<Value>,
+    queued_approvals: VecDeque<Value>,
     poisoned: bool,
     progress: crate::progress::StallDetector,
     approved_items: BTreeMap<String, Value>,
@@ -597,6 +600,7 @@ impl CodexAppServerHarness {
             || self.attempt.is_some()
             || self.pending.is_some()
             || !self.frames.is_empty()
+            || !self.queued_approvals.is_empty()
         {
             return false;
         }
@@ -627,6 +631,7 @@ impl CodexAppServerHarness {
             seen: Default::default(),
             items: Default::default(),
             frames: Default::default(),
+            queued_approvals: Default::default(),
             poisoned: false,
             interruption: None,
             last_observation: Instant::now(),
@@ -985,21 +990,36 @@ impl CodexAppServerHarness {
         self.pending.as_ref().map(|pending| pending.deadline)
     }
 
+    fn enqueue_approval_wait_frame(&mut self, frame: Value) -> Option<&'static str> {
+        if frame["method"] == "turn/completed" {
+            self.frames.push_back(frame);
+            return Some("runtime_approval_ended");
+        }
+        if frame.get("id").is_some() {
+            if self.queued_approvals.len() < MAX_QUEUED_APPROVALS {
+                self.queued_approvals.push_back(frame);
+                return None;
+            }
+            self.frames.push_back(frame);
+            return Some("runtime_approval_interleaved");
+        }
+        if self.frames.len() >= 32 {
+            self.frames.push_back(frame);
+            return Some("runtime_approval_interleaved");
+        }
+        self.frames.push_back(frame);
+        None
+    }
+
     pub(super) async fn wait_during_direct_approval(&mut self) -> &'static str {
         loop {
             let frame = match self.frame().await {
                 Ok(frame) => frame,
                 Err(error) => return error,
             };
-            if frame["method"] == "turn/completed" {
-                self.frames.push_back(frame);
-                return "runtime_approval_ended";
+            if let Some(code) = self.enqueue_approval_wait_frame(frame) {
+                return code;
             }
-            if frame.get("id").is_some() || self.frames.len() >= 32 {
-                self.frames.push_back(frame);
-                return "runtime_approval_interleaved";
-            }
-            self.frames.push_back(frame);
         }
     }
 
@@ -1125,7 +1145,11 @@ impl CodexAppServerHarness {
 
     async fn next(&mut self) -> Result<CodexObservation, &'static str> {
         for _ in 0..256 {
-            let frame = match self.frames.pop_front() {
+            let frame = match self
+                .queued_approvals
+                .pop_front()
+                .or_else(|| self.frames.pop_front())
+            {
                 Some(f) => f,
                 None => self.frame().await?,
             };
@@ -1249,6 +1273,7 @@ impl CodexAppServerHarness {
                 self.items.clear();
                 self.approved_items.clear();
                 self.seen.clear();
+                self.queued_approvals.clear();
                 return Ok(CodexObservation::Completed {
                     usage: final_usage,
                     attempt: self
@@ -1500,6 +1525,7 @@ impl CodexAppServerHarness {
                 .await;
             }
             self.pending.take();
+            self.queued_approvals.clear();
             self.turn_images_dir = None;
             self.poisoned = true;
             self.cli
@@ -1542,6 +1568,7 @@ impl CodexAppServerHarness {
             let gap = self.last_observation.elapsed().as_millis() as u64;
             self.interruption = Some((cause, phase, gap, false));
             self.pending.take();
+            self.queued_approvals.clear();
             self.turn_images_dir = None;
             self.poisoned = true;
             self.cli
@@ -1582,5 +1609,59 @@ fn conflicting_or_absent_terminal_fails_closed() {
     assert_eq!(
         terminal_status(&json!({"turn":{"status":"completed"}})).unwrap(),
         "completed"
+    );
+}
+
+#[test]
+fn r42_concurrent_approval_requests_queue_bounded_instead_of_aborting_turn() {
+    fn queue_step(
+        queued: &mut VecDeque<Value>,
+        frames: &mut VecDeque<Value>,
+        frame: Value,
+    ) -> Option<&'static str> {
+        if frame["method"] == "turn/completed" {
+            frames.push_back(frame);
+            return Some("runtime_approval_ended");
+        }
+        if frame.get("id").is_some() {
+            if queued.len() < MAX_QUEUED_APPROVALS {
+                queued.push_back(frame);
+                return None;
+            }
+            frames.push_back(frame);
+            return Some("runtime_approval_interleaved");
+        }
+        if frames.len() >= 32 {
+            frames.push_back(frame);
+            return Some("runtime_approval_interleaved");
+        }
+        frames.push_back(frame);
+        None
+    }
+
+    let mut queued = VecDeque::new();
+    let mut frames = VecDeque::new();
+    // Requests 1..=8 are queued sequentially without aborting the turn.
+    for id in 1..=MAX_QUEUED_APPROVALS {
+        assert_eq!(
+            queue_step(
+                &mut queued,
+                &mut frames,
+                json!({"jsonrpc":"2.0","id":id,"method":"item/commandExecution/requestApproval"}),
+            ),
+            None
+        );
+    }
+    assert_eq!(queued.len(), MAX_QUEUED_APPROVALS);
+    assert_eq!(queued.front().unwrap()["id"], 1);
+    assert_eq!(queued.back().unwrap()["id"], MAX_QUEUED_APPROVALS);
+    // 9th concurrent request overflows the bounded queue.
+    assert_eq!(
+        queue_step(
+            &mut queued,
+            &mut frames,
+            json!({"jsonrpc":"2.0","id":MAX_QUEUED_APPROVALS + 1,"method":"item/commandExecution/requestApproval"}),
+        ),
+        Some("runtime_approval_interleaved")
     );
 }
