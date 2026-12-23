@@ -122,15 +122,25 @@ pub fn virtualized_message_list(
                         .unwrap_or_default()
                 })
             });
+            let parts =
+                computed(move || super::markdown::split_markdown_segments(&raw.get(), true));
+            let prefix = computed(move || {
+                parts.with(|list| {
+                    if matches!(
+                        list.last(),
+                        Some(super::markdown::MessageSegment::Markdown(_))
+                    ) {
+                        list[..list.len() - 1].to_vec()
+                    } else {
+                        list.clone()
+                    }
+                })
+            });
             let source = computed(move || {
-                let mut parts = super::markdown::split_markdown_segments(&raw.get(), true);
-                if parts.len() == 1
-                    && let Some(super::markdown::MessageSegment::Markdown(text)) = parts.pop()
-                {
-                    Some(text)
-                } else {
-                    None
-                }
+                parts.with(|list| match list.last() {
+                    Some(super::markdown::MessageSegment::Markdown(text)) => Some(text.clone()),
+                    _ => None,
+                })
             });
             // Only the footer consumes the mutable receipt and server id.
             let author = bname.clone();
@@ -277,6 +287,7 @@ pub fn virtualized_message_list(
                                     live_width.map(|wide| super::reply_bubble::LiveMarkdown {
                                         wide,
                                         raw,
+                                        prefix,
                                         source,
                                     }),
                                     airspace,
@@ -312,6 +323,7 @@ pub fn virtualized_message_list(
         },
     )
     .test_id("conversation-list")
+    .scrollbar(false)
     .key_at(move |idx| {
         messages.with(|rows| {
             rows.get(idx)
@@ -437,6 +449,14 @@ pub fn virtualized_message_list(
         },
     );
 
+    let calm_scrollbar = crate::ui::frost_scrollbar::vertical(
+        theme,
+        list_ref,
+        || crate::ui::theme::CARD_HEADER_HEIGHT + 4.0,
+        move || dock.map_or(12.0, |h| h.0.get() + BOTTOM_MARGIN + 6.0),
+        "conversation-scrollbar",
+    );
+
     view()
         .relative()
         .flex_1()
@@ -444,5 +464,6 @@ pub fn virtualized_message_list(
         .w_full()
         .flex_col()
         .child(virtual_feed)
+        .child(calm_scrollbar)
         .child(back_to_bottom)
 }

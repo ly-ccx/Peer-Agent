@@ -67,12 +67,20 @@ pub enum MatterStoreError {
     RevisionConflict { revision: u64, brief_revision: u64 },
     SessionOwned,
     Invalid,
+    Busy,
     Unavailable,
 }
 
 impl From<rusqlite::Error> for MatterStoreError {
-    fn from(_: rusqlite::Error) -> Self {
-        Self::Unavailable
+    fn from(err: rusqlite::Error) -> Self {
+        if matches!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ) {
+            Self::Busy
+        } else {
+            Self::Unavailable
+        }
     }
 }
 

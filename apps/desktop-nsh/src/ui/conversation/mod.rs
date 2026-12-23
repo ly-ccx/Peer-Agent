@@ -142,27 +142,45 @@ pub fn bot_conversation_view(
     let busy = signal(generating);
     let next_before = signal(thread.next_before.clone());
     let notice = signal(thread.delivery.clone());
+    let banner_sig = signal(thread.needs_you_banner.clone());
     if let Some(fields) = live {
-        let id = bot.workspace_id.clone();
+        let conv_sig = fields.conversation(&bot.workspace_id);
         effect(move || {
-            fields.live.with(|s| {
-                if let Some(t) = s.conversations.get(&id) {
+            conv_sig.with(|opt| {
+                if let Some(t) = opt {
                     batch(|| {
                         let display = t.display_rows();
                         if messages_sig.with_untracked(|rows| rows != &display) {
                             messages_sig.set(display);
                         }
-                        has_older_sig.set(t.has_older);
-                        next_before.set(t.next_before.clone());
-                        placeholder_sig.set(
-                            t.live_turn
-                                .as_ref()
-                                .and_then(|lt| lt.visible_placeholder_chars()),
-                        );
+                        if has_older_sig.get_untracked() != t.has_older {
+                            has_older_sig.set(t.has_older);
+                        }
+                        if next_before.with_untracked(|old| old != &t.next_before) {
+                            next_before.set(t.next_before.clone());
+                        }
+                        let next_ph = t
+                            .live_turn
+                            .as_ref()
+                            .and_then(|lt| lt.visible_placeholder_chars());
+                        if placeholder_sig.get_untracked() != next_ph {
+                            placeholder_sig.set(next_ph);
+                        }
                         let turn = t.live_turn.as_ref().filter(|lt| !lt.finished);
-                        active.set(turn.map(|t| t.turn_id.clone()));
-                        busy.set(turn.is_some() || t.messages.iter().any(|m| m.streaming));
-                        notice.set(t.delivery.clone());
+                        let next_active = turn.map(|t| t.turn_id.clone());
+                        if active.with_untracked(|old| old != &next_active) {
+                            active.set(next_active);
+                        }
+                        let next_busy = turn.is_some() || t.messages.iter().any(|m| m.streaming);
+                        if busy.get_untracked() != next_busy {
+                            busy.set(next_busy);
+                        }
+                        if notice.with_untracked(|old| old != &t.delivery) {
+                            notice.set(t.delivery.clone());
+                        }
+                        if banner_sig.with_untracked(|old| old != &t.needs_you_banner) {
+                            banner_sig.set(t.needs_you_banner.clone());
+                        }
                     });
                 }
             })
@@ -427,14 +445,21 @@ pub fn bot_conversation_view(
                             .child(row)
                     })
                 }))
-                .when_some(thread.needs_you_banner.as_ref(), |col, banner| {
-                    col.child(needs_you_bottom_bar(
-                        theme,
-                        strings,
-                        banner,
-                        Rc::clone(&locate_quote),
-                    ))
-                })
+                .child(dynamic({
+                    let locate_quote = Rc::clone(&locate_quote);
+                    move || {
+                        banner_sig.with(|opt| {
+                            opt.as_ref().map(|banner| {
+                                needs_you_bottom_bar(
+                                    theme,
+                                    strings,
+                                    banner,
+                                    Rc::clone(&locate_quote),
+                                )
+                            })
+                        })
+                    }
+                }))
                 .child(approvals::pending(
                     theme,
                     strings,

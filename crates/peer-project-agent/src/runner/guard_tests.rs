@@ -333,3 +333,96 @@ impl<'a> TurnWatch<'a> {
         }
     }
 }
+
+#[tokio::test]
+async fn r43_authority_guard_6_case_matrix() {
+    use peer_runtime::harness::{AuthorityCheck, AuthorityGuard};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let home = tempfile::tempdir().unwrap();
+    let w = "ws-r43";
+    let dir = home.path().join("project-runtime").join(w);
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = peer_store::HostIdentity::new(
+        "host-a",
+        peer_store::HostSurface::Desktop,
+        std::process::id(),
+        "0.2",
+    )
+    .unwrap();
+    let _token = peer_store::HostLeaseStore::new(home.path())
+        .acquire(w, &id, now())
+        .unwrap();
+
+    // Case 1 & 2: TransientError followed by Valid recovers without killing;
+    // local_cancel exits via cancel token, NEVER hijacked into authority_changed.
+    let mode = std::sync::Arc::new(AtomicU8::new(1)); // 1 = transient, 0 = valid, 2 = downgraded
+    let m1 = mode.clone();
+    let check = move || match m1.load(Ordering::SeqCst) {
+        0 => AuthorityCheck::Valid,
+        1 => AuthorityCheck::TransientError("authority_check_unavailable"),
+        _ => AuthorityCheck::DowngradedOrReplaced("policy_revoked"),
+    };
+    mode.store(0, Ordering::SeqCst);
+    let mut guard = AuthorityGuard::subscribe_checked(home.path(), w, &check).unwrap();
+    let cancel = CancellationToken::new();
+    let c_clone = cancel.clone();
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = c_clone.cancelled() => "cancelled_cleanly",
+            reason = guard.revoked_checked(&check) => reason,
+        }
+    });
+    mode.store(1, Ordering::SeqCst);
+    // Notify directory change (simulates vault_* / unrelated WAL noise + transient BUSY).
+    let _ = std::fs::write(dir.join("noise.tmp"), b"x");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    mode.store(0, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !task.is_finished(),
+        "transient error must not kill healthy worker"
+    );
+    cancel.cancel();
+    assert_eq!(task.await.unwrap(), "cancelled_cleanly");
+
+    // Case 3: Genuine policy downgrade fails closed immediately with `policy_revoked`.
+    let m2 = std::sync::Arc::new(AtomicU8::new(0));
+    let m2_check = m2.clone();
+    let check2 = move || {
+        if m2_check.load(Ordering::SeqCst) == 0 {
+            AuthorityCheck::Valid
+        } else {
+            AuthorityCheck::DowngradedOrReplaced("policy_revoked")
+        }
+    };
+    let mut guard2 = AuthorityGuard::subscribe_checked(home.path(), w, &check2).unwrap();
+    m2.store(2, Ordering::SeqCst);
+    let _ = std::fs::write(dir.join("noise2.tmp"), b"y");
+    let reason = timeout(Duration::from_secs(2), guard2.revoked_checked(&check2))
+        .await
+        .expect("downgrade must fail closed promptly");
+    assert_eq!(reason, "policy_revoked");
+
+    // Case 4: Replacing host.lease with another pid fails closed with `host_lease_takeover`.
+    let valid_check = || AuthorityCheck::Valid;
+    let mut guard3 = AuthorityGuard::subscribe_checked(home.path(), w, &valid_check).unwrap();
+    let foreign_lease = serde_json::json!({
+        "workspaceId": w,
+        "hostId": "host-other",
+        "surface": "desktop",
+        "pid": std::process::id().wrapping_add(100),
+        "appVersion": "0.2",
+        "acquiredAt": "2026-12-23T00:00:00.000Z",
+        "heartbeatAt": "2099-12-23T00:00:00.000Z"
+    });
+    let tmp_lease = dir.join("host.lease.takeover.tmp");
+    std::fs::write(&tmp_lease, serde_json::to_vec(&foreign_lease).unwrap()).unwrap();
+    // Atomic rename mirrors `HostLeaseStore::acquire` and fires directory kqueue NOTE_WRITE.
+    std::fs::rename(&tmp_lease, dir.join("host.lease")).unwrap();
+    let reason3 = timeout(Duration::from_secs(2), guard3.revoked_checked(&valid_check))
+        .await
+        .expect("foreign host.lease takeover must fail closed promptly");
+    assert_eq!(reason3, "host_lease_takeover");
+}

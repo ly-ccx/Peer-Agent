@@ -962,7 +962,10 @@ fn subtask_tree(
         let on_subtask = cb.on_select_subtask.clone();
         let on_down = cb.on_pointer_down_item.clone();
         let tone = sess.status_tone();
-        let elapsed = sess.elapsed_label.clone().unwrap_or_default();
+        let elapsed_fallback = sess.elapsed_label.clone().unwrap_or_default();
+        let elapsed_sig = matter_id.as_deref().and_then(|mid| {
+            use_context::<super::runtime_fields::RuntimeFields>().map(|f| f.matter_elapsed(mid))
+        });
 
         rows = rows.child(
             view()
@@ -989,14 +992,16 @@ fn subtask_tree(
                             p.graphite_soft
                         }),
                 )
-                .when(!elapsed.is_empty(), |v| {
-                    v.child(
-                        text(elapsed)
-                            .text_size(px(10.5))
-                            .whitespace_nowrap()
-                            .text_color(p.graphite_mute),
-                    )
-                }),
+                .child(
+                    text(move || {
+                        elapsed_sig
+                            .map(|s| s.get())
+                            .unwrap_or_else(|| elapsed_fallback.clone())
+                    })
+                    .text_size(px(10.5))
+                    .whitespace_nowrap()
+                    .text_color(p.graphite_mute),
+                ),
         );
     }
 

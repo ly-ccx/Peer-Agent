@@ -31,13 +31,104 @@ struct Summary {
     partial: bool,
     live: bool,
 }
-fn summary(c: &ConversationThreadState, older: Option<&[ReplyDetails]>) -> Option<Summary> {
-    let mut s = Summary {
-        partial: c.has_older && older.is_none(),
-        ..Default::default()
+#[derive(Clone, Default)]
+struct HistoryAccum {
+    key: (String, Option<String>, usize, usize, String),
+    last: ReplyDetails,
+    window: Option<(u64, u64)>,
+    total_input: Option<u64>,
+    total_output: Option<u64>,
+    total_read: Option<u64>,
+    cache_input: u64,
+    costs: std::collections::BTreeMap<String, rust_decimal::Decimal>,
+    priced: usize,
+    turns: usize,
+    any: bool,
+}
+
+fn fold_reply(acc: &mut HistoryAccum, d: &ReplyDetails) {
+    acc.turns += 1;
+    acc.last = d.clone();
+    if let Some(pair) = d.context_used.zip(d.context_size.filter(|n| *n > 0)) {
+        acc.window = Some(pair);
+    }
+    if d.cost_unavailable_reason.is_none()
+        && d.context_used.is_none()
+        && d.input.is_none()
+        && d.output.is_none()
+        && d.read.is_none()
+        && d.write.is_none()
+        && d.cost.is_none()
+        && d.context_input.is_none()
+        && d.context_output.is_none()
+        && d.context_read.is_none()
+    {
+        return;
+    }
+    acc.any = true;
+    if let Some(read) = d.read
+        && let Some(denom) = total_input(d).filter(|n| *n > 0)
+    {
+        acc.cache_input = acc.cache_input.saturating_add(denom);
+        acc.total_read = Some(acc.total_read.unwrap_or_default().saturating_add(read));
+    }
+    if let Some(input) = total_input(d) {
+        acc.total_input = Some(acc.total_input.unwrap_or_default().saturating_add(input));
+    }
+    if let Some(output) = d.output {
+        acc.total_output = Some(acc.total_output.unwrap_or_default().saturating_add(output));
+    }
+    if let Some((unit, amount)) = d.cost.as_deref().and_then(|v| v.split_once(' '))
+        && let Ok(v) = rust_decimal::Decimal::from_str_exact(amount)
+        && !v.is_sign_negative()
+    {
+        let key = format!("{} {}", unit, d.cost_source.as_deref().unwrap_or(""));
+        let sum = acc.costs.entry(key).or_default();
+        if let Some(total) = sum.checked_add(v) {
+            *sum = total;
+            acc.priced += 1;
+        }
+    }
+}
+
+fn summary_cached(
+    c: &ConversationThreadState,
+    older: Option<&[ReplyDetails]>,
+    cache: &mut Option<HistoryAccum>,
+) -> Option<Summary> {
+    let mut completed_count = 0usize;
+    let mut last_completed_id = String::new();
+    for m in c.messages.iter() {
+        if m.role == ConversationRole::Assistant && !m.streaming {
+            completed_count += 1;
+            last_completed_id.clone_from(&m.id);
+        }
+    }
+    let key = (
+        c.logical_conversation_id.clone(),
+        c.next_before.clone(),
+        older.map_or(0, <[ReplyDetails]>::len),
+        completed_count,
+        last_completed_id,
+    );
+    let mut acc = if let Some(hit) = cache.as_ref().filter(|a| a.key == key) {
+        hit.clone()
+    } else {
+        let mut fresh = HistoryAccum {
+            key,
+            ..Default::default()
+        };
+        for d in older.unwrap_or_default().iter().chain(
+            c.messages
+                .iter()
+                .filter(|m| m.role == ConversationRole::Assistant && !m.streaming)
+                .map(|m| &m.details),
+        ) {
+            fold_reply(&mut fresh, d);
+        }
+        *cache = Some(fresh.clone());
+        fresh
     };
-    let mut costs = std::collections::BTreeMap::<String, rust_decimal::Decimal>::new();
-    let mut any = false;
     let blank = ReplyDetails::default();
     let live = c
         .live_turn
@@ -51,77 +142,42 @@ fn summary(c: &ConversationThreadState, older: Option<&[ReplyDetails]>) -> Optio
                 })
         })
         .map(|t| t.telemetry.as_ref().unwrap_or(&blank));
-    for d in older
-        .unwrap_or_default()
-        .iter()
-        .chain(
-            c.messages
-                .iter()
-                .filter(|m| m.role == ConversationRole::Assistant && !m.streaming)
-                .map(|m| &m.details),
-        )
-        .chain(live)
-    {
-        s.turns += 1;
-        s.last = d.clone();
-        // A new turn can report cost or throughput before it reports a window.
-        // Retain only a complete pair from this conversation. Never mix turns.
-        if let Some(pair) = d.context_used.zip(d.context_size.filter(|n| *n > 0)) {
-            s.window = Some(pair);
-        }
-        if d.cost_unavailable_reason.is_none()
-            && d.context_used.is_none()
-            && d.input.is_none()
-            && d.output.is_none()
-            && d.read.is_none()
-            && d.write.is_none()
-            && d.cost.is_none()
-            && d.context_input.is_none()
-            && d.context_output.is_none()
-            && d.context_read.is_none()
-        {
-            continue;
-        }
-        any = true;
-        if let Some(read) = d.read
-            && let Some(denom) = total_input(d).filter(|n| *n > 0)
-        {
-            s.cache_input = s.cache_input.saturating_add(denom);
-            s.total_read = Some(s.total_read.unwrap_or_default().saturating_add(read));
-        }
-        if let Some(input) = total_input(d) {
-            s.total_input = Some(s.total_input.unwrap_or_default().saturating_add(input));
-        }
-        if let Some(output) = d.output {
-            s.total_output = Some(s.total_output.unwrap_or_default().saturating_add(output));
-        }
-        if let Some((unit, amount)) = d.cost.as_deref().and_then(|v| v.split_once(' '))
-            && let Ok(v) = rust_decimal::Decimal::from_str_exact(amount)
-            && !v.is_sign_negative()
-        {
-            let key = format!("{} {}", unit, d.cost_source.as_deref().unwrap_or(""));
-            let sum = costs.entry(key).or_default();
-            if let Some(total) = sum.checked_add(v) {
-                *sum = total;
-                s.priced += 1;
-            }
-        }
+    if let Some(d) = live {
+        fold_reply(&mut acc, d);
     }
-    s.live = live.is_some();
-    s.costs = costs
-        .into_iter()
-        .map(|(k, v)| {
-            (
-                k,
-                if v.scale() > 5 {
-                    v.to_string()
-                } else {
-                    format!("{v:.5}")
-                },
-            )
-        })
-        .collect();
-    (any || s.live).then_some(s)
+    let is_live = live.is_some();
+    (acc.any || is_live).then(|| Summary {
+        last: acc.last,
+        window: acc.window,
+        total_input: acc.total_input,
+        total_output: acc.total_output,
+        total_read: acc.total_read,
+        cache_input: acc.cache_input,
+        costs: acc
+            .costs
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    if v.scale() > 5 {
+                        v.to_string()
+                    } else {
+                        format!("{v:.5}")
+                    },
+                )
+            })
+            .collect(),
+        priced: acc.priced,
+        turns: acc.turns,
+        partial: c.has_older && older.is_none(),
+        live: is_live,
+    })
+}
+
+#[cfg(test)]
+fn summary(c: &ConversationThreadState, older: Option<&[ReplyDetails]>) -> Option<Summary> {
+    let mut cache = None;
+    summary_cached(c, older, &mut cache)
 }
 fn total_input(d: &ReplyDetails) -> Option<u64> {
     d.input?
@@ -361,11 +417,11 @@ pub(super) fn indicator(
     let fields = use_context::<RuntimeFields>();
     let open = signal(false);
     let bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>();
-    let workspace = ws.clone();
+    let conv_sig = fields.map(|f| f.conversation(&ws));
     let cursor = computed(move || {
-        fields.and_then(|f| {
-            f.live.with(|s| {
-                let c = s.conversations.get(&workspace)?;
+        conv_sig.and_then(|sig| {
+            sig.with(|opt| {
+                let c = opt.as_ref()?;
                 if !c.has_older || c.logical_conversation_id.is_empty() {
                     return None;
                 }
@@ -389,18 +445,22 @@ pub(super) fn indicator(
             });
         }
     });
+    let accum_cache = stored(None::<HistoryAccum>);
     let data = computed(move || {
         let current = cursor.get();
-        fields.and_then(|f| {
-            f.live.with(|s| {
-                let c = s.conversations.get(&ws)?;
+        conv_sig.and_then(|sig| {
+            sig.with(|opt| {
+                let c = opt.as_ref()?;
                 history.with(|h| {
-                    summary(
-                        c,
-                        h.as_ref()
-                            .filter(|(k, _)| Some(k) == current.as_ref())
-                            .map(|(_, rows)| rows.as_slice()),
-                    )
+                    accum_cache.with(|cache| {
+                        summary_cached(
+                            c,
+                            h.as_ref()
+                                .filter(|(k, _)| Some(k) == current.as_ref())
+                                .map(|(_, rows)| rows.as_slice()),
+                            cache,
+                        )
+                    })
                 })
             })
         })

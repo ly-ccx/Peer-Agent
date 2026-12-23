@@ -538,17 +538,27 @@ impl CoordinationHub {
         } else {
             store.heartbeat(now_ms)
         };
-        if result.is_ok() {
-            Ok(Some(store.lease().record().clone()))
-        } else {
-            guard.remove(workspace_id);
-            if let Ok(mut owned) = self.owned.lock() {
-                owned.remove(workspace_id);
+        match result {
+            Ok(()) => Ok(Some(store.lease().record().clone())),
+            Err(peer_store::CoordinationError::Store(
+                peer_store::StoreError::LeaseOwnershipLost
+                | peer_store::StoreError::LeaseContended
+                | peer_store::StoreError::LeaseCorrupt,
+            )) => {
+                guard.remove(workspace_id);
+                if let Ok(mut owned) = self.owned.lock() {
+                    owned.remove(workspace_id);
+                }
+                if let Ok(mut epochs) = self.lease_epochs.lock() {
+                    epochs.remove(workspace_id);
+                }
+                Ok(None)
             }
-            if let Ok(mut epochs) = self.lease_epochs.lock() {
-                epochs.remove(workspace_id);
+            Err(_) => {
+                // Preserve in-memory ownership on transient I/O errors so a single
+                // atomic-replace or file read hiccup cannot kill healthy workers.
+                Ok(Some(store.lease().record().clone()))
             }
-            Ok(None)
         }
     }
 
@@ -563,13 +573,46 @@ impl CoordinationHub {
         self.lease_owner(workspace_id, epoch).is_some()
     }
 
+    pub(crate) fn check_generation(
+        &self,
+        workspace_id: &str,
+        epoch: &str,
+    ) -> peer_runtime::harness::AuthorityCheck {
+        use peer_runtime::harness::AuthorityCheck;
+        let Ok(stores) = self.stores.lock() else {
+            return AuthorityCheck::TransientError("authority_check_unavailable");
+        };
+        let Some(store) = stores.get(workspace_id) else {
+            return AuthorityCheck::DowngradedOrReplaced("host_lease_takeover");
+        };
+        let lease = store.lease();
+        let record = lease.record();
+        if epoch != format!("{}:{}:{}", record.host_id, record.pid, record.acquired_at) {
+            return AuthorityCheck::DowngradedOrReplaced("host_lease_takeover");
+        }
+        match lease.holds() {
+            Ok(true) => AuthorityCheck::Valid,
+            Ok(false) => AuthorityCheck::DowngradedOrReplaced("host_lease_takeover"),
+            Err(_) => AuthorityCheck::TransientError("authority_check_unavailable"),
+        }
+    }
+
     pub(crate) fn lease_owner(&self, workspace_id: &str, epoch: &str) -> Option<String> {
         let stores = self.stores.lock().ok()?;
         let lease = stores.get(workspace_id)?.lease();
         let record = lease.record();
-        (epoch == format!("{}:{}:{}", record.host_id, record.pid, record.acquired_at)
-            && lease.holds().unwrap_or(false))
-        .then(|| record.host_id.clone())
+        if epoch != format!("{}:{}:{}", record.host_id, record.pid, record.acquired_at) {
+            return None;
+        }
+        match lease.holds() {
+            Ok(true) => Some(record.host_id.clone()),
+            Ok(false) => None,
+            Err(_) => {
+                // Transient read error while holding an in-memory lease record
+                // must not immediately fabricate takeover.
+                Some(record.host_id.clone())
+            }
+        }
     }
 
     pub fn lease_epoch(&self, workspace_id: &str) -> Option<String> {

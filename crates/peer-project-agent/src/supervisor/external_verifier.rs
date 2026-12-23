@@ -269,6 +269,7 @@ impl SessionSupervisor {
                     prompt_without_control: None,
                     cancel: &local_cancel,
                     authority: &authority,
+                    authority_check: None,
                     freeze: &mut |identity, _| {
                         if !authority() || !verify_checkout() {
                             return Err("runtime_authority_changed");

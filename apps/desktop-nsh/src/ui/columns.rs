@@ -2,7 +2,7 @@ use super::{
     shell_wave4::SettingsDispatch,
     theme::{FrostTheme, SHELL_GAP, SIDEBAR_WIDTH, WORK_PANEL_WIDTH},
 };
-use crate::state::{AppCommand, RuntimeSnapshot};
+use crate::state::AppCommand;
 use nsh_core::{element::View, geometry::px, prelude::*};
 
 #[derive(Clone, Copy)]
@@ -18,9 +18,8 @@ impl Columns {
             preferred: signal(DEFAULT),
         }
     }
-    pub fn new(snapshot: Signal<RuntimeSnapshot>) -> Self {
+    pub fn new(persisted: Signal<Option<[u16; 2]>>) -> Self {
         let columns = Self::defaults();
-        let persisted = computed(move || snapshot.with(|s| s.column_widths));
         effect(move || {
             if let Some(widths) = persisted.get() {
                 columns.preferred.set(widths.map(f32::from));

@@ -752,11 +752,36 @@ impl MatterProjectionItem {
         &self.matter_id
     }
 
+    pub fn pure_title(&self, locale: Locale) -> String {
+        let raw = self.title.trim();
+        if !raw.is_empty() {
+            return match self.number {
+                Some(n) => format!("#{n} {raw}"),
+                None => raw.to_owned(),
+            };
+        }
+        let full = self.display_title(locale);
+        if let Some((head, _tail)) = full.rsplit_once(" · ")
+            && !head.trim().is_empty()
+        {
+            return head.trim().to_owned();
+        }
+        full.to_owned()
+    }
+
     pub fn authoritative_badge(&self, locale: Locale) -> &str {
         self.presentation
             .as_ref()
             .map(|p| p.badge_label.pick(locale))
             .unwrap_or("")
+    }
+
+    pub fn detail_line(&self, locale: Locale) -> Option<&str> {
+        self.presentation
+            .as_ref()
+            .and_then(|p| p.detail_line.as_ref())
+            .map(|d| d.pick(locale).trim())
+            .filter(|s| !s.is_empty())
     }
 
     pub fn tone(&self) -> StatusTone {

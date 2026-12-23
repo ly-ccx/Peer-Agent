@@ -142,6 +142,18 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "运行授权已变更，已安全停止。",
             "Runtime authorization changed; stopped safely.",
         ),
+        "policy_revoked" => (
+            "权限策略已收紧或变更，已安全停止。",
+            "Access policy tightened or changed; stopped safely.",
+        ),
+        "authority_check_unavailable" => (
+            "运行授权暂时无法验证，已安全停止。",
+            "Runtime authorization could not be verified; stopped safely.",
+        ),
+        "watcher_lost" => (
+            "授权监听中断，已安全停止。",
+            "Authorization watcher disconnected; stopped safely.",
+        ),
         "approval_interleaved" | "runtime_approval_interleaved" => (
             "审批请求并发超出上限，已安全中断。",
             "Too many concurrent approval requests; stopped safely.",

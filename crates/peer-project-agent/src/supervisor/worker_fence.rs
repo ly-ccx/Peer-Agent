@@ -475,12 +475,31 @@ impl SessionSupervisor {
     }
 }
 fn mark_cancelled(plan: &mut Value) {
-    plan["delegationOrigin"]["runtimeOutcome"] = json!("cancelled");
-    plan["status"] = json!("cancelled");
-    plan["delegationOrigin"]["phase"] = json!("cancelled");
+    let raw_reason = plan["delegationOrigin"]["cancellation"]["reason"].as_str();
+    let cause = external_worker::classify_worker_cancel_cause(raw_reason);
+    let terminal = if cause == "user_cancelled" {
+        "cancelled"
+    } else {
+        "interrupted"
+    };
+    let at = now_iso();
+    plan["delegationOrigin"]["runtimeOutcome"] = json!(terminal);
+    plan["status"] = json!(terminal);
+    plan["delegationOrigin"]["phase"] = json!(terminal);
     plan["delegationOrigin"]["cancellation"]["phase"] = json!("completed");
-    plan["delegationOrigin"]["cancellation"]["completedAt"] = json!(now_iso());
-    plan["runner"]["status"] = json!("cancelled");
+    plan["delegationOrigin"]["cancellation"]["completedAt"] = json!(at);
+    if terminal == "interrupted" {
+        plan["failure"] = json!({
+            "code": cause,
+            "at": at,
+            "diagnostic": {
+                "failureStage": "execution",
+                "failureReasonCode": cause,
+                "deliveryReasonCode": cause,
+            },
+        });
+    }
+    plan["runner"]["status"] = json!(terminal);
     plan["runner"]["blockedReason"] = Value::Null;
 }
 

@@ -2775,11 +2775,12 @@ impl ProjectHostRuntime {
         json!({ "ok": false, "code": "STALE_TURN" })
     }
 
-    pub fn cancel_live_worker(&self, session_id: &str) {
+    pub fn cancel_live_worker(&self, session_id: &str, cause: &'static str) {
         self.host.supervisor().cancel_live_verification(session_id);
         if let Ok(workers) = self.active_workers.lock()
             && let Some(entry) = workers.get(session_id)
         {
+            peer_runtime::harness::worker::record_worker_cancel_cause(&entry.cancel_cause, cause);
             entry.cancel.cancel();
         }
     }

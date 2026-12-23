@@ -70,7 +70,7 @@ struct ShellEffect {
 impl CapabilityProvider for ShellProvider {
     fn manifests(&self) -> Vec<(String, Value)> {
         let description = if self.diagnostics_only {
-            "Read files, inspect disk use and list open files using literal paths and read-only pipelines. Use git_query for Git. File writes, scripts and networking are denied."
+            "Read files, inspect disk use and list open files using literal paths and read-only pipelines (including sed -n, nl, cut, uniq, cat -n, extended grep/rg). For Git, git_query supports snapshot/status/log; read-only bash git supports status, log, diff, show, rev-parse, ls-files, worktree list, cat-file, branch, grep, ls-tree, rev-list, blame, tag, describe. File writes, scripts, raw .git access, and networking are denied."
         } else if self.background {
             "Run a bounded foreground or background shell command with governed approval. Use shell_stop with the returned task ID to stop a background command."
         } else {

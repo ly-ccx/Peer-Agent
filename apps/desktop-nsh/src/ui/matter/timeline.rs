@@ -737,6 +737,7 @@ pub(super) fn feed(
     }
     let positions = offsets.clone();
     let feed = scroll()
+        .scrollbar(false)
         .flex_1()
         .min_h_0()
         .element_ref(&handle)
@@ -764,7 +765,20 @@ pub(super) fn feed(
                 }
             }),
         );
-    let frame = view().flex_col().flex_1().min_h_0().child(feed).child(
+    let feed_wrap = view()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .flex_col()
+        .child(feed)
+        .child(crate::ui::frost_scrollbar::vertical(
+            theme,
+            handle,
+            || 4.0,
+            || 4.0,
+            "matter-timeline-scrollbar",
+        ));
+    let frame = view().flex_col().flex_1().min_h_0().child(feed_wrap).child(
         view()
             .w_full()
             .flex_shrink_0()

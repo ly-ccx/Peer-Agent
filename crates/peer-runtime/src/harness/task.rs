@@ -212,6 +212,7 @@ impl IsolatedRequest<'_> {
             prompt_without_control: None,
             cancel,
             authority: self.authority,
+            authority_check: None,
             freeze: &mut freeze,
             observe: &mut observe,
         };

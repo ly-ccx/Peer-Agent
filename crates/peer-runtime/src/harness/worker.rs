@@ -147,6 +147,7 @@ pub struct WorkerEpisode<'a, 'host> {
     pub prompt_without_control: Option<Result<&'a str, &'static str>>,
     pub cancel: &'a CancellationToken,
     pub authority: &'a (dyn Fn() -> bool + Send + Sync),
+    pub authority_check: Option<&'a (dyn Fn() -> super::authority::AuthorityCheck + Send + Sync)>,
     pub freeze: &'a mut FreezeWorker<'a>,
     pub observe: &'a mut (dyn FnMut(WorkerObservation) + Send),
 }
@@ -185,6 +186,7 @@ pub fn current_worker_cancel_cause() -> Option<&'static str> {
 }
 
 fn revoked_authority_result(
+    reason: &'static str,
     result: Result<WorkerCompletion, &'static str>,
 ) -> Result<WorkerCompletion, &'static str> {
     match result {
@@ -192,7 +194,7 @@ fn revoked_authority_result(
             WorkerCompletion::Completed
             | WorkerCompletion::Cancelled
             | WorkerCompletion::Interrupted(_),
-        ) => Err("runtime_authority_changed"),
+        ) => Err(reason),
         other => other,
     }
 }
@@ -221,12 +223,21 @@ impl WorkerTransport<'_> {
         {
             return Err("runtime_authority_changed");
         }
-        let (authority, cancel) = (episode.authority, episode.cancel);
+        let (authority, authority_check, cancel) =
+            (episode.authority, episode.authority_check, episode.cancel);
         if cancel.is_cancelled() {
             return Ok(WorkerCompletion::Cancelled);
         }
-        let mut guard =
-            AuthorityGuard::subscribe(self.home, episode.transcript.workspace_id(), authority)?;
+        let mut guard = match authority_check {
+            Some(check) => AuthorityGuard::subscribe_checked(
+                self.home,
+                episode.transcript.workspace_id(),
+                check,
+            )?,
+            None => {
+                AuthorityGuard::subscribe(self.home, episode.transcript.workspace_id(), authority)?
+            }
+        };
         let run = async {
             match bridge {
                 WorkerBridge::Codex(bridge) => Box::pin(self.codex(bridge, episode)).await,
@@ -235,19 +246,36 @@ impl WorkerTransport<'_> {
             }
         };
         tokio::pin!(run);
-        tokio::select! {
-            biased;
-            _ = guard.revoked(authority) => {
-                cancel.cancel();
-                // Drain the bridge before returning. A cancel signal is no stop receipt.
-                revoked_authority_result(run.await)
-            }
-            result = &mut run => {
-                if matches!(result,Ok(WorkerCompletion::Completed)) {
-                    guard.revalidate(authority)?;
+        if let Some(check) = authority_check {
+            tokio::select! {
+                biased;
+                reason = guard.revoked_checked(check) => {
+                    cancel.cancel();
+                    // Drain the bridge before returning. A cancel signal is no stop receipt.
+                    revoked_authority_result(reason, run.await)
                 }
-                result
-            },
+                result = &mut run => {
+                    if matches!(result, Ok(WorkerCompletion::Completed)) {
+                        guard.revalidate_checked(check)?;
+                    }
+                    result
+                },
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = guard.revoked(authority) => {
+                    cancel.cancel();
+                    // Drain the bridge before returning. A cancel signal is no stop receipt.
+                    revoked_authority_result("runtime_authority_changed", run.await)
+                }
+                result = &mut run => {
+                    if matches!(result, Ok(WorkerCompletion::Completed)) {
+                        guard.revalidate(authority)?;
+                    }
+                    result
+                },
+            }
         }
     }
 
@@ -1788,19 +1816,22 @@ fn only_end_turn_can_publish() {
 #[test]
 fn r42_revoked_authority_never_disguises_as_cancelled_or_interrupted() {
     assert_eq!(
-        revoked_authority_result(Ok(WorkerCompletion::Completed)),
+        revoked_authority_result("policy_revoked", Ok(WorkerCompletion::Completed)),
+        Err("policy_revoked")
+    );
+    assert_eq!(
+        revoked_authority_result("runtime_authority_changed", Ok(WorkerCompletion::Cancelled)),
         Err("runtime_authority_changed")
     );
     assert_eq!(
-        revoked_authority_result(Ok(WorkerCompletion::Cancelled)),
-        Err("runtime_authority_changed")
+        revoked_authority_result(
+            "host_lease_takeover",
+            Ok(WorkerCompletion::Interrupted("engine_interrupted"))
+        ),
+        Err("host_lease_takeover")
     );
     assert_eq!(
-        revoked_authority_result(Ok(WorkerCompletion::Interrupted("engine_interrupted"))),
-        Err("runtime_authority_changed")
-    );
-    assert_eq!(
-        revoked_authority_result(Err("runtime_disconnected")),
+        revoked_authority_result("policy_revoked", Err("runtime_disconnected")),
         Err("runtime_disconnected")
     );
 }

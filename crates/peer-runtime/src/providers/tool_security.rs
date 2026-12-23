@@ -442,7 +442,20 @@ pub(crate) fn diagnose(result: &mut Value, name: &str, args: &Value, workspace: 
         code,
         Some("protected_tool_target_denied" | "protected_command_denied")
     ) {
-        result["output"]["notice"] = json!("已自动跳过系统隐私目录");
+        let mentions_git_meta = ["path", "cwd", "command"]
+            .iter()
+            .filter_map(|key| args[key].as_str())
+            .any(|raw| {
+                raw.split(|c: char| {
+                    c.is_whitespace() || matches!(c, '/' | '\\' | '"' | '\'' | '=' | ':')
+                })
+                .any(|seg| seg == ".git")
+            });
+        result["output"]["notice"] = json!(if mentions_git_meta {
+            "不允许直接访问 .git 元数据目录，请使用只读 git show / git worktree list / git_query"
+        } else {
+            "已自动跳过系统隐私目录"
+        });
     }
     for key in ["error", "output"] {
         if let Some(fields) = result[key].as_object_mut() {

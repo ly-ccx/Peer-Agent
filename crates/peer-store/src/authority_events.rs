@@ -35,13 +35,21 @@ pub(crate) fn invalidate(directory: &Path) {
 
 pub(crate) fn policy_committed(home: &Path, workspace: &str) {
     let runtime = home.join("project-runtime");
-    invalidate(&runtime.join(workspace));
+    let directory = runtime.join(workspace);
+    invalidate(&directory);
     // A reader may hold an existing WAL across another process's commit.
     // kqueue cannot observe that write on the directory. Create and unlink
-    // an anonymous, empty file to wake other hosts without touching SQLite
-    // descriptors. A failed hint cannot undo or misreport a committed write.
+    // an anonymous, empty file inside the affected workspace runtime dir (so
+    // unrelated bots are never woken up). Fallback to `runtime` only if the
+    // workspace dir has not yet been created.
     #[cfg(target_os = "macos")]
-    drop(tempfile::tempfile_in(runtime));
+    {
+        if directory.is_dir() {
+            drop(tempfile::tempfile_in(&directory));
+        } else if runtime.is_dir() {
+            drop(tempfile::tempfile_in(&runtime));
+        }
+    }
 }
 
 fn subscribe(home: &Path, workspace: &str) -> Result<Arc<Source>, StoreError> {
@@ -54,7 +62,13 @@ fn subscribe(home: &Path, workspace: &str) -> Result<Arc<Source>, StoreError> {
     }
     let (changes, _) = watch::channel(true);
     let profile = home.join("projects").join(workspace);
-    let mut paths = vec![runtime.as_path(), directory.as_path()];
+    let mut paths = Vec::new();
+    if directory.is_dir() {
+        // Watch only the workspace-scoped runtime dir to avoid cross-bot WAL noise.
+        paths.push(directory.as_path());
+    } else {
+        paths.push(runtime.as_path());
+    }
     if profile.is_dir() {
         paths.push(&profile);
     }

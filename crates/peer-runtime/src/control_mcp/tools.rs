@@ -2412,6 +2412,7 @@ mod host_binding {
                             "worktree_cleanup_preview"
                                 | "worktree_cleanup_run"
                                 | "worktree_handoff_resolve"
+                                | "commit_task_changes"
                         ),
                     "tool name too long: {name}"
                 );

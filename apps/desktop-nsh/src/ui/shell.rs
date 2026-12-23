@@ -328,7 +328,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     effect(move || sizes.0.set(persisted.get()));
     provide_context(bridge.clone());
     let snapshot = signal(initial);
-    let columns = super::columns::Columns::new(snapshot);
+    let columns = super::columns::Columns::new(fields.column_widths);
     provide_context(columns);
     provide_context(super::shell_wave4::SurfaceState(snapshot));
     let dispatch_bridge = bridge.clone();
@@ -439,7 +439,11 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         computed(move || snapshot.with(|s| DiffDisplayMode::from(s.settings_state.diff_style)));
     let workbench_diff_mode = signal(default_diff.get_untracked());
     effect(move || workbench_diff_mode.set(default_diff.get()));
-    let archive_expanded = signal(false);
+    let archive_expanded = signal(
+        crate::ui::surface_effects::capture()
+            && std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref()
+                == Ok("r43-work-panel-single-status-and-interrupted"),
+    );
     let groups_expanded = signal(true);
     let search_open = signal(props.initial_search_modal_open);
     let settings_section = signal(props.initial_settings_section);
@@ -1924,11 +1928,8 @@ fn center_paper_card(
 
     let bot_opt = active_bot(&snap, &sel);
     let group_opt = active_group(&snap, &sel);
-    let proj_opt: Option<&ProjectionSnapshot> =
-        bot_opt.and_then(|b| snap.projections.get(&b.workspace_id));
-    let active_matter_count = proj_opt
-        .map(|pr| pr.active_items().len())
-        .unwrap_or_else(|| bot_opt.map(BotListItem::active_subtask_count).unwrap_or(0));
+    let proj_sig = bot_opt.map(|b| fields.projection(&b.workspace_id));
+    let fallback_active_count = bot_opt.map(BotListItem::active_subtask_count).unwrap_or(0);
 
     let left_identity = if let Some(bot) = bot_opt {
         let badge = crate::ui::runtime_fields::RuntimeFields::badge(bot);
@@ -2003,6 +2004,9 @@ fn center_paper_card(
 
     let work_panel_toggle = dynamic(move || {
         let wp_open = work_panel_open.get();
+        let active_matter_count = proj_sig
+            .and_then(|s| s.with(|p| p.as_ref().map(|pr| pr.active_items().len())))
+            .unwrap_or(fallback_active_count);
         let show_badge = !wp_open && active_matter_count > 0;
         let wp_hover = p.control_hover;
         let wp_ring = p.focus_ring;
@@ -2134,10 +2138,7 @@ fn center_paper_card(
     // Subtle degraded-connection notice (strictly absent when healthy!).
     let retry_bridge = bridge.clone();
     let degraded_notice = when(
-        move || {
-            let s = snapshot.get();
-            s.reconnecting || s.last_error.is_some()
-        },
+        move || snapshot.with(|s| s.reconnecting) || fields.last_error.with(Option::is_some),
         move || {
             let s = snapshot.get();
             let pal = theme.get().palette();
@@ -2201,7 +2202,7 @@ fn center_paper_card(
     let overlay = !show_canvas.get()
         && bot_opt.is_some()
         && !snap.reconnecting
-        && snap.last_error.is_none()
+        && fields.last_error.with(Option::is_none)
         && error.is_none();
     provide_context(super::conversation::FloatingHeaderOverlay(overlay));
 
@@ -2313,7 +2314,6 @@ fn center_paper_card(
                             attachments,
                             runtime_override: None,
                         });
-                        fields.live.set(b_send.presentation_snapshot());
                     },
                 ),
                 on_stop_response: Rc::new(move |turn_id: Option<String>| {
@@ -2758,6 +2758,220 @@ pub fn build_workbench_callbacks(
     }
 }
 
+fn build_matter_detail_callbacks(
+    detail: &crate::rpc::MatterDetailSnapshot,
+    bridge: Arc<RuntimeBridge>,
+    right_route: Signal<RightPanelRoute>,
+    workbench_tab: Signal<WorkbenchTabId>,
+    workbench_doc_mode: Signal<DocumentViewMode>,
+    work_panel_open: Signal<bool>,
+    strings: UiStrings,
+) -> MatterDetailCallbacks {
+    let mid = detail.matter_id.clone();
+    let ws_id = detail.workspace_id.clone();
+    let b_dec = bridge.clone();
+    let expected_revision = detail.revision;
+    let b_close = bridge.clone();
+    let b_merge = bridge.clone();
+    let b_res = bridge.clone();
+    let b_retry = bridge.clone();
+    let b_force = bridge.clone();
+    let b_reopen = bridge.clone();
+    let title = format!("#{} {}", detail.number, detail.title);
+    let b_win = bridge.clone();
+    let b_file = bridge.clone();
+
+    let ws_dec = ws_id.clone();
+    let mid_dec = mid.clone();
+    let ws_close = ws_id.clone();
+    let mid_close = mid.clone();
+    let ws_merge = ws_id.clone();
+    let mid_merge = mid.clone();
+    let ws_res = ws_id.clone();
+    let mid_res = mid.clone();
+    let ws_retry = ws_id.clone();
+    let mid_retry = mid.clone();
+    let ws_force = ws_id.clone();
+    let mid_force = mid.clone();
+    let ws_reopen = ws_id.clone();
+    let mid_reopen = mid.clone();
+    let ws_win = ws_id.clone();
+    let ws_file = ws_id.clone();
+    let mid_run = mid.clone();
+    MatterDetailCallbacks {
+        selected_run: None,
+        on_selected_trace: None,
+        on_back_to_overview: Rc::new(move || {
+            right_route.set(RightPanelRoute::Overview);
+        }),
+        on_close_panel: Rc::new(move || work_panel_open.set(false)),
+        on_open_in_window: Rc::new(move |m_id: String| {
+            b_win.send_worker_command(AppCommand::OpenResourceWindow {
+                workspace_id: ws_win.clone(),
+                title: title.clone(),
+                tab: ResourceWindowTab {
+                    id: next_op_id("rw-matter"),
+                    title: title.clone(),
+                    kind: WorkbenchTabId::Documents,
+                    file_path: None,
+                    matter_id: Some(m_id),
+                },
+            });
+        }),
+        on_export_markdown: {
+            let b = bridge.clone();
+            let ws = ws_id.clone();
+            Rc::new(move |id| {
+                let b = b.clone();
+                let ws = ws.clone();
+                let _job = spawn(async move {
+                    if let Some(markdown) = b.export_matter(ws, id).await {
+                        super::action_feedback::copy(b, markdown);
+                    } else {
+                        super::action_feedback::notice(
+                            &b,
+                            "任务书导出失败",
+                            "Could not export the task",
+                        );
+                    }
+                });
+            })
+        },
+        on_select_run: Rc::new(move |run_id: String| {
+            right_route.set(RightPanelRoute::TaskWorkspace {
+                matter_id: mid_run.clone(),
+                run_id,
+            });
+        }),
+        on_open_evidence_file: Rc::new(move |path: String| {
+            b_file.send_worker_command(AppCommand::OpenWorkspaceFile {
+                workspace_id: ws_file.clone(),
+                path,
+            });
+            workbench_tab.set(WorkbenchTabId::Documents);
+            workbench_doc_mode.set(DocumentViewMode::Preview);
+            right_route.set(RightPanelRoute::Workbench(WorkbenchTabId::Documents));
+        }),
+        on_load_more_events: {
+            let b = bridge.clone();
+            let ws = ws_id.clone();
+            let m = mid.clone();
+            Rc::new(move || {
+                b.send_worker_command(AppCommand::MoreMatterEvents(ws.clone(), m.clone()))
+            })
+        },
+        on_open_external_url: super::action_feedback::link(bridge.clone()),
+        on_expand_canvas: {
+            let b = bridge.clone();
+            let ws = ws_id.clone();
+            Some(Rc::new(move |artifact| {
+                b.send_worker_command(AppCommand::ExpandCanvasInWorkbench {
+                    workspace_id: ws.clone(),
+                    artifact,
+                });
+                workbench_tab.set(WorkbenchTabId::Pages);
+                right_route.set(RightPanelRoute::Workbench(WorkbenchTabId::Pages));
+            }))
+        },
+        focus: FocusCardCallbacks {
+            on_answer_decision: Rc::new(
+                move |gate_id, question_id, option_id, free_text, binding| {
+                    b_dec.send_worker_command(AppCommand::AnswerDecisionGate {
+                        workspace_id: ws_dec.clone(),
+                        matter_id: mid_dec.clone(),
+                        gate_id,
+                        question_id,
+                        option_id,
+                        text: free_text,
+                        binding,
+                    });
+                },
+            ),
+            on_draft_rerun: Rc::new(crate::ui::matter::matter_composer::draft_rerun(
+                detail, None, strings,
+            )),
+            on_accept_delivery: Rc::new(move || {
+                b_close.send_worker_command(AppCommand::CloseMatter {
+                    expected_revision,
+                    workspace_id: ws_close.clone(),
+                    matter_id: mid_close.clone(),
+                    operation_id: next_op_id("close"),
+                });
+            }),
+            on_merge_worktree: Rc::new(move || {
+                b_merge.send_worker_command(AppCommand::ResolveWorktreeHandoff {
+                    workspace_id: ws_merge.clone(),
+                    matter_id: mid_merge.clone(),
+                    operation_id: next_op_id("merge"),
+                    action: "merge".to_owned(),
+                });
+            }),
+            on_resolve_conflicts: Rc::new(move || {
+                b_res.send_worker_command(AppCommand::ResolveWorktreeHandoff {
+                    workspace_id: ws_res.clone(),
+                    matter_id: mid_res.clone(),
+                    operation_id: next_op_id("conflict"),
+                    action: "resolve_conflicts".to_owned(),
+                });
+            }),
+            on_open_diff: {
+                let matter_id = mid.clone();
+                Rc::new(move |file| {
+                    right_route.set(RightPanelRoute::MatterChanges {
+                        matter_id: matter_id.clone(),
+                        run_id: None,
+                        file,
+                    })
+                })
+            },
+            on_stop_run: {
+                let b = bridge.clone();
+                let ws = ws_id.clone();
+                let m = mid.clone();
+                Rc::new(move |sid| {
+                    b.send_worker_command(AppCommand::StopMatterSession(ws.clone(), m.clone(), sid))
+                })
+            },
+            on_retry_finalization: Rc::new(move || {
+                b_retry.send_worker_command(AppCommand::RetryMatterFinalization {
+                    workspace_id: ws_retry.clone(),
+                    matter_id: mid_retry.clone(),
+                    operation_id: next_op_id("retry-fin"),
+                });
+            }),
+            on_review_exit: {
+                let b = bridge.clone();
+                let ws = ws_id.clone();
+                let id = mid.clone();
+                Rc::new(move |sessions| {
+                    b.send_worker_command(AppCommand::ReviewWorkerExit(
+                        ws.clone(),
+                        id.clone(),
+                        sessions,
+                    ))
+                })
+            },
+            on_request_force_close: Rc::new(move |reason: String| {
+                b_force.send_worker_command(AppCommand::ForceCloseMatter {
+                    expected_revision,
+                    workspace_id: ws_force.clone(),
+                    matter_id: mid_force.clone(),
+                    operation_id: next_op_id("force-close"),
+                    force_reason: reason,
+                });
+            }),
+            on_reopen: Rc::new(move || {
+                b_reopen.send_worker_command(AppCommand::ReopenMatter {
+                    workspace_id: ws_reopen.clone(),
+                    matter_id: mid_reopen.clone(),
+                    operation_id: next_op_id("reopen"),
+                    reason: "用户手动重新打开任务书".to_owned(),
+                });
+            }),
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn right_panel_host(
     theme: Signal<FrostTheme>,
@@ -2784,216 +2998,81 @@ pub(super) fn right_panel_host(
     let route = right_route.get();
 
     let detail_callbacks = |detail: &crate::rpc::MatterDetailSnapshot| {
-        let mid = detail.matter_id.clone();
-        let ws_id = detail.workspace_id.clone();
-        let b_dec = bridge.clone();
-        let expected_revision = detail.revision;
-        let b_close = bridge.clone();
-        let b_merge = bridge.clone();
-        let b_res = bridge.clone();
-        let b_retry = bridge.clone();
-        let b_force = bridge.clone();
-        let b_reopen = bridge.clone();
-        let title = format!("#{} {}", detail.number, detail.title);
-        let b_win = bridge.clone();
-        let b_file = bridge.clone();
-
-        let ws_dec = ws_id.clone();
-        let mid_dec = mid.clone();
-        let ws_close = ws_id.clone();
-        let mid_close = mid.clone();
-        let ws_merge = ws_id.clone();
-        let mid_merge = mid.clone();
-        let ws_res = ws_id.clone();
-        let mid_res = mid.clone();
-        let ws_retry = ws_id.clone();
-        let mid_retry = mid.clone();
-        let ws_force = ws_id.clone();
-        let mid_force = mid.clone();
-        let ws_reopen = ws_id.clone();
-        let mid_reopen = mid.clone();
-        let ws_win = ws_id.clone();
-        let ws_file = ws_id.clone();
-        let mid_run = mid.clone();
-        MatterDetailCallbacks {
-            selected_run: None,
-            on_selected_trace: None,
-            on_back_to_overview: Rc::new(move || {
-                right_route.set(RightPanelRoute::Overview);
-            }),
-            on_close_panel: Rc::new(move || work_panel_open.set(false)),
-            on_open_in_window: Rc::new(move |m_id: String| {
-                b_win.send_worker_command(AppCommand::OpenResourceWindow {
-                    workspace_id: ws_win.clone(),
-                    title: title.clone(),
-                    tab: ResourceWindowTab {
-                        id: next_op_id("rw-matter"),
-                        title: title.clone(),
-                        kind: WorkbenchTabId::Documents,
-                        file_path: None,
-                        matter_id: Some(m_id),
-                    },
-                });
-            }),
-            on_export_markdown: {
-                let b = bridge.clone();
-                let ws = ws_id.clone();
-                Rc::new(move |id| {
-                    let b = b.clone();
-                    let ws = ws.clone();
-                    let _job = spawn(async move {
-                        if let Some(markdown) = b.export_matter(ws, id).await {
-                            super::action_feedback::copy(b, markdown);
-                        } else {
-                            super::action_feedback::notice(
-                                &b,
-                                "任务书导出失败",
-                                "Could not export the task",
-                            );
-                        }
-                    });
-                })
-            },
-            on_select_run: Rc::new(move |run_id: String| {
-                right_route.set(RightPanelRoute::TaskWorkspace {
-                    matter_id: mid_run.clone(),
-                    run_id,
-                });
-            }),
-            on_open_evidence_file: Rc::new(move |path: String| {
-                b_file.send_worker_command(AppCommand::OpenWorkspaceFile {
-                    workspace_id: ws_file.clone(),
-                    path,
-                });
-                workbench_tab.set(WorkbenchTabId::Documents);
-                workbench_doc_mode.set(DocumentViewMode::Preview);
-                right_route.set(RightPanelRoute::Workbench(WorkbenchTabId::Documents));
-            }),
-            on_load_more_events: {
-                let b = bridge.clone();
-                let ws = ws_id.clone();
-                let m = mid.clone();
-                Rc::new(move || {
-                    b.send_worker_command(AppCommand::MoreMatterEvents(ws.clone(), m.clone()))
-                })
-            },
-            on_open_external_url: super::action_feedback::link(bridge.clone()),
-            on_expand_canvas: {
-                let b = bridge.clone();
-                let ws = ws_id.clone();
-                Some(Rc::new(move |artifact| {
-                    b.send_worker_command(AppCommand::ExpandCanvasInWorkbench {
-                        workspace_id: ws.clone(),
-                        artifact,
-                    });
-                    workbench_tab.set(WorkbenchTabId::Pages);
-                    right_route.set(RightPanelRoute::Workbench(WorkbenchTabId::Pages));
-                }))
-            },
-            focus: FocusCardCallbacks {
-                on_answer_decision: Rc::new(
-                    move |gate_id, question_id, option_id, free_text, binding| {
-                        b_dec.send_worker_command(AppCommand::AnswerDecisionGate {
-                            workspace_id: ws_dec.clone(),
-                            matter_id: mid_dec.clone(),
-                            gate_id,
-                            question_id,
-                            option_id,
-                            text: free_text,
-                            binding,
-                        });
-                    },
-                ),
-                on_draft_rerun: Rc::new(crate::ui::matter::matter_composer::draft_rerun(
-                    detail, None, strings,
-                )),
-                on_accept_delivery: Rc::new(move || {
-                    b_close.send_worker_command(AppCommand::CloseMatter {
-                        expected_revision,
-                        workspace_id: ws_close.clone(),
-                        matter_id: mid_close.clone(),
-                        operation_id: next_op_id("close"),
-                    });
-                }),
-                on_merge_worktree: Rc::new(move || {
-                    b_merge.send_worker_command(AppCommand::ResolveWorktreeHandoff {
-                        workspace_id: ws_merge.clone(),
-                        matter_id: mid_merge.clone(),
-                        operation_id: next_op_id("merge"),
-                        action: "merge".to_owned(),
-                    });
-                }),
-                on_resolve_conflicts: Rc::new(move || {
-                    b_res.send_worker_command(AppCommand::ResolveWorktreeHandoff {
-                        workspace_id: ws_res.clone(),
-                        matter_id: mid_res.clone(),
-                        operation_id: next_op_id("conflict"),
-                        action: "resolve_conflicts".to_owned(),
-                    });
-                }),
-                on_open_diff: {
-                    let matter_id = mid.clone();
-                    Rc::new(move |file| {
-                        right_route.set(RightPanelRoute::MatterChanges {
-                            matter_id: matter_id.clone(),
-                            run_id: None,
-                            file,
-                        })
-                    })
-                },
-                on_stop_run: {
-                    let b = bridge.clone();
-                    let ws = ws_id.clone();
-                    let m = mid.clone();
-                    Rc::new(move |sid| {
-                        b.send_worker_command(AppCommand::StopMatterSession(
-                            ws.clone(),
-                            m.clone(),
-                            sid,
-                        ))
-                    })
-                },
-                on_retry_finalization: Rc::new(move || {
-                    b_retry.send_worker_command(AppCommand::RetryMatterFinalization {
-                        workspace_id: ws_retry.clone(),
-                        matter_id: mid_retry.clone(),
-                        operation_id: next_op_id("retry-fin"),
-                    });
-                }),
-                on_review_exit: {
-                    let b = bridge.clone();
-                    let ws = ws_id.clone();
-                    let id = mid.clone();
-                    Rc::new(move |sessions| {
-                        b.send_worker_command(AppCommand::ReviewWorkerExit(
-                            ws.clone(),
-                            id.clone(),
-                            sessions,
-                        ))
-                    })
-                },
-                on_request_force_close: Rc::new(move |reason: String| {
-                    b_force.send_worker_command(AppCommand::ForceCloseMatter {
-                        expected_revision,
-                        workspace_id: ws_force.clone(),
-                        matter_id: mid_force.clone(),
-                        operation_id: next_op_id("force-close"),
-                        force_reason: reason,
-                    });
-                }),
-                on_reopen: Rc::new(move || {
-                    b_reopen.send_worker_command(AppCommand::ReopenMatter {
-                        workspace_id: ws_reopen.clone(),
-                        matter_id: mid_reopen.clone(),
-                        operation_id: next_op_id("reopen"),
-                        reason: "用户手动重新打开任务书".to_owned(),
-                    });
-                }),
-            },
-        }
+        build_matter_detail_callbacks(
+            detail,
+            bridge.clone(),
+            right_route,
+            workbench_tab,
+            workbench_doc_mode,
+            work_panel_open,
+            strings,
+        )
     };
     match route {
         RightPanelRoute::MatterDetail(ref matter_id) => {
+            let fields = use_context::<super::runtime_fields::RuntimeFields>();
+            if let Some(fields) = fields {
+                let detail_sig = fields.matter_detail(matter_id);
+                let ws_owned = active_ws_id.to_owned();
+                let b_owned = bridge.clone();
+                let proj_fallback = active_projection.clone();
+                let wide = super::work_panel::width();
+                return view()
+                    .min_h_0()
+                    .flex_col()
+                    .style_with(move |s| {
+                        if wide.get() {
+                            s.flex_1().min_w_0().w_full()
+                        } else {
+                            s.flex_shrink_0()
+                        }
+                    })
+                    .child(dynamic(move || {
+                        if let Some(detail) =
+                            detail_sig.get().filter(|d| d.workspace_id == ws_owned)
+                        {
+                            let cbs = build_matter_detail_callbacks(
+                                &detail,
+                                b_owned.clone(),
+                                right_route,
+                                workbench_tab,
+                                workbench_doc_mode,
+                                work_panel_open,
+                                strings,
+                            );
+                            return matter_detail_card(theme, locale, &detail, airspace, cbs);
+                        }
+                        let b_open_m = b_owned.clone();
+                        let ws_open_m = ws_owned.clone();
+                        provide_context(super::work_panel::Workspace(ws_owned.clone()));
+                        work_panel_card(
+                            theme,
+                            locale,
+                            proj_fallback.clone(),
+                            highlighted_matter_id,
+                            archive_expanded,
+                            move || work_panel_open.set(false),
+                            Rc::new(move |matter_id: String| {
+                                highlighted_matter_id.set(Some(matter_id.clone()));
+                                right_route.set(RightPanelRoute::MatterDetail(matter_id.clone()));
+                                b_open_m.send_worker_command(AppCommand::LoadMatterDetail {
+                                    workspace_id: ws_open_m.clone(),
+                                    matter_id,
+                                });
+                            }),
+                            Rc::new(move |tab: WorkbenchTabId| {
+                                workbench_tab.set(tab);
+                                right_route.set(RightPanelRoute::Workbench(tab));
+                            }),
+                            Rc::new(move || {
+                                automations_open.set(true);
+                            }),
+                            Rc::new(move || {
+                                capabilities_open.set(true);
+                            }),
+                        )
+                    }));
+            }
             if let Some(detail) = snap
                 .matter_details
                 .get(matter_id)

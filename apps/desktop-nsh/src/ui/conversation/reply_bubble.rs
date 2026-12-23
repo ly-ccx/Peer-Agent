@@ -438,6 +438,7 @@ fn user_footer(
 pub(crate) struct LiveMarkdown {
     pub(super) wide: bool,
     pub(super) source: Memo<Option<String>>,
+    pub(super) prefix: Memo<Vec<super::markdown::MessageSegment>>,
     pub(super) raw: Memo<String>,
 }
 /// Renders a Bot reply row:
@@ -528,10 +529,14 @@ pub(crate) fn reply_content(
             bubble = bubble.w_full();
         }
         bubble = if let Some(active) = live {
-            bubble.child(super::markdown::streaming_view(
+            bubble.child(super::markdown::streaming_segments_view(
+                theme,
                 strings,
+                active.prefix,
                 active.source,
+                airspace,
                 on_open_link.clone(),
+                on_expand_canvas.clone(),
             ))
         } else {
             bubble.child(rich_markdown_view(

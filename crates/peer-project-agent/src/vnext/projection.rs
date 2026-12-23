@@ -211,6 +211,30 @@ fn sanitized_failure_detail(input: &MatterPresentationInput) -> Option<Localized
                 "Runtime authorization changed; stopped safely",
             ));
         }
+        if lower == "policy_revoked" {
+            return Some(loc(
+                "权限策略已收紧或变更，本轮已安全停止",
+                "Access policy tightened or changed; stopped safely",
+            ));
+        }
+        if lower == "authority_check_unavailable" {
+            return Some(loc(
+                "运行授权暂时无法验证，本轮已安全停止",
+                "Runtime authorization could not be verified; stopped safely",
+            ));
+        }
+        if lower == "watcher_lost" {
+            return Some(loc(
+                "授权监听中断，本轮已安全停止",
+                "Authorization watcher disconnected; stopped safely",
+            ));
+        }
+        if lower == "engine_interrupted" {
+            return Some(loc(
+                "执行引擎中途中断，本轮已安全停止",
+                "Execution engine interrupted mid-turn",
+            ));
+        }
         if lower == "approval_interleaved" || lower == "runtime_approval_interleaved" {
             return Some(loc(
                 "审批请求并发超出上限，本轮已安全中断",
@@ -555,6 +579,19 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
     if input.matter_status == "cancelled"
         || (input.execution_outcome == Some(O::Cancelled) && !has_active_gate_or_continuation)
     {
+        if input.matter_status != "cancelled"
+            && is_non_user_interruption_code(input.failure_code.as_deref())
+        {
+            return MatterPresentationV1 {
+                phase: Phase::Failed,
+                tone: Tone::Danger,
+                badge_label: loc("执行中断", "Interrupted"),
+                detail_line: sanitized_failure_detail(input),
+                attention_flags: flags,
+                duration_ms,
+                actions: vec![rerun_matter(), open_detail(), close_matter()],
+            };
+        }
         return MatterPresentationV1 {
             phase: Phase::Cancelled,
             tone: Tone::Neutral,
@@ -1268,6 +1305,28 @@ fn format_matter_display(n: u64, title: Option<&str>, zh: &str, en: &str) -> Pro
     }
 }
 
+fn is_non_user_interruption_code(code: Option<&str>) -> bool {
+    matches!(
+        code.map(|c| c.trim().to_ascii_lowercase()).as_deref(),
+        Some(
+            "host_shutdown"
+                | "host_lease_takeover"
+                | "host_handoff_replaced"
+                | "lease_lost"
+                | "authority_changed"
+                | "runtime_authority_changed"
+                | "policy_revoked"
+                | "authority_check_unavailable"
+                | "watcher_lost"
+                | "approval_interleaved"
+                | "runtime_approval_interleaved"
+                | "approval_expired"
+                | "runtime_approval_expired"
+                | "engine_interrupted"
+        )
+    )
+}
+
 struct MatterSemanticInput<'a> {
     number: u64,
     title: Option<&'a str>,
@@ -1276,6 +1335,7 @@ struct MatterSemanticInput<'a> {
     outcome: Option<ProjectionOutcome>,
     verification: ProjectionStatus,
     reason_codes: &'a [String],
+    failure_code: Option<&'a str>,
     finalization: FinalizationState,
     timeline: TimelineState,
 }
@@ -1385,6 +1445,7 @@ fn semantic_for_matter(input: MatterSemanticInput<'_>) -> (String, ProjectionDis
         outcome: o,
         verification: v,
         reason_codes,
+        failure_code,
         finalization: f,
         timeline: t,
     } = input;
@@ -1407,6 +1468,9 @@ fn semantic_for_matter(input: MatterSemanticInput<'_>) -> (String, ProjectionDis
         _ if matter_status == "cancelled" => ("cancelled", "已取消", "Cancelled"),
         _ if has_open_gate => ("needs_you", "需要拍板", "Decision required"),
         (Some(O::Failed), ..) => ("run_failed", "执行失败", "Run failed"),
+        (Some(O::Cancelled), ..) if is_non_user_interruption_code(failure_code) => {
+            ("interrupted", "执行中断", "Run interrupted")
+        }
         (Some(O::Cancelled), ..) => ("cancelled", "已取消", "Cancelled"),
         (Some(O::Interrupted), ..) => ("interrupted", "执行中断", "Run interrupted"),
         (_, _, F::Superseded, _) => ("superseded", "已由后续任务接替", "Replaced by a successor"),
@@ -1480,6 +1544,7 @@ pub fn semantic(
         outcome: o,
         verification: v,
         reason_codes: &[],
+        failure_code: None,
         finalization: f,
         timeline: t,
     })
@@ -1808,12 +1873,13 @@ fn item(
         evidence_facts,
         worktree_facts: extracted.worktree_facts,
         attention_flags: extracted.attention_flags,
-        failure_code: extracted.failure_reason_code,
+        failure_code: extracted.failure_reason_code.clone(),
         failure_summary: extracted.failure_detail,
         started_at_ms: run.and_then(|x| x.started_at),
         ended_at_ms,
         explicit_duration_ms: None,
     });
+    let failure_reason_for_semantic = extracted.failure_reason_code;
     let (semantic_code, display) = semantic_for_matter(MatterSemanticInput {
         number: m.number as u64,
         title: title.as_deref(),
@@ -1822,6 +1888,7 @@ fn item(
         outcome: execution_outcome,
         verification: verification.status,
         reason_codes: &verification.reason_codes,
+        failure_code: failure_reason_for_semantic.as_deref(),
         finalization: finalization.status,
         timeline: timeline.status,
     });
@@ -2309,6 +2376,7 @@ mod tests {
             outcome: Some(ProjectionOutcome::Completed),
             verification: ProjectionStatus::Passed,
             reason_codes: &[],
+            failure_code: None,
             finalization: FinalizationState::Completed,
             timeline: TimelineState::Acked,
         });
@@ -2488,5 +2556,71 @@ mod tests {
                 .as_ref()
                 .is_some_and(|d| d.zh.contains("执行引擎中途中断"))
         );
+    }
+
+    #[test]
+    fn r43_non_user_cancelled_outcome_reclassifies_as_interrupted_while_user_stays_cancelled() {
+        for code in [
+            "host_shutdown",
+            "host_lease_takeover",
+            "host_handoff_replaced",
+            "lease_lost",
+            "authority_changed",
+            "runtime_authority_changed",
+            "policy_revoked",
+            "authority_check_unavailable",
+            "watcher_lost",
+            "approval_interleaved",
+            "approval_expired",
+            "engine_interrupted",
+        ] {
+            let p = build_matter_presentation(&MatterPresentationInput {
+                matter_id: "m-hist".into(),
+                number: 72,
+                matter_status: "waiting".into(),
+                run_state: Some("settled".into()),
+                execution_outcome: Some(ProjectionOutcome::Cancelled),
+                failure_code: Some(code.into()),
+                verification_status: ProjectionStatus::Skipped,
+                delivery_validity: ProjectionValidity::Valid,
+                finalization_status: FinalizationState::Completed,
+                timeline_status: TimelineState::Acked,
+                ..Default::default()
+            });
+            assert_eq!(p.phase, MatterPresentationPhase::Failed, "{code}");
+            assert_eq!(p.badge_label.zh, "执行中断", "{code}");
+            assert!(p.detail_line.is_some(), "{code}");
+
+            let (sem_code, disp) = semantic_for_matter(MatterSemanticInput {
+                number: 72,
+                title: Some("Check"),
+                matter_status: "waiting",
+                has_open_gate: false,
+                outcome: Some(ProjectionOutcome::Cancelled),
+                verification: ProjectionStatus::Skipped,
+                reason_codes: &[],
+                failure_code: Some(code),
+                finalization: FinalizationState::Completed,
+                timeline: TimelineState::Acked,
+            });
+            assert_eq!(sem_code, "interrupted", "{code}");
+            assert!(disp.zh.contains("执行中断"), "{code}: {}", disp.zh);
+        }
+
+        let user_p = build_matter_presentation(&MatterPresentationInput {
+            matter_id: "m-user".into(),
+            number: 60,
+            matter_status: "waiting".into(),
+            run_state: Some("settled".into()),
+            execution_outcome: Some(ProjectionOutcome::Cancelled),
+            failure_code: Some("user_cancelled".into()),
+            verification_status: ProjectionStatus::Skipped,
+            delivery_validity: ProjectionValidity::Valid,
+            finalization_status: FinalizationState::Completed,
+            timeline_status: TimelineState::Acked,
+            ..Default::default()
+        });
+        assert_eq!(user_p.phase, MatterPresentationPhase::Cancelled);
+        assert_eq!(user_p.badge_label.zh, "已取消");
     }
 }

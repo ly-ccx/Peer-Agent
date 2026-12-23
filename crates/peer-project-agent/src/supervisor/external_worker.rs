@@ -21,6 +21,39 @@ pub(super) fn external(plan: &Value) -> bool {
     )
 }
 
+/// Shared cancellation/interruption taxonomy for both built-in Peer Core and
+/// external workers. Unknown causes are never fabricated as `user_cancelled`.
+pub(super) fn classify_worker_cancel_cause(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some("user_cancelled" | "user_cancel") => "user_cancelled",
+        Some("matter handoff" | "host_handoff_replaced") => "host_handoff_replaced",
+        Some("host_shutdown") => "host_shutdown",
+        Some("host_lease_takeover") => "host_lease_takeover",
+        Some("lease_lost") => "lease_lost",
+        Some("authority_changed" | "runtime_authority_changed") => "authority_changed",
+        Some("policy_revoked") => "policy_revoked",
+        Some("watcher_lost") => "watcher_lost",
+        Some("authority_check_unavailable") => "authority_check_unavailable",
+        Some("approval_interleaved" | "runtime_approval_interleaved") => "approval_interleaved",
+        Some("approval_expired" | "runtime_approval_expired") => "approval_expired",
+        Some("engine_interrupted") => "engine_interrupted",
+        _ => "engine_interrupted",
+    }
+}
+
+pub(super) fn resolve_worker_cancel_cause(
+    lease_lost: bool,
+    plan_reason: Option<&str>,
+) -> &'static str {
+    if lease_lost {
+        "lease_lost"
+    } else {
+        classify_worker_cancel_cause(
+            peer_runtime::harness::worker::current_worker_cancel_cause().or(plan_reason),
+        )
+    }
+}
+
 impl SessionSupervisor {
     /// A foreground wake can fail after promotion but before Core receives the
     /// launch list. No external effects have been dispatched before admission.
@@ -205,8 +238,48 @@ impl SessionSupervisor {
         {
             runtime = runtime.with_external_non_protected_reads(true);
         }
-        let authority =
-            || !local_cancel.is_cancelled() && owns() && access.snapshot().ok() == Some(policy);
+        let owns_check = || -> peer_runtime::harness::AuthorityCheck {
+            use peer_runtime::harness::AuthorityCheck;
+            if let Some(hub) = self.parent_coordination.as_ref() {
+                hub.check_generation(workspace, &host_epoch)
+            } else if owns() {
+                AuthorityCheck::Valid
+            } else {
+                AuthorityCheck::DowngradedOrReplaced("host_lease_takeover")
+            }
+        };
+        let check_bot_authority = || -> peer_runtime::harness::AuthorityCheck {
+            use peer_runtime::harness::AuthorityCheck;
+            match owns_check() {
+                AuthorityCheck::Valid => {}
+                other => return other,
+            }
+            match access.snapshot() {
+                Ok((current_level, _)) => {
+                    if peer_runtime::conversation_host::access_level_rank(current_level)
+                        < peer_runtime::conversation_host::access_level_rank(policy.0)
+                    {
+                        AuthorityCheck::DowngradedOrReplaced("policy_revoked")
+                    } else {
+                        AuthorityCheck::Valid
+                    }
+                }
+                Err(err) if err.0 == "access_identity_invalid" => {
+                    AuthorityCheck::DowngradedOrReplaced("policy_revoked")
+                }
+                Err(_) => AuthorityCheck::TransientError("authority_check_unavailable"),
+            }
+        };
+        // Never include `!local_cancel.is_cancelled()` in `authority`: external
+        // cancellation causes (`host_shutdown`, `lease_lost`, `user_cancelled`,
+        // `host_handoff_replaced`) must exit via `episode.cancel` without being
+        // hijacked as `authority_changed`.
+        let authority = || {
+            !matches!(
+                check_bot_authority(),
+                peer_runtime::harness::AuthorityCheck::DowngradedOrReplaced(_)
+            )
+        };
         let task_commit = (!read_only
             && is_worktree
             && plan["deliveryBinding"]["executionIsolation"] == "worktree"
@@ -545,13 +618,16 @@ impl SessionSupervisor {
         let mut freeze = |identity: &RuntimeFrozenIdentity, session_ref: &str| {
             let _transition = self.transition_lock().map_err(|error| error.code)?;
             let mut latest = self.read_plan(plan_id).map_err(|error| error.code)?;
-            if !owns()
-                || local_cancel.is_cancelled()
-                || access.snapshot().ok() != Some(policy)
-                || latest["delegationOrigin"]["phase"] != "running"
+            if local_cancel.is_cancelled() {
+                return Err("CANCELLED");
+            }
+            if matches!(
+                check_bot_authority(),
+                peer_runtime::harness::AuthorityCheck::DowngradedOrReplaced(_)
+            ) || latest["delegationOrigin"]["phase"] != "running"
                 || latest["deliveryBinding"] != *binding
             {
-                return Err("runtime_authority_changed");
+                return Err("policy_revoked");
             }
             Self::check_episode_generation(plan, &latest).map_err(|error| error.code)?;
             if let (Some(matter), Some(token)) = (matter_id, lease_token)
@@ -861,6 +937,7 @@ impl SessionSupervisor {
                             }),
                             cancel: &local_cancel,
                             authority: &authority,
+                            authority_check: Some(&check_bot_authority),
                             freeze: &mut freeze,
                             observe: &mut observe,
                         },
@@ -1011,21 +1088,7 @@ impl SessionSupervisor {
                 let cause = if lease_lost() {
                     "lease_lost"
                 } else {
-                    match raw_cause {
-                        Some("matter handoff" | "host_handoff_replaced") => "host_handoff_replaced",
-                        Some("host_shutdown") => "host_shutdown",
-                        Some("host_lease_takeover") => "host_lease_takeover",
-                        Some("lease_lost") => "lease_lost",
-                        Some("authority_changed" | "runtime_authority_changed") => {
-                            "authority_changed"
-                        }
-                        Some("approval_interleaved" | "runtime_approval_interleaved") => {
-                            "approval_interleaved"
-                        }
-                        Some("approval_expired" | "runtime_approval_expired") => "approval_expired",
-                        Some("engine_interrupted") => "engine_interrupted",
-                        _ => "user_cancelled",
-                    }
+                    classify_worker_cancel_cause(raw_cause)
                 };
                 let status = if cause == "user_cancelled" {
                     "cancelled"
@@ -1042,12 +1105,28 @@ impl SessionSupervisor {
             Err(error) => {
                 let reason_code = match error {
                     "runtime_authority_changed" => "authority_changed",
+                    "policy_revoked" => "policy_revoked",
+                    "host_lease_takeover" => "host_lease_takeover",
+                    "watcher_lost" => "watcher_lost",
+                    "authority_check_unavailable" => "authority_check_unavailable",
                     "runtime_approval_interleaved" => "approval_interleaved",
                     "runtime_approval_expired" => "approval_expired",
                     "lease_lost" => "lease_lost",
                     other => other,
                 };
-                let mut result = outcome("failed", content, tool_calls, Some(error));
+                let interrupted = matches!(
+                    reason_code,
+                    "authority_changed"
+                        | "policy_revoked"
+                        | "host_lease_takeover"
+                        | "watcher_lost"
+                        | "authority_check_unavailable"
+                        | "approval_interleaved"
+                        | "approval_expired"
+                        | "lease_lost"
+                );
+                let status = if interrupted { "interrupted" } else { "failed" };
+                let mut result = outcome(status, content, tool_calls, Some(error));
                 result.stop["failureReasonCode"] = json!(reason_code);
                 if last_frozen.is_none() {
                     result.stop["failureStage"] = json!("launch");
@@ -1935,5 +2014,51 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
         assert!(lost.is_cancelled());
         assert!(cancel.is_cancelled());
+    }
+
+    #[test]
+    fn r43_cancel_cause_classifier_never_defaults_unknown_to_user_cancelled() {
+        assert_eq!(
+            classify_worker_cancel_cause(Some("user_cancelled")),
+            "user_cancelled"
+        );
+        assert_eq!(
+            classify_worker_cancel_cause(Some("user_cancel")),
+            "user_cancelled"
+        );
+        assert_eq!(
+            classify_worker_cancel_cause(Some("matter handoff")),
+            "host_handoff_replaced"
+        );
+        assert_eq!(
+            classify_worker_cancel_cause(Some("host_shutdown")),
+            "host_shutdown"
+        );
+        assert_eq!(
+            classify_worker_cancel_cause(Some("host_lease_takeover")),
+            "host_lease_takeover"
+        );
+        assert_eq!(
+            classify_worker_cancel_cause(Some("lease_lost")),
+            "lease_lost"
+        );
+        assert_eq!(
+            classify_worker_cancel_cause(Some("policy_revoked")),
+            "policy_revoked"
+        );
+        assert_eq!(
+            classify_worker_cancel_cause(Some("watcher_lost")),
+            "watcher_lost"
+        );
+        assert_eq!(
+            classify_worker_cancel_cause(Some("authority_check_unavailable")),
+            "authority_check_unavailable"
+        );
+        assert_eq!(
+            classify_worker_cancel_cause(Some("aborted")),
+            "engine_interrupted"
+        );
+        assert_eq!(classify_worker_cancel_cause(Some("")), "engine_interrupted");
+        assert_eq!(classify_worker_cancel_cause(None), "engine_interrupted");
     }
 }

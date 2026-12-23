@@ -18,6 +18,7 @@ pub mod controls;
 pub mod conversation;
 mod drafts;
 pub mod fda_guide;
+pub(crate) mod frost_scrollbar;
 pub mod group;
 pub mod i18n;
 pub mod icons;
@@ -1052,7 +1053,7 @@ mod tests {
 
         // Click another Bot row in WorkspaceRoster -> updates active Matter projection.
         app.press("Peer Core 架构师").expect("select codex bot");
-        app.wait_for("根治非置顶 Bot 点击后幽灵 RosterPeek 遮挡")
+        app.wait_for("#791 根治非置顶 Bot 点击后幽灵 RosterPeek 遮挡")
             .expect("codex bot active matter rendered");
 
         // Toggle Work Panel closed via header close icon button, then reopen via header toggle.
@@ -1067,7 +1068,7 @@ mod tests {
         app.press("收起工作现场").expect("isolate the sidebar");
         app.wait_for_gone("项目工作台", std::time::Duration::from_secs(3))
             .unwrap();
-        app.press("根治非置顶 Bot 点击后幽灵 RosterPeek 遮挡")
+        app.press("#791 根治非置顶 Bot 点击后幽灵 RosterPeek 遮挡")
             .expect("press subtask row");
         app.wait_for("id:work-panel")
             .expect("work panel active on subtask click");

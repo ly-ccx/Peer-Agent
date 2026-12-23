@@ -138,6 +138,7 @@ pub(crate) fn extract_image_and_summary(
     (has_image, summary)
 }
 
+#[cfg(test)]
 pub(crate) fn build_turn_index(messages: &[ConversationMessage]) -> Vec<TurnEntry> {
     let mut out = Vec::new();
     for (message_index, msg) in messages.iter().enumerate() {
@@ -235,6 +236,63 @@ pub(crate) fn lens_row_opacity(dist: usize) -> f32 {
     }
 }
 
+pub(crate) fn build_turn_index_iter<'a>(
+    messages: impl IntoIterator<Item = &'a ConversationMessage>,
+) -> Vec<TurnEntry> {
+    let mut out = Vec::new();
+    for (message_index, msg) in messages.into_iter().enumerate() {
+        if msg.role != ConversationRole::User || is_noise_user_message(&msg.content) {
+            continue;
+        }
+        let has_att_img = msg
+            .attachments
+            .iter()
+            .any(|a| a.kind == AttachmentKind::Image);
+        let (has_image, summary) = extract_image_and_summary(&msg.content, has_att_img);
+        if summary.is_empty() && !has_image {
+            continue;
+        }
+        let summary = if summary.is_empty() && has_image {
+            "图片".to_owned()
+        } else {
+            summary
+        };
+        out.push(TurnEntry {
+            message_index,
+            message_id: msg.id.clone(),
+            ordinal: out.len() + 1,
+            summary,
+            timestamp_label: msg.timestamp_label.clone(),
+            has_image,
+        });
+    }
+    out
+}
+
+pub(crate) fn search_matches_iter<'a>(
+    messages: impl IntoIterator<Item = &'a ConversationMessage>,
+    query: &str,
+    turns: &[TurnEntry],
+) -> Vec<SearchHit> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for (message_index, msg) in messages.into_iter().enumerate() {
+        if msg.content.to_lowercase().contains(&needle) {
+            let turn_index = turns.iter().rposition(|t| t.message_index <= message_index);
+            hits.push(SearchHit {
+                message_index,
+                message_id: msg.id.clone(),
+                turn_index,
+            });
+        }
+    }
+    hits
+}
+
+#[cfg(test)]
 pub(crate) fn search_matches(
     messages: &[ConversationMessage],
     query: &str,
@@ -305,11 +363,28 @@ pub fn scrubber_overlay(
         search_open.set(true);
     }
 
-    let turns = computed(move || {
+    // Only rebuild the turn index when user-message anchors change, never on
+    // assistant streaming tokens (zero O(N) Vec<ConversationMessage> clones).
+    let turn_key = computed(move || {
         messages.with(|hist| {
-            let rows: Vec<ConversationMessage> = hist.iter().cloned().collect();
-            build_turn_index(&rows)
+            let mut count = 0usize;
+            let mut last_id = String::new();
+            let mut first_id = String::new();
+            for m in hist.iter() {
+                if m.role == ConversationRole::User {
+                    if first_id.is_empty() {
+                        first_id.clone_from(&m.id);
+                    }
+                    last_id.clone_from(&m.id);
+                    count += 1;
+                }
+            }
+            (hist.len(), count, first_id, last_id)
         })
+    });
+    let turns = computed(move || {
+        let _ = turn_key.get();
+        messages.with_untracked(|hist| build_turn_index_iter(hist.iter()))
     });
     let focus = signal(if capture_lens { 13_usize } else { usize::MAX });
     let hover_open = signal(capture_lens);
@@ -325,12 +400,7 @@ pub fn scrubber_overlay(
         if q.trim().is_empty() {
             return Vec::new();
         }
-        turns.with(|t| {
-            messages.with(|hist| {
-                let rows: Vec<ConversationMessage> = hist.iter().cloned().collect();
-                search_matches(&rows, &q, t)
-            })
-        })
+        turns.with(|t| messages.with(|hist| search_matches_iter(hist.iter(), &q, t)))
     });
     let matched_turns = computed(move || {
         hits.with(|h| {

@@ -127,9 +127,9 @@ pub fn matter_detail_card(
     let p = theme.get().palette();
     let strings = UiStrings::for_locale(locale);
     let columns = crate::ui::columns::current();
-    let wide = crate::ui::work_panel::width().get();
-    let space = columns.window.get() - columns.left();
-    let split = dual(wide, space);
+    let wide = crate::ui::work_panel::width();
+    // Subscribe only to the 660pt split threshold crossing, never 1px drags.
+    let split = computed(move || dual(wide.get(), columns.window.get() - columns.left()));
     let positions = use_context::<Positions>().unwrap_or_default();
     let key = matter_composer::key(detail, None);
     let prev = positions.0.borrow().get(&key).cloned().unwrap_or_default();
@@ -145,14 +145,16 @@ pub fn matter_detail_card(
         entry.raw = raw.get();
     });
     let host = timeline::Host::new(detail);
-    let panel = crate::ui::surface_effects::inspector(theme)
+    let mut panel = crate::ui::surface_effects::inspector(theme)
         .flex_row()
-        .flex_shrink_0();
-    let mut panel = if wide {
-        panel.w_full().min_w_0().flex_1()
-    } else {
-        panel.w(px(columns.right()))
-    };
+        .flex_shrink_0()
+        .style_with(move |s| {
+            if wide.get() {
+                s.w_full().min_w_0().flex_1()
+            } else {
+                s.w(px(columns.right()))
+            }
+        });
     let mut right = view().flex_1().min_w_0().min_h_0().flex_col();
     let d = Rc::new(detail.clone());
     let cb = Rc::new(callbacks.clone());
@@ -160,7 +162,7 @@ pub fn matter_detail_card(
     let open_spec = move || {
         drawer.set(true);
         raw.set(true);
-        if split {
+        if split.get_untracked() {
             spec_scroll.scroll_to_offset(px(0.), false);
         }
     };
@@ -316,43 +318,45 @@ pub fn matter_detail_card(
                     .text_color(p.graphite_mute),
             ),
         );
-    if !split {
-        let name = summary_label(detail);
-        meta = meta.child(
-            view()
-                .rounded(px(12.))
-                .px(px(7.))
-                .h(px(22.))
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .gap(px(4.))
-                .cursor_pointer()
-                .label("任务说明")
-                .on_press(move || drawer.update(|v| *v = !*v))
-                .bg(move || {
-                    if drawer.get() {
-                        p.graphite_base
-                    } else {
-                        p.control_hover
-                    }
-                })
-                .child(text(name).text_size(px(11.)).text_color(move || {
-                    if drawer.get() {
-                        p.paper_sheet
-                    } else {
-                        p.graphite_soft
-                    }
-                }))
-                .child(dynamic(move || {
-                    if drawer.get() {
-                        peer_icon(Icon::ChevronUp, 11., p.paper_sheet)
-                    } else {
-                        peer_icon(Icon::ChevronDown, 11., p.graphite_soft)
-                    }
-                })),
-        );
-    }
+    meta = meta.child(
+        view()
+            .style_with(move |s| if split.get() { s.hidden() } else { s })
+            .rounded(px(12.))
+            .px(px(7.))
+            .h(px(22.))
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .cursor_pointer()
+            .label("任务说明")
+            .on_press(move || drawer.update(|v| *v = !*v))
+            .bg(move || {
+                if drawer.get() {
+                    p.graphite_base
+                } else {
+                    p.control_hover
+                }
+            })
+            .child(
+                text(summary_label(detail))
+                    .text_size(px(11.))
+                    .text_color(move || {
+                        if drawer.get() {
+                            p.paper_sheet
+                        } else {
+                            p.graphite_soft
+                        }
+                    }),
+            )
+            .child(dynamic(move || {
+                if drawer.get() {
+                    peer_icon(Icon::ChevronUp, 11., p.paper_sheet)
+                } else {
+                    peer_icon(Icon::ChevronDown, 11., p.graphite_soft)
+                }
+            })),
+    );
     let header = view()
         .px(px(14.))
         .pb(px(6.))
@@ -373,22 +377,28 @@ pub fn matter_detail_card(
         .child(strip(theme, detail, airspace, &callbacks))
         .child(metadata(theme, detail, &host, &callbacks));
     right = right.child(header);
-    if split {
-        panel = panel.child(
-            view()
-                .w(px((space * 0.36).clamp(320., 360.)))
-                .flex_shrink_0()
-                .border_r_1()
-                .border_color(p.hairline)
-                .child(
-                    scroll()
-                        .flex_1()
-                        .element_ref(&spec_scroll)
-                        .child(spec(theme, strings, detail, raw, true, &callbacks).p(px(16.))),
-                ),
-        );
-    } else {
-        let presence = Presence::popover(move || drawer.get());
+    {
+        let data_split = d.clone();
+        let cb_split = cb.clone();
+        panel =
+            panel.child(dynamic(move || {
+                split.get().then(|| {
+                    view()
+                        .style_with(move |s| {
+                            let space = columns.window.get() - columns.left();
+                            s.w(px((space * 0.36).clamp(320., 360.)))
+                        })
+                        .flex_shrink_0()
+                        .border_r_1()
+                        .border_color(p.hairline)
+                        .child(scroll().flex_1().element_ref(&spec_scroll).child(
+                            spec(theme, strings, &data_split, raw, true, &cb_split).p(px(16.)),
+                        ))
+                })
+            }));
+    }
+    {
+        let presence = Presence::popover(move || !split.get() && drawer.get());
         let data = d.clone();
         let c = cb.clone();
         right = right.child(dynamic(move || {

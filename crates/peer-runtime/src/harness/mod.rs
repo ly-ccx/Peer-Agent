@@ -11,7 +11,7 @@ pub use pool::{CodexLease, RuntimePool};
 mod approval;
 mod authority;
 pub use approval::HarnessApproval;
-pub use authority::AuthorityGuard;
+pub use authority::{AuthorityCheck, AuthorityGuard};
 mod admission;
 pub use admission::{HarnessRole, RuntimeDenied};
 mod claude;

@@ -51,6 +51,7 @@ pub(crate) fn error(error: MatterError) -> Value {
         MatterError::Store(NotFound) => "NOT_FOUND",
         MatterError::Store(SessionOwned) => "SESSION_ALREADY_CLAIMED",
         MatterError::Store(Invalid) => "INVALID_INPUT",
+        MatterError::Store(Busy) => "MATTER_BUSY",
         MatterError::Store(Unavailable) => "MATTER_UNAVAILABLE",
     };
     failure(code)

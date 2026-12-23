@@ -196,6 +196,40 @@ pub(crate) fn accept(s: &mut RuntimeSnapshot, mut d: MatterDetailSnapshot) {
     publish(s, &ws);
 }
 
+fn gate_signature(p: &crate::rpc::ProjectionSnapshot) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for action in &p.actions {
+        if action["kind"] == "decision_gate" {
+            action["actionId"].as_str().hash(&mut hasher);
+            action["version"].as_i64().hash(&mut hasher);
+            action["subject"]["gateId"].as_str().hash(&mut hasher);
+        }
+    }
+    for item in &p.items {
+        let needs_user = item
+            .presentation
+            .as_ref()
+            .is_some_and(|pr| pr.phase == crate::rpc::MatterPresentationPhase::NeedsUser);
+        if needs_user {
+            item.matter_id.hash(&mut hasher);
+            item.action_ids.hash(&mut hasher);
+            if let Some(ref pr) = item.presentation {
+                pr.badge_label.zh.hash(&mut hasher);
+                pr.detail_line
+                    .as_ref()
+                    .map(|d| d.zh.as_str())
+                    .hash(&mut hasher);
+            }
+            item.display
+                .as_ref()
+                .map(|d| d.zh.as_str())
+                .hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 // Single-flight on the bridge worker. Never load artifacts, checkouts or close previews here.
 pub(in crate::state) async fn reconcile(
     rpc: &PeerRpcClient,
@@ -207,7 +241,9 @@ pub(in crate::state) async fn reconcile(
     let Some(p) = snap.projections.get(ws) else {
         return;
     };
-    let stamp = (snap.generation, p.generation, p.snapshot_seq);
+    // Omit cosmetic `snapshot_seq` so background task progress never triggers
+    // full-workspace `project.matter.list` scans.
+    let stamp = (snap.generation, p.generation, gate_signature(p));
     if changed.is_none()
         && !snap
             .matter_details

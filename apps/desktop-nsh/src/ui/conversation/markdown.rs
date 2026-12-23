@@ -292,6 +292,79 @@ pub fn provide_frost_text_view_theme(theme: Signal<FrostTheme>) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_segment(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    seg: MessageSegment,
+    streaming: bool,
+    airspace: OverlayAirspaceCoordinator,
+    on_open_link: Rc<dyn Fn(String)>,
+    on_expand_canvas: crate::ui::canvas::ExpandCanvas,
+) -> View {
+    let p = theme.get().palette();
+    match seg {
+        MessageSegment::Markdown(md) => view().flex_col().min_w_0().child(markdown_content(
+            strings,
+            move || md.clone(),
+            streaming,
+            on_open_link,
+        )),
+        MessageSegment::UnclosedMathSource(raw_tex) => view()
+            .w_full()
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(RADIUS_ROW))
+            .bg(p.paper_sunken)
+            .child(
+                text(raw_tex)
+                    .font_family(FONT_STACK_MONO)
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .text_color(p.graphite_soft),
+            ),
+        MessageSegment::CanvasBlock {
+            title,
+            content: html_body,
+            is_svg,
+            closed,
+        } => inline_canvas_card_rc(
+            theme,
+            strings,
+            title,
+            None,
+            html_body,
+            is_svg,
+            closed,
+            airspace,
+            on_expand_canvas,
+        ),
+        MessageSegment::CanvasFileDirective(directive) => {
+            let title = directive
+                .title
+                .clone()
+                .unwrap_or_else(|| "Canvas".to_owned());
+            let file_note = format!(
+                "<div style='font-size:13px'>{}</div>",
+                directive.file.replace('<', "&lt;")
+            );
+            inline_canvas_card_rc(
+                theme,
+                strings,
+                title,
+                Some(directive.file),
+                file_note,
+                false,
+                true,
+                airspace,
+                None,
+            )
+        }
+        MessageSegment::MermaidBlock { source, closed } => {
+            inline_mermaid_card(theme, strings, source, closed, airspace)
+        }
+    }
+}
+
 /// Renders an incremental Markdown + KaTeX + syntax-highlighted + offline Canvas/Mermaid
 /// assistant reply body.
 #[allow(clippy::too_many_arguments)]
@@ -305,85 +378,60 @@ pub fn rich_markdown_view(
     on_expand_canvas: crate::ui::canvas::ExpandCanvas,
 ) -> View {
     let segments = split_markdown_segments(content, streaming);
-    let p = theme.get().palette();
-
     let mut col = view().flex_col().gap(px(8.0)).min_w_0();
-
     for seg in segments {
-        match seg {
-            MessageSegment::Markdown(md) => {
-                let link_cb = Rc::clone(&on_open_link);
-                col = col.child(markdown_content(
-                    strings,
-                    move || md.clone(),
-                    streaming,
-                    link_cb,
-                ));
-            }
-            MessageSegment::UnclosedMathSource(raw_tex) => {
-                col = col.child(
-                    view()
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(RADIUS_ROW))
-                        .bg(p.paper_sunken)
-                        .child(
-                            text(raw_tex)
-                                .font_family(FONT_STACK_MONO)
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .text_color(p.graphite_soft),
-                        ),
-                );
-            }
-            MessageSegment::CanvasBlock {
-                title,
-                content: html_body,
-                is_svg,
-                closed,
-            } => {
-                col = col.child(inline_canvas_card_rc(
+        col = col.child(render_segment(
+            theme,
+            strings,
+            seg,
+            streaming,
+            airspace,
+            Rc::clone(&on_open_link),
+            on_expand_canvas.clone(),
+        ));
+    }
+    col
+}
+
+/// Renders a streaming assistant body whose closed prefix segments remain mounted
+/// untouched while only the trailing Markdown segment receives token deltas.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn streaming_segments_view(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    prefix: Memo<Vec<MessageSegment>>,
+    tail_source: Memo<Option<String>>,
+    airspace: OverlayAirspaceCoordinator,
+    link: Rc<dyn Fn(String)>,
+    expand: crate::ui::canvas::ExpandCanvas,
+) -> View {
+    let prefix_link = Rc::clone(&link);
+    view()
+        .flex_col()
+        .gap(px(8.0))
+        .min_w_0()
+        .child(dynamic(move || {
+            let segs = prefix.get();
+            let mut col = view().flex_col().gap(px(8.0)).min_w_0();
+            for seg in segs {
+                col = col.child(render_segment(
                     theme,
                     strings,
-                    title,
-                    None,
-                    html_body,
-                    is_svg,
-                    closed,
-                    airspace,
-                    on_expand_canvas.clone(),
-                ));
-            }
-            MessageSegment::CanvasFileDirective(directive) => {
-                let title = directive
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| "Canvas".to_owned());
-                let file_note = format!(
-                    "<div style='font-size:13px'>{}</div>",
-                    directive.file.replace('<', "&lt;")
-                );
-                col = col.child(inline_canvas_card_rc(
-                    theme,
-                    strings,
-                    title,
-                    Some(directive.file),
-                    file_note,
-                    false,
+                    seg,
                     true,
                     airspace,
-                    None,
+                    Rc::clone(&prefix_link),
+                    expand.clone(),
                 ));
             }
-            MessageSegment::MermaidBlock { source, closed } => {
-                col = col.child(inline_mermaid_card(
-                    theme, strings, source, closed, airspace,
-                ));
-            }
-        }
-    }
-
-    col
+            col
+        }))
+        .child(markdown_content(
+            strings,
+            move || tail_source.get().unwrap_or_default(),
+            true,
+            link,
+        ))
 }
 
 fn markdown_content(
@@ -414,18 +462,6 @@ fn markdown_content(
         .on_link_press(move |ev: &TextViewLinkPressEvent| {
             link_cb(ev.url.to_string());
         })
-}
-pub(super) fn streaming_view(
-    strings: UiStrings,
-    source: Memo<Option<String>>,
-    link: Rc<dyn Fn(String)>,
-) -> View {
-    view().flex_col().min_w_0().child(markdown_content(
-        strings,
-        move || source.get().unwrap_or_default(),
-        true,
-        link,
-    ))
 }
 
 #[cfg(test)]

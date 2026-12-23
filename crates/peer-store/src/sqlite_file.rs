@@ -22,6 +22,13 @@ fn quick_check_cache() -> &'static Mutex<HashMap<(u64, u64), FileStamp>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn is_busy_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 fn meta_len_mtime(path: &Path) -> Option<(u64, u128)> {
     let meta = fs::symlink_metadata(path).ok()?;
     let mtime = meta
@@ -49,6 +56,7 @@ fn sqlite_file_stamp(path: &Path) -> Option<FileStamp> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SqliteFileError {
     Unavailable,
+    Busy,
     Changed,
 }
 
@@ -90,7 +98,22 @@ impl SqliteFile {
         } else {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         };
-        self.connect(&self.path, access, busy, 1_048_576, false)
+        self.connect(&self.path, access, busy, 1_048_576, false, false)
+    }
+
+    /// Read-only open for policy checks where unrelated WAL tables (`vault_*`)
+    /// mutate frequently. Full `PRAGMA quick_check` still runs on first open
+    /// and whenever the main database file stamp changes; WAL-only growth does
+    /// not trigger a full-DB scan on every authority revalidation callback.
+    pub fn open_policy_read(&self, busy: Duration) -> Result<Connection, SqliteFileError> {
+        self.connect(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            busy,
+            1_048_576,
+            false,
+            true,
+        )
     }
 
     /// The caller confirms the source generation before and after using this snapshot.
@@ -114,6 +137,7 @@ impl SqliteFile {
             Duration::ZERO,
             length_limit,
             true,
+            false,
         )
     }
 
@@ -124,13 +148,20 @@ impl SqliteFile {
         busy: Duration,
         length_limit: i32,
         snapshot: bool,
+        main_stamp_only: bool,
     ) -> Result<Connection, SqliteFileError> {
         self.check_current()?;
         let c = Connection::open_with_flags(
             path,
             flags | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
-        .map_err(|_| SqliteFileError::Unavailable)?;
+        .map_err(|err| {
+            if is_busy_error(&err) {
+                SqliteFileError::Busy
+            } else {
+                SqliteFileError::Unavailable
+            }
+        })?;
         // A rejected or rolled-back connection must not checkpoint a foreign WAL.
         c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
             .map_err(|_| SqliteFileError::Unavailable)?;
@@ -144,26 +175,48 @@ impl SqliteFile {
         }
         c.busy_timeout(busy)
             .map_err(|_| SqliteFileError::Unavailable)?;
-        c.pragma_update(None, "cache_size", -2048)
-            .map_err(|_| SqliteFileError::Unavailable)?;
+        c.pragma_update(None, "cache_size", -2048).map_err(|err| {
+            if is_busy_error(&err) {
+                SqliteFileError::Busy
+            } else {
+                SqliteFileError::Unavailable
+            }
+        })?;
         if snapshot {
             c.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
                 .map_err(|_| SqliteFileError::Unavailable)?;
             c.execute_batch("PRAGMA temp_store=MEMORY; BEGIN DEFERRED;")
-                .map_err(|_| SqliteFileError::Unavailable)?;
+                .map_err(|err| {
+                    if is_busy_error(&err) {
+                        SqliteFileError::Busy
+                    } else {
+                        SqliteFileError::Unavailable
+                    }
+                })?;
         }
         let key = (self.device, self.inode);
         let stamp = sqlite_file_stamp(&self.path);
         let verified = stamp.is_some_and(|s| {
-            quick_check_cache()
-                .lock()
-                .ok()
-                .is_some_and(|cache| cache.get(&key) == Some(&s))
+            quick_check_cache().lock().ok().is_some_and(|cache| {
+                cache.get(&key).is_some_and(|cached| {
+                    if main_stamp_only {
+                        cached.main_len == s.main_len && cached.main_mtime_ns == s.main_mtime_ns
+                    } else {
+                        *cached == s
+                    }
+                })
+            })
         });
         if !verified {
             let check: String = c
                 .query_row("PRAGMA quick_check", [], |r| r.get(0))
-                .map_err(|_| SqliteFileError::Unavailable)?;
+                .map_err(|err| {
+                    if is_busy_error(&err) {
+                        SqliteFileError::Busy
+                    } else {
+                        SqliteFileError::Unavailable
+                    }
+                })?;
             if check != "ok" {
                 if let Ok(mut cache) = quick_check_cache().lock() {
                     cache.remove(&key);

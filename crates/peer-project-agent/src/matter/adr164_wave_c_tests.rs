@@ -847,6 +847,7 @@ async fn r07e_1_five_engine_non_git_full_local_objective_evidence_and_redaction(
                     prompt_without_control: None,
                     cancel: &cancel,
                     authority: &holds,
+                    authority_check: None,
                     freeze: &mut freeze,
                     observe: &mut observe,
                 },

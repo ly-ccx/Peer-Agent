@@ -3914,23 +3914,43 @@ impl SessionSupervisor {
             return Ok(());
         }
         let at = now_iso();
-        plan["status"] = json!("cancelled");
+        let latest_reason = plan["delegationOrigin"]["cancellation"]["reason"]
+            .as_str()
+            .map(str::to_owned);
+        let cause = external_worker::resolve_worker_cancel_cause(false, latest_reason.as_deref());
+        let terminal = if cause == "user_cancelled" {
+            "cancelled"
+        } else {
+            "interrupted"
+        };
+        plan["status"] = json!(terminal);
         plan["updatedAt"] = json!(at);
-        plan["delegationOrigin"]["phase"] = json!("cancelled");
+        plan["delegationOrigin"]["phase"] = json!(terminal);
         plan["delegationOrigin"]["cancellation"] = json!({
             "operationId": uuid::Uuid::new_v4().to_string(),
-            "reason": "aborted",
+            "reason": cause,
             "phase": "completed",
             "requestedAt": at,
             "completedAt": at,
         });
+        if terminal == "interrupted" {
+            plan["failure"] = json!({
+                "code": cause,
+                "at": at,
+                "diagnostic": {
+                    "failureStage": "execution",
+                    "failureReasonCode": cause,
+                    "deliveryReasonCode": cause,
+                },
+            });
+        }
         if plan["runner"].is_object() {
-            plan["runner"]["status"] = json!("cancelled");
+            plan["runner"]["status"] = json!(terminal);
         }
         if let Some(tasks) = plan["tasks"].as_array_mut() {
             for t in tasks {
                 if !matches!(t["status"].as_str(), Some("completed" | "failed")) {
-                    t["status"] = json!("cancelled");
+                    t["status"] = json!(terminal);
                 }
             }
         }
@@ -4946,21 +4966,50 @@ impl SessionSupervisor {
                 }
             }
             let question = conv_out.parent_question;
-            let status: &'static str = match conv_out.error {
-                _ if cancel.is_cancelled() => "cancelled",
-                None if question.is_some() => "waiting_agent",
-                None => "completed",
-                Some("CANCELLED") => "cancelled",
-                Some(_) => "failed",
+            let is_cancelled_exit = cancel.is_cancelled() || conv_out.error == Some("CANCELLED");
+            let lease_was_lost = worker_lease.as_ref().is_some_and(|l| l.token().is_none());
+            let has_question = question.is_some();
+            let mut stop = json!({"error": conv_out.error, "parentQuestion": question.map(|q| {
+                json!({"id": q.call_id, "text": q.question, "payload":q.payload})
+            })});
+            let status: &'static str = if is_cancelled_exit {
+                let latest_reason = self
+                    .read_plan(&plan_id)
+                    .ok()
+                    .and_then(|p| {
+                        p["delegationOrigin"]["cancellation"]["reason"]
+                            .as_str()
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        plan["delegationOrigin"]["cancellation"]["reason"]
+                            .as_str()
+                            .map(str::to_owned)
+                    });
+                let cause = external_worker::resolve_worker_cancel_cause(
+                    lease_was_lost,
+                    latest_reason.as_deref(),
+                );
+                stop["failureReasonCode"] = json!(cause);
+                if cause == "user_cancelled" {
+                    "cancelled"
+                } else {
+                    "interrupted"
+                }
+            } else {
+                match conv_out.error {
+                    None if has_question => "waiting_agent",
+                    None => "completed",
+                    Some(_) => "failed",
+                }
             };
+            stop["status"] = json!(status);
             (
                 EpisodeOutcome {
                     status,
                     content: conv_out.content,
                     tool_calls: conv_out.turns,
-                    stop: json!({"status": status, "error": conv_out.error, "parentQuestion": question.map(|q| {
-                        json!({"id": q.call_id, "text": q.question, "payload":q.payload})
-                    })}),
+                    stop,
                     failure_detail: conv_out.failure_detail,
                     usage: conv_out.usage,
                     lifetime_usage: conv_out.lifetime_usage,
@@ -6448,9 +6497,13 @@ impl SessionSupervisor {
                 }
                 if origin == SessionControlOrigin::ProjectAgentCleanup {
                     plan["delegationOrigin"]["cancellation"]["initiator"] = json!("project_agent");
-                } else {
+                } else if origin == SessionControlOrigin::User {
                     plan["delegationOrigin"]["cancellation"]["disposition"] =
                         json!("user_withdrawn");
+                } else {
+                    plan["delegationOrigin"]["cancellation"]["initiator"] = json!("project_agent");
+                    plan["delegationOrigin"]["cancellation"]["disposition"] =
+                        json!("host_handoff_replaced");
                 }
                 if plan["runner"].is_object() {
                     plan["runner"]["status"] = json!("cancelled");

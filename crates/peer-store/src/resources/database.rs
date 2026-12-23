@@ -28,7 +28,7 @@ fn schema() -> &'static Value {
 }
 fn mapped(error: SqliteFileError) -> ResourceError {
     match error {
-        SqliteFileError::Unavailable => ResourceError::Unavailable,
+        SqliteFileError::Unavailable | SqliteFileError::Busy => ResourceError::Unavailable,
         SqliteFileError::Changed => ResourceError::Changed,
     }
 }

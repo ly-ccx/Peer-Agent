@@ -501,61 +501,11 @@ pub(super) fn is_readonly_inspection_command(command: &str) -> bool {
     let Some(batch) = crate::providers::shell::diagnostic::commands(command) else {
         return false;
     };
-    if batch.is_empty() {
-        return false;
-    }
-    batch.iter().all(|argv| {
-        let Some(prog) = argv.first().map(String::as_str) else {
-            return false;
-        };
-        match prog {
-            "rg" | "grep" | "cat" | "head" | "tail" | "wc" | "ls" | "find" | "stat" | "pwd" => true,
-            "sed" => {
-                argv.iter().any(|a| a == "-n")
-                    && !argv.iter().any(|a| {
-                        a == "-i"
-                            || a.starts_with("-i")
-                            || a == "--in-place"
-                            || a.starts_with("--in-place=")
-                    })
-            }
-            "git" => {
-                let mut rest = argv.iter().skip(1).peekable();
-                while let Some(arg) = rest.peek().copied() {
-                    if arg == "-C" || arg == "--no-pager" {
-                        rest.next();
-                        if arg == "-C" {
-                            rest.next();
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                let Some(sub) = rest.next().map(String::as_str) else {
-                    return false;
-                };
-                matches!(
-                    sub,
-                    "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "branch"
-                ) && !rest.any(|a| {
-                    a == "--output"
-                        || a.starts_with("--output=")
-                        || a == "-D"
-                        || a == "-d"
-                        || a == "-m"
-                        || a == "-M"
-                        || a == "--delete"
-                        || a == "--move"
-                        || a == "--force"
-                        || a == "-f"
-                        || a == "--ext-diff"
-                        || a == "--exec-path"
-                        || a.starts_with("--exec-path=")
-                })
-            }
-            _ => false,
-        }
-    })
+    !batch.is_empty()
+        && batch.iter().all(|argv| {
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            crate::providers::shell::diagnostic::is_readonly_shell_argv(&refs)
+        })
 }
 
 pub(super) fn readonly_command_cwd<'a>(

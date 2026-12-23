@@ -53,7 +53,7 @@ pub fn work_panel_card(
     let projection = computed(move || {
         fields
             .zip(workspace.as_ref())
-            .and_then(|(f, ws)| f.projections.with(|p| p.get(&ws.0).cloned()))
+            .and_then(|(f, ws)| f.projection(&ws.0).get())
             .or_else(|| projection.clone())
     });
 
@@ -66,9 +66,9 @@ pub fn work_panel_card(
                 p.as_ref().map(|p| {
                     (
                         p.generation,
-                        p.items
-                            .iter()
-                            .map(|m| (m.matter_id.clone(), m.updated_at.clone()))
+                        p.active_items()
+                            .into_iter()
+                            .map(|m| m.matter_id.clone())
                             .collect::<Vec<_>>(),
                     )
                 })
@@ -277,10 +277,20 @@ fn matter_row(
     p: FrostPalette,
 ) -> View {
     let matter_id = item.matter_id.clone();
-    let title = item.display_title(locale).to_owned();
+    // Single-source rendering: pure title on line 1 (no duplicated `· 状态` suffix),
+    // authoritative badge (+ brief interruption detail when failed/interrupted) on line 2.
+    let title = item.pure_title(locale);
     let badge_text = item.authoritative_badge(locale).to_owned();
+    let detail_text = item
+        .presentation
+        .as_ref()
+        .filter(|pr| pr.phase == crate::rpc::MatterPresentationPhase::Failed)
+        .and_then(|_| item.detail_line(locale))
+        .map(str::to_owned);
     let tone = item.tone();
-    let elapsed = item.formatted_duration();
+    let elapsed_fallback = item.formatted_duration();
+    let elapsed_sig =
+        use_context::<super::runtime_fields::RuntimeFields>().map(|f| f.matter_elapsed(&matter_id));
     let hover_bg = p.paper_hover;
 
     view()
@@ -322,13 +332,19 @@ fn matter_row(
                         .flex_row()
                         .items_center()
                         .gap(px(5.0))
+                        .min_w_0()
                         .child(status_dot(tone, 6.0, None, p))
                         .when(!badge_text.is_empty(), |v| {
                             v.child(
-                                text(badge_text)
-                                    .text_size(px(FONT_SIZE_MICRO))
-                                    .truncate()
-                                    .text_color(p.graphite_soft),
+                                text(match detail_text {
+                                    Some(ref detail) if detail != &badge_text => {
+                                        format!("{badge_text} · {detail}")
+                                    }
+                                    _ => badge_text,
+                                })
+                                .text_size(px(FONT_SIZE_MICRO))
+                                .truncate()
+                                .text_color(p.graphite_soft),
                             )
                         }),
                 ),
@@ -339,14 +355,16 @@ fn matter_row(
                 .items_center()
                 .gap(px(4.0))
                 .flex_shrink_0()
-                .when(!elapsed.is_empty(), |v| {
-                    v.child(
-                        text(elapsed)
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .whitespace_nowrap()
-                            .text_color(p.graphite_fade),
-                    )
-                })
+                .child(
+                    text(move || {
+                        elapsed_sig
+                            .map(|s| s.get())
+                            .unwrap_or_else(|| elapsed_fallback.clone())
+                    })
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .whitespace_nowrap()
+                    .text_color(p.graphite_fade),
+                )
                 .child(peer_icon(PeerIconName::ChevronRight, 13.0, p.graphite_fade)),
         )
 }

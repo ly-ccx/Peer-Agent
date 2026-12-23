@@ -20,10 +20,9 @@ impl Drop for Publisher {
     }
 }
 
-pub(super) fn watch_directories(
-    paths: &[&Path],
-    tx: watch::Sender<bool>,
-) -> Result<Subscription, StoreError> {
+const RETRY_BACKOFFS_MS: [u64; 3] = [100, 300, 1000];
+
+fn build_watcher(paths: &[PathBuf]) -> Result<AsyncFd<Watcher>, StoreError> {
     let mut watcher = Watcher::new().map_err(|_| StoreError::ReadFailed)?;
     for path in paths {
         watcher
@@ -38,27 +37,58 @@ pub(super) fn watch_directories(
             .map_err(|_| StoreError::ReadFailed)?;
     }
     watcher.watch().map_err(|_| StoreError::ReadFailed)?;
-    let socket =
-        AsyncFd::with_interest(watcher, Interest::READABLE).map_err(|_| StoreError::ReadFailed)?;
+    AsyncFd::with_interest(watcher, Interest::READABLE).map_err(|_| StoreError::ReadFailed)
+}
+
+pub(super) fn watch_directories(
+    paths: &[&Path],
+    tx: watch::Sender<bool>,
+) -> Result<Subscription, StoreError> {
+    let owned_paths: Vec<PathBuf> = paths.iter().map(|p| (*p).to_owned()).collect();
+    let mut socket = build_watcher(&owned_paths)?;
     let publisher = Publisher(tx);
     Ok(Subscription(tokio::spawn(async move {
-        while let Ok(mut ready) = socket.readable().await {
-            let mut changed = false;
-            while let Some(event) = socket.get_ref().poll(None) {
-                if matches!(
-                    event.data,
-                    EventData::Error(_)
-                        | EventData::Vnode(Vnode::Delete | Vnode::Rename | Vnode::Revoke)
-                ) {
-                    // This watch no longer covers the authoritative path.
-                    return;
+        let mut retries = 0usize;
+        'outer: loop {
+            while let Ok(mut ready) = socket.readable().await {
+                let mut changed = false;
+                let mut transient_error = false;
+                while let Some(event) = socket.get_ref().poll(None) {
+                    match event.data {
+                        EventData::Vnode(Vnode::Delete | Vnode::Rename | Vnode::Revoke) => {
+                            // The authoritative directory itself was removed or replaced.
+                            return;
+                        }
+                        EventData::Error(_) => {
+                            transient_error = true;
+                        }
+                        _ => {
+                            changed = true;
+                        }
+                    }
                 }
-                changed = true;
+                ready.clear_ready();
+                if transient_error {
+                    break;
+                }
+                retries = 0;
+                if changed {
+                    publisher.0.send_modify(|_| {});
+                }
             }
-            ready.clear_ready();
-            if changed {
-                publisher.0.send_modify(|_| {});
+            // Retry bounded re-subscription on transient kqueue EventData::Error
+            // rather than dropping Publisher and killing every live worker at once.
+            while retries < RETRY_BACKOFFS_MS.len() {
+                let delay = Duration::from_millis(RETRY_BACKOFFS_MS[retries]);
+                retries += 1;
+                tokio::time::sleep(delay).await;
+                if let Ok(rebuilt) = build_watcher(&owned_paths) {
+                    socket = rebuilt;
+                    publisher.0.send_modify(|_| {});
+                    continue 'outer;
+                }
             }
+            return;
         }
     })))
 }

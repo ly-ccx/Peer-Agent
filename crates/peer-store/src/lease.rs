@@ -14,7 +14,8 @@ use tempfile::NamedTempFile;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const HOST_LEASE_HEARTBEAT_MS: i64 = 5_000;
-pub const HOST_LEASE_STALE_MS: i64 = 20_000;
+pub const HOST_LEASE_STALE_MS: i64 = 60_000;
+const HOST_LEASE_REWRITE_MAX_MS: i64 = 10_000;
 
 /// Supplied by the host composition root, never deserialized from model input.
 pub struct HostIdentity {
@@ -345,7 +346,8 @@ impl LeaseToken {
     /// ordinary heartbeat in the same pass. Never defer generation validation.
     pub(crate) fn heartbeat_idle(&mut self, now: i64) -> Result<(), StoreError> {
         let last = millis(&self.record.heartbeat_at)?;
-        if now < last || now.saturating_sub(last) >= HOST_LEASE_STALE_MS / 2 {
+        let rewrite_interval = (HOST_LEASE_STALE_MS / 2).min(HOST_LEASE_REWRITE_MAX_MS);
+        if now < last || now.saturating_sub(last) >= rewrite_interval {
             return self.heartbeat(now);
         }
         if self.current()?.record != self.record {

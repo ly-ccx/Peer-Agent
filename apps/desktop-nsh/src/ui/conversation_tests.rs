@@ -480,11 +480,13 @@ fn send_message_never_flashes_above_composer() {
 #[test]
 fn unknown_has_one_versioned_action_then_separate_confirmation() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut app, b, ws) = mount(
+    let b = RuntimeBridge::new_isolated();
+    let mut worker = b.test_worker();
+    let (mut app, b, ws) = mount_with(
         json!({"messages":[{"id":"m","role":"user","inputId":"input","content":"检查记录"}]}),
         860.,
+        b,
     );
-    let mut worker = b.test_worker();
     b.update_snapshot(|s|{
         let logical=default_bot(&s.bots).unwrap().effective_conversation_id();
         s.conversations.get_mut(&ws).unwrap().logical_conversation_id=logical.clone();

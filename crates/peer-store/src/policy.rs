@@ -134,16 +134,28 @@ impl PolicyStore {
         let file = crate::sqlite_file::SqliteFile::existing(
             &self.home.join("project-runtime/bot-access.sqlite"),
         )
-        .map_err(|_| StoreError::PolicyUnavailable)?;
-        file.open(write, Duration::from_secs(3))
-            .map_err(|_| StoreError::PolicyUnavailable)
+        .map_err(|err| match err {
+            crate::sqlite_file::SqliteFileError::Busy => StoreError::LockBusy,
+            crate::sqlite_file::SqliteFileError::Changed => StoreError::VersionChanged,
+            crate::sqlite_file::SqliteFileError::Unavailable => StoreError::PolicyUnavailable,
+        })?;
+        let opened = if write {
+            file.open(true, Duration::from_secs(3))
+        } else {
+            file.open_policy_read(Duration::from_secs(3))
+        };
+        opened.map_err(|err| match err {
+            crate::sqlite_file::SqliteFileError::Busy => StoreError::LockBusy,
+            crate::sqlite_file::SqliteFileError::Changed => StoreError::VersionChanged,
+            crate::sqlite_file::SqliteFileError::Unavailable => StoreError::PolicyUnavailable,
+        })
     }
 
     fn connect(&self, write: bool) -> Result<Connection, StoreError> {
         let preflight = self.open_existing(false)?;
         preflight
             .execute_batch("BEGIN DEFERRED")
-            .map_err(|_| StoreError::PolicyUnavailable)?;
+            .map_err(policy_sql_error)?;
         initialize::require_initialized(&preflight)?;
         if !write {
             return Ok(preflight);
@@ -160,7 +172,7 @@ impl PolicyStore {
         let conversation = self.profile(workspace_id)?;
         let connection = self.connect(false)?;
         let policy = current(&connection, workspace_id)?;
-        if policy.conversation_id != conversation || self.profile(workspace_id)? != conversation {
+        if policy.conversation_id != conversation {
             return Err(StoreError::OutOfScope);
         }
         Ok(policy)
@@ -228,6 +240,17 @@ fn finish_write(connection: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+pub(super) fn policy_sql_error(err: rusqlite::Error) -> StoreError {
+    if matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    ) {
+        StoreError::LockBusy
+    } else {
+        StoreError::PolicyUnavailable
+    }
+}
+
 fn current(connection: &Connection, workspace_id: &str) -> Result<BotAccessPolicy, StoreError> {
     current_optional(connection, workspace_id)?.ok_or(StoreError::PolicyUnavailable)
 }
@@ -238,7 +261,7 @@ fn current_optional(
     let row: Option<(String, String, i64, String, String, String)> = connection.query_row(
         "SELECT workspaceId,conversationId,revision,accessLevel,updatedAt,source FROM access_policy WHERE workspaceId=?1 ORDER BY revision DESC LIMIT 1",
         [workspace_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).optional()
-        .map_err(|_| StoreError::PolicyUnavailable)?;
+        .map_err(policy_sql_error)?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -323,5 +346,59 @@ impl PolicyStore {
         Ok(Some(
             serde_json::json!({"id":l,"workspaceId":w,"role":"project_agent","mode":"project_agent","workspacePath":folder,"registrationId":bot,"registrationLocator":locator}),
         ))
+    }
+}
+
+#[cfg(test)]
+mod r43_tests {
+    use super::*;
+
+    #[test]
+    fn r43_policy_sql_error_distinguishes_busy_and_policy_read_handles_wal() {
+        assert_eq!(
+            policy_sql_error(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            )),
+            StoreError::LockBusy
+        );
+        assert_eq!(
+            policy_sql_error(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+                None,
+            )),
+            StoreError::LockBusy
+        );
+        assert_eq!(
+            policy_sql_error(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                None,
+            )),
+            StoreError::PolicyUnavailable
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("bot-access.sqlite");
+        let wconn = Connection::open(&db).unwrap();
+        wconn
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE vault_rules (id INTEGER PRIMARY KEY, val TEXT);
+                 INSERT INTO vault_rules VALUES (1, 'v1');",
+            )
+            .unwrap();
+        let f1 = crate::sqlite_file::SqliteFile::existing(&db).unwrap();
+        let c1 = f1.open_policy_read(Duration::from_millis(500)).unwrap();
+        drop(c1);
+        // Write to unrelated WAL table `vault_rules` without checkpointing main DB.
+        wconn
+            .execute("INSERT INTO vault_rules VALUES (2, 'v2')", [])
+            .unwrap();
+        let f2 = crate::sqlite_file::SqliteFile::existing(&db).unwrap();
+        let c2 = f2.open_policy_read(Duration::from_millis(500)).unwrap();
+        let count: i64 = c2
+            .query_row("SELECT count(*) FROM vault_rules", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
     }
 }

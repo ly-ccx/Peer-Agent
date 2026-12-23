@@ -102,7 +102,21 @@ fn policy_error(error: peer_store::StoreError) -> &'static str {
         peer_store::StoreError::OutOfScope
         | peer_store::StoreError::NotFound
         | peer_store::StoreError::InvalidInput => "access_identity_invalid",
+        peer_store::StoreError::LockBusy | peer_store::StoreError::VersionChanged => {
+            "access_policy_busy"
+        }
         _ => "access_policy_unavailable",
+    }
+}
+
+/// Rank of a Bot's local access level (higher = broader permissions).
+/// Only strict downgrades or identity replacement invalidate a running Worker.
+pub fn access_level_rank(level: LocalAccessLevel) -> u8 {
+    match level {
+        LocalAccessLevel::RestrictedLocal => 0,
+        LocalAccessLevel::AskBeforeLocal => 1,
+        LocalAccessLevel::SessionLocal => 2,
+        LocalAccessLevel::FullLocal => 3,
     }
 }
 

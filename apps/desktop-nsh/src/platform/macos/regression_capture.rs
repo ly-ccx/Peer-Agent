@@ -2,6 +2,14 @@
 use super::*;
 pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
     let (paper, dark) = match suite {
+        "r43-work-panel-single-status-and-interrupted" => (
+            "r43-work-panel-single-status-and-interrupted-paper-2x.png",
+            "r43-work-panel-single-status-and-interrupted-obsidian-2x.png",
+        ),
+        "r43-chat-scrollbar-inset-above-dock" => (
+            "r43-chat-scrollbar-inset-above-dock-paper-2x.png",
+            "r43-chat-scrollbar-inset-above-dock-obsidian-2x.png",
+        ),
         "r42-needs-you-breaker-visible-all-surfaces" => (
             "r42-needs-you-breaker-visible-all-surfaces-paper-2x.png",
             "r42-needs-you-breaker-visible-all-surfaces-obsidian-2x.png",
@@ -495,6 +503,8 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                         | "r26-approval-and-gate"
                         | "r26-main-align"
                         | "r42-needs-you-breaker-visible-all-surfaces"
+                        | "r43-work-panel-single-status-and-interrupted"
+                        | "r43-chat-scrollbar-inset-above-dock"
                 ) {
                     0
                 } else {
@@ -578,6 +588,14 @@ fn scene(suite: &str) -> &str {
 }
 pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
     let suite = scene(suite);
+    if suite == "r43-work-panel-single-status-and-interrupted" {
+        prepare_r43_work_panel_single_status(s);
+        return;
+    }
+    if suite == "r43-chat-scrollbar-inset-above-dock" {
+        prepare_r43_scrollbar_inset(s);
+        return;
+    }
     if suite == "r42-needs-you-breaker-visible-all-surfaces" {
         prepare_r42_needs_you(s);
         return;
@@ -1913,6 +1931,143 @@ fn prepare_r41_scrubber(s: &mut crate::state::RuntimeSnapshot) {
     let thread = s.conversations.entry(ws).or_default();
     thread.messages = decoded.messages.into();
     thread.has_older = false;
+}
+
+fn prepare_r43_work_panel_single_status(s: &mut crate::state::RuntimeSnapshot) {
+    use crate::rpc::{
+        LocalizedText, MatterPresentationPhase, MatterPresentationTone, MatterPresentationV1,
+        MatterProjectionItem,
+    };
+    prepare_r42_needs_you(s);
+    let ws = s.bots[0].workspace_id.clone();
+    if let Some(proj) = s.projections.get_mut(&ws) {
+        // Deliberately populate `display.zh` with legacy `· 状态` suffixes to prove
+        // `work_panel.rs` renders pure titles with zero duplicated suffix.
+        for item in &mut proj.items {
+            if item.number == Some(71) {
+                item.display = Some(LocalizedText {
+                    zh: "#71 排查 #68 查看变更对比无法定位未提交改动 · 需要拍板".into(),
+                    en: "#71 Investigate #68 diff view · Decision required".into(),
+                });
+            } else if item.number == Some(73) {
+                item.display = Some(LocalizedText {
+                    zh: "#73 核验 r43 伪吊销治理与防闪重构 · 任务进行中".into(),
+                    en: "#73 Verify r43 authority and flicker fixes · In progress".into(),
+                });
+                item.title = "核验 r43 伪吊销治理与防闪重构".into();
+            }
+        }
+        proj.items.push(MatterProjectionItem {
+            matter_id: "m-75".into(),
+            number: Some(75),
+            title: "修复自然语言配置执行引擎与默认参数".into(),
+            display: Some(LocalizedText {
+                zh: "#75 修复自然语言配置执行引擎与默认参数 · 执行失败".into(),
+                en: "#75 Fix natural language engine config · Failed".into(),
+            }),
+            presentation: Some(MatterPresentationV1 {
+                phase: MatterPresentationPhase::Failed,
+                tone: MatterPresentationTone::Danger,
+                badge_label: LocalizedText {
+                    zh: "执行中断".into(),
+                    en: "Interrupted".into(),
+                },
+                detail_line: Some(LocalizedText {
+                    zh: "运行授权已变更，本轮已安全停止".into(),
+                    en: "Runtime authorization changed; stopped safely".into(),
+                }),
+                duration_ms: Some(480_000),
+            }),
+            elapsed_label: Some("8m".into()),
+            archived: true,
+            ..Default::default()
+        });
+        proj.items.push(MatterProjectionItem {
+            matter_id: "m-72".into(),
+            number: Some(72),
+            title: "在 r42 上复核只读 git 排查与历史读取".into(),
+            display: Some(LocalizedText {
+                zh: "#72 在 r42 上复核只读 git 排查与历史读取 · 已取消".into(),
+                en: "#72 Verify readonly git history on r42 · Cancelled".into(),
+            }),
+            presentation: Some(MatterPresentationV1 {
+                phase: MatterPresentationPhase::Failed,
+                tone: MatterPresentationTone::Danger,
+                badge_label: LocalizedText {
+                    zh: "执行中断".into(),
+                    en: "Interrupted".into(),
+                },
+                detail_line: Some(LocalizedText {
+                    zh: "执行租约已失效，本轮已安全停止".into(),
+                    en: "Execution lease expired; stopped safely".into(),
+                }),
+                duration_ms: Some(14_000),
+            }),
+            elapsed_label: Some("14s".into()),
+            archived: true,
+            ..Default::default()
+        });
+        proj.items.push(MatterProjectionItem {
+            matter_id: "m-60".into(),
+            number: Some(60),
+            title: "旧草稿（用户手动取消）".into(),
+            display: Some(LocalizedText {
+                zh: "#60 旧草稿（用户手动取消） · 已取消".into(),
+                en: "#60 Old draft (user cancelled) · Cancelled".into(),
+            }),
+            presentation: Some(MatterPresentationV1 {
+                phase: MatterPresentationPhase::Cancelled,
+                tone: MatterPresentationTone::Neutral,
+                badge_label: LocalizedText {
+                    zh: "已取消".into(),
+                    en: "Cancelled".into(),
+                },
+                detail_line: None,
+                duration_ms: Some(120_000),
+            }),
+            elapsed_label: Some("2m".into()),
+            archived: true,
+            ..Default::default()
+        });
+        proj.archived_total = 3;
+    }
+    if let Some(conv) = s.conversations.get_mut(&ws) {
+        conv.needs_you_banner = None;
+    }
+}
+
+fn prepare_r43_scrollbar_inset(s: &mut crate::state::RuntimeSnapshot) {
+    use serde_json::json;
+    prepare_r42_needs_you(s);
+    let ws = s.bots[0].workspace_id.clone();
+    let mut rows = Vec::new();
+    for i in 1..=9 {
+        rows.push(json!({
+            "id": format!("u-{i}"),
+            "kind": "user_input",
+            "createdAt": format!("2026-12-23T12:{i:02}:00Z"),
+            "content": format!("第 {i} 轮排查：请检查 r43 全界面防闪信号与滚动条位置是否稳定。")
+        }));
+        rows.push(json!({
+            "id": format!("a-{i}"),
+            "kind": "agent_reply",
+            "createdAt": format!("2026-12-23T12:{i:02}:18Z"),
+            "content": format!("第 {i} 轮结果：已完成信号分片与 `same_layout` 瘦身，中栏滚动条已严格止于浮动输入坞上方，不再压住停止按钮。")
+        }));
+    }
+    if let Some(conv) = s.conversations.get_mut(&ws) {
+        conv.messages = crate::rpc::decode_read_conversation(&json!({ "messages": rows }))
+            .messages
+            .into();
+        conv.needs_you_banner = None;
+        conv.decisions.clear();
+        conv.live_turn = Some(crate::rpc::LiveTurnStreamState {
+            turn_id: "live-r43".into(),
+            phase: "generating".into(),
+            finished: false,
+            ..Default::default()
+        });
+    }
 }
 
 fn prepare_r42_needs_you(s: &mut crate::state::RuntimeSnapshot) {

@@ -407,7 +407,7 @@ impl MatterStore {
         token: i64,
         now_ms: i64,
     ) -> LeaseBeatStatus {
-        match self.command_classified(scope, |tx| {
+        match self.command_classified_no_compat(scope, |tx| {
             Self::heartbeat_run_lease_in_tx(tx, scope, run_id, token, now_ms)
         }) {
             Ok(_) => LeaseBeatStatus::Ok,

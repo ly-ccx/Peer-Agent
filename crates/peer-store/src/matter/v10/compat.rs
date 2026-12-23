@@ -24,6 +24,7 @@ fn local(e: Error) -> E {
             found,
             supported: 10,
         },
+        Error::Sql(ref sql_err) if is_sqlite_busy(sql_err) => E::Busy,
         _ => E::Unavailable,
     }
 }
@@ -47,17 +48,41 @@ impl MatterStore {
         };
         lookup(self.home()?, scope).map(Some).ok_or(E::NotFound)
     }
+    #[cfg(test)]
     pub(in crate::matter) fn command_classified<T>(
         &self,
         scope: &str,
         apply: impl FnOnce(&MatterWrite<'_>) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, RawCommandError> {
-        let bot = self.bot(scope).map_err(|_| RawCommandError::Store)?;
+        self.command_classified_inner(scope, true, apply)
+    }
+    pub(in crate::matter) fn command_classified_no_compat<T>(
+        &self,
+        scope: &str,
+        apply: impl FnOnce(&MatterWrite<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, RawCommandError> {
+        self.command_classified_inner(scope, false, apply)
+    }
+    fn command_classified_inner<T>(
+        &self,
+        scope: &str,
+        with_compat: bool,
+        apply: impl FnOnce(&MatterWrite<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, RawCommandError> {
+        let bot = self.bot(scope).map_err(|err| match err {
+            E::Busy => RawCommandError::Busy,
+            _ => RawCommandError::Store,
+        })?;
         let mut k = MatterKernelV10::open_live(self.home().map_err(|_| RawCommandError::Store)?)
             .map_err(local_raw)?;
         let lease = crate::HostLeaseStore::new(self.home().map_err(|_| RawCommandError::Store)?)
             .inspect(scope)
-            .map_err(|_| RawCommandError::Store)?
+            .map_err(|err| match err {
+                crate::StoreError::LockBusy
+                | crate::StoreError::VersionChanged
+                | crate::StoreError::ReadFailed => RawCommandError::Busy,
+                _ => RawCommandError::Store,
+            })?
             .filter(|l| l.pid == std::process::id())
             .ok_or(RawCommandError::Store)?;
         let state = k
@@ -70,8 +95,12 @@ impl MatterStore {
             generation: state.generation,
             now: chrono::Utc::now().timestamp_millis(),
         };
-        k.admit(bot.as_deref())
-            .map_err(|_| RawCommandError::Store)?;
+        if with_compat {
+            k.admit(bot.as_deref()).map_err(|err| match err {
+                E::Busy => RawCommandError::Busy,
+                _ => RawCommandError::Store,
+            })?;
+        }
         let tx =
             k.db.transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| {
@@ -81,7 +110,10 @@ impl MatterStore {
                         RawCommandError::Store
                     }
                 })?;
-        erasure::check_pending(&tx).map_err(|_| RawCommandError::Store)?;
+        erasure::check_pending(&tx).map_err(|err| match err {
+            E::Busy => RawCommandError::Busy,
+            _ => RawCommandError::Store,
+        })?;
         f.check(&tx).map_err(local_raw)?;
         let started = std::time::Instant::now();
         let before = tx.total_changes();
@@ -94,7 +126,10 @@ impl MatterStore {
             },
             hook: self.hook,
         })
-        .map_err(|_| RawCommandError::Store)?;
+        .map_err(|err| match err {
+            E::Busy => RawCommandError::Busy,
+            _ => RawCommandError::Store,
+        })?;
         if tx.total_changes() != before {
             Fence {
                 now: chrono::Utc::now().timestamp_millis(),
@@ -481,5 +516,108 @@ impl MatterWrite<'_> {
         if self.db.execute("UPDATE matters SET active_run_id=NULL WHERE scope=? AND matter_id=? AND active_run_id=?
             AND NOT EXISTS(SELECT 1 FROM frozen_review_pairs p WHERE p.primary_run=matters.active_run_id) AND EXISTS(SELECT 1 FROM matter_runs WHERE run_id=? AND state='settled')",params![self.scope,id,run,run])?!=1{return Err(E::OperationConflict)}
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r43_command_classified_maps_busy_and_locked_without_fence_loss() {
+        assert!(is_sqlite_busy(&rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        )));
+        assert!(is_sqlite_busy(&rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+            None,
+        )));
+        assert!(matches!(
+            local_raw(Error::Sql(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            ))),
+            RawCommandError::Busy
+        ));
+        assert!(matches!(
+            local_raw(Error::Sql(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+                None,
+            ))),
+            RawCommandError::Busy
+        ));
+        assert!(matches!(local_raw(Error::Fenced), RawCommandError::Store));
+        assert!(matches!(
+            local(Error::Sql(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            ))),
+            E::Busy
+        ));
+        assert!(matches!(
+            E::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            )),
+            E::Busy
+        ));
+    }
+
+    #[test]
+    fn r43_command_classified_real_sqlite_busy_in_apply_returns_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MatterStore::new(dir.path());
+        let home = dir.path();
+        let scope = "ws-busy";
+        let runtime = home.join("project-runtime");
+        std::fs::create_dir_all(runtime.join(scope)).unwrap();
+        // Acquire a host lease for current pid so we reach `k.admit` and `apply`.
+        let identity = crate::HostIdentity::new(
+            "host-1",
+            crate::HostSurface::Desktop,
+            std::process::id(),
+            "0.2",
+        )
+        .unwrap();
+        let _token = match crate::HostLeaseStore::new(home)
+            .acquire(scope, &identity, chrono::Utc::now().timestamp_millis())
+            .unwrap()
+        {
+            crate::AcquireLease::Acquired { token, .. } => token,
+            _ => panic!("expected acquired"),
+        };
+        let k = MatterKernelV10::open_isolated(&runtime).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        k.db.execute(
+            "INSERT INTO workspace_writer(workspace_id,owner,generation,mode,lease_until,projection_seq) VALUES(?, 'host-1', 1, 'active', ?, 0)",
+            params![scope, now + 60_000],
+        )
+        .unwrap();
+        drop(k);
+        // Move isolated candidate to live path only if not already present.
+        let candidate = runtime.join("candidate.sqlite");
+        let live = runtime.join("matters.sqlite");
+        if candidate.exists() && !live.exists() {
+            std::fs::rename(&candidate, &live).unwrap();
+        }
+        // 1. Real SQLITE_BUSY returned from `apply` -> RawCommandError::Busy.
+        let res: std::result::Result<(), RawCommandError> = store.command_classified(scope, |_| {
+            Err(E::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            )))
+        });
+        assert!(matches!(res, Err(RawCommandError::Busy)));
+
+        // 2. Real external IMMEDIATE write lock held while heartbeat runs (no compat) -> TransientBusy.
+        let locker = Connection::open(&live).unwrap();
+        locker
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let status = store.heartbeat_run_lease_status(scope, "missing-run", 1, now);
+        assert_eq!(status, crate::matter::LeaseBeatStatus::TransientBusy);
+        locker.execute_batch("ROLLBACK").unwrap();
     }
 }

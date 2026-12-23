@@ -187,7 +187,7 @@ fn stat(path: &Path, valid: impl FnOnce(&Metadata) -> bool) -> Read<Option<Metad
 
 fn storage_error(error: SqliteFileError) -> InteractiveReadError {
     match error {
-        SqliteFileError::Unavailable => INCOMPATIBLE,
+        SqliteFileError::Unavailable | SqliteFileError::Busy => INCOMPATIBLE,
         SqliteFileError::Changed => CHANGED,
     }
 }

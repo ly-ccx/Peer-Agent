@@ -2,24 +2,69 @@
 //! the current choice. Publish the changing fields independently of their layout.
 #![forbid(unsafe_code)]
 use crate::{
-    rpc::{ModelRoutingState, RuntimeBinding, RuntimeCatalogState, RuntimeDirectoryState},
-    state::RuntimeSnapshot,
+    rpc::{
+        MatterDetailSnapshot, ModelRoutingState, ProjectionSnapshot, RuntimeBinding,
+        RuntimeCatalogState, RuntimeDirectoryState,
+    },
+    state::{ConversationThreadState, RuntimeSnapshot},
 };
 use nsh_core::prelude::*;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
 pub(super) struct RuntimeFields {
+    owner: Owner,
     pub live: Signal<RuntimeSnapshot>,
     pub subagents: Signal<HashMap<String, crate::state::subagent_roster::RosterState>>,
     pub roster: Signal<RuntimeSnapshot>,
-    pub projections: Signal<crate::state::Shard<crate::rpc::ProjectionSnapshot>>,
+    pub projections: Signal<crate::state::Shard<ProjectionSnapshot>>,
     bindings: Signal<HashMap<String, Option<RuntimeBinding>>>,
     pub routing: Signal<ModelRoutingState>,
     pub catalog: Signal<RuntimeCatalogState>,
     pub directory: Signal<RuntimeDirectoryState>,
     pub error: Signal<Option<String>>,
+    pub last_error: Signal<Option<String>>,
+    pub column_widths: Signal<Option<[u16; 2]>>,
+    matter_details: Stored<HashMap<String, Signal<Option<MatterDetailSnapshot>>>>,
+    matter_elapsed: Stored<HashMap<String, Signal<String>>>,
+    ws_projections: Stored<HashMap<String, Signal<Option<ProjectionSnapshot>>>>,
+    ws_conversations: Stored<HashMap<String, Signal<Option<ConversationThreadState>>>>,
 }
+
+fn owned_signal<T: PartialEq + 'static>(owner: Owner, value: T) -> Signal<T> {
+    if owner.is_live() {
+        owner.run(|| signal(value))
+    } else {
+        signal(value)
+    }
+}
+
+fn projection_structure_eq(a: &ProjectionSnapshot, b: &ProjectionSnapshot) -> bool {
+    a.generation == b.generation
+        && a.actions == b.actions
+        && a.attempts == b.attempts
+        && a.items.len() == b.items.len()
+        && a.items.iter().zip(&b.items).all(|(x, y)| {
+            x.matter_id == y.matter_id
+                && x.number == y.number
+                && x.title == y.title
+                && x.display == y.display
+                && x.action_ids == y.action_ids
+                && x.result_id == y.result_id
+                && x.archived == y.archived
+                && match (&x.presentation, &y.presentation) {
+                    (Some(px), Some(py)) => {
+                        px.phase == py.phase
+                            && px.tone == py.tone
+                            && px.badge_label == py.badge_label
+                            && px.detail_line == py.detail_line
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+        })
+}
+
 fn bindings(s: &RuntimeSnapshot) -> HashMap<String, Option<RuntimeBinding>> {
     s.bots
         .iter()
@@ -35,7 +80,7 @@ fn bindings(s: &RuntimeSnapshot) -> HashMap<String, Option<RuntimeBinding>> {
         })
         .collect()
 }
-// Keep transcript data out of the sidebar dependency graph.
+// Keep transcript data and ticking elapsed labels out of the sidebar dependency graph.
 pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
     let mut bots = s.bots.clone();
     for bot in &mut bots {
@@ -79,7 +124,7 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
                         }
                         crate::rpc::BotListSession {
                             matter_id: Some(item.matter_id.clone()),
-                            title: item.display_title(locale).to_owned(),
+                            title: item.pure_title(locale),
                             status: match tone {
                                 StatusTone::Running => "running",
                                 StatusTone::Warning => "needs_user",
@@ -87,8 +132,9 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
                             }
                             .into(),
                             needs_you: u32::from(tone == StatusTone::Warning),
-                            updated_at: item.updated_at.clone(),
-                            elapsed_label: item.elapsed_label.clone(),
+                            // Elapsed ticks and timestamps live on leaf `matter_elapsed` signals.
+                            updated_at: None,
+                            elapsed_label: None,
                             ..Default::default()
                         }
                     })
@@ -159,17 +205,93 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
 }
 impl RuntimeFields {
     pub fn new(s: &RuntimeSnapshot) -> Self {
-        Self {
-            live: signal(s.clone()),
-            subagents: signal(s.subagent_rosters.clone()),
-            roster: signal(roster_frame(s)),
-            projections: signal(s.projections.clone()),
-            bindings: signal(bindings(s)),
-            routing: signal(s.model_routing.clone()),
-            catalog: signal(s.runtime_catalog.clone()),
-            directory: signal(s.runtime_directory.clone()),
-            error: signal(s.command_error.clone()),
+        let owner = Owner::current();
+        let mut detail_map = HashMap::new();
+        for (mid, d) in s.matter_details.iter() {
+            detail_map.insert(mid.clone(), owned_signal(owner, Some(d.clone())));
         }
+        let mut elapsed_map = HashMap::new();
+        let mut proj_map = HashMap::new();
+        for (ws, p) in s.projections.iter() {
+            proj_map.insert(ws.clone(), owned_signal(owner, Some(p.clone())));
+            for item in &p.items {
+                elapsed_map.insert(
+                    item.matter_id.clone(),
+                    owned_signal(owner, item.formatted_duration()),
+                );
+            }
+        }
+        let mut conv_map = HashMap::new();
+        for (ws, c) in s.conversations.iter() {
+            conv_map.insert(ws.clone(), owned_signal(owner, Some(c.clone())));
+        }
+        Self {
+            owner,
+            live: owned_signal(owner, s.clone()),
+            subagents: owned_signal(owner, s.subagent_rosters.clone()),
+            roster: owned_signal(owner, roster_frame(s)),
+            projections: owned_signal(owner, s.projections.clone()),
+            bindings: owned_signal(owner, bindings(s)),
+            routing: owned_signal(owner, s.model_routing.clone()),
+            catalog: owned_signal(owner, s.runtime_catalog.clone()),
+            directory: owned_signal(owner, s.runtime_directory.clone()),
+            error: owned_signal(owner, s.command_error.clone()),
+            last_error: owned_signal(owner, s.last_error.clone()),
+            column_widths: owned_signal(owner, s.column_widths),
+            matter_details: stored(detail_map),
+            matter_elapsed: stored(elapsed_map),
+            ws_projections: stored(proj_map),
+            ws_conversations: stored(conv_map),
+        }
+    }
+    pub fn matter_detail(self, matter_id: &str) -> Signal<Option<MatterDetailSnapshot>> {
+        let owner = self.owner;
+        self.matter_details.with(|map| {
+            *map.entry(matter_id.to_owned()).or_insert_with(|| {
+                let init = self
+                    .live
+                    .with_untracked(|s| s.matter_details.get(matter_id).cloned());
+                owned_signal(owner, init)
+            })
+        })
+    }
+    pub fn matter_elapsed(self, matter_id: &str) -> Signal<String> {
+        let owner = self.owner;
+        self.matter_elapsed.with(|map| {
+            *map.entry(matter_id.to_owned()).or_insert_with(|| {
+                let init = self.live.with_untracked(|s| {
+                    s.projections
+                        .values()
+                        .flat_map(|p| p.items.iter())
+                        .find(|m| m.matter_id == matter_id)
+                        .map(|m| m.formatted_duration())
+                        .unwrap_or_default()
+                });
+                owned_signal(owner, init)
+            })
+        })
+    }
+    pub fn projection(self, ws_id: &str) -> Signal<Option<ProjectionSnapshot>> {
+        let owner = self.owner;
+        self.ws_projections.with(|map| {
+            *map.entry(ws_id.to_owned()).or_insert_with(|| {
+                let init = self
+                    .live
+                    .with_untracked(|s| s.projections.get(ws_id).cloned());
+                owned_signal(owner, init)
+            })
+        })
+    }
+    pub fn conversation(self, ws_id: &str) -> Signal<Option<ConversationThreadState>> {
+        let owner = self.owner;
+        self.ws_conversations.with(|map| {
+            *map.entry(ws_id.to_owned()).or_insert_with(|| {
+                let init = self
+                    .live
+                    .with_untracked(|s| s.conversations.get(ws_id).cloned());
+                owned_signal(owner, init)
+            })
+        })
     }
     pub fn binding(ws: String, initial: Option<RuntimeBinding>) -> Memo<Option<RuntimeBinding>> {
         let fields = use_context::<Self>();
@@ -190,13 +312,88 @@ impl RuntimeFields {
         })
     }
     pub fn publish(self, frame: Signal<RuntimeSnapshot>, latest: RuntimeSnapshot) {
+        let owner = self.owner;
+        // 1. Update leaf elapsed timers without touching roster/projection structure.
+        self.matter_elapsed.with(|map| {
+            for p in latest.projections.values() {
+                for item in &p.items {
+                    let next = item.formatted_duration();
+                    if let Some(sig) = map.get(&item.matter_id) {
+                        if sig.with_untracked(|old| old != &next) {
+                            sig.set(next);
+                        }
+                    } else {
+                        map.insert(item.matter_id.clone(), owned_signal(owner, next));
+                    }
+                }
+            }
+        });
+        // 2. Update only changed per-matter detail signals (never wakes unrelated matters).
+        self.matter_details.with(|map| {
+            for (mid, d) in latest.matter_details.iter() {
+                if let Some(sig) = map.get(mid) {
+                    if sig.with_untracked(|old| old.as_ref() != Some(d)) {
+                        sig.set(Some(d.clone()));
+                    }
+                } else {
+                    map.insert(mid.clone(), owned_signal(owner, Some(d.clone())));
+                }
+            }
+            for (mid, sig) in map.iter() {
+                if !latest.matter_details.contains_key(mid) && sig.with_untracked(Option::is_some) {
+                    sig.set(None);
+                }
+            }
+        });
+        // 3. Update per-workspace projections only on real structural changes.
+        let mut proj_struct_changed = false;
+        self.ws_projections.with(|map| {
+            for (ws, p) in latest.projections.iter() {
+                if let Some(sig) = map.get(ws) {
+                    let same = sig.with_untracked(|old| {
+                        old.as_ref().is_some_and(|o| projection_structure_eq(o, p))
+                    });
+                    if !same {
+                        sig.set(Some(p.clone()));
+                        proj_struct_changed = true;
+                    }
+                } else {
+                    map.insert(ws.clone(), owned_signal(owner, Some(p.clone())));
+                    proj_struct_changed = true;
+                }
+            }
+            for (ws, sig) in map.iter() {
+                if !latest.projections.contains_key(ws) && sig.with_untracked(Option::is_some) {
+                    sig.set(None);
+                    proj_struct_changed = true;
+                }
+            }
+        });
+        // 4. Update per-workspace conversation slices independently.
+        self.ws_conversations.with(|map| {
+            for (ws, c) in latest.conversations.iter() {
+                if let Some(sig) = map.get(ws) {
+                    if sig.with_untracked(|old| old.as_ref() != Some(c)) {
+                        sig.set(Some(c.clone()));
+                    }
+                } else {
+                    map.insert(ws.clone(), owned_signal(owner, Some(c.clone())));
+                }
+            }
+            for (ws, sig) in map.iter() {
+                if !latest.conversations.contains_key(ws) && sig.with_untracked(Option::is_some) {
+                    sig.set(None);
+                }
+            }
+        });
         let next_roster = roster_frame(&latest);
         if self.roster.with_untracked(|old| old != &next_roster) {
             self.roster.set(next_roster);
         }
-        if self
-            .projections
-            .with_untracked(|old| old != &latest.projections)
+        if proj_struct_changed
+            || self
+                .projections
+                .with_untracked(|old| old.len() != latest.projections.len())
         {
             self.projections.set(latest.projections.clone());
         }
@@ -227,6 +424,15 @@ impl RuntimeFields {
             .with_untracked(|old| old != &latest.command_error)
         {
             self.error.set(latest.command_error.clone());
+        }
+        if self
+            .last_error
+            .with_untracked(|old| old != &latest.last_error)
+        {
+            self.last_error.set(latest.last_error.clone());
+        }
+        if self.column_widths.get_untracked() != latest.column_widths {
+            self.column_widths.set(latest.column_widths);
         }
         let unchanged = frame.with_untracked(|old| same_layout(old, &latest));
         if !unchanged {
@@ -332,8 +538,9 @@ fn r21_roster_and_work_panel_share_active_membership() {
     }
 }
 
-// Compare borrowed layout inputs. Live transcript, status and choice fields
-// have separate signals and never need to be copied into a comparison frame.
+// Compare only true top-level skeleton layout keys. Business data, transcripts,
+// details, decisions, approvals, predictions, settings receipts and backoff text
+// live on fine-grained signals and must never trigger a whole-window remount.
 fn same_layout(a: &RuntimeSnapshot, b: &RuntimeSnapshot) -> bool {
     a.bots.len() == b.bots.len()
         && a.bots.iter().zip(&b.bots).all(|(x, y)| {
@@ -342,80 +549,120 @@ fn same_layout(a: &RuntimeSnapshot, b: &RuntimeSnapshot) -> bool {
                 && x.logical_conversation_id == y.logical_conversation_id
                 && x.path == y.path
                 && x.name == y.name
-                && x.profile == y.profile
         })
-        && a.conversations.len() == b.conversations.len()
-        && a.conversations.iter().all(|(id, x)| {
-            b.conversations.get(id).is_some_and(|y| {
-                x.messages.is_empty() == y.messages.is_empty()
-                    && x.pending == y.pending
-                    && x.logical_conversation_id == y.logical_conversation_id
-                    && x.needs_you_banner == y.needs_you_banner
-                    && x.decisions == y.decisions
-                    && x.loaded == y.loaded
-                    && x.draft_quote == y.draft_quote
-                    && x.draft_attachments == y.draft_attachments
-            })
+        && a.groups.len() == b.groups.len()
+        && a.groups.iter().zip(&b.groups).all(|(x, y)| {
+            x.meta.id == y.meta.id
+                && x.meta.title == y.meta.title
+                && x.meta.coordinator_bot_id == y.meta.coordinator_bot_id
+                && x.meta.member_bot_ids == y.meta.member_bot_ids
         })
         && a.model_routing.roles.iter().map(|r| &r.role_id).eq(b
             .model_routing
             .roles
             .iter()
             .map(|r| &r.role_id))
-        && a.draft_epoch == b.draft_epoch
-        && a.connection_label == b.connection_label
         && a.connected == b.connected
         && a.reconnecting == b.reconnecting
-        && a.generation == b.generation
-        && a.server_version == b.server_version
-        && a.daemon_pid == b.daemon_pid
         && a.locale == b.locale
-        && a.locale_revision == b.locale_revision
         && a.pending_locale == b.pending_locale
-        && a.groups == b.groups
-        && a.workspaces == b.workspaces
-        && a.workspace_count == b.workspace_count
         && a.global_pinned == b.global_pinned
         && a.pin_order == b.pin_order
-        && a.column_widths == b.column_widths
-        && a.group_threads == b.group_threads
-        && a.access_revisions == b.access_revisions
-        && a.access_policies == b.access_policies
-        && a.git_overviews == b.git_overviews
-        && a.input_predictions == b.input_predictions
-        && a.custom_avatars == b.custom_avatars
-        && a.matter_details == b.matter_details
-        && a.workbench_workspaces == b.workbench_workspaces
-        && a.resource_windows == b.resource_windows
-        && a.settings_state == b.settings_state
-        && a.appearance_seq == b.appearance_seq
-        && a.probing_instance == b.probing_instance
-        && a.providers == b.providers
-        && a.oauth_session == b.oauth_session
-        && a.security_state == b.security_state
-        && a.remote_access == b.remote_access
-        && a.update_center == b.update_center
-        && a.updater_state == b.updater_state
-        && a.os_permissions == b.os_permissions
-        && a.bot_memories == b.bot_memories
-        && a.automations == b.automations
-        && a.capabilities == b.capabilities
-        && a.chat_error == b.chat_error
-        && a.profile_results == b.profile_results
-        && a.automation_created == b.automation_created
-        && a.automation_accepted == b.automation_accepted
-        && a.settings_saved == b.settings_saved
-        && a.last_error == b.last_error
         && a.ready == b.ready
+        && (a.ready && b.ready || a.last_error == b.last_error)
 }
 #[test]
 fn layout_separates_live_usage_from_connection_recovery() {
     let a = RuntimeSnapshot::default();
     let mut b = a.clone();
     b.usage_state.total_calls += 1;
-    assert!(same_layout(&a, &b));
     b.generation += 1;
+    assert!(same_layout(&a, &b));
+    b.connected = !b.connected;
     assert!(!same_layout(&a, &b));
+}
+
+#[test]
+fn r43_same_layout_ignores_all_non_skeleton_mutations() {
+    let a = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        ..Default::default()
+    };
+    let mut b = a.clone();
+    b.matter_details.insert(
+        "m-74".into(),
+        crate::rpc::MatterDetailSnapshot {
+            matter_id: "m-74".into(),
+            revision: 9,
+            ..Default::default()
+        },
+    );
+    b.input_predictions.insert("ws".into(), Default::default());
+    b.git_overviews.insert("ws".into(), Default::default());
+    b.access_revisions.insert("ws".into(), 42);
+    b.access_policies.insert("ws".into(), Default::default());
+    b.group_threads.insert("g1".into(), Default::default());
+    b.workbench_workspaces
+        .insert("ws".into(), Default::default());
+    b.probing_instance = Some("inst-1".into());
+    b.providers.push(Default::default());
+    b.oauth_session = Some(crate::rpc::OAuthSessionState {
+        domain: "provider".into(),
+        session_id: "oauth-1".into(),
+        flow: "pkce".into(),
+        provider_or_server_id: "openai".into(),
+        authorization_url: "https://example.invalid".into(),
+        user_code: None,
+        expires_at: None,
+        status: crate::rpc::OAuthSessionPhase::AwaitingAuthorization,
+        message: None,
+    });
+    b.security_state.computer_use_enabled = !b.security_state.computer_use_enabled;
+    b.remote_access.routes_ready = 3;
+    b.update_center.phase = "checking".into();
+    b.updater_state.available_version = Some("9.9.9".into());
+    b.os_permissions.platform = "macos-test".into();
+    b.bot_memories.insert("ws".into(), Default::default());
+    b.automations.scheduler_paused = !b.automations.scheduler_paused;
+    b.capabilities.skillhub_categories.push("code".into());
+    b.chat_error = Some((crate::state::delivery::Scope::bot(&a, "ws"), "err".into()));
+    b.profile_results
+        .insert(("ws".into(), true), (std::time::Instant::now(), true));
+    b.automation_created = Some(std::time::Instant::now());
+    b.automation_accepted = Some(std::time::Instant::now());
+    b.settings_saved = Some(std::time::Instant::now());
+    b.last_error = Some("last".into());
+    b.connection_label = "reconnecting:3".into();
+    b.generation += 5;
+    b.server_version = "0.2.1".into();
+    b.daemon_pid = 999;
+    b.draft_epoch += 1;
+    let conv = b.conversations.entry("ws".into()).or_default();
+    conv.pending = std::sync::Arc::new(vec![crate::state::approvals::Pending {
+        id: "p-1".into(),
+        session: String::new(),
+        created_at: String::new(),
+        title: "Approval".into(),
+        policy: serde_json::json!(1),
+        actions: vec!["allow_once".into()],
+        obligation: false,
+        upload: false,
+        review: String::new(),
+    }]);
+    conv.decisions.push(Default::default());
+    conv.needs_you_banner = Some(Default::default());
+    assert!(same_layout(&a, &b));
+
+    let mut c = a.clone();
+    c.locale = "en".into();
+    assert!(!same_layout(&a, &c));
+    let mut d = a.clone();
+    d.ready = !d.ready;
+    assert!(!same_layout(&a, &d));
+    let mut e = a.clone();
+    e.global_pinned = !e.global_pinned;
+    assert!(!same_layout(&a, &e));
 }
 
 #[test]
@@ -524,4 +771,288 @@ fn r42_needs_you_and_running_coexist_across_work_panel_roster_and_tray() {
     let tray = crate::ui::tray::project_tray_snapshot(&roster);
     assert_eq!(tray.needs_you_count, 1);
     assert_eq!(tray.needs_you.len(), 1);
+}
+
+#[test]
+fn r43_pure_title_strips_duplicate_status_suffix() {
+    use crate::rpc::{LocalizedText, MatterProjectionItem};
+    use crate::ui::i18n::Locale;
+
+    let item = MatterProjectionItem {
+        matter_id: "m-71".into(),
+        number: Some(71),
+        title: "排查 #68 查看变更对比".into(),
+        display: Some(LocalizedText {
+            zh: "#71 排查 #68 查看变更对比 · 需要拍板".into(),
+            en: "#71 Investigate #68 diff · Decision required".into(),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(item.pure_title(Locale::ZhCn), "#71 排查 #68 查看变更对比");
+
+    let fallback = MatterProjectionItem {
+        matter_id: "m-70".into(),
+        number: Some(70),
+        title: String::new(),
+        display: Some(LocalizedText {
+            zh: "#70 核验任务 · 已汇报结果".into(),
+            en: "#70 Verify task · Delivered".into(),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(fallback.pure_title(Locale::ZhCn), "#70 核验任务");
+}
+
+#[test]
+fn r43_concurrent_streaming_and_matter_updates_zero_remounts() {
+    use crate::rpc::{
+        BotListItem, ConversationMessage, ConversationRole, MatterDetailSnapshot,
+        MatterPresentationPhase, MatterPresentationTone, MatterPresentationV1,
+        MatterProjectionItem, ProjectionSnapshot,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let frame_changes = Arc::new(AtomicUsize::new(0));
+    let roster_changes = Arc::new(AtomicUsize::new(0));
+    let detail_68_changes = Arc::new(AtomicUsize::new(0));
+    let conv_mount_count = Arc::new(AtomicUsize::new(0));
+    let detail_68_mount_count = Arc::new(AtomicUsize::new(0));
+    let elapsed_tick_roster_changes = Arc::new(AtomicUsize::new(0));
+
+    let f_cnt = frame_changes.clone();
+    let r_cnt = roster_changes.clone();
+    let d_cnt = detail_68_changes.clone();
+    let cm_cnt = conv_mount_count.clone();
+    let dm_cnt = detail_68_mount_count.clone();
+    let er_cnt = elapsed_tick_roster_changes.clone();
+
+    let mut init = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh".into(),
+        ..Default::default()
+    };
+    let ws = "ws-dapi".to_owned();
+    init.bots.push(BotListItem {
+        workspace_id: ws.clone(),
+        name: Some("大皮".into()),
+        ..Default::default()
+    });
+    init.matter_details.insert(
+        "m-68".into(),
+        MatterDetailSnapshot {
+            workspace_id: ws.clone(),
+            matter_id: "m-68".into(),
+            number: 68,
+            title: "历史失败任务".into(),
+            status: "failed".into(),
+            ..Default::default()
+        },
+    );
+    let mut proj = ProjectionSnapshot::default();
+    for (id, n, label) in [("m-74", 74, "18s"), ("m-75", 75, "18s")] {
+        proj.items.push(MatterProjectionItem {
+            matter_id: id.into(),
+            number: Some(n),
+            title: format!("后台任务 {n}"),
+            presentation: Some(MatterPresentationV1 {
+                phase: MatterPresentationPhase::Running,
+                tone: MatterPresentationTone::Active,
+                badge_label: crate::rpc::LocalizedText {
+                    zh: "执行中".into(),
+                    en: "Running".into(),
+                },
+                ..Default::default()
+            }),
+            elapsed_label: Some(label.into()),
+            ..Default::default()
+        });
+    }
+    init.projections.insert(ws.clone(), proj);
+    init.conversations
+        .entry(ws.clone())
+        .or_default()
+        .messages
+        .push(ConversationMessage {
+            id: "stream-1".into(),
+            role: ConversationRole::Assistant,
+            content: "start ".into(),
+            streaming: true,
+            ..Default::default()
+        });
+
+    struct Counters {
+        seed: RuntimeSnapshot,
+        frame_changes: Arc<AtomicUsize>,
+        roster_changes: Arc<AtomicUsize>,
+        detail_68_changes: Arc<AtomicUsize>,
+        conv_mount_count: Arc<AtomicUsize>,
+        detail_68_mount_count: Arc<AtomicUsize>,
+        elapsed_tick_roster_changes: Arc<AtomicUsize>,
+    }
+    static STRESS_CTX: std::sync::Mutex<Option<Counters>> = std::sync::Mutex::new(None);
+    *STRESS_CTX.lock().unwrap() = Some(Counters {
+        seed: init.clone(),
+        frame_changes: f_cnt.clone(),
+        roster_changes: r_cnt.clone(),
+        detail_68_changes: d_cnt.clone(),
+        conv_mount_count: cm_cnt.clone(),
+        detail_68_mount_count: dm_cnt.clone(),
+        elapsed_tick_roster_changes: er_cnt.clone(),
+    });
+
+    #[component]
+    fn StressHarness() -> impl IntoElement {
+        let ctx = STRESS_CTX.lock().unwrap().take().unwrap();
+        let s = ctx.seed;
+        let frame = signal(s.clone());
+        let fields = RuntimeFields::new(&s);
+        let detail_68 = fields.matter_detail("m-68");
+        let elapsed_74 = fields.matter_elapsed("m-74");
+        let ws_key = "ws-dapi".to_owned();
+
+        let fc = ctx.frame_changes.clone();
+        effect(move || {
+            let _ = frame.get();
+            fc.fetch_add(1, Ordering::SeqCst);
+        });
+        let rc = ctx.roster_changes.clone();
+        effect(move || {
+            let _ = fields.roster.get();
+            rc.fetch_add(1, Ordering::SeqCst);
+        });
+        let dc = ctx.detail_68_changes.clone();
+        effect(move || {
+            let _ = detail_68.get();
+            dc.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let cm = ctx.conv_mount_count.clone();
+        let dm = ctx.detail_68_mount_count.clone();
+        let er = ctx.elapsed_tick_roster_changes.clone();
+        let fc2 = ctx.frame_changes.clone();
+        let rc2 = ctx.roster_changes.clone();
+        let dc2 = ctx.detail_68_changes.clone();
+        let status_label = signal("pending");
+
+        let root_view = dynamic(move || {
+            let _ = frame.get();
+            let cm_inner = cm.clone();
+            let dm_inner = dm.clone();
+            let status_sig = status_label;
+            view()
+                .child(dynamic(move || {
+                    cm_inner.fetch_add(1, Ordering::SeqCst);
+                    text("conversation-mounted")
+                }))
+                .child(dynamic(move || {
+                    let _ = detail_68.get();
+                    dm_inner.fetch_add(1, Ordering::SeqCst);
+                    text("detail-68-mounted")
+                }))
+                .child(text(move || elapsed_74.get()))
+                .child(text(move || status_sig.get()))
+        });
+
+        let base_f = fc2.clone();
+        let base_r = rc2.clone();
+        let base_d = dc2.clone();
+        let cur_init = s;
+        set_timeout(std::time::Duration::from_millis(10), move || {
+            let bf = base_f.load(Ordering::SeqCst);
+            let br = base_r.load(Ordering::SeqCst);
+            let bd = base_d.load(Ordering::SeqCst);
+            let mut cur = cur_init.clone();
+
+            // 100 streaming assistant tokens + 1 input_prediction update.
+            for tok in 0..100 {
+                cur.revision += 1;
+                let conv = cur.conversations.entry(ws_key.clone()).or_default();
+                conv.messages[0].content.push('x');
+                if tok == 50 {
+                    cur.input_predictions
+                        .insert(ws_key.clone(), Default::default());
+                }
+                fields.publish(frame, cur.clone());
+            }
+            // 20 background #74 / #75 project.matter.changed writes (never touch #68!).
+            for rev in 1..=20 {
+                cur.revision += 1;
+                let mid = if rev % 2 == 0 { "m-74" } else { "m-75" };
+                cur.matter_details.insert(
+                    mid.into(),
+                    MatterDetailSnapshot {
+                        workspace_id: ws_key.clone(),
+                        matter_id: mid.into(),
+                        number: if mid == "m-74" { 74 } else { 75 },
+                        revision: rev,
+                        ..Default::default()
+                    },
+                );
+                fields.publish(frame, cur.clone());
+            }
+            // 5 elapsed_label ticks on #74 and #75 (18s -> 23s).
+            let r_before_ticks = base_r.load(Ordering::SeqCst);
+            for sec in 19..=23 {
+                cur.revision += 1;
+                if let Some(p) = cur.projections.get_mut(&ws_key) {
+                    p.snapshot_seq += 1;
+                    for item in &mut p.items {
+                        item.elapsed_label = Some(format!("{sec}s"));
+                    }
+                }
+                fields.publish(frame, cur.clone());
+            }
+            let r_after_ticks = base_r.load(Ordering::SeqCst);
+            er.store(
+                r_after_ticks.saturating_sub(r_before_ticks),
+                Ordering::SeqCst,
+            );
+            let f_after = base_f.load(Ordering::SeqCst);
+            let d_after = base_d.load(Ordering::SeqCst);
+            base_f.store(f_after.saturating_sub(bf), Ordering::SeqCst);
+            base_d.store(d_after.saturating_sub(bd), Ordering::SeqCst);
+            base_r.store(r_after_ticks.saturating_sub(br), Ordering::SeqCst);
+            status_label.set("stress-done");
+        });
+
+        root_view
+    }
+
+    let root = nsh_testing::windowed_root::<StressHarness>();
+    let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(root)).unwrap();
+    app.wait_for("stress-done").unwrap();
+    assert_eq!(
+        frame_changes.load(Ordering::SeqCst),
+        0,
+        "frame must not churn"
+    );
+    assert_eq!(
+        conv_mount_count.load(Ordering::SeqCst),
+        1,
+        "conversation-list must mount once"
+    );
+    assert_eq!(
+        detail_68_mount_count.load(Ordering::SeqCst),
+        1,
+        "#68 detail must mount once"
+    );
+    assert_eq!(
+        detail_68_changes.load(Ordering::SeqCst),
+        0,
+        "#68 signal must never fire"
+    );
+    assert_eq!(
+        elapsed_tick_roster_changes.load(Ordering::SeqCst),
+        0,
+        "elapsed ticks must never rebuild roster"
+    );
+    assert_eq!(
+        roster_changes.load(Ordering::SeqCst),
+        0,
+        "roster must not rebuild"
+    );
 }

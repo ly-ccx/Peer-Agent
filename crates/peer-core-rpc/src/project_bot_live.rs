@@ -1206,7 +1206,8 @@ pub fn handle_cancel_session(ctx: &ServerContext, params: Value) -> Result<Value
     if let Err(resp) = ensure_lease_for_mutation(ctx, &workspace_id) {
         return Ok(resp);
     }
-    ctx.project_host.cancel_live_worker(session_id);
+    ctx.project_host
+        .cancel_live_worker(session_id, "user_cancelled");
     match host
         .supervisor()
         .control_session(&workspace_id, session_id, "cancel", reason, true)
