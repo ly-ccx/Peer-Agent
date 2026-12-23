@@ -13,7 +13,7 @@ use std::{
 use tempfile::NamedTempFile;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-pub const HOST_LEASE_HEARTBEAT_MS: i64 = 5_000;
+pub const HOST_LEASE_HEARTBEAT_MS: i64 = 10_000;
 pub const HOST_LEASE_STALE_MS: i64 = 60_000;
 const HOST_LEASE_REWRITE_MAX_MS: i64 = 10_000;
 
@@ -158,14 +158,28 @@ thread_local! {
 }
 
 fn temporary(directory: &Path, value: &Value) -> Result<NamedTempFile, StoreError> {
+    write_temp(directory, value, true)
+}
+
+/// Routine liveness heartbeats skip the double `F_FULLFSYNC` barrier (ADR 170 §5).
+/// Ownership transitions (`acquire`, `request_takeover`, `release`) retain full sync.
+fn temporary_heartbeat(directory: &Path, value: &Value) -> Result<NamedTempFile, StoreError> {
+    write_temp(directory, value, false)
+}
+
+fn write_temp(directory: &Path, value: &Value, durable: bool) -> Result<NamedTempFile, StoreError> {
     let mut file = NamedTempFile::new_in(directory).map_err(|_| StoreError::ReadFailed)?;
     // Publish the same newline-terminated record without a syscall per JSON token.
     let mut bytes = serde_json::to_vec(value).map_err(|_| StoreError::ReadFailed)?;
     bytes.push(b'\n');
     file.write_all(&bytes).map_err(|_| StoreError::ReadFailed)?;
-    file.as_file()
-        .sync_all()
-        .map_err(|_| StoreError::ReadFailed)?;
+    if durable {
+        file.as_file()
+            .sync_all()
+            .map_err(|_| StoreError::ReadFailed)?;
+    } else {
+        file.flush().map_err(|_| StoreError::ReadFailed)?;
+    }
     Ok(file)
 }
 fn sync_directory(directory: &Path) -> Result<(), StoreError> {
@@ -362,15 +376,15 @@ impl LeaseToken {
         let mut next = current.raw;
         let heartbeat_at = stamp(now)?;
         next["heartbeatAt"] = heartbeat_at.clone().into();
-        let temp = temporary(directory, &next)?;
+        let temp = temporary_heartbeat(directory, &next)?;
         if files::identity(&self.path)?.as_ref() != Some(&current.identity) {
             return Err(StoreError::LeaseOwnershipLost);
         }
         // Matches the existing TS protocol; this is not a strong cross-runtime CAS.
         // Actual dispatch and persistence still require execution/resource fences.
+        // Skip directory F_FULLFSYNC on periodic liveness renewal (ADR 170 §5).
         temp.persist(&self.path)
             .map_err(|_| StoreError::ReadFailed)?;
-        sync_directory(directory)?;
         self.record.heartbeat_at = heartbeat_at;
         Ok(())
     }

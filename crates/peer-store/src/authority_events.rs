@@ -16,11 +16,37 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// Monotonic in-process authority epoch broadcast by `PolicyStore` commits (ADR 170 §3.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthEpoch {
+    pub revision: u64,
+    pub level_changed: bool,
+    pub workspace_id: String,
+}
+
 struct Source {
     changes: watch::Sender<bool>,
     _watcher: Subscription,
 }
 static SOURCES: LazyLock<Mutex<HashMap<PathBuf, Weak<Source>>>> = LazyLock::new(Default::default);
+static AUTH_EPOCHS: LazyLock<Mutex<HashMap<PathBuf, watch::Sender<AuthEpoch>>>> =
+    LazyLock::new(Default::default);
+
+/// Subscribe to same-process authority changes via unidirectional `watch<AuthEpoch>`
+/// instead of polling or kqueue empty-file wake storms.
+pub fn subscribe_auth_epoch(home: &Path, workspace: &str) -> watch::Receiver<AuthEpoch> {
+    let key = home.join("project-runtime").join(workspace);
+    let mut map = AUTH_EPOCHS.lock().unwrap_or_else(|err| err.into_inner());
+    let sender = map.entry(key).or_insert_with(|| {
+        let (tx, _) = watch::channel(AuthEpoch {
+            revision: 0,
+            level_changed: false,
+            workspace_id: workspace.to_owned(),
+        });
+        tx
+    });
+    sender.subscribe()
+}
 
 pub(crate) fn invalidate(directory: &Path) {
     let source = SOURCES
@@ -36,20 +62,25 @@ pub(crate) fn invalidate(directory: &Path) {
 pub(crate) fn policy_committed(home: &Path, workspace: &str) {
     let runtime = home.join("project-runtime");
     let directory = runtime.join(workspace);
-    invalidate(&directory);
-    // A reader may hold an existing WAL across another process's commit.
-    // kqueue cannot observe that write on the directory. Create and unlink
-    // an anonymous, empty file inside the affected workspace runtime dir (so
-    // unrelated bots are never woken up). Fallback to `runtime` only if the
-    // workspace dir has not yet been created.
-    #[cfg(target_os = "macos")]
+    // In-process broadcast via unidirectional `watch<AuthEpoch>` (ADR 170 §3.4).
+    // Replaces empty-file `tempfile_in` kqueue wake storms; cross-process safety
+    // is maintained via `PRAGMA data_version` checks on persistent RO connections.
     {
-        if directory.is_dir() {
-            drop(tempfile::tempfile_in(&directory));
-        } else if runtime.is_dir() {
-            drop(tempfile::tempfile_in(&runtime));
-        }
+        let mut map = AUTH_EPOCHS.lock().unwrap_or_else(|err| err.into_inner());
+        let sender = map.entry(directory.clone()).or_insert_with(|| {
+            let (tx, _) = watch::channel(AuthEpoch {
+                revision: 0,
+                level_changed: false,
+                workspace_id: workspace.to_owned(),
+            });
+            tx
+        });
+        sender.send_modify(|epoch| {
+            epoch.revision = epoch.revision.saturating_add(1);
+            epoch.level_changed = true;
+        });
     }
+    invalidate(&directory);
 }
 
 fn subscribe(home: &Path, workspace: &str) -> Result<Arc<Source>, StoreError> {

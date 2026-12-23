@@ -12,7 +12,7 @@ use std::{
 
 mod initialize;
 pub mod vault_rules;
-mod vault_store;
+pub(crate) mod vault_store;
 pub use initialize::PolicyInitialization;
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;

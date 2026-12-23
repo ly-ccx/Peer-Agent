@@ -132,7 +132,7 @@ pub use conversation_write::{
 mod authority_events;
 mod bound_directory;
 mod lease;
-pub use authority_events::AuthorityEvents;
+pub use authority_events::{AuthEpoch, AuthorityEvents, subscribe_auth_epoch};
 pub use bound_directory::BoundDirectory;
 mod lock;
 mod policy;

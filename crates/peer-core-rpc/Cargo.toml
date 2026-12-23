@@ -25,6 +25,7 @@ peer-browser = { path = "../peer-browser" }
 chrono = "0.4.45"
 fs2 = "0.4.3"
 peer-protocol = { path = "../peer-protocol" }
+peer-state-kernel = { path = "../peer-state-kernel" }
 peer-store = { path = "../peer-store" }
 peer-runtime = { path = "../peer-runtime" }
 peer-project-agent = { path = "../peer-project-agent" }

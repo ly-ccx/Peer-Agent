@@ -3616,10 +3616,12 @@ version = "0.2.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "core-foundation",
  "fs2",
  "futures-util",
  "getrandom 0.3.4",
  "kqueue",
+ "libproc",
  "mdns-sd",
  "notify",
  "peer-browser",
@@ -3629,10 +3631,12 @@ dependencies = [
  "peer-protocol",
  "peer-relay",
  "peer-runtime",
+ "peer-state-kernel",
  "peer-store",
  "regex",
  "rusqlite",
  "rustls",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3680,6 +3684,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "peer-policy"
+version = "0.2.0-rc.1"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "peer-project-agent"
 version = "0.2.0-rc.1"
 dependencies = [
@@ -3689,8 +3700,10 @@ dependencies = [
  "flate2",
  "fs2",
  "git2",
+ "peer-policy",
  "peer-protocol",
  "peer-runtime",
+ "peer-state-kernel",
  "peer-store",
  "regex",
  "rusqlite",
@@ -3760,8 +3773,10 @@ dependencies = [
  "nix 0.29.0",
  "peer-browser",
  "peer-computer-use",
+ "peer-policy",
  "peer-protocol",
  "peer-sandbox",
+ "peer-state-kernel",
  "peer-store",
  "percent-encoding",
  "process-wrap",
@@ -3801,6 +3816,7 @@ dependencies = [
  "httparse",
  "landlock",
  "libc",
+ "peer-policy",
  "seccompiler",
  "serde",
  "serde_json",
@@ -3809,6 +3825,13 @@ dependencies = [
  "tokio",
  "tokio-util",
  "zeroize",
+]
+
+[[package]]
+name = "peer-state-kernel"
+version = "0.2.0-rc.1"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

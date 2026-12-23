@@ -68,24 +68,6 @@ pub(super) fn needs_projection(input: &str) -> bool {
     })
 }
 
-pub(crate) fn is_readonly_shell_argv(argv: &[&str]) -> bool {
-    let Some(&prog) = argv.first() else {
-        return false;
-    };
-    match prog {
-        "git" => is_readonly_git_argv(&argv[1..]),
-        "cat" => argv.len() >= 2 && argv[1..].iter().all(|a| !a.starts_with('-') || *a == "-n"),
-        "ls" | "find" => operations::listing(argv).is_some(),
-        "du" => operations::measure(&argv[1..]).is_some(),
-        "stat" => argv.len() == 2 && !argv[1].starts_with('-'),
-        "pwd" => argv.len() == 1,
-        "sort" | "wc" | "head" | "tail" | "nl" | "sed" | "cut" | "uniq" | "grep" | "rg" => {
-            operations::filters(argv).is_some()
-        }
-        _ => false,
-    }
-}
-
 pub(crate) fn is_readonly_git_argv(rest: &[&str]) -> bool {
     let mut idx = 0;
     while idx < rest.len() {

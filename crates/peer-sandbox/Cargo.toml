@@ -9,6 +9,7 @@ publish = false
 base64 = "=0.22.1"
 getrandom = "=0.4.3"
 httparse = "=1.10.1"
+peer-policy = { path = "../peer-policy" }
 serde.workspace = true
 serde_json.workspace = true
 subtle = "=2.6.1"

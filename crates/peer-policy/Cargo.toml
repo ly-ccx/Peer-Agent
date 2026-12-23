@@ -1,0 +1,9 @@
+[package]
+name = "peer-policy"
+version = "0.2.0-rc.1"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true

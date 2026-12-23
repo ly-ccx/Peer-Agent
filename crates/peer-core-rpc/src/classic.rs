@@ -1488,10 +1488,10 @@ impl Drop for WorkerConversationOutput {
     fn drop(&mut self) {
         let id = self.rpc.stream_id.current();
         if !id.is_empty() {
-            self.rpc.streams.set_stream_failure(
-                &id,
-                Some(json!({"code": "CANCELLED", "causeCode": "CANCELLED"})),
-            );
+            let cause = peer_state_kernel::CancelCause::StreamDropped.code();
+            self.rpc
+                .streams
+                .set_stream_failure(&id, Some(json!({"code": cause, "causeCode": cause})));
             self.rpc
                 .streams
                 .finish_stream(&id, "aborted", true, None, None);
@@ -1525,7 +1525,12 @@ impl ConversationOutput for WorkerConversationOutput {
         Box::pin(async move {
             if let ConversationEvent::Started { conversation_id } = event {
                 self.finish(None).await;
-                let id = format!("worker-{}", uuid::Uuid::new_v4());
+                // Reuse pre-allocated immutable message identity when bound so
+                // live streams and persisted history share one bubble ID (ADR 172 §3.1).
+                let id = self
+                    .assistant_message_id
+                    .clone()
+                    .unwrap_or_else(|| format!("worker-{}", uuid::Uuid::new_v4()));
                 let msg_id = self.assistant_message_id.as_deref().unwrap_or(&id);
                 self.rpc
                     .streams

@@ -1,0 +1,1194 @@
+//! Dedicated single-writer WAL Actor + Write-Through in-memory read model
+//! + persistent read-only connection pool for `matters.sqlite` (ADR 170 §3).
+//!
+//! Design invariants:
+//! - Exactly one dedicated OS thread owns the persistent RW connection per
+//!   canonical `matters.sqlite` file identity (`(dev, ino)` on Unix).
+//! - Startup configures WAL PRAGMAs and installs the 3 immutability `TEMP
+//!   TRIGGER`s once — zero per-call `open_live`, zero per-call `compat.sql`.
+//! - Micro-batch group commit coalesces up to `MAX_BATCH_SIZE` (16) queued
+//!   operations into a single `BEGIN IMMEDIATE ... COMMIT`, isolating per-op
+//!   failures via `SAVEPOINT` so one bad op never aborts sibling requests.
+//! - Tiered durability: pure `Transient` batches (heartbeats / lease renewals)
+//!   commit under `PRAGMA synchronous=NORMAL`; any batch containing at least
+//!   one `Strong` op (permission / settlement / Evidence / DecisionGate)
+//!   promotes the entire batch to `PRAGMA synchronous=FULL` before commit.
+//! - Write-Through only: `seq`, `auth_epoch`, and the immutable memory snapshot
+//!   advance STRICTLY AFTER `tx.commit()` returns `Ok(())`.
+//! - Cross-process safety: `PRAGMA data_version` detects external commits and
+//!   invalidates the cached read-model snapshot before serving reads.
+
+use super::{Error, MatterKernelV10, cutover, upgrade, version};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, LazyLock, Mutex, RwLock, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+use tokio::sync::watch;
+
+pub const MAX_BATCH_SIZE: usize = 16;
+pub const RO_POOL_SIZE: usize = 3;
+const WRITER_QUEUE_CAPACITY: usize = 4096;
+
+/// Durability tier enforced on each group-commit batch (ADR 170 §3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Durability {
+    /// Heartbeats and transient lease renewals (`PRAGMA synchronous=NORMAL`).
+    Transient = 0,
+    /// Authority changes, settlements, gates, and Evidence (`PRAGMA synchronous=FULL`).
+    Strong = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActorErrorKind {
+    Busy,
+    Locked,
+    Fenced,
+    Invalid,
+    Store,
+    Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActorError {
+    pub kind: ActorErrorKind,
+    pub message: String,
+}
+
+impl ActorError {
+    pub(crate) fn from_sql(err: rusqlite::Error) -> Self {
+        let kind = match err.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy) => ActorErrorKind::Busy,
+            Some(rusqlite::ErrorCode::DatabaseLocked) => ActorErrorKind::Locked,
+            _ => ActorErrorKind::Store,
+        };
+        Self {
+            kind,
+            message: err.to_string(),
+        }
+    }
+
+    pub(crate) fn from_kernel(err: Error) -> Self {
+        match err {
+            Error::Sql(sql) => Self::from_sql(sql),
+            Error::Fenced => Self {
+                kind: ActorErrorKind::Fenced,
+                message: "workspace_fenced".into(),
+            },
+            Error::Invalid => Self {
+                kind: ActorErrorKind::Invalid,
+                message: "invalid_request".into(),
+            },
+            other => Self {
+                kind: ActorErrorKind::Store,
+                message: format!("{other:?}"),
+            },
+        }
+    }
+
+    pub fn is_transient_lock(&self) -> bool {
+        matches!(self.kind, ActorErrorKind::Busy | ActorErrorKind::Locked)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatterSummary {
+    pub matter_id: String,
+    pub scope: String,
+    pub number: i64,
+    pub status: String,
+    pub revision: i64,
+    pub active_run_id: Option<String>,
+    pub changed_at: i64,
+}
+
+/// Immutable Write-Through read model snapshot swapped strictly after commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MatterReadModelSnapshot {
+    pub seq: u64,
+    pub auth_epoch: u64,
+    pub data_version: i64,
+    pub matters: BTreeMap<String, MatterSummary>,
+    pub roster: BTreeMap<(String, String), String>,
+}
+
+/// `#![forbid(unsafe_code)]` atomic snapshot cell with `ArcSwap`-equivalent
+/// read ergonomics (~20 ns uncontended `Arc::clone` reads, zero external deps).
+pub struct SnapshotSlot<T>(RwLock<Arc<T>>);
+
+impl<T> SnapshotSlot<T> {
+    pub fn new(initial: T) -> Self {
+        Self(RwLock::new(Arc::new(initial)))
+    }
+
+    pub fn load(&self) -> Arc<T> {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn store(&self, next: Arc<T>) {
+        let mut guard = self
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = next;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ActorStats {
+    pub batches_committed: u64,
+    pub ops_committed: u64,
+    pub ops_failed: u64,
+    pub busy_errors: u64,
+    pub locked_errors: u64,
+}
+
+struct WriteMutationResult {
+    auth_changed: bool,
+    updated_matters: Vec<MatterSummary>,
+    updated_roster: Vec<((String, String), String)>,
+}
+
+type WriteBox = Box<
+    dyn FnOnce(
+            &rusqlite::Connection,
+        ) -> std::result::Result<(Vec<u8>, WriteMutationResult), ActorError>
+        + Send,
+>;
+
+type ReplyTx = mpsc::SyncSender<std::result::Result<Vec<u8>, ActorError>>;
+
+enum ActorCmd {
+    Write {
+        durability: Durability,
+        op: WriteBox,
+        reply: ReplyTx,
+    },
+    RefreshSnapshot {
+        reply: ReplyTx,
+    },
+    Shutdown,
+}
+
+/// Bounded persistent read-only SQLite connection pool (2–4 handles).
+struct RoPool {
+    path: PathBuf,
+    size: usize,
+    conns: Mutex<VecDeque<Connection>>,
+    available: Condvar,
+}
+
+impl RoPool {
+    fn new(path: PathBuf, size: usize) -> std::result::Result<Self, ActorError> {
+        let size = size.clamp(1, 4);
+        let mut conns = VecDeque::with_capacity(size);
+        for _ in 0..size {
+            conns.push_back(open_readonly_conn(&path)?);
+        }
+        Ok(Self {
+            path,
+            size,
+            conns: Mutex::new(conns),
+            available: Condvar::new(),
+        })
+    }
+
+    fn acquire(&self) -> std::result::Result<Connection, ActorError> {
+        let mut guard = self
+            .conns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(conn) = guard.pop_front() {
+                return Ok(conn);
+            }
+            if guard.capacity() < self.size {
+                drop(guard);
+                return open_readonly_conn(&self.path);
+            }
+            guard = self
+                .available
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn release(&self, conn: Connection) {
+        let mut guard = self
+            .conns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() < self.size {
+            guard.push_back(conn);
+            self.available.notify_one();
+        }
+    }
+}
+
+fn open_readonly_conn(path: &Path) -> std::result::Result<Connection, ActorError> {
+    let resolved = path
+        .parent()
+        .ok_or_else(|| ActorError {
+            kind: ActorErrorKind::Invalid,
+            message: "missing_parent".into(),
+        })?
+        .canonicalize()
+        .map_err(|err| ActorError {
+            kind: ActorErrorKind::Store,
+            message: err.to_string(),
+        })?
+        .join(path.file_name().ok_or_else(|| ActorError {
+            kind: ActorErrorKind::Invalid,
+            message: "missing_filename".into(),
+        })?);
+    let conn = Connection::open_with_flags(
+        resolved,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(ActorError::from_sql)?;
+    conn.busy_timeout(Duration::from_millis(5000))
+        .map_err(ActorError::from_sql)?;
+    conn.execute_batch(
+        "PRAGMA cache_size=-8192;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA trusted_schema=OFF;",
+    )
+    .map_err(ActorError::from_sql)?;
+    Ok(conn)
+}
+
+fn open_writer_conn(data_home: &Path, path: &Path) -> std::result::Result<Connection, ActorError> {
+    // Run existing live header/schema admission once at actor startup.
+    let kernel = MatterKernelV10::open_live(data_home).map_err(ActorError::from_kernel)?;
+    drop(kernel);
+    let _guard = cutover::writer_guard(path.parent().ok_or_else(|| ActorError {
+        kind: ActorErrorKind::Invalid,
+        message: "missing_parent".into(),
+    })?)
+    .map_err(ActorError::from_kernel)?;
+    let conn = upgrade::connect(path).map_err(ActorError::from_kernel)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA busy_timeout=5000;
+         PRAGMA cache_size=-32768;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA foreign_keys=ON;
+         PRAGMA trusted_schema=OFF;
+         PRAGMA recursive_triggers=ON;
+         PRAGMA synchronous=NORMAL;
+         CREATE TEMP TRIGGER IF NOT EXISTS keep_result BEFORE DELETE ON main.matter_results
+         BEGIN SELECT RAISE(ABORT,'immutable_result'); END;
+         CREATE TEMP TRIGGER IF NOT EXISTS keep_run BEFORE DELETE ON main.matter_runs
+         BEGIN SELECT RAISE(ABORT,'immutable_run'); END;
+         CREATE TEMP TRIGGER IF NOT EXISTS keep_activity BEFORE DELETE ON main.matter_activities
+         BEGIN SELECT RAISE(ABORT,'immutable_activity'); END;",
+    )
+    .map_err(ActorError::from_sql)?;
+    Ok(conn)
+}
+
+fn load_snapshot_from_conn(
+    conn: &Connection,
+    seq: u64,
+    auth_epoch: u64,
+) -> std::result::Result<MatterReadModelSnapshot, ActorError> {
+    let data_version: i64 = conn
+        .prepare_cached("PRAGMA data_version")
+        .map_err(ActorError::from_sql)?
+        .query_row([], |r| r.get(0))
+        .map_err(ActorError::from_sql)?;
+    let mut matters = BTreeMap::new();
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT matter_id, scope, number, status, revision, active_run_id, changed_at
+                 FROM matters",
+            )
+            .map_err(ActorError::from_sql)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(MatterSummary {
+                    matter_id: r.get(0)?,
+                    scope: r.get(1)?,
+                    number: r.get(2)?,
+                    status: r.get(3)?,
+                    revision: r.get(4)?,
+                    active_run_id: r.get(5)?,
+                    changed_at: r.get(6)?,
+                })
+            })
+            .map_err(ActorError::from_sql)?;
+        for row in rows {
+            let summary = row.map_err(ActorError::from_sql)?;
+            matters.insert(summary.matter_id.clone(), summary);
+        }
+    }
+    let mut roster = BTreeMap::new();
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT workspace_id, bot_id, logical_conversation_id FROM logical_conversations",
+            )
+            .map_err(ActorError::from_sql)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(ActorError::from_sql)?;
+        for row in rows {
+            let (key, val) = row.map_err(ActorError::from_sql)?;
+            roster.insert(key, val);
+        }
+    }
+    Ok(MatterReadModelSnapshot {
+        seq,
+        auth_epoch,
+        data_version,
+        matters,
+        roster,
+    })
+}
+
+/// Process-local handle to the single-writer WAL actor for one `data_home`.
+pub struct MatterActor {
+    db_path: PathBuf,
+    tx: mpsc::SyncSender<ActorCmd>,
+    snapshot: Arc<SnapshotSlot<MatterReadModelSnapshot>>,
+    auth_epoch_tx: watch::Sender<u64>,
+    ro_pool: RoPool,
+    stats: Arc<Mutex<ActorStats>>,
+    seq: Arc<AtomicU64>,
+    closed: AtomicBool,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl MatterActor {
+    pub fn open(data_home: &Path) -> std::result::Result<Arc<Self>, ActorError> {
+        let db_path = data_home.join(super::super::MATTER_DATABASE);
+        let conn = open_writer_conn(data_home, &db_path)?;
+        let initial = load_snapshot_from_conn(&conn, 0, 0)?;
+        let ro_pool = RoPool::new(db_path.clone(), RO_POOL_SIZE)?;
+        let snapshot = Arc::new(SnapshotSlot::new(initial));
+        let (auth_epoch_tx, _) = watch::channel(0u64);
+        let stats = Arc::new(Mutex::new(ActorStats::default()));
+        let seq = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::sync_channel::<ActorCmd>(WRITER_QUEUE_CAPACITY);
+
+        let thread_snapshot = Arc::clone(&snapshot);
+        let thread_epoch_tx = auth_epoch_tx.clone();
+        let thread_stats = Arc::clone(&stats);
+        let thread_seq = Arc::clone(&seq);
+
+        let thread = std::thread::Builder::new()
+            .name("peer-sqlite-actor".into())
+            .spawn(move || {
+                run_writer_loop(
+                    conn,
+                    rx,
+                    thread_snapshot,
+                    thread_epoch_tx,
+                    thread_stats,
+                    thread_seq,
+                );
+            })
+            .map_err(|err| ActorError {
+                kind: ActorErrorKind::Store,
+                message: err.to_string(),
+            })?;
+
+        Ok(Arc::new(Self {
+            db_path,
+            tx,
+            snapshot,
+            auth_epoch_tx,
+            ro_pool,
+            stats,
+            seq,
+            closed: AtomicBool::new(false),
+            thread: Mutex::new(Some(thread)),
+        }))
+    }
+
+    pub fn snapshot(&self) -> Arc<MatterReadModelSnapshot> {
+        self.snapshot.load()
+    }
+
+    /// Reads the Write-Through snapshot after verifying cross-process
+    /// `PRAGMA data_version` on a persistent RO connection.
+    pub fn snapshot_checked(
+        &self,
+    ) -> std::result::Result<Arc<MatterReadModelSnapshot>, ActorError> {
+        let cached = self.snapshot.load();
+        let ro = self.ro_pool.acquire()?;
+        let dv_res = ro
+            .prepare_cached("PRAGMA data_version")
+            .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)));
+        self.ro_pool.release(ro);
+        let dv = dv_res.map_err(ActorError::from_sql)?;
+        if dv == cached.data_version {
+            return Ok(cached);
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(ActorCmd::RefreshSnapshot { reply: reply_tx })
+            .map_err(|_| ActorError {
+                kind: ActorErrorKind::Shutdown,
+                message: "actor_shutdown".into(),
+            })?;
+        reply_rx.recv().map_err(|_| ActorError {
+            kind: ActorErrorKind::Shutdown,
+            message: "actor_reply_dropped".into(),
+        })??;
+        Ok(self.snapshot.load())
+    }
+
+    pub fn subscribe_auth_epoch(&self) -> watch::Receiver<u64> {
+        self.auth_epoch_tx.subscribe()
+    }
+
+    pub fn stats(&self) -> ActorStats {
+        self.stats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    /// Execute a read-only query on the persistent RO connection pool.
+    pub fn read<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> std::result::Result<T, ActorError>,
+    ) -> std::result::Result<T, ActorError> {
+        let conn = self.ro_pool.acquire()?;
+        let res = f(&conn);
+        self.ro_pool.release(conn);
+        res
+    }
+
+    /// Submit a write closure to the single-writer group-commit loop.
+    pub fn write<T: Send + 'static>(
+        &self,
+        durability: Durability,
+        f: impl FnOnce(&Connection) -> std::result::Result<(T, bool), ActorError> + Send + 'static,
+    ) -> std::result::Result<T, ActorError> {
+        let slot = Arc::new(Mutex::new(None::<T>));
+        let slot_writer = Arc::clone(&slot);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let op: WriteBox = Box::new(move |conn| {
+            let (value, auth_changed) = f(conn)?;
+            *slot_writer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(value);
+            Ok((
+                Vec::new(),
+                WriteMutationResult {
+                    auth_changed,
+                    updated_matters: Vec::new(),
+                    updated_roster: Vec::new(),
+                },
+            ))
+        });
+        self.tx
+            .send(ActorCmd::Write {
+                durability,
+                op,
+                reply: reply_tx,
+            })
+            .map_err(|_| ActorError {
+                kind: ActorErrorKind::Shutdown,
+                message: "actor_shutdown".into(),
+            })?;
+        reply_rx.recv().map_err(|_| ActorError {
+            kind: ActorErrorKind::Shutdown,
+            message: "actor_reply_dropped".into(),
+        })??;
+        let value = slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .ok_or_else(|| ActorError {
+                kind: ActorErrorKind::Store,
+                message: "missing_write_result".into(),
+            })?;
+        Ok(value)
+    }
+
+    /// Submit a raw lease heartbeat update directly against normalized tables
+    /// (`authorized_run_slots`, `matter_runs`, `matter_run_leases`, `matters`)
+    /// with `Durability::Transient`, zero `open_live`, and zero `compat.sql`.
+    pub fn heartbeat_run_lease(
+        &self,
+        scope: &str,
+        run_id: &str,
+        token: i64,
+        now_ms: i64,
+        owner: &str,
+        generation: i64,
+    ) -> std::result::Result<i64, ActorError> {
+        let scope = scope.to_owned();
+        let run_id = run_id.to_owned();
+        let owner = owner.to_owned();
+        let fence_now_ms = chrono::Utc::now().timestamp_millis();
+        self.write(Durability::Transient, move |conn| {
+            version(conn).map_err(ActorError::from_kernel)?;
+            crate::matter::erasure::check_pending(conn).map_err(|err| match err {
+                crate::matter::MatterStoreError::Busy => ActorError {
+                    kind: ActorErrorKind::Busy,
+                    message: "erasure_busy".into(),
+                },
+                _ => ActorError {
+                    kind: ActorErrorKind::Fenced,
+                    message: "erasure_pending".into(),
+                },
+            })?;
+            let fenced_ok: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM workspace_writer
+                     WHERE workspace_id=?1 AND owner=?2 AND generation=?3
+                       AND mode='active' AND lease_until>?4)",
+                )
+                .map_err(ActorError::from_sql)?
+                .query_row(params![scope, owner, generation, fence_now_ms], |r| {
+                    r.get(0)
+                })
+                .map_err(ActorError::from_sql)?;
+            if !fenced_ok {
+                return Err(ActorError {
+                    kind: ActorErrorKind::Fenced,
+                    message: "writer_fenced".into(),
+                });
+            }
+            let active: Option<String> = conn
+                .prepare_cached(
+                    "SELECT r.run_id FROM authorized_run_slots r
+                     WHERE r.scope=?1 AND (r.session_id=?2 OR r.run_id=?2)",
+                )
+                .map_err(ActorError::from_sql)?
+                .query_row(params![scope, run_id], |r| r.get(0))
+                .optional()
+                .map_err(ActorError::from_sql)?;
+            let target_run = active.as_deref().unwrap_or(&run_id);
+            let lease_row: Option<(String, i64, i64, i64, String)> = conn
+                .prepare_cached(
+                    "SELECT matter_id, fencing_token, heartbeat_at_ms, ttl_ms, state
+                     FROM matter_run_leases WHERE run_id=?1",
+                )
+                .map_err(ActorError::from_sql)?
+                .query_row([target_run], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .optional()
+                .map_err(ActorError::from_sql)?;
+            let Some((matter_id, fencing_token, heartbeat_at_ms, ttl_ms, state)) = lease_row else {
+                return Err(ActorError {
+                    kind: ActorErrorKind::Invalid,
+                    message: "lease_not_found".into(),
+                });
+            };
+            if active.is_none() {
+                let exists_run: bool = conn
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM matter_runs
+                         WHERE scope=?1 AND (run_id=?2 OR session_id=?2))",
+                    )
+                    .map_err(ActorError::from_sql)?
+                    .query_row(params![scope, run_id], |r| r.get(0))
+                    .map_err(ActorError::from_sql)?;
+                if exists_run {
+                    return Err(ActorError {
+                        kind: ActorErrorKind::Fenced,
+                        message: "run_not_authorized".into(),
+                    });
+                }
+            }
+            if fencing_token != token
+                || state != "active"
+                || heartbeat_at_ms.saturating_add(ttl_ms) <= now_ms
+            {
+                return Err(ActorError {
+                    kind: ActorErrorKind::Fenced,
+                    message: "lease_token_or_ttl_invalid".into(),
+                });
+            }
+            let matter_exists: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM matters WHERE scope=?1 AND matter_id=?2)",
+                )
+                .map_err(ActorError::from_sql)?
+                .query_row(params![scope, matter_id], |r| r.get(0))
+                .map_err(ActorError::from_sql)?;
+            if !matter_exists {
+                return Err(ActorError {
+                    kind: ActorErrorKind::Invalid,
+                    message: "matter_not_found".into(),
+                });
+            }
+            conn.prepare_cached(
+                "UPDATE matter_run_leases SET heartbeat_at_ms=?1, updated_at=?2 WHERE run_id=?3",
+            )
+            .map_err(ActorError::from_sql)?
+            .execute(params![now_ms, now_ms.to_string(), target_run])
+            .map_err(ActorError::from_sql)?;
+            conn.prepare_cached(
+                "UPDATE workspace_writer SET projection_seq=projection_seq+1
+                 WHERE workspace_id=?1 AND owner=?2 AND generation=?3
+                   AND mode='active' AND lease_until>?4",
+            )
+            .map_err(ActorError::from_sql)?
+            .execute(params![scope, owner, generation, fence_now_ms])
+            .map_err(ActorError::from_sql)?;
+            Ok((now_ms, false))
+        })
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn shutdown(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.tx.send(ActorCmd::Shutdown);
+        if let Some(handle) = self
+            .thread
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for MatterActor {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn run_writer_loop(
+    mut conn: Connection,
+    rx: mpsc::Receiver<ActorCmd>,
+    snapshot: Arc<SnapshotSlot<MatterReadModelSnapshot>>,
+    auth_epoch_tx: watch::Sender<u64>,
+    stats: Arc<Mutex<ActorStats>>,
+    seq: Arc<AtomicU64>,
+) {
+    let mut current_durability = Durability::Transient;
+    let mut batch: Vec<(Durability, WriteBox, ReplyTx)> = Vec::with_capacity(MAX_BATCH_SIZE);
+
+    'outer: loop {
+        batch.clear();
+        let first = match rx.recv() {
+            Ok(cmd) => cmd,
+            Err(_) => break,
+        };
+        match first {
+            ActorCmd::Shutdown => break,
+            ActorCmd::RefreshSnapshot { reply } => {
+                let current_seq = seq.load(Ordering::Acquire);
+                let current_epoch = *auth_epoch_tx.borrow();
+                let res = load_snapshot_from_conn(&conn, current_seq, current_epoch).map(|next| {
+                    snapshot.store(Arc::new(next));
+                    Vec::new()
+                });
+                let _ = reply.send(res);
+                continue;
+            }
+            ActorCmd::Write {
+                durability,
+                op,
+                reply,
+            } => {
+                batch.push((durability, op, reply));
+            }
+        }
+
+        let mut shutdown_after = false;
+        while batch.len() < MAX_BATCH_SIZE {
+            match rx.try_recv() {
+                Ok(ActorCmd::Write {
+                    durability,
+                    op,
+                    reply,
+                }) => batch.push((durability, op, reply)),
+                Ok(ActorCmd::RefreshSnapshot { reply }) => {
+                    let current_seq = seq.load(Ordering::Acquire);
+                    let current_epoch = *auth_epoch_tx.borrow();
+                    let res =
+                        load_snapshot_from_conn(&conn, current_seq, current_epoch).map(|next| {
+                            snapshot.store(Arc::new(next));
+                            Vec::new()
+                        });
+                    let _ = reply.send(res);
+                }
+                Ok(ActorCmd::Shutdown) => {
+                    shutdown_after = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+
+        let batch_durability = batch
+            .iter()
+            .map(|(d, _, _)| *d)
+            .max()
+            .unwrap_or(Durability::Transient);
+        if batch_durability != current_durability {
+            let pragma = match batch_durability {
+                Durability::Transient => "PRAGMA synchronous=NORMAL",
+                Durability::Strong => "PRAGMA synchronous=FULL",
+            };
+            if let Err(err) = conn.execute_batch(pragma) {
+                let actor_err = ActorError::from_sql(err);
+                record_error_stats(&stats, &actor_err, batch.len() as u64);
+                for (_, _, reply) in batch.drain(..) {
+                    let _ = reply.send(Err(actor_err.clone()));
+                }
+                if shutdown_after {
+                    break 'outer;
+                }
+                continue;
+            }
+            current_durability = batch_durability;
+        }
+
+        let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(err) => {
+                let actor_err = ActorError::from_sql(err);
+                record_error_stats(&stats, &actor_err, batch.len() as u64);
+                for (_, _, reply) in batch.drain(..) {
+                    let _ = reply.send(Err(actor_err.clone()));
+                }
+                if shutdown_after {
+                    break 'outer;
+                }
+                continue;
+            }
+        };
+
+        let mut outcomes: Vec<(ReplyTx, std::result::Result<Vec<u8>, ActorError>)> =
+            Vec::with_capacity(batch.len());
+        let mut committed_any = false;
+        let mut auth_changed = false;
+        let mut pending_matters = Vec::new();
+        let mut pending_roster = Vec::new();
+        let mut op_failed = 0u64;
+        let mut busy_errors = 0u64;
+        let mut locked_errors = 0u64;
+
+        for (idx, (_, op, reply)) in batch.drain(..).enumerate() {
+            let sp_name = format!("sp_{idx}");
+            if let Err(err) = tx.execute_batch(&format!("SAVEPOINT {sp_name}")) {
+                let aerr = ActorError::from_sql(err);
+                count_kind(&aerr, &mut busy_errors, &mut locked_errors);
+                op_failed += 1;
+                outcomes.push((reply, Err(aerr)));
+                continue;
+            }
+            match op(&tx) {
+                Ok((bytes, mutation)) => {
+                    if let Err(err) = tx.execute_batch(&format!("RELEASE SAVEPOINT {sp_name}")) {
+                        let _ = tx.execute_batch(&format!(
+                            "ROLLBACK TO SAVEPOINT {sp_name}; RELEASE SAVEPOINT {sp_name}"
+                        ));
+                        let aerr = ActorError::from_sql(err);
+                        count_kind(&aerr, &mut busy_errors, &mut locked_errors);
+                        op_failed += 1;
+                        outcomes.push((reply, Err(aerr)));
+                    } else {
+                        committed_any = true;
+                        auth_changed |= mutation.auth_changed;
+                        pending_matters.extend(mutation.updated_matters);
+                        pending_roster.extend(mutation.updated_roster);
+                        outcomes.push((reply, Ok(bytes)));
+                    }
+                }
+                Err(aerr) => {
+                    let _ = tx.execute_batch(&format!(
+                        "ROLLBACK TO SAVEPOINT {sp_name}; RELEASE SAVEPOINT {sp_name}"
+                    ));
+                    count_kind(&aerr, &mut busy_errors, &mut locked_errors);
+                    op_failed += 1;
+                    outcomes.push((reply, Err(aerr)));
+                }
+            }
+        }
+
+        if committed_any {
+            match tx.commit() {
+                Ok(()) => {
+                    // Write-Through invariant: advance seq, memory snapshot, and
+                    // watch<AuthEpoch> strictly AFTER tx.commit() succeeded.
+                    let new_seq = seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    let mut new_epoch = *auth_epoch_tx.borrow();
+                    if auth_changed {
+                        new_epoch = new_epoch.saturating_add(1);
+                    }
+                    let dv: i64 = conn
+                        .prepare_cached("PRAGMA data_version")
+                        .and_then(|mut s| s.query_row([], |r| r.get(0)))
+                        .unwrap_or_else(|_| snapshot.load().data_version);
+                    let mut next = (*snapshot.load()).clone();
+                    next.seq = new_seq;
+                    next.auth_epoch = new_epoch;
+                    next.data_version = dv;
+                    for m in pending_matters {
+                        next.matters.insert(m.matter_id.clone(), m);
+                    }
+                    for (k, v) in pending_roster {
+                        next.roster.insert(k, v);
+                    }
+                    snapshot.store(Arc::new(next));
+                    if auth_changed {
+                        let _ = auth_epoch_tx.send(new_epoch);
+                    }
+                    let ok_count = outcomes.iter().filter(|(_, r)| r.is_ok()).count() as u64;
+                    let mut st = stats
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    st.batches_committed += 1;
+                    st.ops_committed += ok_count;
+                    st.ops_failed += op_failed;
+                    st.busy_errors += busy_errors;
+                    st.locked_errors += locked_errors;
+                    drop(st);
+                    for (reply, res) in outcomes {
+                        let _ = reply.send(res);
+                    }
+                }
+                Err(err) => {
+                    let actor_err = ActorError::from_sql(err);
+                    record_error_stats(&stats, &actor_err, outcomes.len() as u64);
+                    for (reply, _) in outcomes {
+                        let _ = reply.send(Err(actor_err.clone()));
+                    }
+                }
+            }
+        } else {
+            let _ = tx.rollback();
+            let mut st = stats
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.ops_failed += op_failed;
+            st.busy_errors += busy_errors;
+            st.locked_errors += locked_errors;
+            drop(st);
+            for (reply, res) in outcomes {
+                let _ = reply.send(res);
+            }
+        }
+
+        if shutdown_after {
+            break 'outer;
+        }
+    }
+}
+
+fn count_kind(err: &ActorError, busy: &mut u64, locked: &mut u64) {
+    match err.kind {
+        ActorErrorKind::Busy => *busy += 1,
+        ActorErrorKind::Locked => *locked += 1,
+        _ => {}
+    }
+}
+
+fn record_error_stats(stats: &Arc<Mutex<ActorStats>>, err: &ActorError, count: u64) {
+    let mut st = stats
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    st.ops_failed += count;
+    match err.kind {
+        ActorErrorKind::Busy => st.busy_errors += count,
+        ActorErrorKind::Locked => st.locked_errors += count,
+        _ => {}
+    }
+}
+
+type ActorKey = (u64, u64);
+static ACTORS: LazyLock<Mutex<HashMap<ActorKey, Weak<MatterActor>>>> =
+    LazyLock::new(Default::default);
+static STRONG_ACTORS: LazyLock<Mutex<HashMap<PathBuf, Arc<MatterActor>>>> =
+    LazyLock::new(Default::default);
+
+/// Obtain (or lazily spawn) the unique single-writer actor for `data_home`.
+pub fn actor_for(data_home: &Path) -> std::result::Result<Arc<MatterActor>, ActorError> {
+    let db_path = data_home.join(super::super::MATTER_DATABASE);
+    if let Some(key) = crate::sqlite_file::database_identity(&db_path) {
+        let mut weak_map = ACTORS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        weak_map.retain(|_, v| v.strong_count() > 0);
+        if let Some(existing) = weak_map.get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        drop(weak_map);
+    }
+    let canonical_home = data_home
+        .canonicalize()
+        .unwrap_or_else(|_| data_home.to_owned());
+    let mut strong_map = STRONG_ACTORS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = strong_map.get(&canonical_home) {
+        if let Some(key) = crate::sqlite_file::database_identity(&existing.db_path)
+            && crate::sqlite_file::database_identity(&db_path) == Some(key)
+        {
+            return Ok(Arc::clone(existing));
+        }
+        existing.shutdown();
+        strong_map.remove(&canonical_home);
+    }
+    let actor = MatterActor::open(data_home)?;
+    if let Some(key) = crate::sqlite_file::database_identity(&actor.db_path) {
+        ACTORS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, Arc::downgrade(&actor));
+    }
+    strong_map.insert(canonical_home, Arc::clone(&actor));
+    Ok(actor)
+}
+
+/// Shut down and evict the cached actor for `data_home` (used on cleanup/tests).
+pub fn evict_actor(data_home: &Path) {
+    let canonical_home = data_home
+        .canonicalize()
+        .unwrap_or_else(|_| data_home.to_owned());
+    if let Some(actor) = STRONG_ACTORS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&canonical_home)
+    {
+        if let Some(key) = crate::sqlite_file::database_identity(&actor.db_path) {
+            ACTORS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&key);
+        }
+        actor.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn seed_actor_fixture(
+        dir: &Path,
+        scope: &str,
+        run_count: usize,
+    ) -> (String, Vec<(String, String)>) {
+        let mut k = MatterKernelV10::open_live(dir).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let bot = uuid::Uuid::new_v4().to_string();
+        let logical = k
+            .initialize_workspace(
+                super::super::Fence {
+                    workspace: scope,
+                    owner: "host-bench",
+                    generation: 1,
+                    now,
+                },
+                now + 600_000,
+                &bot,
+            )
+            .unwrap();
+        let mut runs = Vec::with_capacity(run_count);
+        for i in 0..run_count {
+            let matter_id = format!("m-{i}");
+            let run_id = format!("r-{i}");
+            let session_id = format!("s-{i}");
+            k.initialize_run(
+                super::super::Operation {
+                    fence: super::super::Fence {
+                        workspace: scope,
+                        owner: "host-bench",
+                        generation: 1,
+                        now,
+                    },
+                    key: &format!("init-{i}"),
+                },
+                &logical,
+                super::super::Run {
+                    matter: &matter_id,
+                    run: &run_id,
+                    epoch: 0,
+                    version: 1,
+                },
+                &session_id,
+                &serde_json::json!({
+                    "deliveryContract": "research_report",
+                    "executionMode": "read_only",
+                    "isolation": "none"
+                }),
+                600_000,
+            )
+            .unwrap();
+            runs.push((matter_id, run_id));
+        }
+        (bot, runs)
+    }
+
+    #[test]
+    fn write_through_never_advances_seq_on_failed_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_bot, _runs) = seed_actor_fixture(dir.path(), "ws-wt", 1);
+        let actor = MatterActor::open(dir.path()).unwrap();
+        let before = actor.current_seq();
+        let err = actor.write::<()>(Durability::Strong, |_conn| {
+            Err(ActorError {
+                kind: ActorErrorKind::Invalid,
+                message: "boom".into(),
+            })
+        });
+        assert!(err.is_err());
+        assert_eq!(actor.current_seq(), before);
+        assert_eq!(actor.snapshot().seq, before);
+        actor.shutdown();
+    }
+
+    #[test]
+    fn bench_sqlite_actor_8_workers_10k_zero_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = "ws-bench";
+        let (_bot, runs) = seed_actor_fixture(dir.path(), scope, 8);
+        let actor = MatterActor::open(dir.path()).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        // Also spin up a real concurrent vault.sqlite writer and snapshot reader.
+        let vault_home = dir.path().to_owned();
+        let vault_stop = Arc::new(AtomicBool::new(false));
+        let vault_stop_t = Arc::clone(&vault_stop);
+        let vault_thread = std::thread::spawn(move || {
+            let mut n = 0u64;
+            if let Ok(conn) = crate::policy::vault_store::open_vault_write(&vault_home) {
+                while !vault_stop_t.load(Ordering::Relaxed) {
+                    let _ = conn.execute(
+                        "INSERT INTO vault_meta(key, value) VALUES(?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        params![format!("bench_k_{}", n % 4), n.to_string()],
+                    );
+                    n += 1;
+                    if n.is_multiple_of(32) {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            n
+        });
+
+        let read_stop = Arc::new(AtomicBool::new(false));
+        let read_stop_t = Arc::clone(&read_stop);
+        let read_actor = Arc::clone(&actor);
+        let read_thread = std::thread::spawn(move || {
+            let mut reads = 0u64;
+            while !read_stop_t.load(Ordering::Relaxed) {
+                let snap = read_actor.snapshot();
+                assert!(snap.seq <= read_actor.current_seq());
+                reads += 1;
+            }
+            reads
+        });
+
+        let workers = 8usize;
+        let ops_per_worker = 1_250usize; // 8 * 1,250 = 10,000 total ops
+        let latencies = Arc::new(Mutex::new(Vec::<u64>::with_capacity(
+            workers * ops_per_worker,
+        )));
+        let started = Instant::now();
+        let mut handles = Vec::with_capacity(workers);
+
+        for (w, (_, run_id_ref)) in runs.iter().enumerate().take(workers) {
+            let actor = Arc::clone(&actor);
+            let run_id = run_id_ref.clone();
+            let latencies = Arc::clone(&latencies);
+            handles.push(std::thread::spawn(move || {
+                let mut local_lat = Vec::with_capacity(ops_per_worker);
+                for i in 0..ops_per_worker {
+                    let t0 = Instant::now();
+                    let beat_ms = now + i as i64;
+                    let res = if i % 10 == 0 {
+                        // Mixed Strong write (10%) to prove tiered durability batching works.
+                        let run_id_c = run_id.clone();
+                        actor.write(Durability::Strong, move |conn| {
+                            conn.prepare_cached(
+                                "UPDATE matter_run_leases SET heartbeat_at_ms=?1, updated_at=?2 WHERE run_id=?3",
+                            )
+                            .map_err(ActorError::from_sql)?
+                            .execute(params![beat_ms, beat_ms.to_string(), run_id_c])
+                            .map_err(ActorError::from_sql)?;
+                            Ok((beat_ms, false))
+                        })
+                    } else {
+                        actor.heartbeat_run_lease(
+                            scope,
+                            &run_id,
+                            1,
+                            beat_ms,
+                            "host-bench",
+                            1,
+                        )
+                    };
+                    assert!(res.is_ok(), "worker {w} op {i} failed: {res:?}");
+                    local_lat.push(t0.elapsed().as_micros() as u64);
+                }
+                latencies.lock().unwrap().extend(local_lat);
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        let elapsed = started.elapsed();
+        vault_stop.store(true, Ordering::Release);
+        read_stop.store(true, Ordering::Release);
+        let vault_ops = vault_thread.join().unwrap();
+        let auth_reads = read_thread.join().unwrap();
+
+        let mut all = latencies.lock().unwrap().clone();
+        all.sort_unstable();
+        let total = all.len();
+        let p50 = all[total / 2];
+        let p99 = all[(total * 99) / 100];
+        let max = *all.last().unwrap();
+        let ops_per_sec = total as f64 / elapsed.as_secs_f64();
+        let st = actor.stats();
+
+        println!(
+            "bench_sqlite_actor_8_workers_10k_zero_busy: ops={total} elapsed={:.3}s ops/s={ops_per_sec:.0} p50={p50}us p99={p99}us max={max}us batches={} busy={} locked={} vault_ops={vault_ops} auth_reads={auth_reads}",
+            elapsed.as_secs_f64(),
+            st.batches_committed,
+            st.busy_errors,
+            st.locked_errors,
+        );
+        assert_eq!(total, 10_000);
+        assert_eq!(st.ops_committed, 10_000);
+        assert_eq!(st.ops_failed, 0);
+        assert_eq!(st.busy_errors, 0, "SQLITE_BUSY must be 0");
+        assert_eq!(st.locked_errors, 0, "SQLITE_LOCKED must be 0");
+        assert!(actor.current_seq() >= 1);
+        actor.shutdown();
+    }
+}

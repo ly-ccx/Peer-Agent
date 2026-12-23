@@ -6,6 +6,7 @@ use crate::matter::{
     erasure,
 };
 
+#[cfg(test)]
 pub(in crate::matter) enum RawCommandError {
     Busy,
     Store,
@@ -29,6 +30,7 @@ fn local(e: Error) -> E {
     }
 }
 
+#[cfg(test)]
 fn local_raw(e: Error) -> RawCommandError {
     match e {
         Error::Sql(ref sql_err) if is_sqlite_busy(sql_err) => RawCommandError::Busy,
@@ -56,13 +58,7 @@ impl MatterStore {
     ) -> std::result::Result<T, RawCommandError> {
         self.command_classified_inner(scope, true, apply)
     }
-    pub(in crate::matter) fn command_classified_no_compat<T>(
-        &self,
-        scope: &str,
-        apply: impl FnOnce(&MatterWrite<'_>) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, RawCommandError> {
-        self.command_classified_inner(scope, false, apply)
-    }
+    #[cfg(test)]
     fn command_classified_inner<T>(
         &self,
         scope: &str,

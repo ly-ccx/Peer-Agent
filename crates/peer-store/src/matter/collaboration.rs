@@ -411,12 +411,38 @@ impl MatterStore {
         token: i64,
         now_ms: i64,
     ) -> LeaseBeatStatus {
-        match self.command_classified_no_compat(scope, |tx| {
-            Self::heartbeat_run_lease_in_tx(tx, scope, run_id, token, now_ms)
+        let Some(home) = self.path.parent().and_then(std::path::Path::parent) else {
+            return LeaseBeatStatus::FenceLost;
+        };
+        let lease = match crate::HostLeaseStore::new(home).inspect(scope) {
+            Ok(Some(l)) if l.pid == std::process::id() => l,
+            Err(
+                crate::StoreError::LockBusy
+                | crate::StoreError::VersionChanged
+                | crate::StoreError::ReadFailed,
+            ) => return LeaseBeatStatus::TransientBusy,
+            _ => return LeaseBeatStatus::FenceLost,
+        };
+        let actor = match super::v10::actor::actor_for(home) {
+            Ok(actor) => actor,
+            Err(err) if err.is_transient_lock() => return LeaseBeatStatus::TransientBusy,
+            Err(_) => return LeaseBeatStatus::FenceLost,
+        };
+        let generation = match actor.read(|conn| {
+            conn.prepare_cached("SELECT generation FROM workspace_writer WHERE workspace_id=?1")
+                .map_err(super::v10::actor::ActorError::from_sql)?
+                .query_row([scope], |r| r.get::<_, i64>(0))
+                .optional()
+                .map_err(super::v10::actor::ActorError::from_sql)
         }) {
+            Ok(Some(generation)) => generation,
+            Err(err) if err.is_transient_lock() => return LeaseBeatStatus::TransientBusy,
+            _ => return LeaseBeatStatus::FenceLost,
+        };
+        match actor.heartbeat_run_lease(scope, run_id, token, now_ms, &lease.host_id, generation) {
             Ok(_) => LeaseBeatStatus::Ok,
-            Err(super::v10::RawCommandError::Busy) => LeaseBeatStatus::TransientBusy,
-            Err(super::v10::RawCommandError::Store) => LeaseBeatStatus::FenceLost,
+            Err(err) if err.is_transient_lock() => LeaseBeatStatus::TransientBusy,
+            Err(_) => LeaseBeatStatus::FenceLost,
         }
     }
 

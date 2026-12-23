@@ -1,4 +1,9 @@
 //! ADR 163 Matter kernel. No public SQL handle or application callback crosses this boundary.
+pub mod actor;
+pub use actor::{
+    ActorError, ActorErrorKind, ActorStats, Durability, MatterActor, MatterReadModelSnapshot,
+    MatterSummary, SnapshotSlot, actor_for, evict_actor,
+};
 mod heartbeat;
 mod worker_launch;
 pub use heartbeat::{MaintenanceNeedDetail, WorkspaceHeartbeat};
@@ -35,7 +40,6 @@ mod gates;
 pub use foreground::{ForegroundHead, FrozenRuntime};
 pub use gates::{GateLease, HealedWorkerGate, StrandedGateHealReport, StrandedMainBotGate};
 mod compat;
-pub(in crate::matter) use compat::RawCommandError;
 mod effects;
 mod preparation;
 mod progress;

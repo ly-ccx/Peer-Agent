@@ -446,6 +446,38 @@ function assertContextAccountingPolicyIsCentralized() {
   }
 }
 
+function assertNoErrorSwallowingInAuthorityPaths() {
+  // ADR 172 §2.2: authority, lease, fence, policy, and compat hot paths must
+  // classify errors via explicit three-state verdicts instead of swallowing
+  // them with `.ok()` or `.unwrap_or(false)`.
+  const guardedFiles = [
+    'crates/peer-runtime/src/harness/authority.rs',
+    'crates/peer-store/src/authority_events.rs',
+    'crates/peer-store/src/authority_events/macos.rs',
+    'crates/peer-store/src/lease.rs',
+    'crates/peer-store/src/matter/v10/compat.rs',
+  ];
+  for (const rel of guardedFiles) {
+    const abs = path.join(repoRoot, rel);
+    if (!existsSync(abs)) continue;
+    const raw = readFileSync(abs, 'utf8');
+    // Strip trailing `#[cfg(test)]` module and line comments so only production paths are checked.
+    const testIdx = raw.indexOf('#[cfg(test)]');
+    const prod = (testIdx >= 0 ? raw.slice(0, testIdx) : raw)
+      .split('\n')
+      .map((line) => line.replace(/\/\/.*$/, ''))
+      .join('\n');
+    const okMatch = prod.match(/\.ok\(\)/);
+    if (okMatch) {
+      fail(`${rel}: forbidden .ok() error swallow in authority/lease/compat hot path (ADR 172 §2.2).`);
+    }
+    const uwofMatch = prod.match(/\.unwrap_or\(false\)/);
+    if (uwofMatch) {
+      fail(`${rel}: forbidden .unwrap_or(false) error swallow in authority/lease/compat hot path (ADR 172 §2.2).`);
+    }
+  }
+}
+
 if (scope === 'desktop-main' || scope === 'nsh-desktop') {
   assertElectronPermanentlyRetiredAndNshHardened();
 } else if (scope === 'all') {
@@ -459,6 +491,7 @@ if (scope === 'desktop-main' || scope === 'nsh-desktop') {
   assertDesktopConvergedOnRustCore();
   assertPromptBaselineIsRecorded();
   assertContextAccountingPolicyIsCentralized();
+  assertNoErrorSwallowingInAuthorityPaths();
 } else {
   fail(`Unknown architecture governance scope: ${scope}`);
 }

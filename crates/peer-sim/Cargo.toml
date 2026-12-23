@@ -1,0 +1,12 @@
+[package]
+name = "peer-sim"
+version = "0.2.0-rc.1"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+peer-policy = { path = "../peer-policy" }
+peer-state-kernel = { path = "../peer-state-kernel" }
+rand_chacha = "=0.9.0"
+rand_core = "=0.9.5"

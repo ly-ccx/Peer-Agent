@@ -3146,6 +3146,7 @@ dependencies = [
  "peer-protocol",
  "peer-relay",
  "peer-runtime",
+ "peer-state-kernel",
  "peer-store",
  "rcgen",
  "regex",
@@ -3198,6 +3199,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "peer-policy"
+version = "0.2.0-rc.1"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "peer-project-agent"
 version = "0.2.0-rc.1"
 dependencies = [
@@ -3207,8 +3215,10 @@ dependencies = [
  "flate2",
  "fs2",
  "git2",
+ "peer-policy",
  "peer-protocol",
  "peer-runtime",
+ "peer-state-kernel",
  "peer-store",
  "proptest",
  "regex",
@@ -3285,8 +3295,10 @@ dependencies = [
  "nix 0.29.0",
  "peer-browser",
  "peer-computer-use",
+ "peer-policy",
  "peer-protocol",
  "peer-sandbox",
+ "peer-state-kernel",
  "peer-store",
  "percent-encoding",
  "process-wrap",
@@ -3327,6 +3339,7 @@ dependencies = [
  "httparse",
  "landlock",
  "libc",
+ "peer-policy",
  "seccompiler",
  "serde",
  "serde_json",
@@ -3335,6 +3348,23 @@ dependencies = [
  "tokio",
  "tokio-util",
  "zeroize",
+]
+
+[[package]]
+name = "peer-sim"
+version = "0.2.0-rc.1"
+dependencies = [
+ "peer-policy",
+ "peer-state-kernel",
+ "rand_chacha 0.9.0",
+ "rand_core 0.9.5",
+]
+
+[[package]]
+name = "peer-state-kernel"
+version = "0.2.0-rc.1"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

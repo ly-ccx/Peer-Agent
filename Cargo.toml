@@ -2,6 +2,9 @@
 members = [
   "crates/peer-credential-helper",
   "crates/peer-protocol",
+  "crates/peer-state-kernel",
+  "crates/peer-policy",
+  "crates/peer-sim",
   "crates/peer-browser",
   "crates/peer-computer-use",
   "crates/peer-tui",

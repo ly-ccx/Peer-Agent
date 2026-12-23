@@ -1852,7 +1852,8 @@ fn filter_worker_bridge_capabilities(
         .iter()
         .filter(|capability| {
             profile_allowlist.contains(capability)
-                && (!read_only || capability.as_str() == "local.file.read")
+                && (!read_only
+                    || peer_policy::UNIFIED_READONLY_TOOLS.contains(&capability.as_str()))
         })
         .cloned()
         .collect()
@@ -1960,6 +1961,10 @@ mod tests {
         let (projected, _) = bridge.projection();
         let write_allowlist = vec![
             "local.file.read".to_owned(),
+            "local.file.list".to_owned(),
+            "local.file.search".to_owned(),
+            "local.git.query".to_owned(),
+            "local.image.read".to_owned(),
             "local.file.edit".to_owned(),
             "local.shell.exec".to_owned(),
         ];
@@ -1968,8 +1973,13 @@ mod tests {
         assert!(write_caps.iter().any(|cap| cap == "local.shell.exec"));
 
         let readonly_caps = filter_worker_bridge_capabilities(&projected, &write_allowlist, true);
-        assert!(readonly_caps.iter().all(|cap| cap == "local.file.read"));
-        assert!(readonly_caps.is_empty());
+        assert!(
+            readonly_caps
+                .iter()
+                .all(|cap| peer_policy::UNIFIED_READONLY_TOOLS.contains(&cap.as_str()))
+        );
+        assert!(!readonly_caps.iter().any(|cap| cap == "local.file.edit"));
+        assert!(!readonly_caps.iter().any(|cap| cap == "local.shell.exec"));
     }
 
     #[tokio::test(start_paused = true)]

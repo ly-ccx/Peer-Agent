@@ -493,19 +493,8 @@ fn declined_codex_item_with_reason(mut item: Value, reason_code: &'static str) -
 }
 
 pub(super) fn is_readonly_inspection_command(command: &str) -> bool {
-    if crate::input_diagnostic::shell::validate_command(command).is_err()
-        || super::permissions::command_accesses_protected_resource(command)
-    {
-        return false;
-    }
-    let Some(batch) = crate::providers::shell::diagnostic::commands(command) else {
-        return false;
-    };
-    !batch.is_empty()
-        && batch.iter().all(|argv| {
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            crate::providers::shell::diagnostic::is_readonly_shell_argv(&refs)
-        })
+    !super::permissions::command_accesses_protected_resource(command)
+        && peer_policy::classify_readonly_command(command).is_allowed()
 }
 
 pub(super) fn readonly_command_cwd<'a>(
