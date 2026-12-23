@@ -21,8 +21,8 @@ use crate::{
         i18n::UiStrings,
         icons::{PeerIconName, peer_icon},
         theme::{
-            FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_PILL, RADIUS_ROW, StatusTone,
-            popover_shadow,
+            CURVE, FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_PILL, RADIUS_ROW,
+            StatusTone, floating_overlay_shadow,
         },
     },
 };
@@ -30,6 +30,36 @@ use crate::{
 pub(crate) const MIN_TURNS_TO_SHOW: usize = 4;
 pub(crate) const MAX_VISIBLE_TICKS: usize = 19;
 pub(crate) const LENS_RADIUS: usize = 3;
+pub(crate) const RAIL_RIGHT_INSET: f32 = 8.0;
+pub(crate) const RAIL_WIDTH: f32 = 34.0;
+/// Right content inset when the scrubber rail is visible (`RAIL_RIGHT_INSET + RAIL_WIDTH + 20pt`
+/// breathing gutter, adding `42pt` over the default `20pt` symmetric padding).
+pub(crate) const SCRUBBER_CONTENT_RIGHT_INSET: f32 = 62.0;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ScrubberVisible(pub Memo<bool>);
+
+pub(crate) fn has_scrubber_turns(messages: &History<ConversationMessage>) -> bool {
+    let mut count = 0_usize;
+    for msg in messages.iter() {
+        if msg.role != ConversationRole::User || is_noise_user_message(&msg.content) {
+            continue;
+        }
+        let has_att_img = msg
+            .attachments
+            .iter()
+            .any(|a| a.kind == AttachmentKind::Image);
+        let (has_image, summary) = extract_image_and_summary(&msg.content, has_att_img);
+        if summary.is_empty() && !has_image {
+            continue;
+        }
+        count += 1;
+        if count >= MIN_TURNS_TO_SHOW {
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TurnEntry {
@@ -199,9 +229,9 @@ pub(crate) fn lens_window(total: usize, focus: usize) -> Vec<(usize, usize)> {
 pub(crate) fn lens_row_opacity(dist: usize) -> f32 {
     match dist {
         0 => 1.0,
-        1 => 0.78,
-        2 => 0.56,
-        _ => 0.34,
+        1 => 0.82,
+        2 => 0.64,
+        _ => 0.46,
     }
 }
 
@@ -358,17 +388,19 @@ pub fn scrubber_overlay(
             let t = theme.get();
             let p = t.palette();
             let zh = strings.locale.is_zh();
-            let hover_bg = p.control_hover;
+            let hover_bg = p.scrubber_search_btn_hover_bg;
             view()
                 .absolute()
-                .top(px(54.0))
+                .top(px(58.0))
                 .right(px(48.0))
                 .w(px(300.0))
                 .h(px(36.0))
                 .rounded(px(11.0))
-                .bg(p.paper_raised)
-                .map(|v| crate::ui::surface_effects::floating(v, t))
-                .style_with(move |s| s.shadow(popover_shadow(t)))
+                .border_curve(CURVE)
+                .bg(p.scrubber_surface_bg)
+                .border_1()
+                .border_color(p.scrubber_surface_border)
+                .style_with(move |s| s.shadow(floating_overlay_shadow(t)))
                 .flex_row()
                 .items_center()
                 .pl(px(10.0))
@@ -412,7 +444,7 @@ pub fn scrubber_overlay(
                     view().px(px(4.0)).flex_shrink_0().child(
                         text(format!("{cur} / {len}"))
                             .text_size(px(11.0))
-                            .text_color(p.graphite_mute),
+                            .text_color(p.graphite_soft),
                     )
                 }))
                 .child(
@@ -468,7 +500,7 @@ pub fn scrubber_overlay(
                 .absolute()
                 .top(px(56.0))
                 .bottom(px(24.0))
-                .right(px(6.0))
+                .right(px(RAIL_RIGHT_INSET))
                 .justify_center()
                 .items_end()
                 .on_mouse_enter(move |_: &nsh_core::MouseEvent| {
@@ -494,9 +526,9 @@ pub fn scrubber_overlay(
                 let cur_focus = focus.get().min(total - 1);
                 let matched = matched_turns.get();
                 let ticks = tick_window(total, cur_focus, &matched, MAX_VISIBLE_TICKS);
-                let hover_bg = p.control_hover;
+                let hover_bg = p.scrubber_search_btn_hover_bg;
                 let rail_bg = if open {
-                    p.paper_raised.opacity(0.62)
+                    p.scrubber_rail_hover_bg
                 } else {
                     p.paper_raised.opacity(0.0)
                 };
@@ -543,10 +575,11 @@ pub fn scrubber_overlay(
                 }
 
                 view()
-                    .w(px(36.0))
+                    .w(px(RAIL_WIDTH))
                     .py(px(8.0))
-                    .px(px(4.0))
-                    .rounded(px(14.0))
+                    .px(px(3.0))
+                    .rounded(px(13.0))
+                    .border_curve(CURVE)
                     .bg(rail_bg)
                     .flex_col()
                     .items_center()
@@ -557,7 +590,7 @@ pub fn scrubber_overlay(
                             .h(px(26.0))
                             .rounded(px(8.0))
                             .bg(if s_open {
-                                hover_bg
+                                p.scrubber_search_btn_active_bg
                             } else {
                                 p.control_fill.opacity(0.0)
                             })
@@ -584,7 +617,7 @@ pub fn scrubber_overlay(
                                 if s_open {
                                     p.graphite_base
                                 } else {
-                                    p.graphite_mute
+                                    p.graphite_soft
                                 },
                             )),
                     )
@@ -611,8 +644,8 @@ pub fn scrubber_overlay(
                 move || {
                     let t = theme.get();
                     let p = t.palette();
-                    let hover_bg = p.control_hover;
-                    let active_bg = p.control_fill;
+                    let hover_bg = p.scrubber_search_btn_hover_bg;
+                    let active_bg = p.scrubber_lens_active_bg;
                     dynamic(move || {
                         let rows = turns.get();
                         if rows.is_empty() {
@@ -623,10 +656,12 @@ pub fn scrubber_overlay(
                         let mut card = view()
                             .w(px(376.0))
                             .rounded(px(15.0))
+                            .border_curve(CURVE)
                             .p(px(8.0))
-                            .bg(p.paper_raised)
-                            .map(|v| crate::ui::surface_effects::floating(v, t))
-                            .style_with(move |s| s.shadow(popover_shadow(t)))
+                            .bg(p.scrubber_lens_bg)
+                            .border_1()
+                            .border_color(p.scrubber_lens_border)
+                            .style_with(move |s| s.shadow(floating_overlay_shadow(t)))
                             .flex_col()
                             .gap(px(2.0));
                         for (turn_idx, dist) in window {
@@ -701,14 +736,7 @@ pub fn scrubber_overlay(
                                             } else {
                                                 FontWeight::NORMAL
                                             })
-                                            .text_color(
-                                                if is_active {
-                                                    p.graphite_soft
-                                                } else {
-                                                    p.graphite_mute
-                                                }
-                                                .opacity(op),
-                                            ),
+                                            .text_color(p.graphite_soft.opacity(op)),
                                     ),
                                 )
                                 .child(summary_row)
@@ -717,7 +745,7 @@ pub fn scrubber_overlay(
                                         view().flex_shrink_0().pt(px(2.0)).child(
                                             text(entry.timestamp_label.clone())
                                                 .text_size(px(FONT_SIZE_META - 1.0))
-                                                .text_color(p.graphite_mute.opacity(op)),
+                                                .text_color(p.graphite_soft.opacity(op)),
                                         ),
                                     )
                                 });
@@ -857,7 +885,13 @@ mod tests {
         assert_eq!(lens.len(), 7);
         assert_eq!(lens[3], (14, 0));
         assert_eq!(lens_row_opacity(0), 1.0);
-        assert_eq!(lens_row_opacity(3), 0.34);
+        assert_eq!(lens_row_opacity(1), 0.82);
+        assert_eq!(lens_row_opacity(2), 0.64);
+        assert_eq!(lens_row_opacity(3), 0.46);
+        // Right gutter keeps >= 12pt breathing room left of the scrubber rail.
+        const {
+            assert!(SCRUBBER_CONTENT_RIGHT_INSET - (RAIL_RIGHT_INSET + RAIL_WIDTH) >= 12.0);
+        }
     }
 
     #[test]

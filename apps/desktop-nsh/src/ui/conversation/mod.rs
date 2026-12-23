@@ -45,6 +45,12 @@ pub(crate) mod recovery;
 pub mod reply_bubble;
 pub mod scrubber;
 
+/// Indicates that `shell.rs` mounted the conversation header as an overlay so
+/// `bot_conversation_view` paints the top fade directly over the scrolling message
+/// list while keeping floating search/scrubber overlays sharp above it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FloatingHeaderOverlay(pub bool);
+
 /// Top-level callbacks connecting the conversation view back to `shell.rs` & `RuntimeBridge`.
 #[derive(Clone)]
 pub struct BotConversationCallbacks {
@@ -103,6 +109,9 @@ pub fn bot_conversation_view(
     let highlighted_msg = signal(Option::<String>::None);
     let search_open = signal(false);
     let list_ref = element_ref();
+    let scrubber_visible = computed(move || messages_sig.with(scrubber::has_scrubber_turns));
+    provide_context(scrubber::ScrubberVisible(scrubber_visible));
+    let floating_header = use_context::<FloatingHeaderOverlay>().is_some_and(|f| f.0);
 
     let stored = super::drafts::bind(
         crate::state::drafts::Key::Bot(bot.workspace_id.clone(), bot.effective_conversation_id()),
@@ -523,6 +532,9 @@ pub fn bot_conversation_view(
                 row_callbacks,
             )
             .into_element()
+        })
+        .when(!empty && floating_header, |v| {
+            v.child(super::surface_effects::edge(theme.get(), true))
         })
         .when(!empty, |v| {
             v.child(scrubber::scrubber_overlay(

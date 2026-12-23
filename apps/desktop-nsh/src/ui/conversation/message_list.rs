@@ -54,6 +54,7 @@ pub fn virtualized_message_list(
     const END_GAP: f32 = 16.;
     const BOTTOM_MARGIN: f32 = 14.;
     let dock = use_context::<DockHeight>();
+    let scrubber_visible = use_context::<super::scrubber::ScrubberVisible>();
     // Exercise both scroll edges in the offscreen fixture, with real rows and list geometry.
     if crate::ui::surface_effects::capture()
         && matches!(
@@ -198,102 +199,116 @@ pub fn virtualized_message_list(
                 };
                 (msg_opt, is_hl, placeholder, live_width)
             });
-            view().w_full().items_center().px(px(20.0)).child(
-                view()
-                    .w_full()
-                    .max_w(px(760.0))
-                    .py(px(ROW_INSET))
-                    .child(dynamic(move || {
-                        let (msg_opt, is_hl, placeholder, live_width) = row_state.get();
-                        let Some(msg) = msg_opt else {
-                            let bubble = user_message_bubble(theme, strings, user, is_hl, &cbs);
-                            let ws = ws.clone();
-                            let name = bname.clone();
-                            // A changed input id or a new receipt must never remount the user's attachments.
-                            let receipts = computed(move || {
-                                let Some(fields) = state else {
-                                    return Vec::new();
-                                };
-                                fields.subagents.with(|map| {
-                                    let Some(rows) =
-                                        map.get(&ws).map(|s| &s.receipts).filter(|r| !r.is_empty())
-                                    else {
+            view()
+                .w_full()
+                .items_center()
+                .pl(px(20.0))
+                .style_with(move |s| {
+                    let right = if scrubber_visible.is_some_and(|v| v.0.get()) {
+                        super::scrubber::SCRUBBER_CONTENT_RIGHT_INSET
+                    } else {
+                        20.0
+                    };
+                    s.pr(px(right))
+                })
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(760.0))
+                        .py(px(ROW_INSET))
+                        .child(dynamic(move || {
+                            let (msg_opt, is_hl, placeholder, live_width) = row_state.get();
+                            let Some(msg) = msg_opt else {
+                                let bubble = user_message_bubble(theme, strings, user, is_hl, &cbs);
+                                let ws = ws.clone();
+                                let name = bname.clone();
+                                // A changed input id or a new receipt must never remount the user's attachments.
+                                let receipts = computed(move || {
+                                    let Some(fields) = state else {
                                         return Vec::new();
                                     };
-                                    user.with(|m| {
-                                        rows.iter()
-                                            .filter(|r| {
-                                                m.as_ref().is_some_and(|m| {
-                                                    r["inputId"].as_str().is_some_and(|id| {
-                                                        id == m.id
-                                                            || Some(id) == m.input_id.as_deref()
+                                    fields.subagents.with(|map| {
+                                        let Some(rows) = map
+                                            .get(&ws)
+                                            .map(|s| &s.receipts)
+                                            .filter(|r| !r.is_empty())
+                                        else {
+                                            return Vec::new();
+                                        };
+                                        user.with(|m| {
+                                            rows.iter()
+                                                .filter(|r| {
+                                                    m.as_ref().is_some_and(|m| {
+                                                        r["inputId"].as_str().is_some_and(|id| {
+                                                            id == m.id
+                                                                || Some(id) == m.input_id.as_deref()
+                                                        })
                                                     })
                                                 })
-                                            })
-                                            .cloned()
-                                            .collect::<Vec<_>>()
+                                                .cloned()
+                                                .collect::<Vec<_>>()
+                                        })
                                     })
-                                })
-                            });
-                            return view().w_full().flex_col().child(bubble).child(dynamic(
-                                move || {
-                                    let mut cards = view().w_full().flex_col();
-                                    for receipt in receipts.get() {
-                                        cards = cards.child(
-                                            crate::ui::bot_settings::subagent_roster::receipt(
-                                                theme, &name, &receipt,
-                                            )
-                                            .mt(px(8.)),
-                                        );
-                                    }
-                                    cards
-                                },
-                            ));
-                        };
-                        match msg.role {
-                            ConversationRole::User => unreachable!(),
-                            ConversationRole::Assistant => bot_message_bubble(
-                                theme,
-                                strings,
-                                &bname,
-                                &msg,
-                                is_hl,
-                                placeholder,
-                                live_width.map(|wide| super::reply_bubble::LiveMarkdown {
-                                    wide,
-                                    raw,
-                                    source,
-                                }),
-                                airspace,
-                                &cbs,
-                            ),
-                            ConversationRole::System if !msg.cards.is_empty() => {
-                                let focus = nsh_core::element::element_ref();
-                                let id = msg.id.clone();
-                                super::cards::anchored_cards(
-                                    theme, strings, &msg.cards, &cbs.cards, None,
-                                )
-                                .element_ref(&focus)
-                                .focusable(true)
-                                .on_layout(
-                                    move |_: &nsh_core::Bounds<nsh_core::Points>| {
-                                        if is_hl
-                                            && highlighted_id
-                                                .with_untracked(|v| v.as_ref() == Some(&id))
-                                        {
-                                            focus.focus();
-                                            highlighted_id.set(None);
+                                });
+                                return view().w_full().flex_col().child(bubble).child(dynamic(
+                                    move || {
+                                        let mut cards = view().w_full().flex_col();
+                                        for receipt in receipts.get() {
+                                            cards = cards.child(
+                                                crate::ui::bot_settings::subagent_roster::receipt(
+                                                    theme, &name, &receipt,
+                                                )
+                                                .mt(px(8.)),
+                                            );
                                         }
+                                        cards
                                     },
-                                )
+                                ));
+                            };
+                            match msg.role {
+                                ConversationRole::User => unreachable!(),
+                                ConversationRole::Assistant => bot_message_bubble(
+                                    theme,
+                                    strings,
+                                    &bname,
+                                    &msg,
+                                    is_hl,
+                                    placeholder,
+                                    live_width.map(|wide| super::reply_bubble::LiveMarkdown {
+                                        wide,
+                                        raw,
+                                        source,
+                                    }),
+                                    airspace,
+                                    &cbs,
+                                ),
+                                ConversationRole::System if !msg.cards.is_empty() => {
+                                    let focus = nsh_core::element::element_ref();
+                                    let id = msg.id.clone();
+                                    super::cards::anchored_cards(
+                                        theme, strings, &msg.cards, &cbs.cards, None,
+                                    )
+                                    .element_ref(&focus)
+                                    .focusable(true)
+                                    .on_layout(
+                                        move |_: &nsh_core::Bounds<nsh_core::Points>| {
+                                            if is_hl
+                                                && highlighted_id
+                                                    .with_untracked(|v| v.as_ref() == Some(&id))
+                                            {
+                                                focus.focus();
+                                                highlighted_id.set(None);
+                                            }
+                                        },
+                                    )
+                                }
+                                ConversationRole::System => {
+                                    let p = theme.get().palette();
+                                    timeline_divider_view(&msg.content, p)
+                                }
                             }
-                            ConversationRole::System => {
-                                let p = theme.get().palette();
-                                timeline_divider_view(&msg.content, p)
-                            }
-                        }
-                    })),
-            )
+                        })),
+                )
         },
     )
     .test_id("conversation-list")
@@ -381,7 +396,14 @@ pub fn virtualized_message_list(
             view()
                 .absolute()
                 .bottom(move || px(dock.map_or(14., |h| h.0.get() + BOTTOM_MARGIN + 10.)))
-                .right(px(20.0))
+                .style_with(move |s| {
+                    let right = if scrubber_visible.is_some_and(|v| v.0.get()) {
+                        super::scrubber::SCRUBBER_CONTENT_RIGHT_INSET
+                    } else {
+                        20.0
+                    };
+                    s.right(px(right))
+                })
                 .px(px(12.0))
                 .py(px(6.0))
                 .rounded(px(RADIUS_PILL))

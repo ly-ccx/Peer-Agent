@@ -2182,6 +2182,29 @@ fn center_paper_card(
 
     let narrow_three_pane = sidebar_open.get() && work_panel_open.get_untracked();
 
+    let dismiss_error = bridge.clone();
+    use crate::state::delivery::Scope;
+    let owner = group_opt
+        .map(|g| Scope::Group(g.meta.id.clone()))
+        .or_else(|| bot_opt.map(|b| Scope::bot(&snap, &b.workspace_id)));
+    let error = owner.and_then(|o| o.visible(&snap).map(|msg| (Some(o), msg.to_owned())));
+    // Menu and workbench feedback belongs to the currently mounted surface.
+    // Ignore stale feedback from a previously mounted surface.
+    let initial = fields.error.get_untracked();
+    let fresh = signal(super::matter::fixture::suite("link-notice"));
+    effect(move || {
+        if fields.error.get() != initial {
+            fresh.set(true);
+        }
+    });
+
+    let overlay = !show_canvas.get()
+        && bot_opt.is_some()
+        && !snap.reconnecting
+        && snap.last_error.is_none()
+        && error.is_none();
+    provide_context(super::conversation::FloatingHeaderOverlay(overlay));
+
     let body = if show_canvas.get() {
         view().flex_1().p(px(14.0)).child(
             canvas::offline_canvas_view(dark, &web_ref, |_kind| {}, |_err| {}).unwrap_or_else(
@@ -2499,27 +2522,6 @@ fn center_paper_card(
             ))
     };
 
-    let dismiss_error = bridge.clone();
-    use crate::state::delivery::Scope;
-    let owner = group_opt
-        .map(|g| Scope::Group(g.meta.id.clone()))
-        .or_else(|| bot_opt.map(|b| Scope::bot(&snap, &b.workspace_id)));
-    let error = owner.and_then(|o| o.visible(&snap).map(|msg| (Some(o), msg.to_owned())));
-    // Menu and workbench feedback belongs to the currently mounted surface.
-    // Ignore stale feedback from a previously mounted surface.
-    let initial = fields.error.get_untracked();
-    let fresh = signal(super::matter::fixture::suite("link-notice"));
-    effect(move || {
-        if fields.error.get() != initial {
-            fresh.set(true);
-        }
-    });
-
-    let overlay = !show_canvas.get()
-        && bot_opt.is_some()
-        && !snap.reconnecting
-        && snap.last_error.is_none()
-        && error.is_none();
     let header = header.when(overlay, |v| v.absolute().w_full().top(px(0.)));
     let mut stage = view()
         .relative()
@@ -2601,15 +2603,10 @@ fn center_paper_card(
         )
     }));
     if let Some(header) = floating {
+        // The conversation view paints `surface_effects::edge(true)` directly above the
+        // scrolling message list so floating search/scrubber overlays sit crisp above the fade.
         stage
-            .child(
-                view()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(body)
-                    .child(super::surface_effects::edge(theme.get(), true)),
-            )
+            .child(view().relative().flex_1().min_h_0().child(body))
             .child(header)
     } else {
         stage.child(body)

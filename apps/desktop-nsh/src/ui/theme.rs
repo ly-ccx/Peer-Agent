@@ -230,6 +230,16 @@ pub struct FrostPalette {
     pub switch_track_on: Hsla,
     pub switch_thumb: Hsla,
 
+    // ── Floating conversation scrubber / search overlays ──
+    pub scrubber_surface_bg: Hsla,
+    pub scrubber_surface_border: Hsla,
+    pub scrubber_lens_bg: Hsla,
+    pub scrubber_lens_border: Hsla,
+    pub scrubber_lens_active_bg: Hsla,
+    pub scrubber_rail_hover_bg: Hsla,
+    pub scrubber_search_btn_hover_bg: Hsla,
+    pub scrubber_search_btn_active_bg: Hsla,
+
     // ── Wave 4: strictly neutral sliders, high-contrast QR card, scrim & charts ──
     pub slider_track: Hsla,
     pub slider_fill: Hsla,
@@ -464,6 +474,15 @@ impl FrostPalette {
             switch_track_on: c(PAPER_KEYCAP_BG_HEX),
             switch_thumb: c(0xFFFFFF),
 
+            scrubber_surface_bg: c(0xFFFFFF),
+            scrubber_surface_border: ca(0x0F172A17),
+            scrubber_lens_bg: c(0xFFFFFF),
+            scrubber_lens_border: ca(0x0F172A17),
+            scrubber_lens_active_bg: c(0xEEF0F4),
+            scrubber_rail_hover_bg: ca(0x0F172A09),
+            scrubber_search_btn_hover_bg: ca(0x0F172A0D),
+            scrubber_search_btn_active_bg: ca(0x0F172A10),
+
             slider_track: c(0xDCDDE2),
             slider_fill: c(PAPER_KEYCAP_BG_HEX),
             slider_thumb: c(PAPER_KEYCAP_BG_HEX),
@@ -548,6 +567,15 @@ impl FrostPalette {
             switch_track_off: c(0x36363D),
             switch_track_on: c(OBSIDIAN_KEYCAP_BG_HEX),
             switch_thumb: c(OBSIDIAN_KEYCAP_FG_HEX),
+
+            scrubber_surface_bg: c(0x20232B),
+            scrubber_surface_border: ca(0xFFFFFF1F),
+            scrubber_lens_bg: c(0x1C1E25),
+            scrubber_lens_border: ca(0xFFFFFF1C),
+            scrubber_lens_active_bg: ca(0xFFFFFF17),
+            scrubber_rail_hover_bg: ca(0xFFFFFF0A),
+            scrubber_search_btn_hover_bg: ca(0xFFFFFF14),
+            scrubber_search_btn_active_bg: ca(0xFFFFFF1C),
 
             slider_track: c(0x323238),
             slider_fill: c(OBSIDIAN_KEYCAP_BG_HEX),
@@ -643,6 +671,48 @@ pub fn popover_shadow(theme: FrostTheme) -> [BoxShadow; 2] {
                 offset_x: px(0.0),
                 offset_y: px(1.0),
                 blur: px(3.0),
+                spread: px(0.0),
+                inset: false,
+            },
+        ],
+    }
+}
+
+/// Elevated shadow for opaque-frosted floating conversation overlays (search pill, preview lens).
+pub fn floating_overlay_shadow(theme: FrostTheme) -> [BoxShadow; 2] {
+    match theme {
+        FrostTheme::Paper => [
+            BoxShadow {
+                color: rgba(0x0F172A1F).into(),
+                offset_x: px(0.0),
+                offset_y: px(12.0),
+                blur: px(32.0),
+                spread: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba(0x0F172A0F).into(),
+                offset_x: px(0.0),
+                offset_y: px(2.0),
+                blur: px(8.0),
+                spread: px(0.0),
+                inset: false,
+            },
+        ],
+        FrostTheme::Obsidian => [
+            BoxShadow {
+                color: rgba(0x00000080).into(),
+                offset_x: px(0.0),
+                offset_y: px(14.0),
+                blur: px(36.0),
+                spread: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba(0x0000004D).into(),
+                offset_x: px(0.0),
+                offset_y: px(2.0),
+                blur: px(8.0),
                 spread: px(0.0),
                 inset: false,
             },

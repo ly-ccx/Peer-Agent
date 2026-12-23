@@ -403,12 +403,18 @@ pub fn task_workspace_card(
             };
         stage = stage.child(
             view()
-                .px(px(24.))
-                .child(super::worker_transcript::failure_view(
-                    theme,
-                    strings,
-                    code,
-                    run.diagnostic_id.as_deref().unwrap_or_default(),
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .px(px(16.))
+                .pb(px(8.))
+                .child(crate::ui::composer::dock_column().child(
+                    super::worker_transcript::failure_view(
+                        theme,
+                        strings,
+                        code,
+                        run.diagnostic_id.as_deref().unwrap_or_default(),
+                    ),
                 )),
         );
     }
