@@ -79,11 +79,19 @@ struct Slot {
     idle: Option<Idle>,
 }
 
+/// Default aggregate RSS ceiling for idle external engine slots before LRU eviction (ADR 171 §3).
+pub const IDLE_RSS_PRESSURE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum response window to reclaim idle slots under memory pressure (ADR 171 §3).
+#[allow(dead_code)]
+pub const IDLE_PRESSURE_WINDOW: Duration = Duration::from_secs(30);
+const PRESSURE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+
 #[derive(Default)]
 struct State {
     slots: BTreeMap<uuid::Uuid, Slot>,
     retired_before: HashMap<(PathBuf, String), u64>,
     reaping: bool,
+    pressure_active: bool,
 }
 
 impl State {
@@ -116,14 +124,128 @@ struct Pool {
     changed: Notify,
 }
 
+/// Pure LRU eviction selector over strictly `idle` slots.
+///
+/// `candidates` entries are `(slot_id, idle_since_ms, estimated_rss_bytes)`.
+/// Under explicit OS memory pressure, all idle slots are reclaimed; otherwise
+/// the oldest idle slots are evicted until aggregate RSS fits within `limit_bytes`.
+fn select_idle_lru_evictions(
+    candidates: &[(uuid::Uuid, u64, u64)],
+    limit_bytes: u64,
+    pressure_active: bool,
+) -> Vec<uuid::Uuid> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut ordered: Vec<(uuid::Uuid, u64, u64)> = candidates.to_vec();
+    ordered.sort_by_key(|(id, since_ms, _)| (*since_ms, *id));
+    if pressure_active {
+        return ordered.into_iter().map(|(id, _, _)| id).collect();
+    }
+    let mut total: u64 = ordered
+        .iter()
+        .fold(0u64, |acc, (_, _, rss)| acc.saturating_add(*rss));
+    let mut evict = Vec::new();
+    for (id, _, rss) in ordered {
+        if total <= limit_bytes {
+            break;
+        }
+        evict.push(id);
+        total = total.saturating_sub(rss);
+    }
+    evict
+}
+
+fn sample_idle_pid_rss(pids: &[u32]) -> HashMap<u32, u64> {
+    let mut map = HashMap::with_capacity(pids.len());
+    if pids.is_empty() {
+        return map;
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        use sysinfo::{Pid as SystemPid, ProcessRefreshKind, ProcessesToUpdate, System};
+        let sys_pids: Vec<SystemPid> = pids.iter().map(|&p| SystemPid::from_u32(p)).collect();
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&sys_pids),
+            true,
+            ProcessRefreshKind::nothing().with_memory(),
+        );
+        for &pid in pids {
+            if let Some(proc_info) = sys.process(SystemPid::from_u32(pid)) {
+                map.insert(pid, proc_info.memory());
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for &pid in pids {
+            if let Ok(statm) = std::fs::read_to_string(format!("/proc/{pid}/statm"))
+                && let Some(pages) = statm
+                    .split_ascii_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse::<u64>().ok())
+            {
+                map.insert(pid, pages.saturating_mul(4096));
+            }
+        }
+    }
+    map
+}
+
 impl Pool {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    fn drain_over_budget(&self, limit_bytes: u64, force_pressure: bool) -> Vec<Process> {
+        let idle_snapshot: Vec<(uuid::Uuid, u64, u32)> = {
+            let state = self.state();
+            state
+                .slots
+                .iter()
+                .filter_map(|(&id, slot)| {
+                    slot.idle.as_ref().map(|idle| (id, idle.since_ms, slot.pid))
+                })
+                .collect()
+        };
+        if idle_snapshot.is_empty() {
+            if force_pressure {
+                self.state().pressure_active = false;
+            }
+            return Vec::new();
+        }
+        let pids: Vec<u32> = idle_snapshot.iter().map(|(_, _, pid)| *pid).collect();
+        let rss_map = if force_pressure {
+            HashMap::new()
+        } else {
+            sample_idle_pid_rss(&pids)
+        };
+        let candidates: Vec<(uuid::Uuid, u64, u64)> = idle_snapshot
+            .into_iter()
+            .map(|(id, since_ms, pid)| (id, since_ms, rss_map.get(&pid).copied().unwrap_or(0)))
+            .collect();
+        let mut state = self.state();
+        let pressure = force_pressure || state.pressure_active;
+        let evict_ids = select_idle_lru_evictions(&candidates, limit_bytes, pressure);
+        state.pressure_active = false;
+        let evict_set: std::collections::HashSet<uuid::Uuid> = evict_ids.into_iter().collect();
+        // Re-check `slot.idle.is_some()` under lock so a slot that became busy
+        // during RSS sampling is NEVER evicted or interrupted.
+        let ids_to_remove: Vec<uuid::Uuid> = state
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| (evict_set.contains(id) && slot.idle.is_some()).then_some(*id))
+            .collect();
+        ids_to_remove
+            .into_iter()
+            .filter_map(|id| state.slots.remove(&id)?.idle.map(|idle| idle.process))
+            .collect()
+    }
+
     async fn reap(self: Arc<Self>) {
         loop {
-            let (next, expired) = {
+            let (next, mut expired, has_remaining_idle, pressure_active) = {
                 let mut state = self.state();
                 let now = Instant::now();
                 let expired = state.remove_idle(|_, idle| idle.deadline <= now);
@@ -132,17 +254,37 @@ impl Pool {
                     .values()
                     .filter_map(|slot| Some(slot.idle.as_ref()?.deadline))
                     .min();
+                let pressure_active = state.pressure_active;
                 if next.is_none() {
                     state.reaping = false;
+                    state.pressure_active = false;
                 }
-                (next, expired)
+                (next, expired, next.is_some(), pressure_active)
             };
+            if has_remaining_idle {
+                let evicted =
+                    self.drain_over_budget(IDLE_RSS_PRESSURE_LIMIT_BYTES, pressure_active);
+                expired.extend(evicted);
+            }
             let _ = stop_all(expired).await;
-            let Some(next) = next else {
+            let wake_at = {
+                let mut state = self.state();
+                let next_deadline = state
+                    .slots
+                    .values()
+                    .filter_map(|slot| Some(slot.idle.as_ref()?.deadline))
+                    .min();
+                if next_deadline.is_none() {
+                    state.reaping = false;
+                    return;
+                }
+                next_deadline.map(|d| d.min(Instant::now() + PRESSURE_CHECK_INTERVAL))
+            };
+            let Some(wake) = wake_at.or(next) else {
                 return;
             };
             tokio::select! {
-                _ = tokio::time::sleep_until(next) => {}
+                _ = tokio::time::sleep_until(wake) => {}
                 _ = self.changed.notified() => {}
             }
         }
@@ -282,6 +424,30 @@ impl RuntimePool {
             })
             .collect();
         RuntimePoolStatus { slots }
+    }
+
+    /// Signals an OS low-memory event so idle external engines are reclaimed
+    /// in LRU order without ever interrupting busy or approval-waiting slots.
+    pub fn notify_memory_pressure(&self) {
+        {
+            let mut state = self.0.state();
+            if state.slots.values().any(|s| s.idle.is_some()) {
+                state.pressure_active = true;
+            }
+        }
+        self.0.changed.notify_one();
+    }
+
+    /// Evaluates aggregate idle RSS against `IDLE_RSS_PRESSURE_LIMIT_BYTES`
+    /// and gracefully stops evicted strictly-idle processes in LRU order.
+    pub async fn check_idle_memory_pressure(&self) -> Result<usize, &'static str> {
+        let evicted = self
+            .0
+            .drain_over_budget(IDLE_RSS_PRESSURE_LIMIT_BYTES, false);
+        if evicted.is_empty() {
+            return Ok(0);
+        }
+        stop_all(evicted).await
     }
 
     pub async fn release(
@@ -593,5 +759,76 @@ mod tests {
         .unwrap();
         assert!(pool.status(&home).slots.is_empty());
         assert!(!pool.0.state().reaping);
+    }
+
+    #[test]
+    fn select_idle_lru_evictions_respects_budget_and_pressure() {
+        let a = uuid::Uuid::from_u128(1);
+        let b = uuid::Uuid::from_u128(2);
+        let c = uuid::Uuid::from_u128(3);
+        let mib = 1024 * 1024;
+        let candidates = vec![
+            (b, 200, 150 * mib),
+            (a, 100, 150 * mib),
+            (c, 300, 100 * mib),
+        ];
+
+        // Under budget and no pressure: evict nothing.
+        assert!(select_idle_lru_evictions(&candidates, 512 * mib, false).is_empty());
+
+        // Over 256 MiB budget (400 MiB total): evict oldest `a` (150 MiB) -> 250 MiB left.
+        let evicted = select_idle_lru_evictions(&candidates, IDLE_RSS_PRESSURE_LIMIT_BYTES, false);
+        assert_eq!(evicted, vec![a]);
+
+        // Under OS memory pressure: evict all idle slots in LRU order.
+        let all = select_idle_lru_evictions(&candidates, IDLE_RSS_PRESSURE_LIMIT_BYTES, true);
+        assert_eq!(all, vec![a, b, c]);
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_evicts_idle_without_touching_busy_slot() {
+        assert_eq!(peer_protocol::runtime_manifest::IDLE_RELEASE_MINUTES, 5);
+        assert_eq!(IDLE_PRESSURE_WINDOW, Duration::from_secs(30));
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let pool = RuntimePool::default();
+        let mut busy = pool
+            .acquire(
+                key(&home, "busy"),
+                1,
+                Duration::from_secs(300),
+                async || spawn(&home).await,
+            )
+            .await
+            .unwrap();
+        let mut idle = pool
+            .acquire(
+                key(&home, "idle"),
+                1,
+                Duration::from_secs(300),
+                async || spawn(&home).await,
+            )
+            .await
+            .unwrap();
+        let busy_pid = busy.process().pid();
+        let idle_pid = idle.process().pid();
+        idle.finish(true).await.unwrap();
+
+        pool.notify_memory_pressure();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !crate::recorder::group_absent(idle_pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let status = pool.status(&home);
+        assert_eq!(status.slots.len(), 1);
+        assert_eq!(status.slots[0].pid, busy_pid);
+        assert_eq!(status.slots[0].state, Busy);
+        assert!(!crate::recorder::group_absent(busy_pid));
+        busy.finish(false).await.unwrap();
+        assert!(crate::recorder::group_absent(busy_pid));
     }
 }

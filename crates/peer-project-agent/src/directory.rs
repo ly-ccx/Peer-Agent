@@ -24,6 +24,8 @@ use std::{
 };
 
 const PREVIEW_MAX: usize = 80;
+type LogicalBotMapCell =
+    std::cell::OnceCell<Option<std::sync::Arc<HashMap<(String, String), String>>>>;
 use peer_protocol::CONTEXT_BOUNDARY_KIND;
 use peer_protocol::project_matter::{MatterFailureStage, MatterFailureTransition};
 use peer_protocol::runtime_harness::{LockedConversationRuntime, RuntimeBinding, RuntimeKind};
@@ -1438,6 +1440,27 @@ impl BotDirectory {
 
     fn presented_profile(&self, mut profile: BotProfile) -> BotProfile {
         let resolved = self.resolve_summary_conversation(&profile);
+        crate::runtime_binding::assign_resolved_active_conversation(
+            &mut profile,
+            resolved.as_deref(),
+        );
+        profile
+    }
+
+    fn presented_profile_with_map(
+        &self,
+        mut profile: BotProfile,
+        logical_map: &LogicalBotMapCell,
+    ) -> BotProfile {
+        let resolved = if let Some(bot) = profile.registration_id.as_deref() {
+            logical_map
+                .get()
+                .and_then(Option::as_ref)
+                .and_then(|map| map.get(&(profile.workspace_id.clone(), bot.to_owned())))
+                .cloned()
+        } else {
+            self.resolve_summary_conversation(&profile)
+        };
         crate::runtime_binding::assign_resolved_active_conversation(
             &mut profile,
             resolved.as_deref(),
@@ -3111,6 +3134,42 @@ impl BotDirectory {
 
     // Never infer an identity from a directory name. Recheck the source after
     // joining registration facts so a concurrent profile swap cannot mix eras.
+    fn roster_candidate_with_map(
+        &self,
+        id: &str,
+        logical_map: &LogicalBotMapCell,
+    ) -> Result<Option<BotProfile>, ProjectError> {
+        retry_version_changed(|| {
+            if crate::global_bot::bootstrap_incomplete(&self.data_home, id) {
+                return Ok(None);
+            }
+            let Some(profile) = self.profiles.read_strict_cached(id)? else {
+                if self.registry.get(id)?.is_some() {
+                    return Err(ProjectError::code("PROFILE_MISSING"));
+                }
+                return Ok(None);
+            };
+            if !profile.is_active() {
+                return Ok(None);
+            }
+            if let Some(bot) = &profile.registration_id {
+                let map = logical_map
+                    .get_or_init(|| {
+                        peer_store::matter::v10::MatterKernelV10::logical_for_bots_all_cached(
+                            &self.data_home,
+                        )
+                        .ok()
+                    })
+                    .as_ref()
+                    .ok_or_else(|| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+                if !map.contains_key(&(id.to_owned(), bot.clone())) {
+                    return Err(ProjectError::code("REGISTRATION_CONFLICT"));
+                }
+            }
+            Ok(Some(profile))
+        })
+    }
+
     fn roster_candidate(
         &self,
         id: &str,
@@ -3120,13 +3179,7 @@ impl BotDirectory {
             if crate::global_bot::bootstrap_incomplete(&self.data_home, id) {
                 return Ok(None);
             }
-            let path = self.profiles.profile_file(id);
-            let revision = SourceRevision::read(&path)?;
-            let profile = self.profiles.read_strict(id);
-            if SourceRevision::read(&path)? != revision {
-                return Err(StoreError::VersionChanged.into());
-            }
-            let Some(profile) = profile? else {
+            let Some((profile, revision)) = self.profiles.read_strict_with_revision(id)? else {
                 if self.registry.get(id)?.is_some() {
                     return Err(ProjectError::code("PROFILE_MISSING"));
                 }
@@ -3138,32 +3191,37 @@ impl BotDirectory {
             if let Some(bot) = &profile.registration_id {
                 kernel
                     .get_or_init(|| {
-                        peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home).ok()
+                        peer_store::matter::v10::MatterKernelV10::open_live_readonly(
+                            &self.data_home,
+                        )
+                        .ok()
                     })
                     .as_ref()
                     .ok_or_else(|| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
                     .logical_for_bot(id, bot)
                     .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
                     .ok_or_else(|| ProjectError::code("REGISTRATION_CONFLICT"))?;
+                let path = self.profiles.profile_file(id);
+                let snapshot = ProfileSnapshot {
+                    profile,
+                    path,
+                    revision,
+                };
+                snapshot.check()?;
+                return Ok(Some(snapshot.profile));
             }
-            let snapshot = ProfileSnapshot {
-                profile,
-                path,
-                revision,
-            };
-            snapshot.check()?;
-            Ok(Some(snapshot.profile))
+            Ok(Some(profile))
         })
     }
 
     pub fn initial_roster(&self) -> Result<(Vec<BotListItem>, usize), ProjectError> {
         let mut items = Vec::new();
         let mut isolated = 0;
-        let kernel = std::cell::OnceCell::new();
+        let logical_map = std::cell::OnceCell::new();
         for id in self.profiles.list_workspace_ids() {
-            match self.roster_candidate(&id, &kernel) {
+            match self.roster_candidate_with_map(&id, &logical_map) {
                 Ok(Some(profile)) => items.push(project_bot_list_item(
-                    self.presented_profile(profile),
+                    self.presented_profile_with_map(profile, &logical_map),
                     None,
                     &[],
                     &[],
@@ -5594,6 +5652,50 @@ mod tests {
 
         let item = project_bot_list_item(profile, None, &sessions, &attention, None);
         assert_eq!(item.state.needs_you, 2);
+    }
+
+    #[test]
+    fn r43_initial_roster_16_bots_and_orphan_isolation_bench() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let profiles = crate::BotProfileStore::new(home);
+        let mut k = peer_store::matter::v10::MatterKernelV10::open_live(home).unwrap();
+        for i in 0..16usize {
+            let ws = format!("ws-roster-{i:02}");
+            let (profile, _) = profiles
+                .create(&crate::profile::CreateBotProfile {
+                    workspace_id: &ws,
+                    display_name: &format!("Bot {i}"),
+                    managed: false,
+                    agent_conversation_id: &uuid::Uuid::new_v4().to_string(),
+                    avatar_salt: &format!("salt-{i}"),
+                })
+                .unwrap();
+            k.register_bot(&ws, profile.registration_id.as_deref().unwrap())
+                .unwrap();
+        }
+        drop(k);
+        // Orphan empty directory must never poison the global roster.
+        std::fs::create_dir_all(home.join("projects/orphan")).unwrap();
+
+        let directory = BotDirectory::new(home);
+        // Warm once for DB page cache, then measure repeated calls.
+        let (first, isolated) = directory.initial_roster().unwrap();
+        assert_eq!(first.len(), 16);
+        assert_eq!(isolated, 0);
+
+        let mut samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let t0 = std::time::Instant::now();
+            let (items, iso) = directory.initial_roster().unwrap();
+            samples.push(t0.elapsed().as_secs_f64() * 1_000.0);
+            assert_eq!(items.len(), 16);
+            assert_eq!(iso, 0);
+        }
+        samples.sort_by(f64::total_cmp);
+        let p50 = samples[samples.len() / 2];
+        let p99 = samples[samples.len() * 99 / 100];
+        eprintln!("BENCH initial_roster_16_bots_plus_orphan: p50={p50:.3}ms p99={p99:.3}ms");
     }
 }
 

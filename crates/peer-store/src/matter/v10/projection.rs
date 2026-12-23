@@ -332,6 +332,248 @@ pub struct MatterPresentationRecords {
     pub resuming_after_decision: bool,
 }
 
+pub(crate) fn read_matter_presentation_records_batch(
+    db: &Connection,
+    scope: &str,
+    matter_ids: &[&str],
+) -> Result<std::collections::HashMap<String, MatterPresentationRecords>> {
+    use std::collections::{HashMap, HashSet};
+    let mut out = HashMap::with_capacity(matter_ids.len());
+    if matter_ids.is_empty() {
+        return Ok(out);
+    }
+    for chunk in matter_ids.chunks(200) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+
+        // 1. Matters
+        let mut matters: HashMap<String, MatterRecord> = HashMap::with_capacity(chunk.len());
+        {
+            let sql =
+                format!("SELECT * FROM matters WHERE scope=? AND matter_id IN ({placeholders})");
+            let mut stmt = db.prepare(&sql)?;
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            params_vec.push(&scope);
+            for id in chunk {
+                params_vec.push(id);
+            }
+            let mut qrows = stmt.query(params_vec.as_slice())?;
+            while let Some(r) = qrows.next()? {
+                let rec = MatterRecord::read(r)?;
+                matters.insert(rec.matter_id.clone(), rec);
+            }
+        }
+        if matters.is_empty() {
+            continue;
+        }
+        let ids_vec: Vec<&str> = chunk
+            .iter()
+            .copied()
+            .filter(|id| matters.contains_key(*id))
+            .collect();
+        let m_ph = std::iter::repeat_n("?", ids_vec.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let m_params: Vec<&dyn rusqlite::ToSql> =
+            ids_vec.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+
+        // 2. Runs (active match preferred, else latest by started_at DESC, run_id ASC)
+        let mut run_by_matter: HashMap<String, RunRecord> = HashMap::with_capacity(ids_vec.len());
+        {
+            let sql = format!(
+                "SELECT * FROM matter_runs WHERE matter_id IN ({m_ph}) ORDER BY started_at DESC, run_id ASC"
+            );
+            let mut stmt = db.prepare(&sql)?;
+            let mut qrows = stmt.query(m_params.as_slice())?;
+            while let Some(r) = qrows.next()? {
+                let rec = RunRecord::read(r)?;
+                let Some(matter) = matters.get(&rec.matter_id) else {
+                    continue;
+                };
+                if let Some(active_id) = matter.active_run_id.as_deref() {
+                    if rec.run_id == active_id {
+                        run_by_matter.insert(rec.matter_id.clone(), rec);
+                    }
+                } else {
+                    run_by_matter.entry(rec.matter_id.clone()).or_insert(rec);
+                }
+            }
+        }
+
+        // 3. Results (active match preferred, else latest by ended_at DESC, result_id ASC)
+        let mut result_by_matter: HashMap<String, ResultRecord> =
+            HashMap::with_capacity(ids_vec.len());
+        {
+            let sql = format!(
+                "SELECT * FROM matter_results WHERE matter_id IN ({m_ph}) ORDER BY ended_at DESC, result_id ASC"
+            );
+            let mut stmt = db.prepare(&sql)?;
+            let mut qrows = stmt.query(m_params.as_slice())?;
+            while let Some(r) = qrows.next()? {
+                let rec = ResultRecord::read(r)?;
+                let Some(matter) = matters.get(&rec.matter_id) else {
+                    continue;
+                };
+                if let Some(active_id) = matter.active_run_id.as_deref() {
+                    if rec.run_id == active_id {
+                        result_by_matter.entry(rec.matter_id.clone()).or_insert(rec);
+                    }
+                } else {
+                    result_by_matter.entry(rec.matter_id.clone()).or_insert(rec);
+                }
+            }
+        }
+
+        // 4. Open decision gates
+        let mut open_gates_by_matter: HashMap<String, Vec<GateRecord>> = HashMap::new();
+        {
+            let sql = format!(
+                "SELECT * FROM decision_gates WHERE matter_id IN ({m_ph}) AND status='open' ORDER BY updated_at DESC, gate_id"
+            );
+            let mut stmt = db.prepare(&sql)?;
+            let mut qrows = stmt.query(m_params.as_slice())?;
+            while let Some(r) = qrows.next()? {
+                let rec = GateRecord::read(r)?;
+                open_gates_by_matter
+                    .entry(rec.matter_id.clone())
+                    .or_default()
+                    .push(rec);
+            }
+        }
+
+        // 5. Mailbox flags across all referenced run_ids
+        let mut mailbox_run_ids: Vec<&str> = Vec::new();
+        let mut seen_runs: HashSet<&str> = HashSet::new();
+        for run in run_by_matter.values() {
+            if seen_runs.insert(run.run_id.as_str()) {
+                mailbox_run_ids.push(run.run_id.as_str());
+            }
+        }
+        for res in result_by_matter.values() {
+            if seen_runs.insert(res.run_id.as_str()) {
+                mailbox_run_ids.push(res.run_id.as_str());
+            }
+        }
+        let mut unknown_runs: HashSet<String> = HashSet::new();
+        let mut question_runs: HashSet<String> = HashSet::new();
+        let mut answer_runs: HashSet<String> = HashSet::new();
+        for rchunk in mailbox_run_ids.chunks(200) {
+            let r_ph = std::iter::repeat_n("?", rchunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let r_params: Vec<&dyn rusqlite::ToSql> =
+                rchunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let sql = format!(
+                "SELECT DISTINCT run_id, kind, state FROM worker_mailbox
+                 WHERE run_id IN ({r_ph})
+                   AND (state='unknown' OR (kind='question' AND state IN ('pending','leased')) OR (kind='answer' AND state='pending'))"
+            );
+            let mut stmt = db.prepare(&sql)?;
+            let mut qrows = stmt.query(r_params.as_slice())?;
+            while let Some(r) = qrows.next()? {
+                let run_id: String = r.get(0)?;
+                let kind: String = r.get(1)?;
+                let state: String = r.get(2)?;
+                if state == "unknown" {
+                    unknown_runs.insert(run_id.clone());
+                }
+                if kind == "question" && matches!(state.as_str(), "pending" | "leased") {
+                    question_runs.insert(run_id.clone());
+                }
+                if kind == "answer" && state == "pending" {
+                    answer_runs.insert(run_id);
+                }
+            }
+        }
+
+        // 6. Latest gate continuation state per matter
+        let mut cont_by_matter: HashMap<String, String> = HashMap::new();
+        {
+            let sql = format!(
+                "SELECT matter_id, state FROM gate_continuation WHERE matter_id IN ({m_ph}) ORDER BY gate_version DESC, rowid DESC"
+            );
+            let mut stmt = db.prepare(&sql)?;
+            let mut qrows = stmt.query(m_params.as_slice())?;
+            while let Some(r) = qrows.next()? {
+                let matter_id: String = r.get(0)?;
+                let state: String = r.get(1)?;
+                cont_by_matter.entry(matter_id).or_insert(state);
+            }
+        }
+
+        // 7. Active foreground gate-resume turn attempts
+        let mut active_gate_wake_matters: HashSet<String> = HashSet::new();
+        {
+            let sql = format!(
+                "SELECT DISTINCT g.matter_id FROM turn_attempts ta
+                 JOIN decision_gates g ON g.scope=? AND g.matter_id IN ({m_ph}) AND g.status='answered'
+                 JOIN matters m ON m.scope=g.scope AND m.matter_id=g.matter_id
+                 WHERE ta.logical_conversation_id=m.logical_conversation_id
+                   AND ta.attempt_kind='foreground'
+                   AND ta.state IN ('queued','preparing','running')
+                   AND ta.input_id=('gate-resume:' || g.gate_id || ':v' || g.version)"
+            );
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids_vec.len() + 1);
+            params_vec.push(&scope);
+            for id in &ids_vec {
+                params_vec.push(id);
+            }
+            let mut stmt = db.prepare(&sql)?;
+            let mut qrows = stmt.query(params_vec.as_slice())?;
+            while let Some(r) = qrows.next()? {
+                let mid: String = r.get(0)?;
+                active_gate_wake_matters.insert(mid);
+            }
+        }
+
+        for id in ids_vec {
+            let Some(matter) = matters.remove(id) else {
+                continue;
+            };
+            let run = run_by_matter.remove(id);
+            let result = result_by_matter.remove(id);
+            let open_gates = open_gates_by_matter.remove(id).unwrap_or_default();
+            let mailbox_unknown = result
+                .as_ref()
+                .is_some_and(|res| unknown_runs.contains(&res.run_id));
+            let waiting_question = run
+                .as_ref()
+                .is_some_and(|r| question_runs.contains(&r.run_id));
+            let gate_continuation_state = cont_by_matter.remove(id);
+            let waiting_has_answer = matter
+                .waiting_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .is_some_and(|w| !w["answerSeq"].is_null());
+            let pending_worker_answer = run
+                .as_ref()
+                .is_some_and(|r| answer_runs.contains(&r.run_id));
+            let active_gate_wake = active_gate_wake_matters.contains(id);
+            let resuming_after_decision = matches!(
+                gate_continuation_state.as_deref(),
+                Some("pending" | "leased")
+            ) || waiting_has_answer
+                || pending_worker_answer
+                || active_gate_wake;
+            out.insert(
+                id.to_owned(),
+                MatterPresentationRecords {
+                    matter,
+                    run,
+                    result,
+                    open_gates,
+                    mailbox_unknown,
+                    waiting_question,
+                    gate_continuation_state,
+                    resuming_after_decision,
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn read_matter_presentation_records(
     db: &Connection,
     scope: &str,

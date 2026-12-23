@@ -488,7 +488,8 @@ pub fn collect_bundle_identity_for_executable(
 }
 
 /// Verifies on macOS that the live process `pid` matches `expected_cdhash` via
-/// `/usr/bin/codesign -v -R '=cdhash H"<cdhash>"' <pid>`.
+/// Apple public `Security.framework` (`SecCode::copy_guest_with_attribues`),
+/// with explicit diagnostic CLI mode gated by `PEER_MACOS_VERIFY_BACKEND=codesign-cli`.
 ///
 /// On non-macOS targets, checks argument well-formedness and returns `Ok(())`.
 pub fn verify_loaded_process_cdhash(pid: u32, expected_cdhash: &str) -> Result<(), LocalCoreError> {
@@ -500,8 +501,12 @@ pub fn verify_loaded_process_cdhash(pid: u32, expected_cdhash: &str) -> Result<(
     #[cfg(target_os = "macos")]
     {
         let requirement = format!("=cdhash H\"{expected_cdhash}\"");
-        let pid_str = pid.to_string();
-        mac::run_tool("/usr/bin/codesign", &["-v", "-R", &requirement, &pid_str])?;
+        if mac::use_cli_diagnostic_backend() {
+            let pid_str = pid.to_string();
+            mac::run_tool("/usr/bin/codesign", &["-v", "-R", &requirement, &pid_str])?;
+        } else {
+            mac::verify_process_requirement(pid, &requirement)?;
+        }
     }
     Ok(())
 }
@@ -522,16 +527,14 @@ pub(super) fn other_copy(
     {
         return Err(bad());
     }
-    let raw = mac::run_tool(
-        "/usr/sbin/lsof",
-        &["-nP", "-a", "-p", &pid.to_string(), "-d", "txt", "-Fn"],
-    )?;
-    let mut paths = raw
-        .lines()
-        .filter_map(|l| l.strip_prefix('n'))
-        .filter(|s| s.starts_with('/') && s.ends_with("/Contents/Resources/bin/peer-native"));
-    let native = Path::new(paths.next().ok_or_else(bad)?);
-    if paths.next().is_some() || native.canonicalize().map_err(|_| bad())? != native {
+    let native_path = mac::resolve_process_executable_path(pid).map_err(|_| bad())?;
+    let native = native_path.as_path();
+    let native_str = native.to_str().ok_or_else(bad)?;
+    if !native_str.starts_with('/') || !native_str.ends_with("/Contents/Resources/bin/peer-native")
+    {
+        return Err(bad());
+    }
+    if native.canonicalize().map_err(|_| bad())? != native {
         return Err(bad());
     }
     if native == bundle.resources.join("bin/peer-native") {
@@ -554,11 +557,15 @@ pub(super) fn other_copy(
     let requirement = format!(
         r#"=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{team}" and identifier "{NATIVE_BINARY_IDENTIFIER}" and cdhash H"{hash}""#
     );
-    mac::run_tool(
-        "/usr/bin/codesign",
-        &["-v", "-R", &requirement, &pid.to_string()],
-    )
-    .map_err(|_| bad())?;
+    if mac::use_cli_diagnostic_backend() {
+        mac::run_tool(
+            "/usr/bin/codesign",
+            &["-v", "-R", &requirement, &pid.to_string()],
+        )
+        .map_err(|_| bad())?;
+    } else {
+        mac::verify_process_requirement(pid, &requirement).map_err(|_| bad())?;
+    }
     Ok(true)
 }
 
@@ -580,11 +587,16 @@ pub(super) fn verify_retiring_image(
     let requirement = format!(
         r#"=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{team}" and identifier "{NATIVE_BINARY_IDENTIFIER}" and !(cdhash H"{new_hash}")"#
     );
-    mac::run_tool(
-        "/usr/bin/codesign",
-        &["-v", "-R", &requirement, &pid.to_string()],
-    )
-    .map_err(|_| binding_invalid("BundleIdentityMismatch"))?;
+    if mac::use_cli_diagnostic_backend() {
+        mac::run_tool(
+            "/usr/bin/codesign",
+            &["-v", "-R", &requirement, &pid.to_string()],
+        )
+        .map_err(|_| binding_invalid("BundleIdentityMismatch"))?;
+    } else {
+        mac::verify_process_requirement(pid, &requirement)
+            .map_err(|_| binding_invalid("BundleIdentityMismatch"))?;
+    }
     Ok(())
 }
 
@@ -594,13 +606,448 @@ fn binding_invalid(message: impl Into<String>) -> LocalCoreError {
     }
 }
 
+/// Parses architecture names from a Mach-O or universal (Fat) binary header.
+/// Equivalent to `/usr/bin/lipo -archs` without spawning a subprocess.
+pub fn parse_macho_archs_bytes(bytes: &[u8]) -> Result<String, LocalCoreError> {
+    fn read_u32_be(buf: &[u8], off: usize) -> Option<u32> {
+        Some(u32::from_be_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+    }
+    fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+    }
+    fn cpu_name(cpu_type: u32) -> Result<&'static str, LocalCoreError> {
+        match cpu_type {
+            0x0100_000c => Ok("arm64"),
+            0x0100_0007 => Ok("x86_64"),
+            7 => Ok("i386"),
+            12 => Ok("arm"),
+            other => Err(binding_invalid(format!(
+                "unsupported Mach-O CPU type: 0x{other:08x}"
+            ))),
+        }
+    }
+    let magic_be = read_u32_be(bytes, 0)
+        .ok_or_else(|| binding_invalid("Mach-O header truncated (< 4 bytes)"))?;
+    match magic_be {
+        // MH_MAGIC_64 / MH_MAGIC (big-endian)
+        0xfeed_facf | 0xfeed_face => {
+            let cpu = read_u32_be(bytes, 4)
+                .ok_or_else(|| binding_invalid("Mach-O header truncated (cputype)"))?;
+            Ok(cpu_name(cpu)?.to_owned())
+        }
+        // MH_CIGAM_64 / MH_CIGAM (little-endian)
+        0xcffa_edfe | 0xcefa_edfe => {
+            let cpu = read_u32_le(bytes, 4)
+                .ok_or_else(|| binding_invalid("Mach-O header truncated (cputype)"))?;
+            Ok(cpu_name(cpu)?.to_owned())
+        }
+        // FAT_MAGIC (big-endian) / FAT_CIGAM (little-endian)
+        0xcafe_babe | 0xbeba_feca => {
+            let be = magic_be == 0xcafe_babe;
+            let read_u32 = if be { read_u32_be } else { read_u32_le };
+            let nfat = read_u32(bytes, 4)
+                .ok_or_else(|| binding_invalid("Fat Mach-O header truncated (nfat_arch)"))?;
+            if nfat == 0 || nfat > 16 {
+                return Err(binding_invalid(format!(
+                    "invalid Fat Mach-O slice count: {nfat}"
+                )));
+            }
+            let mut archs = Vec::with_capacity(nfat as usize);
+            for idx in 0..nfat as usize {
+                let cpu = read_u32(bytes, 8 + idx * 20)
+                    .ok_or_else(|| binding_invalid("Fat Mach-O arch entry truncated"))?;
+                archs.push(cpu_name(cpu)?);
+            }
+            Ok(archs.join(" "))
+        }
+        // FAT_MAGIC_64 (big-endian) / FAT_CIGAM_64 (little-endian)
+        0xcafe_babf | 0xbfba_feca => {
+            let be = magic_be == 0xcafe_babf;
+            let read_u32 = if be { read_u32_be } else { read_u32_le };
+            let nfat = read_u32(bytes, 4)
+                .ok_or_else(|| binding_invalid("Fat64 Mach-O header truncated (nfat_arch)"))?;
+            if nfat == 0 || nfat > 16 {
+                return Err(binding_invalid(format!(
+                    "invalid Fat64 Mach-O slice count: {nfat}"
+                )));
+            }
+            let mut archs = Vec::with_capacity(nfat as usize);
+            for idx in 0..nfat as usize {
+                let cpu = read_u32(bytes, 8 + idx * 32)
+                    .ok_or_else(|| binding_invalid("Fat64 Mach-O arch entry truncated"))?;
+                archs.push(cpu_name(cpu)?);
+            }
+            Ok(archs.join(" "))
+        }
+        other => Err(binding_invalid(format!(
+            "unrecognized Mach-O magic: 0x{other:08x}"
+        ))),
+    }
+}
+
+/// Extracts top-level `CFBundleShortVersionString` from an XML `Info.plist`.
+/// Rejects malformed XML and ignores identically named keys inside nested dicts/arrays.
+pub fn parse_plist_short_version_xml(xml: &str) -> Result<String, LocalCoreError> {
+    fn decode_xml_entities(input: &str) -> Result<String, LocalCoreError> {
+        let mut out = String::with_capacity(input.len());
+        let mut rest = input;
+        while let Some(amp) = rest.find('&') {
+            out.push_str(&rest[..amp]);
+            let after = &rest[amp + 1..];
+            let Some(semi) = after.find(';') else {
+                return Err(binding_invalid("malformed XML entity in Info.plist"));
+            };
+            let entity = &after[..semi];
+            match entity {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                _ if entity.starts_with('#') => {
+                    let code = if let Some(hex) = entity.strip_prefix("#x") {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        entity[1..].parse::<u32>().ok()
+                    }
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| binding_invalid("invalid numeric XML entity in Info.plist"))?;
+                    out.push(code);
+                }
+                _ => {
+                    return Err(binding_invalid(format!(
+                        "unsupported XML entity '&{entity};' in Info.plist"
+                    )));
+                }
+            }
+            rest = &after[semi + 1..];
+        }
+        out.push_str(rest);
+        Ok(out)
+    }
+
+    let bytes = xml.as_bytes();
+    let mut pos = 0usize;
+    let mut depth = 0usize;
+    let mut expect_version_value = false;
+    let mut found: Option<String> = None;
+
+    while let Some(rel_lt) = xml[pos..].find('<') {
+        let lt = pos + rel_lt;
+        if xml[lt..].starts_with("<!--") {
+            let end = xml[lt + 4..]
+                .find("-->")
+                .ok_or_else(|| binding_invalid("unterminated XML comment in Info.plist"))?;
+            pos = lt + 4 + end + 3;
+            continue;
+        }
+        if xml[lt..].starts_with("<?") {
+            let end = xml[lt + 2..]
+                .find("?>")
+                .ok_or_else(|| binding_invalid("unterminated XML PI in Info.plist"))?;
+            pos = lt + 2 + end + 2;
+            continue;
+        }
+        if xml[lt..].starts_with("<!") {
+            let end = xml[lt + 2..]
+                .find('>')
+                .ok_or_else(|| binding_invalid("unterminated XML doctype in Info.plist"))?;
+            pos = lt + 2 + end + 1;
+            continue;
+        }
+        let gt_rel = xml[lt + 1..]
+            .find('>')
+            .ok_or_else(|| binding_invalid("unterminated XML tag in Info.plist"))?;
+        let gt = lt + 1 + gt_rel;
+        let raw_tag = xml[lt + 1..gt].trim();
+        pos = gt + 1;
+        if raw_tag.is_empty() {
+            return Err(binding_invalid("empty XML tag in Info.plist"));
+        }
+        let self_closing = raw_tag.ends_with('/');
+        let closing = raw_tag.starts_with('/');
+        let name = raw_tag
+            .trim_start_matches('/')
+            .trim_end_matches('/')
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or("");
+
+        if closing {
+            if matches!(name, "dict" | "array") {
+                depth = depth.saturating_sub(1);
+            }
+            continue;
+        }
+        if matches!(name, "dict" | "array") {
+            if expect_version_value && depth == 1 {
+                return Err(binding_invalid(
+                    "CFBundleShortVersionString in Info.plist must be a string",
+                ));
+            }
+            if !self_closing {
+                depth += 1;
+            }
+            continue;
+        }
+        if depth != 1 {
+            continue;
+        }
+        if name == "key" && !self_closing {
+            let close = xml[pos..]
+                .find("</key>")
+                .ok_or_else(|| binding_invalid("unterminated <key> in Info.plist"))?;
+            let key_text = decode_xml_entities(xml[pos..pos + close].trim())?;
+            expect_version_value = key_text == "CFBundleShortVersionString";
+            pos += close + "</key>".len();
+            continue;
+        }
+        if expect_version_value {
+            if name != "string" || self_closing {
+                return Err(binding_invalid(
+                    "CFBundleShortVersionString in Info.plist must be a non-empty string",
+                ));
+            }
+            let close = xml[pos..]
+                .find("</string>")
+                .ok_or_else(|| binding_invalid("unterminated <string> in Info.plist"))?;
+            let value = decode_xml_entities(xml[pos..pos + close].trim())?;
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(binding_invalid(
+                    "empty CFBundleShortVersionString in Info.plist",
+                ));
+            }
+            if found.is_some() {
+                return Err(binding_invalid(
+                    "duplicate CFBundleShortVersionString in Info.plist",
+                ));
+            }
+            found = Some(trimmed.to_owned());
+            expect_version_value = false;
+            pos += close + "</string>".len();
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+    }
+
+    found.ok_or_else(|| binding_invalid("missing CFBundleShortVersionString in bundle Info.plist"))
+}
+
+/// Extracts `(identifier, cdhash_hex)` from the `LC_CODE_SIGNATURE` SuperBlob
+/// of a thin little-endian 64-bit Mach-O binary without reading the whole file.
+#[cfg(target_os = "macos")]
+fn extract_macho_code_signature_info(path: &Path) -> Result<(String, String), LocalCoreError> {
+    use sha2::{Digest, Sha256, Sha384};
+    use std::io::{Read, Seek, SeekFrom};
+
+    fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+    }
+    fn read_u32_be(buf: &[u8], off: usize) -> Option<u32> {
+        Some(u32::from_be_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+    }
+    fn to_hex20(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(40);
+        for &b in &bytes[..20] {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    let mut file = fs::File::open(path).map_err(|err| {
+        binding_invalid(format!(
+            "cannot open bundle binary {}: {err}",
+            path.display()
+        ))
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| {
+            binding_invalid(format!(
+                "cannot stat bundle binary {}: {err}",
+                path.display()
+            ))
+        })?
+        .len();
+    let mut header = [0u8; 32];
+    file.read_exact(&mut header).map_err(|err| {
+        binding_invalid(format!(
+            "cannot read Mach-O header {}: {err}",
+            path.display()
+        ))
+    })?;
+    let magic = read_u32_le(&header, 0).unwrap_or(0);
+    if magic != 0xfeed_facf {
+        return Err(binding_invalid(format!(
+            "expected thin 64-bit Mach-O binary at {} (magic=0x{magic:08x})",
+            path.display()
+        )));
+    }
+    let ncmds = read_u32_le(&header, 16).unwrap_or(0) as usize;
+    let sizeofcmds = read_u32_le(&header, 20).unwrap_or(0) as usize;
+    if ncmds == 0 || sizeofcmds == 0 || sizeofcmds > 16 * 1024 * 1024 {
+        return Err(binding_invalid("invalid Mach-O load commands table"));
+    }
+    let mut cmds = vec![0u8; sizeofcmds];
+    file.read_exact(&mut cmds).map_err(|err| {
+        binding_invalid(format!(
+            "cannot read Mach-O load commands {}: {err}",
+            path.display()
+        ))
+    })?;
+    let mut off = 0usize;
+    let mut sig_loc: Option<(u64, usize)> = None;
+    for _ in 0..ncmds {
+        let cmd = read_u32_le(&cmds, off)
+            .ok_or_else(|| binding_invalid("truncated Mach-O load command"))?;
+        let cmdsize = read_u32_le(&cmds, off + 4)
+            .ok_or_else(|| binding_invalid("truncated Mach-O load command size"))?
+            as usize;
+        if cmdsize < 8 || off.saturating_add(cmdsize) > cmds.len() {
+            return Err(binding_invalid("corrupt Mach-O load command bounds"));
+        }
+        if cmd == 0x1d && cmdsize >= 16 {
+            let dataoff = read_u32_le(&cmds, off + 8).unwrap_or(0) as u64;
+            let datasize = read_u32_le(&cmds, off + 12).unwrap_or(0) as usize;
+            sig_loc = Some((dataoff, datasize));
+            break;
+        }
+        off += cmdsize;
+    }
+    let (dataoff, datasize) = sig_loc
+        .ok_or_else(|| binding_invalid(format!("binary is not code signed: {}", path.display())))?;
+    if !(12..=16 * 1024 * 1024).contains(&datasize)
+        || dataoff.saturating_add(datasize as u64) > file_len
+    {
+        return Err(binding_invalid("invalid LC_CODE_SIGNATURE bounds"));
+    }
+    file.seek(SeekFrom::Start(dataoff))
+        .map_err(|err| binding_invalid(format!("cannot seek to code signature: {err}")))?;
+    let mut super_blob = vec![0u8; datasize];
+    file.read_exact(&mut super_blob)
+        .map_err(|err| binding_invalid(format!("cannot read code signature blob: {err}")))?;
+    let sb_magic = read_u32_be(&super_blob, 0).unwrap_or(0);
+    let sb_len = read_u32_be(&super_blob, 4).unwrap_or(0) as usize;
+    let sb_count = read_u32_be(&super_blob, 8).unwrap_or(0) as usize;
+    if sb_magic != 0xfade_0cc0
+        || sb_len < 12
+        || sb_len > super_blob.len()
+        || sb_count == 0
+        || sb_count > 64
+        || 12 + sb_count * 8 > sb_len
+    {
+        return Err(binding_invalid("invalid code signature SuperBlob"));
+    }
+
+    // Rank CodeDirectory hash types: SHA-256 (2/3) > SHA-384 (4).
+    let mut best: Option<(u8, String, String)> = None;
+    for i in 0..sb_count {
+        let entry = 12 + i * 8;
+        let slot_type = read_u32_be(&super_blob, entry).unwrap_or(u32::MAX);
+        if slot_type != 0 && !(0x1000..0x1005).contains(&slot_type) {
+            continue;
+        }
+        let cd_off = read_u32_be(&super_blob, entry + 4).unwrap_or(0) as usize;
+        if cd_off.saturating_add(44) > sb_len {
+            continue;
+        }
+        let cd_magic = read_u32_be(&super_blob, cd_off).unwrap_or(0);
+        let cd_len = read_u32_be(&super_blob, cd_off + 4).unwrap_or(0) as usize;
+        if cd_magic != 0xfade_0c02 || cd_len < 44 || cd_off.saturating_add(cd_len) > sb_len {
+            continue;
+        }
+        let cd_bytes = &super_blob[cd_off..cd_off + cd_len];
+        let ident_off = read_u32_be(cd_bytes, 20).unwrap_or(0) as usize;
+        if ident_off >= cd_bytes.len() {
+            return Err(binding_invalid("CodeDirectory identOffset out of bounds"));
+        }
+        let ident_slice = &cd_bytes[ident_off..];
+        let nul = ident_slice
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| binding_invalid("unterminated identifier in CodeDirectory"))?;
+        let identifier = std::str::from_utf8(&ident_slice[..nul])
+            .map_err(|_| binding_invalid("non-UTF-8 identifier in CodeDirectory"))?
+            .to_owned();
+        let hash_type = cd_bytes[37];
+        let (rank, cdhash) = match hash_type {
+            2 | 3 => {
+                let digest = Sha256::digest(cd_bytes);
+                (3u8, to_hex20(&digest))
+            }
+            4 => {
+                let digest = Sha384::digest(cd_bytes);
+                (2u8, to_hex20(&digest))
+            }
+            _ => continue,
+        };
+        if best.as_ref().is_none_or(|(r, _, _)| rank > *r) {
+            best = Some((rank, identifier, cdhash));
+        }
+    }
+
+    best.map(|(_, id, hash)| (id, hash))
+        .ok_or_else(|| binding_invalid("missing SHA-256/SHA-384 CodeDirectory in signature"))
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use super::*;
+    use core_foundation::url::CFURL;
+    use security_framework::os::macos::code_signing::{
+        Flags, GuestAttributes, SecCode, SecRequirement, SecStaticCode,
+    };
     use std::{
         process::{Command, Output, Stdio},
         time::{Duration, Instant},
     };
+
+    /// Explicit diagnostic/comparison switch (`PEER_MACOS_VERIFY_BACKEND=codesign-cli`).
+    /// Never used as an automatic fallback when native verification rejects a bundle.
+    pub(super) fn use_cli_diagnostic_backend() -> bool {
+        std::env::var("PEER_MACOS_VERIFY_BACKEND")
+            .ok()
+            .is_some_and(|v| v.trim() == "codesign-cli")
+    }
+
+    pub(super) fn resolve_process_executable_path(pid: u32) -> Result<PathBuf, LocalCoreError> {
+        let pid_i32 =
+            i32::try_from(pid).map_err(|_| binding_invalid("process pid out of range"))?;
+        let path = libproc::libproc::proc_pid::pidpath(pid_i32).map_err(|err| {
+            binding_invalid(format!("libproc pidpath failed for pid {pid}: {err}"))
+        })?;
+        Ok(PathBuf::from(path))
+    }
+
+    pub(super) fn verify_process_requirement(
+        pid: u32,
+        requirement_str: &str,
+    ) -> Result<(), LocalCoreError> {
+        let pid_i32 =
+            i32::try_from(pid).map_err(|_| binding_invalid("process pid out of range"))?;
+        let requirement: SecRequirement = requirement_str
+            .parse()
+            .map_err(|err| binding_invalid(format!("invalid Security requirement: {err}")))?;
+        let mut attrs = GuestAttributes::new();
+        attrs.set_pid(pid_i32);
+        let code =
+            SecCode::copy_guest_with_attribues(None, &attrs, Flags::NONE).map_err(|err| {
+                binding_invalid(format!(
+                    "Security.framework could not locate live process {pid}: {err}"
+                ))
+            })?;
+        code.check_validity(Flags::NONE, &requirement)
+            .map_err(|err| {
+                binding_invalid(format!(
+                    "Security.framework rejected live process {pid}: {err}"
+                ))
+            })
+    }
+
     fn checked_output(command: &mut Command) -> std::io::Result<Output> {
         use std::io::{Error, ErrorKind, Read};
         let start = Instant::now();
@@ -686,33 +1133,55 @@ mod mac {
     pub(super) fn resolve_live_host_executable(
         fallback_exe: &Path,
     ) -> Result<PathBuf, LocalCoreError> {
-        let pid_str = std::process::id().to_string();
-        if let Ok(output) = run_tool(
-            "/usr/sbin/lsof",
-            &["-a", "-p", &pid_str, "-d", "txt", "-Fn"],
-        ) {
+        if !use_cli_diagnostic_backend()
+            && let Ok(live) = resolve_process_executable_path(std::process::id())
+        {
             let suffix = fallback_exe
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map(|name| format!("/Contents/MacOS/{name}"));
-            if let Some(suffix) = suffix {
-                let mut matches = output
-                    .lines()
-                    .filter_map(|line| line.strip_prefix('n'))
-                    .filter(|p| p.starts_with('/') && p.ends_with(&suffix))
-                    .map(PathBuf::from);
-                if let Some(first) = matches.next() {
-                    if matches.next().is_some() {
-                        return Err(binding_invalid(
-                            "ambiguous live executable image in lsof output",
-                        ));
+            if let Some(suffix) = suffix
+                && live
+                    .to_str()
+                    .is_some_and(|s| s.starts_with('/') && s.ends_with(&suffix))
+            {
+                return fs::canonicalize(&live).map_err(|err| {
+                    binding_invalid(format!(
+                        "cannot canonicalize live host executable {}: {err}",
+                        live.display()
+                    ))
+                });
+            }
+        }
+        if use_cli_diagnostic_backend() {
+            let pid_str = std::process::id().to_string();
+            if let Ok(output) = run_tool(
+                "/usr/sbin/lsof",
+                &["-a", "-p", &pid_str, "-d", "txt", "-Fn"],
+            ) {
+                let suffix = fallback_exe
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|name| format!("/Contents/MacOS/{name}"));
+                if let Some(suffix) = suffix {
+                    let mut matches = output
+                        .lines()
+                        .filter_map(|line| line.strip_prefix('n'))
+                        .filter(|p| p.starts_with('/') && p.ends_with(&suffix))
+                        .map(PathBuf::from);
+                    if let Some(first) = matches.next() {
+                        if matches.next().is_some() {
+                            return Err(binding_invalid(
+                                "ambiguous live executable image in lsof output",
+                            ));
+                        }
+                        return fs::canonicalize(&first).map_err(|err| {
+                            binding_invalid(format!(
+                                "cannot canonicalize live host executable {}: {err}",
+                                first.display()
+                            ))
+                        });
                     }
-                    return fs::canonicalize(&first).map_err(|err| {
-                        binding_invalid(format!(
-                            "cannot canonicalize live host executable {}: {err}",
-                            first.display()
-                        ))
-                    });
                 }
             }
         }
@@ -724,7 +1193,110 @@ mod mac {
         })
     }
 
-    fn inspect_signed_binary(
+    fn read_macho_archs_in_process(path: &Path) -> Result<String, LocalCoreError> {
+        use std::io::Read;
+        let file = fs::File::open(path).map_err(|err| {
+            binding_invalid(format!(
+                "cannot open bundle binary {}: {err}",
+                path.display()
+            ))
+        })?;
+        let mut head = Vec::with_capacity(512);
+        file.take(512).read_to_end(&mut head).map_err(|err| {
+            binding_invalid(format!(
+                "cannot read Mach-O header {}: {err}",
+                path.display()
+            ))
+        })?;
+        parse_macho_archs_bytes(&head)
+    }
+
+    fn read_info_plist_version(info_plist: &Path) -> Result<String, LocalCoreError> {
+        use std::io::Read;
+        let meta = fs::symlink_metadata(info_plist).map_err(|err| {
+            binding_invalid(format!(
+                "cannot stat bundle Info.plist {}: {err}",
+                info_plist.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(binding_invalid("bundle Info.plist must be a regular file"));
+        }
+        let mut bytes = Vec::with_capacity(meta.len().min(65_536) as usize);
+        fs::File::open(info_plist)
+            .map_err(|err| binding_invalid(format!("cannot open bundle Info.plist: {err}")))?
+            .take(1_048_577)
+            .read_to_end(&mut bytes)
+            .map_err(|err| binding_invalid(format!("cannot read bundle Info.plist: {err}")))?;
+        if bytes.len() > 1_048_576 {
+            return Err(binding_invalid("bundle Info.plist exceeds 1 MiB limit"));
+        }
+        if bytes.starts_with(b"bplist00") {
+            return run_tool_on_path(
+                "/usr/libexec/PlistBuddy",
+                &["-c", "Print :CFBundleShortVersionString"],
+                info_plist,
+            )
+            .map(|s| s.trim().to_owned());
+        }
+        let xml = std::str::from_utf8(&bytes)
+            .map_err(|_| binding_invalid("bundle Info.plist is not valid UTF-8"))?;
+        parse_plist_short_version_xml(xml)
+    }
+
+    fn inspect_signed_binary_native(
+        code_path: &Path,
+        binary_path: &Path,
+        is_bundle: bool,
+        expected_team_ou: &str,
+        expected_identifier: &str,
+    ) -> Result<String, LocalCoreError> {
+        check_regular_executable(binary_path)?;
+        let arch_out = read_macho_archs_in_process(binary_path)?;
+        validate_lipo_archs(&arch_out, expected_host_arch())?;
+        let (identifier, cdhash) = extract_macho_code_signature_info(binary_path)?;
+        if identifier != expected_identifier {
+            return Err(binding_invalid(format!(
+                "code signing identifier mismatch: expected '{expected_identifier}', got '{identifier}'"
+            )));
+        }
+        if !is_valid_cdhash(&cdhash) {
+            return Err(binding_invalid(
+                "missing or malformed CDHash in CodeDirectory",
+            ));
+        }
+        let requirement_str = format!(
+            "=anchor apple generic and certificate leaf[subject.OU] = \"{expected_team_ou}\" and identifier \"{expected_identifier}\" and cdhash H\"{cdhash}\""
+        );
+        let requirement: SecRequirement = requirement_str
+            .parse()
+            .map_err(|err| binding_invalid(format!("invalid Security requirement: {err}")))?;
+        let url = CFURL::from_path(code_path, is_bundle).ok_or_else(|| {
+            binding_invalid(format!(
+                "cannot construct CFURL for {}",
+                code_path.display()
+            ))
+        })?;
+        let static_code = SecStaticCode::from_path(&url, Flags::NONE).map_err(|err| {
+            binding_invalid(format!(
+                "Security.framework could not open {}: {err}",
+                code_path.display()
+            ))
+        })?;
+        // Single-pass strict validation checking TeamOU, Identifier, CDHash,
+        // Apple generic anchor, and (for the `.app` target) bundle resources.
+        static_code
+            .check_validity(Flags::STRICT_VALIDATE, &requirement)
+            .map_err(|err| {
+                binding_invalid(format!(
+                    "Security.framework rejected {}: {err}",
+                    code_path.display()
+                ))
+            })?;
+        Ok(cdhash)
+    }
+
+    fn inspect_signed_binary_cli(
         path: &Path,
         expected_team_ou: &str,
         expected_identifier: &str,
@@ -758,25 +1330,32 @@ mod mac {
             return Err(binding_invalid("invalid expected macOS Team OU"));
         }
 
-        // Verify regular non-symlink executable preconditions before invoking OS tools.
+        // Verify regular non-symlink executable preconditions before inspecting binaries.
         check_regular_executable(&paths.executable)?;
         check_regular_executable(&paths.native)?;
         check_regular_executable(&paths.helper)?;
 
-        // Verify the enclosing .app bundle signature.
-        run_tool_on_path(
-            "/usr/bin/codesign",
-            &["--verify", "--strict"],
-            &paths.app_bundle,
-        )?;
+        let cli_mode = use_cli_diagnostic_backend();
+        if cli_mode {
+            run_tool_on_path(
+                "/usr/bin/codesign",
+                &["--verify", "--strict"],
+                &paths.app_bundle,
+            )?;
+        }
 
-        // Verify Info.plist CFBundleShortVersionString.
-        let release = run_tool_on_path(
-            "/usr/libexec/PlistBuddy",
-            &["-c", "Print :CFBundleShortVersionString"],
-            &paths.info_plist,
-        )?;
-        let release = release.trim();
+        // Verify Info.plist CFBundleShortVersionString in-process.
+        let release = if cli_mode {
+            run_tool_on_path(
+                "/usr/libexec/PlistBuddy",
+                &["-c", "Print :CFBundleShortVersionString"],
+                &paths.info_plist,
+            )?
+            .trim()
+            .to_owned()
+        } else {
+            read_info_plist_version(&paths.info_plist)?
+        };
         if release.is_empty() {
             return Err(binding_invalid(
                 "missing CFBundleShortVersionString in bundle Info.plist",
@@ -792,13 +1371,56 @@ mod mac {
 
         let (host_cdhash, native_cdhash, helper_cdhash) = std::thread::scope(|s| {
             let host = s.spawn(|| {
-                inspect_signed_binary(&paths.executable, expected_team_ou, HOST_BUNDLE_IDENTIFIER)
+                if cli_mode {
+                    inspect_signed_binary_cli(
+                        &paths.executable,
+                        expected_team_ou,
+                        HOST_BUNDLE_IDENTIFIER,
+                    )
+                } else {
+                    // Validate the enclosing `.app` bundle, its resources seal,
+                    // and main executable in one single Security.framework pass.
+                    inspect_signed_binary_native(
+                        &paths.app_bundle,
+                        &paths.executable,
+                        true,
+                        expected_team_ou,
+                        HOST_BUNDLE_IDENTIFIER,
+                    )
+                }
             });
             let native = s.spawn(|| {
-                inspect_signed_binary(&paths.native, expected_team_ou, NATIVE_BINARY_IDENTIFIER)
+                if cli_mode {
+                    inspect_signed_binary_cli(
+                        &paths.native,
+                        expected_team_ou,
+                        NATIVE_BINARY_IDENTIFIER,
+                    )
+                } else {
+                    inspect_signed_binary_native(
+                        &paths.native,
+                        &paths.native,
+                        false,
+                        expected_team_ou,
+                        NATIVE_BINARY_IDENTIFIER,
+                    )
+                }
             });
-            let helper =
-                inspect_signed_binary(&paths.helper, expected_team_ou, HELPER_BINARY_IDENTIFIER)?;
+            let helper = if cli_mode {
+                inspect_signed_binary_cli(
+                    &paths.helper,
+                    expected_team_ou,
+                    HELPER_BINARY_IDENTIFIER,
+                )?
+            } else {
+                inspect_signed_binary_native(
+                    &paths.helper,
+                    &paths.helper,
+                    false,
+                    expected_team_ou,
+                    HELPER_BINARY_IDENTIFIER,
+                )?
+            };
             Ok::<_, LocalCoreError>((
                 host.join()
                     .map_err(|_| binding_invalid("host check failed"))??,
@@ -813,7 +1435,7 @@ mod mac {
                 "failed to read peer-credential-helper for version verification: {err}"
             ))
         })?;
-        validate_helper_version_marker(&helper_bytes, release)?;
+        validate_helper_version_marker(&helper_bytes, &release)?;
 
         Ok(Some((
             BundleIdentity {

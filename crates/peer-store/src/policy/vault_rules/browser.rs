@@ -240,6 +240,7 @@ pub struct BrowserImageGate {
 }
 
 fn current_binding(
+    home: &Path,
     db: &rusqlite::Connection,
     binding: &ImageGrantBinding,
     capability: &str,
@@ -273,7 +274,11 @@ fn current_binding(
                 .iter()
                 .all(|related| related.rule.is_none()));
     }
-    if binding.policy_revision != super::current(db, &binding.workspace_id)?.revision {
+    if binding.policy_revision
+        != super::PolicyStore::new(home)
+            .read_existing(&binding.workspace_id)?
+            .revision
+    {
         return Ok(false);
     }
     let rules = super::rows(db, Some(capability), Some(&binding.workspace_id), false)?;
@@ -420,7 +425,9 @@ impl super::PolicyStore {
     }
 
     pub fn check_browser_grant(&self, workspace: &str, grant: &str) -> Result<()> {
-        let db = self.connect(false)?;
+        let Some(db) = super::super::vault_store::open_vault_read(&self.home)? else {
+            return Err(RuleError::ApprovalUnavailable);
+        };
         let key = grant_key(workspace, grant)?;
         super::replay(&db, &key, "browser_grant")?.ok_or(RuleError::ApprovalUnavailable)?;
         ensure_unrevoked(&db, &key)
@@ -604,7 +611,7 @@ impl super::PolicyStore {
             } else {
                 "local.browser.observe"
             };
-            if !current_binding(tx, binding, capability)? {
+            if !current_binding(&self.home, tx, binding, capability)? {
                 return Err(RuleError::ApprovalUnavailable);
             }
             let call = call_key(&binding.conversation_id, &binding.tool_call_id)?;
@@ -639,7 +646,7 @@ impl super::PolicyStore {
     }
 
     fn owner_image_gate(&self, workspace: &str) -> Result<BrowserImageGate> {
-        let database = self.connect(true)?;
+        let database = super::super::vault_store::open_vault_write(&self.home)?;
         database.execute_batch("BEGIN IMMEDIATE")?;
         Ok(BrowserImageGate {
             database,
@@ -739,7 +746,7 @@ impl super::PolicyStore {
         artifact: &str,
     ) -> Result<(BrowserImageGate, GoalImageReceipt)> {
         let key = call_key(conversation, call)?;
-        let db = self.connect(true)?;
+        let db = super::super::vault_store::open_vault_write(&self.home)?;
         db.execute_batch("BEGIN IMMEDIATE")?;
         let doc = super::replay(&db, &format!("{key}/goal"), "browser_goal_image")?
             .ok_or(RuleError::Scope)?;
@@ -945,7 +952,7 @@ impl BrowserImageGate {
             || binding.workspace_id != workspace
             || binding.conversation_id != conversation
             || binding.tool_call_id != call
-            || !current_binding(&self.database, binding, capability)?
+            || !current_binding(&self.home, &self.database, binding, capability)?
         {
             return Err(RuleError::ApprovalUnavailable);
         }

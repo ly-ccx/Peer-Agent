@@ -570,7 +570,13 @@ fn invalid_instance_inputs_never_publish_or_replace_corrupt_state() {
     let store = RuntimeInstanceStore::new(dir.path());
     let payload = json!({"instanceId":"codex-work","manifestId":"codex","displayName":"Work","enabled":true,"authMode":"byos"});
     let settings: RuntimeInstanceSettings = serde_json::from_value(payload.clone()).unwrap();
-    assert_eq!(settings.idle_release_minutes, 60);
+    assert_eq!(settings.idle_release_minutes, 5);
+    let mut one_min = settings.clone();
+    one_min.idle_release_minutes = 1;
+    assert!(validate_settings(&one_min).is_ok());
+    let mut zero_min = settings.clone();
+    zero_min.idle_release_minutes = 0;
+    assert!(validate_settings(&zero_min).is_err());
     for key in ["apiKey", "token", "secret", "env", "cookie", "password"] {
         let mut raw = payload.clone();
         raw[key] = json!("sensitive");

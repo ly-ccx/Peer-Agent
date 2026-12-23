@@ -2101,7 +2101,7 @@ impl SessionSupervisor {
         }
         all
     }
-    pub(crate) fn has_queued_worker(&self, workspace: &str) -> bool {
+    pub fn has_queued_worker(&self, workspace: &str) -> bool {
         if self
             .projected_classic_summaries()
             .iter()

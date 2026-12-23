@@ -447,7 +447,7 @@ pub(crate) fn validate_settings(
         || settings.display_name.chars().any(char::is_control)
         || contains_secret(id)
         || contains_secret(&settings.display_name)
-        || !(5..=1440).contains(&settings.idle_release_minutes)
+        || !(1..=1440).contains(&settings.idle_release_minutes)
     {
         return Err(invalid);
     }

@@ -1638,7 +1638,6 @@ impl NativeProjectHost {
         if !thread.is_main() {
             return None;
         }
-        let fg = foreground::Foreground::open(self, &self.profiles.read(workspace_id)?).ok()?;
         let hold = self.failure_hold(workspace_id)?;
         let code = match hold.reason.as_str() {
             "usage_limit" => "MODEL_USAGE_LIMIT",
@@ -1646,6 +1645,7 @@ impl NativeProjectHost {
             "auth_rejected" => "MODEL_AUTH_REJECTED",
             _ => return None,
         };
+        let fg = foreground::Foreground::open(self, &self.profiles.read(workspace_id)?).ok()?;
         let count = fg
             .kernel
             .pending_foreground_count(workspace_id, &fg.bot, &fg.logical, None)

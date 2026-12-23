@@ -21,6 +21,18 @@ pub use artifact::{MatterArtifact, matter_directory_identity, read_matter_artifa
 pub use collaboration::{
     LeaseBeatStatus, MatterArtifactRecord, MatterEventDraft, MatterEventRow, MatterRunLease,
 };
+
+#[derive(Default)]
+pub struct MatterListBatchEntry {
+    pub run_count: u64,
+    pub latest_host_status: Option<String>,
+    pub latest_run: Option<Value>,
+    pub open_collaboration_events: Vec<Value>,
+    pub latest_event_seq: i64,
+    pub latest_artifacts: Vec<MatterArtifactRecord>,
+    pub open_gate: Option<Value>,
+    pub presentation_records: Option<v10::MatterPresentationRecords>,
+}
 pub use erasure::MatterErasureReceipt;
 
 const MATTER_CLOCK_INDEX: &str = "CREATE INDEX IF NOT EXISTS matter_active_clock ON matters(scope, needs_you, last_effective_change_at DESC, number DESC) WHERE status NOT IN ('delivered','cancelled');";
@@ -1083,6 +1095,203 @@ impl MatterRead<'_> {
              ORDER BY number ASC, matter_id ASC",
         )?;
         documents(stmt.query_map(params![self.scope], |row| row.get(0))?)
+    }
+
+    /// Batched signal loader for `MatterService::list` (ADR 170 §3.5).
+    /// Replaces per-row N+1 queries (run count, latest run doc, open collab events,
+    /// latest event seq, latest artifacts, open decision gate, presentation records)
+    /// with a bounded constant number of SQLite queries inside the active snapshot.
+    pub fn list_batch_signals(
+        &self,
+        matter_ids: &[&str],
+    ) -> MatterStoreResult<std::collections::HashMap<String, MatterListBatchEntry>> {
+        use std::collections::HashMap;
+        let mut out: HashMap<String, MatterListBatchEntry> =
+            HashMap::with_capacity(matter_ids.len());
+        if matter_ids.is_empty() {
+            return Ok(out);
+        }
+        for id in matter_ids {
+            out.insert((*id).to_owned(), MatterListBatchEntry::default());
+        }
+        for chunk in matter_ids.chunks(200) {
+            let ph = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut scope_and_ids: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            scope_and_ids.push(&self.scope);
+            for id in chunk {
+                scope_and_ids.push(id);
+            }
+            let ids_only: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+
+            // 1. Run count + latest run document per matter
+            {
+                let sql = format!(
+                    "SELECT matter_id, COUNT(*), MAX(rowid) FROM run_documents
+                     WHERE scope=? AND matter_id IN ({ph}) GROUP BY matter_id"
+                );
+                let mut stmt = self.db.prepare(&sql)?;
+                let mut latest_rowids: Vec<(String, i64)> = Vec::new();
+                let mut qrows = stmt.query(scope_and_ids.as_slice())?;
+                while let Some(r) = qrows.next()? {
+                    let mid: String = r.get(0)?;
+                    let count: i64 = r.get(1)?;
+                    let max_rowid: i64 = r.get(2)?;
+                    if let Some(entry) = out.get_mut(&mid) {
+                        entry.run_count = u64::try_from(count).unwrap_or(0);
+                    }
+                    latest_rowids.push((mid, max_rowid));
+                }
+                if !latest_rowids.is_empty() {
+                    let r_ph = std::iter::repeat_n("?", latest_rowids.len())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let r_sql = format!(
+                        "SELECT matter_id, document FROM run_documents WHERE scope=? AND rowid IN ({r_ph})"
+                    );
+                    let rowids: Vec<i64> = latest_rowids.iter().map(|(_, rid)| *rid).collect();
+                    let mut r_params: Vec<&dyn rusqlite::ToSql> =
+                        Vec::with_capacity(rowids.len() + 1);
+                    r_params.push(&self.scope);
+                    for rid in &rowids {
+                        r_params.push(rid);
+                    }
+                    let mut rstmt = self.db.prepare(&r_sql)?;
+                    let mut rrows = rstmt.query(r_params.as_slice())?;
+                    while let Some(r) = rrows.next()? {
+                        let mid: String = r.get(0)?;
+                        let raw: String = r.get(1)?;
+                        let doc: Value = decode(&raw)?;
+                        if let Some(entry) = out.get_mut(&mid) {
+                            entry.latest_host_status =
+                                doc["hostStatus"].as_str().map(str::to_owned);
+                            entry.latest_run = Some(doc);
+                        }
+                    }
+                }
+            }
+
+            // 2. Collaboration events + latest seq + artifacts (v3+)
+            if self.version >= 3 {
+                {
+                    let sql = format!(
+                        "SELECT matter_id, COALESCE(MAX(seq), 0) FROM matter_events
+                         WHERE matter_id IN ({ph}) GROUP BY matter_id"
+                    );
+                    let mut stmt = self.db.prepare(&sql)?;
+                    let mut qrows = stmt.query(ids_only.as_slice())?;
+                    while let Some(r) = qrows.next()? {
+                        let mid: String = r.get(0)?;
+                        let seq: i64 = r.get(1)?;
+                        if let Some(entry) = out.get_mut(&mid) {
+                            entry.latest_event_seq = seq;
+                        }
+                    }
+                }
+                {
+                    let sql = format!(
+                        "SELECT e.matter_id, e.kind, e.seq, e.blocking, e.event_id
+                         FROM matter_events e
+                         WHERE e.matter_id IN ({ph}) AND e.blocking=1
+                           AND e.kind IN ('question','needs_you','revision_request')
+                           AND NOT EXISTS (SELECT 1 FROM worker_mailbox q JOIN worker_mailbox a
+                                ON a.run_id=q.run_id AND a.epoch=q.epoch AND a.reply_to_seq=q.seq
+                                WHERE q.matter_id=e.matter_id AND q.kind='question' AND q.payload_json->>'eventId'=e.event_id
+                                AND a.kind='answer' AND a.state='acked')
+                           AND NOT EXISTS (
+                               SELECT 1 FROM matter_events r
+                               WHERE r.matter_id=e.matter_id
+                                 AND r.reply_to_event_id IN (e.event_id,CAST(e.seq AS TEXT))
+                                 AND r.kind IN ('reply','owner_reply','resolution')
+                                 AND json_extract(r.payload_json,'$.staleRunReply') IS NOT 1
+                           )
+                           AND NOT (e.kind IN ('question','revision_request') AND ({}))
+                         ORDER BY e.matter_id, e.seq DESC",
+                        collaboration::run_event_superseded_sql()
+                    );
+                    let mut stmt = self.db.prepare(&sql)?;
+                    let mut qrows = stmt.query(ids_only.as_slice())?;
+                    while let Some(r) = qrows.next()? {
+                        let mid: String = r.get(0)?;
+                        if let Some(entry) = out.get_mut(&mid)
+                            && entry.open_collaboration_events.len() < 20
+                        {
+                            entry.open_collaboration_events.push(serde_json::json!({
+                                "kind": r.get::<_, String>(1)?,
+                                "seq": r.get::<_, i64>(2)?,
+                                "blocking": r.get::<_, i64>(3)? != 0,
+                                "eventId": r.get::<_, String>(4)?,
+                            }));
+                        }
+                    }
+                }
+                {
+                    let sql = format!(
+                        "SELECT a.matter_id, a.kind, a.run_id, a.version, a.relative_path, a.sha256, a.bytes, a.created_at
+                         FROM matter_artifacts a
+                         WHERE a.matter_id IN ({ph})
+                           AND a.rowid = (
+                               SELECT MAX(b.rowid) FROM matter_artifacts b
+                               WHERE b.matter_id=a.matter_id AND b.kind=a.kind
+                           )"
+                    );
+                    let mut stmt = self.db.prepare(&sql)?;
+                    let mut qrows = stmt.query(ids_only.as_slice())?;
+                    while let Some(r) = qrows.next()? {
+                        let mid: String = r.get(0)?;
+                        if let Some(entry) = out.get_mut(&mid) {
+                            entry.latest_artifacts.push(MatterArtifactRecord {
+                                matter_id: mid.clone(),
+                                kind: r.get(1)?,
+                                run_id: r.get(2)?,
+                                version: r.get(3)?,
+                                relative_path: r.get(4)?,
+                                sha256: r.get(5)?,
+                                bytes: r.get(6)?,
+                                created_at: r.get(7)?,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 3. Open decision gates (v8+)
+            if self.version >= 8 {
+                let sql = format!(
+                    "SELECT matter_id, json_object('workspaceId',scope,'matterId',matter_id,'gateId',gate_id,
+                      'expectedMatterVersion',expected_matter_version,'version',version,'status',status,
+                      'contextMd',context_md,'questions',json(questions_json),'answers',json(answers_json),
+                      'createdByRunId',created_by_run_id,'createdAt',created_at,'updatedAt',updated_at)
+                     FROM decision_gates WHERE scope=? AND status='open' AND matter_id IN ({ph})"
+                );
+                let mut stmt = self.db.prepare(&sql)?;
+                let mut qrows = stmt.query(scope_and_ids.as_slice())?;
+                while let Some(r) = qrows.next()? {
+                    let mid: String = r.get(0)?;
+                    let raw: String = r.get(1)?;
+                    if let Some(entry) = out.get_mut(&mid)
+                        && entry.open_gate.is_none()
+                    {
+                        entry.open_gate = Some(decode(&raw)?);
+                    }
+                }
+            }
+        }
+
+        // 4. Presentation records (v10+)
+        if self.version >= 10 {
+            let mut records =
+                v10::read_matter_presentation_records_batch(self.db, self.scope, matter_ids)
+                    .map_err(|_| MatterStoreError::Unavailable)?;
+            for (mid, rec) in records.drain() {
+                if let Some(entry) = out.get_mut(&mid) {
+                    entry.presentation_records = Some(rec);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Run count and the latest recorded host status. Latest follows insertion order.

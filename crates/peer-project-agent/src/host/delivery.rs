@@ -30,7 +30,7 @@ impl NativeProjectHost {
         Ok(SessionSupervisor::is_handoff_repair_epoch(&plan))
     }
 
-    pub(super) fn has_due_delivery(&self, workspace_id: &str, now_ms: i64) -> bool {
+    pub fn has_due_delivery(&self, workspace_id: &str, now_ms: i64) -> bool {
         self.inbox
             .read_cursor_document(workspace_id)
             .pending_deliveries

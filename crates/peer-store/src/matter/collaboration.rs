@@ -27,6 +27,10 @@ const AUTHOR_ROLES: &[&str] = &["parent_bot", "worker", "owner", "host"];
 
 // Event sequence is authoritative for recorded starts. Initial Run facts
 // cover older dispatches without a collaboration start event.
+pub(super) fn run_event_superseded_sql() -> &'static str {
+    RUN_EVENT_SUPERSEDED
+}
+
 const RUN_EVENT_SUPERSEDED: &str = "
     e.run_id IS NOT NULL AND (
         EXISTS (

@@ -994,19 +994,21 @@ impl ProjectHostRuntime {
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let rt = Arc::clone(self);
-        if self
+        let preloaded = if self
             .spawner
             .spawn(move |_guard| {
                 tokio::task::spawn_local(async move {
-                    rt.reconcile_all_active_bots().await;
-                    let _ = tx.send(());
+                    let profiles = rt.reconcile_all_active_bots().await;
+                    let _ = tx.send(profiles);
                 });
             })
             .is_ok()
         {
-            let _ = rx.await;
-        }
-        Ok(self.status(None))
+            rx.await.ok()
+        } else {
+            None
+        };
+        Ok(self.status_with_profiles(None, preloaded.as_deref()))
     }
 
     fn active_profiles(&self) -> Vec<peer_project_agent::BotProfile> {
@@ -1024,13 +1026,24 @@ impl ProjectHostRuntime {
     }
 
     pub fn status(&self, workspace_id: Option<&str>) -> Value {
+        self.status_with_profiles(workspace_id, None)
+    }
+
+    fn status_with_profiles(
+        &self,
+        workspace_id: Option<&str>,
+        preloaded: Option<&[peer_project_agent::BotProfile]>,
+    ) -> Value {
         let target_ids: Vec<String> = match workspace_id {
             Some(ws) if is_valid_workspace_id(ws) => vec![ws.to_owned()],
-            _ => self
-                .active_profiles()
-                .into_iter()
-                .map(|p| p.workspace_id)
-                .collect(),
+            _ => match preloaded {
+                Some(profiles) => profiles.iter().map(|p| p.workspace_id.clone()).collect(),
+                None => self
+                    .active_profiles()
+                    .into_iter()
+                    .map(|p| p.workspace_id)
+                    .collect(),
+            },
         };
         let owned = self.host.owned_workspaces();
         let recovery_map = self
@@ -1155,6 +1168,12 @@ impl ProjectHostRuntime {
                             rt_hb.heartbeat_pass(&mut heartbeat).await;
                             if tick_count.is_multiple_of(MAINTENANCE_TICKS) {
                                 rt_hb.run_maintenance_pass(&cancel_hb, &now_iso(), heartbeat.as_mut());
+                                peer_store::shrink_policy_reader_memory();
+                                tokio::task::spawn_local(async {
+                                    let _ = peer_runtime::harness::RuntimePool::global()
+                                        .check_idle_memory_pressure()
+                                        .await;
+                                });
                             }
                         }
                     }
@@ -1163,32 +1182,110 @@ impl ProjectHostRuntime {
         });
     }
 
-    async fn reconcile_all_active_bots(self: &Arc<Self>) {
-        let profiles = self.active_profiles();
-        let mut changed_ws = Vec::new();
-        for profile in profiles {
-            if !self.is_enabled() {
-                break;
-            }
-            let ws_id = profile.workspace_id;
-            let cancel = self
-                .loop_cancel
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .unwrap_or_else(|| self.peer.shutdown_child_token());
-            if self.ensure_workspace_ready(&ws_id, &cancel).await {
-                changed_ws.push(ws_id.clone());
-                self.host.settle_worker_matter_async(&ws_id, &cancel).await;
-                self.due_work.notify_one();
-                if self.has_pending_wake(&ws_id) {
-                    self.wake_workspace(&ws_id);
+    fn active_bots_for_startup(
+        &self,
+        profiles: &[peer_project_agent::BotProfile],
+    ) -> HashSet<String> {
+        if !self.webhook_sources.is_empty() {
+            return profiles.iter().map(|p| p.workspace_id.clone()).collect();
+        }
+        let mut due = if self
+            .data_home
+            .join(peer_store::matter::MATTER_DATABASE)
+            .exists()
+        {
+            match peer_store::matter::v10::MatterKernelV10::open_live_readonly(&self.data_home)
+                .and_then(|k| k.scopes_with_active_obligations())
+            {
+                Ok(scopes) => scopes,
+                Err(error) => {
+                    eprintln!(
+                        "project-host startup active-obligation scan failed, falling back to all active bots: {error:?}"
+                    );
+                    return profiles.iter().map(|p| p.workspace_id.clone()).collect();
                 }
+            }
+        } else {
+            HashSet::new()
+        };
+        let now_ms = peer_project_agent::parse_iso_ms(&now_iso()).unwrap_or(0);
+        for profile in profiles {
+            let ws = &profile.workspace_id;
+            if due.contains(ws) {
+                continue;
+            }
+            if self.host.holds_lease(ws)
+                || self.has_pending_wake(ws)
+                || self.host.inbox().has_pending(ws)
+                || self.host.supervisor().has_queued_worker(ws)
+                || self
+                    .host
+                    .supervisor()
+                    .has_due_coordination_wakes(ws, now_ms)
+                || self.host.has_due_delivery(ws, now_ms)
+            {
+                due.insert(ws.clone());
+            }
+        }
+        due
+    }
+
+    async fn reconcile_all_active_bots(self: &Arc<Self>) -> Vec<peer_project_agent::BotProfile> {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        const MAX_CONCURRENT_RECONCILE: usize = 4;
+
+        let profiles = self.active_profiles();
+        let due = self.active_bots_for_startup(&profiles);
+        let pending: Vec<String> = profiles
+            .iter()
+            .map(|p| p.workspace_id.clone())
+            .filter(|ws| due.contains(ws))
+            .collect();
+        if pending.is_empty() {
+            return profiles;
+        }
+        let mut changed_ws = Vec::new();
+        let mut in_flight = FuturesUnordered::new();
+        let mut iter = pending.into_iter();
+        loop {
+            while in_flight.len() < MAX_CONCURRENT_RECONCILE {
+                if !self.is_enabled() {
+                    break;
+                }
+                let Some(ws_id) = iter.next() else {
+                    break;
+                };
+                let rt = Arc::clone(self);
+                let cancel = self
+                    .loop_cancel
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| self.peer.shutdown_child_token());
+                in_flight.push(async move {
+                    if rt.ensure_workspace_ready(&ws_id, &cancel).await {
+                        rt.host.settle_worker_matter_async(&ws_id, &cancel).await;
+                        rt.due_work.notify_one();
+                        if rt.has_pending_wake(&ws_id) {
+                            rt.wake_workspace(&ws_id);
+                        }
+                        Some(ws_id)
+                    } else {
+                        None
+                    }
+                });
+            }
+            let Some(result) = in_flight.next().await else {
+                break;
+            };
+            if let Some(ws_id) = result {
+                changed_ws.push(ws_id);
             }
         }
         if !changed_ws.is_empty() {
             self.emit_changed(changed_ws);
         }
+        profiles
     }
 
     async fn ensure_workspace_ready(&self, workspace_id: &str, cancel: &CancellationToken) -> bool {
@@ -1302,6 +1399,7 @@ impl ProjectHostRuntime {
                 self.observe_delivery_lease(ws);
             }
         }
+        let mut due_for_activation: Option<HashSet<String>> = None;
         for profile in profiles {
             if !self.is_enabled() || cancel.is_cancelled() {
                 break;
@@ -1364,12 +1462,16 @@ impl ProjectHostRuntime {
                         self.block_delivery(&ws_id, InputDeliveryStage::Lease, err.code);
                     }
                 }
-            } else if self.ensure_workspace_ready(&ws_id, &cancel).await {
-                self.emit_changed(vec![ws_id.clone()]);
-                self.host.settle_worker_matter_async(&ws_id, &cancel).await;
-                self.due_work.notify_one();
-                if self.has_pending_wake(&ws_id) {
-                    self.wake_workspace_from_heartbeat(&ws_id);
+            } else {
+                let due = due_for_activation
+                    .get_or_insert_with(|| self.active_bots_for_startup(&self.active_profiles()));
+                if due.contains(&ws_id) && self.ensure_workspace_ready(&ws_id, &cancel).await {
+                    self.emit_changed(vec![ws_id.clone()]);
+                    self.host.settle_worker_matter_async(&ws_id, &cancel).await;
+                    self.due_work.notify_one();
+                    if self.has_pending_wake(&ws_id) {
+                        self.wake_workspace_from_heartbeat(&ws_id);
+                    }
                 }
             }
         }

@@ -256,7 +256,7 @@ function normalizeAgent(
       { key: 'binaryPath', type: 'path', section: 'overview', hotReload: true, sensitive: false },
       {
         key: 'idleReleaseMinutes', type: 'number', section: 'diagnostics',
-        hotReload: true, sensitive: false, default: 60,
+        hotReload: true, sensitive: false, default: 5,
       },
     ],
   };

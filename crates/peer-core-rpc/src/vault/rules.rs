@@ -102,7 +102,8 @@ fn list(
     let mut rules = match PolicyStore::new(home).vault_rules(include_revoked) {
         Ok(rules) => rules,
         Err(RuleError::Store(StoreError::PolicyUnavailable))
-            if !home.join("project-runtime/bot-access.sqlite").exists() =>
+            if !home.join("project-runtime/bot-access.sqlite").exists()
+                && !home.join("project-runtime/vault.sqlite").exists() =>
         {
             Vec::new()
         }

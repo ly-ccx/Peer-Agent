@@ -170,6 +170,7 @@ impl PolicyStore {
             .map_err(|_| StoreError::PolicyUnavailable)?;
         let (version, marker) = inspect_schema(&preflight)?;
         if version == 1 && marker.as_deref() == Some("1") {
+            let _ = super::vault_store::migrate_vault_if_legacy_present(&self.home);
             return Ok(PolicyInitialization {
                 created_authority,
                 migrated_profiles: 0,
@@ -273,6 +274,7 @@ impl PolicyStore {
             .commit()
             .map_err(|_| StoreError::PolicyUnavailable)?;
         finish_write(&connection)?;
+        let _ = super::vault_store::migrate_vault_if_legacy_present(&self.home);
         Ok(result)
     }
 

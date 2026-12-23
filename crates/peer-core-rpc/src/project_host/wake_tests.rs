@@ -2180,3 +2180,39 @@ async fn maintenance_pass_only_loads_a_model_for_due_material() {
     assert!(rt.active_maintenance.lock().unwrap().is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn r43_host_configure_16_empty_bots_lazy_and_fast() {
+    let home = tempfile::tempdir().unwrap();
+    let profiles = peer_project_agent::BotProfileStore::new(home.path());
+    for i in 0..16usize {
+        let ws = format!("ws-empty-{i:02}");
+        let conv = uuid::Uuid::new_v4().to_string();
+        let salt = format!("empty-{i}");
+        profiles
+            .create(&peer_project_agent::profile::CreateBotProfile {
+                workspace_id: &ws,
+                display_name: &format!("Empty {i}"),
+                managed: false,
+                agent_conversation_id: &conv,
+                avatar_salt: &salt,
+            })
+            .unwrap();
+    }
+    let engine = start_engine(home.path(), None);
+    let t0 = std::time::Instant::now();
+    let status = engine
+        .project_host
+        .configure(json!({ "enabled": true }))
+        .await
+        .unwrap();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["ownedWorkspaces"].as_array().unwrap().len(), 0);
+    eprintln!("BENCH host_configure_16_empty_bots: {elapsed_ms:.2}ms");
+    assert!(
+        elapsed_ms < 50.0,
+        "expected hostConfigure for 16 empty bots < 50ms, got {elapsed_ms:.2}ms"
+    );
+    engine.shutdown_and_drain().await;
+}

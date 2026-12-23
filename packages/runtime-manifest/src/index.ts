@@ -35,7 +35,7 @@ export type {
 
 export const RUNTIME_INSTANCE_SCHEMA_VERSION = 1;
 export const BUILTIN_RUNTIME_INSTANCE_ID = 'peer-builtin';
-export const IDLE_RELEASE_MINUTES = 60;
+export const IDLE_RELEASE_MINUTES = 5;
 import type { RuntimeManifest } from '@peer-agent/protocol';
 
 const validateSchema = new Ajv2020().compile<RuntimeManifest>(schema);

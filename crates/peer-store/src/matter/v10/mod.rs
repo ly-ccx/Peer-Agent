@@ -308,8 +308,178 @@ impl MatterKernelV10 {
             .optional()?)
     }
 
+    /// Lightweight read-only handle for roster/index lookups that skips
+    /// `TEMP TRIGGER` installation and write-directory creation.
+    pub fn open_live_readonly(data_home: &Path) -> Result<Self> {
+        let path = data_home.join(super::MATTER_DATABASE);
+        let root = path.parent().ok_or(Error::Invalid)?;
+        if !path.try_exists()? {
+            return Self::open_live(data_home);
+        }
+        let admitted = super::MatterStore::new(data_home)
+            .admitted_path()
+            .map_err(|_| Error::Invalid)?;
+        cutover::require_live_header(&admitted)?;
+        let guard = cutover::writer_guard(root)?;
+        let db = rusqlite::Connection::open_with_flags(
+            &admitted,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(std::time::Duration::from_millis(250))?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA cache_size=-4096;")?;
+        upgrade::validate_live(&db, &admitted)?;
+        Ok(Self {
+            db,
+            root: root.to_owned(),
+            _guard: guard,
+        })
+    }
+
+    /// Single read-only scan returning every workspace scope that currently has
+    /// active/pending durable work (matters, unsettled runs, open/answered gates,
+    /// non-terminal turn attempts, pending timeline outbox, open approvals,
+    /// gate continuations, or active orphan epochs).
+    pub fn scopes_with_active_obligations(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.db.prepare(
+            "SELECT DISTINCT scope FROM matters WHERE status IN ('pending','in_progress','waiting')
+             UNION
+             SELECT DISTINCT scope FROM matter_runs WHERE state != 'settled'
+             UNION
+             SELECT DISTINCT scope FROM decision_gates WHERE status IN ('open','answered')
+             UNION
+             SELECT DISTINCT l.workspace_id FROM turn_attempts ta
+               JOIN logical_conversations l USING(logical_conversation_id)
+               WHERE ta.superseded_by_attempt_id IS NULL
+                 AND ta.state NOT IN ('answered','failed','cancelled','deferred')
+             UNION
+             SELECT DISTINCT l.workspace_id FROM timeline_outbox o
+               JOIN logical_conversations l ON l.logical_conversation_id = o.target_logical_conversation_id
+               WHERE o.state IN ('pending','committed')
+             UNION
+             SELECT DISTINCT workspace_id FROM secondary_read_approvals WHERE phase != 'closed'
+             UNION
+             SELECT DISTINCT workspace_id FROM external_protocol_approvals WHERE phase != 'closed'
+             UNION
+             SELECT DISTINCT l.workspace_id FROM foreground_approvals fa
+               JOIN turn_attempts ta USING(attempt_id)
+               JOIN logical_conversations l USING(logical_conversation_id)
+               WHERE fa.phase != 'closed'
+             UNION
+             SELECT DISTINCT m.scope FROM gate_continuation gc
+               JOIN matters m USING(matter_id)
+               WHERE gc.state IN ('pending','leased','unknown')
+             UNION
+             SELECT DISTINCT scope FROM matter_orphan_epochs WHERE state != 'closed'",
+        )?;
+        let mut scopes = std::collections::HashSet::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            scopes.insert(row.get::<_, String>(0)?);
+        }
+        Ok(scopes)
+    }
+
     pub fn logical_for_bot(&self, workspace: &str, bot: &str) -> Result<Option<String>> {
         Ok(self.db.query_row("SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=? AND bot_id=?", params![workspace,bot],|r|r.get(0)).optional()?)
+    }
+
+    /// Cached `logical_conversations` map validated via `PRAGMA data_version`
+    /// on a per-thread persistent read-only connection so repeated `initial_roster`
+    /// calls finish in microseconds without re-opening or re-validating schema.
+    pub fn logical_for_bots_all_cached(
+        data_home: &Path,
+    ) -> Result<std::sync::Arc<std::collections::HashMap<(String, String), String>>> {
+        use std::{
+            cell::RefCell,
+            collections::HashMap,
+            sync::{Arc, OnceLock, RwLock},
+        };
+        type Map = HashMap<(String, String), String>;
+        type Key = (u64, u64);
+        type LogicalCache = HashMap<Key, (i64, Arc<Map>)>;
+        thread_local! {
+            static RO_MAP: RefCell<HashMap<Key, Connection>> = RefCell::new(HashMap::new());
+        }
+        static LOGICAL_CACHE: OnceLock<RwLock<LogicalCache>> = OnceLock::new();
+        let cache = LOGICAL_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+
+        let path = data_home.join(super::MATTER_DATABASE);
+        if !path.try_exists()? {
+            let k = Self::open_live(data_home)?;
+            return Ok(Arc::new(k.logical_for_bots_all()?));
+        }
+        let key = crate::sqlite_file::database_identity(&path).ok_or(Error::Invalid)?;
+        let dv = RO_MAP.with(|slot| -> Result<i64> {
+            let mut map = slot.borrow_mut();
+            if !map.contains_key(&key) {
+                let k = Self::open_live_readonly(data_home)?;
+                let dv: i64 =
+                    k.db.prepare_cached("PRAGMA data_version")?
+                        .query_row([], |r| r.get(0))?;
+                if map.len() > 32 {
+                    map.clear();
+                }
+                // Drop `k._guard` so this read-only cache never pins a flock across
+                // offline cutover; inode identity `key` + `data_version` invalidate stale views.
+                map.insert(key, k.db);
+                return Ok(dv);
+            }
+            let conn = map.get(&key).ok_or(Error::Invalid)?;
+            Ok(conn
+                .prepare_cached("PRAGMA data_version")?
+                .query_row([], |r| r.get(0))?)
+        })?;
+        if let Ok(guard) = cache.read()
+            && let Some((cached_dv, map)) = guard.get(&key)
+            && *cached_dv == dv
+        {
+            return Ok(Arc::clone(map));
+        }
+        let built = RO_MAP.with(|slot| -> Result<Map> {
+            let map = slot.borrow();
+            let conn = map.get(&key).ok_or(Error::Invalid)?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT workspace_id, bot_id, logical_conversation_id FROM logical_conversations",
+            )?;
+            let mut out = HashMap::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                out.insert(
+                    (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                    row.get::<_, String>(2)?,
+                );
+            }
+            Ok(out)
+        })?;
+        let arc = Arc::new(built);
+        if let Ok(mut guard) = cache.write() {
+            if guard.len() > 32 {
+                guard.clear();
+            }
+            guard.insert(key, (dv, Arc::clone(&arc)));
+        }
+        Ok(arc)
+    }
+
+    /// Batch lookup of all `(workspace_id, bot_id) -> logical_conversation_id` mappings
+    /// in a single SQLite query (eliminates N+1 lookups during `initial_roster`).
+    pub fn logical_for_bots_all(
+        &self,
+    ) -> Result<std::collections::HashMap<(String, String), String>> {
+        let mut stmt = self.db.prepare(
+            "SELECT workspace_id, bot_id, logical_conversation_id FROM logical_conversations",
+        )?;
+        let mut map = std::collections::HashMap::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            map.insert(
+                (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                row.get::<_, String>(2)?,
+            );
+        }
+        Ok(map)
     }
 
     /// Host admission for a newly registered Bot. Existing workspace ownership is preserved.
@@ -553,3 +723,25 @@ pub mod legacy_archive;
 pub mod shadow_verifier;
 #[cfg(test)]
 mod wave3_tests;
+
+#[cfg(test)]
+mod r43_obligation_tests {
+    use super::*;
+
+    #[test]
+    fn r43_scopes_with_active_obligations_matches_v10_schema_and_detects_queued_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut k = MatterKernelV10::open_live(dir.path()).unwrap();
+        assert!(k.scopes_with_active_obligations().unwrap().is_empty());
+        let bot = uuid::Uuid::new_v4().to_string();
+        let logical = k.register_bot("ws-queued", &bot).unwrap();
+        k.db.execute(
+            "INSERT INTO turn_attempts(attempt_id,logical_conversation_id,attempt_kind,input_id,input_ref,idempotency_key,fingerprint,state,created_at,updated_at)
+             VALUES('att-1',?,'foreground','in-1','ref-1','idem-1','fp-1','queued',1,1)",
+            params![logical],
+        )
+        .unwrap();
+        let due = k.scopes_with_active_obligations().unwrap();
+        assert!(due.contains("ws-queued"), "expected ws-queued in {due:?}");
+    }
+}

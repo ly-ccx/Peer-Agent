@@ -220,7 +220,7 @@ pub struct RuntimeSettingFieldSpec {
 
 pub const RUNTIME_INSTANCE_SCHEMA_VERSION: u32 = 1;
 pub const BUILTIN_RUNTIME_INSTANCE_ID: &str = "peer-builtin";
-pub const IDLE_RELEASE_MINUTES: u32 = 60;
+pub const IDLE_RELEASE_MINUTES: u32 = 5;
 
 const fn default_idle_release() -> u32 {
     IDLE_RELEASE_MINUTES

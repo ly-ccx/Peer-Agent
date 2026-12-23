@@ -1,4 +1,4 @@
-use super::{PolicyStore, current, finish_write};
+use super::{PolicyStore, finish_write};
 use crate::{
     StoreError, files,
     memory_markdown::{credential_kind, legacy_memory_secret_reason},
@@ -17,8 +17,6 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
-
-const SCHEMA: &str = include_str!("vault_rules.sql");
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RuleError {
@@ -692,9 +690,8 @@ fn rows(
 
 impl PolicyStore {
     fn vault_write<T>(&self, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let mut connection = self.connect(true)?;
+        let mut connection = super::vault_store::open_vault_write(&self.home)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(SCHEMA)?;
         let result = write(&tx)?;
         tx.commit()?;
         finish_write(&connection)?;
@@ -702,7 +699,10 @@ impl PolicyStore {
     }
 
     pub fn vault_rules(&self, include_revoked: bool) -> Result<Vec<VaultApprovalRule>> {
-        rows(&self.connect(false)?, None, None, include_revoked)
+        let Some(db) = super::vault_store::open_vault_read(&self.home)? else {
+            return Ok(Vec::new());
+        };
+        rows(&db, None, None, include_revoked)
     }
 
     pub fn upsert_vault_rule(
@@ -798,9 +798,12 @@ impl PolicyStore {
         capability: &str,
         target: &VaultScopeConstraint,
     ) -> Result<Option<VaultApprovalRule>> {
+        let Some(db) = super::vault_store::open_vault_read(&self.home)? else {
+            return Ok(None);
+        };
         Ok(pick(
             rows(
-                &self.connect(false)?,
+                &db,
                 Some(rule_capability(capability)),
                 Some(workspace),
                 false,
@@ -881,7 +884,9 @@ impl PolicyStore {
         request: &Value,
     ) -> Result<Option<Value>> {
         let operation = operation_key(operation)?;
-        let db = self.connect(false)?;
+        let Some(db) = super::vault_store::open_vault_read(&self.home)? else {
+            return Ok(None);
+        };
         if !schema(&db)? {
             return Ok(None);
         }
@@ -894,7 +899,9 @@ impl PolicyStore {
     }
 
     pub fn vault_approval_pending(&self, operation: &str, request: &Value) -> Result<bool> {
-        let db = self.connect(false)?;
+        let Some(db) = super::vault_store::open_vault_read(&self.home)? else {
+            return Ok(false);
+        };
         Ok(schema(&db)?
             && pending_binding(&db, operation_key(operation)?, &hash(request)?)?.is_some())
     }
@@ -914,13 +921,17 @@ impl PolicyStore {
         let approval = row["approvalId"]
             .as_str()
             .ok_or(RuleError::ApprovalUnavailable)?;
+        let policy = self.read_existing(workspace)?;
+        if revision != policy.revision {
+            return Err(RuleError::Revision(policy.revision));
+        }
         self.vault_write(|tx| {
             if pending_binding(tx, operation, &fingerprint)?.is_some() {
                 return Ok(());
             }
-            let policy = current(tx, workspace)?;
-            if revision != policy.revision {
-                return Err(RuleError::Revision(policy.revision));
+            let current_policy = self.read_existing(workspace)?;
+            if revision != current_policy.revision {
+                return Err(RuleError::Revision(current_policy.revision));
             }
             let prior: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM vault_approval_intents WHERE approval_id=?1)", [approval], |row| row.get(0))?;
             if prior {
@@ -1011,9 +1022,13 @@ impl PolicyStore {
         if draft.scope_constraint != intent.observed {
             return Err(RuleError::Scope);
         }
+        let policy = self.read_existing(&intent.workspace)?;
+        if policy.revision != intent.policy_revision {
+            return Err(RuleError::Revision(policy.revision));
+        }
         self.vault_write(|tx| {
-            let policy = current(tx, &intent.workspace)?;
-            if policy.revision != intent.policy_revision { return Err(RuleError::Revision(policy.revision)); }
+            let current_policy = self.read_existing(&intent.workspace)?;
+            if current_policy.revision != intent.policy_revision { return Err(RuleError::Revision(current_policy.revision)); }
             let binding = json!({"open": row, "fingerprint": fingerprint, "operationId": operation, "workspace":intent.workspace, "policyRevision":intent.policy_revision});
             let prior: Option<String> = tx.query_row("SELECT binding FROM vault_approval_intents WHERE approval_id=?1 OR operation_id=?2", params![intent.approval_id,operation], |row|row.get(0)).optional()?;
             if let Some(prior) = prior { return if decode::<Value>(&prior)? == binding {Ok(())} else {Err(RuleError::OperationConflict)}; }
@@ -1036,7 +1051,7 @@ impl PolicyStore {
             let binding: Value = decode(&binding)?;
             let rule: VaultApprovalRule = decode(&rule)?;
             let workspace = binding["workspace"].as_str().ok_or(RuleError::ApprovalUnavailable)?;
-            let policy = current(tx,workspace)?;
+            let policy = self.read_existing(workspace)?;
             let valid_deadline = |time: &Value| time.as_str().and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok());
             let in_time = valid_deadline(&opened["deadlineAt"]).zip(chrono::DateTime::parse_from_rfc3339(at).ok()).is_some_and(|(deadline,now)| deadline > now);
             if binding["open"] != *opened || decided["approvalId"] != id || decided["state"] != "approved" || decided["decidedBy"] != "local_ui"

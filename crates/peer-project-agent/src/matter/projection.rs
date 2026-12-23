@@ -236,9 +236,27 @@ fn slice(
     let next = has_next
         .then(|| Cursor::from_row(scope, key, rows.last()?))
         .flatten();
+    let batch = if let Some(read) = read {
+        let ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| row["matterId"].as_str().filter(|s| !s.is_empty()))
+            .collect();
+        if ids.is_empty() {
+            None
+        } else {
+            Some(read.list_batch_signals(&ids)?)
+        }
+    } else {
+        None
+    };
     let items = rows
         .iter()
-        .map(|row| row_summary(home, scope, read, row))
+        .map(|row| {
+            let entry = row["matterId"]
+                .as_str()
+                .and_then(|id| batch.as_ref().and_then(|map| map.get(id)));
+            row_summary_with_batch(home, scope, read, row, entry)
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok((items, next))
 }
@@ -345,22 +363,56 @@ fn candidate_document(doc: &Value) -> std::borrow::Cow<'_, Value> {
     std::borrow::Cow::Owned(candidate)
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn row_summary(
     home: &Path,
     scope: &str,
     read: Option<&MatterRead<'_>>,
     doc: &Value,
 ) -> Result<Value> {
+    row_summary_with_batch(home, scope, read, doc, None)
+}
+
+fn row_summary_with_batch(
+    home: &Path,
+    scope: &str,
+    read: Option<&MatterRead<'_>>,
+    doc: &Value,
+    batch: Option<&peer_store::matter::MatterListBatchEntry>,
+) -> Result<Value> {
     let id = doc["matterId"].as_str().unwrap_or("");
-    let (run_count, mut latest_host_status) = match read {
-        Some(read) if !id.is_empty() => read.run_summary_signal(id)?,
-        _ => (0, None),
+    let (run_count, mut latest_host_status) = match batch {
+        Some(entry) => (entry.run_count, entry.latest_host_status.clone()),
+        None => match read {
+            Some(read) if !id.is_empty() => read.run_summary_signal(id)?,
+            _ => (0, None),
+        },
     };
     let mut lifecycle_run = None;
     let mut projected_doc = None;
     let mut candidate_review = Value::Null;
     let mut finalization = None;
-    if let Some(read) = read
+    let latest_run_opt = if let Some(entry) = batch {
+        if matches!(
+            latest_host_status.as_deref(),
+            Some(
+                "verification_failed"
+                    | "result_ready"
+                    | "accepted"
+                    | "verifying"
+                    | "blocked"
+                    | "cancelled"
+            )
+        ) || (run_count > 0 && latest_host_status.is_none())
+            || worker_wait_run(doc).is_some()
+            || doc["status"] == "delivered"
+        {
+            entry.latest_run.clone()
+        } else {
+            None
+        }
+    } else if let Some(read) = read
         && (matches!(
             latest_host_status.as_deref(),
             Some(
@@ -374,7 +426,13 @@ fn row_summary(
         ) || (run_count > 0 && latest_host_status.is_none())
             || worker_wait_run(doc).is_some()
             || doc["status"] == "delivered")
-        && let Some(mut latest_run) = read.runs(id, 0, 1, false)?.into_iter().next()
+    {
+        read.runs(id, 0, 1, false)?.into_iter().next()
+    } else {
+        None
+    };
+    if let Some(read) = read
+        && let Some(mut latest_run) = latest_run_opt
     {
         if latest_host_status.as_deref() == Some("result_ready")
             || latest_run["state"] == "blocked"
@@ -413,11 +471,14 @@ fn row_summary(
         lifecycle_run = Some(latest_run);
     }
     let doc = projected_doc.as_ref().unwrap_or(doc);
-    let events = read
-        .filter(|_| !id.is_empty())
-        .map(|read| read.open_collaboration_events(id))
-        .transpose()?
-        .unwrap_or_default();
+    let events = match batch {
+        Some(entry) => entry.open_collaboration_events.clone(),
+        None => read
+            .filter(|_| !id.is_empty())
+            .map(|read| read.open_collaboration_events(id))
+            .transpose()?
+            .unwrap_or_default(),
+    };
     let runs = lifecycle_run
         .or_else(|| {
             latest_host_status
@@ -462,9 +523,17 @@ fn row_summary(
     if candidate_review.is_object() {
         summary["candidateReview"] = candidate_review;
     }
-    attach_collaboration(read, id, doc, &mut summary)?;
-    if let Some(read) = read {
-        decision_gate::project(read, id, &mut summary, false)?;
+    if let Some(entry) = batch {
+        attach_collaboration_from_batch(entry, doc, &mut summary);
+        if let Some(gate) = &entry.open_gate {
+            summary["openGate"] = gate.clone();
+            summary["needsYou"] = true.into();
+        }
+    } else {
+        attach_collaboration(read, id, doc, &mut summary)?;
+        if let Some(read) = read {
+            decision_gate::project(read, id, &mut summary, false)?;
+        }
     }
     let awaiting_approval = runs
         .first()
@@ -474,9 +543,12 @@ fn row_summary(
             .as_str()
             .or_else(|| r["blockReason"].as_str())
     });
-    attach_presentation(
+    attach_presentation_with_records(
         home,
-        read,
+        match batch.and_then(|entry| entry.presentation_records.as_ref()) {
+            Some(records) => PresentationSource::Preloaded(records),
+            None => PresentationSource::Read(read),
+        },
         id,
         doc,
         &mut summary,
@@ -484,6 +556,11 @@ fn row_summary(
         failure_code,
     );
     Ok(summary)
+}
+
+enum PresentationSource<'a> {
+    Read(Option<&'a MatterRead<'a>>),
+    Preloaded(&'a peer_store::matter::v10::MatterPresentationRecords),
 }
 
 fn attach_presentation(
@@ -495,31 +572,55 @@ fn attach_presentation(
     awaiting_approval: bool,
     failure_code: Option<&str>,
 ) {
-    if let Some(read) = read.filter(|_| !id.is_empty())
-        && let Ok(Some(records)) = read.presentation_records(id)
-        && let Ok(bundle) =
-            crate::vnext::projection::build_matter_presentation_from_records_with_home(
-                &records,
-                Some(home),
-                awaiting_approval,
-                failure_code,
-            )
-    {
-        target["presentation"] = json!(bundle.presentation);
-        target["workspaceBinding"] = json!(if bundle.is_git_worktree {
-            "git_worktree"
-        } else {
-            "in_place"
-        });
-        target["legacyCompat"] = json!(bundle.legacy_compat);
-        if let Some(ev) = bundle.evidence_facts {
-            target["evidenceFacts"] = json!(ev);
+    attach_presentation_with_records(
+        home,
+        PresentationSource::Read(read),
+        id,
+        doc,
+        target,
+        awaiting_approval,
+        failure_code,
+    );
+}
+
+fn attach_presentation_with_records(
+    home: &Path,
+    source: PresentationSource<'_>,
+    id: &str,
+    doc: &Value,
+    target: &mut Value,
+    awaiting_approval: bool,
+    failure_code: Option<&str>,
+) {
+    match source {
+        PresentationSource::Preloaded(records) => {
+            if let Ok(bundle) =
+                crate::vnext::projection::build_matter_presentation_from_records_with_home(
+                    records,
+                    Some(home),
+                    awaiting_approval,
+                    failure_code,
+                )
+            {
+                apply_presentation_bundle(target, bundle);
+                return;
+            }
         }
-        if let Some(wf) = bundle.worktree_facts {
-            target["worktreeFacts"] = json!(wf);
+        PresentationSource::Read(read) => {
+            if let Some(read) = read.filter(|_| !id.is_empty())
+                && let Ok(Some(records)) = read.presentation_records(id)
+                && let Ok(bundle) =
+                    crate::vnext::projection::build_matter_presentation_from_records_with_home(
+                        &records,
+                        Some(home),
+                        awaiting_approval,
+                        failure_code,
+                    )
+            {
+                apply_presentation_bundle(target, bundle);
+                return;
+            }
         }
-        target["attentionFlags"] = json!(bundle.presentation.attention_flags);
-        return;
     }
     // Fallback for pre-v10 read paths / fixtures: still go through the single builder.
     let presentation = crate::vnext::projection::build_matter_presentation(
@@ -534,6 +635,66 @@ fn attach_presentation(
         },
     );
     target["presentation"] = json!(presentation);
+}
+
+fn apply_presentation_bundle(
+    target: &mut Value,
+    bundle: crate::vnext::projection::MatterPresentationBundle,
+) {
+    target["presentation"] = json!(bundle.presentation);
+    target["workspaceBinding"] = json!(if bundle.is_git_worktree {
+        "git_worktree"
+    } else {
+        "in_place"
+    });
+    target["legacyCompat"] = json!(bundle.legacy_compat);
+    if let Some(ev) = bundle.evidence_facts {
+        target["evidenceFacts"] = json!(ev);
+    }
+    if let Some(wf) = bundle.worktree_facts {
+        target["worktreeFacts"] = json!(wf);
+    }
+    target["attentionFlags"] = json!(bundle.presentation.attention_flags);
+}
+
+fn attach_collaboration_from_batch(
+    entry: &peer_store::matter::MatterListBatchEntry,
+    doc: &Value,
+    target: &mut Value,
+) {
+    if let Some(summary) = doc.get("diffSummary") {
+        target["diffSummary"] = summary.clone();
+    }
+    if entry.latest_event_seq > 0 {
+        target["latestSeq"] = json!(entry.latest_event_seq);
+    } else if let Some(seq) = doc.get("latestSeq") {
+        target["latestSeq"] = seq.clone();
+    }
+    let pointer = |kind: &str| {
+        entry
+            .latest_artifacts
+            .iter()
+            .filter(|row| row.kind == kind)
+            .max_by_key(|row| (row.version, row.created_at.clone()))
+            .map(|row| {
+                json!({
+                    "kind": row.kind,
+                    "runId": row.run_id,
+                    "relativePath": row.relative_path,
+                    "sha256": row.sha256,
+                    "bytes": row.bytes,
+                })
+            })
+    };
+    if let Some(spec) = pointer("spec") {
+        target["specArtifact"] = spec;
+    }
+    if let Some(report) = pointer("report") {
+        target["latestReportArtifact"] = report;
+    }
+    if let Some(diff) = pointer("diff") {
+        target["latestDiffArtifact"] = diff;
+    }
 }
 
 fn attach_collaboration(
@@ -1477,4 +1638,102 @@ fn current_failure_and_worker_identity_are_scoped() {
         run["hostStatus"] = json!(s);
         assert!(current_failure(&doc, &run).is_none());
     }
+}
+
+#[test]
+fn r43_matter_list_65_batched_parity_and_activity_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let ws = "ws-bench-65";
+    let service = MatterService::fixture(home, ws);
+    let mut first_id = String::new();
+    for i in 0..65usize {
+        let brief = Brief {
+            title: format!("Task #{i}"),
+            goal: "Benchmark batched matter listing".to_owned(),
+            constraints: Vec::new(),
+            done_means: DoneMeans::Text("done".to_owned()),
+        };
+        let created = service
+            .create(ws, &format!("op-create-{i}"), Actor::User, brief)
+            .unwrap();
+        let mid = created.receipt["matterId"].as_str().unwrap().to_owned();
+        if i == 0 {
+            first_id = mid;
+        }
+    }
+
+    // Verify batched list matches per-row `row_summary` and measure wall latency.
+    let page = ListPage {
+        limit: Some(100),
+        delivered_limit: Some(100),
+        ..ListPage::default()
+    };
+    let t0 = std::time::Instant::now();
+    let listed = service.list(ws, &page).unwrap();
+    let list_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    let total = listed["needsYou"].as_array().unwrap().len()
+        + listed["active"].as_array().unwrap().len()
+        + listed["delivered"].as_array().unwrap().len()
+        + listed["cancelled"].as_array().unwrap().len();
+    assert_eq!(total, 65);
+    eprintln!("BENCH project_matter_list_65: {list_ms:.2}ms (total={total})");
+
+    // Verify single-row parity between batched list entry and direct `row_summary`.
+    service
+        .read(ws, |read| {
+            let read = read.unwrap();
+            let row = read.get(&first_id).unwrap();
+            let direct = row_summary(home, ws, Some(read), &row).unwrap();
+            let from_list = listed["needsYou"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain(listed["active"].as_array().unwrap().iter())
+                .find(|item| item["matterId"] == first_id)
+                .unwrap();
+            assert_eq!(from_list["matterId"], direct["matterId"]);
+            assert_eq!(from_list["status"], direct["status"]);
+            assert_eq!(from_list["lifecycleState"], direct["lifecycleState"]);
+            assert_eq!(from_list["runCount"], direct["runCount"]);
+            assert_eq!(from_list["latestSeq"], direct["latestSeq"]);
+            assert_eq!(from_list["presentation"], direct["presentation"]);
+            Ok(())
+        })
+        .unwrap();
+
+    // Verify `activity_limit` genuinely caps `project.matter.get` response activities.
+    let db = rusqlite::Connection::open(home.join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    for i in 1..=12u32 {
+        db.execute(
+            "INSERT INTO matter_activities(matter_id,activity_id,seq,kind,actor_kind,body,payload_json,operation_id,created_at)
+             VALUES(?1,?2,?3,'comment','user',?4,'{}',?5,'2026-12-23T00:00:00Z')",
+            rusqlite::params![
+                first_id,
+                format!("act-bench-{i}"),
+                i64::from(i + 10),
+                format!("Step {i}"),
+                format!("op-act-{i}"),
+            ],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "UPDATE matters SET activity_seq=22 WHERE matter_id=?1",
+        [&first_id],
+    )
+    .unwrap();
+    drop(db);
+    let detail = service
+        .get(
+            ws,
+            &first_id,
+            &DetailPage {
+                activity_limit: Some(5),
+                ..DetailPage::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(detail["activities"].as_array().unwrap().len(), 5);
+    assert_eq!(detail["activityPage"]["items"].as_array().unwrap().len(), 5);
 }

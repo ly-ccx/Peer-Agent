@@ -414,24 +414,145 @@ impl BotProfileStore {
     }
 
     pub fn read(&self, workspace_id: &str) -> Option<BotProfile> {
-        self.read_strict(workspace_id).ok().flatten()
+        self.read_strict_cached(workspace_id).ok().flatten()
     }
 
     pub fn read_strict(&self, workspace_id: &str) -> Result<Option<BotProfile>, ProjectError> {
+        Ok(self
+            .read_strict_with_revision(workspace_id)?
+            .map(|(profile, _)| profile))
+    }
+
+    /// Fast cached profile read for roster scans and hot read paths that do not
+    /// need a `SourceRevision` token. On Unix with fine-grained timestamps, a
+    /// single `symlink_metadata` stat validates `(dev, ino, size, mtime_ns, ctime_ns)`
+    /// without re-reading or SHA-256 hashing `profile.json` on every scan. Coarse
+    /// timestamps and non-Unix platforms fall back to `read_strict_with_revision`.
+    pub(crate) fn read_strict_cached(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<BotProfile>, ProjectError> {
+        #[cfg(unix)]
+        {
+            use std::{
+                collections::HashMap,
+                os::unix::fs::MetadataExt,
+                sync::{OnceLock, RwLock},
+            };
+            #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+            struct FineStamp {
+                dev: u64,
+                ino: u64,
+                size: u64,
+                mtime_ns: i64,
+                ctime_ns: i64,
+            }
+            static STAMP_CACHE: OnceLock<RwLock<HashMap<PathBuf, (FineStamp, BotProfile)>>> =
+                OnceLock::new();
+
+            if !is_valid_workspace_id(workspace_id) {
+                return Err(ProjectError::code("INVALID_WORKSPACE"));
+            }
+            let target = self.profile_file(workspace_id);
+            let corrupt = || ProjectError::code("CORRUPT_PROFILE");
+            let meta = match crate::retry_transient_windows_io(|| fs::symlink_metadata(&target)) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(corrupt()),
+            };
+            if !meta.is_file() || meta.len() > MAX_PROFILE_BYTES {
+                return Err(corrupt());
+            }
+            let read_stamp = |meta: &fs::Metadata| -> Option<FineStamp> {
+                if !meta.is_file() || meta.len() > MAX_PROFILE_BYTES {
+                    return None;
+                }
+                let mtime_ns = meta
+                    .mtime()
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(meta.mtime_nsec());
+                let ctime_ns = meta
+                    .ctime()
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(meta.ctime_nsec());
+                if mtime_ns % 1_000_000_000 == 0 && ctime_ns % 1_000_000_000 == 0 {
+                    return None;
+                }
+                Some(FineStamp {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    size: meta.len(),
+                    mtime_ns,
+                    ctime_ns,
+                })
+            };
+            if let Some(stamp) = read_stamp(&meta) {
+                let cache = STAMP_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+                if let Ok(guard) = cache.read()
+                    && let Some((cached_stamp, cached_profile)) = guard.get(&target)
+                    && *cached_stamp == stamp
+                {
+                    return Ok(Some(cached_profile.clone()));
+                }
+                let parsed = self.read_strict(workspace_id)?;
+                if let Some(profile) = &parsed
+                    && let Ok(after_meta) =
+                        crate::retry_transient_windows_io(|| fs::symlink_metadata(&target))
+                    && read_stamp(&after_meta) == Some(stamp)
+                    && let Ok(mut guard) = cache.write()
+                {
+                    if guard.len() > 256 {
+                        guard.clear();
+                    }
+                    guard.insert(target, (stamp, profile.clone()));
+                }
+                return Ok(parsed);
+            }
+        }
+        self.read_strict(workspace_id)
+    }
+
+    /// Reads and validates `profile.json` while capturing its exact `SourceRevision`
+    /// in a single before/after check, reusing a process-local parsed cache keyed
+    /// by `(canonical_path, SourceRevision)` so unchanged roster scans skip I/O
+    /// and double JSON parsing without ever serving stale data.
+    pub fn read_strict_with_revision(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<(BotProfile, peer_store::SourceRevision)>, ProjectError> {
+        use std::{
+            collections::HashMap,
+            sync::{OnceLock, RwLock},
+        };
+        static PROFILE_CACHE: OnceLock<
+            RwLock<HashMap<PathBuf, (peer_store::SourceRevision, BotProfile)>>,
+        > = OnceLock::new();
+        let cache = PROFILE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+
         if !is_valid_workspace_id(workspace_id) {
             return Err(ProjectError::code("INVALID_WORKSPACE"));
         }
         let target = self.profile_file(workspace_id);
         let corrupt = || ProjectError::code("CORRUPT_PROFILE");
-        let meta = match crate::retry_transient_windows_io(|| fs::symlink_metadata(&target)) {
+        let before = match crate::retry_transient_windows_io(|| fs::symlink_metadata(&target)) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(corrupt()),
         };
-        if !meta.is_file() || meta.len() > MAX_PROFILE_BYTES {
+        if !before.is_file() || before.len() > MAX_PROFILE_BYTES {
             return Err(corrupt());
         }
+        let revision = peer_store::SourceRevision::read(&target)?;
+        if let Ok(guard) = cache.read()
+            && let Some((cached_rev, cached_profile)) = guard.get(&target)
+            && *cached_rev == revision
+        {
+            return Ok(Some((cached_profile.clone(), revision)));
+        }
         let raw = crate::retry_transient_windows_io(|| fs::read(&target)).map_err(|_| corrupt())?;
+        if peer_store::SourceRevision::read(&target)? != revision {
+            return Err(peer_store::StoreError::VersionChanged.into());
+        }
         let document: Value = serde_json::from_slice(&raw).map_err(|_| corrupt())?;
         if let Some(value) = document.get("runtimeBinding") {
             let binding: peer_protocol::runtime_harness::RuntimeBinding =
@@ -443,7 +564,13 @@ impl BotProfileStore {
         if parsed.workspace_id != workspace_id || parsed.display_name.is_empty() {
             return Err(corrupt());
         }
-        Ok(Some(parsed))
+        if let Ok(mut guard) = cache.write() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(target, (revision.clone(), parsed.clone()));
+        }
+        Ok(Some((parsed, revision)))
     }
 
     fn occupied_avatars(&self, except_workspace_id: &str) -> HashSet<String> {

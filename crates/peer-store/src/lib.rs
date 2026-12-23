@@ -170,7 +170,9 @@ pub use lock::DirectoryLock;
 #[cfg(unix)]
 pub use lock::pid_is_dead;
 pub use policy::vault_rules;
-pub use policy::{PolicyInitialization, PolicyStore, PolicyUpdateError};
+pub use policy::{
+    PolicyInitialization, PolicyStore, PolicyUpdateError, shrink_policy_reader_memory,
+};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 

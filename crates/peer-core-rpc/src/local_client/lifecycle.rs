@@ -32,7 +32,7 @@ use std::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
-const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(30);
+const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(windows)]
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const STDIO_STDERR_LINE_LIMIT: usize = 8 * 1024;
@@ -814,7 +814,9 @@ fn spawn_daemon_process(
     cmd.args(["core", "--daemon"])
         .env("PEER_AGENT_HOME", &config.data_home)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        // Anonymous pipe for zero-polling daemon ready notification: `peer core --daemon`
+        // flushes one JSON readiness line immediately after publishing core-daemon.json.
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(false);
     for (k, v) in &config.extra_env {
@@ -861,10 +863,14 @@ async fn spawn_daemon_and_wait(
                     timeout: wait,
                 });
             }
-            tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
     let mut child = spawn_daemon_process(binary, config)?;
+    let mut ready_pipe = child.stdout.take().map(|stdout| {
+        let reader = BufReader::new(stdout);
+        (reader, Vec::<u8>::with_capacity(256))
+    });
     let deadline = Instant::now() + config.daemon_ready_timeout;
     let mut child_exited_at: Option<Instant> = None;
 
@@ -875,6 +881,7 @@ async fn spawn_daemon_and_wait(
                 None => true,
             };
             if is_new {
+                drop(ready_pipe);
                 // Reap the spawned child asynchronously once it eventually exits
                 // so detached daemons never leave Unix zombie entries behind.
                 tokio::spawn(async move {
@@ -887,6 +894,8 @@ async fn spawn_daemon_and_wait(
         if child_exited_at.is_none() {
             match child.try_wait() {
                 Ok(Some(_status)) => {
+                    drop(ready_pipe);
+                    ready_pipe = None;
                     check_offline_cutover_preflight(&config.data_home)?;
                     // Re-check descriptor immediately in case another concurrent
                     // client won the lifetime lock and just published readiness.
@@ -924,7 +933,9 @@ async fn spawn_daemon_and_wait(
             });
         }
 
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
+            drop(ready_pipe);
             // Reap if it eventually exits; never leave an unmonitored zombie.
             tokio::spawn(async move {
                 let _ = child.wait().await;
@@ -936,7 +947,23 @@ async fn spawn_daemon_and_wait(
             });
         }
 
-        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+        let remaining = deadline.saturating_duration_since(now);
+        let fallback_wait = remaining.min(DAEMON_POLL_INTERVAL);
+        if let Some((reader, line_buf)) = ready_pipe.as_mut() {
+            let woke = tokio::select! {
+                res = reader.read_until(b'\n', line_buf) => Some(res),
+                _ = tokio::time::sleep(fallback_wait) => None,
+            };
+            if let Some(res) = woke {
+                // Whether we received the readiness line or EOF, close the pipe
+                // immediately so the detached daemon can never block on stdout.
+                let _ = res;
+                drop(ready_pipe);
+                ready_pipe = None;
+            }
+        } else {
+            tokio::time::sleep(fallback_wait).await;
+        }
     }
 }
 
@@ -1309,7 +1336,7 @@ pub(super) async fn connect_or_spawn_daemon(
                             if Instant::now() >= limit {
                                 return Err(err);
                             }
-                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            tokio::time::sleep(Duration::from_millis(10)).await;
                         }
                     }
                     #[cfg(target_os = "macos")]

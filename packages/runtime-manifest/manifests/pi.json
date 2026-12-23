@@ -103,7 +103,7 @@
       "section": "diagnostics",
       "hotReload": true,
       "sensitive": false,
-      "default": 60
+      "default": 5
     }
   ]
 }

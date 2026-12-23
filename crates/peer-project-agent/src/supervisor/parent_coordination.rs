@@ -1233,7 +1233,7 @@ impl SessionSupervisor {
         Ok(())
     }
 
-    pub(crate) fn has_due_coordination_wakes(&self, workspace: &str, now_ms: i64) -> bool {
+    pub fn has_due_coordination_wakes(&self, workspace: &str, now_ms: i64) -> bool {
         self.coordination_wakes(workspace, None, now_ms)
             .is_ok_and(|rows| !rows.is_empty())
     }

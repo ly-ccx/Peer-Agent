@@ -1840,3 +1840,179 @@ async fn silent_same_generation_writer_gets_one_handshake_only() {
             .is_err()
     );
 }
+
+#[test]
+fn r43_p01_native_parsers_negative_guards_and_security_framework_bench() {
+    // 1. Mach-O thin LE64 & Fat header parser (replaces `/usr/bin/lipo -archs`).
+    let mut thin_arm64 = [0u8; 32];
+    thin_arm64[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+    thin_arm64[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+    assert_eq!(
+        p01_bundle::parse_macho_archs_bytes(&thin_arm64).unwrap(),
+        "arm64"
+    );
+    let mut thin_x64 = [0u8; 32];
+    thin_x64[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+    thin_x64[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+    assert_eq!(
+        p01_bundle::parse_macho_archs_bytes(&thin_x64).unwrap(),
+        "x86_64"
+    );
+    let mut fat = [0u8; 48];
+    fat[0..4].copy_from_slice(&0xcafe_babeu32.to_be_bytes());
+    fat[4..8].copy_from_slice(&2u32.to_be_bytes());
+    fat[8..12].copy_from_slice(&0x0100_0007u32.to_be_bytes());
+    fat[28..32].copy_from_slice(&0x0100_000cu32.to_be_bytes());
+    assert_eq!(
+        p01_bundle::parse_macho_archs_bytes(&fat).unwrap(),
+        "x86_64 arm64"
+    );
+    // Reject truncated, bad magic, and Java .class (0xcafebabe with huge nfat).
+    assert!(p01_bundle::parse_macho_archs_bytes(&[0u8; 2]).is_err());
+    assert!(p01_bundle::parse_macho_archs_bytes(&[0x7f, b'E', b'L', b'F', 0, 0, 0, 0]).is_err());
+    let mut java_class = [0u8; 16];
+    java_class[0..4].copy_from_slice(&0xcafe_babeu32.to_be_bytes());
+    java_class[4..8].copy_from_slice(&0x0000_0034u32.to_be_bytes());
+    assert!(p01_bundle::parse_macho_archs_bytes(&java_class).is_err());
+
+    // 2. XML Info.plist parser (replaces `/usr/libexec/PlistBuddy`).
+    let plist_ok = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Nested dict key must NOT shadow top-level CFBundleShortVersionString -->
+  <key>Nested</key>
+  <dict>
+    <key>CFBundleShortVersionString</key>
+    <string>9.9.9-spoof</string>
+  </dict>
+  <key>CFBundleShortVersionString</key>
+  <string>0.2.0-rc.1</string>
+</dict>
+</plist>"#;
+    assert_eq!(
+        p01_bundle::parse_plist_short_version_xml(plist_ok).unwrap(),
+        "0.2.0-rc.1"
+    );
+    assert!(p01_bundle::parse_plist_short_version_xml("<plist><dict></dict></plist>").is_err());
+    assert!(
+        p01_bundle::parse_plist_short_version_xml(
+            "<plist><dict><key>CFBundleShortVersionString</key><string></string></dict></plist>"
+        )
+        .is_err()
+    );
+    assert!(
+        p01_bundle::parse_plist_short_version_xml(
+            "<plist><dict><key>CFBundleShortVersionString</key><string>1.0</string><key>CFBundleShortVersionString</key><string>2.0</string></dict></plist>"
+        )
+        .is_err()
+    );
+    assert!(
+        p01_bundle::parse_plist_short_version_xml(
+            "<plist><dict><key>CFBundleShortVersionString</key><integer>1</integer></dict></plist>"
+        )
+        .is_err()
+    );
+
+    // 3. Group-writable 0775 file & parent directory must fail closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = fs::canonicalize(tmp.path()).unwrap().join("bin");
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("peer-native");
+        fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(p01_bundle::check_regular_executable(&exe).is_err());
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(p01_bundle::check_regular_executable(&exe).is_err());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(p01_bundle::check_regular_executable(&exe).is_ok());
+    }
+
+    // 4. Real macOS Security.framework + libproc checks & latency benchmark against `/bin/sleep`.
+    #[cfg(target_os = "macos")]
+    {
+        let self_path =
+            libproc::libproc::proc_pid::pidpath(std::process::id() as i32).expect("libproc self");
+        assert_eq!(
+            fs::canonicalize(&self_path).unwrap(),
+            fs::canonicalize(std::env::current_exe().unwrap()).unwrap()
+        );
+        // Wrong CDHash against live process must fail closed.
+        assert!(
+            p01_bundle::verify_loaded_process_cdhash(
+                std::process::id(),
+                "0000000000000000000000000000000000000000",
+            )
+            .is_err()
+        );
+
+        let t0 = std::time::Instant::now();
+        let sleep_url = core_foundation::url::CFURL::from_path("/bin/sleep", false).unwrap();
+        let sc = security_framework::os::macos::code_signing::SecStaticCode::from_path(
+            &sleep_url,
+            security_framework::os::macos::code_signing::Flags::NONE,
+        )
+        .unwrap();
+        let apple_req: security_framework::os::macos::code_signing::SecRequirement =
+            "anchor apple".parse().unwrap();
+        sc.check_validity(
+            security_framework::os::macos::code_signing::Flags::STRICT_VALIDATE,
+            &apple_req,
+        )
+        .expect("/bin/sleep must validate as anchor apple");
+        let native_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+
+        // Wrong TeamOU requirement must reject /bin/sleep.
+        let wrong_team_req: security_framework::os::macos::code_signing::SecRequirement = format!(
+            "anchor apple generic and certificate leaf[subject.OU] = \"{DEFAULT_MACOS_TEAM_OU}\""
+        )
+        .parse()
+        .unwrap();
+        assert!(
+            sc.check_validity(
+                security_framework::os::macos::code_signing::Flags::STRICT_VALIDATE,
+                &wrong_team_req,
+            )
+            .is_err()
+        );
+
+        // Compare latency with subprocess `/usr/bin/codesign --verify --strict /bin/sleep`.
+        let t1 = std::time::Instant::now();
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict", "/bin/sleep"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let cli_ms = t1.elapsed().as_secs_f64() * 1_000.0;
+        eprintln!("BENCH p01_verify_sleep: native={native_ms:.2}ms cli={cli_ms:.2}ms");
+
+        // Tampered copy of /bin/sleep must fail closed via Security.framework.
+        // Flip a byte inside the code region (not trailing padding past the signature).
+        let tmp = TempDir::new().unwrap();
+        let tampered = tmp.path().join("sleep-tampered");
+        let mut bytes = fs::read("/bin/sleep").unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        fs::write(&tampered, &bytes).unwrap();
+        let t_url = core_foundation::url::CFURL::from_path(&tampered, false).unwrap();
+        let t_sc = security_framework::os::macos::code_signing::SecStaticCode::from_path(
+            &t_url,
+            security_framework::os::macos::code_signing::Flags::NONE,
+        )
+        .unwrap();
+        assert!(
+            t_sc.check_validity(
+                security_framework::os::macos::code_signing::Flags::STRICT_VALIDATE
+                    | security_framework::os::macos::code_signing::Flags::CHECK_ALL_ARCHITECTURES,
+                &apple_req,
+            )
+            .is_err(),
+            "tampered binary must be rejected"
+        );
+    }
+}

@@ -17,6 +17,23 @@ struct FileStamp {
     wal_mtime_ns: u128,
 }
 
+#[cfg(test)]
+static QUICK_CHECK_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn quick_check_runs() -> u64 {
+    QUICK_CHECK_RUNS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_quick_check_cache_for_test(path: &Path) {
+    if let Some(key) = database_identity(path)
+        && let Ok(mut cache) = quick_check_cache().lock()
+    {
+        cache.remove(&key);
+    }
+}
+
 fn quick_check_cache() -> &'static Mutex<HashMap<(u64, u64), FileStamp>> {
     static CACHE: OnceLock<Mutex<HashMap<(u64, u64), FileStamp>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -27,6 +44,10 @@ fn is_busy_error(err: &rusqlite::Error) -> bool {
         err.sqlite_error_code(),
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
     )
+}
+
+pub(crate) fn main_file_stamp(path: &Path) -> Option<(u64, u128)> {
+    meta_len_mtime(path)
 }
 
 fn meta_len_mtime(path: &Path) -> Option<(u64, u128)> {
@@ -208,6 +229,8 @@ impl SqliteFile {
             })
         });
         if !verified {
+            #[cfg(test)]
+            QUICK_CHECK_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let check: String = c
                 .query_row("PRAGMA quick_check", [], |r| r.get(0))
                 .map_err(|err| {
@@ -237,7 +260,15 @@ impl SqliteFile {
     }
 }
 
-fn database_identity(path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn invalidate_quick_check(path: &Path) {
+    if let Some(key) = database_identity(path)
+        && let Ok(mut cache) = quick_check_cache().lock()
+    {
+        cache.remove(&key);
+    }
+}
+
+pub(crate) fn database_identity(path: &Path) -> Option<(u64, u64)> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() {
         return None;
