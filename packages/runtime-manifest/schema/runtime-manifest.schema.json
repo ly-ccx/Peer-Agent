@@ -531,7 +531,7 @@
                   "const": "number"
                 },
                 "default": {
-                  "const": 60
+                  "const": 5
                 }
               },
               "required": [
