@@ -1029,6 +1029,9 @@ mod mac {
     ) -> Result<(), LocalCoreError> {
         let pid_i32 =
             i32::try_from(pid).map_err(|_| binding_invalid("process pid out of range"))?;
+        // `/usr/bin/codesign -R` uses a leading `=` to denote an explicit requirement;
+        // `SecRequirementCreateWithString` rejects `=` with `errSecCSReqInvalid (-67052)`.
+        let requirement_str = requirement_str.strip_prefix('=').unwrap_or(requirement_str);
         let requirement: SecRequirement = requirement_str
             .parse()
             .map_err(|err| binding_invalid(format!("invalid Security requirement: {err}")))?;
@@ -1266,7 +1269,7 @@ mod mac {
             ));
         }
         let requirement_str = format!(
-            "=anchor apple generic and certificate leaf[subject.OU] = \"{expected_team_ou}\" and identifier \"{expected_identifier}\" and cdhash H\"{cdhash}\""
+            "anchor apple generic and certificate leaf[subject.OU] = \"{expected_team_ou}\" and identifier \"{expected_identifier}\" and cdhash H\"{cdhash}\""
         );
         let requirement: SecRequirement = requirement_str
             .parse()

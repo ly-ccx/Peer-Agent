@@ -1980,6 +1980,13 @@ fn r43_p01_native_parsers_negative_guards_and_security_framework_bench() {
             )
             .is_err()
         );
+        // `codesign -R` leading `=` must NEVER be passed directly to `SecRequirement::parse`.
+        let bad_cli_prefix: Result<security_framework::os::macos::code_signing::SecRequirement, _> =
+            "=anchor apple generic and certificate leaf[subject.OU] = \"82672N97RP\"".parse();
+        assert!(
+            bad_cli_prefix.is_err(),
+            "SecRequirementCreateWithString rejects codesign -R leading '='"
+        );
 
         // Compare latency with subprocess `/usr/bin/codesign --verify --strict /bin/sleep`.
         let t1 = std::time::Instant::now();
