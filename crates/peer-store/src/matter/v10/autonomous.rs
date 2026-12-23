@@ -228,10 +228,10 @@ pub(super) fn query_hidden_internal_input_refs(
 fn breaker_context_md(reason: AutonomousBreakerReason) -> &'static str {
     match reason {
         AutonomousBreakerReason::ConsecutiveNoProgress => {
-            "连续 3 轮后台任务未取得实质进展，宿主已暂停自动派发下一步，请决定是否重置计数并继续。"
+            "连续 3 轮后台任务未取得实质进展，已暂停自动派发下一步，请决定是否重置计数并继续。"
         }
         AutonomousBreakerReason::TotalChainLimit => {
-            "无人工介入下已连续自主推进 6 轮达到上限，宿主已暂停自动派发下一步，请决定是否重置计数并继续。"
+            "无人工介入下已连续自主推进 6 轮达到上限，已暂停自动派发下一步，请决定是否重置计数并继续。"
         }
     }
 }

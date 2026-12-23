@@ -173,6 +173,13 @@ pub use policy::vault_rules;
 pub use policy::{
     PolicyInitialization, PolicyStore, PolicyUpdateError, shrink_policy_reader_memory,
 };
+
+/// Releases idle SQLite page-cache memory for policy readers and any already-open
+/// `matters.sqlite` actor/RO pool (never opens new DB handles).
+pub fn shrink_idle_memory(data_home: &std::path::Path) {
+    shrink_policy_reader_memory();
+    matter::v10::actor::shrink_actor_if_open(data_home);
+}
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 

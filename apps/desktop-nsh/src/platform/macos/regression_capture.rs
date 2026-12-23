@@ -1967,7 +1967,7 @@ fn prepare_r43_work_panel_single_status(s: &mut crate::state::RuntimeSnapshot) {
             }),
             presentation: Some(MatterPresentationV1 {
                 phase: MatterPresentationPhase::Failed,
-                tone: MatterPresentationTone::Danger,
+                tone: MatterPresentationTone::Warn,
                 badge_label: LocalizedText {
                     zh: "执行中断".into(),
                     en: "Interrupted".into(),
@@ -1992,7 +1992,7 @@ fn prepare_r43_work_panel_single_status(s: &mut crate::state::RuntimeSnapshot) {
             }),
             presentation: Some(MatterPresentationV1 {
                 phase: MatterPresentationPhase::Failed,
-                tone: MatterPresentationTone::Danger,
+                tone: MatterPresentationTone::Warn,
                 badge_label: LocalizedText {
                     zh: "执行中断".into(),
                     en: "Interrupted".into(),
@@ -2197,7 +2197,7 @@ fn prepare_r42_needs_you(s: &mut crate::state::RuntimeSnapshot) {
                 "id": "a-71",
                 "kind": "agent_reply",
                 "createdAt": "2026-12-23T12:04:00Z",
-                "content": "任务 #71「排查 #68 查看变更对比无法定位未提交改动」已结算，但已触发「连续 3 轮无实质进展」防空转熔断。本任务原因明细：第 1 轮提交了与上一轮完全相同的报告与证据，未产生新改动；第 2 轮提交了与上一轮完全相同的报告与证据，未产生新改动；第 3 轮提交了与上一轮完全相同的报告与证据，未产生新改动。宿主已暂停自动派发下一步，并在该任务上挂起「需要你拍板」卡片：选择「继续自主推进（清零计数）」或引用本任务回复即可重置该任务计数并恢复推进。"
+                "content": "任务 #71「排查 #68 查看变更对比无法定位未提交改动」已结算，但已触发「连续 3 轮无实质进展」防空转熔断。本任务原因明细：第 1 轮提交了与上一轮完全相同的报告与证据，未产生新改动；第 2 轮提交了与上一轮完全相同的报告与证据，未产生新改动；第 3 轮提交了与上一轮完全相同的报告与证据，未产生新改动。已暂停自动派发下一步，并在该任务上挂起「需要你拍板」卡片：选择「继续自主推进（清零计数）」或引用本任务回复即可重置该任务计数并恢复推进。"
             }
         ]
     }));

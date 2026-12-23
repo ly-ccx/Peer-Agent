@@ -257,6 +257,7 @@ fn sleep_run_loop_idle(app: &NSApplication, duration: Duration) {
 fn run_silent_perf_probe() -> ExitCode {
     use std::io::Write as _;
 
+    let timings = env::var_os("PEER_NSH_START_TIMINGS").is_some();
     let process_start = Instant::now();
     let Some(mtm) = MainThreadMarker::new() else {
         eprintln!("silent perf probe must run on macOS main thread");
@@ -301,6 +302,12 @@ fn run_silent_perf_probe() -> ExitCode {
     );
     glass.addSubview(&view);
     surface.load(platform::App::Rust(ui::root()));
+    if timings {
+        eprintln!(
+            "START_TIMING surface_loaded_ms={:.2}",
+            process_start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
 
     let ready_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < ready_deadline {
@@ -310,6 +317,9 @@ fn run_silent_perf_probe() -> ExitCode {
         wait_run_loop_once(&app, Duration::from_millis(2));
     }
     let core_ready_ms = process_start.elapsed().as_secs_f64() * 1000.0;
+    if timings {
+        eprintln!("START_TIMING core_ready_ms={core_ready_ms:.2}");
+    }
 
     // Wait until the UI thread has actually published a `ready == true` frame
     // through `RuntimeFields::publish` AND completed at least one coalesced
@@ -327,6 +337,11 @@ fn run_silent_perf_probe() -> ExitCode {
     view.layoutSubtreeIfNeeded();
     view.displayIfNeeded();
     let first_frame_ms = process_start.elapsed().as_secs_f64() * 1000.0;
+    if timings {
+        eprintln!(
+            "START_TIMING first_publish_ms={first_publish_ms:.2} first_frame_ms={first_frame_ms:.2}"
+        );
+    }
     if env::var_os("PEER_NSH_BENCH_STATS").is_some() {
         eprintln!(
             "PEER_NSH_BENCH_STATS first_publish_ms={first_publish_ms:.2} first_frame_ms={first_frame_ms:.2} remount_count={} decision_rpc_hops={}",

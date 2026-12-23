@@ -149,56 +149,97 @@ impl MatterStore {
         scope: &str,
         apply: impl FnOnce(&MatterWrite<'_>) -> std::result::Result<T, X>,
     ) -> std::result::Result<T, X> {
+        let home = self.home()?;
         let bot = self.bot(scope)?;
-        let mut k = self.kernel()?;
-        let lease = crate::HostLeaseStore::new(self.home()?)
+        let lease = crate::HostLeaseStore::new(home)
             .inspect(scope)
             .map_err(|_| E::Unavailable)?
             .filter(|l| l.pid == std::process::id())
             .ok_or(E::Unavailable)?;
-        let state = k
-            .workspace_writer_state(scope)
-            .map_err(local)?
-            .ok_or(E::Unavailable)?;
-        let f = Fence {
-            workspace: scope,
-            owner: &lease.host_id,
-            generation: state.generation,
-            now: chrono::Utc::now().timestamp_millis(),
-        };
-        k.admit(bot.as_deref())?;
-        let tx =
-            k.db.transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(E::from)?;
-        erasure::check_pending(&tx)?;
-        f.check(&tx).map_err(local)?;
-        let started = std::time::Instant::now();
-        let before = tx.total_changes();
-        let result = apply(&MatterWrite {
-            fence: Some(f),
-            read: MatterRead {
-                scope,
-                version: 10,
-                db: &tx,
+        let _guard = cutover::writer_guard(self.path.parent().ok_or(E::Invalid)?).map_err(local)?;
+        let actor = super::actor::actor_for(home).map_err(|err| match err.kind {
+            super::actor::ActorErrorKind::Schema(found) => E::Schema {
+                found,
+                supported: 10,
             },
-            hook: self.hook,
+            super::actor::ActorErrorKind::Busy | super::actor::ActorErrorKind::Locked => E::Busy,
+            _ => E::Unavailable,
         })?;
-        if tx.total_changes() != before {
-            Fence {
+        let started = std::time::Instant::now();
+        let mut outcome: Option<std::result::Result<T, X>> = None;
+        let actor_res = actor.with_writer(bot.as_deref(), |conn| {
+            let state: Option<i64> = conn
+                .prepare_cached("SELECT generation FROM workspace_writer WHERE workspace_id=?1")
+                .map_err(super::actor::ActorError::from_sql)?
+                .query_row([scope], |r| r.get(0))
+                .optional()
+                .map_err(super::actor::ActorError::from_sql)?;
+            let Some(generation) = state else {
+                outcome = Some(Err(E::Unavailable.into()));
+                return Ok(((), false));
+            };
+            let f = Fence {
+                workspace: scope,
+                owner: &lease.host_id,
+                generation,
                 now: chrono::Utc::now().timestamp_millis(),
-                ..f
+            };
+            let res: std::result::Result<(T, bool), X> = (|| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(E::from)?;
+                erasure::check_pending(&tx)?;
+                f.check(&tx).map_err(local)?;
+                let before = tx.total_changes();
+                let result = apply(&MatterWrite {
+                    fence: Some(f),
+                    read: MatterRead {
+                        scope,
+                        version: 10,
+                        db: &tx,
+                    },
+                    hook: self.hook,
+                })?;
+                let changed = tx.total_changes() != before;
+                if changed {
+                    Fence {
+                        now: chrono::Utc::now().timestamp_millis(),
+                        ..f
+                    }
+                    .advance(&tx)
+                    .map_err(local)?;
+                }
+                tx.commit().map_err(E::from)?;
+                if changed {
+                    crate::matter::observe_write(conn, &self.path, started.elapsed());
+                }
+                Ok((result, changed))
+            })();
+            match res {
+                Ok((val, changed)) => {
+                    outcome = Some(Ok(val));
+                    Ok(((), changed))
+                }
+                Err(err) => {
+                    outcome = Some(Err(err));
+                    Ok(((), false))
+                }
             }
-            .advance(&tx)
-            .map_err(local)?;
+        });
+        if let Err(err) = actor_res {
+            return Err(match err.kind {
+                super::actor::ActorErrorKind::Schema(found) => E::Schema {
+                    found,
+                    supported: 10,
+                },
+                super::actor::ActorErrorKind::Busy | super::actor::ActorErrorKind::Locked => {
+                    E::Busy
+                }
+                _ => E::Unavailable,
+            }
+            .into());
         }
-        tx.commit().map_err(E::from)?;
-        if let Ok(home) = self.home()
-            && let Ok(actor) = super::actor::actor_for(home)
-        {
-            let _ = actor.refresh_snapshot();
-        }
-        crate::matter::observe_write(&k.db, &self.path, started.elapsed());
-        Ok(result)
+        outcome.ok_or(E::Unavailable)?
     }
     pub(in crate::matter) fn read_ro_pool<T, X: From<E>>(
         &self,

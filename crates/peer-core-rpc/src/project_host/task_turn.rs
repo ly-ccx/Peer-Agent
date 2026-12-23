@@ -873,7 +873,7 @@ fn build_breaker_summary(
         format!("客观证据提示：{}。", caveats.join("；"))
     };
     format!(
-        "任务 #{number}「{title}」已结算，但{reason_text}。{detail_line}{caveat_line}宿主已暂停自动派发下一步，并在该任务上挂起「需要你拍板」卡片：选择「继续自主推进（清零计数）」或引用本任务回复即可重置该任务计数并恢复推进。"
+        "任务 #{number}「{title}」已结算，但{reason_text}。{detail_line}{caveat_line}已暂停自动派发下一步，并在该任务上挂起「需要你拍板」卡片：选择「继续自主推进（清零计数）」或引用本任务回复即可重置该任务计数并恢复推进。"
     )
 }
 

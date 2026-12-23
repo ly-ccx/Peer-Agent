@@ -831,11 +831,42 @@ fn spawn_daemon_process(
     })
 }
 
+async fn reap_spawned_daemon(
+    mut child: tokio::process::Child,
+    data_home: &Path,
+    descriptor: Option<&DaemonDescriptor>,
+) {
+    let child_pid = child.id();
+    let _ = child.start_kill();
+    match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(_) => {}
+        Err(_) => {
+            // Reap asynchronously so a slow-to-exit killed process never leaks a zombie.
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+    }
+    if let Some(desc) = descriptor
+        && child_pid.is_some_and(|pid| pid == desc.pid)
+    {
+        cleanup_stale_descriptor(data_home, desc);
+    }
+}
+
+fn detach_spawned_daemon(mut child: tokio::process::Child) {
+    // Reap the spawned child asynchronously once it eventually exits
+    // so detached daemons never leave Unix zombie entries behind.
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+}
+
 async fn spawn_daemon_and_wait(
     binary: &Path,
     config: &LocalCoreClientConfig,
     previous_descriptor: Option<&DaemonDescriptor>,
-) -> Result<DaemonDescriptor, LocalCoreError> {
+) -> Result<(DaemonDescriptor, Option<tokio::process::Child>), LocalCoreError> {
     fs::create_dir_all(&config.data_home).map_err(|err| LocalCoreError::Io {
         message: format!(
             "failed to create data_home {}: {err}",
@@ -852,7 +883,7 @@ async fn spawn_daemon_and_wait(
                 && (previous_descriptor.is_none_or(|prev| !same_daemon(Some(&candidate), prev))
                     || Instant::now() >= until)
             {
-                return Ok(candidate);
+                return Ok((candidate, None));
             }
             if !is_daemon_lock_held(&config.data_home) {
                 break;
@@ -867,6 +898,7 @@ async fn spawn_daemon_and_wait(
         }
     }
     let mut child = spawn_daemon_process(binary, config)?;
+    let child_pid = child.id();
     let mut ready_pipe = child.stdout.take().map(|stdout| {
         let reader = BufReader::new(stdout);
         (reader, Vec::<u8>::with_capacity(256))
@@ -882,12 +914,13 @@ async fn spawn_daemon_and_wait(
             };
             if is_new {
                 drop(ready_pipe);
-                // Reap the spawned child asynchronously once it eventually exits
-                // so detached daemons never leave Unix zombie entries behind.
-                tokio::spawn(async move {
-                    let _ = child.wait().await;
-                });
-                return Ok(candidate);
+                if child_pid.is_some_and(|pid| pid == candidate.pid) {
+                    // Transfer ownership of the spawned child so the caller kills and
+                    // reaps it if post-spawn verification or handshake fails.
+                    return Ok((candidate, Some(child)));
+                }
+                detach_spawned_daemon(child);
+                return Ok((candidate, None));
             }
         }
 
@@ -905,7 +938,7 @@ async fn spawn_daemon_and_wait(
                             None => true,
                         };
                         if is_new {
-                            return Ok(candidate);
+                            return Ok((candidate, None));
                         }
                     }
                     if !is_daemon_lock_held(&config.data_home) {
@@ -915,6 +948,7 @@ async fn spawn_daemon_and_wait(
                 }
                 Ok(None) => {}
                 Err(err) => {
+                    reap_spawned_daemon(child, &config.data_home, None).await;
                     return Err(LocalCoreError::SpawnFailed {
                         message: format!("failed checking spawned daemon status: {err}"),
                     });
@@ -936,10 +970,11 @@ async fn spawn_daemon_and_wait(
         let now = Instant::now();
         if now >= deadline {
             drop(ready_pipe);
-            // Reap if it eventually exits; never leave an unmonitored zombie.
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-            });
+            let current_desc = read_daemon_descriptor(&config.data_home).ok().flatten();
+            let same_as_child = current_desc
+                .as_ref()
+                .filter(|d| child_pid.is_some_and(|pid| pid == d.pid));
+            reap_spawned_daemon(child, &config.data_home, same_as_child).await;
             check_offline_cutover_preflight(&config.data_home)?;
             return Err(LocalCoreError::Timeout {
                 method: "daemon.ready".to_owned(),
@@ -971,8 +1006,11 @@ async fn verify_loaded(pid: u32, hash: &str) -> Result<(), LocalCoreError> {
     let expected = hash.to_owned();
     crate::verification::bounded(move || verify_loaded_process_cdhash(pid, &expected))
         .await
-        .map_err(|_| LocalCoreError::BundleBindingInvalid {
-            message: "Process verification did not complete".into(),
+        .map_err(|_| {
+            super::p01_bundle::log_binding_invalid("Process verification did not complete");
+            LocalCoreError::BundleBindingInvalid {
+                message: "Process verification did not complete".into(),
+            }
         })?
 }
 async fn verify_bundle_handshake(
@@ -981,17 +1019,17 @@ async fn verify_bundle_handshake(
     init: &InitializeResult,
 ) -> Result<(), LocalCoreError> {
     if init.pid != descriptor.pid {
-        return Err(LocalCoreError::BundleBindingInvalid {
-            message: format!(
-                "daemon handshake PID {} does not match descriptor PID {}",
-                init.pid, descriptor.pid
-            ),
-        });
+        let message = format!(
+            "daemon handshake PID {} does not match descriptor PID {}",
+            init.pid, descriptor.pid
+        );
+        super::p01_bundle::log_binding_invalid(&message);
+        return Err(LocalCoreError::BundleBindingInvalid { message });
     }
     if init.bound_cdhash.as_deref() != Some(bundle.native_cdhash.as_str()) {
-        return Err(LocalCoreError::BundleBindingInvalid {
-            message: "daemon did not echo verified boundCdhash matching P01 bundle".to_owned(),
-        });
+        let message = "daemon did not echo verified boundCdhash matching P01 bundle".to_owned();
+        super::p01_bundle::log_binding_invalid(&message);
+        return Err(LocalCoreError::BundleBindingInvalid { message });
     }
     verify_loaded(descriptor.pid, &bundle.native_cdhash).await?;
     Ok(())
@@ -1087,7 +1125,10 @@ async fn signed_same_version_handoff() {
     let binary = PathBuf::from(std::env::var_os("PEER_TEST_SIGNED_CORE").unwrap());
     let mut config = LocalCoreClientConfig::new(home.path());
     config.expected_version = Some(env!("CARGO_PKG_VERSION").into());
-    let d = spawn_daemon_and_wait(&binary, &config, None).await.unwrap();
+    let (d, spawned) = spawn_daemon_and_wait(&binary, &config, None).await.unwrap();
+    if let Some(child) = spawned {
+        detach_spawned_daemon(child);
+    }
     let bundle = BundleIdentity {
         native_cdhash: "a".repeat(40),
         resources: home.path().into(),
@@ -1125,19 +1166,37 @@ async fn connect_and_validate_descriptor(
     bundle: Option<&BundleIdentity>,
     allow_retire: bool,
 ) -> Result<Option<EstablishedTransport>, LocalCoreError> {
+    let timing = std::env::var_os("PEER_NSH_START_TIMINGS").is_some();
     if let Some(bundle_id) = bundle {
         #[cfg(unix)]
         {
-            if !unix_handoff::owns_unix_endpoint(descriptor).await {
-                return Err(LocalCoreError::BundleBindingInvalid {
-                    message: format!(
-                        "daemon PID {} does not own endpoint {}",
-                        descriptor.pid, descriptor.endpoint
-                    ),
-                });
+            let t = Instant::now();
+            let owned = unix_handoff::owns_unix_endpoint(descriptor).await;
+            if timing {
+                eprintln!(
+                    "START_TIMING owns_unix_endpoint_ms={:.2} ok={owned}",
+                    t.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            if !owned {
+                let message = format!(
+                    "daemon PID {} does not own endpoint {}",
+                    descriptor.pid, descriptor.endpoint
+                );
+                super::p01_bundle::log_binding_invalid(&message);
+                return Err(LocalCoreError::BundleBindingInvalid { message });
             }
         }
-        if let Err(mismatch) = verify_loaded(descriptor.pid, &bundle_id.native_cdhash).await {
+        let t_pre = Instant::now();
+        let pre_res = verify_loaded(descriptor.pid, &bundle_id.native_cdhash).await;
+        if timing {
+            eprintln!(
+                "START_TIMING verify_loaded_pre_ms={:.2} ok={}",
+                t_pre.elapsed().as_secs_f64() * 1000.0,
+                pre_res.is_ok()
+            );
+        }
+        if let Err(mismatch) = pre_res {
             #[cfg(target_os = "macos")]
             if allow_retire
                 && config.allow_version_handoff
@@ -1152,6 +1211,7 @@ async fn connect_and_validate_descriptor(
         }
         #[cfg(target_os = "macos")]
         if config.expected_version.as_deref() == Some(descriptor.server_version.as_str()) {
+            let t_oc = Instant::now();
             let (pid, b, team, version) = (
                 descriptor.pid,
                 bundle_id.clone(),
@@ -1166,6 +1226,12 @@ async fn connect_and_validate_descriptor(
                 method: "bundle".into(),
                 timeout: Duration::from_secs(6),
             })??;
+            if timing {
+                eprintln!(
+                    "START_TIMING other_copy_ms={:.2} copy={copy}",
+                    t_oc.elapsed().as_secs_f64() * 1000.0
+                );
+            }
             if copy {
                 if !allow_retire
                     || !config.allow_version_handoff
@@ -1202,6 +1268,7 @@ async fn connect_and_validate_descriptor(
     )
     .await?;
 
+    let t_hs = Instant::now();
     let handshake = handshake_initialize(
         read_half,
         writer_handle,
@@ -1211,9 +1278,22 @@ async fn connect_and_validate_descriptor(
         config.daemon_ready_timeout.min(config.request_timeout),
     )
     .await?;
+    if timing {
+        eprintln!(
+            "START_TIMING handshake_ms={:.2}",
+            t_hs.elapsed().as_secs_f64() * 1000.0
+        );
+    }
 
     if let Some(bundle_id) = bundle {
+        let t_post = Instant::now();
         verify_bundle_handshake(bundle_id, descriptor, &handshake.initialize_result).await?;
+        if timing {
+            eprintln!(
+                "START_TIMING verify_loaded_post_ms={:.2}",
+                t_post.elapsed().as_secs_f64() * 1000.0
+            );
+        }
     }
 
     let actual_version = handshake.initialize_result.server.version.clone();
@@ -1273,17 +1353,32 @@ pub(super) async fn connect_or_spawn_daemon(
 ) -> Result<EstablishedTransport, LocalCoreError> {
     check_offline_cutover_preflight(&config.data_home)?;
 
+    let timing = std::env::var_os("PEER_NSH_START_TIMINGS").is_some();
     enter(StartPhase::Discovery);
     #[cfg(target_os = "macos")]
     let existing_descriptor = if bundle.is_some() {
+        let t_disc = Instant::now();
         let home = config.data_home.clone();
-        let denied = || LocalCoreError::BundleBindingInvalid {
-            message: "Daemon identity unavailable".into(),
-        };
-        tokio::task::spawn_blocking(move || crate::daemon::discover_signed(&home))
+        let res = tokio::task::spawn_blocking(move || crate::daemon::discover_signed(&home))
             .await
-            .map_err(|_| denied())?
-            .map_err(|_| denied())?
+            .map_err(|err| {
+                let message = format!("Daemon identity task failed: {err}");
+                super::p01_bundle::log_binding_invalid(&message);
+                LocalCoreError::BundleBindingInvalid { message }
+            })?
+            .map_err(|err| {
+                let message = format!("Daemon identity unavailable: {err}");
+                super::p01_bundle::log_binding_invalid(&message);
+                LocalCoreError::BundleBindingInvalid { message }
+            })?;
+        if timing {
+            eprintln!(
+                "START_TIMING discover_signed_ms={:.2} found={}",
+                t_disc.elapsed().as_secs_f64() * 1000.0,
+                res.is_some()
+            );
+        }
+        res
     } else {
         read_daemon_descriptor(&config.data_home).ok().flatten()
     };
@@ -1379,23 +1474,41 @@ pub(super) async fn connect_or_spawn_daemon(
         if attempt > 0 && is_daemon_lock_held(&config.data_home) {
             break;
         }
-        let descriptor = match spawn_daemon_and_wait(&binary, config, existing_descriptor.as_ref())
-            .await
-        {
-            Ok(desc) => desc,
-            Err(err @ LocalCoreError::Timeout { .. }) if is_daemon_lock_held(&config.data_home) => {
-                return Err(err);
-            }
-            Err(err @ LocalCoreError::OfflineCutoverRequired { .. }) => return Err(err),
-            Err(err) => {
-                last_err = Some(err);
-                continue;
-            }
-        };
+        let t_spawn = Instant::now();
+        let (descriptor, spawned_child) =
+            match spawn_daemon_and_wait(&binary, config, existing_descriptor.as_ref()).await {
+                Ok(pair) => pair,
+                Err(err @ LocalCoreError::Timeout { .. })
+                    if is_daemon_lock_held(&config.data_home) =>
+                {
+                    return Err(err);
+                }
+                Err(err @ LocalCoreError::OfflineCutoverRequired { .. }) => return Err(err),
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+        if timing {
+            eprintln!(
+                "START_TIMING spawn_daemon_ms={:.2} pid={} owned_child={}",
+                t_spawn.elapsed().as_secs_f64() * 1000.0,
+                descriptor.pid,
+                spawned_child.is_some()
+            );
+        }
 
         match connect_and_validate_descriptor(&descriptor, config, bundle, false).await {
-            Ok(Some(established)) => return Ok(established),
+            Ok(Some(established)) => {
+                if let Some(child) = spawned_child {
+                    detach_spawned_daemon(child);
+                }
+                return Ok(established);
+            }
             Ok(None) => {
+                if let Some(child) = spawned_child {
+                    reap_spawned_daemon(child, &config.data_home, Some(&descriptor)).await;
+                }
                 last_err = Some(LocalCoreError::DaemonHandoffFailed {
                     message: "newly spawned daemon did not satisfy initialization checks"
                         .to_owned(),
@@ -1404,8 +1517,16 @@ pub(super) async fn connect_or_spawn_daemon(
             Err(err @ LocalCoreError::OfflineCutoverRequired { .. })
             | Err(err @ LocalCoreError::BundleBindingInvalid { .. })
             | Err(err @ LocalCoreError::VersionMismatch { .. })
-            | Err(err @ LocalCoreError::MemoryWriterFloorUnsupported { .. }) => return Err(err),
+            | Err(err @ LocalCoreError::MemoryWriterFloorUnsupported { .. }) => {
+                if let Some(child) = spawned_child {
+                    reap_spawned_daemon(child, &config.data_home, Some(&descriptor)).await;
+                }
+                return Err(err);
+            }
             Err(err) => {
+                if let Some(child) = spawned_child {
+                    reap_spawned_daemon(child, &config.data_home, Some(&descriptor)).await;
+                }
                 last_err = Some(err);
             }
         }
@@ -1727,18 +1848,42 @@ pub(crate) mod unix_handoff {
         #[cfg(not(target_os = "linux"))]
         {
             let pid_str = pid.to_string();
-            let Ok(output) = Command::new("/usr/sbin/lsof")
+            let mut child = match Command::new("/usr/sbin/lsof")
                 .args(["-nP", "-a", "-p", &pid_str, "-U", "-Fn"])
-                .output()
-            else {
-                return false;
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(_) => return false,
             };
-            if !output.status.success() {
+            let start = Instant::now();
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if start.elapsed() < Duration::from_secs(3) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return false;
+                    }
+                }
+            };
+            if !status.success() {
+                return false;
+            }
+            let mut buf = Vec::new();
+            if let Some(stdout) = child.stdout.take()
+                && stdout.take(1_048_576).read_to_end(&mut buf).is_err()
+            {
                 return false;
             }
             let target = format!("n{endpoint}");
             let target_typed = format!("{target} type=");
-            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stdout = String::from_utf8_lossy(&buf);
             stdout
                 .lines()
                 .any(|line| line == target || line.starts_with(&target_typed))

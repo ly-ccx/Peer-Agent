@@ -333,6 +333,9 @@ fn matter_row(
         on_open_matter(matter_id.clone());
     })
     .build()
+    .w_full()
+    .min_w_0()
+    .overflow_hidden()
     .px(px(8.0))
     .py(px(8.0))
     .flex_row()
@@ -343,10 +346,13 @@ fn matter_row(
         view()
             .flex_1()
             .min_w_0()
+            .overflow_hidden()
             .flex_col()
             .gap(px(3.0))
             .child(
                 text(title)
+                    .w_full()
+                    .min_w_0()
                     .text_size(px(FONT_SIZE_META))
                     .font_weight(FontWeight::MEDIUM)
                     .truncate()
@@ -354,10 +360,12 @@ fn matter_row(
             )
             .child(
                 view()
+                    .w_full()
                     .flex_row()
                     .items_center()
                     .gap(px(5.0))
                     .min_w_0()
+                    .overflow_hidden()
                     .child(status_dot(tone, 6.0, None, p))
                     .when(!badge_text.is_empty(), |v| {
                         v.child(
@@ -367,6 +375,8 @@ fn matter_row(
                                 }
                                 _ => badge_text,
                             })
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(FONT_SIZE_MICRO))
                             .truncate()
                             .text_color(p.graphite_soft),
@@ -423,12 +433,18 @@ fn workbench_section(
         .justify_between()
         .child(
             view()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
                 .gap(px(9.0))
                 .child(leading)
                 .child(
                     text(label_str)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(FONT_SIZE_META))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.graphite_base),

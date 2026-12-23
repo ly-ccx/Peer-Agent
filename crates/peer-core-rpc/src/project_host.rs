@@ -1176,7 +1176,7 @@ impl ProjectHostRuntime {
                             rt_hb.heartbeat_pass(&mut heartbeat).await;
                             if tick_count.is_multiple_of(MAINTENANCE_TICKS) {
                                 rt_hb.run_maintenance_pass(&cancel_hb, &now_iso(), heartbeat.as_mut());
-                                peer_store::shrink_policy_reader_memory();
+                                peer_store::shrink_idle_memory(&rt_hb.data_home);
                                 tokio::task::spawn_local(async {
                                     let _ = peer_runtime::harness::RuntimePool::global()
                                         .check_idle_memory_pressure()

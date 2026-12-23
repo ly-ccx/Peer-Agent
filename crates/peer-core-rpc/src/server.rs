@@ -1095,6 +1095,21 @@ impl CoreEngine {
         if engine.daemon_meta.is_some() {
             engine.project_host.install_group_listener();
             engine.recovery.begin(&engine);
+            let shrink_home = engine.config.data_home.clone();
+            let shrink_cancel = engine.shutdown.clone();
+            let _ = engine.local_tx.send(Box::new(move || {
+                tokio::task::spawn_local(async move {
+                    tokio::select! {
+                        biased;
+                        _ = shrink_cancel.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    }
+                    let _ = tokio::task::spawn_blocking(move || {
+                        peer_store::shrink_idle_memory(&shrink_home);
+                    })
+                    .await;
+                });
+            }));
         }
         Ok(engine)
     }

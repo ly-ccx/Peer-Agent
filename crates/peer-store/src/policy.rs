@@ -786,7 +786,7 @@ mod r43_tests {
         crate::sqlite_file::clear_quick_check_cache_for_test(&legacy_db);
         let initial = store.read_existing(ws).unwrap();
         assert_eq!(initial.access_level, LocalAccessLevel::AskBeforeLocal);
-        let qc_before = crate::sqlite_file::quick_check_runs();
+        let qc_before = crate::sqlite_file::quick_check_runs_for(&legacy_db);
 
         let home_writer = home.to_owned();
         let ws_writer = ws.to_owned();
@@ -816,7 +816,7 @@ mod r43_tests {
             assert_eq!(got.revision, 1);
         }
         writer.join().unwrap();
-        let qc_after = crate::sqlite_file::quick_check_runs();
+        let qc_after = crate::sqlite_file::quick_check_runs_for(&legacy_db);
         assert_eq!(
             qc_after - qc_before,
             0,

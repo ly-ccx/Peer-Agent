@@ -4,7 +4,7 @@ use std::time::Duration;
 pub(crate) async fn bounded<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ()> {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     tokio::time::timeout(Duration::from_secs(6), async {
         let permit = SLOTS.acquire().await.map_err(|_| ())?;
         tokio::task::spawn_blocking(move || {

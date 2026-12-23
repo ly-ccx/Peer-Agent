@@ -15,8 +15,12 @@ use std::{
 };
 
 fn usage(domain: &str) -> String {
-    let mut lines = String::new();
+    let mut lines = String::from("Usage:\n");
+    let mut seen_subcommands = std::collections::BTreeSet::new();
     for d in CONTROL.iter().filter(|d| d.path[0] == domain) {
+        if d.path.len() >= 2 {
+            seen_subcommands.insert(d.path[1].to_owned());
+        }
         let mut args = d
             .positionals
             .iter()
@@ -37,7 +41,18 @@ fn usage(domain: &str) -> String {
         lines += &format!("  peer {} {}\n", d.path.join(" "), args.join(" "));
     }
     if domain == "matter" {
-        lines.push_str(crate::bots::matter::USAGE);
+        for raw in crate::bots::matter::USAGE.lines() {
+            let trimmed = raw.strip_prefix("Usage: ").unwrap_or(raw).trim_start();
+            if let Some(rest) = trimmed.strip_prefix("peer matter ") {
+                let sub = rest.split_whitespace().next().unwrap_or("");
+                if seen_subcommands.contains(sub) {
+                    continue;
+                }
+                lines += &format!("  peer matter {rest}\n");
+            } else if !trimmed.is_empty() {
+                lines += &format!("{trimmed}\n");
+            }
+        }
     }
     lines
 }
@@ -254,3 +269,36 @@ async fn execute(
     Ok(data)
 }
 const GROUPS: [&str; 4] = ["needsYou", "active", "delivered", "cancelled"];
+
+#[cfg(test)]
+mod usage_tests {
+    use super::usage;
+
+    #[test]
+    fn matter_usage_prints_single_header_without_duplicates() {
+        let out = usage("matter");
+        assert_eq!(
+            out.matches("Usage:").count(),
+            1,
+            "expected single Usage: header, got:\n{out}"
+        );
+        for sub in [
+            "list", "show", "comment", "send", "answer", "open", "report", "diff", "events",
+        ] {
+            assert!(
+                out.contains(&format!("peer matter {sub} ")),
+                "missing subcommand `{sub}` in:\n{out}"
+            );
+        }
+        assert_eq!(
+            out.matches("  peer matter list ").count(),
+            1,
+            "duplicate list entry in:\n{out}"
+        );
+        assert_eq!(
+            out.matches("  peer matter show ").count(),
+            1,
+            "duplicate show entry in:\n{out}"
+        );
+    }
+}

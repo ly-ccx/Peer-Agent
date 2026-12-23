@@ -18,11 +18,21 @@ struct FileStamp {
 }
 
 #[cfg(test)]
-static QUICK_CHECK_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn quick_check_counts() -> &'static Mutex<HashMap<(u64, u64), u64>> {
+    static COUNTS: OnceLock<Mutex<HashMap<(u64, u64), u64>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[cfg(test)]
-pub(crate) fn quick_check_runs() -> u64 {
-    QUICK_CHECK_RUNS.load(std::sync::atomic::Ordering::SeqCst)
+pub(crate) fn quick_check_runs_for(path: &Path) -> u64 {
+    let Some(key) = database_identity(path) else {
+        return 0;
+    };
+    quick_check_counts()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).copied())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -230,7 +240,9 @@ impl SqliteFile {
         });
         if !verified {
             #[cfg(test)]
-            QUICK_CHECK_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut map) = quick_check_counts().lock() {
+                *map.entry(key).or_insert(0) += 1;
+            }
             let check: String = c
                 .query_row("PRAGMA quick_check", [], |r| r.get(0))
                 .map_err(|err| {

@@ -794,7 +794,16 @@ impl MatterProjectionItem {
                 MatterPresentationPhase::NeedsUser | MatterPresentationPhase::EffectUnknown => {
                     StatusTone::Warning
                 }
-                MatterPresentationPhase::Failed => StatusTone::Error,
+                MatterPresentationPhase::Failed => {
+                    if p.tone == MatterPresentationTone::Warn
+                        || (p.tone == MatterPresentationTone::Neutral
+                            && p.badge_label.zh == "执行中断")
+                    {
+                        StatusTone::Warning
+                    } else {
+                        StatusTone::Error
+                    }
+                }
                 MatterPresentationPhase::Queued | MatterPresentationPhase::Cancelled => {
                     StatusTone::Idle
                 }
@@ -906,4 +915,54 @@ pub struct BootstrapSnapshot {
     pub groups: Vec<GroupChatView>,
     pub global_preferences: GlobalBotPreferences,
     pub workspaces: Vec<WorkspaceSummary>,
+}
+
+#[cfg(test)]
+mod tone_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_uses_warning_dot_while_failed_stays_error() {
+        let interrupted = MatterProjectionItem {
+            presentation: Some(MatterPresentationV1 {
+                phase: MatterPresentationPhase::Failed,
+                tone: MatterPresentationTone::Warn,
+                badge_label: LocalizedText {
+                    zh: "执行中断".into(),
+                    en: "Interrupted".into(),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(interrupted.tone(), StatusTone::Warning);
+
+        let legacy_interrupted = MatterProjectionItem {
+            presentation: Some(MatterPresentationV1 {
+                phase: MatterPresentationPhase::Failed,
+                tone: MatterPresentationTone::Neutral,
+                badge_label: LocalizedText {
+                    zh: "执行中断".into(),
+                    en: "Interrupted".into(),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(legacy_interrupted.tone(), StatusTone::Warning);
+
+        let failed = MatterProjectionItem {
+            presentation: Some(MatterPresentationV1 {
+                phase: MatterPresentationPhase::Failed,
+                tone: MatterPresentationTone::Danger,
+                badge_label: LocalizedText {
+                    zh: "执行失败".into(),
+                    en: "Failed".into(),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(failed.tone(), StatusTone::Error);
+    }
 }

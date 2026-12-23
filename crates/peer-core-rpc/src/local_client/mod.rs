@@ -1220,8 +1220,11 @@ async fn resolve_bundle_async(
     let config = config.clone();
     crate::verification::bounded(move || resolve_effective_bundle_record(&config))
         .await
-        .map_err(|_| LocalCoreError::BundleBindingInvalid {
-            message: "Bundle verification timed out or failed".into(),
+        .map_err(|_| {
+            p01_bundle::log_binding_invalid("Bundle verification timed out or failed");
+            LocalCoreError::BundleBindingInvalid {
+                message: "Bundle verification timed out or failed".into(),
+            }
         })?
 }
 fn resolve_effective_bundle_record(

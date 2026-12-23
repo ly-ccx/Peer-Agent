@@ -5368,7 +5368,7 @@ fn autonomous_chain_dual_breaker_thresholds_and_owner_watermark_resets() -> Resu
     );
     assert_eq!(
         stored_context,
-        "连续 3 轮后台任务未取得实质进展，宿主已暂停自动派发下一步，请决定是否重置计数并继续。"
+        "连续 3 轮后台任务未取得实质进展，已暂停自动派发下一步，请决定是否重置计数并继续。"
     );
     assert_eq!(card_context, stored_context);
     assert_ne!(stored_context, "autonomous_chain_limit");

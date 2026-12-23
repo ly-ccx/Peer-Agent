@@ -159,6 +159,24 @@ fn row_key(s: &QuietStepItem, index: usize) -> String {
         s.id.clone()
     }
 }
+fn verb_label(v: &str, zh: bool) -> String {
+    match (v, zh) {
+        ("think", true) => "思考".into(),
+        ("read", true) => "读取".into(),
+        ("bash", true) => "命令".into(),
+        ("grep", true) => "搜索".into(),
+        ("edit", true) => "编辑".into(),
+        ("write", true) => "写入".into(),
+        ("think", false) => "Think".into(),
+        ("read", false) => "Read".into(),
+        ("bash", false) => "Command".into(),
+        ("grep", false) => "Search".into(),
+        ("edit", false) => "Edit".into(),
+        ("write", false) => "Write".into(),
+        _ => v.to_owned(),
+    }
+}
+
 fn entry(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
@@ -171,6 +189,7 @@ fn entry(
     let p = theme.get().palette();
     let zh = strings.locale.is_zh();
     let v = verb(s);
+    let v_display = verb_label(&v, zh);
     let label = preview(s);
     let duration = format_step_duration(s.duration_ms);
     let key = row_key(s, index);
@@ -180,7 +199,7 @@ fn entry(
     let mut row = crate::ui::controls::PeerSelectableRow::new(
         theme,
         crate::ui::controls::RowSurface::Paper,
-        format!("{v} {}", index + 1),
+        format!("{v_display} {}", index + 1),
     )
     .selected(highlight)
     .radius(8.0)
@@ -222,7 +241,7 @@ fn entry(
     .child(status_dot(tone_for_step(s.status), 6., None, p))
     .child(peer_icon(icon(s, &v), 13., p.graphite_soft))
     .child(
-        text(v.clone())
+        text(v_display)
             .max_w(px(155.))
             .truncate()
             .text_size(px(11.))
@@ -739,6 +758,9 @@ fn human_targets() {
     assert_eq!(target(r#"{"query":"hello"}"#), "hello");
     assert_eq!(target("{}"), "");
     assert_eq!(target(r#"{"path":"truncated"#), "");
+    assert_eq!(verb_label("think", true), "思考");
+    assert_eq!(verb_label("read", true), "读取");
+    assert_eq!(verb_label("bash", true), "命令");
 }
 
 #[test]

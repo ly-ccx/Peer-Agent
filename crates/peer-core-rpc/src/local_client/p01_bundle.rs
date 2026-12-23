@@ -600,10 +600,64 @@ pub(super) fn verify_retiring_image(
     Ok(())
 }
 
-fn binding_invalid(message: impl Into<String>) -> LocalCoreError {
-    LocalCoreError::BundleBindingInvalid {
-        message: message.into(),
+/// Structured diagnostic category for `BundleBindingInvalid` (never alters user-facing copy).
+pub(super) fn classify_binding_invalid(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("insecure group/world write")
+        || lower.contains("owner does not match")
+        || lower.contains("unsafe daemon artifacts")
+        || lower.contains("0775")
+    {
+        "bad_permissions_0775"
+    } else if lower.contains("symlink")
+        || lower.contains("aliases")
+        || lower.contains("regular file")
+        || lower.contains("traversal")
+    {
+        "symlink_rejected"
+    } else if lower.contains("did not complete") || lower.contains("timed out") {
+        "verification_timeout"
+    } else if lower.contains("teamidentifier")
+        || lower.contains("identifier mismatch")
+        || lower.contains("missing code signing identifier")
+        || lower.contains("missing teamidentifier")
+    {
+        "wrong_team_or_id"
+    } else if lower.contains("could not locate live process")
+        || lower.contains("guest_code_unavailable")
+    {
+        "guest_code_unavailable"
+    } else if lower.contains("does not match descriptor pid")
+        || lower.contains("does not own endpoint")
+        || lower.contains("boundcdhash")
+    {
+        "pid_or_endpoint_mismatch"
+    } else if lower.contains("rejected")
+        || lower.contains("cdhash")
+        || lower.contains("superblob")
+        || lower.contains("codedirectory")
+        || lower.contains("not code signed")
+        || lower.contains("version marker")
+        || lower.contains("version mismatch")
+        || lower.contains("mach-o")
+        || lower.contains("architecture mismatch")
+        || lower.contains("signature")
+    {
+        "tampered_binary"
+    } else {
+        "bundle_binding_invalid"
     }
+}
+
+pub(super) fn log_binding_invalid(message: &str) {
+    let category = classify_binding_invalid(message);
+    eprintln!("BINDING_INVALID category={category} detail={message}");
+}
+
+fn binding_invalid(message: impl Into<String>) -> LocalCoreError {
+    let message = message.into();
+    log_binding_invalid(&message);
+    LocalCoreError::BundleBindingInvalid { message }
 }
 
 /// Parses architecture names from a Mach-O or universal (Fat) binary header.
@@ -1023,6 +1077,18 @@ mod mac {
         Ok(PathBuf::from(path))
     }
 
+    /// Apple `CSCommon.h` transient guest-code lookup statuses while a freshly
+    /// spawned process is settling in `execve`/`dyld`. Validity/signature/team/id
+    /// failures are NEVER classified as transient and fail closed immediately.
+    pub(super) fn is_transient_guest_lookup_status(status: i32) -> bool {
+        matches!(
+            status,
+            -67065 // errSecCSNoSuchCode
+                | -67046 // errSecCSNotAHost
+                | -67048 // errSecCSInternalError
+        )
+    }
+
     pub(super) fn verify_process_requirement(
         pid: u32,
         requirement_str: &str,
@@ -1037,16 +1103,33 @@ mod mac {
             .map_err(|err| binding_invalid(format!("invalid Security requirement: {err}")))?;
         let mut attrs = GuestAttributes::new();
         attrs.set_pid(pid_i32);
-        let code =
-            SecCode::copy_guest_with_attribues(None, &attrs, Flags::NONE).map_err(|err| {
-                binding_invalid(format!(
-                    "Security.framework could not locate live process {pid}: {err}"
-                ))
-            })?;
+        let backoffs_ms = [15u64, 30, 60, 120, 240];
+        let mut attempt = 0usize;
+        let code = loop {
+            match SecCode::copy_guest_with_attribues(None, &attrs, Flags::NONE) {
+                Ok(code) => break code,
+                Err(err)
+                    if is_transient_guest_lookup_status(err.code())
+                        && attempt < backoffs_ms.len() =>
+                {
+                    let delay = Duration::from_millis(backoffs_ms[attempt]);
+                    attempt += 1;
+                    std::thread::sleep(delay);
+                }
+                Err(err) => {
+                    return Err(binding_invalid(format!(
+                        "Security.framework could not locate live process {pid} (status={}, attempts={}): {err}",
+                        err.code(),
+                        attempt + 1
+                    )));
+                }
+            }
+        };
         code.check_validity(Flags::NONE, &requirement)
             .map_err(|err| {
                 binding_invalid(format!(
-                    "Security.framework rejected live process {pid}: {err}"
+                    "Security.framework rejected live process {pid} (status={}): {err}",
+                    err.code()
                 ))
             })
     }
@@ -1254,7 +1337,6 @@ mod mac {
         expected_team_ou: &str,
         expected_identifier: &str,
     ) -> Result<String, LocalCoreError> {
-        check_regular_executable(binary_path)?;
         let arch_out = read_macho_archs_in_process(binary_path)?;
         validate_lipo_archs(&arch_out, expected_host_arch())?;
         let (identifier, cdhash) = extract_macho_code_signature_info(binary_path)?;
@@ -1372,9 +1454,12 @@ mod mac {
             )));
         }
 
+        let timing = std::env::var_os("PEER_NSH_START_TIMINGS").is_some();
+        let t_p01 = Instant::now();
         let (host_cdhash, native_cdhash, helper_cdhash) = std::thread::scope(|s| {
             let host = s.spawn(|| {
-                if cli_mode {
+                let t = Instant::now();
+                let res = if cli_mode {
                     inspect_signed_binary_cli(
                         &paths.executable,
                         expected_team_ou,
@@ -1390,10 +1475,18 @@ mod mac {
                         expected_team_ou,
                         HOST_BUNDLE_IDENTIFIER,
                     )
+                };
+                if timing {
+                    eprintln!(
+                        "START_TIMING p01_host_ms={:.2}",
+                        t.elapsed().as_secs_f64() * 1000.0
+                    );
                 }
+                res
             });
             let native = s.spawn(|| {
-                if cli_mode {
+                let t = Instant::now();
+                let res = if cli_mode {
                     inspect_signed_binary_cli(
                         &paths.native,
                         expected_team_ou,
@@ -1407,8 +1500,16 @@ mod mac {
                         expected_team_ou,
                         NATIVE_BINARY_IDENTIFIER,
                     )
+                };
+                if timing {
+                    eprintln!(
+                        "START_TIMING p01_native_ms={:.2}",
+                        t.elapsed().as_secs_f64() * 1000.0
+                    );
                 }
+                res
             });
+            let t_h = Instant::now();
             let helper = if cli_mode {
                 inspect_signed_binary_cli(
                     &paths.helper,
@@ -1424,6 +1525,12 @@ mod mac {
                     HELPER_BINARY_IDENTIFIER,
                 )?
             };
+            if timing {
+                eprintln!(
+                    "START_TIMING p01_helper_ms={:.2}",
+                    t_h.elapsed().as_secs_f64() * 1000.0
+                );
+            }
             Ok::<_, LocalCoreError>((
                 host.join()
                     .map_err(|_| binding_invalid("host check failed"))??,
@@ -1433,6 +1540,12 @@ mod mac {
                 helper,
             ))
         })?;
+        if timing {
+            eprintln!(
+                "START_TIMING p01_total_ms={:.2}",
+                t_p01.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         let helper_bytes = fs::read(&paths.helper).map_err(|err| {
             binding_invalid(format!(
                 "failed to read peer-credential-helper for version verification: {err}"
@@ -1449,5 +1562,66 @@ mod mac {
             host_cdhash,
             helper_cdhash,
         )))
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn classify_binding_invalid_distinguishes_all_failure_reasons() {
+        assert_eq!(
+            classify_binding_invalid(
+                "bundle binary or parent directory has insecure group/world write permissions"
+            ),
+            "bad_permissions_0775"
+        );
+        assert_eq!(
+            classify_binding_invalid("unsafe daemon artifacts"),
+            "bad_permissions_0775"
+        );
+        assert_eq!(
+            classify_binding_invalid("bundle binary path contains symlinks or aliases"),
+            "symlink_rejected"
+        );
+        assert_eq!(
+            classify_binding_invalid(
+                "Security.framework rejected /tmp/a.app: errSecCSSignatureFailed"
+            ),
+            "tampered_binary"
+        );
+        assert_eq!(
+            classify_binding_invalid("code signing TeamIdentifier mismatch: expected 'A', got 'B'"),
+            "wrong_team_or_id"
+        );
+        assert_eq!(
+            classify_binding_invalid("code signing identifier mismatch: expected 'a', got 'b'"),
+            "wrong_team_or_id"
+        );
+        assert_eq!(
+            classify_binding_invalid("Process verification did not complete"),
+            "verification_timeout"
+        );
+        assert_eq!(
+            classify_binding_invalid("Security.framework could not locate live process 42"),
+            "guest_code_unavailable"
+        );
+        assert_eq!(
+            classify_binding_invalid("daemon PID 42 does not own endpoint /tmp/core.sock"),
+            "pid_or_endpoint_mismatch"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn transient_guest_lookup_status_never_matches_security_rejections() {
+        assert!(mac::is_transient_guest_lookup_status(-67065)); // errSecCSNoSuchCode
+        assert!(mac::is_transient_guest_lookup_status(-67046)); // errSecCSNotAHost
+        assert!(mac::is_transient_guest_lookup_status(-67048)); // errSecCSInternalError
+        assert!(!mac::is_transient_guest_lookup_status(-67050)); // errSecCSSignatureFailed
+        assert!(!mac::is_transient_guest_lookup_status(-67030)); // errSecCSUnsigned
+        assert!(!mac::is_transient_guest_lookup_status(-67061)); // errSecCSSignatureInvalid
+        assert!(!mac::is_transient_guest_lookup_status(-67063)); // errSecCSGuestInvalid
     }
 }

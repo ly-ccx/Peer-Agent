@@ -822,7 +822,11 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
         let interrupted = input.execution_outcome == Some(O::Interrupted);
         return MatterPresentationV1 {
             phase: Phase::Failed,
-            tone: Tone::Danger,
+            tone: if interrupted {
+                Tone::Warn
+            } else {
+                Tone::Danger
+            },
             badge_label: if interrupted {
                 loc("执行中断", "Interrupted")
             } else {
@@ -2616,6 +2620,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(engine_int.phase, MatterPresentationPhase::Failed);
+        assert_eq!(engine_int.tone, MatterPresentationTone::Warn);
         assert_eq!(engine_int.badge_label.zh, "执行中断");
         assert!(
             engine_int
