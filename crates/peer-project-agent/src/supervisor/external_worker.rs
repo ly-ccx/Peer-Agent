@@ -154,6 +154,7 @@ impl SessionSupervisor {
             return Err(ProjectError::code("runtime_authority_changed"));
         }
         let mut frozen = RuntimeFrozenIdentity {
+            control_fingerprint: None,
             run_runtime_kind: instance.kind(),
             runtime_instance_id: instance.instance.settings.instance_id.clone(),
             manifest_id: Some(selection.manifest_id),
@@ -228,6 +229,7 @@ impl SessionSupervisor {
             mut control,
             context_note,
         } = launched;
+        frozen.control_fingerprint = control.as_ref().and_then(|c| c.fingerprint.clone());
         let spec = match matter_id
             .map(|matter| {
                 crate::matter::spec_files::WorkerSpecification::load(
@@ -352,7 +354,14 @@ impl SessionSupervisor {
         let mut protocol_stop = None;
         selection.binding.instance_id = Some(frozen.runtime_instance_id.clone());
         let resume_choice = matter_id.and_then(|matter| {
-            crate::matter::external_resume(&self.data_home, workspace, matter, session).ok()
+            crate::matter::external_resume(
+                &self.data_home,
+                workspace,
+                matter,
+                session,
+                frozen.control_fingerprint.as_deref(),
+            )
+            .ok()
         });
         if matches!(
             resume_choice,
@@ -370,7 +379,9 @@ impl SessionSupervisor {
                 });
                 if !events.is_empty() {
                     prompt.push_str("\n\nLatest Matter events:\n");
-                    prompt.push_str(&crate::redact_shell_output(&events));
+                    prompt.push_str(&crate::runtime_binding::sanitize_bridge_field(
+                        &crate::redact_shell_output(&events),
+                    ));
                 }
                 None
             }
@@ -392,7 +403,7 @@ impl SessionSupervisor {
                 {
                     spec.cli_prompt_for_binding(is_worktree)
                 } else {
-                    spec.mcp_prompt_for_binding(false, is_worktree)
+                    spec.mcp_prompt_for_binding(control.has_matter_submit(), is_worktree)
                 },
             ),
             (Some(_), None) => match without_control.as_ref().expect("bound specification") {
@@ -552,6 +563,7 @@ impl SessionSupervisor {
                     matter,
                     session,
                     session_ref,
+                    identity.control_fingerprint.as_deref(),
                 )
                 .map_err(|_| "matter_worker_session_record_failed")?;
             }

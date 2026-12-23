@@ -33,6 +33,26 @@ async fn decide_inner(
         || decision == "deny"
             && (params.get("operationId").is_some()
                 || params.get("expectedPolicyRevision").is_some());
+    if !explicit
+        && decision != "deny"
+        && params["workspaceId"]
+            .as_str()
+            .zip(params["approvalId"].as_str())
+            .and_then(|(ws, id)| find_approval(&ctx.config.data_home, ws, id))
+            .is_some_and(|r| r["approvalScope"].get("groupReview").is_some())
+    {
+        return Ok(ok_fail("GROUP_REVIEW_REQUIRED"));
+    }
+    if !explicit
+        && decision != "deny"
+        && let Some(row) = params["workspaceId"]
+            .as_str()
+            .zip(params["approvalId"].as_str())
+            .and_then(|(ws, id)| find_approval(&ctx.config.data_home, ws, id))
+        && row["approvalScope"].get("fileReview").is_some()
+    {
+        return Ok(ok_fail("FILE_REVIEW_REQUIRED"));
+    }
     if !explicit {
         return decide_approval_legacy(ctx, params, None).await;
     }
@@ -92,6 +112,25 @@ async fn decide_inner(
     let Some(row) = remote_row.or_else(|| find_approval(home, workspace, approval)) else {
         return Ok(ok_fail("NOT_FOUND"));
     };
+    if let Some(plan) = row["approvalScope"].get("groupReview")
+        && decision != "deny"
+        && (remote
+            || decision != "allow_once"
+            || plan["version"] != 1
+            || plan["digest"].as_str().is_none_or(str::is_empty)
+            || params["reviewDigest"] != plan["digest"])
+    {
+        return Ok(ok_fail("GROUP_REVIEW_REQUIRED"));
+    }
+    if let Some(plan) = row["approvalScope"].get("fileReview")
+        && decision != "deny"
+        && (remote
+            || plan["version"] != 1
+            || plan["digest"].as_str().is_none()
+            || params["reviewDigest"] != plan["digest"])
+    {
+        return Ok(ok_fail("FILE_REVIEW_REQUIRED"));
+    }
     if pending
         && matches!(
             row["state"].as_str(),

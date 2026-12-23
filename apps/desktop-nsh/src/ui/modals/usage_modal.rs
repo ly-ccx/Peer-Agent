@@ -309,7 +309,25 @@ pub fn usage_quota_modal_overlay(
                         ))
                         .child(dynamic(move || {
                             let reload = reload.clone();
-                            let button = icon_button(
+                            if loading.get() {
+                                return view()
+                                    .w(px(30.))
+                                    .h(px(30.))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .label(if zh {
+                                        "正在刷新额度与用量"
+                                    } else {
+                                        "Refreshing usage and quotas"
+                                    })
+                                    .test_id("usage-refreshing")
+                                    .child(crate::ui::controls::spinner(
+                                        14.,
+                                        theme.get().palette().graphite_soft,
+                                    ));
+                            }
+                            icon_button(
                                 theme,
                                 PeerIconName::Refresh,
                                 14.,
@@ -326,15 +344,7 @@ pub fn usage_quota_modal_overlay(
                                         refresh.update(|n| *n += 1)
                                     }
                                 },
-                            );
-                            if loading.get() {
-                                crate::ui::settings::usage::loading_motion(
-                                    button.test_id("usage-refreshing"),
-                                    true,
-                                )
-                            } else {
-                                button
-                            }
+                            )
                         }))
                         .child(icon_button(
                             theme,

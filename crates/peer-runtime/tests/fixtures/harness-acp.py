@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -23,7 +24,21 @@ def check_session_scope(params):
     # macOS temp roots can be spelled /var or /private/var. A different
     # directory, a relative path or an unexpected MCP server is still invalid.
     cwd = pathlib.Path(params["cwd"])
-    assert not params["mcpServers"] and cwd.is_absolute() and cwd.samefile(pathlib.Path.cwd())
+    assert cwd.is_absolute() and cwd.samefile(pathlib.Path.cwd())
+    if params["mcpServers"]:
+        import urllib.request
+        [server] = params["mcpServers"]
+        assert re.fullmatch(r"peer_control(?:_[0-9a-f]{12})?", server["name"]) and server["url"].startswith("http://127.0.0.1:")
+        headers = {h["name"]: h["value"] for h in server["headers"]}
+        headers["Content-Type"] = "application/json"
+        for method in ("initialize","notifications/initialized","tools/list"):
+            payload = dict(jsonrpc="2.0", method=method, params={"protocolVersion":"2025-06-18"} if method=="initialize" else {})
+            if method != "notifications/initialized":
+                payload["id"]=1
+            request=urllib.request.Request(server["url"],json.dumps(payload).encode(),headers)
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request,timeout=3) as response:
+                if method=="tools/list": assert json.load(response)["result"]["tools"]
+
 
 
 worker = "worktrees" in pathlib.Path.cwd().parts and "goal-plans" in pathlib.Path.cwd().parts
@@ -151,7 +166,7 @@ def serve_effort(mode):
         params = frame.get("params", {})
         if method == "initialize":
             assert params["protocolVersion"] == 2
-            reply(rpc_id, protocolVersion=1, agentInfo={"version": "2.4.5"}, agentCapabilities={"loadSession": True})
+            reply(rpc_id, protocolVersion=1, agentInfo={"version": "2.4.5"}, agentCapabilities={"loadSession": True,"mcpCapabilities":{"http":True}})
         elif method == "session/new":
             check_session_scope(params)
             if mode == "acp-speed":
@@ -237,7 +252,7 @@ for line in sys.stdin:
         if v2:
             reply(rpc_id, protocolVersion=2, info={"name": "fixture", "version": "2.4.5"}, capabilities={"session": {}})
         else:
-            reply(rpc_id, protocolVersion=1, agentInfo={"version": "2.4.5"}, agentCapabilities={"loadSession": True})
+            reply(rpc_id, protocolVersion=1, agentInfo={"version": "2.4.5"}, agentCapabilities={"loadSession": True,"mcpCapabilities":{"http":True}})
     elif method in ("session/new", "session/load", "session/resume"):
         check_session_scope(params)
         if child is None and not worker:

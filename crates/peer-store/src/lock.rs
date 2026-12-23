@@ -86,8 +86,13 @@ fn local_hostname() -> Option<String> {
     sysinfo::System::host_name()
 }
 
+/// A non-positive or inaccessible PID is never proof of death. Signal
+/// zero tests existence and delivers no signal to the process.
 #[cfg(unix)]
-fn pid_is_dead(pid: i32) -> bool {
+pub fn pid_is_dead(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
     use rustix::{
         io::Errno,
         process::{Pid, test_kill_process},

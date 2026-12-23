@@ -6,7 +6,10 @@ use std::{collections::BTreeMap, path::Path};
 pub(crate) mod environment;
 mod exec;
 mod routing;
-pub use routing::{RoutedRoleTarget, resolve_role_target, resolve_worker_role_target};
+pub use routing::{
+    RoutedRoleTarget, background_candidate, new_bot_binding, new_bot_defaults, resolve_role_target,
+    resolve_worker_role_target, scope_allows,
+};
 mod session;
 pub use exec::{
     ExecSelection, ExecSelectionError, ExecSelectionErrorKind, has_role_model_config,

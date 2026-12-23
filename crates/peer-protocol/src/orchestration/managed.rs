@@ -32,6 +32,13 @@ pub static MANAGED: LazyLock<Vec<ManagedAction>> = LazyLock::new(|| {
         .paths
         .insert(0, vec!["matter", "read"]);
     for (wire, path) in [
+        ("group_list", "group list"),
+        ("group_read", "group read"),
+        ("group_create", "group create"),
+        ("group_send", "group send"),
+        ("bot_roster_list", "bot roster list"),
+        ("bot_roster_upsert", "bot roster upsert"),
+        ("bot_roster_remove", "bot roster remove"),
         ("workspace_read", "workspace read"),
         ("memory_read", "memory read"),
         ("memory_propose", "memory propose"),

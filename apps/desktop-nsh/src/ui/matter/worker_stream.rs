@@ -11,15 +11,19 @@ use nsh_core::{
 };
 use serde_json::Value;
 use std::sync::Arc;
+#[derive(Clone)]
+pub(super) struct QuoteKey(pub String);
 pub(super) fn live(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
-    ws: String,
+    detail: &crate::rpc::MatterDetailSnapshot,
     run: &MatterRunItem,
     session: Signal<Value>,
+    inspector: crate::ui::conversation::quiet_rail::Inspector,
+    messages: Signal<Vec<crate::rpc::ConversationMessage>>,
 ) -> View {
     let key = RunKey {
-        ws,
+        ws: detail.workspace_id.clone(),
         session: run.session_id.clone(),
         epoch: run.follow_up_epoch,
         expected: run.worker_conversation_id.clone(),
@@ -86,29 +90,42 @@ pub(super) fn live(
             }
         });
     }
-    let model = run.model.clone().unwrap_or_default();
+    let label = use_context::<WorkerLabel>().expect("worker label").0;
     let brand = (run.executor_kind.clone(), run.manifest_id.clone());
-    let reading_width = (crate::ui::columns::current().window.get() * 0.64).clamp(740., 1080.);
+    let host = std::rc::Rc::new(super::timeline::Host::new(detail));
+    let turns = computed(move || transcript.with(Transcript::turns));
+    let quote = super::matter_composer::key(detail, Some(run));
+    effect(move || {
+        messages.set(turns.with(|rows| {
+            rows.iter()
+                .filter(|m| m["role"] == "assistant")
+                .map(|m| super::worker_tool::message(m))
+                .collect()
+        }));
+    });
     let epoch = run.follow_up_epoch;
     let list_ref = element_ref();
     let away = signal(false);
     let retry = tx.clone();
     let feed = list(
-        move || transcript.with(|t| t.rows.len() + usize::from(t.live.is_some())),
+        move || turns.with(|t| t.len()),
         move |pos: Position| {
-            let model = model.clone();
+            provide_context(inspector);
+            provide_context(QuoteKey(quote.clone()));
+            let host = host.clone();
+
             let brand = brand.clone();
-            let row = computed(move || transcript.with(|t| t.get(pos.index()).cloned()));
+            let row = computed(move || turns.with(|t| t.get(pos.index()).cloned()));
             view()
                 .w_full()
                 .items_center()
                 .px(px(24.))
-                .py(px(8.))
+                .py(px(5.))
                 .child(dynamic(move || {
                     row.get().map_or_else(view, |m| {
-                        view().w_full().max_w(px(reading_width)).child(
+                        view().w_full().min_w_0().max_w(px(720.)).child(
                             super::worker_transcript::row(
-                                theme, strings, &m, &model, epoch, &brand,
+                                theme, strings, &m, label, epoch, &brand, &host,
                             ),
                         )
                     })
@@ -116,7 +133,7 @@ pub(super) fn live(
         },
     )
     .key_at(move |i| {
-        transcript.with(|t| {
+        turns.with(|t| {
             t.get(i)
                 .map(|v| v["id"].to_string())
                 .unwrap_or_else(|| i.to_string())
@@ -171,4 +188,77 @@ pub(super) fn live(
                 view()
             }
         }))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WorkerLabel(pub Signal<String>);
+
+pub(super) fn identity(
+    run: &MatterRunItem,
+    key: &RunKey,
+    session: &Value,
+    strings: UiStrings,
+) -> String {
+    use crate::rpc::matter::identity_field;
+    let live = &session["runtimeIdentity"];
+    let verified = key.verified(session).is_some()
+        && run
+            .attempt_id
+            .as_deref()
+            .is_none_or(|attempt| live["attemptId"] == attempt)
+        && run
+            .plan_id
+            .as_deref()
+            .is_none_or(|plan| live["runId"].is_null() || live["runId"] == plan);
+    let (live, worker) = if verified {
+        (live, &session["origin"]["modelSelection"]["worker"])
+    } else {
+        (&Value::Null, &Value::Null)
+    };
+    let manifest = identity_field(&[&live["manifestId"], &live["runRuntimeKind"]], false);
+    let kind = manifest.as_deref().unwrap_or(&run.executor_kind);
+    let brand =
+        super::worker_transcript::engine(kind, manifest.as_deref().or(run.manifest_id.as_deref()));
+    let model =
+        identity_field(&[&live["model"], &worker["modelId"]], false).or_else(|| run.model.clone());
+    let effort = identity_field(
+        &[
+            &live["effort"],
+            &live["reasoningEffort"],
+            &worker["reasoningEffort"],
+        ],
+        true,
+    )
+    .or_else(|| run.effort.clone())
+    .filter(|s| !s.trim().is_empty());
+    [
+        Some(brand),
+        model,
+        effort.map(|v| strings.effort_display_label(&v)),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
+#[test]
+fn verified_identity_ignores_other_epochs() {
+    let run = MatterRunItem {
+        executor_kind: "peer".into(),
+        session_id: "s".into(),
+        worker_conversation_id: Some("c".into()),
+        follow_up_epoch: 2,
+        ..Default::default()
+    };
+    let key = run.review_key("w");
+    let strings = UiStrings::for_locale(crate::ui::i18n::Locale::ZhCn);
+    let mut s = serde_json::json!({"workspaceId":"w","sessionId":"s","conversationId":"c","followUpEpoch":2,"runtimeIdentity":{"model":"gpt-6.3-astra","effort":"high"}});
+    assert_eq!(
+        identity(&run, &key, &s, strings),
+        "Peer Core · gpt-6.3-astra · 高"
+    );
+    s["followUpEpoch"] = serde_json::json!(3);
+    assert_eq!(identity(&run, &key, &s, strings), "Peer Core");
 }

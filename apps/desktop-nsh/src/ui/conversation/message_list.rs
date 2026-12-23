@@ -37,6 +37,7 @@ pub(super) struct DockHeight(pub Signal<f32>);
 #[allow(clippy::too_many_arguments)]
 pub fn virtualized_message_list(
     theme: Signal<FrostTheme>,
+    workspace: String,
     strings: UiStrings,
     bot_name: String,
     messages: Signal<crate::state::History<ConversationMessage>>,
@@ -101,10 +102,12 @@ pub fn virtualized_message_list(
     let row_bot_name = bot_name;
     let row_callbacks = wrapped_callbacks;
 
+    let state = use_context::<crate::ui::runtime_fields::RuntimeFields>();
     let virtual_feed = list(
         move || messages.with(crate::state::History::len),
         move |at: Position| {
             let bname = row_bot_name.clone();
+            let ws = workspace.clone();
             let cbs = row_callbacks.clone();
             // Fine-grained per-row memo ensures streaming a single message delta only
             // invalidates THAT row rather than re-rendering every visible row in the viewport.
@@ -203,7 +206,49 @@ pub fn virtualized_message_list(
                     .child(dynamic(move || {
                         let (msg_opt, is_hl, placeholder, live_width) = row_state.get();
                         let Some(msg) = msg_opt else {
-                            return user_message_bubble(theme, strings, user, is_hl, &cbs);
+                            let bubble = user_message_bubble(theme, strings, user, is_hl, &cbs);
+                            let ws = ws.clone();
+                            let name = bname.clone();
+                            // A changed input id or a new receipt must never remount the user's attachments.
+                            let receipts = computed(move || {
+                                let Some(fields) = state else {
+                                    return Vec::new();
+                                };
+                                fields.subagents.with(|map| {
+                                    let Some(rows) =
+                                        map.get(&ws).map(|s| &s.receipts).filter(|r| !r.is_empty())
+                                    else {
+                                        return Vec::new();
+                                    };
+                                    user.with(|m| {
+                                        rows.iter()
+                                            .filter(|r| {
+                                                m.as_ref().is_some_and(|m| {
+                                                    r["inputId"].as_str().is_some_and(|id| {
+                                                        id == m.id
+                                                            || Some(id) == m.input_id.as_deref()
+                                                    })
+                                                })
+                                            })
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                    })
+                                })
+                            });
+                            return view().w_full().flex_col().child(bubble).child(dynamic(
+                                move || {
+                                    let mut cards = view().w_full().flex_col();
+                                    for receipt in receipts.get() {
+                                        cards = cards.child(
+                                            crate::ui::bot_settings::subagent_roster::receipt(
+                                                theme, &name, &receipt,
+                                            )
+                                            .mt(px(8.)),
+                                        );
+                                    }
+                                    cards
+                                },
+                            ));
                         };
                         match msg.role {
                             ConversationRole::User => unreachable!(),
@@ -222,6 +267,26 @@ pub fn virtualized_message_list(
                                 airspace,
                                 &cbs,
                             ),
+                            ConversationRole::System if !msg.cards.is_empty() => {
+                                let focus = nsh_core::element::element_ref();
+                                let id = msg.id.clone();
+                                super::cards::anchored_cards(
+                                    theme, strings, &msg.cards, &cbs.cards, None,
+                                )
+                                .element_ref(&focus)
+                                .focusable(true)
+                                .on_layout(
+                                    move |_: &nsh_core::Bounds<nsh_core::Points>| {
+                                        if is_hl
+                                            && highlighted_id
+                                                .with_untracked(|v| v.as_ref() == Some(&id))
+                                        {
+                                            focus.focus();
+                                            highlighted_id.set(None);
+                                        }
+                                    },
+                                )
+                            }
                             ConversationRole::System => {
                                 let p = theme.get().palette();
                                 timeline_divider_view(&msg.content, p)

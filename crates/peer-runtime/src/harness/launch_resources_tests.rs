@@ -184,6 +184,7 @@ async fn spawned_codex_gets_only_one_attempts_loopback_credentials_and_stop_rele
         .mount_control(
             &instance,
             McpScopeSpec {
+                group_principal: None,
                 bot_id: "workspace".into(),
                 workspace_id: "workspace".into(),
                 run_id: frozen.run_id,
@@ -220,6 +221,7 @@ while IFS= read -r message; do :; done
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
     resources.run(async {
         let launch = AdmittedCodexLaunch(ResolvedLaunch {
+ pi_command:None,
             program: cli, effective_path:"/usr/bin:/bin".into(), config_override:None,
         },false);
         let mut driver = CodexAppServerHarness::connect_production(&root, LocalAccessLevel::RestrictedLocal, &binding, launch).await.unwrap();
@@ -343,6 +345,7 @@ async fn claude_control_hook_allowlist_follows_mounted_tools_and_keeps_opencode_
         .mount_control(
             &instance,
             McpScopeSpec {
+                group_principal: None,
                 bot_id: "bot-1".into(),
                 workspace_id: "workspace-1".into(),
                 run_id: "run-1".into(),

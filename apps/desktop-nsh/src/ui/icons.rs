@@ -496,7 +496,9 @@ impl PeerIconName {
                 r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>"#
             }
             Self::Play => r#"<path d="m8 4 12 8-12 8z"/>"#,
-            Self::Loader => r#"<path d="M20 12a8 8 0 1 1-5.5-7.6"/>"#,
+            Self::Loader => {
+                r#"<circle cx="12" cy="12" r="9" opacity=".22"/><path d="M12 3A9 9 0 0 1 21 12"/>"#
+            }
             Self::Back | Self::ArrowLeft => r#"<path d="M19 12H5"/><path d="m12 19-7-7 7-7"/>"#,
             Self::Plus => r#"<path d="M12 5v14M5 12h14"/>"#,
             Self::Close => r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#,
@@ -1093,7 +1095,7 @@ pub const RUNTIME_BRAND_SVGS: &[(&str, &str)] = &[
 ];
 
 /// Small monochrome engine mark. The startup aperture has its own full-size artwork.
-pub const PEER_EXECUTOR_SVG: &str = super::tray::TRAY_IDLE_SVG;
+pub const PEER_EXECUTOR_SVG: &str = include_str!("../../assets/tray/trayTemplate.svg");
 #[test]
 fn peer_engine_and_startup_use_distinct_original_assets() {
     assert_eq!(
@@ -1648,6 +1650,17 @@ pub fn llm_provider_brand_icon(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn spinner_uses_centered_quarter_arc_and_track_without_arrow() {
+        let loader = peer_icon_svg(PeerIconName::Loader, "currentColor");
+        assert!(loader.contains(r#"viewBox="0 0 24 24""#));
+        assert!(loader.contains(r#"stroke-linecap="round""#));
+        assert!(loader.contains(
+            r#"<circle cx="12" cy="12" r="9" opacity=".22"/><path d="M12 3A9 9 0 0 1 21 12"/>"#
+        ));
+        assert_ne!(loader, peer_icon_svg(PeerIconName::Refresh, "currentColor"));
+    }
 
     #[test]
     fn peer_icon_catalog_is_complete_and_every_svg_is_valid() {

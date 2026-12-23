@@ -178,6 +178,10 @@ export interface RuntimeInstanceProbeResult extends Omit<RuntimeProbeResult, 'ad
   readonly state?: 'uninstalled' | 'unconfigured' | 'auth_required' | 'error' | 'ready' | 'connected';
   readonly configured?: boolean;
   readonly statusDiagnostic?: string;
+  readonly failureStage?: string;
+  readonly stageElapsedMs?: Readonly<Record<string, number>>;
+  readonly stageExitCodes?: Readonly<Record<string, number>>;
+  readonly companionVersion?: string;
   readonly rawModelCount?: number;
   readonly visibleModelCount?: number;
   readonly elapsedMs?: number;

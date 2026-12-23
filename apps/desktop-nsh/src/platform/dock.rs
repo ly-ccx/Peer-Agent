@@ -73,6 +73,7 @@ pub fn format_dock_badge(needs_you_count: u32) -> String {
 #[derive(Debug, Default)]
 pub struct DockIconController {
     last_variant: Option<DockIconVariant>,
+    ready_seen: bool,
     last_badge: Option<u32>,
     icon_apply_count: u64,
     badge_apply_count: u64,
@@ -99,6 +100,15 @@ impl DockIconController {
         self.badge_apply_count
     }
 
+    /// AppKit can replace the early icon while finishing application startup.
+    /// Reassert the resolved appearance once when settings become authoritative.
+    pub fn sync_after_settings(&mut self, is_dark: bool, ready: bool, capture: bool) -> bool {
+        if ready && !self.ready_seen {
+            self.ready_seen = true;
+            self.last_variant = None;
+        }
+        self.sync_dark_mode(is_dark, capture)
+    }
     /// Synchronizes the Dock icon to match `is_dark`.
     /// Returns `true` when the variant changed and an update was emitted.
     /// During `embedded_capture` (`Prohibited` offscreen mode), skips AppKit mutation
@@ -145,6 +155,14 @@ impl DockIconController {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reapplies_once_on_settings_publication() {
+        let mut dock = DockIconController::new();
+        assert!(dock.sync_after_settings(false, false, true));
+        assert!(dock.sync_after_settings(false, true, true));
+        assert!(!dock.sync_after_settings(false, true, true));
+        assert!(dock.sync_after_settings(true, true, true));
+    }
     #[test]
     fn embedded_dock_icons_are_valid_png_and_distinct() {
         const PNG_MAGIC: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];

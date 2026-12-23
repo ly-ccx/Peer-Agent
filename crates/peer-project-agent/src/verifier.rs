@@ -51,7 +51,7 @@ pub const READ_ONLY_CAPABILITY_CEILING: [&str; 9] = [
     "local.matter.read",
 ];
 
-pub const WORKER_CAPABILITY_CEILING: [&str; 24] = [
+pub const WORKER_CAPABILITY_CEILING: [&str; 25] = [
     "local.file.read",
     "local.file.list",
     "local.file.search",
@@ -63,6 +63,7 @@ pub const WORKER_CAPABILITY_CEILING: [&str; 24] = [
     "local.matter.read",
     "local.file.write",
     "local.file.edit",
+    "local.file.trash",
     "local.shell.exec",
     "local.shell.stop",
     "local.web.fetch",
@@ -160,6 +161,7 @@ pub(crate) fn expand_requested_capabilities(raw: &str) -> Vec<&'static str> {
             vec!["local.git.query"]
         }
         "local.tool-result.read" | "read_tool_result" => vec!["local.tool-result.read"],
+        "local.file.trash" | "move_to_trash" => vec!["local.file.trash"],
         "local.file.write" | "local.file.edit" | "file-write" | "file_write" | "file-edit"
         | "file_edit" | "write_file" | "edit_file" | "write" | "edit" | "filesystem" | "fs" => {
             vec!["local.file.write", "local.file.edit"]
@@ -219,13 +221,7 @@ pub fn resolve_work_session_profile_with_interactive(
         if read_only {
             // The Host enforces read-only diagnostics before Bot approvals.
             allowlist.extend(
-                [
-                    "local.web.search",
-                    "local.web.fetch",
-                    "local.shell.exec",
-                    "local.shell.stop",
-                ]
-                .map(str::to_owned),
+                ["local.web.search", "local.web.fetch", "local.shell.exec"].map(str::to_owned),
             );
         }
         allowlist.push(peer_protocol::WORKING_PLAN_CAPABILITY.to_owned());

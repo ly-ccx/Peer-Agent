@@ -121,7 +121,8 @@ struct Cursor {
     skipping_non_usage: bool,
     gaps: u64,
 }
-const MATCHED: &str = "WITH turns AS (
+#[cfg(test)]
+const ORIGINAL: &str = "WITH turns AS (
             SELECT *, row_number() OVER (
                 PARTITION BY CASE WHEN source='peer' THEN event ELSE stream||':'||event END
                 ORDER BY stream) AS turn_rank FROM observations WHERE source=?1),
@@ -134,6 +135,33 @@ const MATCHED: &str = "WITH turns AS (
               SELECT 1 FROM observations native WHERE native.source='peer' AND
               json_extract(native.fact,'$.upstreamKey')=json_extract(observed.fact,'$.upstreamKey')))),
             matched AS (SELECT * FROM ranked WHERE ordinal=1
+            AND (?2 IS NULL OR coalesce(fact->>'runtimeKind', 'peer')=?2 OR fact->>'runtimeChannel'=?2) AND (?3 IS NULL OR fact->>'botId'=?3)
+            AND (?4 IS NULL OR fact->>'matterId'=?4) AND (?5 IS NULL OR fact->>'workspaceId'=?5)
+            AND (?6 IS NULL OR fact->>'groupId'=?6) AND (?7 IS NULL OR fact->>'accountScope'=?7)
+            AND (?8 IS NULL OR fact->>'accountUsageRevision'=?8) AND (?9 IS NULL OR fact->>'at'>=?9)
+            AND (?10 IS NULL OR fact->>'at'<?10))";
+const COST_ROWS: &str = "SELECT cost.value->>'basis', cost.value->>'currency',
+    CAST(cost.value->>'amount' AS REAL) FROM matched, json_each(matched.fact, '$.costs') AS cost";
+// Each stream is unique on (stream,event). Peer events additionally choose
+// their first shard, BEFORE upstream deduplication and all user filters.
+// Normalized upstream keys are JSON arrays, disjoint from hash:event keys.
+const MATCHED: &str = "WITH turns AS NOT MATERIALIZED (
+    SELECT stream,event,fact,source FROM observations o
+    WHERE source=?1 AND (?1!='peer' OR NOT EXISTS(
+        SELECT 1 FROM observations early WHERE early.source='peer'
+        AND early.event=o.event AND early.stream<o.stream
+    ))),
+    matched AS (SELECT stream,event,fact FROM turns observed WHERE
+    (json_extract(fact,'$.upstreamKey') IS NULL OR (
+      (source='peer' OR NOT EXISTS(
+        SELECT 1 FROM observations native WHERE native.source='peer'
+        AND json_extract(native.fact,'$.upstreamKey')=json_extract(observed.fact,'$.upstreamKey')))
+      AND NOT EXISTS(
+        SELECT 1 FROM turns rival
+        WHERE json_extract(rival.fact,'$.upstreamKey')=json_extract(observed.fact,'$.upstreamKey')
+          AND (rival.fact->>'at' > observed.fact->>'at' OR
+            (rival.fact->>'at'=observed.fact->>'at' AND (rival.stream,rival.event)<(observed.stream,observed.event)))
+      )))
             AND (?2 IS NULL OR coalesce(fact->>'runtimeKind', 'peer')=?2 OR fact->>'runtimeChannel'=?2) AND (?3 IS NULL OR fact->>'botId'=?3)
             AND (?4 IS NULL OR fact->>'matterId'=?4) AND (?5 IS NULL OR fact->>'workspaceId'=?5)
             AND (?6 IS NULL OR fact->>'groupId'=?6) AND (?7 IS NULL OR fact->>'accountScope'=?7)
@@ -635,18 +663,29 @@ impl UsageIndex {
             'cacheWriteTokens',sum(fact->>'cacheWriteTokens'),'from',min(fact->>'at'),'until',max(fact->>'at')
             ) FROM matched"),filters,|row|row.get(0))?;
             let mut costs = CostTotals::default();
-            let mut statement = tx.prepare(&format!("{MATCHED}
-            SELECT cost.value->>'basis', cost.value->>'currency', sum(CAST(cost.value->>'amount' AS REAL))
-            FROM matched, json_each(matched.fact, '$.costs') AS cost GROUP BY 1,2
-        "))?;
+            // Avoid SQLite's GROUP BY sorter and its temporary files. Keep one
+            // compensated sum per original currency/basis, as in SQLite sum(REAL).
+            let mut statement = tx.prepare(&format!("{MATCHED} {COST_ROWS}"))?;
             let mut rows = statement.query(filters)?;
+            let mut sums = BTreeMap::<(String, String), (f64, f64)>::new();
             while let Some(row) = rows.next()? {
-                let basis = match row.get::<_, String>(0)?.as_str() {
+                let value: f64 = row.get(2)?;
+                let (sum, correction) = sums.entry((row.get(0)?, row.get(1)?)).or_default();
+                let next = *sum + value;
+                *correction += if sum.abs() > value.abs() {
+                    (*sum - next) + value
+                } else {
+                    (value - next) + *sum
+                };
+                *sum = next;
+            }
+            for ((basis, currency), (sum, correction)) in sums {
+                let basis = match basis.as_str() {
                     "api_actual" => CostBasis::ApiActual,
                     "subscription_equivalent" => CostBasis::SubscriptionEquivalent,
                     _ => continue,
                 };
-                costs.record(basis, &row.get::<_, String>(1)?, row.get(2)?);
+                costs.record(basis, &currency, sum + correction);
             }
             drop(rows);
             drop(statement);
@@ -1774,5 +1813,111 @@ mod tests {
             ms[28]
         );
         assert!(ms[28] <= 150_000);
+    }
+}
+
+#[test]
+fn indexed_winners_preserve_both_ranks_filters_money_and_page_order() {
+    let d = tempfile::tempdir().unwrap();
+    let index = UsageIndex::open(d.path()).unwrap();
+    let db = &index.db;
+    for (stream, event, source, key, at, currency) in [
+        ("a", "1", "peer", "a", 1, "USD"),
+        ("b", "1", "peer", "b", 9, "CNY"),
+        ("c", "2", "peer", "a", 3, "USD"),
+        ("c", "3", "peer", "b", 3, "CNY"),
+        ("d", "4", "peer", "b", 3, "USD"),
+        ("e", "5", "peer", "", 2, "CNY"),
+        ("l", "1", "codex", "a", 4, "USD"),
+        ("l", "2", "codex", "c", 1, "USD"),
+        ("m", "2", "codex", "c", 2, "CNY"),
+    ] {
+        let fact = serde_json::json!({"at":format!("2026-12-01T00:00:0{at}Z"),"inputTokens":at,"outputTokens":1,"groupId":stream,
+       "upstreamKey":(!key.is_empty()).then_some(key),"costs":[{"basis":"api_actual","currency":currency,"amount":at}]});
+        db.execute(
+            "INSERT INTO observations VALUES(?1,?2,?3,?4)",
+            params![stream, source, event, fact.to_string()],
+        )
+        .unwrap();
+    }
+    for kind in [Source::Peer, Source::Codex] {
+        for group in [None, Some("a"), Some("c")] {
+            let args = params![
+                kind.name(),
+                None::<String>,
+                None::<String>,
+                None::<String>,
+                None::<String>,
+                group,
+                None::<String>,
+                None::<String>,
+                None::<String>,
+                None::<String>
+            ];
+            let compare = |cte: &str| {
+                let sql = format!(
+                    "{cte} SELECT fact FROM matched ORDER BY fact->>'at' DESC,stream,event"
+                );
+                let sorts = db
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .unwrap()
+                    .query_map(args, |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .flatten()
+                    .filter(|s| s.contains("TEMP B-TREE"))
+                    .count();
+                let facts = db
+                    .prepare(&sql)
+                    .unwrap()
+                    .query_map(args, |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(|r| serde_json::from_str::<serde_json::Value>(&r.unwrap()).unwrap())
+                    .collect::<Vec<_>>();
+                (facts, sorts)
+            };
+            let (old, n) = compare(ORIGINAL);
+            let (new, m) = compare(MATCHED);
+            assert_eq!(old, new);
+            assert!(n >= 3);
+            assert_eq!(m, 0);
+            let mut costs = db
+                .prepare(&format!("EXPLAIN QUERY PLAN {MATCHED} {COST_ROWS}"))
+                .unwrap();
+            for step in costs.query_map(args, |r| r.get::<_, String>(3)).unwrap() {
+                assert!(!step.unwrap().contains("TEMP B-TREE"));
+            }
+            let mut amounts = BTreeMap::<String, f64>::new();
+            for row in &old {
+                let cost = &row["costs"][0];
+                *amounts
+                    .entry(cost["currency"].as_str().unwrap().into())
+                    .or_default() += cost["amount"].as_f64().unwrap();
+            }
+            for offset in 0..=old.len() {
+                let page = index
+                    .page(
+                        kind,
+                        &Filter {
+                            group_id: group.map(Into::into),
+                            limit: Some(1),
+                            offset: offset as u32,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(
+                    page["rows"],
+                    serde_json::json!(&old[offset..(offset + 1).min(old.len())])
+                );
+                assert_eq!(page["totals"]["costByCurrency"], serde_json::json!(amounts));
+                for field in ["inputTokens", "outputTokens"] {
+                    assert_eq!(
+                        page["totals"][field].as_u64(),
+                        (!old.is_empty())
+                            .then(|| old.iter().map(|v| v[field].as_u64().unwrap()).sum())
+                    );
+                }
+            }
+        }
     }
 }

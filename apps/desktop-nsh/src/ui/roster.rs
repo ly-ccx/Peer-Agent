@@ -1115,7 +1115,21 @@ fn group_chat_section(
             let subtitle = if !grp.preview.trim().is_empty() {
                 strip_preview_markdown(&grp.preview)
             } else {
-                strings.member_count(grp.meta.member_bot_ids.len())
+                let n = grp.meta.member_bot_ids.len();
+                if let Some((_, name)) = grp
+                    .meta
+                    .created_by_bot_id
+                    .as_ref()
+                    .zip(grp.meta.created_by_name.as_ref())
+                {
+                    if strings.locale.is_zh() {
+                        format!("{n} 位成员 · {name}创建")
+                    } else {
+                        format!("{n} members · Created by {name}")
+                    }
+                } else {
+                    strings.member_count(n)
+                }
             };
             let ts = roster_time(
                 grp.meta.updated_at.as_deref().unwrap_or_default(),

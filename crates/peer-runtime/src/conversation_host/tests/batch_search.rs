@@ -297,7 +297,7 @@ async fn item199_batch_search_rechecks_saved_bot_policy_mid_effect() {
 }
 
 #[tokio::test]
-async fn item199_batch_search_denies_an_outside_lane_without_approval() {
+async fn item701_batch_search_grants_one_ordinary_outside_lane() {
     let fixture = Fixture::new(1, 1, 4096);
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("private.txt"), "needle outside").unwrap();
@@ -313,10 +313,10 @@ async fn item199_batch_search_denies_an_outside_lane_without_approval() {
     let facts = canonical_tool(fixture.home.path(), &fixture.conversation);
     let result = &facts["segments"][0]["result"];
     assert_eq!(
-        result["evidence"]["readScopeDecisions"][0]["granted"], false,
+        result["evidence"]["readScopeDecisions"][0]["granted"], true,
         "{result}"
     );
-    assert!(!result.to_string().contains("needle outside"));
+    assert!(result.to_string().contains("needle outside"));
 }
 
 #[cfg(unix)]

@@ -61,10 +61,8 @@ pub(crate) async fn handle(
             None
         };
         if let Some(id) = changed {
-            ctx.project_host.publish_group(id).await;
-            if method == "send" {
-                ctx.project_host.wake_group(id.into());
-            }
+            ctx.project_host
+                .group_committed(id.into(), method == "send");
         }
     }
     Ok(result)

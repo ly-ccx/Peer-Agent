@@ -1,6 +1,27 @@
 use super::*;
 use peer_project_agent::matter::{LiveDispatch, MatterService};
 
+// These fixtures drive the worker directly, without the daemon heartbeat.
+// Keep the original lease alive across slow tools. A takeover still fails.
+async fn with_host_heartbeat<T>(
+    host: &NativeProjectHost,
+    scope: &str,
+    run: impl std::future::Future<Output = T>,
+) -> T {
+    let epoch = host.lease_epoch(scope).unwrap();
+    tokio::pin!(run);
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(4));
+    loop {
+        tokio::select! {
+            outcome = &mut run => return outcome,
+            _ = heartbeat.tick() => {
+                assert!(matches!(host.ensure_lease(scope).unwrap(), LeaseStatus::Acquired { took_over: false }));
+                assert!(host.holds_lease_generation(scope, &epoch));
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn managed_worker_reads_bound_spec_and_edits_its_workspace() {
     let temp = tempdir().unwrap();
@@ -79,8 +100,10 @@ async fn managed_worker_reads_bound_spec_and_edits_its_workspace() {
     script.push(Box::new(|_| sse_text(r#"Note updated.
 {"scope":"managed note","method":"edit_file","evidence":"task-123456789.txt","counterexamples":"none","uncovered":"none"}"#)));
     let server = start_mock_server(script);
-    let outcome = host
-        .run_promoted_session(
+    let outcome = with_host_heartbeat(
+        &host,
+        scope,
+        host.run_promoted_session(
             scope,
             session,
             &mock_model(&server.endpoint),
@@ -88,9 +111,10 @@ async fn managed_worker_reads_bound_spec_and_edits_its_workspace() {
             &mut AutoAllowPermission,
             Some(12),
             &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         outcome.status, "completed",
         "{} {:?}",
@@ -168,16 +192,21 @@ async fn matter_worker_projects_bot_tools_and_enforces_read_only_diagnostics() {
         (false, json!([]), false),
         (false, json!(["local.file.write"]), false),
     ] {
-        check_worker_projection(read_only, required, child).await;
+        check_worker_projection(read_only, required, child, false).await;
     }
 }
 
-async fn check_worker_projection(read_only: bool, required: Value, child: bool) {
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn non_git_worker_recovers_missing_directory_in_one_episode() {
+    check_worker_projection(true, json!(["local.shell.exec"]), false, true).await;
+}
+async fn check_worker_projection(read_only: bool, required: Value, child: bool, non_git: bool) {
     use base64::Engine;
     let temp = tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let home = root.join("home");
-    let origin = root.join("project");
+    let origin = root.join(if non_git { "Wendy Marvell" } else { "project" });
     let workspace = if child {
         origin.join("src")
     } else {
@@ -204,20 +233,26 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
     )
     .unwrap();
     fs::write(workspace.join("lib.rs"), "// project source").unwrap();
-    git_cmd(&workspace, &["init", "-b", "main"]);
-    git_cmd(&workspace, &["add", "."]);
-    git_cmd(
-        &workspace,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-m",
-            "base",
-        ],
-    );
+    if non_git {
+        fs::create_dir(workspace.join("removed")).unwrap();
+        fs::remove_dir(workspace.join("removed")).unwrap();
+        fs::create_dir(workspace.join("present")).unwrap();
+    } else {
+        git_cmd(&workspace, &["init", "-b", "main"]);
+        git_cmd(&workspace, &["add", "."]);
+        git_cmd(
+            &workspace,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "base",
+            ],
+        );
+    }
     seed_injected_model(&home);
     let host = NativeProjectHost::new(&home, "test", Some(1)).unwrap();
     if child {
@@ -289,6 +324,27 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
         assert_eq!(plan["deliveryBinding"]["executionIsolation"], "worktree");
     }
     let mut script: Vec<ScriptHandler> = vec![];
+    #[cfg(target_os = "macos")]
+    let inventory = root.join("inventory");
+    #[cfg(target_os = "macos")]
+    let mut held = {
+        for dir in ["ordinary", ".ssh", "Library/Keychains", ".peer-agent"] {
+            let folder = inventory.join(dir);
+            fs::create_dir_all(&folder).unwrap();
+            if dir != "ordinary" {
+                fs::write(folder.join("private-sentinel"), [0; 65536]).unwrap();
+            }
+        }
+        let target = inventory.join("ordinary/held");
+        fs::write(&target, [1; 4096]).unwrap();
+        // A separate UID-matched process must hold the file. Core excludes its own handles.
+        tokio::process::Command::new("/bin/sleep")
+            .arg("120")
+            .stdin(fs::File::open(target).unwrap())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
     if read_only {
         let image = if child {
             let path = spec.with_file_name("managed.png");
@@ -304,6 +360,12 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
             ("bash", json!({"command":"git status --short | head"})),
             ("bash", json!({"command":"touch probe.txt"})),
             ("bash", json!({"command":"echo x>probe.txt"})),
+            #[cfg(target_os = "macos")]
+            ("bash", json!({"command":format!("du -h -d 1 {}",inventory.display())})),
+            #[cfg(target_os = "macos")]
+            ("bash", json!({"command":format!("du -sh {}/* 2>/dev/null | sort -hr | head -n 10",inventory.display())})),
+            #[cfg(target_os = "macos")]
+            ("bash", json!({"command":format!("lsof -nP +D {} 2>&1 | wc -l",inventory.display())})),
             ("read_image", json!({"path":image})),
         ]
         .into_iter()
@@ -314,20 +376,46 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
             }));
         }
     }
+    if non_git {
+        for (id, command) in [
+            ("missing", "du -sh ./removed"),
+            ("mixed", "du -sh ./removed ./present"),
+        ] {
+            script.push(Box::new(move |_| {
+                sse_tool_call(id, "bash", &json!({"command":command}))
+            }));
+        }
+    }
+    if read_only {
+        // Git must use its governed provider. A directory without a repository
+        // can still use the diagnostic pipeline after an unavailable target.
+        script.push(Box::new(move |_| {
+            if non_git {
+                sse_tool_call("recovered", "bash", &json!({"command":"ls -la | head"}))
+            } else {
+                sse_tool_call("observe", "git_query", &json!({"path":"."}))
+            }
+        }));
+    }
     script.push(Box::new(|_| sse_text("Inspected the repository.")));
     let server = start_mock_server(script);
-    let outcome = host
-        .run_promoted_session(
+    let outcome = with_host_heartbeat(
+        &host,
+        scope,
+        host.run_promoted_session(
             scope,
             session,
             &mock_model(&server.endpoint),
             None,
             &mut NoShellApproval,
-            Some(12),
+            Some(if non_git { 15 } else { 13 }),
             &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .unwrap();
+    #[cfg(target_os = "macos")]
+    held.kill().await.unwrap();
     let requests = server.requests.lock().unwrap();
     assert!(
         !requests.is_empty(),
@@ -351,7 +439,6 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
         "web_search",
         "web_fetch",
         "bash",
-        "shell_stop",
         "read_tool_result",
         "skill__demo",
         "mcp__docs__inspect",
@@ -359,7 +446,13 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
         assert!(names.contains(&name), "{name} missing in {names:?}");
     }
     assert!(!names.contains(&"list_dir") && !names.contains(&"run_command"));
-    for name in ["write_file", "edit_file", "mcp__docs__publish"] {
+    // A read-only diagnostic cannot create or control a background shell.
+    for name in [
+        "write_file",
+        "edit_file",
+        "mcp__docs__publish",
+        "shell_stop",
+    ] {
         assert_eq!(names.contains(&name), !read_only, "{name} {names:?}");
     }
     assert_eq!(
@@ -405,10 +498,65 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
         .filter(|s| s["type"] == "tool-call")
         .map(|s| &s["result"])
         .collect();
-    assert_eq!(results.len(), 7, "{results:?}");
+    assert_eq!(
+        results.len(),
+        if non_git {
+            13
+        } else if cfg!(target_os = "macos") {
+            11
+        } else {
+            8
+        },
+        "{results:?}"
+    );
+    #[cfg(target_os = "macos")]
+    for (i, result) in results[6..9].iter().enumerate() {
+        let output = result["output"]["stdout"].as_str().unwrap_or_default();
+        assert_eq!(
+            output.matches("已自动跳过系统隐私目录").count(),
+            1,
+            "{result}"
+        );
+        for sensitive in [".ssh", "Keychains", ".peer-agent", "private-sentinel"] {
+            assert!(!output.contains(sensitive), "{output}");
+        }
+        if i == 2 {
+            assert!(
+                output.contains("仅检查当前用户进程") && output.starts_with("1\n"),
+                "{output}"
+            );
+        } else {
+            assert!(
+                output.contains("ordinary") && !output.contains("64.0"),
+                "{output}"
+            );
+        }
+    }
     for (i, result) in results.iter().enumerate() {
         assert!(result["evidence"].is_object(), "{result}");
-        if matches!(i, 4 | 5) {
+        if non_git && i == 10 {
+            assert_eq!(result["error"]["code"], "directory_unavailable");
+            assert_eq!(result["evidence"]["dispatchOutcome"], "not_dispatched");
+            continue;
+        }
+        if non_git && i == 11 {
+            assert_eq!(result["output"]["partial"], true);
+            assert!(
+                result["output"]["stdout"]
+                    .as_str()
+                    .unwrap()
+                    .contains("present")
+            );
+            assert!(!format!("{results:?}").contains("git_path_not_found"));
+        }
+        if i == 3 {
+            assert_eq!(
+                result["output"]["reason"], "adapter_unavailable",
+                "{result}"
+            );
+            assert_eq!(result["output"]["dispatched"], false, "{result}");
+        }
+        if matches!(i, 3..=5) {
             assert_eq!(result["status"], "denied", "{result}");
             assert!(
                 result.to_string().contains("read_only_shell_denied"),
@@ -430,6 +578,13 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
             );
         }
     }
-    assert!(requests.last().unwrap().to_string().contains(png));
+    // Image payload is scoped to the request immediately after read_image.
+    let image_request = requests.len() - if non_git { 4 } else { 2 };
+    assert!(requests[image_request].to_string().contains(png));
+    assert!(
+        requests[image_request + 1..]
+            .iter()
+            .all(|req| !req.to_string().contains(png))
+    );
     assert!(!format!("{results:?}").contains(png));
 }

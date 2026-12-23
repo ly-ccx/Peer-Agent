@@ -1,4 +1,4 @@
-//! 4-group 11-section Settings Center navigation (`224pt` fixed width, zero horizontal
+//! 4-group 10-section Settings Center navigation (`224pt` fixed width, zero horizontal
 //! dividers, keyword search filter, and 3 compatibility aliases per ADR 166 §4.2).
 
 #![forbid(unsafe_code)]
@@ -62,15 +62,11 @@ pub fn filter_settings_groups(zh: bool, query: &str) -> Vec<SettingsNavGroup> {
             &[
                 (
                     SettingsSection::Runtimes,
-                    "runtimes engine codex claude gemini peer 执行引擎 运行时 安装 进程池",
+                    "runtimes engine codex claude gemini peer 执行引擎 运行时 安装 进程池 新建 默认 备选",
                 ),
                 (
                     SettingsSection::Providers,
                     "providers model models api key oauth pkce device budget billing 模型提供商 渠道 授权 预算 校准",
-                ),
-                (
-                    SettingsSection::Routing,
-                    "routing role fallback effort 模型分工 路由 备选 角色 思考力度",
                 ),
                 (
                     SettingsSection::Usage,
@@ -221,7 +217,7 @@ pub fn settings_nav_sidebar(
                     ),
             ),
         )
-        // Scrollable 4-group 11-section list (zero horizontal rules)
+        // Scrollable 4-group 10-section list (zero horizontal rules)
         .child(
             scroll()
                 .flex_1()
@@ -313,12 +309,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_navigation_exposes_exact_11_sections_and_resolves_3_aliases() {
-        assert_eq!(SettingsSection::ALL.len(), 11);
+    fn settings_navigation_exposes_exact_10_sections_and_resolves_4_aliases() {
+        assert_eq!(
+            resolve_settings_section("routing"),
+            (SettingsSection::Runtimes, false)
+        );
+        assert_eq!(SettingsSection::ALL.len(), 10);
         let groups = filter_settings_groups(true, "");
         assert_eq!(groups.len(), 4);
         let total_items: usize = groups.iter().map(|g| g.items.len()).sum();
-        assert_eq!(total_items, 11);
+        assert_eq!(total_items, 10);
 
         assert_eq!(
             resolve_settings_section("git"),

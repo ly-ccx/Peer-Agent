@@ -129,8 +129,10 @@ pub use conversation_write::{
     ContextBoundaryCommit, ConversationModelSelection, MessageCommit, NewConversation,
     NewProjectConversation,
 };
+mod authority_events;
 mod bound_directory;
 mod lease;
+pub use authority_events::AuthorityEvents;
 pub use bound_directory::BoundDirectory;
 mod lock;
 mod policy;
@@ -165,6 +167,8 @@ pub use lease::{
     HostLeaseStore, HostSurface, LeaseToken,
 };
 pub use lock::DirectoryLock;
+#[cfg(unix)]
+pub use lock::pid_is_dead;
 pub use policy::vault_rules;
 pub use policy::{PolicyInitialization, PolicyStore, PolicyUpdateError};
 use std::fmt;

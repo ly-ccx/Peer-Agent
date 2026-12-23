@@ -8,6 +8,7 @@ pub(super) fn fields(method: &str) -> Option<(&'static [&'static str], bool)> {
                 "matterId",
                 "revision",
                 "specRef",
+                "profile",
                 "runtimeSpec",
                 "accessMode",
                 "workspaceBinding",

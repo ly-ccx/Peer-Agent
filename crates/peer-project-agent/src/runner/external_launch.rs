@@ -40,32 +40,34 @@ pub(crate) struct ExternalTurn<'a> {
     pub matter_host: Option<MatterControlHost>,
 }
 
-pub(crate) const STEWARD_CONTEXT_NOTE: &str = "This engine does not support Peer Control MCP. Cross-project steward tools are unavailable; conversation and sandbox file access still work.";
-
 /// Keep this sentence aligned with `DIRECT_LEAD_INSTRUCTIONS` in peer-runtime
 /// and starting with `"You are this project's lead."`.
 pub(crate) const DIRECT_LEAD_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use Peer Control MCP tools listed for this turn to inspect, dispatch, steer, cancel, or settle Peer Matters and background workers; do not use private engine task tools (such as manage_task) for Peer Matters. When dispatch is available, write clear goals, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can inspect them read-only via listed read tools), and external read-only reference paths into spec_body; summarize key external rules in spec_body when not in FullLocal. Use only tools listed for this turn. Do not invent a tool that is not in that list. Managed goal-plans/worktrees/ belong to their Matter and authorized worker. Use Peer Control to dispatch, inspect, or cancel their work and never directly edit those worktrees with engine file tools.";
 
 const DIRECT_LEAD_NO_MCP_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list.";
 
-const DIRECT_LEAD_WITHOUT_CONTROL: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list. This engine does not support Peer Control MCP. Cross-project steward tools are unavailable; conversation and sandbox file access still work.";
-
 const EXTERNAL_MATTER_CONTEXT_MAX_BYTES: usize = 2048;
-
 fn direct_context_note(
     role: HarnessRole,
     matter_thread: bool,
-    mcp: bool,
-    is_global: bool,
+    global: bool,
+    plan: Option<&peer_runtime::harness::ControlPlan>,
 ) -> Option<&'static str> {
-    let lead = matches!(role, HarnessRole::Direct) && !matter_thread;
-    let steward = !mcp && is_global;
-    match (lead, steward, mcp) {
-        (true, true, _) => Some(DIRECT_LEAD_WITHOUT_CONTROL),
-        (true, false, true) => Some(DIRECT_LEAD_NOTE),
-        (true, false, false) => Some(DIRECT_LEAD_NO_MCP_NOTE),
-        (false, true, _) => Some(STEWARD_CONTEXT_NOTE),
-        (false, false, _) => None,
+    if !matches!(role, HarnessRole::Direct) || matter_thread {
+        return None;
+    }
+    if global {
+        return Some(
+            "You are the global Peer Bot. Use only the tools listed for this turn. Cross-project actions require their own authorization.",
+        );
+    }
+    if plan.is_some_and(|p| {
+        p.mode() == peer_runtime::harness::ControlSurfaceMode::FullMcp
+            && p.tools().contains(&ControlTool::MatterDispatch)
+    }) {
+        Some(DIRECT_LEAD_NOTE)
+    } else {
+        Some(DIRECT_LEAD_NO_MCP_NOTE)
     }
 }
 
@@ -170,17 +172,17 @@ impl ExternalTurn<'_> {
         )
         .await
         .map_err(ProjectError::code)?;
-        let profile = BotProfileStore::new(self.home).read(self.workspace);
+        let profile = BotProfileStore::new(self.home).read_strict(self.workspace)?;
         let is_global = profile.as_ref().is_some_and(BotProfile::is_global);
         let isolated = super::logical::current(self.conversation).is_some_and(|t| t.isolated_wake);
         let verifier = matches!(self.role, HarnessRole::Worker)
             && self.matter.is_none()
             && self.matter_run_id.is_none();
-        let mcp = !isolated
-            && !verifier
-            && (instance.manifest().capabilities.mcp_injection
-                || instance.manifest().capabilities.managed_cli_control);
-        let base_note = direct_context_note(self.role, self.matter.is_some(), false, is_global);
+        let excluded = isolated
+            || verifier
+            || instance.manifest().category
+                == peer_protocol::runtime_manifest::RuntimeCategory::Builtin;
+        let base_note = direct_context_note(self.role, self.matter.is_some(), is_global, None);
         let matter_summary = (!isolated)
             .then(|| self.render_external_matter_context())
             .flatten();
@@ -192,7 +194,7 @@ impl ExternalTurn<'_> {
             run: self.matter_run_id.unwrap_or(&identity.run_id).into(),
             attempt: identity.attempt_id.clone(),
         };
-        if !mcp {
+        if excluded {
             return Ok(ExternalLaunch {
                 resources: observe(launch),
                 control: None,
@@ -212,10 +214,13 @@ impl ExternalTurn<'_> {
         };
         let is_direct = matches!(self.role, HarnessRole::Direct);
         let matter_host = is_direct.then(|| self.matter_host.clone()).flatten();
+        let lead_write = matter_host.as_ref().is_some_and(|h| {
+            h.holds_lease && h.control != super::external_control::LeadControl::Denied
+        });
         if is_direct {
             allowed_tools.insert(ControlTool::MatterList);
             allowed_tools.insert(ControlTool::MatterRead);
-            if permission_tier != RuntimePermissionLevel::Readonly && matter_host.is_some() {
+            if permission_tier != RuntimePermissionLevel::Readonly && lead_write {
                 allowed_tools.insert(ControlTool::MatterDispatch);
                 allowed_tools.insert(ControlTool::MatterPost);
                 allowed_tools.insert(ControlTool::MatterCancel);
@@ -227,7 +232,7 @@ impl ExternalTurn<'_> {
             allowed_tools.insert(ControlTool::MatterRead);
         }
         if permission_tier != RuntimePermissionLevel::Readonly {
-            if policy.allows_collection() {
+            if policy.allows_collection() && (!is_direct || lead_write) {
                 allowed_tools.insert(ControlTool::MemoryPropose);
             }
             if !is_direct && self.matter.is_some() {
@@ -241,6 +246,7 @@ impl ExternalTurn<'_> {
             .unwrap_or(identity.run_id.as_str())
             .to_owned();
         let mut scope = McpScopeSpec {
+            group_principal: None,
             bot_id: self.workspace.into(),
             workspace_id: self.workspace.into(),
             run_id: run_id.clone(),
@@ -272,12 +278,15 @@ impl ExternalTurn<'_> {
         if is_global && self.steward.is_some() {
             scope.allowed_tools.insert(ControlTool::GlobalBotsList);
             scope.allowed_tools.insert(ControlTool::GlobalBotInspect);
-            if permission_tier != RuntimePermissionLevel::Readonly {
+            if lead_write && permission_tier != RuntimePermissionLevel::Readonly {
                 scope.allowed_tools.insert(ControlTool::GlobalBotCreate);
                 scope.allowed_tools.insert(ControlTool::RoutineManage);
             }
             let recipients = mail_recipients(self.home, self.workspace);
-            if !recipients.is_empty() {
+            if lead_write
+                && permission_tier != RuntimePermissionLevel::Readonly
+                && !recipients.is_empty()
+            {
                 scope.mail = Some(peer_runtime::control_mcp::MailScope {
                     allowed_recipients: recipients,
                     parent_delivery_id: None,
@@ -291,6 +300,34 @@ impl ExternalTurn<'_> {
             && host.holds_lease
             && host.control != super::external_control::LeadControl::Denied
         {
+            if scope.matter_id.is_none()
+                && !host.anchors.is_empty()
+                && matches!(self.role, HarnessRole::Direct)
+                && let Some(access) =
+                    super::logical::current(self.conversation).and_then(|t| t.group_access)
+            {
+                scope.group_principal = Some(self.workspace.into());
+                scope.session_id = None;
+                scope
+                    .allowed_tools
+                    .extend([ControlTool::GroupList, ControlTool::GroupRead]);
+                if access.writes() && permission_tier != RuntimePermissionLevel::Readonly {
+                    scope
+                        .allowed_tools
+                        .extend([ControlTool::GroupSend, ControlTool::GroupCreate]);
+                }
+            }
+            if scope.matter_id.is_none()
+                && super::logical::current(self.conversation).is_some_and(|t| t.roster_user)
+                && !host.anchors.is_empty()
+            {
+                scope.allowed_tools.insert(ControlTool::BotRosterList);
+                if permission_tier != RuntimePermissionLevel::Readonly {
+                    scope
+                        .allowed_tools
+                        .extend([ControlTool::BotRosterUpsert, ControlTool::BotRosterRemove]);
+                }
+            }
             scope.allowed_tools.extend([
                 ControlTool::HostLeaseStatus,
                 ControlTool::ProjectSearch,
@@ -327,6 +364,11 @@ impl ExternalTurn<'_> {
                 ]);
                 if !is_global && ControlTool::MatterAsk.mounted() {
                     scope.allowed_tools.insert(ControlTool::MatterAsk);
+                    if super::logical::current(self.conversation)
+                        .is_some_and(|t| t.owner_reply.is_some())
+                    {
+                        scope.allowed_tools.insert(ControlTool::MatterCiteReply);
+                    }
                 }
                 if host.control == super::external_control::LeadControl::UserRequest
                     && !is_global
@@ -338,20 +380,34 @@ impl ExternalTurn<'_> {
             }
         }
         use peer_runtime::harness::{ControlPlan, ControlSurfaceMode};
-        let plan = ControlPlan::prepare(instance, &scope, self.root).await;
+        let plan = ControlPlan::prepare(instance, &scope, self.root).map_err(|code| {
+            ProjectError::new(
+                code,
+                match code {
+                    "runtime_control_empty" => "当前身份没有可用的受控工具，任务尚未发送。",
+                    "runtime_control_approval_unavailable" => {
+                        "引擎无法安全转交审批，任务尚未发送。"
+                    }
+                    _ => "引擎没有可用的受控工具连接，请检查引擎配置。任务尚未发送。",
+                },
+            )
+        })?;
         let mode = plan.mode();
         if mode == ControlSurfaceMode::None {
-            return Ok(ExternalLaunch {
-                resources: observe(launch),
-                control: None,
-                context_note,
-            });
+            return Err(ProjectError::code("runtime_control_unavailable"));
         }
         scope.allowed_tools = plan.tools().clone();
+        let fingerprint = plan.fingerprint(instance, &scope, is_global).await;
         let capabilities = project_control_capabilities(&scope);
-        let base = direct_context_note(self.role, self.matter.is_some(), false, false);
+        let base = direct_context_note(self.role, self.matter.is_some(), is_global, Some(&plan));
         let context_note = compose_context_note(base, matter_summary.as_deref());
         let syntax = crate::system_context::external_control_context(&plan);
+        let syntax = if scope.allowed_tools.contains(&ControlTool::BotRosterList) {
+            crate::subagent_roster::external_context(&syntax, self.home, self.workspace)
+        } else {
+            syntax
+        };
+
         let context_note = compose_context_note(context_note.as_deref(), Some(&syntax));
         launch
             .mount_plan(
@@ -379,6 +435,7 @@ impl ExternalTurn<'_> {
         Ok(ExternalLaunch {
             resources: observe(launch),
             control: Some(ControlProjection {
+                fingerprint,
                 capabilities,
                 mode,
                 provider,
@@ -468,14 +525,14 @@ pub(crate) fn render_active_matter_summary(home: &Path, workspace: &str) -> Opti
                 };
             }
             if detail["matter"]["latestReportArtifact"].is_object() {
-                report_part = "ready (use matter_read with include_report=true)".into();
+                report_part = "ready".into();
             }
         }
         let line = format!(
             "\n- #{number} [{lifecycle}/{status}, rev={revision}] \"{title}\" (id={matter_id}, run={run_part}, report={report_part})"
         );
         if out.len() + line.len() > EXTERNAL_MATTER_CONTEXT_MAX_BYTES {
-            let suffix = "\n- ...(truncated; call matter_list for full list)";
+            let suffix = "\n- ...(truncated)";
             if out.len() + suffix.len() <= EXTERNAL_MATTER_CONTEXT_MAX_BYTES {
                 out.push_str(suffix);
             }
@@ -530,6 +587,7 @@ pub(crate) fn admit_external_direct_turn(
 }
 
 pub(crate) struct ControlProjection {
+    pub fingerprint: Option<String>,
     pub mode: peer_runtime::harness::ControlSurfaceMode,
     capabilities: Vec<String>,
     provider: ExternalControlProvider,
@@ -588,28 +646,13 @@ mod tests {
         assert!(!DIRECT_LEAD_NOTE.contains("spawn_session"));
         assert!(DIRECT_LEAD_NOTE.contains("facts this turn actually observed"));
         assert!(DIRECT_LEAD_NOTE.contains("Do not invent a tool"));
-        assert!(!DIRECT_LEAD_WITHOUT_CONTROL.contains("matter_dispatch"));
-        assert!(DIRECT_LEAD_WITHOUT_CONTROL.contains(STEWARD_CONTEXT_NOTE));
-        assert_eq!(
-            direct_context_note(HarnessRole::Direct, false, true, false),
-            Some(DIRECT_LEAD_NOTE)
+        assert!(
+            direct_context_note(HarnessRole::Direct, false, true, None)
+                .unwrap()
+                .contains("global Peer Bot")
         );
-        assert_eq!(
-            direct_context_note(HarnessRole::Direct, false, false, false),
-            Some(DIRECT_LEAD_NO_MCP_NOTE)
-        );
-        assert_eq!(
-            direct_context_note(HarnessRole::Direct, false, false, true),
-            Some(DIRECT_LEAD_WITHOUT_CONTROL)
-        );
-        assert_eq!(
-            direct_context_note(HarnessRole::Worker, false, true, false),
-            None
-        );
-        assert_eq!(
-            direct_context_note(HarnessRole::Direct, true, true, false),
-            None
-        );
+        assert!(direct_context_note(HarnessRole::Worker, false, true, None).is_none());
+        assert!(direct_context_note(HarnessRole::Direct, true, false, None).is_none());
         let prompt = with_context_note(Some(DIRECT_LEAD_NOTE), "Fix the card layout.".into());
         assert!(prompt.starts_with("You are this project's lead."));
         assert!(prompt.ends_with("Fix the card layout."));
@@ -758,9 +801,12 @@ mod tests {
         assert!(note.starts_with("You are this project's lead."));
         assert!(note.contains("#1 "));
         assert!(note.contains("Card layout verification"));
-        assert!(direct_full.control.is_none());
+        assert_eq!(
+            direct_full.control.unwrap().mode,
+            peer_runtime::harness::ControlSurfaceMode::FullMcp
+        );
         assert!(!note.contains("peer agent-context"));
-        assert!(!note.contains("Peer Control MCP tools"));
+        assert!(note.contains("Peer Control MCP tools") && note.contains("matter_dispatch"));
 
         // Direct + ReadOnly: only matter_list and matter_read are exposed.
         let direct_ro = ExternalTurn {
@@ -819,7 +865,8 @@ mod tests {
         .launch_resources(&instance, &identity, &cancel)
         .await
         .unwrap();
-        assert!(worker.context_note.is_none());
-        assert!(worker.control.is_none());
+        let note = worker.context_note.unwrap();
+        assert!(note.contains("matter_submit") && !note.contains("matter_dispatch"));
+        assert!(worker.control.unwrap().has_matter_submit());
     }
 }

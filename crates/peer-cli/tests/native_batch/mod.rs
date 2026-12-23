@@ -78,8 +78,20 @@ fn actual_ts_batch_vectors_preserve_partial_failure_order_and_duplicate_hits() {
         .iter()
         .filter(|c| !c["output"].is_null())
     {
+        // A sibling of the fixture workspace is inside the protected data
+        // home. Keep the outside lane genuinely external to both roots.
+        let root = tempfile::tempdir().unwrap();
+        let mut input = case["input"].clone();
+        let mut expected = case["output"].clone();
+        if case["name"] == "outside" {
+            let name = root.path().file_name().unwrap().to_str().unwrap();
+            let body = data["files"]["../outside/other.txt"].as_str().unwrap();
+            std::fs::write(root.path().join("other.txt"), body).unwrap();
+            input["queries"][0]["path"] = json!(root.path());
+            expected["aggregated"]["matches"][0]["path"] = json!(format!("../../{name}/other.txt"));
+        }
         let server = Server::new(vec![
-            reply_tool("batch_search", case["input"].clone()),
+            reply_tool("batch_search", input),
             reply_text("Batch facts received."),
         ]);
         let f = Fixture::new(&server);
@@ -94,7 +106,6 @@ fn actual_ts_batch_vectors_preserve_partial_failure_order_and_duplicate_hits() {
         let h = f.history();
         let tool = h.iter().find(|m| m["segments"].is_array()).unwrap();
         let result = &tool["segments"][0]["result"];
-        let mut expected = case["output"].clone();
         // Original OS-dependent errors remain in the oracle resource. The
         // native FileProvider reports the registered stable missing-path code.
         for lane in expected["lanes"].as_array_mut().unwrap() {

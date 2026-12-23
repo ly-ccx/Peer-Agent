@@ -11,6 +11,8 @@ mod external_checkout_tests;
 #[cfg(test)]
 mod idle_tests;
 
+type DispatchIndex = std::collections::HashMap<String, (String, String)>;
+
 impl MatterError {
     pub(crate) fn project_error(self) -> ProjectError {
         let code = match self {
@@ -148,14 +150,18 @@ impl MatterService {
     ) -> Result<Vec<Value>> {
         supervisor.recover_worker_fences(scope);
         let mut changed = self.resume_handoffs(supervisor, scope)?;
+        let mut operations = None;
         for intent in self.outbox(scope)? {
             match intent.kind.as_str() {
                 "dispatch_run" => {
-                    if let Some(receipt) = self.reconcile_dispatch(supervisor, scope, &intent)? {
+                    if let Some(receipt) =
+                        self.reconcile_dispatch(supervisor, scope, &intent, &mut operations)?
+                    {
                         changed.push(receipt);
                     }
                 }
                 "stop_run" => {
+                    operations = None;
                     self.stop_runs(supervisor, scope, &intent)?;
                     if let Some(change) = self.finish_cancellation(scope, &intent.matter_id)? {
                         changed.push(change);
@@ -191,8 +197,10 @@ impl MatterService {
         supervisor: &SessionSupervisor,
         scope: &str,
         intent: &OutboxIntent,
+        operations: &mut Option<DispatchIndex>,
     ) -> Result<Option<Value>> {
         if intent.state == "pending" {
+            *operations = None;
             // Pending means the effect was never admitted. Do not replay a write
             // from a prior cognition turn. That turn's operation keeps its identity.
             self.settle(scope, intent)?;
@@ -201,9 +209,19 @@ impl MatterService {
         let Some(operation) = intent.payload["operationId"].as_str() else {
             return Ok(None);
         };
-        for plan in supervisor.workspace_matter_plans(scope) {
+        if operations.is_none() {
+            *operations = Some(self.store.worker_operations(scope)?);
+        }
+        if let Some((matter, plan_id)) = operations.as_ref().and_then(|index| index.get(operation))
+            && matter == &intent.matter_id
+        {
+            let plan = supervisor
+                .read_plan(plan_id)
+                .map_err(MatterError::RuntimeRejected)?;
+            *operations = None;
             let origin = &plan["delegationOrigin"];
-            if origin["matterId"] == intent.matter_id
+            if origin["workspaceId"] == scope
+                && origin["matterId"] == intent.matter_id
                 && origin["matterDispatchOperation"] == operation
             {
                 let summary = supervisor.summarize(&plan);
@@ -233,9 +251,11 @@ impl MatterService {
         // Keep unknown effects fenced unless the frozen brief proves this call
         // could not have reached the supervisor and there is no matching plan.
         if self.rejected_initial_dispatch(scope, intent)? {
+            *operations = None;
             return self.settle_rejected_dispatch(scope, operation, intent);
         }
         if intent.state == "dispatched" {
+            *operations = None;
             self.store.write(scope, |tx| -> Result<()> {
                 tx.set_intent_state(intent.id, "dispatched", "unknown")?;
                 Ok(())

@@ -10,6 +10,7 @@ pub enum Installation {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InstallLog {
     pub phase: String,
+    pub probe_target: Option<String>,
     pub login_target: Option<String>,
     pub lines: std::collections::VecDeque<String>,
     pub truncated: bool,
@@ -138,7 +139,8 @@ pub(super) async fn run(
             .find(|e| e.instance_id == instance_id);
         let ready = entry.is_some_and(|e| e.admitted);
         let login = entry.is_some_and(|e| e.probe_state == "auth_required");
-        if login {
+        s.install_log.probe_target = Some(instance_id.into());
+        if !ready {
             s.install_log.login_target = Some(instance_id.into());
         }
         s.installation = Some(if ready || login {

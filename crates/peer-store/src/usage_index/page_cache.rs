@@ -7,6 +7,8 @@ static CACHE: Mutex<VecDeque<(Key, Vec<u8>)>> = Mutex::new(VecDeque::new());
 pub(super) fn install(tx: &Connection) -> Result<()> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS usage_revision(id INTEGER PRIMARY KEY CHECK(id=1),epoch BLOB NOT NULL,revision INTEGER NOT NULL);
     INSERT OR IGNORE INTO usage_revision VALUES(1,randomblob(16),0);
+    CREATE INDEX IF NOT EXISTS usage_turn ON observations(source,event,stream);
+    CREATE INDEX IF NOT EXISTS usage_page ON observations(source,fact->>'at' DESC,stream,event);
     CREATE INDEX IF NOT EXISTS usage_at ON observations(fact->>'at');")?;
     for op in ["INSERT", "DELETE", "UPDATE"] {
         tx.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS usage_change_{op} AFTER {op} ON observations BEGIN UPDATE usage_revision SET revision=revision+1 WHERE id=1; END;"))?;

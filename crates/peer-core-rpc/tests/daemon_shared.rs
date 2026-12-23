@@ -1113,3 +1113,71 @@ async fn codex_fixture(case: &str) {
 
 #[path = "../../peer-store/tests/support/pending.rs"]
 mod pending;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answered_gate_invalidates_a_second_clients_full_detail() {
+    async fn call(c: &mut DaemonClient, method: &str, p: Value) -> Value {
+        c.request(method, p).await.unwrap().unwrap()
+    }
+    let home = tempdir().unwrap();
+    let (desc, stop, server) = start_test_daemon(home.path()).await;
+    let connect = || DaemonClient::connect_descriptor(&desc, "peer-desktop", "0.1.0-test", vec![]);
+    let mut a = connect().await.unwrap();
+    let mut b = connect().await.unwrap();
+    let made = call(
+        &mut a,
+        "project.bot.create",
+        json!({"kind":"managed","displayName":"Gate regression"}),
+    )
+    .await;
+    let ws = made["workspaceId"].as_str().unwrap();
+    call(&mut a, "project.bot.hostConfigure", json!({"enabled":true})).await;
+    let created=call(&mut a,"project.matter.create",json!({"workspaceId":ws,"operationId":"make","brief":{"title":"Report","goal":"Choose","doneMeans":"Deliver"}})).await;
+    let mid = created["matterId"].as_str().unwrap();
+    let ask=call(&mut a,"project.matter.ask_gate",json!({"workspaceId":ws,"matterId":mid,"revision":1,"operationId":"ask","version":1,"contextMd":"Choose","questions":[{"questionId":"q","prompt":"Language?","options":[{"id":"cn","label":"Chinese","recommended":true},{"id":"en","label":"English"}]}]})).await;
+    assert_eq!(ask["ok"], true, "{ask}");
+    let get = json!({"workspaceId":ws,"matterId":mid,"version":1,"page":{"activityLimit":50,"runLimit":20}});
+    let before = call(&mut b, "project.matter.get", get.clone()).await;
+    assert_eq!(
+        before["matter"]["openGate"]["gateId"],
+        ask["gate"]["gateId"]
+    );
+    let bot = peer_project_agent::BotProfileStore::new(home.path())
+        .read(ws)
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let logical = peer_store::matter::v10::MatterKernelV10::open_live(home.path())
+        .unwrap()
+        .logical_for_bot(ws, &bot)
+        .unwrap()
+        .unwrap();
+    let projection=call(&mut a,"project.bot.readProjectionV1",json!({"workspaceId":ws,"botId":bot,"logicalConversationId":logical,"locale":"zh","limit":20})).await;
+    let action = projection["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["kind"] == "decision_gate")
+        .unwrap();
+    let reply=call(&mut a,"project.bot.answerDecisionGate",json!({"workspaceId":ws,"botId":bot,"logicalConversationId":logical,"operationId":"answer","actionId":action["actionId"],"expectedVersion":action["version"],"answers":[{"questionId":"q","optionId":"cn"}]})).await;
+    assert_eq!(reply["status"], "committed");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some((method, p)) = b.next_notification(Duration::from_secs(1)).await.unwrap()
+                && method == "project.matter.changed"
+                && p["workspaceId"] == ws
+                && p["matterId"] == mid
+                && p["revision"] == 3
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("no committed gate notification");
+    let after = call(&mut b, "project.matter.get", get).await;
+    assert!(after["matter"]["openGate"].is_null());
+    assert_eq!(after["matter"]["lastGate"]["status"], "answered");
+    stop.cancel();
+    server.await.unwrap().unwrap();
+}

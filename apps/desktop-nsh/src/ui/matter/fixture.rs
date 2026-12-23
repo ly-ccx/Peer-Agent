@@ -2,10 +2,56 @@
 use serde_json::{Value, json};
 pub(crate) fn suite(suffix: &str) -> bool {
     crate::ui::surface_effects::capture()
-        && std::env::var("PEER_NSH_CAPTURE_SUITE")
-            .is_ok_and(|v| v == format!("r28-{suffix}") || v == format!("r29-{suffix}"))
+        && std::env::var("PEER_NSH_CAPTURE_SUITE").is_ok_and(|v| {
+            ((suffix.starts_with("r35-")
+                || suffix.starts_with("r36-")
+                || suffix.starts_with("r37-")
+                || suffix.starts_with("r38-"))
+                && (v == suffix
+                    || suffix == "r38-subagent-model-effort-local-time"
+                        && v == "r39-regression-subagent-and-timeline"))
+                || v == format!("r34-{suffix}")
+                || v == format!("r28-{suffix}")
+                || v == format!("r29-{suffix}")
+        })
 }
 pub(super) fn worker() -> (Value, Value) {
+    let completed =
+        suite("task-workspace-completed-delivery") || suite("r36-subagent-done-orca-matter");
+    if completed
+        || suite("r36-subagent-running-trace-waterfall")
+        || suite("r37-subagent-equal-height-three-cards")
+        || suite("r38-subagent-model-effort-local-time")
+        || suite("r36-subagent-drawer-closed")
+        || suite("task-workspace-four-identities-live")
+        || suite("task-workspace-with-matter-drawer")
+    {
+        let mut window = json!([
+        {"id":"brief-1","role":"user","senderKind":"task_brief","content":"Delegated Task: 盘点本机开发缓存与临时目录\nObjective:\ndeliveryContract=\"research_report\"\n只读核对占用，排除运行中的构建。\nSuccess Criteria:\n- [manual] 标明核查时间和范围"},
+        {"id":"t1","role":"assistant","createdAt":"2026-12-22T23:08:00","segments":[{"type":"thinking","durationMs":4200,"content":"先核对目录清单"},{"type":"tool-call","tool":"read_file","result":"已读取","args":{"path":"spec.md"}},{"type":"text","content":"发现三处旧构建目录。是否排除仍在使用的 r31，仅列出其余三处？"}]},
+        {"id":"steer","role":"user","senderRole":"parent_bot","createdAt":"2026-12-22T23:09:00","content":"排除运行中的 r31，补齐以下两项后交报告。\n- 核对最后修改时间和占用情况\n- 附上可复核的只读命令"},
+        {"id":"owner","role":"user","senderRole":"user","createdAt":"2026-12-22T23:09:00","content":"顺便列一下超过 1 GB 的开发缓存，先别删。"},
+        {"id":"t2","role":"assistant","createdAt":"2026-12-22T23:09:00","live":!completed,"segments":[
+        {"type":"thinking","durationMs":4200,"captureOpen":true,"content":"收到补充指引。先排除运行中的 r31，再核对三处旧构建目录的修改时间和空间占用。\n还要单独列出超过 1 GB 的开发缓存，避免把可重新生成的缓存和项目源文件混在一起。\n如果无法查询进程占用，我会把对应目录标为未知，不作安全清理承诺。"},
+        {"type":"tool-call","tool":"read_file","args":{"path":"~/.peer-agent/project-runtime/matters/14b2/spec.md"},"result":"已读取","durationMs":18},
+        {"type":"tool-call","tool":"bash","args":{"command":"lsof +D /private/tmp/build-archive"},"captureOpen":true,"readOnly":true,"result":{"status":"denied","code":"read_only_shell_denied","dispatched":false,"reason":"process_visibility_denied"}}]}
+        ]);
+        if suite("r38-subagent-model-effort-local-time") {
+            window[1]["createdAt"] = json!("2026-12-23T03:52:00Z");
+            window[2]["createdAt"] = json!("2026-12-23T03:53:00Z");
+            window[3]["createdAt"] = json!("2026-12-23T03:54:00Z");
+            window[4]["createdAt"] = json!("2026-12-23T03:55:00Z");
+        }
+        window[4]["modelSpans"] =
+            json!([{"offsetMs":0,"durationMs":4200},{"offsetMs":4218,"durationMs":780}]);
+        window[4]["durationMs"] = json!(4998);
+        window[4]["segments"][1]["offsetMs"] = json!(4200);
+        window[4]["segments"][2]["offsetMs"] = json!(4998);
+        if completed {
+            window[4]["segments"].as_array_mut().unwrap().push(json!({"type":"text","content":"**盘点报告已整理**\n\n已排除运行中的 r31。三处旧构建目录共 3.8 GB，占用情况尚未核实，未删除任何文件。"}))
+        }
+        return (json!({"sessionId":"r28-run"}), json!({"window":window}));
+    }
     (
         json!({"workingPlan":{"epoch":0,"total":3,"completed":1,"summary":"检查导出结果","steps":[{"title":"读取项目文档"},{"title":"核对导出文件"},{"title":"整理报告"}]}}),
         json!({"window":[

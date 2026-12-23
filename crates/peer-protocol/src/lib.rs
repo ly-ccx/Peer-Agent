@@ -216,3 +216,5 @@ pub mod quiet_feed;
 pub mod verification;
 pub use quiet_feed::*;
 pub mod projection;
+
+pub mod subagent_roster;

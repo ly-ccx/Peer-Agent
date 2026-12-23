@@ -158,12 +158,26 @@ pub enum DecisionGateStatus {
     #[default]
     Open,
     Answered,
+    Cancelled,
+    Expired,
+    Unknown,
+    Pending,
+    UnknownPending,
+    Staged,
 }
 
 /// Native 「需要你拍板」 decision gate card model.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionGateCardModel {
+    #[serde(skip)]
+    pub binding: String,
+    #[serde(skip)]
+    pub number: u32,
+    #[serde(skip)]
+    pub created_at: String,
+    #[serde(skip)]
+    pub source_turn: Option<String>,
     pub gate_id: String,
     pub matter_id: String,
     #[serde(default)]
@@ -181,6 +195,15 @@ pub struct DecisionGateCardModel {
     pub answered_summary: Option<String>,
     #[serde(default)]
     pub answered_time: Option<String>,
+}
+
+impl DecisionGateCardModel {
+    pub fn row_id(&self) -> String {
+        format!(
+            "decision:{}:{}:{}",
+            self.matter_id, self.gate_id, self.question_id
+        )
+    }
 }
 
 /// Approval resolution state for tool/obligation authorization cards.
@@ -277,6 +300,8 @@ pub enum ConversationRole {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ReplyDetails {
     #[serde(skip)]
+    pub created_ms: Option<i64>,
+    #[serde(skip)]
     pub(crate) timing: TraceTiming,
     #[serde(default)]
     pub context_used: Option<u64>,
@@ -333,6 +358,7 @@ impl ReplyDetails {
                     .map(|n| format!("USD {n}"))
             });
         Self {
+            created_ms: date.map(|d| d.timestamp_millis()),
             timing: TraceTiming::read(row),
             model: meta["modelLabel"]
                 .as_str()
@@ -479,7 +505,6 @@ pub struct ReadConversationResponse {
     pub next_before: Option<String>,
     pub messages: Vec<ConversationMessage>,
     pub active_runtime: Option<RuntimeBinding>,
-    pub needs_you_banner: Option<NeedsYouBanner>,
 }
 
 /// Request payload for `project.bot.submitInput`.
@@ -544,6 +569,8 @@ pub struct DecideObligationRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerDecisionRequest {
+    #[serde(skip)]
+    pub binding: String,
     pub workspace_id: String,
     pub matter_id: String,
     pub gate_id: String,
@@ -1221,7 +1248,6 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
         next_before,
         messages,
         active_runtime,
-        needs_you_banner: None,
     }
 }
 

@@ -313,7 +313,7 @@ fn quiet_rail_opens_inspector_zero_english_enums_and_streaming_char_counter_fade
                 connected: true,
                 locale: "zh-CN".into(),
                 bots: vec![sample_bot("ws-quiet", "Peer")],
-                conversations: HashMap::from([("ws-quiet".into(), thread)]),
+                conversations: [("ws-quiet".into(), thread)].into_iter().collect(),
                 ..RuntimeSnapshot::default()
             }),
             initial_view_mode: ShellViewMode::Main,
@@ -430,6 +430,7 @@ fn virtualized_10k_message_list_maintains_o1_work_counts_and_prepend_anchor() {
             )
             .child(virtualized_message_list(
                 theme,
+                "fixture".into(),
                 strings,
                 "Peer".to_owned(),
                 messages,
@@ -528,6 +529,10 @@ fn structured_cards_decision_gate_approval_failure_and_needs_you_bar() {
         let strings = UiStrings::for_locale(Locale::ZhCn);
         let cards_sig = signal(vec![
             ConversationCard::DecisionGate(DecisionGateCardModel {
+                binding: "rendered-v1".into(),
+                number: 1,
+                created_at: String::new(),
+                source_turn: None,
                 gate_id: "g-1".to_owned(),
                 matter_id: "m-1".to_owned(),
                 question_id: "q-1".to_owned(),
@@ -571,7 +576,7 @@ fn structured_cards_decision_gate_approval_failure_and_needs_you_bar() {
 
         let banner = NeedsYouBanner {
             matter_id: "m-1".to_owned(),
-            action_id: "g-1".to_owned(),
+            action_id: "decision:m-1:g-1:q-1".to_owned(),
             summary: "离线缓存拍板等待确认".to_owned(),
             focus_decision: true,
         };
@@ -581,7 +586,7 @@ fn structured_cards_decision_gate_approval_failure_and_needs_you_bar() {
                 assert_eq!(mid, "m-1");
                 OPENED_MATTER.fetch_add(1, Ordering::SeqCst);
             }),
-            on_answer_decision: Rc::new(move |_mid, gid, _qid, opt, _txt, summary| {
+            on_answer_decision: Rc::new(move |_mid, gid, _qid, opt, _txt, binding| {
                 assert_eq!(gid, "g-1");
                 assert_eq!(opt.as_deref(), Some("opt-yes"));
                 ANSWERED.fetch_add(1, Ordering::SeqCst);
@@ -591,7 +596,12 @@ fn structured_cards_decision_gate_approval_failure_and_needs_you_bar() {
                             && g.gate_id == gid
                         {
                             g.status = DecisionGateStatus::Answered;
-                            g.answered_summary = Some(summary.clone());
+                            assert_eq!(binding, g.binding);
+                            g.answered_summary = g
+                                .options
+                                .iter()
+                                .find(|o| Some(&o.id) == opt.as_ref())
+                                .map(|o| o.label.clone());
                             g.answered_time = Some("10:05".to_owned());
                         }
                     }
@@ -632,7 +642,10 @@ fn structured_cards_decision_gate_approval_failure_and_needs_you_bar() {
                 theme,
                 strings,
                 &banner,
-                Rc::clone(&cbs.on_open_matter),
+                Rc::new(|row| {
+                    assert_eq!(row, "decision:m-1:g-1:q-1");
+                    OPENED_MATTER.fetch_add(1, Ordering::SeqCst);
+                }),
             ))
     }
 
@@ -642,7 +655,8 @@ fn structured_cards_decision_gate_approval_failure_and_needs_you_bar() {
     app.first_render().expect("first render");
 
     // 1. Decision Gate option click -> collapses into single-line `已拍板` bar.
-    app.wait_for("需要你拍板").expect("decision gate rendered");
+    app.wait_for("需要你拍板 · #1")
+        .expect("numbered decision gate rendered");
     app.press("启用双键缓存").expect("click recommended option");
     app.wait_for("已拍板 · 10:05 · 启用双键缓存")
         .expect("decision gate collapsed to answered compact bar");
@@ -656,14 +670,19 @@ fn structured_cards_decision_gate_approval_failure_and_needs_you_bar() {
 
     // 3. In-Place Failure Card redacted diagnostics disclosure + Retry.
     assert!(!app.shows("diag-7788"), "diagnostics collapsed by default");
-    app.press("查看原因").expect("expand diagnostics");
-    app.wait_for("diag-7788")
-        .expect("redacted diagnostics shown");
+    app.press("查看详情").expect("expand diagnostics");
+    app.wait_for("复制诊断信息").expect("safe details shown");
+    assert!(!app.shows("diag-7788") && !app.shows("UPSTREAM_TIMEOUT") && !app.shows("诊断编号"));
+    app.press("复制诊断信息").expect("copy diagnostic");
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("causeCode=upstream_timeout\ndiagnosticId=diag-7788")
+    );
     app.press("重试").expect("click retry");
     assert_eq!(RETRIED.load(Ordering::SeqCst), 1);
 
-    // 4. Bottom single-line NeedsYou bar -> opens Work Panel.
-    app.press("打开").expect("open blocked matter");
+    // The reminder locates the exact rendered decision row.
+    app.press("去拍板").expect("locate decision");
     assert_eq!(OPENED_MATTER.load(Ordering::SeqCst), 1);
 }
 

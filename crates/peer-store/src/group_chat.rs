@@ -599,6 +599,8 @@ mod tests {
         let id = Uuid::new_v4().to_string();
         let at = "2026-12-03T00:00:00Z";
         let mut meta = GroupChatMeta {
+            created_by_bot_id: None,
+            created_by_name: None,
             id: id.clone(),
             title: "Project chat".into(),
             description: String::new(),

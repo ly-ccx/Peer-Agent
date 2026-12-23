@@ -408,6 +408,7 @@ fn current_schema_version(doc: &Map<String, Value>) -> i64 {
 fn reconcile_workspace_identity(
     mut doc: Map<String, Value>,
     data_home: &Path,
+    projected: Option<&mut Option<Vec<Value>>>,
 ) -> (Map<String, Value>, bool) {
     if current_schema_version(&doc) < 2 {
         return (doc, false);
@@ -433,6 +434,20 @@ fn reconcile_workspace_identity(
             .map(|(a, b, c)| (a.as_deref(), b.as_deref(), c.as_deref()))
             .collect();
         if let Ok(entries) = registry.sync_workspaces(&borrowed) {
+            if let Some(output) = projected {
+                *output = Some(
+                    ws_list
+                        .iter()
+                        .zip(&entries)
+                        .filter_map(|(raw, entry)| {
+                            crate::workspace_rpc::project_workspace_entry(
+                                raw,
+                                entry.as_ref()?.workspace_id.clone(),
+                            )
+                        })
+                        .collect(),
+                );
+            }
             let mut ws_changed = false;
             let mut next_ws = Vec::with_capacity(ws_list.len());
             for (ws, maybe_entry) in ws_list.into_iter().zip(entries) {
@@ -563,6 +578,7 @@ fn backup_and_prune_settings(settings_file: &Path, from_version: i64) -> std::io
 fn load_migrated_settings_locked(
     lock: &DirectoryLock,
     data_home: &Path,
+    projected: Option<&mut Option<Vec<Value>>>,
 ) -> Result<Map<String, Value>, RpcError> {
     let file = settings_path(data_home);
     if !file.exists() {
@@ -603,7 +619,7 @@ fn load_migrated_settings_locked(
     }
     if version < 2 {
         next.insert("schemaVersion".into(), json!(2));
-        let (reconciled, _) = reconcile_workspace_identity(next, data_home);
+        let (reconciled, _) = reconcile_workspace_identity(next, data_home, None);
         next = reconciled;
         version = 2;
         applied.push(2);
@@ -630,7 +646,7 @@ fn load_migrated_settings_locked(
 
     let mut changed = !applied.is_empty();
     if (2..=SETTINGS_SCHEMA_VERSION).contains(&version) {
-        let (reconciled, repaired) = reconcile_workspace_identity(next, data_home);
+        let (reconciled, repaired) = reconcile_workspace_identity(next, data_home, projected);
         next = reconciled;
         changed = changed || repaired;
     }
@@ -648,7 +664,7 @@ pub(crate) fn read_settings(data_home: &Path) -> Result<Value, RpcError> {
         return Ok(Value::Object(Map::new()));
     }
     let lock = acquire_settings_lock(data_home)?;
-    let map = load_migrated_settings_locked(&lock, data_home)?;
+    let map = load_migrated_settings_locked(&lock, data_home, None)?;
     Ok(Value::Object(map))
 }
 
@@ -837,7 +853,7 @@ pub(crate) fn merge_settings_raw(
         }
     }
 
-    let before = load_migrated_settings_locked(&lock, data_home)?;
+    let before = load_migrated_settings_locked(&lock, data_home, None)?;
     let mut update = strip_retired_shortcuts(partial);
     update.remove("memory");
 
@@ -1336,6 +1352,28 @@ fn read_pending_task(
 // ---------------------------------------------------------------------------
 // Public RPC Handlers
 // ---------------------------------------------------------------------------
+
+pub(crate) async fn startup_settings(ctx: &ServerContext) -> Result<Value, RpcError> {
+    let home = ctx.config.data_home.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut projected = None;
+        let settings = {
+            let lock = acquire_settings_lock(&home)?;
+            Value::Object(load_migrated_settings_locked(
+                &lock,
+                &home,
+                Some(&mut projected),
+            )?)
+        };
+        let workspaces = match projected {
+            Some(workspaces) => workspaces,
+            None => crate::workspace_rpc::configured_workspaces(&home, &settings)?,
+        };
+        Ok(json!({"settings":settings,"configuredWorkspaces":workspaces}))
+    })
+    .await
+    .map_err(|_| RpcError::internal_error("settings read task failed"))?
+}
 
 pub(crate) async fn handle_settings_get(ctx: &ServerContext) -> Result<Value, RpcError> {
     let home = ctx.config.data_home.clone();

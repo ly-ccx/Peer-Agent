@@ -107,14 +107,14 @@ impl ProjectHostRuntime {
                     .transaction(|tx| Ok((tx.next_due(at)?, tx.maintenance_due(at)?)))
                 {
                     Ok((due, false)) if !retry => due.map_or(remaining, |t| {
-                        Duration::from_millis((t - at).max(1) as u64).min(remaining)
+                        Duration::from_millis(t.saturating_sub(at).max(100) as u64).min(remaining)
                     }),
                     // Outstanding ownership, busy recipients and failed reads still need recovery.
                     other => Duration::from_millis(
                         other
                             .ok()
                             .and_then(|(due, _)| due)
-                            .map_or(1000, |t| (t - at).clamp(1, 1000))
+                            .map_or(1000, |t| t.saturating_sub(at).clamp(100, 1000))
                             as u64,
                     ),
                 };

@@ -148,6 +148,8 @@ pub struct UiStrings {
     pub view_matter_link: &'static str,
     pub recommended_badge: &'static str,
     pub free_text_placeholder: &'static str,
+    pub draft_rerun: &'static str,
+    pub draft_rerun_prompt: &'static str,
     pub submit_decision: &'static str,
     pub approval_heading: &'static str,
     pub obligation_heading: &'static str,
@@ -161,9 +163,6 @@ pub struct UiStrings {
     pub handoff_accept: &'static str,
     pub failure_view_reason: &'static str,
     pub failure_hide_reason: &'static str,
-    pub failure_stage_label: &'static str,
-    pub failure_cause_label: &'static str,
-    pub failure_diag_label: &'static str,
     pub needs_you_bar_prefix: &'static str,
     pub needs_you_bar_open: &'static str,
     pub you_sender: &'static str,
@@ -413,6 +412,8 @@ impl UiStrings {
                 view_matter_link: "查看任务书",
                 recommended_badge: "推荐",
                 free_text_placeholder: "自由输入回复…",
+                draft_rerun: "起草重跑",
+                draft_rerun_prompt: "请先核对已完成的部分，确认安全后重新执行本任务。",
                 submit_decision: "提交决定",
                 approval_heading: "工具授权请求",
                 obligation_heading: "义务确认授权",
@@ -424,13 +425,10 @@ impl UiStrings {
                 denied_label: "已拒绝",
                 handoff_heading: "任务交接",
                 handoff_accept: "确认接手",
-                failure_view_reason: "查看原因",
-                failure_hide_reason: "收起原因",
-                failure_stage_label: "阶段",
-                failure_cause_label: "原因码",
-                failure_diag_label: "诊断编号",
+                failure_view_reason: "查看详情",
+                failure_hide_reason: "收起详情",
                 needs_you_bar_prefix: "需要你",
-                needs_you_bar_open: "打开",
+                needs_you_bar_open: "去拍板",
                 you_sender: "你",
 
                 canvas_preview_tab: "预览",
@@ -669,6 +667,8 @@ impl UiStrings {
                 view_matter_link: "View matter",
                 recommended_badge: "Recommended",
                 free_text_placeholder: "Write a custom reply…",
+                draft_rerun: "Draft a rerun",
+                draft_rerun_prompt: "Check what has already been completed and rerun this task only if it is safe to do so.",
                 submit_decision: "Submit decision",
                 approval_heading: "Tool authorization",
                 obligation_heading: "Obligation confirmation",
@@ -680,13 +680,10 @@ impl UiStrings {
                 denied_label: "Denied",
                 handoff_heading: "Task handoff",
                 handoff_accept: "Accept handoff",
-                failure_view_reason: "View reason",
+                failure_view_reason: "View details",
                 failure_hide_reason: "Hide reason",
-                failure_stage_label: "Stage",
-                failure_cause_label: "Cause code",
-                failure_diag_label: "Diagnostic ID",
                 needs_you_bar_prefix: "Needs you",
-                needs_you_bar_open: "Open",
+                needs_you_bar_open: "Decide",
                 you_sender: "You",
 
                 canvas_preview_tab: "Preview",
@@ -968,4 +965,20 @@ mod tests {
         assert_eq!(zh.active_matters_count(3), "3 项活跃");
         assert_eq!(en.active_matters_count(3), "3 active");
     }
+}
+
+#[test]
+fn rerun_draft_uses_the_current_locale() {
+    let english = UiStrings::for_locale(Locale::En);
+    assert_eq!(english.draft_rerun, "Draft a rerun");
+    assert!(
+        english
+            .draft_rerun_prompt
+            .starts_with("Check what has already been completed")
+    );
+    assert!(
+        UiStrings::for_locale(Locale::ZhCn)
+            .draft_rerun_prompt
+            .starts_with("请先核对")
+    );
 }

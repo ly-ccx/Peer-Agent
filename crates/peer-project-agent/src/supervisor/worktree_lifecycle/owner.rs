@@ -109,7 +109,44 @@ fn recorded_live(handle: &Value) -> bool {
     .unwrap_or(true)
 }
 
+type Pending = std::collections::HashMap<std::path::PathBuf, std::collections::HashSet<String>>;
+
 impl SessionSupervisor {
+    fn pending_by_repo(&self) -> Result<Pending, ProjectError> {
+        #[derive(serde::Deserialize)]
+        struct Header {
+            #[serde(rename = "worktreeOperation", default)]
+            operation: Value,
+        }
+        let mut pending = Pending::new();
+        let mut add = |id: String, op: &Value| {
+            if let Some(common) = op["repoCommonDir"].as_str() {
+                pending.entry(common.into()).or_default().insert(id);
+            }
+        };
+        for row in self
+            .classic_summaries()
+            .into_iter()
+            .filter(|s| s.matter_id.is_none())
+        {
+            if let Ok(bytes) = std::fs::read(self.plan_file(&row.plan_id))
+                && let Ok(header) = serde_json::from_slice::<Header>(&bytes)
+            {
+                add(row.plan_id, &header.operation);
+            }
+        }
+        // Only current operations need the generation/binding checks in project_lifecycle.
+        for id in crate::supervisor::checkpoint::worker_store(&self.data_home)
+            .pending_worktree_plans()
+            .map_err(store_error)?
+        {
+            if let Ok(plan) = self.read_plan(&id) {
+                add(id, &plan["worktreeOperation"])
+            }
+        }
+        Ok(pending)
+    }
+
     fn protected_rows(&self, ws: &str) -> Result<Vec<Row>, ProjectError> {
         let mut rows = MatterStore::new(&self.data_home)
             .read(ws, |r| r.map_or(Ok(vec![]), |r| r.protected_checkouts()))
@@ -151,6 +188,7 @@ impl SessionSupervisor {
     pub fn fenced_cleanup_candidates(&self, ws: &str) -> Result<Value, ProjectError> {
         let rows = self.protected_rows(ws)?;
         let mut candidates = vec![];
+        let mut pending = None;
         for (i, r) in rows.iter().enumerate() {
             if record_cleared(r)
                 || r.key.worktree_id.is_none()
@@ -160,7 +198,10 @@ impl SessionSupervisor {
             }
             let batch = group(&rows, r);
             let mut card = summary(&batch);
-            match self.owner_activity(ws, &batch, &mut card) {
+            if pending.is_none() {
+                pending = Some(self.pending_by_repo()?);
+            }
+            match self.owner_activity(ws, &batch, &mut card, pending.as_ref()) {
                 Err(e) => card["blockedReason"] = json!(e.code),
                 Ok(()) if card["blockedReason"].is_string() => (),
                 Ok(()) => match self.owner_target(ws, &batch, &mut card) {
@@ -284,7 +325,19 @@ impl SessionSupervisor {
 
     // Probe execution independently of delete eligibility. A changed directory
     // can never short-circuit the checks on the original session/lease.
-    fn owner_activity(&self, ws: &str, rows: &[Row], card: &mut Value) -> Result<(), ProjectError> {
+    fn owner_activity(
+        &self,
+        ws: &str,
+        rows: &[Row],
+        card: &mut Value,
+        index: Option<&Pending>,
+    ) -> Result<(), ProjectError> {
+        let other_pending = |plan: &Value, common: &Path| match index {
+            None => self.other_pending_operation(plan, common),
+            Some(map) => map
+                .get(common)
+                .is_some_and(|ids| ids.iter().any(|id| plan["planId"] != *id)),
+        };
         let mut active = false;
         let mut pids = std::collections::BTreeSet::new();
         let mut paths = std::collections::BTreeSet::new();
@@ -306,8 +359,7 @@ impl SessionSupervisor {
                     );
                     let common =
                         Path::new(binding["repoCommonDir"].as_str().ok_or_else(unmanaged)?);
-                    active |= self.other_pending_operation(&plan, common)
-                        || !plan["worktreeOperation"].is_null();
+                    active |= other_pending(&plan, common) || !plan["worktreeOperation"].is_null();
                     for source in [&binding["worktreePath"], &row.binding["path"]] {
                         let path = Path::new(source.as_str().ok_or_else(unmanaged)?);
                         if !path.is_absolute() {
@@ -387,7 +439,7 @@ impl SessionSupervisor {
                     {
                         return Err(ProjectError::code("PRIMARY_WORKTREE_FORBIDDEN"));
                     }
-                    active |= self.other_pending_operation(&json!({"planId": row.plan}), common);
+                    active |= other_pending(&json!({"planId": row.plan}), common);
                     let observed = path.canonicalize().unwrap_or_else(|_| path.to_owned());
                     if paths.insert(observed.clone()) {
                         active |= store
@@ -466,7 +518,7 @@ impl SessionSupervisor {
         let common = common.canonicalize().unwrap_or(common);
         let _guard = self.worktrees.common_lock(&common)?;
         let mut facts = summary(&batch);
-        self.owner_activity(ws, &batch, &mut facts)?;
+        self.owner_activity(ws, &batch, &mut facts, None)?;
         if facts["blockedReason"].is_string() || (!remove && facts["portScanUnavailable"] == true) {
             if facts["blockedReason"].is_null() {
                 facts["blockedReason"] = json!("PORT_SCAN_UNAVAILABLE");
@@ -633,6 +685,28 @@ impl SessionSupervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_index_includes_sibling_workspace_and_drops_resolved_operations() {
+        use crate::supervisor::isolation_tests::{Fixture, init};
+        let fixture = Fixture::new();
+        init(fixture.workspace.path());
+        let (summary, mut plan) = fixture.spawn("worktree", None, None);
+        let host = fixture.host.supervisor();
+        let common =
+            std::path::PathBuf::from(plan["deliveryBinding"]["repoCommonDir"].as_str().unwrap());
+        let other = tempfile::tempdir().unwrap();
+        let (entry, _) = fixture.host.bind_workspace(other.path(), None).unwrap();
+        plan["delegationOrigin"]["workspaceId"] = json!(entry.workspace_id);
+        plan["worktreeOperation"] = json!({"repoCommonDir":common});
+        host.write_plan(&plan).unwrap();
+        let index = host.pending_by_repo().unwrap();
+        assert!(index[&common].contains(&summary.plan_id));
+        assert!(host.other_pending_operation(&json!({"planId":"unrelated"}), &common));
+        plan["worktreeOperation"] = Value::Null;
+        host.write_plan(&plan).unwrap();
+        assert!(!host.pending_by_repo().unwrap().contains_key(&common));
+    }
+
     #[test]
     fn r20_live_episode_blocks_manual_clear() {
         use crate::supervisor::isolation_tests::{Fixture, init};

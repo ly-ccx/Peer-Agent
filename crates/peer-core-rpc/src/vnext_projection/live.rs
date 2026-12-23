@@ -14,14 +14,22 @@ fn open_kernel(ctx: &ServerContext) -> Result<MatterKernelV10, RpcError> {
 }
 
 pub(crate) fn attach(ctx: &ServerContext, items: &mut [BotListItem]) -> Result<(), RpcError> {
-    if !items.iter().any(|i| i.bot_id.is_some())
-        || !ctx.config.data_home.join(MATTER_DATABASE).is_file()
+    // An empty projection can mean that every registration failed because
+    // the shared kernel needs offline cutover. Never turn that global
+    // failure into an apparently successful empty list.
+    if !ctx.config.data_home.join(MATTER_DATABASE).is_file()
+        || (!items.is_empty()
+            && !items
+                .iter()
+                .any(|i| i.bot_id.is_some() && i.logical_conversation_id.is_none()))
     {
         return Ok(());
     }
     let kernel = open_kernel(ctx)?;
     for item in items {
-        if let Some(bot) = &item.bot_id {
+        if item.logical_conversation_id.is_none()
+            && let Some(bot) = &item.bot_id
+        {
             item.logical_conversation_id = kernel
                 .logical_for_bot(&item.workspace_id, bot)
                 .map_err(|_| RpcError::internal_error("Projection unavailable"))?;
@@ -51,7 +59,15 @@ pub(crate) fn read(ctx: &ServerContext, params: Value) -> Result<Value, RpcError
                 workspace_id: main.workspace,
             };
             let result = projector
-                .projection_feeds(k, main)
+                .projection_feeds(
+                    k,
+                    main,
+                    if q.cursor.is_some() {
+                        q.limit.saturating_mul(2) as usize
+                    } else {
+                        q.limit as usize
+                    },
+                )
                 .and_then(|feeds| projection::read(k, main, &q, feeds))
                 .map_err(|e| match e {
                     VNextError::PermissionDenied => denied(),

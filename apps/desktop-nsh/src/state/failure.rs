@@ -1,0 +1,218 @@
+//! Failure copy is selected from known facts only. Free-form provider messages
+//! are neither presentation copy nor clipboard data.
+pub(crate) struct Failure {
+    pub title: &'static str,
+    pub detail: &'static str,
+    pub copy: String,
+    pub unknown: bool,
+}
+
+pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Failure {
+    let key = code.trim().to_ascii_lowercase();
+    let unknown = matches!(
+        key.as_str(),
+        "execution_outcome_unknown" | "outcome_unknown" | "awaiting_outcome" | "effect_unknown"
+    );
+    let mut known = true;
+    let (cn, en) = match key.as_str() {
+        "git_path_not_found"
+        | "directory_unavailable"
+        | "file_unavailable"
+        | "path_unavailable" => (
+            "这次没能读取指定位置，请确认文件或目录仍在且可访问。",
+            "Check that the file or folder still exists and can be read.",
+        ),
+        "worktree_requires_git_repo" => (
+            "当前目录不是 Git 仓库，请选择代码仓库来创建独立工作区。",
+            "Select a Git repository for the separate workspace.",
+        ),
+        "git_not_repository" => (
+            "当前目录不是 Git 仓库，请确认所选目录。",
+            "The selected folder is not a Git repository.",
+        ),
+        "git_unavailable" => (
+            "找不到 Git，请检查是否已安装。",
+            "Check that Git is installed.",
+        ),
+        "git_repository_untrusted" => (
+            "Git 尚未信任此仓库，请核对仓库来源。",
+            "Git does not trust this repository. Check its source.",
+        ),
+        "invalid_target_repo" | "needs-target" => {
+            ("请选择要使用的代码仓库。", "Choose the repository to use.")
+        }
+        "base_ref_unresolved" => (
+            "找不到指定的分支或提交，请核对起点。",
+            "Check the selected branch or commit.",
+        ),
+        "base_changed" => (
+            "起点已变化，请重新确认。",
+            "Confirm the changed starting point.",
+        ),
+        "runtime_control_http_unavailable" => (
+            "引擎不支持本轮工具连接，消息尚未发送。请检查引擎设置。",
+            "The engine does not support this tool connection. Check its settings. Your message was not sent.",
+        ),
+        "runtime_control_discovery_timeout" => (
+            "等待引擎确认工具超时，消息尚未发送。请检查引擎连接。",
+            "The engine did not confirm its tools in time. Check the connection. Your message was not sent.",
+        ),
+        "runtime_control_unavailable" | "runtime_control_mcp_unavailable" => (
+            "本轮授权工具不可用，消息尚未发送。请检查权限和引擎设置。",
+            "No authorized tools are available for this turn. Check permissions and engine settings. Your message was not sent.",
+        ),
+        "runtime_control_empty" | "runtime_control_approval_unavailable" => (
+            "当前执行引擎没有可用的授权工具，消息尚未发送。",
+            "The engine has no authorized tools for this turn. Your message was not sent.",
+        ),
+        "read_only_shell_denied" | "unsupported_syntax" => (
+            "这条命令不支持只读检查。",
+            "This command cannot run as a read-only check.",
+        ),
+        "process_visibility_denied" => (
+            "这次检查不能查看进程信息。",
+            "Process details are unavailable for this check.",
+        ),
+        "path_denied" | "protected_tool_target_denied" => (
+            "该目录不在本次允许范围内。",
+            "This folder is outside the allowed scope.",
+        ),
+        "permission_denied" | "git_read_permission_denied" | "file_read_permission_denied" => {
+            ("这次操作未获允许。", "This action was not approved.")
+        }
+        "permission_policy_changed" => (
+            "权限已变化，请重新核对。",
+            "Access changed. Check the current permissions.",
+        ),
+        "read_scope_changed" => (
+            "读取位置已变化，请重新核对。",
+            "Check the changed read location.",
+        ),
+        "model_timeout" | "upstream_timeout" | "runtime_protocol_timeout" => (
+            "等待回复超时，请稍后重试。",
+            "The reply timed out. Try again later.",
+        ),
+        "model_transport_failed" | "model_stream_interrupted" => (
+            "连接中断，请检查网络。",
+            "The connection was interrupted. Check your network.",
+        ),
+        "model_auth_rejected" | "oauth_failed" => (
+            "登录未通过，请检查账号设置。",
+            "Check your sign-in settings.",
+        ),
+        "model_mismatch" => (
+            "当前模型已变化，请核对模型设置。",
+            "Check the selected model.",
+        ),
+        "config_lock_busy" => (
+            "模型设置正在更新，请稍后再试。",
+            "Model settings are busy. Try again later.",
+        ),
+        "model_http_rejected" => (
+            "模型未接受这次请求，请检查输入和附件。",
+            "Check the message and attachments.",
+        ),
+        "autonomous_retry_limit_reached" | "autonomous_chain_limit" => (
+            "已暂停自动重试，请确认是否继续检查这个任务。",
+            "Automatic retries paused. Review whether to continue.",
+        ),
+        "cancelled" | "canceled" => ("已取消。", "Cancelled."),
+        _ if unknown => (
+            "还无法确认上次执行结果，请先核对。",
+            "Check the previous result before proceeding.",
+        ),
+        _ => {
+            known = false;
+            if task {
+                ("这次子任务没能顺利完成。", "The task did not finish.")
+            } else {
+                ("这次没能完成回复。", "The reply did not finish.")
+            }
+        }
+    };
+    let title = if !known {
+        super::delivery::translated(code, zh)
+    } else {
+        None
+    }
+    .unwrap_or(if zh { cn } else { en });
+    let detail = if unknown {
+        if zh {
+            "上次操作可能已经生效。请核对已有记录和实际结果，避免重复执行。"
+        } else {
+            "The action may have taken effect. Check the records before repeating it."
+        }
+    } else if matches!(
+        key.as_str(),
+        "git_path_not_found" | "directory_unavailable" | "file_unavailable" | "path_unavailable"
+    ) {
+        if zh {
+            "本次检查未覆盖该位置。请确认它是否已移动或清理，再选择仍可访问的位置继续。"
+        } else {
+            "The check missed this location. Check whether it moved and select an accessible location."
+        }
+    } else if task {
+        if zh {
+            "请先核对任务记录中已完成的部分，再向主持助手说明还需要继续的工作。"
+        } else {
+            "Review what finished and tell the lead assistant what remains."
+        }
+    } else if zh {
+        "未收到完整回复。请核对已完成的操作和原消息，再决定是否重新发送。"
+    } else {
+        "Review completed actions and your message before resending."
+    };
+    let mut copy = format!("causeCode={}", if known { &key } else { "unknown" });
+    let id = diagnostic.strip_prefix("diag-").unwrap_or(diagnostic);
+    let uuid = id.len() == 36
+        && id.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+    // Core also issues 128-bit ULIDs in Crockford base32.
+    let ulid = id.len() == 26
+        && id.as_bytes()[0] <= b'7'
+        && id
+            .bytes()
+            .all(|c| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&c));
+    if uuid
+        || ulid
+        || diagnostic.starts_with("diag-")
+            && !id.is_empty()
+            && id.len() <= 20
+            && id.bytes().all(|c| c.is_ascii_digit())
+    {
+        copy.push_str(&format!("\ndiagnosticId={diagnostic}"));
+    }
+    Failure {
+        title,
+        detail,
+        copy,
+        unknown,
+    }
+}
+
+#[test]
+fn diagnostics_only_copy_known_fields() {
+    let real = "01MAGJZ5X3CR4W92N1RFJW76VD";
+    assert!(
+        present("model_timeout", real, false, true)
+            .copy
+            .ends_with(real)
+    );
+    let f = present("git_path_not_found", "", true, true);
+    assert!(!f.title.contains("git_") && !f.detail.contains("git_"));
+    assert_eq!(f.copy, "causeCode=git_path_not_found");
+    assert_eq!(
+        present("secret /path", "diag-sk-private", true, true).copy,
+        "causeCode=unknown"
+    );
+    assert!(
+        present("model_timeout", "diag-7788", false, true)
+            .copy
+            .ends_with("diagnosticId=diag-7788")
+    );
+}

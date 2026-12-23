@@ -306,6 +306,8 @@ pub struct RuntimeProbeResult {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeFrozenIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast_mode: Option<bool>,
     pub run_runtime_kind: RuntimeKind,
     pub runtime_instance_id: String,

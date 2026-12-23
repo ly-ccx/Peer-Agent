@@ -1,5 +1,5 @@
 //! Comprehensive Wave 4 L1 + Real `peer-native --stdio` E2E verification suite:
-//! - Full 11-section Settings Center traversal (`general`, `appearance`, `instructions`,
+//! - Full 10-section Settings Center traversal (`general`, `appearance`, `instructions`,
 //!   `shortcuts`, `runtimes`, `providers`, `routing`, `usage`, `rules`, `remote`, `updates`)
 //!   + 3 compatibility aliases (`git -> general`, `model -> providers`, `models -> providers`)
 //!   + full-width layout invariants (`224pt` left nav, `276pt` master list, 0 black gutters)
@@ -98,13 +98,13 @@ fn settings_center_all_11_sections_3_aliases_and_full_width_layout_invariants() 
     assert_eq!(SETTINGS_CONTENT_PAD_X, 32.0);
     assert_eq!(SETTINGS_CONTENT_PAD_BOTTOM, 36.0);
 
-    // 2. Exact 4 groups totaling 11 official sections
+    // 2. Exact 4 groups totaling 10 official sections
     let groups = filter_settings_groups(true, "");
     assert_eq!(groups.len(), 4, "must expose exactly 4 navigation groups");
     let total_sections: usize = groups.iter().map(|g| g.items.len()).sum();
     assert_eq!(
-        total_sections, 11,
-        "must expose exactly 11 official sections"
+        total_sections, 10,
+        "must expose exactly 10 official sections"
     );
 
     // 3. All 3 compatibility route aliases resolve deterministically
@@ -132,7 +132,7 @@ fn settings_center_all_11_sections_3_aliases_and_full_width_layout_invariants() 
         );
     }
 
-    // 4. Traverse all 11 sections interactively in nsh_testing::Headless
+    // 4. Traverse all 10 sections interactively in nsh_testing::Headless
     let section_expectations: &[(SettingsSection, &str)] = &[
         (SettingsSection::General, "界面语言"),
         (SettingsSection::Appearance, "浅色 Paper"),
@@ -140,7 +140,6 @@ fn settings_center_all_11_sections_3_aliases_and_full_width_layout_invariants() 
         (SettingsSection::Shortcuts, "恢复默认"),
         (SettingsSection::Runtimes, "释放空闲进程"),
         (SettingsSection::Providers, "月度预算（USD）"),
-        (SettingsSection::Routing, "引擎与模型分工"),
         (SettingsSection::Usage, "使用统计"),
         (SettingsSection::Rules, "本机执行沙箱"),
         (SettingsSection::Remote, "移动端远程访问"),
@@ -697,8 +696,10 @@ fn live_cat_avatar_workshop_and_bot_settings_drawer_svg_and_peer_core_blank_badg
     app.press("随机搭配").expect("click shuffle cat look");
     app.press("橘猫").expect("select Ginger coat");
     app.press("大脑").expect("switch to Brain tab");
-    app.wait_for("默认执行引擎与思考力度")
+    app.wait_for("执行引擎与思考力度")
         .expect("Brain tab renders unified 3-in-1 selector section");
+    app.wait_for("设置这个机器人当前使用的执行引擎、模型和思考力度，与主对话输入框实时同步。")
+        .expect("Brain tab describes the active main chat binding");
     app.press("记忆").expect("switch to Memory tab");
     app.wait_for("待审阅记忆建议")
         .expect("Memory tab renders pending candidate suggestions");
@@ -853,7 +854,7 @@ fn usage_quota_modal_sorting_multi_window_resets_and_original_currency() {
 
 #[test]
 fn global_search_onboarding_automations_and_capabilities_including_adr136_qoder_market() {
-    // 1. Global search corpus includes Bots, Groups, Matters, Memories, Pages, and 11 Settings + 3 aliases
+    // 1. Global search corpus includes Bots, Groups, Matters, Memories, Pages, and 10 Settings + 3 aliases
     let snap = wave4_snapshot();
     let git_hits = build_global_search_hits(&snap, "git", Locale::ZhCn);
     assert!(

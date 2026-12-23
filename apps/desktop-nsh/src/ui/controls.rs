@@ -26,6 +26,64 @@ use crate::ui::{
     },
 };
 
+#[cfg(test)]
+pub(crate) static LOADING_ANIMATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The 24-unit track and arc share a center. Rotate only the square icon,
+/// never the button, label, or engine logo.
+pub(crate) fn spinner(size: f32, color: Hsla) -> View {
+    loading_motion(peer_icon(PeerIconName::Loader, size, color), true)
+}
+
+pub(crate) fn loading_pulse(node: View) -> View {
+    loading_motion(node, false)
+}
+
+// NSH animation handles belong to the mounted loading branch. No global ticker.
+pub(crate) fn motion_visible() -> bool {
+    nsh_core::element::lifecycle() != nsh_core::platform::Lifecycle::Background
+        && nsh_core::element::desktop::window_state().is_none_or(|s| s.visible && !s.minimized)
+}
+
+fn run_visible(anim: nsh_core::element::Animation) {
+    effect(move || {
+        if motion_visible() {
+            drop(anim.start());
+            let running = anim.clone();
+            cleanup(move || running.stop());
+        }
+    });
+}
+
+fn loading_motion(node: View, rotate: bool) -> View {
+    use nsh_core::element::{Animation, Easing, Timing, animated_value};
+    if nsh_core::element::reduce_motion() {
+        return node;
+    }
+    let value = animated_value(if rotate { 0. } else { 1. });
+    let leg =
+        |to, easing| Animation::timing(&value, to, Timing::new(1000., easing).frame_rate(30.));
+    let anim = if rotate {
+        leg(360., Easing::Linear)
+    } else {
+        Animation::sequence([leg(0.48, Easing::EaseInOut), leg(1., Easing::EaseInOut)])
+    }
+    .looped(None);
+    run_visible(anim);
+    #[cfg(test)]
+    LOADING_ANIMATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    cleanup(move || {
+        #[cfg(test)]
+        LOADING_ANIMATIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    if rotate {
+        node.bind_rotate(&value)
+    } else {
+        node.bind_opacity(&value)
+    }
+}
+
 /// Floating Paper/Obsidian surface card (center chat sheet or right `工作现场` panel)
 /// with reactive Frost v2 Scene 1 shadow (`--shadow-card`).
 pub fn floating_card(theme: Signal<FrostTheme>) -> View {
@@ -216,17 +274,9 @@ pub fn secondary_button(
     let label_text = label.into();
     let hover_bg = move || theme.get().palette().control_hover;
     let ring = move || theme.get().palette().focus_ring;
-    let mut btn = view()
+    let mut btn = secondary_surface(theme)
         .self_start()
-        .h(px(32.0))
-        .px(px(12.0))
-        .rounded(px(RADIUS_CONTROL))
-        .bg(move || theme.get().palette().control_fill)
         .hover(move |s| s.bg(hover_bg()))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
         .cursor_pointer()
         .active(|s| s.opacity(0.8))
         .focus_visible(move |s| {
@@ -249,6 +299,34 @@ pub fn secondary_button(
             .font_weight(FontWeight::MEDIUM)
             .text_color(move || theme.get().palette().graphite_base),
     )
+}
+
+fn secondary_surface(theme: Signal<FrostTheme>) -> View {
+    view()
+        .h(px(32.0))
+        .px(px(12.0))
+        .rounded(px(RADIUS_CONTROL))
+        .bg(move || theme.get().palette().control_fill)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+}
+
+/// Status only, without a press handler or hover treatment.
+pub(crate) fn busy_button(theme: Signal<FrostTheme>, label: &'static str) -> View {
+    let p = theme.get().palette();
+    secondary_surface(theme)
+        .self_center()
+        .flex_shrink_0()
+        .label(label)
+        .child(spinner(14., p.graphite_soft))
+        .child(
+            text(label)
+                .text_size(px(FONT_SIZE_META))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.graphite_soft),
+        )
 }
 
 /// Frost v2 segmented control: soft borderless track + solid active fill chip
@@ -557,8 +635,7 @@ pub fn status_dot(
             )
         };
         let pulse = Animation::sequence([fade(0.68), fade(1.)]).looped(None);
-        drop(pulse.start());
-        cleanup(move || pulse.stop());
+        run_visible(pulse);
         dot.bind_opacity(&opacity)
     } else {
         dot
@@ -687,6 +764,9 @@ pub fn empty_state(
 
 /// Soft concave borderless Frost v2 text input (`control_fill`, `32pt` height,
 /// zero hard stroke, neutral graphite focus ring).
+#[derive(Clone, Copy)]
+pub(crate) struct RosterForm;
+
 pub fn recessed_input(
     theme: Signal<FrostTheme>,
     value: impl Fn() -> String + Copy + 'static,
@@ -726,13 +806,21 @@ pub(crate) fn recessed_input_action(
 ) -> View {
     let ph = placeholder_text.into();
     let lbl = aria_label.into();
+    let roster = use_context::<RosterForm>().is_some();
     view().w_full().child(
         input()
             .w_full()
             .h(px(32.0))
             .px(px(10.0))
             .rounded(px(RADIUS_CONTROL))
-            .bg(move || theme.get().palette().control_fill)
+            .bg(move || {
+                let t = theme.get();
+                if roster && !t.is_dark() {
+                    t.palette().control_composer
+                } else {
+                    t.palette().control_fill
+                }
+            })
             .text_size(px(FONT_SIZE_BODY))
             .text_color(move || theme.get().palette().graphite_base)
             .placeholder(ph)

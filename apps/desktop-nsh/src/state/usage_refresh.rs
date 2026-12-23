@@ -23,15 +23,21 @@ pub(crate) fn start(rpc: PeerRpcClient, bridge: Arc<RuntimeBridge>, force: bool)
     let local = bridge.clone();
     let reader = rpc.clone();
     tokio::spawn(async move {
-        let (stats, daily) = tokio::join!(reader.usage_stats(), reader.usage_daily("1m"));
+        let (snap, stats, daily) = tokio::join!(
+            reader.usage_snapshot_refresh(force),
+            reader.usage_stats_refresh(force),
+            reader.usage_daily_refresh("1m", force)
+        );
+        let failed = snap.is_err() || stats.is_err() || daily.is_err();
         local.update_snapshot(|s| {
             if local.usage_generation.load(Ordering::Relaxed) == generation {
                 merge_usage_snapshot(
                     &mut s.usage_state,
-                    None,
+                    snap.ok().as_ref(),
                     stats.ok().as_ref(),
                     daily.ok().as_ref(),
                 );
+                s.usage_state.quota_error |= failed;
             }
         });
     });
@@ -117,7 +123,7 @@ pub(crate) fn start(rpc: PeerRpcClient, bridge: Arc<RuntimeBridge>, force: bool)
         bridge.update_snapshot(|s| {
             if current() {
                 s.usage_state.quota_loading = false;
-                s.usage_state.quota_error = error;
+                s.usage_state.quota_error |= error;
             }
         });
     });

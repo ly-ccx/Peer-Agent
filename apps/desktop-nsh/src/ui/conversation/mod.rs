@@ -91,7 +91,7 @@ pub fn bot_conversation_view(
     provide_context(crate::ui::composer::attachments::ImageCache::default());
     let live = use_context::<crate::ui::runtime_fields::RuntimeFields>();
     let editor = element_ref();
-    let messages_sig = signal(thread.messages.clone());
+    let messages_sig = signal(thread.display_rows());
     let has_older_sig = signal(thread.has_older);
     let placeholder_sig = signal(
         thread
@@ -137,8 +137,9 @@ pub fn bot_conversation_view(
             fields.live.with(|s| {
                 if let Some(t) = s.conversations.get(&id) {
                     batch(|| {
-                        if messages_sig.with_untracked(|rows| rows != &t.messages) {
-                            messages_sig.set(t.messages.clone());
+                        let display = t.display_rows();
+                        if messages_sig.with_untracked(|rows| rows != &display) {
+                            messages_sig.set(display);
                         }
                         has_older_sig.set(t.has_older);
                         next_before.set(t.next_before.clone());
@@ -176,7 +177,12 @@ pub fn bot_conversation_view(
             if let Some(i) = idx
                 && let Ok(idx_u32) = u32::try_from(i)
             {
-                lref.scroll_to_index(idx_u32, percentage(0.35), px(0.0), true);
+                lref.scroll_to_index(
+                    idx_u32,
+                    percentage(0.35),
+                    px(0.0),
+                    !crate::ui::motion::reduced(),
+                );
                 hl.set(Some(target_id));
             }
         })
@@ -249,7 +255,7 @@ pub fn bot_conversation_view(
         callbacks: ComposerCallbacks {
             on_send: Rc::clone(&callbacks.on_send_message),
             on_stop: Rc::new(move || on_stop_cb(active.get_untracked())),
-            on_locate_quote: locate_quote,
+            on_locate_quote: locate_quote.clone(),
             on_switch_runtime: Rc::clone(&callbacks.on_switch_runtime),
             on_set_access: Rc::clone(&callbacks.on_set_access),
             on_set_git_base: Rc::clone(&callbacks.on_set_git_base),
@@ -261,15 +267,15 @@ pub fn bot_conversation_view(
     let check = callbacks.on_check_status.clone();
     let zh = strings.locale.is_zh();
     let ws = bot.workspace_id.clone();
-    let empty = thread.loaded && thread.messages.is_empty() && !generating && !thread.has_older;
+    let empty = thread.loaded
+        && thread.decisions.is_empty()
+        && thread.messages.is_empty()
+        && !generating
+        && !thread.has_older;
     let dock_height = signal(140_f32);
     provide_context(message_list::DockHeight(dock_height));
-    let bottom_dock = view()
+    let bottom_dock = super::composer::dock_frame()
         .when(!empty, |v| v.absolute().bottom(px(0.)))
-        .w_full()
-        .items_center()
-        .px(px(16.0))
-        .pb(px(14.0))
         .pt(px(if empty {
             16.
         } else {
@@ -280,9 +286,7 @@ pub fn bot_conversation_view(
             v.child(super::surface_effects::edge(theme.get(), false))
         })
         .child(
-            view()
-                .w_full()
-                .max_w(px(680.0))
+            super::composer::dock_column()
                 .when(!empty, |v| {
                     v.on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
                         // Measure only in-flow dock content. The fade and picker do not reserve space.
@@ -417,7 +421,7 @@ pub fn bot_conversation_view(
                         theme,
                         strings,
                         banner,
-                        Rc::clone(&callbacks.on_open_matter),
+                        Rc::clone(&locate_quote),
                     ))
                 })
                 .child(approvals::pending(
@@ -495,6 +499,7 @@ pub fn bot_conversation_view(
         } else {
             virtualized_message_list(
                 theme,
+                bot.workspace_id.clone(),
                 strings,
                 bot.display_name().to_owned(),
                 messages_sig,

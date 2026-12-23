@@ -208,6 +208,9 @@ impl PolicyStore {
         transaction
             .commit()
             .map_err(|_| StoreError::PolicyUnavailable)?;
+        if before.access_level != level {
+            crate::authority_events::policy_committed(&self.home, workspace_id);
+        }
         finish_write(&connection)?;
         self.read_existing(workspace_id).map_err(Into::into)
     }

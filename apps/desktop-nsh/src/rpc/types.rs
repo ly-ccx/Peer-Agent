@@ -536,6 +536,10 @@ pub struct BotMutationResponse {
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatMeta {
     #[serde(default)]
+    pub created_by_bot_id: Option<String>,
+    #[serde(default)]
+    pub created_by_name: Option<String>,
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub title: String,
@@ -558,6 +562,8 @@ pub struct GroupChatMeta {
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatView {
     #[serde(default)]
+    pub bot_receipt: Option<serde_json::Value>,
+    #[serde(default)]
     pub meta: GroupChatMeta,
     #[serde(default)]
     pub latest_seq: u64,
@@ -568,6 +574,27 @@ pub struct GroupChatView {
 }
 
 impl GroupChatView {
+    pub fn receipt_for(&self, ws: &str) -> bool {
+        self.bot_receipt.as_ref().is_some_and(|r| {
+            !self.meta.archived
+                && !self.meta.id.is_empty()
+                && self.meta.member_bot_ids.iter().any(|id| id == ws)
+                && r["actorBotId"] == ws
+                && r["groupChatId"] == self.meta.id
+                && r["seq"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0 && n <= self.latest_seq)
+                && match r["status"].as_str() {
+                    Some("created") => {
+                        self.meta.created_by_bot_id.as_deref() == Some(ws) && r["seq"] == 1
+                    }
+                    Some("posted" | "accepted") => {
+                        r["messageId"].as_str().is_some_and(|s| !s.is_empty())
+                    }
+                    _ => false,
+                }
+        })
+    }
     pub fn roster_key(&self) -> String {
         format!("group:{}", self.meta.id)
     }
@@ -689,6 +716,8 @@ pub struct MatterPresentationV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MatterProjectionItem {
+    #[serde(default)]
+    pub action_ids: Vec<String>,
     #[serde(default)]
     pub result_id: Option<String>,
     #[serde(default)]

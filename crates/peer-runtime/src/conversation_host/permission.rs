@@ -38,6 +38,9 @@ pub(super) struct ToolGrant {
     pub digest: String,
     pub revision: u64,
     pub scopes: Vec<ResolvedReadScope>,
+    read_tool: String,
+    // Pin identity without granting any extra workspace access.
+    dynamic_root: Option<ResolvedReadScope>,
     pub credential_revision: String,
     pub admission: Option<peer_protocol::ConversationToolAdmission>,
     /// The user decision that already admitted a read outside the workspace in
@@ -154,6 +157,62 @@ fn task_commit_preauthorized(
         && !context.explorer
         && hook == HookDecision::Allow
         && vault.is_none()
+}
+
+fn matches_file_instruction(text: &str, operation: &PermissionCall<'_>) -> bool {
+    let Some(plan) = operation.write_scope.map(|s| &s["fileReview"]) else {
+        return false;
+    };
+    let Some(items) = plan["items"].as_array().filter(|items| !items.is_empty()) else {
+        return false;
+    };
+    let Some(paths) = items
+        .iter()
+        .map(|i| i["path"].as_str())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let text = text
+        .strip_prefix("请")
+        .unwrap_or(text)
+        .trim_end_matches('。');
+    match operation.capability {
+        "local.file.trash" if plan["method"] == "trash" => {
+            let mut expected = paths;
+            expected.sort_unstable();
+            text.strip_prefix("把")
+                .or_else(|| text.strip_prefix("将"))
+                .and_then(|s| s.strip_suffix("移入废纸篓"))
+                .is_some_and(|s| {
+                    let mut actual = s.split('、').map(str::trim).collect::<Vec<_>>();
+                    actual.sort_unstable();
+                    actual == expected
+                })
+        }
+        "local.file.write" if plan["method"] == "write" && paths.len() == 1 => {
+            let Some(content) = operation.args["content"].as_str() else {
+                return false;
+            };
+            let path = paths[0];
+            text == format!("写入 {path}：{content}")
+                || text == format!("把「{content}」写入 {path}")
+        }
+        "local.file.edit"
+            if plan["method"] == "write"
+                && paths.len() == 1
+                && operation.args["replace_all"] != true =>
+        {
+            let (Some(old), Some(new)) = (
+                operation.args["old_string"].as_str(),
+                operation.args["new_string"].as_str(),
+            ) else {
+                return false;
+            };
+            text == format!("把 {} 中的「{old}」改为「{new}」", paths[0])
+        }
+        _ => false,
+    }
 }
 
 fn explicit_review_required(
@@ -378,7 +437,7 @@ impl Host<'_> {
             self.validate_vault(binding, &grant.capability, args)?;
         }
         self.validate_related_browser_origins(grant)?;
-        for scope in &grant.scopes {
+        for scope in grant.scopes.iter().chain(grant.dynamic_root.iter()) {
             scope.validate()?;
         }
         if let Some(reason) = grant.goal_intake.denial(&self.home) {
@@ -455,7 +514,7 @@ impl Host<'_> {
         &mut self,
         operation: PermissionCall<'_>,
         permission: ProviderPermission,
-        risk: Option<ShellRisk>,
+        (risk, diagnostic): (Option<ShellRisk>, Option<&Value>),
         read_path: Option<(PathBuf, &'static str)>,
         hook: (HookDecision, Option<HostError>),
         goal_intake: GoalIntake,
@@ -574,7 +633,16 @@ impl Host<'_> {
         {
             inside = Some(true);
         }
-        let mut vault_binding = self.bind_vault(capability, args)?;
+        let external_write = operation
+            .write_scope
+            .is_some_and(|s| s["kind"] == "external_write")
+            && peer_store::vault_rules::ordinary_write(capability);
+        let mut vault_binding =
+            if !external_write && peer_store::vault_rules::ordinary_write(capability) {
+                None
+            } else {
+                self.bind_vault(capability, args)?
+            };
         let scope_value = scope
             .as_ref()
             .map(|s| s.value())
@@ -636,12 +704,45 @@ impl Host<'_> {
             hook,
             vault_decision,
         );
-        let force_approval = explicit_review_required(&operation, workspace_revision, task_commit)
+        let owner_file = level == LocalAccessLevel::FullLocal
+            && self.surface == ExecutionSurface::DirectTurn
+            && self.direct_reissue.is_none()
+            && !self.direct_remote
+            && !self.direct_background
+            && self.automation_policy.is_none()
+            && self
+                .file_instruction
+                .as_ref()
+                .is_some_and(|(_, text)| matches_file_instruction(text, &operation));
+        let force_approval = !owner_file
+            && explicit_review_required(&operation, workspace_revision, task_commit)
             || destructive
                 && (level != LocalAccessLevel::FullLocal
                     || self.direct_remote
                     || self.direct_background);
-        let global_local_read = self.direct_global
+        let local_bot = (self.access.follows_bot() || self.surface == ExecutionSurface::DirectTurn)
+            && !self.direct_remote
+            && !self.direct_background
+            && self.automation_policy.is_none()
+            && self.worker.is_none();
+        let builtin = diagnostic.is_some_and(|facts| facts["kind"] == "builtin");
+        let host_read = local_bot
+            && (builtin
+                || (permission == ProviderPermission::Read
+                    && crate::providers::local_access::ordinary_read(capability)));
+        // The group provider classifies create/send as Read only for a
+        // principal-bound receipt replay. A cache miss cannot dispatch from
+        // that prepared effect. Never prompt Global again for this lookup.
+        let group_observation = local_bot
+            && self.surface == ExecutionSurface::DirectTurn
+            && permission == ProviderPermission::Read
+            && matches!(
+                capability,
+                "local.group.read" | "local.group.list" | "local.group.create" | "local.group.send"
+            );
+        let global_local_read = !host_read
+            && !group_observation
+            && self.direct_global
             && level == LocalAccessLevel::AskBeforeLocal
             && permission == ProviderPermission::Read
             && !in_attachment_root
@@ -657,7 +758,7 @@ impl Host<'_> {
                         | ProviderPermission::Mcp
                         | ProviderPermission::External
                 ))
-            && (project_control || automatic(level, permission, risk, inside));
+            && (host_read || project_control || automatic(level, permission, risk, inside));
         let automation = self
             .automation_policy
             .as_ref()
@@ -669,10 +770,13 @@ impl Host<'_> {
                 .as_ref()
                 .is_some_and(|contract| contract.read_only)
             && (!matches!(risk, Some(ShellRisk::Inert | ShellRisk::LocalRead))
-                || !args["command"]
-                    .as_str()
-                    .is_some_and(crate::providers::shell_risk::diagnostic));
-        let (mut granted, mut reason, terminal, prompted) = if deny_shell {
+                || diagnostic.is_none_or(|facts| match facts["kind"].as_str() {
+                    Some("builtin") => !host_read,
+                    _ => true,
+                }));
+        let (mut granted, mut reason, terminal, prompted) = if deny_shell
+            || diagnostic.is_some_and(|f| f["kind"] == "denied")
+        {
             (false, "read_only_shell_denied", None, false)
         } else if self.worker.is_some()
             && (permission != ProviderPermission::Read || inside == Some(false))
@@ -693,6 +797,12 @@ impl Host<'_> {
             (false, "desktop_approval_required", None, false)
         } else if destructive && level == LocalAccessLevel::RestrictedLocal {
             (false, "destructive_operation_read_only", None, false)
+        } else if local_bot
+            && level == LocalAccessLevel::RestrictedLocal
+            && (permission == ProviderPermission::FileWrite
+                || permission == ProviderPermission::Shell && !builtin)
+        {
+            (false, "read_only_scope_denied", None, false)
         } else if permission == ProviderPermission::UserInput {
             if self.interactive_user_input {
                 (
@@ -732,7 +842,8 @@ impl Host<'_> {
             && !self.direct_remote
             && self.direct_reissue.is_none()
             && !operation.requires_process_approval
-            && !operation.requires_once_approval
+            && (!operation.requires_once_approval
+                || external_write && local_bot && hook == HookDecision::Allow)
         {
             self.record_vault_binding(
                 vault_binding.as_ref().expect("matched binding"),
@@ -909,6 +1020,24 @@ impl Host<'_> {
             digest,
             revision,
             scopes: scope.into_iter().collect(),
+            read_tool: if builtin {
+                "read_only_shell"
+            } else {
+                operation.tool
+            }
+            .to_owned(),
+            dynamic_root: if granted && (builtin || capability == "local.search.aggregate") {
+                Some(
+                    ResolvedReadScope::observe(
+                        self.workspace.clone(),
+                        capability.into(),
+                        self.workspace.clone(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            },
             credential_revision,
             admission,
             // A user-approved read outside the workspace covers the Git
@@ -929,6 +1058,16 @@ impl Host<'_> {
             related_browser_origins: Vec::new(),
             read_path_error: read_path_error.filter(|error| error.0 == reason),
         };
+        if let Some(plan) = scope_value.get("groupReview") {
+            grant.facts["metadata"]["reviewDigest"] = plan["digest"].clone();
+        }
+        if owner_file && let Some((input, _)) = &self.file_instruction {
+            grant.facts["metadata"]["ownerInputId"] = json!(input);
+            grant.facts["metadata"]["reviewDigest"] = scope_value["fileReview"]["digest"].clone();
+            if granted {
+                self.file_instruction = None;
+            }
+        }
         if let Some(admission) = &grant.admission {
             grant.facts["capabilityId"] = json!(capability);
             grant.facts["metadata"]["admission"] = json!(admission);
@@ -1107,7 +1246,9 @@ impl Host<'_> {
             .ok_or(HostError("permission_unavailable"))?;
         let access = self.access.clone();
         let owned = self.owned.clone();
-        let allowed_decisions = if ctx.suggested_rule_scope.is_some() && direct {
+        let allowed_decisions = if scope.get("groupReview").is_some() {
+            json!(["allow_once", "deny"])
+        } else if ctx.suggested_rule_scope.is_some() && direct {
             json!(["allow_once", "allow_always", "deny"])
         } else if ctx.session_key.is_some() {
             json!(["allow_once", "allow_task", "deny"])
@@ -1388,7 +1529,9 @@ impl Host<'_> {
         let workspace = self.workspace.clone();
         let target = self
             .wait_owned(ResolvedReadScope::observe(path, capability, workspace))
-            .await??;
+            .await?;
+        self.validate_grant(grant, args)?;
+        let target = target?;
         if grant
             .scopes
             .iter()
@@ -1424,7 +1567,16 @@ impl Host<'_> {
             })
         {
             (allowed, auto_reason, None)
-        } else if level == LocalAccessLevel::FullLocal || inside {
+        } else if level == LocalAccessLevel::FullLocal
+            || inside
+            || ((grouped || self.surface == ExecutionSurface::DirectTurn)
+                && !self.direct_background
+                && !self.direct_remote
+                && self.automation_policy.is_none()
+                && config_repository.is_none()
+                && (crate::providers::local_access::ordinary_read(&grant.capability)
+                    || grant.facts["diagnostic"]["kind"] == "builtin"))
+        {
             (true, "host_policy_read", None)
         } else {
             let config = config_repository.filter(|_| grouped);
@@ -1460,11 +1612,7 @@ impl Host<'_> {
                         destructive_review: None,
                         call: &grant.call,
                         capability: &grant.capability,
-                        tool: if grant.capability == "local.search.aggregate" {
-                            "batch_search"
-                        } else {
-                            "git_query"
-                        },
+                        tool: &grant.read_tool,
                         resource_scopes: &[],
                         args,
                     },
@@ -1496,7 +1644,7 @@ impl Host<'_> {
         grant.additional.push(json!({"grantId":format!("grant-{}",uuid::Uuid::new_v4()),"toolCallId":grant.call,"granted":granted,"scope":scope.value(),"duration":duration,"decidedAt":now(),"reason":reason}));
         grant.terminal = terminal;
         if !granted {
-            return Err(terminal.unwrap_or(HostError("git_read_permission_denied")));
+            return Err(terminal.unwrap_or_else(|| crate::read_scope::denial(&grant.capability)));
         }
         grant.scopes.push(scope);
         self.validate_grant(grant, args)

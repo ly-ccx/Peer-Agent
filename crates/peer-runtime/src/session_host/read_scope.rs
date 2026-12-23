@@ -36,6 +36,7 @@ impl ReadScopes {
         args: &Value,
     ) -> Result<(), HostError> {
         host.validate_permission(primary, args, &episode_time())?;
+        self.workspace.validate()?;
         for grant in &self.grants {
             // The primary fresh check covers the same current operation. A
             // supplemental grant must also have exactly that immutable owner,

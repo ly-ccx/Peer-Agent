@@ -174,6 +174,22 @@ impl MatterStore {
         }
     }
 
+    /// A conservative invalidation hint for disposable read caches only.
+    pub fn observation_stamp(&self) -> Option<String> {
+        let db = std::fs::symlink_metadata(&self.path).ok()?;
+        if !db.is_file() {
+            return None;
+        }
+        let mut wal = self.path.as_os_str().to_owned();
+        wal.push("-wal");
+        let log = match std::fs::symlink_metadata(wal) {
+            Ok(m) if m.is_file() => crate::file_stat_token(&m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            _ => return None,
+        };
+        Some(format!("{}:{log}", crate::file_stat_token(&db)))
+    }
+
     pub fn with_registration(mut self, lookup: fn(&Path, &str) -> Option<String>) -> Self {
         self.registration = Some(lookup);
         self
@@ -853,8 +869,20 @@ impl MatterRead<'_> {
         } else {
             "a.kind"
         };
+        // Keep the historical ledger immutable. A result reference only identifies
+        // a run inside the same workspace and matter, never by relative position.
+        let payload = if self.version >= 10 {
+            "CASE WHEN a.actor_kind='host' AND a.projection_kind IN ('settle','settle_without_report')
+             AND json_type(a.payload_json,'$.runId') IS NULL THEN
+             coalesce((SELECT json_set(a.payload_json,'$.runId',t.run_id)
+               FROM matter_results t WHERE t.result_id=a.payload_json->>'$.ref'
+               AND t.workspace_id=m.scope AND t.matter_id=a.matter_id),a.payload_json)
+             ELSE a.payload_json END"
+        } else {
+            "a.payload_json"
+        };
         let mut stmt = self.db.prepare(&format!(
-            "SELECT a.activity_id,a.seq,{kind},a.actor_kind,a.body,a.payload_json,a.operation_id,a.created_at
+            "SELECT a.activity_id,a.seq,{kind},a.actor_kind,a.body,{payload},a.operation_id,a.created_at
              FROM matter_activities a JOIN matters m USING(matter_id)
              WHERE m.scope=?1 AND a.matter_id=?2 AND a.seq>?3 AND a.seq<=?4 ORDER BY a.seq {order} LIMIT ?5"
         ))?;

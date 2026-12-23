@@ -248,19 +248,20 @@ pub(crate) fn rejection(v: &Value, zh: bool) -> String {
     }
 }
 
-pub(super) fn accept(s: &mut RuntimeSnapshot, ws: String, p: ProjectionSnapshot) {
+pub(super) fn accept(s: &mut RuntimeSnapshot, ws: String, p: ProjectionSnapshot) -> bool {
     if s.bots
         .iter()
         .find(|b| b.workspace_id == ws)
         .is_none_or(|b| b.effective_conversation_id() != p.logical_conversation_id)
         || s.projections.get(&ws).is_some_and(|old| {
             old.logical_conversation_id == p.logical_conversation_id
-                && old.snapshot_seq > p.snapshot_seq
+                && (old.generation, old.snapshot_seq) > (p.generation, p.snapshot_seq)
         })
     {
-        return;
+        return false;
     }
     s.projections.insert(ws, p);
+    true
 }
 
 pub(super) async fn status(rpc: &PeerRpcClient, b: &RuntimeBridge, ws: &str) -> Option<bool> {
@@ -370,6 +371,25 @@ fn interruption(a: &Value, when: &str, zh: bool) -> String {
     ) && f["retryable"] == false
         && f["subject"]["attemptId"] == a["attemptId"]
     {
+        // A driver having started is not proof of a dispatched user message.
+        // Preserve the execution fence and surface the precise setup failure.
+        if matches!(
+            f["causeCode"].as_str(),
+            Some(
+                "RUNTIME_CONTROL_HTTP_UNAVAILABLE"
+                    | "RUNTIME_CONTROL_DISCOVERY_TIMEOUT"
+                    | "RUNTIME_CONTROL_UNAVAILABLE"
+            )
+        ) {
+            let title =
+                super::failure::present(f["causeCode"].as_str().unwrap_or_default(), "", false, zh)
+                    .title;
+            return if zh {
+                format!("{title}后续消息已暂停。")
+            } else {
+                format!("{title} Later messages are paused.")
+            };
+        }
         match f["causeCode"].as_str() {
             Some("LEASE_EXPIRED") => Some((
                 "长时间未收到执行状态，暂时无法确认结果",
@@ -741,6 +761,19 @@ pub(super) fn group(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn control_handshake_failure_keeps_the_attempt_fence_and_language() {
+        for code in [
+            "RUNTIME_CONTROL_HTTP_UNAVAILABLE",
+            "RUNTIME_CONTROL_DISCOVERY_TIMEOUT",
+            "RUNTIME_CONTROL_UNAVAILABLE",
+        ] {
+            let attempt = serde_json::json!({"attemptId":"a","failure":{"subject":{"attemptId":"a"},"causeCode":code,"failureStage":"acp_turn","retryable":false}});
+            assert!(super::interruption(&attempt, "now", true).contains("消息尚未发送"));
+            let en = super::interruption(&attempt, "now", false);
+            assert!(en.contains("Your message was not sent.") && en.contains("paused"));
+        }
+    }
     use super::*;
     #[test]
     fn attachment_failure_stays_with_origin_and_has_one_readable_reason() {

@@ -161,17 +161,29 @@ impl RemoteAccess {
         }
         let service = Arc::downgrade(self);
         let id = route.id.clone();
+        let retry = network
+            .routes
+            .get(&id)
+            .filter(|old| old.generation == route.generation)
+            .map_or(std::time::Duration::from_millis(250), |old| {
+                (old.retry * 2).min(std::time::Duration::from_secs(8))
+            });
         let task = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
             if let Some(service) = service.upgrade() {
                 let _ = service
                     .serve(wire, Channel::Relay, Some(&id), generation)
                     .await;
+                if started.elapsed() < std::time::Duration::from_secs(10) {
+                    tokio::time::sleep(retry).await;
+                }
                 service.wake.notify_one();
             }
         });
         network.routes.insert(
             route.id.clone(),
             RunningRoute {
+                retry,
                 generation: route.generation,
                 task,
             },

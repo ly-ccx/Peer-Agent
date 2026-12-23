@@ -320,7 +320,8 @@ fn control(
     d.mcp_input_schema = tool_schema(mcp);
     if matches!(
         mcp,
-        "matter_spec_write"
+        "matter_cite_reply"
+            | "matter_spec_write"
             | "worktree_handoff_resolve"
             | "host_lease_request"
             | "host_lease_release"
@@ -438,6 +439,14 @@ pub static CONTROL: LazyLock<Vec<Descriptor>> = LazyLock::new(|| {
             "!patch",
         ),
         control(
+            "matter cite-reply",
+            "",
+            "matter_cite_reply",
+            "matter",
+            "write !input",
+            "!gate_id !input_id !expected_version !revision",
+        ),
+        control(
             "matter ask",
             "project.matter.ask_gate",
             "matter_ask",
@@ -514,8 +523,8 @@ pub static CONTROL: LazyLock<Vec<Descriptor>> = LazyLock::new(|| {
             "project.worker.start",
             "worker_start",
             "",
-            "write cas !matter !input",
-            "!specRef runtimeSpec accessMode workspaceBinding deliveryContract",
+            "write cas !matter !input profile",
+            "!specRef profile runtimeSpec accessMode workspaceBinding deliveryContract",
         ),
         control(
             "worker stop",
@@ -724,6 +733,27 @@ pub static CONTROL: LazyLock<Vec<Descriptor>> = LazyLock::new(|| {
 pub fn agent_context(version: &str) -> Value {
     let mut commands = CONTROL.clone();
     commands.extend(legacy());
+    for action in super::MANAGED
+        .iter()
+        .filter(|a| a.wire.starts_with("bot_roster_"))
+    {
+        let mut d = descriptor(
+            "bot roster",
+            "",
+            "json",
+            action.wire != "bot_roster_list",
+            false,
+        );
+        d.path = action.paths[0].clone();
+        d.roles = vec!["lead"];
+        d.mcp = Some(action.wire);
+        d.mcp_input_schema = super::tool_schema(action.wire);
+        d.input_schema = d.mcp_input_schema.clone();
+        d.availability = Availability::Available;
+        d.exit_profile = "managed";
+        commands.push(d);
+    }
+
     json!({"schemaVersion":1,"binaryVersion":version.trim(),"protocolVersion":1,"commands":commands,
  "selectors":["workspace","matter","worker","worktree","wait","gate","delivery"],
  "errors":ERROR_CODES,"exitCodes":{"0":"success","1":"failure","2":"invalid_input","3":"conflict","4":"denied","5":"daemon"},

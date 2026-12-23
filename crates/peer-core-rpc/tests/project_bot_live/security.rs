@@ -166,7 +166,11 @@ async fn full_local_protects_files_and_redacts_every_model_post() {
                 assert_eq!(output["deniedTool"], calls[i - 1].0, "{output}");
                 assert!(output["target"].is_string());
                 if i <= 4 {
-                    assert_eq!(output["target"], calls[(i - 1) % 2].1["path"]);
+                    assert_eq!(output["target"], "protected", "{output}");
+                    for name in [".ssh", "id_rsa", ".aws", "credentials"] {
+                        assert!(!output.to_string().contains(name), "{output}");
+                    }
+                    assert_eq!(output["notice"], "已自动跳过系统隐私目录");
                 }
             }
             5 => {

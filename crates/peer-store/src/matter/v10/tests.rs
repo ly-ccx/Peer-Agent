@@ -3385,6 +3385,7 @@ fn background_digest_replay_keeps_original_timestamp_and_anchor() -> Result<()> 
 fn foreground_resume_requires_both_matching_private_receipts() -> Result<()> {
     use peer_protocol::runtime_harness::RuntimeKind;
     for case in [
+        "legacy",
         "matching",
         "missing",
         "wrong_session",
@@ -3440,7 +3441,7 @@ fn foreground_resume_requires_both_matching_private_receipts() -> Result<()> {
                 );
                 continue;
             }
-            let identity = json!({"runRuntimeKind":"codex","runtimeInstanceId":"original","manifestId":"codex","instanceConfigFingerprint":if case=="different_account"{"other"}else{"old-account"},"runId":input,"turnId":input,"attemptId":input});
+            let identity = json!({"controlFingerprint":if case=="legacy"{None}else{Some("current")},"runRuntimeKind":"codex","runtimeInstanceId":"original","manifestId":"codex","instanceConfigFingerprint":if case=="different_account"{"other"}else{"old-account"},"runId":input,"turnId":input,"attemptId":input});
             for (phase, status) in [
                 ("dispatch", "dispatched"),
                 (
@@ -4063,6 +4064,54 @@ fn worker_question_gate_is_single_use_and_bound_to_the_waiting_attempt() -> Resu
             i64::from(!stopped)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn pending_brief_renewal_is_not_a_maintenance_proof() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let mut writer = MatterKernelV10::open_live(home)?;
+    let l = writer.initialize_workspace(F, 10000, "bot")?;
+    writer.db.execute("INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,brief_revision,brief_json,status,delivery_contract,changed_at,created_at)
+ VALUES('m','w','bot',?1,1,1,'{}','pending','research_report',1,1)",[&l])?;
+    let c = [("w", "bot")];
+    // The compatibility writer persists explicit null/false for new briefs.
+    writer.db.execute(
+        "UPDATE matters SET cancel_json=json_object('reason',NULL,'settling',json('false'))",
+        [],
+    )?;
+    let mut hb = WorkspaceHeartbeat::open(home)?;
+    for now in [200, 400] {
+        assert!(
+            hb.renew_quiet_host_batch(home, &c, "host", now)?
+                .contains("w")
+        );
+    }
+    assert!(hb.needs_matter_maintenance("w", "bot")?);
+    assert!(!hb.renew_idle(home, "w", "bot", "host", 500)?);
+    writer.db.execute(
+        "UPDATE matters SET cancel_json=json_set(cancel_json,'$.settling',json('true'))",
+        [],
+    )?;
+    assert!(
+        WorkspaceHeartbeat::open(home)?
+            .renew_quiet_host_batch(home, &c, "host", 550)?
+            .is_empty()
+    );
+    writer
+        .db
+        .execute("UPDATE matters SET cancel_json=NULL", [])?;
+    writer.enqueue_admitted_input(op("a"), &l, "i", "hi", None, Some(&test_admission()))?;
+    assert!(matches!(
+        hb.renew_quiet_host_batch(home, &c, "host", 600),
+        Err(Error::Fenced)
+    ));
+    assert!(
+        WorkspaceHeartbeat::open(home)?
+            .renew_quiet_host_batch(home, &c, "host", 700)?
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -5344,5 +5393,37 @@ fn autonomous_chain_dual_breaker_thresholds_and_owner_watermark_resets() -> Resu
         )?;
         assert!(k.is_autonomous_chain_limit_gate("w", waiting_gate)?);
     }
+    Ok(())
+}
+
+#[test]
+fn r35_settlement_pages_resolve_only_the_matching_result_without_rewriting_history() -> Result<()> {
+    let (_dir, mut k, _) = fixture()?;
+    let result = k.settle_run(op("finish"), R, evidence("a"))?;
+    let read = crate::matter::MatterRead {
+        db: &k.db,
+        scope: F.workspace,
+        version: 10,
+    };
+    for rows in [
+        read.activities(R.matter, 0, 50).unwrap(),
+        read.activities_before(R.matter, 100, 50).unwrap(),
+    ] {
+        let settled = rows.iter().find(|row| row.kind == "settle").unwrap();
+        assert_eq!(settled.payload["ref"], result);
+        assert_eq!(settled.payload["runId"], R.run);
+        assert!(
+            rows.iter()
+                .filter(|row| row.kind != "settle")
+                .all(|row| row.payload["runId"].is_null())
+        );
+    }
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM matter_activities WHERE kind='run_settled' AND json_type(payload_json,'$.runId') IS NULL"
+        ),
+        1
+    );
     Ok(())
 }

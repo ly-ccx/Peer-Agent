@@ -26,7 +26,7 @@ mod mcp;
 pub(crate) mod plan;
 mod projection;
 pub use projection::RuntimeMode;
-mod shell;
+pub(crate) mod shell;
 pub(crate) mod write_scope;
 pub use write_scope::WriteScope;
 mod skill;
@@ -43,6 +43,7 @@ pub(crate) use shell::{
     background_start_fields, restore_background_start_fields, shell_stop_outcome,
 };
 pub(crate) mod interaction;
+pub(crate) mod local_access;
 pub(crate) mod shell_risk;
 #[cfg(test)]
 mod tests;
@@ -134,7 +135,23 @@ impl ProviderCall {
     }
 }
 pub use crate::tool_result_content::ToolOutputKind;
+/// Constructed only after the built-in provider has prepared every branch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PreparedReadProof([u8; 32]);
+impl PreparedReadProof {
+    pub(crate) fn matches(self, args: &Value) -> bool {
+        self.0 == crate::sandbox_runtime::digest(args.to_string().as_bytes())
+    }
+}
 pub trait PreparedEffect {
+    fn prepared_read(&self) -> Option<PreparedReadProof> {
+        None
+    }
+
+    fn read_only_diagnostic(&self) -> Option<Value> {
+        None
+    }
+
     fn output_kind(&self) -> ToolOutputKind {
         ToolOutputKind::Structured
     }
@@ -290,7 +307,9 @@ impl Default for ProviderRegistry {
     }
 }
 impl ProviderRegistry {
-    pub(crate) fn add_managed_browser(&mut self) {
+    pub(crate) fn add_bot_providers(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.register(Box::new(file::trash::Provider));
         self.add_browser_if_available(browser::BrowserProvider::available());
     }
 
@@ -360,10 +379,15 @@ impl ProviderRegistry {
     pub(crate) fn write_scope(&self) -> Option<&write_scope::WriteScope> {
         self.write_scope.as_ref()
     }
-    pub(crate) fn project_read_only(&self) -> Result<RuntimeProjection, HostError> {
+    pub(crate) fn project_read_only(
+        &self,
+        worker_diagnostics: bool,
+    ) -> Result<RuntimeProjection, HostError> {
         let mut p = self.project_for_mode(RuntimeMode::Goal, None)?;
-        p.tools
-            .retain(|t| crate::capability::read_capability(&t.capability));
+        p.tools.retain(|t| {
+            crate::capability::read_capability(&t.capability)
+                || (worker_diagnostics && t.capability == "local.shell.exec")
+        });
         p.id = peer_protocol::javascript_json_digest(&json!(
             p.tools.iter().map(|t| &t.manifest).collect::<Vec<_>>()
         ))

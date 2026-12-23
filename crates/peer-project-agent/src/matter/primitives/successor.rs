@@ -476,13 +476,28 @@ impl MatterService {
             .as_ref()
             .and_then(|run| run["sessionId"].as_str())
             .unwrap_or(&previous_id);
-        let plan = supervisor
-            .find_plan_by_session(turn.scope, &previous_id)
-            .or_else(|| {
-                (lookup_session_id != previous_id)
-                    .then(|| supervisor.find_plan_by_session(turn.scope, lookup_session_id))
-                    .flatten()
-            });
+        let store = &self.store;
+        let mut plan = None;
+        for session in std::iter::once(previous_id.as_str())
+            .chain((lookup_session_id != previous_id).then_some(lookup_session_id))
+        {
+            for key in store.worker_session_plans(turn.scope, session)? {
+                let candidate = supervisor
+                    .read_plan(&key)
+                    .map_err(MatterError::RuntimeRejected)?;
+                let origin = &candidate["delegationOrigin"];
+                if origin["workspaceId"] == turn.scope
+                    && origin["matterId"] == id
+                    && origin["sessionId"] == session
+                {
+                    plan = Some(candidate);
+                    break;
+                }
+            }
+            if plan.is_some() {
+                break;
+            }
+        }
         let meta = self.meta(id, &previous_id);
         let previous_unknown = self.read(turn.scope, |read| {
             let Some(read) = read else {
@@ -774,8 +789,29 @@ impl MatterService {
         {
             return Ok(receipt);
         }
-        let reference = reference.as_deref();
         let c = contract.get();
+        let reference = reference
+            .as_deref()
+            .filter(|_| c.isolation == Isolation::Worktree);
+        // Never silently redirect a narrowed, explicitly bound nested repository.
+        if !upgrade
+            && c.read_only
+            && c.target_repo.is_none()
+            && let Some(repo) = parent.target_repo.as_deref()
+        {
+            supervisor
+                .admit_matter_dispatch(
+                    (turn.scope, turn.workspace),
+                    "none",
+                    true,
+                    (Some(repo), None),
+                    None,
+                )
+                .map_err(MatterError::RuntimeRejected)?;
+            if turn.workspace.join(repo).canonicalize().ok() != turn.workspace.canonicalize().ok() {
+                return Err(MatterError::Rejected("INVALID_TARGET_REPO"));
+            }
+        }
         c.validate_delivery(
             c.isolation == Isolation::Worktree && c.base_ref.is_some() && c.target_repo.is_some(),
         )?;
@@ -971,15 +1007,9 @@ impl MatterService {
                         .any(|r| r["state"] == "unknown" || r["hostStatus"] == "awaiting_outcome"))
                 })
                 .unwrap_or(true);
-            let successor_spawned = supervisor
-                .workspace_matter_plans(turn.scope)
-                .iter()
-                .any(|p| {
-                    let origin = &p["delegationOrigin"];
-                    origin["matterId"] == id
-                        && origin["inputId"] == operation
-                        && origin["sessionId"] != previous_id
-                });
+            let successor_spawned = store
+                .successor_plan(turn.scope, id, operation, &previous_id)
+                .map_or(true, |key| key.is_some());
             if !has_unknown_run && !successor_spawned {
                 let _ = advance("stopping_old", "abort_stopping_old");
             }
@@ -1099,15 +1129,11 @@ impl MatterService {
             }
         }
         checkpoint("stopped")?;
-        let existing = supervisor
-            .workspace_matter_plans(turn.scope)
-            .into_iter()
-            .find(|p| {
-                let origin = &p["delegationOrigin"];
-                origin["matterId"] == id
-                    && origin["inputId"] == operation
-                    && origin["sessionId"] != previous_id
-            })
+        let existing = store
+            .successor_plan(turn.scope, id, operation, &previous_id)?
+            .map(|key| supervisor.read_plan(&key))
+            .transpose()
+            .map_err(MatterError::RuntimeRejected)?
             .map(|p| supervisor.summarize(&p));
         let summary = if let Some(existing) = existing {
             existing
@@ -1150,7 +1176,7 @@ impl MatterService {
                         worker_model_selection: Value::Null,
                     },
                     RunBinding {
-                        requested_contract: Some(c.clone()),
+                        roster:None,requested_contract: Some(c.clone()),
                         matter_id: id.to_owned(),
                         operation_id: operation.to_owned(),
                         brief_revision: doc["briefRevision"].as_u64().unwrap_or(1),
@@ -1235,8 +1261,45 @@ impl MatterService {
     ) -> Result<Value> {
         let mut baseline = json!({"activitySeq":read.last_activity_seq(id)?});
         let Some(run) = run else { return Ok(baseline) };
-        if let Some(diff) = read
-            .latest_matter_artifacts(id)?
+        let fact = read.run_by_identity(id, run, None)?;
+        let artifacts = read.latest_matter_artifacts(id)?;
+        if let Some(r) = fact.as_ref()
+            && (r["executionMode"] != "write"
+                || r["deliveryContract"] == "research_report"
+                || r["isolation"] == "none")
+        {
+            let mut proofs = Vec::new();
+            for a in artifacts
+                .iter()
+                .filter(|a| a.run_id == run && a.kind == "report" && a.bytes > 0)
+            {
+                if let Ok(slice) = MatterFiles::new(&self.home).read_artifact_slice(
+                    id,
+                    &a.relative_path,
+                    0,
+                    peer_store::MAX_MATTER_ARTIFACT_BYTES,
+                ) && crate::sha256_hex(&slice.bytes) == a.sha256
+                    && !slice.bytes.trim_ascii().is_empty()
+                {
+                    proofs.push(a.sha256.clone());
+                }
+            }
+            proofs.sort_unstable();
+            proofs.dedup();
+            let verdict = [
+                &r["verificationV2"]["verdict"],
+                &r["verificationV2"]["status"],
+                &r["legacyVerification"],
+                &r["verificationStatus"],
+            ]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .find(|v| !v.trim().is_empty());
+            if !proofs.is_empty() || verdict.is_some() {
+                baseline["evidence"] = json!(crate::sha256_json(&json!([proofs, verdict])));
+            }
+        }
+        if let Some(diff) = artifacts
             .into_iter()
             .find(|a| a.kind == "diff" && a.run_id == run)
             && let Ok(slice) = MatterFiles::new(&self.home).read_artifact_slice(
@@ -1255,7 +1318,7 @@ impl MatterService {
             }
             return Ok(baseline);
         }
-        if let Some(fact) = read.run_by_identity(id, run, None)? {
+        if let Some(fact) = fact {
             let git = &fact["git"];
             let files = git.get("changedFiles").unwrap_or(&fact["changedFiles"]);
             if let Some(head) = git["headSha"].as_str().filter(|h| !h.is_empty())
@@ -1283,7 +1346,10 @@ impl MatterService {
                 .into_iter()
                 .rev()
             {
-                if row.author_role == "owner" {
+                if row.author_role == "owner"
+                    && serde_json::from_str::<Value>(&row.payload_json).map_err(|_| invalid())?["staleRunReply"]
+                        != true
+                {
                     return Ok((total, idle));
                 }
                 if row.kind != "handoff_run"
@@ -1318,7 +1384,11 @@ impl MatterService {
                         seq = last.seq;
                     }
                 }
-                if total == idle && (after["code"].is_null() || after["code"] == before["code"]) {
+                if total == idle
+                    && ["code", "evidence"]
+                        .iter()
+                        .all(|key| after[*key].is_null() || after[*key] == before[*key])
+                {
                     idle += 1;
                 }
                 total += 1;
@@ -1400,21 +1470,28 @@ fn escalate_retries(
 ) -> Result<MatterEventRow> {
     let id = matter_id(doc)?.to_owned();
     let reason = if idle >= 3 {
-        format!("最近 {idle} 轮未发现新代码变更")
+        format!("最近 {idle} 轮没有新的进展")
     } else {
         "已达到自主重试上限".into()
     };
     let question =
         format!("已连续自主重试 {total} 轮仍未完成，{reason}。已暂停自动重试，接下来如何处理？");
+    let managed = match doc["activeRunId"].as_str() {
+        Some(run) => tx
+            .run_by_identity(&id, run, None)?
+            .is_some_and(|r| r["executionMode"] == "write" && r["isolation"] == "worktree"),
+        None => false,
+    };
     let draft = DecisionDraft {
-        context: "父子自动重试达到上限".into(),
+        context: "已暂停自动重试".into(),
         question: question.clone(),
         options: [
             ("continue", "放行继续新一轮排查或修复"),
-            ("worktree", "切换隔离写入 worktree 重跑"),
+            ("worktree", "在独立工作区重新执行"),
             ("pause", "暂停或取消该任务书"),
         ]
         .into_iter()
+        .filter(|(key, _)| managed || *key != "worktree")
         .map(|(id, label)| DecisionOption {
             id: id.into(),
             label: label.into(),
@@ -1474,6 +1551,7 @@ pub(super) fn accept_owner_revision(
     operation: &str,
     body: &str,
 ) -> Result<()> {
+    tx.reset_retry_budget(matter_id(doc)?)?;
     let answer = event_id(operation, "retry-answer");
     let id = matter_id(doc)?.to_owned();
     let decision = &mut doc["needsYouDecision"];

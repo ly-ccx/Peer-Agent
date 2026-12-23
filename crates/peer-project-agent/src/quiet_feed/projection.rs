@@ -42,6 +42,7 @@ impl QuietFeedProjector<'_> {
         &self,
         k: &MatterKernelV10,
         main: Main<'a>,
+        limit: usize,
     ) -> Result<Vec<Feed<'a>>> {
         if self.workspace_id != main.workspace
             || k.logical_for_bot(main.workspace, main.bot)?.as_deref() != Some(main.logical)
@@ -92,7 +93,7 @@ impl QuietFeedProjector<'_> {
                 format!("Wait ended · {}", wait.title),
             ));
         }
-        let page = k.read_logical_timeline_page(main.workspace, main.logical, None, 512)?;
+        let page = k.quiet_timeline_page(main.workspace, main.logical, limit)?;
         let mut messages = page
             .messages
             .into_iter()

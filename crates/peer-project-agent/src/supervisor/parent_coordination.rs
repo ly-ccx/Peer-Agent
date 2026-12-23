@@ -615,11 +615,19 @@ impl SessionSupervisor {
         {
             return Err(ProjectError::code("out_of_scope"));
         }
-        let plan = self.plan_for_bot(
-            workspace,
-            &stored.parent_conversation_id,
-            &stored.session_id,
-        )?;
+        // The parent journal excludes Matter bindings. Resolve only the newest
+        // matching classic session, then validate its current authoritative Plan.
+        let summaries = self.projected_classic_summaries();
+        let summary = summaries
+            .iter()
+            .filter(|s| {
+                s.workspace_id == workspace
+                    && s.session_id == stored.session_id
+                    && s.matter_id.is_none()
+            })
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+            .ok_or_else(|| ProjectError::code("out_of_scope"))?;
+        let plan = self.read_plan(&summary.plan_id)?;
         if binding(&plan, None)? != stored || stopped(&plan) {
             return Err(ProjectError::code("coordination_request_stale"));
         }
@@ -1041,7 +1049,7 @@ impl SessionSupervisor {
         hub: &CoordinationHub,
     ) -> Result<(), ProjectError> {
         let ledger = hub.read_state(workspace)?;
-        for mut plan in self.workspace_plans_matching(workspace, |plan| {
+        for mut plan in self.classic_workspace_plans_matching(workspace, |plan| {
             !plan["delegationOrigin"]["matterId"].is_string()
                 && plan["runner"]["blockedReason"] == "waiting_parent_agent"
                 && !plan["delegationOrigin"]["coordinationRequestId"].is_string()
@@ -1167,7 +1175,7 @@ impl SessionSupervisor {
     pub(crate) fn recover_parent_coordination(&self, workspace: &str) -> Result<(), ProjectError> {
         let _transition = self.transition_lock()?;
         let hub = self.coordination_hub()?;
-        for mut plan in self.workspace_plans_matching(workspace, |plan| {
+        for mut plan in self.classic_workspace_plans_matching(workspace, |plan| {
             !plan["delegationOrigin"]["matterId"].is_string()
                 && plan["delegationOrigin"]["phase"] == "coordination_dispatch_pending"
         }) {
@@ -1274,6 +1282,28 @@ impl SessionSupervisor {
             }) {
                 continue;
             }
+            let id = wake["id"].as_str().unwrap_or("");
+            let seq = wake["seq"].as_str().unwrap_or("");
+            let row = if kind == "worker_notice" {
+                &state["agentMessages"][wake["noticeId"].as_str().unwrap_or("")]
+            } else {
+                &state["agentRequests"][wake["requestId"].as_str().unwrap_or("")]
+            };
+            if kind == "worker_question"
+                && (row["status"] != "open" || row["responder"] != "parent")
+            {
+                continue;
+            }
+            if state["parentCoordination"]["erasedSessions"]
+                [wake["binding"]["sessionId"].as_str().unwrap_or("")]
+            .is_string()
+                || row["binding"] != wake["binding"]
+                || (kind == "worker_notice"
+                    && (row["noticeId"] != wake["noticeId"] || row["seq"] != wake["seq"]))
+                || (kind != "worker_notice" && row["requestId"] != wake["requestId"])
+            {
+                continue;
+            }
             let (bound, plan) = match self.checked_plan_for_row(workspace, parent, wake) {
                 Ok(pair) => pair,
                 Err(error) => {
@@ -1292,26 +1322,6 @@ impl SessionSupervisor {
             };
             if matches!(kind, "worker_notice" | "worker_question")
                 && Self::is_handoff_repair_epoch(&plan)
-            {
-                continue;
-            }
-            let id = wake["id"].as_str().unwrap_or("");
-            let seq = wake["seq"].as_str().unwrap_or("");
-            let row = if kind == "worker_notice" {
-                &state["agentMessages"][wake["noticeId"].as_str().unwrap_or("")]
-            } else {
-                &state["agentRequests"][wake["requestId"].as_str().unwrap_or("")]
-            };
-            if kind == "worker_question"
-                && (row["status"] != "open" || row["responder"] != "parent")
-            {
-                continue;
-            }
-            if state["parentCoordination"]["erasedSessions"][&bound.session_id].is_string()
-                || row["binding"] != wake["binding"]
-                || (kind == "worker_notice"
-                    && (row["noticeId"] != wake["noticeId"] || row["seq"] != wake["seq"]))
-                || (kind != "worker_notice" && row["requestId"] != wake["requestId"])
             {
                 continue;
             }

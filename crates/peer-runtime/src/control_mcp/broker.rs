@@ -109,6 +109,7 @@ pub(crate) fn control_model_call(
             target_repo,
             base_ref,
             base_sha,
+            profile,
             runtime_spec,
         } => {
             let mut arguments = json!({
@@ -156,6 +157,9 @@ pub(crate) fn control_model_call(
             }
             if let Some(base_sha) = base_sha {
                 arguments["baseSha"] = json!(base_sha);
+            }
+            if let Some(profile) = profile {
+                arguments["profile"] = json!(profile);
             }
             if let Some(runtime_spec) = runtime_spec {
                 arguments["runtimeSpec"] = json!(runtime_spec);
@@ -526,6 +530,26 @@ impl Request {
                         Some("unknown") => "outcome_unknown",
                         _ => "failed",
                     });
+                    if matches!(&self.call,ControlCall::Orchestration{tool,..} if tool.is_group()) {
+                        failure["details"] = json!({"causeCode":code});
+                        peer_protocol::orchestration::group::copy_details(
+                            code,
+                            &result.result["output"]["details"],
+                            &mut failure["details"],
+                        );
+                    }
+                    if matches!(code, "PROFILE_UNAVAILABLE" | "PERMISSION_DENIED") {
+                        let details = &result.result["output"]["details"];
+                        if matches!(
+                            details["causeCode"].as_str(),
+                            Some(
+                                "PROFILE_NOT_READY" | "PROFILE_NOT_FOUND" | "ROSTER_EDIT_DISABLED"
+                            )
+                        ) {
+                            failure["details"] = details.clone();
+                            failure["effect"] = json!("not_dispatched");
+                        }
+                    }
                     if matches!(self.call, ControlCall::MatterDispatch { .. })
                         && matches!(
                             code,
@@ -601,6 +625,7 @@ mod mapping {
     #[test]
     fn steward_tools_map_to_governed_capabilities_and_host_calls() {
         let scope = McpScopeSpec {
+            group_principal: None,
             bot_id: "bot".into(),
             workspace_id: "workspace".into(),
             run_id: "run".into(),

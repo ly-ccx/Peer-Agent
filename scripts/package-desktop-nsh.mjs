@@ -465,14 +465,14 @@ function buildReleaseBinaries(repoRoot, runner, target) {
     ['-p', 'peer-credential-helper', '--bin', 'peer-credential-helper'],
   ]) {
     runner('cargo', [macos ? 'rustc' : 'build', '--locked', '--release', ...selection, ...linkArgs],
-      { cwd: repoRoot, stdio: 'inherit' });
+      { cwd: repoRoot, stdio: 'inherit', env: { ...process.env, CARGO_TARGET_DIR: path.join(repoRoot, 'target') } });
   }
 }
 
 function defaultBinaryPaths(repoRoot, target) {
   const exe = target === 'windows' ? '.exe' : '';
   return {
-    nshBin: path.join(repoRoot, 'apps/desktop-nsh/target/release', `peer-desktop-nsh${exe}`),
+    nshBin: path.join(repoRoot, 'target/release', `peer-desktop-nsh${exe}`),
     coreBin: path.join(repoRoot, 'target/release', `peer-native${exe}`),
     helperBin: path.join(repoRoot, 'target/release', `peer-credential-helper${exe}`),
   };
@@ -620,6 +620,14 @@ export function packageMacos({
   const binDir = path.join(resourcesDir, 'bin');
   mkdirSync(macosDir, { recursive: true });
   mkdirSync(binDir, { recursive: true });
+
+  for (const dir of [macosDir, binDir]) {
+    chmodSync(dir, 0o755);
+    const meta = statSync(dir);
+    if (!meta.isDirectory() || (meta.mode & 0o777) !== 0o755 || (meta.mode & 0o022) !== 0) {
+      throw new Error('P01 executable directory permissions must be 0755');
+    }
+  }
 
   // Populate Peer Agent.app
   const hostDest = path.join(macosDir, PRODUCT_NAME);

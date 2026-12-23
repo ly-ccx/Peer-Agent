@@ -191,8 +191,8 @@ async fn configured_probe_and_profile_denial_preserve_version_and_catalog_failur
         (
             "#!/bin/sh\nprintf '%s\\n' 'synthetic-secret /private-user-cwd' >&2\nexit 1\n",
             "version",
-            "runtime_spawn_failed",
-            "runtime_spawn_failed",
+            "runtime_nonzero_exit",
+            "runtime_nonzero_exit",
         ),
         (
             "#!/bin/sh\nprintf '%s\\n' 'synthetic-secret /private-user-cwd'\nexec /bin/sleep 10\n",
@@ -377,6 +377,44 @@ async fn real_finder_codex_admits_twelve_concurrent_requests() {
         }
         eprintln!("{method}: {admitted}/12 Finder PATH probes admitted");
     }
+    cancel.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn fast_probe_notifies_before_slow_sibling_and_preserves_exit() {
+    let data = tempfile::tempdir().unwrap();
+    let (mut client, cancel, handle) = server(data.path()).await;
+    let bin = data.path().join("slow-cli");
+    write_executable(&bin, "#!/bin/sh\n/bin/sleep 1\nexit 127\n");
+    save_instance(&mut client, &bin).await;
+    client
+        .send(42, "runtime.instances.probe", json!({"all":true}))
+        .await;
+    let mut seen = vec![];
+    let result = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let mut line = String::new();
+            assert_ne!(client.0.read_line(&mut line).await.unwrap(), 0);
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == 42 {
+                break v["result"].clone();
+            }
+            if v["method"] == "runtime.instances.probed" {
+                seen.push(v["params"].clone());
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(seen[0]["probes"][0]["kind"], "peer");
+    assert!(seen.iter().all(|v| v["revision"] == result["revision"]));
+    let p = seen
+        .iter()
+        .find(|v| v["probes"][0]["instanceId"] == INSTANCE)
+        .unwrap();
+    assert_eq!(p["probes"][0]["stageExitCodes"]["version"], 127);
+    assert_eq!(p["probes"][0]["stage"], "interpreter");
     cancel.cancel();
     handle.await.unwrap().unwrap();
 }

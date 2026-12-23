@@ -193,12 +193,11 @@ impl Host<'_> {
                     .capability(&call.name)
                     .ok_or(HostError("tool_not_projected"))?
                     .to_owned();
-                let target = super::tool_security::target(&call.arguments, &self.workspace);
                 return self
                     .deny_unprepared_tool(
                         &call.name,
                         &capability,
-                        json!({"target":target}),
+                        json!({"target":"protected"}),
                         UnpreparedRejection::new(error.error.0),
                     )
                     .await;
@@ -372,6 +371,7 @@ impl Host<'_> {
         let goal_intake = self.observe_goal_intake(permission).await?;
         let progress = effect.progress();
         let risk = effect.risk();
+        let diagnostic = effect.read_only_diagnostic();
         let read_path = if self.worker.is_some() {
             effect.confined_read_scope()?
         } else {
@@ -430,12 +430,15 @@ impl Host<'_> {
             .authorize(
                 operation,
                 permission,
-                risk,
+                (risk, diagnostic.as_ref()),
                 read_path,
                 (hook.decision, hook.error),
                 goal_intake,
             )
             .await?;
+        if let Some(facts) = &diagnostic {
+            grant.facts["diagnostic"] = facts.clone();
+        }
         if grant.prompted {
             self.publish(ConversationEvent::PermissionSettled {
                 call_id: &call_id,
@@ -489,7 +492,11 @@ impl Host<'_> {
                     } else {
                         "denied"
                     },
-                    output: json!({}),
+                    output: if grant.facts["reason"] == "read_only_shell_denied" {
+                        json!({"code":"read_only_shell_denied","dispatched":false,"stage":diagnostic.as_ref().and_then(|f|f["stage"].as_u64()).unwrap_or(1),"reason":diagnostic.as_ref().and_then(|f|f["reason"].as_str()).unwrap_or("policy_denied")})
+                    } else {
+                        json!({})
+                    },
                     error: Some(if browser_cancelled {
                         "CANCELLED"
                     } else if hook.ended_interruption {
@@ -1340,6 +1347,16 @@ impl Host<'_> {
             },
         });
         super::tool_security::diagnose(&mut result, tool_name, &args, &self.workspace);
+        if capability == "local.shell.exec"
+            && self
+                .delegated_contract
+                .as_ref()
+                .is_some_and(|c| c.read_only)
+        {
+            result["output"]["dispatched"] = json!(false);
+            result["output"]["reason"] = json!(reason);
+            result["output"]["code"] = json!("read_only_shell_denied");
+        }
         self.tool_facts(
             &message_id,
             &call_id,

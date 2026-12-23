@@ -125,6 +125,9 @@ pub(super) fn resolve(path: &Path) -> Option<Result<PathBuf, &'static str>> {
         if marker["manifestId"] != id || Path::new(marker["binaryPath"].as_str()?) != path {
             return None;
         }
+        if id == "omp" && path.file_stem()?.eq_ignore_ascii_case("omp") {
+            return npm(root, path, "@oh-my-pi/pi-coding-agent");
+        }
         let plan = crate::manifest::install_plan::plan_for_host(id)?;
         let crate::manifest::install_plan::PlanKind::Npm { package, .. } = plan.kind else {
             return None;

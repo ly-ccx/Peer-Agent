@@ -11,11 +11,18 @@ pub(super) fn assert_direct_tool_set(names: &[String]) {
         "activate_skill_pack",
         "bash",
         "batch_search",
+        "bot_roster_list",
+        "bot_roster_upsert",
+        "bot_roster_remove",
         "create_page",
         "create_routine",
         "delete_routine",
         "edit_file",
         "git_query",
+        // This host has no daemon commit listener. Only public group reads
+        // are eligible, including for a direct turn with full local access.
+        "group_list",
+        "group_read",
         "list_files",
         "list_pages",
         "list_routines",
@@ -74,6 +81,10 @@ pub(super) fn assert_direct_tool_set(names: &[String]) {
         "host_lease_status",
         "bus_broadcast",
     ];
+    #[cfg(target_os = "macos")]
+    if std::path::Path::new("/usr/bin/trash").is_file() {
+        expected.push("move_to_trash");
+    }
     let mut actual: Vec<_> = names.iter().map(String::as_str).collect();
     actual.sort_unstable();
     expected.sort_unstable();
@@ -192,6 +203,13 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
         assert!(!names.iter().any(|n| n == "matter_start_run"));
         assert!(names.iter().any(|n| n == "matter_create"));
         for excluded in [
+            "group_list",
+            "group_read",
+            "group_create",
+            "group_send",
+            "bot_roster_list",
+            "bot_roster_upsert",
+            "bot_roster_remove",
             "create_matter",
             "read_matter",
             "matter_create",

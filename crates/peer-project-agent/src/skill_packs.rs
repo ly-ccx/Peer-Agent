@@ -32,17 +32,19 @@ impl ToolProjectionMode {
 
 /// Tools the lead may use directly without opening a pack.
 /// Browser control stays out of this list; it is the `browser` pack.
-const DIRECT_LOCAL_EXTRAS: [&str; 14] = [
+const DIRECT_LOCAL_EXTRAS: [&str; 16] = [
     "local.wait.wait_create",
     "local.wait.wait_cancel",
     "local.wait.wait_list",
     "local.wait.wait_show",
     "local.matter.matter_ask",
+    "local.matter.matter_cite_reply",
     "local.bus.project_search",
     "local.bus.mail_inbox",
     "local.bus.mail_reply",
     "local.file.edit",
     "local.file.write",
+    "local.file.trash",
     "local.shell.exec",
     "local.shell.stop",
     "local.web.fetch",
@@ -397,6 +399,14 @@ pub(crate) fn direct_allowlist(
     // The runner removes this user-request-only tool on Matter threads.
     // Append it after the shared definitions to preserve the ADR 145 prefix.
     capabilities.push("local.matter.matter_create".to_owned());
+    // Keep direct-turn roster tools ahead of every dynamically activated pack.
+    // The runner scopes them to the anchored local main conversation.
+    capabilities.extend(
+        registered_project_tools
+            .iter()
+            .filter(|id| id.starts_with("local.bot.roster_") || id.starts_with("local.group."))
+            .cloned(),
+    );
     let mut extras = if mode == ToolProjectionMode::Full {
         let mut tools = registered_project_tools.to_vec();
         tools.sort_unstable();
@@ -493,6 +503,7 @@ mod tests {
     fn skill_packs_never_include_write_shell_web_or_legacy_memory_write() {
         let forbidden = [
             "local.file.write",
+            "local.file.trash",
             "local.file.edit",
             "local.shell.exec",
             "local.shell.stop",
@@ -563,10 +574,10 @@ mod tests {
         // including nine browser tools. Routines stay resident (ADR 152 first-turn calls).
         let allow = direct_allowlist(ToolProjectionMode::Progressive, &[], &[], &[], true);
         assert_eq!(CORE_CAPABILITIES.len(), 28);
-        // 28 core + 14 shared local + 14 worker/worktree, then the Lead suffix.
-        assert_eq!(allow.len(), 65, "{allow:?}");
+        // 28 core + 16 shared local + 14 worker/worktree, then the Lead suffix.
+        assert_eq!(allow.len(), 67, "{allow:?}");
         assert_eq!(
-            &allow[56..],
+            &allow[58..],
             [
                 "local.bus.bus_list_bots",
                 "local.bus.mail_send",
@@ -595,6 +606,7 @@ mod tests {
         }
         for kept in [
             "local.file.write",
+            "local.file.trash",
             "local.file.edit",
             "local.shell.exec",
             "local.shell.stop",
@@ -603,6 +615,7 @@ mod tests {
             crate::matter::tools::CANCEL_CAPABILITY,
             "local.matter.matter_dispatch",
             "local.matter.matter_ask",
+            "local.matter.matter_cite_reply",
             "local.routine.create",
         ] {
             assert!(allow.iter().any(|id| id == kept), "missing {kept}");

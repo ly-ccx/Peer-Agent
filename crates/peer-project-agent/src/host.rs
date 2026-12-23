@@ -9,6 +9,8 @@ pub(crate) mod conversation_runtime;
 mod delivery;
 pub use attempt_lease::AttemptLease;
 mod foreground;
+mod group_speaker;
+pub use group_speaker::GroupSpeaker;
 mod maintenance;
 mod matter_pump;
 pub use conversation_runtime::ConversationHandoffRequest;
@@ -266,7 +268,7 @@ impl Drop for CandidateReviewPermit {
     }
 }
 
-type MatterChangedListener = Arc<dyn Fn(&str, &str, u64) + Send + Sync>;
+pub(crate) type MatterChangedListener = Arc<dyn Fn(&str, &str, u64) + Send + Sync>;
 
 pub type InputsConsumedListener = Arc<dyn Fn(&str, &str, usize) + Send + Sync>;
 
@@ -324,7 +326,8 @@ pub struct NativeProjectHost {
     digests: DigestQueue,
     interactive_results: InteractiveResultStore,
     inputs_consumed_listener: Mutex<Option<InputsConsumedListener>>,
-    matter_changed_listener: Arc<Mutex<Option<MatterChangedListener>>>,
+    pub(crate) group_listener: Arc<Mutex<Option<crate::group_chat::GroupListener>>>,
+    pub(crate) matter_changed_listener: Arc<Mutex<Option<MatterChangedListener>>>,
     pump_flights: Mutex<HashMap<String, Arc<matter_pump::Flight>>>,
 }
 
@@ -386,6 +389,16 @@ impl NativeProjectHost {
         model: &NativeModel,
         cancel: &CancellationToken,
     ) -> Result<AgentTurnOutcome, ProjectError> {
+        self.run_isolated_episode(turn, Some(model), None, cancel)
+            .await
+    }
+    async fn run_isolated_episode(
+        &self,
+        turn: IsolatedBotTurn<'_>,
+        model: Option<&NativeModel>,
+        external: Option<&DirectRuntimeSelection>,
+        cancel: &CancellationToken,
+    ) -> Result<AgentTurnOutcome, ProjectError> {
         let workspace = turn.workspace_id;
         let conversation = turn.conversation_id;
         let profile = self
@@ -442,6 +455,10 @@ impl NativeProjectHost {
             None,
             None,
         )?;
+        if let Some(selection) = external {
+            return Box::pin(self.external_group_speaker(&profile, turn, selection, cancel)).await;
+        }
+        let model = model.ok_or_else(|| ProjectError::code("MODEL_UNAVAILABLE"))?;
         let input: ProjectInput = serde_json::from_value(json!({
             "inputId":turn.input_id,"workspaceId":workspace,"surface":role, "memorySourceOrigin":origin,
             "text":turn.text,"createdAt":at,"attachments":turn.attachments,
@@ -529,7 +546,24 @@ impl NativeProjectHost {
         app_version: &str,
         concurrency: Option<usize>,
     ) -> Result<Self, ProjectError> {
-        let home = data_home.as_ref().to_path_buf();
+        Self::open_surface(data_home.as_ref(), surface, app_version, concurrency, false)
+    }
+    /// Daemon callers hold their lifetime lock and fence domain calls until
+    /// recover_resources completes. Other surfaces retain synchronous admission.
+    pub fn open_recovering_daemon(home: &Path, version: &str) -> Result<Self, ProjectError> {
+        Self::open_surface(home, HostSurface::Desktop, version, None, true)
+    }
+    pub fn recover_resources(&self) -> Result<(), ProjectError> {
+        reap_stale_resource_claims(&self.data_home, self.host_identity.host_id())
+    }
+    fn open_surface(
+        data_home: &Path,
+        surface: HostSurface,
+        app_version: &str,
+        concurrency: Option<usize>,
+        deferred: bool,
+    ) -> Result<Self, ProjectError> {
+        let home = data_home.to_path_buf();
         let prefix = match surface {
             HostSurface::Desktop => "desktop",
             HostSurface::Tui => "tui",
@@ -541,7 +575,9 @@ impl NativeProjectHost {
             app_version,
         )?;
         peer_store::ConversationStore::new(&home).resume_usage_delivery();
-        reap_stale_resource_claims(&home, host_identity.host_id())?;
+        if !deferred {
+            reap_stale_resource_claims(&home, host_identity.host_id())?;
+        }
         let coordination = Arc::new(CoordinationHub::new());
         let supervisor = Arc::new(
             SessionSupervisor::new_for_surface(&home, surface, concurrency)
@@ -576,6 +612,7 @@ impl NativeProjectHost {
             digests: DigestQueue::new(&home),
             interactive_results: InteractiveResultStore::new(&home),
             inputs_consumed_listener: Mutex::new(None),
+            group_listener: Default::default(),
             matter_changed_listener: Default::default(),
             pump_flights: Default::default(),
             supervisor,
@@ -697,13 +734,18 @@ impl NativeProjectHost {
             *guard = listener;
         }
     }
+    pub fn set_group_listener(&self, listener: Option<crate::group_chat::GroupListener>) {
+        if let Ok(mut slot) = self.group_listener.lock() {
+            *slot = listener;
+        }
+    }
     pub fn set_matter_changed_listener(&self, listener: Option<MatterChangedListener>) {
         if let Ok(mut slot) = self.matter_changed_listener.lock() {
             *slot = listener;
         }
     }
 
-    fn publish_matter_changes(&self, workspace: &str, receipts: &[Value]) {
+    pub(crate) fn publish_matter_changes(&self, workspace: &str, receipts: &[Value]) {
         self.notify_matters(
             workspace,
             receipts.iter().filter_map(|receipt| {
@@ -884,7 +926,7 @@ impl NativeProjectHost {
             return Default::default();
         };
         let Ok(mut renewed) =
-            heartbeat.renew_idle_batch(&self.data_home, &candidates, self.host_id(), now)
+            heartbeat.renew_quiet_host_batch(&self.data_home, &candidates, self.host_id(), now)
         else {
             *slot = None;
             return Default::default();
@@ -1082,11 +1124,7 @@ impl NativeProjectHost {
 
     pub fn has_pending_work(&self, workspace_id: &str) -> bool {
         self.has_runnable_input(workspace_id).unwrap_or(true)
-            || self
-                .supervisor
-                .list_sessions(workspace_id)
-                .iter()
-                .any(|s| s.status == "queued")
+            || self.supervisor.has_queued_worker(workspace_id)
             || self.inbox.has_pending(workspace_id)
             || MatterService::new(&self.data_home).has_work(workspace_id)
             || self
@@ -1099,10 +1137,7 @@ impl NativeProjectHost {
     /// (excluding independent `matter_id` candidate review wakes handled concurrently).
     pub fn has_pending_foreground_work(&self, workspace_id: &str) -> bool {
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        self.supervisor
-            .list_sessions(workspace_id)
-            .iter()
-            .any(|s| s.status == "queued")
+        self.supervisor.has_queued_worker(workspace_id)
             || self.has_delivery_work(workspace_id, now_ms)
             || MatterService::new(&self.data_home).has_work_at(workspace_id, now_ms)
     }
@@ -1870,18 +1905,9 @@ impl NativeProjectHost {
         ) {
             self.publish_matter_changes(workspace_id, &changes);
         }
-        let matter_targets: HashMap<_, String> = self
-            .supervisor
-            .workspace_matter_plans(workspace_id)
-            .into_iter()
-            .filter_map(|plan| {
-                let origin = &plan["delegationOrigin"];
-                Some((
-                    origin["sessionId"].as_str()?.to_owned(),
-                    origin["matterId"].as_str()?.to_owned(),
-                ))
-            })
-            .collect();
+        let matter_targets = crate::supervisor::checkpoint::worker_store(&self.data_home)
+            .worker_targets(workspace_id)
+            .unwrap_or_default();
         let matter_target = |event: &Value| {
             crate::wake_envelope::wake_event_session_id(event).and_then(|id| matter_targets.get(id))
         };

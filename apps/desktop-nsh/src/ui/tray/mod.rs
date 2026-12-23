@@ -1,7 +1,7 @@
 //! Cross-platform tilted solid-cat system tray and lazy non-activating
 //! `WindowKind::Popup` status popover (ADR 166 §4.1 #3, §5.3).
 //!
-//! All six template SVGs are copied byte-for-byte into `apps/desktop-nsh/assets/tray/`
+//! All six status templates share an optical 18 pt box
 //! and embedded at compile time so the native binary has zero runtime asset path risk
 //! after Wave 7 deletes `apps/desktop/`.
 
@@ -27,11 +27,11 @@ use crate::{
     ui::cat_avatar::{BotAvatarSpec, CatMood},
 };
 
-/// Idle solid tilted cat template SVG (byte-identical to `apps/desktop/build/trayTemplate.svg`).
-pub const TRAY_IDLE_SVG: &str = include_str!("../../../assets/tray/trayTemplate.svg");
+/// Idle template has a tighter viewport than the shared brand asset.
+pub const TRAY_IDLE_SVG: &str = include_str!("../../../assets/tray/statusTemplate.svg");
 
 /// Needs-you solid tilted cat template SVG with top-right alert dot
-/// (byte-identical to `apps/desktop/build/trayNeedsYouTemplate.svg`).
+/// sized for the menu bar.
 pub const TRAY_NEEDS_YOU_SVG: &str = include_str!("../../../assets/tray/trayNeedsYouTemplate.svg");
 
 /// Four-frame 450ms working-cat template SVGs with animated four-point star
@@ -168,10 +168,22 @@ fn build_tray_bot_entry(bot: &BotListItem, snap: &RuntimeSnapshot, working: bool
         .active_sessions
         .iter()
         .find(|s| !SETTLED.contains(&s.status.as_str()));
+    use crate::ui::{
+        i18n::{Locale, UiStrings},
+        roster::{bot_preview, strip_preview_markdown},
+    };
+    let strings = UiStrings::for_locale(Locale::from_code(&snap.locale));
     let summary_source = live_session
         .map(|s| s.title.as_str())
         .filter(|t| !t.trim().is_empty())
-        .unwrap_or(bot.preview.as_str());
+        .map(|title| {
+            if title.trim() == "Agent unavailable" {
+                strings.agent_unavailable.to_owned()
+            } else {
+                strip_preview_markdown(title)
+            }
+        })
+        .unwrap_or_else(|| bot_preview(bot, strings));
     let (runtime_kind, runtime_manifest_id) = bot.effective_runtime();
     let active_matter_id = snap
         .projections
@@ -186,7 +198,7 @@ fn build_tray_bot_entry(bot: &BotListItem, snap: &RuntimeSnapshot, working: bool
         custom_avatar_data_url: snap.custom_avatars.get(&bot.workspace_id).cloned(),
         runtime_kind: runtime_kind.unwrap_or("peer").to_owned(),
         runtime_manifest_id: runtime_manifest_id.map(str::to_owned),
-        summary: clip_summary(summary_source, 72),
+        summary: clip_summary(&summary_source, 72),
         needs_you_count: bot.state.needs_you,
         working,
         active_matter_id,

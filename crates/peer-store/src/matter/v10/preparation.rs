@@ -19,15 +19,43 @@ pub struct PreparedWorker<'a> {
     fingerprint: String,
     previous: Option<(String, String, u64)>,
 }
+pub struct WorkerPresence {
+    pub session: String,
+    pub epoch: u64,
+    pub matter: String,
+    pub plan: String,
+    pub preparation: String,
+    pub state: Option<String>,
+    pub outcome: Option<String>,
+    pub phase: Option<String>,
+    pub runner: Option<String>,
+    pub reason: Option<String>,
+    pub waiting: bool,
+    pub agent_wait: bool,
+    pub superseded: bool,
+    pub accepted_at: Option<String>,
+}
 pub struct WorkerCheckpoint {
     pub plan_id: String,
     pub version: u64,
     pub resume: Value,
     pub progress: Value,
 }
+fn valid_roster_origin(value: &Value) -> bool {
+    match (value.get("profileId"), value.get("rosterRevision")) {
+        (None, None) => true,
+        (Some(id), Some(revision)) => {
+            id.as_str()
+                .is_some_and(peer_protocol::subagent_roster::valid_id)
+                && revision.is_u64()
+        }
+        _ => false,
+    }
+}
 impl WorkerCheckpoint {
     fn validate(&self) -> Stored<()> {
         if self.plan_id.is_empty()
+            || !valid_roster_origin(&self.resume)
             || !self.resume.as_object().is_some_and(|m| {
                 m.keys().all(|k| {
                     matches!(
@@ -48,6 +76,8 @@ impl WorkerCheckpoint {
                             | "runtimeSpec"
                             | "runtimeOverride"
                             | "workerRuntimeSelection"
+                            | "profileId"
+                            | "rosterRevision"
                             | "contextHandoffPack"
                             | "requireIndependentVerifier"
                             | "memorySnapshotId"
@@ -348,6 +378,7 @@ impl MatterWrite<'_> {
             || candidates
                 .iter()
                 .any(|s| s.is_empty() || s.contains(['/', '\\', '\n', '\r']) || s.len() > 256)
+            || !valid_roster_origin(selection)
             || !selection.as_object().is_some_and(|m| {
                 m.keys().all(|k| {
                     matches!(
@@ -363,6 +394,8 @@ impl MatterWrite<'_> {
                             | "surface"
                             | "kind"
                             | "workerRuntimeSelection"
+                            | "profileId"
+                            | "rosterRevision"
                             | "modelSelection"
                             | "resourceTags"
                             | "requiredCapabilities"
@@ -418,6 +451,9 @@ impl MatterWrite<'_> {
     }
 }
 
+// A LEFT JOIN on the compatibility view materializes every historical
+// run before filtering. Correlate the document by primary key instead.
+// A cancelled preparation has no run and retains JSON null in both fields.
 const WORKER_INVENTORY:&str="
         SELECT m.scope,m.owner_bot_id,json_object('workspaceId',p.scope,'matterId',p.matter_id,'sessionId',p.session_id,
         'epoch',p.epoch,'attempt',p.attempt_no,'operation',p.operation_id,'revision',p.brief_revision,
@@ -425,10 +461,10 @@ const WORKER_INVENTORY:&str="
         'version',c.version,'resume',json(coalesce(c.resume_json,p.selection_json)),'progress',json(c.progress_json),
         'successor',(SELECT s.successor FROM matter_successors s JOIN matter_runs n ON n.scope=s.scope AND n.matter_id=p.matter_id
          AND n.run_id=s.successor WHERE s.scope=p.scope AND s.previous=p.run_id AND s.phase='activated'),
-        'reviewRevision',t.review_revision,'resultId',t.result_id,'verification',json(t.verification_json),'diagnostic',json(p.diagnostic_json),'run',json(r.document),'binding',json(x.resource_json->'deliveryBinding'),'contract',json(r.contract_json))
+        'reviewRevision',t.review_revision,'resultId',t.result_id,'verification',json(t.verification_json),'diagnostic',json(p.diagnostic_json),'run',json((SELECT document FROM run_documents WHERE run_id=p.run_id)),'binding',json(x.resource_json->'deliveryBinding'),'contract',json((SELECT contract_json FROM run_documents WHERE run_id=p.run_id)))
         FROM dispatch_preparations p JOIN matter_documents m USING(scope,matter_id)
         LEFT JOIN worker_checkpoints c ON c.run_id=p.run_id
-        LEFT JOIN run_documents r ON r.run_id=p.run_id LEFT JOIN run_resources x ON x.run_id=p.run_id LEFT JOIN matter_results t ON t.run_id=p.run_id
+        LEFT JOIN run_resources x ON x.run_id=p.run_id LEFT JOIN matter_results t ON t.run_id=p.run_id
         WHERE (p.state IN ('blocked','cancelled') OR (p.state='committed' AND EXISTS(SELECT 1 FROM worker_plan_heads h WHERE h.run_id=p.run_id))) AND (?1 IS NULL OR coalesce(c.plan_id,p.plan_id)=?1)";
 
 impl MatterRead<'_> {
@@ -447,9 +483,147 @@ impl MatterRead<'_> {
     }
 }
 
+const WORKER_KEYS:&str="WHERE p.scope=?1 AND m.owner_bot_id=(SELECT bot FROM caller) AND
+    (p.state IN ('blocked','cancelled') OR (p.state='committed' AND EXISTS(SELECT 1 FROM worker_plan_heads h WHERE h.run_id=p.run_id)))";
+
 // Selection records never enter the scheduler. The host builds a transient
 // session summary from these fields solely for compatibility and correction.
 impl crate::matter::MatterStore {
+    // Keep the same head and registration predicates as WORKER_INVENTORY.
+    // The two-column wake lookup never touches checkpoint or document bodies.
+    fn worker_keys<T: Default>(
+        &self,
+        scope: &str,
+        query: impl FnOnce(&rusqlite::Connection) -> Stored<T>,
+    ) -> Stored<T> {
+        if self.registration.is_none() {
+            return Err(E::Invalid);
+        }
+        self.read(scope, |read| match read {
+            Some(r) => query(r.db),
+            None => Ok(T::default()),
+        })
+    }
+
+    /// Current registered heads only. No compatibility document, contract or tool payload.
+    pub fn has_queued_worker(&self, scope: &str) -> Stored<bool> {
+        self.worker_keys(scope,|db|Ok(db.query_row("SELECT EXISTS(
+            SELECT 1 FROM matter_runs r JOIN worker_plan_heads h USING(run_id)
+            JOIN worker_checkpoints c USING(run_id) JOIN matters m USING(scope,matter_id)
+            JOIN dispatch_preparations p ON p.run_id=r.run_id
+            WHERE r.scope=?1 AND m.owner_bot_id=(SELECT bot FROM caller) AND p.state='committed'
+            AND r.state IN ('reserved','running','waiting','stopping')
+            AND coalesce(c.progress_json->>'phase','queued') IN ('queued','approved','paused','interrupted'))",
+            [scope],|r|r.get(0))?))
+    }
+
+    pub fn worker_presence(&self, scope: &str) -> Stored<Vec<WorkerPresence>> {
+        self.worker_keys(scope,|db|{
+            let mut q=db.prepare(&format!("SELECT p.session_id,p.epoch,p.matter_id,coalesce(c.plan_id,p.plan_id),p.state,
+                r.state,t.execution_outcome,c.progress_json->>'phase',c.progress_json->>'$.runner.status',
+                coalesce(c.progress_json->>'$.runner.blockedReason',p.diagnostic_json->>'reasonCode'),
+                c.progress_json->>'$.runner.waitingOnUser'=1,
+                length(c.resume_json->>'agentWaitMessageId')>0,
+                length(c.progress_json->>'supersededBy')>0 OR EXISTS(SELECT 1 FROM matter_successors s
+                JOIN matter_runs n ON n.scope=s.scope AND n.matter_id=p.matter_id AND n.run_id=s.successor
+                WHERE s.scope=p.scope AND s.previous=p.run_id AND s.phase='activated'),
+                CASE WHEN r.state='settled' AND a.receipt_json->>'resultRevision'=t.result_id THEN a.receipt_json->>'acceptedAt' END
+                FROM dispatch_preparations p JOIN matters m USING(scope,matter_id)
+                LEFT JOIN worker_checkpoints c ON c.run_id=p.run_id
+                LEFT JOIN matter_runs r ON r.run_id=p.run_id
+                LEFT JOIN matter_results t ON t.run_id=p.run_id
+                LEFT JOIN control_operations a ON a.scope=r.scope AND a.principal='worker-accept'
+                AND a.operation_id=t.result_id AND a.subject_id=r.run_id AND a.state='committed' {WORKER_KEYS}"))?;
+            Ok(q.query_map([scope],|r|Ok(WorkerPresence{
+                session:r.get(0)?,epoch:r.get(1)?,matter:r.get(2)?,plan:r.get(3)?,preparation:r.get(4)?,
+                state:r.get(5)?,outcome:r.get(6)?,phase:r.get(7)?,runner:r.get(8)?,reason:r.get(9)?,
+                waiting:r.get::<_,Option<bool>>(10)?.unwrap_or_default(),agent_wait:r.get::<_,Option<bool>>(11)?.unwrap_or_default(),
+                superseded:r.get::<_,Option<bool>>(12)?.unwrap_or_default(),accepted_at:r.get(13)?
+            }))?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn workspace_workers(&self, scope: &str) -> Stored<Vec<Value>> {
+        self.worker_keys(scope, |db| {
+            let mut stmt = db.prepare(&format!(
+                "{WORKER_INVENTORY} AND p.scope=?2 AND m.owner_bot_id=(SELECT bot FROM caller)"
+            ))?;
+            stmt.query_map(params![Option::<String>::None, scope], |r| {
+                r.get::<_, String>(2)
+            })?
+            .map(|row| serde_json::from_str(&row?).map_err(|_| E::Invalid))
+            .collect()
+        })
+    }
+
+    pub fn pending_worktree_plans(&self) -> Stored<Vec<String>> {
+        if !self.path.try_exists().map_err(|_| E::Unavailable)? {
+            return Ok(vec![]);
+        }
+        let mut kernel = self.kernel()?;
+        kernel.admit(None)?;
+        let tx = kernel.db.transaction()?;
+        crate::matter::erasure::check_pending(&tx)?;
+        let lookup = self.registration.ok_or(E::Invalid)?;
+        let home = self
+            .path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(E::Invalid)?;
+        let mut stmt=tx.prepare("SELECT h.plan_id,m.scope,m.owner_bot_id FROM worker_plan_heads h
+            JOIN run_resources x USING(run_id) JOIN matter_runs r USING(run_id)
+            JOIN matters m ON m.matter_id=r.matter_id AND m.scope=r.scope
+            WHERE json_type(x.resource_json,'$.worktreeLifecycle.worktreeOperation.repoCommonDir')='text'")?;
+        let mut ids = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let scope: String = row.get(1)?;
+            if lookup(home, &scope) == Some(row.get(2)?) {
+                ids.push(row.get(0)?);
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn worker_targets(&self, scope: &str) -> Stored<std::collections::HashMap<String, String>> {
+        self.worker_keys(scope, |db|{
+            let mut stmt=db.prepare(&format!("SELECT p.session_id,p.matter_id FROM dispatch_preparations p JOIN matters m USING(scope,matter_id) {WORKER_KEYS}"))?;
+            Ok(stmt.query_map(params![scope],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn worker_operations(
+        &self,
+        scope: &str,
+    ) -> Stored<std::collections::HashMap<String, (String, String)>> {
+        self.worker_keys(scope, |db|{
+            let mut stmt=db.prepare(&format!("SELECT p.operation_id,p.matter_id,coalesce(c.plan_id,p.plan_id) FROM dispatch_preparations p JOIN matters m USING(scope,matter_id) LEFT JOIN worker_checkpoints c ON c.run_id=p.run_id {WORKER_KEYS}"))?;
+            Ok(stmt.query_map(params![scope],|r|Ok((r.get(0)?,(r.get(1)?,r.get(2)?))))?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn successor_plan(
+        &self,
+        scope: &str,
+        matter: &str,
+        input: &str,
+        previous: &str,
+    ) -> Stored<Option<String>> {
+        self.worker_keys(scope,|db|{
+            let sql=format!("SELECT coalesce(c.plan_id,p.plan_id) FROM dispatch_preparations p JOIN matters m USING(scope,matter_id)
+            LEFT JOIN worker_checkpoints c ON c.run_id=p.run_id {WORKER_KEYS}
+            AND p.matter_id=?2 AND p.session_id<>?3 AND coalesce(c.resume_json,p.selection_json)->>'inputId'=?4 LIMIT 1");
+            Ok(db.query_row(&sql,params![scope,matter,previous,input],|r|r.get(0)).optional()?)
+        })
+    }
+
+    pub fn worker_session_plans(&self, scope: &str, session: &str) -> Stored<Vec<String>> {
+        self.worker_keys(scope, |db|{
+            let mut stmt=db.prepare(&format!("SELECT coalesce(c.plan_id,p.plan_id) FROM dispatch_preparations p JOIN matters m USING(scope,matter_id) LEFT JOIN worker_checkpoints c ON c.run_id=p.run_id {WORKER_KEYS} AND p.session_id=?2 ORDER BY p.epoch DESC,p.attempt_no DESC"))?;
+            Ok(stmt.query_map(params![scope,session],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn worker_inventory(&self, plan: Option<&str>) -> Stored<Vec<Value>> {
         if !self.path.try_exists().map_err(|_| E::Unavailable)? {
             return Ok(vec![]);
@@ -458,7 +632,17 @@ impl crate::matter::MatterStore {
         kernel.admit(None)?;
         let tx = kernel.db.transaction()?;
         crate::matter::erasure::check_pending(&tx)?;
-        let mut q = tx.prepare(WORKER_INVENTORY)?;
+        // Resolve the requested head before SQLite visits the document
+        // views. The original predicates still verify the projected plan.
+        let selected;
+        let mut q = if plan.is_some() {
+            selected = format!(
+                "{WORKER_INVENTORY} AND (p.plan_id=?1 OR p.run_id=(SELECT run_id FROM worker_plan_heads WHERE plan_id=?1))"
+            );
+            tx.prepare(&selected)?
+        } else {
+            tx.prepare(WORKER_INVENTORY)?
+        };
         let mut records = vec![];
         let mut owners = std::collections::HashMap::new();
         for row in q.query_map([plan], |r| {

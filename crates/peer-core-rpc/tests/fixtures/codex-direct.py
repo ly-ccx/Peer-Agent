@@ -44,7 +44,7 @@ assert "OPENAI_API_KEY" not in os.environ
 assert "PEER_MODEL_API_KEY" not in os.environ
 assert uuid.UUID(os.environ["PEER_RUNTIME_CONTAINMENT_ID"])
 
-def check_control_read():
+def check_control_read(discover_only=False):
     from http.client import HTTPConnection
     from urllib.parse import urlsplit
     parsed = urlsplit(control_endpoint)
@@ -72,6 +72,9 @@ def check_control_read():
     request("notifications/initialized", {}, notification=True)
     tools = request("tools/list", {})["result"]["tools"]
     names = {tool["name"] for tool in tools}
+    if discover_only:
+        assert names
+        return
     assert "workspace_read" in names and names.issubset(
         {"workspace_read", "memory_read", "matter_read", "matter_list"}
     ), names
@@ -125,6 +128,7 @@ for line in sys.stdin:
     elif method == "model/list":
         reply(request, {"data": [{"model": "gpt-5.5", "hidden": False, "supportedReasoningEfforts": [{"reasoningEffort": "high"}]}], "nextCursor": None})
     elif method in ("thread/start", "thread/resume"):
+        if control_endpoint: check_control_read(True)
         assert params["cwd"] == os.getcwd()
         assert params["approvalPolicy"] == "on-request"
         assert params["approvalsReviewer"] == "user"

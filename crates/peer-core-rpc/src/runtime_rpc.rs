@@ -482,7 +482,21 @@ async fn probe_instances(
             break;
         };
         match result {
-            Ok(Ok(item)) => completed.push(item),
+            Ok(Ok((index, mut result))) => {
+                if result["kind"] == "peer" {
+                    result["version"] = json!(ctx.config.version);
+                }
+                if !targeted {
+                    let _ = ctx
+                        .peer
+                        .notify_caller(
+                            "runtime.instances.probed",
+                            json!({"revision":revision,"probes":[&result]}),
+                        )
+                        .await;
+                }
+                completed.push((index, result));
+            }
             Ok(Err(err)) => {
                 ctx.routing_probes().mark_failure(None, true);
                 return Err(err);
@@ -526,17 +540,7 @@ async fn probe_configured(
             };
             // A successful version check does not make a failed catalog probe
             // safe to expose. Keep version and diagnostics, redact all path aliases.
-            if failure.as_ref().is_some_and(|failure| {
-                matches!(
-                    failure.code.as_str(),
-                    "runtime_spawn_failed"
-                        | "runtime_stop_unconfirmed"
-                        | "runtime_probe_timeout"
-                        | "runtime_version_unparseable"
-                        | "runtime_model_catalog_timeout"
-                        | "runtime_catalog_probe_timeout"
-                )
-            }) {
+            if failure.is_some() {
                 observation.installation_path = None;
                 observation.display_path = None;
                 observation.resolved_path = None;

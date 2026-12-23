@@ -16,6 +16,7 @@ pub(crate) fn bound_capability(id: &str) -> bool {
             | "local.file.list"
             | "local.file.search"
             | "local.file.write"
+            | "local.file.trash"
             | "local.file.edit"
             | "local.git.query"
             | "local.shell.exec"
@@ -32,6 +33,7 @@ pub(crate) fn bound_capability(id: &str) -> bool {
             | "local.matter.matter_submit"
             | "local.matter.matter_resolve"
             | "local.matter.matter_ask"
+            | "local.matter.matter_cite_reply"
             | "local.matter.matter_spec_write"
             | "local.matter.handoff_run"
             | CANCEL_CAPABILITY
@@ -54,6 +56,9 @@ pub(crate) fn bound_arguments(id: &str, capability: &str, args: &Value) -> bool 
             Value::Array(a) => a.iter().all(|x| matches_target(id, x)),
             _ => true,
         }
+    }
+    if capability == "local.matter.matter_cite_reply" {
+        return args["matter_id"] == id && matches_target(id, args);
     }
     if capability == "local.matter.matter_dispatch" && start_request(args).is_err() {
         return false;
@@ -246,7 +251,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
                     "sessionId":text,"expectedEpoch":{"type":"integer","minimum":0},
                     "reviewCommit":text,
                     "requireIndependentVerifier":{"type":"boolean"},
-                    "runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),
+                    "profile":{"type":"string","pattern":"^[a-z][a-z0-9_]{0,47}$"},"runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),
                     "deliveryContract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},"isolation":{"type":"string","enum":["auto","none","worktree"],"default":"auto"},
                     "targetRepo":{"type":"string","description":"Host-authorized checkout key from the candidate list."},
                     "baseRef":{"type":"string","description":"Locally available named Git ref for a write run. Defaults to the selected checkout HEAD."}
@@ -275,7 +280,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         (
             "matter_dispatch",
             "Open one Matter, publish spec.md, and start one Run. Same operationId and same request replay the original matterId and runId. Use in_place for general, ops, cleanup, research, non-Git, multi-repo parent, or Global Bot work; use git_worktree for isolated parallel code edits inside a Git repo. Include goal, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can read them via matter_list/matter_read), and external reference paths in specBody; summarize key external rules when not in FullLocal. Read spec.md by path; do not paste it back.",
-            json!({"operationId":text,"title":text,"goal":text,"constraints":{"type":"array","items":text,"maxItems":16},"doneMeans":{"anyOf":[text,{"type":"array","items":text}]},"specBody":text,"instruction":text,"requiredCapabilities":{"type":"array","items":text,"maxItems":24},"parallel_split":{"type":"boolean"},"subgoalId":text,"taskKind":{"type":"string","enum":["general","research","code","ops"]},"accessMode":{"type":"string","enum":["read_only","workspace_write"]},"workspaceBinding":{"type":"string","enum":["in_place","git_worktree"]},"deliveryContract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},"workspaceMode":{"enum":["worktree","git_worktree","in_place","shared_workspace","read_only"]},"targetRepo":{"type":"string","description":"Authorized direct-child Git repository relative to the workspace. Required for git_worktree isolation when the workspace root is a multi-repository parent."},"baseRef":text,"baseSha":text,"runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),"isolation":{"type":"string","enum":["auto","none","in_place","worktree","git_worktree","shared_workspace","read_only"],"description":"Use in_place (alias of none/shared_workspace) for direct authorized workspace execution, git_worktree (alias of worktree) for an isolated managed Git checkout, or read_only for exploration."}}),
+            json!({"operationId":text,"title":text,"goal":text,"constraints":{"type":"array","items":text,"maxItems":16},"doneMeans":{"anyOf":[text,{"type":"array","items":text}]},"specBody":text,"instruction":text,"requiredCapabilities":{"type":"array","items":text,"maxItems":24},"parallel_split":{"type":"boolean"},"subgoalId":text,"taskKind":{"type":"string","enum":["general","research","code","ops"]},"accessMode":{"type":"string","enum":["read_only","workspace_write"]},"workspaceBinding":{"type":"string","enum":["in_place","git_worktree"]},"deliveryContract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},"workspaceMode":{"enum":["worktree","git_worktree","in_place","shared_workspace","read_only"]},"targetRepo":{"type":"string","description":"Authorized direct-child Git repository relative to the workspace. Required for git_worktree isolation when the workspace root is a multi-repository parent."},"baseRef":text,"baseSha":text,"profile":{"type":"string","pattern":"^[a-z][a-z0-9_]{0,47}$"},"runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),"isolation":{"type":"string","enum":["auto","none","in_place","worktree","git_worktree","shared_workspace","read_only"],"description":"Use in_place (alias of none/shared_workspace) for direct authorized workspace execution, git_worktree (alias of worktree) for an isolated managed Git checkout, or read_only for exploration."}}),
             &["operationId", "title", "goal", "doneMeans", "specBody"],
         ),
         (
@@ -1227,4 +1232,16 @@ async fn native_worker_matter_read_provider_supports_same_bot_history_and_blocks
     assert_eq!(read_foreign.result["error"]["code"], "NOT_FOUND");
 
     executor.finish().await.unwrap();
+}
+
+#[test]
+fn owner_preference_is_scoped_to_the_bound_command() {
+    let cap = "local.matter.matter_cite_reply";
+    assert!(bound_arguments("a", cap, &json!({"matter_id":"a"})));
+    assert!(!bound_arguments("a", cap, &json!({"matter_id":"b"})));
+    assert!(!bound_arguments(
+        "a",
+        cap,
+        &json!({"matter_id":"a","matterId":"b"})
+    ));
 }

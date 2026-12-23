@@ -4,8 +4,28 @@ use super::*;
 use peer_store::matter::v10 as db;
 use std::sync::atomic::{AtomicU8, Ordering};
 tokio::task_local! { static LOGICAL: LogicalTurn; }
+#[derive(Clone, Default)]
+struct CommitListener(Arc<Mutex<Option<crate::host::MatterChangedListener>>>);
+impl std::fmt::Debug for CommitListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CommitListener")
+    }
+}
+impl LogicalTurn {
+    pub(crate) fn publish_commit(&self, receipt: &Value) {
+        let listener = self.commits.0.lock().ok().and_then(|slot| slot.clone());
+        if let (Some(send), Some(id), Some(rev)) = (
+            listener,
+            receipt["matterId"].as_str(),
+            receipt["revision"].as_u64(),
+        ) {
+            send(&self.workspace, id, rev);
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub(crate) struct LogicalTurn {
+    commits: CommitListener,
     home: PathBuf,
     workspace: String,
     owner: String,
@@ -14,6 +34,9 @@ pub(crate) struct LogicalTurn {
     pub logical: String,
     pub turn: String,
     pub input_ref: String,
+    pub(crate) group_access: Option<crate::group_chat::control::GroupAccess>,
+    pub(crate) roster_user: bool,
+    pub(crate) owner_reply: Option<Arc<crate::vnext::context::OwnerReply>>,
     pub(super) isolated_wake: bool,
     pub task: Option<(String, u64)>,
     task_account: Option<(u64, String, peer_protocol::runtime_harness::RuntimeBinding)>,
@@ -67,6 +90,10 @@ impl LogicalTurn {
             logical: l.into(),
             turn,
             input_ref: String::new(),
+            group_access: None,
+            roster_user: false,
+            owner_reply: None,
+            commits: Default::default(),
             isolated_wake: false,
             task: None,
             task_account: None,
@@ -94,6 +121,10 @@ impl LogicalTurn {
             logical: t.logical.into(),
             turn: t.turn.into(),
             input_ref: t.claim.input_ref.clone(),
+            group_access: None,
+            roster_user: false,
+            owner_reply: None,
+            commits: Default::default(),
             isolated_wake: false,
             task: None,
             task_account: None,
@@ -589,6 +620,7 @@ impl crate::NativeProjectHost {
             attempt,
             turn,
         )?;
+        ctx.commits = CommitListener(self.matter_changed_listener.clone());
         ctx.isolated_wake = isolated.get();
         let running = cancel.child_token();
         let runner = LOGICAL.scope(
@@ -691,6 +723,51 @@ impl crate::NativeProjectHost {
             Some(&a.binding),
         )?;
         let mut ctx = LogicalTurn::for_input(self.data_home(), &t, a.generation)?;
+        ctx.commits = CommitListener(self.matter_changed_listener.clone());
+        ctx.roster_user = checked.matter.is_none()
+            && source_result_id.is_none()
+            && matches!(row.surface.as_str(), "desktop" | "quick_chat" | "tui")
+            && row.thread_target.is_main()
+            && row.memory_source_origin
+                == peer_protocol::memory::MemorySourceOrigin::DirectUserChat;
+
+        // The raw foreground submission carries the original transport.
+        // The attempt summary omits surface for unbound inputs.
+        if ctx.roster_user
+            && row.input_id == t.claim.input_id
+            && row.text == checked.text
+            && self.holds_lease(w)
+        {
+            ctx.group_access = crate::group_chat::control::GroupAccess::bind(
+                self.data_home(),
+                w,
+                &row.input_id,
+                self.group_listener.clone(),
+            );
+        }
+        // Bound desktop commands admit only plain text in vnext/input.rs.
+        // Keep roster authority independent of this narrow preference capability.
+        let bound_owner = checked.matter.is_some()
+            && source_result_id.is_none()
+            && checked.surface == "desktop"
+            && row.surface == checked.surface;
+        if (ctx.roster_user || bound_owner)
+            && row.input_id == t.claim.input_id
+            && row.text == checked.text
+            && row.attachments.as_ref().is_none_or(Vec::is_empty)
+            && row.quote_refs.is_empty()
+            && row.history_ref.is_none()
+        {
+            ctx.owner_reply = crate::vnext::context::OwnerReply::read(
+                &k,
+                w,
+                t.bot,
+                t.logical,
+                &row,
+                checked.matter.as_deref(),
+            )
+            .map(Arc::new);
+        }
         ctx.task_account = Some((
             a.policy_revision,
             a.provider_digest.clone(),

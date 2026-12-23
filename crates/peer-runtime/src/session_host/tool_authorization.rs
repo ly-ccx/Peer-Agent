@@ -80,7 +80,9 @@ impl NativeSessionHost {
             }
         };
         if read_path.is_some() || request.discovers_read_scopes {
-            if request.identity.permission != ProviderPermission::Read {
+            if request.identity.permission != ProviderPermission::Read
+                && !request.identity.diagnostic()
+            {
                 return Err(HostError("read_scope_capability_denied"));
             }
             let observed = self
@@ -214,8 +216,9 @@ impl NativeSessionHost {
                 owned,
                 external,
             )
-            .await??;
+            .await?;
         reads.check(self, primary, args)?;
+        let scope = scope?;
         if reads.covers(primary, Path::new(&scope.facts.path)) {
             return Ok(());
         }
@@ -259,7 +262,7 @@ impl NativeSessionHost {
             reads.terminal = resolution.terminal;
             Err(resolution
                 .terminal
-                .unwrap_or(HostError("git_read_permission_denied")))
+                .unwrap_or_else(|| crate::read_scope::denial(primary.identity().capability_id)))
         }
     }
 }

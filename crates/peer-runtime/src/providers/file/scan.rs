@@ -114,22 +114,37 @@ fn visit_entries(
         use rustix::fs::{AtFlags, Dir, FileType, statat};
         use std::os::unix::ffi::OsStrExt;
         let directory = target::directory(path)?;
+        let device = rustix::fs::fstat(&directory).map_err(unavailable)?.st_dev;
         let entries = Dir::read_from(&directory).map_err(unavailable)?;
         for entry in entries {
             run.cancel()?;
+            if !run.port.scan.take(None) {
+                break;
+            }
             let entry = entry.map_err(unavailable)?;
             let name = entry.file_name();
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
-            let kind = match entry.file_type() {
-                FileType::Unknown => FileType::from_raw_mode(
-                    statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)
-                        .map_err(unavailable)?
-                        .st_mode,
-                ),
-                kind => kind,
+            let child = path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+            if crate::harness::permissions::protected_runtime_path(Path::new(
+                std::ffi::OsStr::from_bytes(name.to_bytes()),
+            )) || run.port.data_root.as_ref().is_some_and(|root| {
+                !path.starts_with(root) && crate::providers::local_access::private(&child, root)
+            }) {
+                run.port
+                    .scan
+                    .private
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            let Ok(info) = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) else {
+                continue;
             };
+            let kind = FileType::from_raw_mode(info.st_mode);
+            if (kind == FileType::RegularFile && info.st_nlink != 1) || info.st_dev != device {
+                continue;
+            }
             visit(
                 std::ffi::OsStr::from_bytes(name.to_bytes()).into(),
                 match kind {
@@ -169,9 +184,17 @@ fn visit_entries(
     for entry in std::fs::read_dir(path).map_err(|_| HostError("file_unavailable"))? {
         run.cancel()?;
         let entry = entry.map_err(|_| HostError("file_unavailable"))?;
-        let kind = entry
-            .file_type()
-            .map_err(|_| HostError("file_unavailable"))?;
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                run.port
+                    .scan
+                    .partial
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            Err(_) => return Err(HostError("file_unavailable")),
+        };
         visit(
             entry.file_name(),
             if kind.is_dir() {
@@ -239,6 +262,14 @@ pub(super) fn skip_directory(name: &std::ffi::OsStr) -> bool {
 }
 
 pub(super) fn files(path: &Path, run: &RunGuard, batched: bool) -> Result<Vec<PathBuf>, HostError> {
+    walk_files(path, run, batched, |_| {})
+}
+fn walk_files(
+    path: &Path,
+    run: &RunGuard,
+    batched: bool,
+    mut before_open: impl FnMut(&Path),
+) -> Result<Vec<PathBuf>, HostError> {
     run.check()?;
     let meta = std::fs::metadata(path).map_err(|_| HostError("file_unavailable"))?;
     if meta.is_file() {
@@ -259,7 +290,18 @@ pub(super) fn files(path: &Path, run: &RunGuard, batched: bool) -> Result<Vec<Pa
         {
             dirs.push(dir.clone());
         }
-        visit_entries(&dir, run, |name, kind| {
+        if dir
+            .strip_prefix(path)
+            .is_ok_and(|p| p.components().count() >= 48)
+        {
+            run.port
+                .scan
+                .partial
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            continue;
+        }
+        before_open(&dir);
+        let visited = visit_entries(&dir, run, |name, kind| {
             if name == ".git"
                 || name == "node_modules"
                 || (matches!(kind, EntryType::Dir) && skip_directory(&name))
@@ -285,7 +327,35 @@ pub(super) fn files(path: &Path, run: &RunGuard, batched: bool) -> Result<Vec<Pa
                 files.push(path);
             }
             Ok(())
-        })?;
+        });
+        if let Err(error) = visited {
+            // NOFOLLOW also reports changed ancestors. Only tolerate a vanished
+            // descendant after checking that the admitted root is still intact.
+            if dir == path
+                || !matches!(error.0, "file_parent_changed" | "file_unavailable")
+                || !std::fs::symlink_metadata(&dir)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(error);
+            }
+            run.check()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let now = target::directory(path)?
+                    .metadata()
+                    .map_err(|_| HostError("file_parent_changed"))?;
+                if (now.dev(), now.ino()) != (meta.dev(), meta.ino()) {
+                    return Err(HostError("file_parent_changed"));
+                }
+            }
+            #[cfg(windows)]
+            target::verify_directory(path)?;
+            run.port
+                .scan
+                .partial
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     files.sort_by(|a, b| {
         a.to_str()
@@ -367,7 +437,20 @@ pub(super) fn search_with_files<F: AsRef<[PathBuf]>>(
         };
         #[cfg(windows)]
         let handle = run.open_read(file);
-        let Ok(raw) = handle.and_then(|mut file| read_handle_bytes(&mut file, SEARCH_BYTES)) else {
+        let Ok(mut file_handle) = handle else {
+            continue;
+        };
+        let Ok(meta) = file_handle.metadata() else {
+            continue;
+        };
+        if !run
+            .port
+            .scan
+            .take(Some((meta.len().min(SEARCH_BYTES as u64 + 1)) as usize))
+        {
+            break;
+        }
+        let Ok(raw) = read_handle_bytes(&mut file_handle, SEARCH_BYTES) else {
             continue;
         };
         let content = String::from_utf8_lossy(&raw);
@@ -440,4 +523,47 @@ fn open_batched<'a>(
     let handle = open_child(&directory, file);
     *opened_parent = Some((parent, directory));
     handle
+}
+
+#[tokio::test]
+async fn vanished_queued_child_marks_partial_and_keeps_its_siblings() {
+    use crate::effect_admission::AdmissionRequest;
+    use std::sync::atomic::Ordering;
+    for confined in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let lost = root.join("lost");
+        let kept = root.join("kept");
+        std::fs::create_dir(&lost).unwrap();
+        std::fs::create_dir(&kept).unwrap();
+        let file = kept.join("ok.txt");
+        std::fs::write(&file, "keep").unwrap();
+        let cancel = CancellationToken::new();
+        let (mut port, mut receive) = EffectAdmission::channel(&cancel);
+        port.confined_reads = confined;
+        let run = RunGuard {
+            cancel,
+            port,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let walk = tokio::task::spawn_blocking(move || {
+            let paths = walk_files(&root, &run, false, |p| {
+                if p == lost {
+                    std::fs::remove_dir(p).unwrap()
+                }
+            })
+            .unwrap();
+            assert_eq!(paths, [file]);
+            assert!(run.port.scan.partial.load(Ordering::Relaxed));
+            assert!(files(&lost, &run, false).is_err());
+        });
+        while let Some(request) = receive.recv().await {
+            if let AdmissionRequest::Check(reply) = request {
+                let _ = reply.send(Ok(()));
+            } else {
+                panic!("unexpected admission")
+            }
+        }
+        walk.await.unwrap();
+    }
 }

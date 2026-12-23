@@ -193,6 +193,7 @@ impl Listeners {
 }
 
 struct RunningRoute {
+    retry: std::time::Duration,
     generation: u64,
     task: JoinHandle<()>,
 }
@@ -231,6 +232,13 @@ pub(crate) struct RemoteAccess {
 }
 
 impl RemoteAccess {
+    pub(crate) fn idle_for_exit(&self) -> bool {
+        self.store.read().is_ok_and(|s| !s.config.enabled)
+            && self
+                .sessions
+                .lock()
+                .is_ok_and(|s| s.active.is_empty() && s.pending.is_empty())
+    }
     pub(crate) fn open(home: &Path, shutdown: CancellationToken) -> io::Result<Arc<Self>> {
         let (store, host_id, identity) = Store::open(home)?;
         store

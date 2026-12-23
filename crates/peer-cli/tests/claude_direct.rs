@@ -434,40 +434,13 @@ exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
     assert_eq!(shell_denied["session"], first["session"]);
     assert_cleanup(&shell_denied);
 
-    // ADR 164 Wave C (B1): AskBeforeLocal Bash goes through live PreToolUse approval.
+    // Native Bash remains denied even if a compromised engine requests it.
     submit(&mut client, ws, conversation, "shell-allow").await;
-    let live_bash = activity(&mut client, &data, "shell-allow", "responding").await;
-    let bash_review = approval(&mut client, ws, conversation, &live_bash["turnId"]).await;
-    assert_eq!(
-        bash_review["allowedDecisions"],
-        json!(["allow_once", "deny"]),
-        "{bash_review}"
-    );
-    check_external_fences(
-        &data,
-        ws,
-        conversation,
-        live_bash["turnId"].as_str().unwrap(),
-    );
-    assert!(!workspace.join("shell-allow.txt").exists());
-    decide(&mut client, ws, &bash_review, "allow").await;
     assert_eq!(
         activity(&mut client, &data, "shell-allow", "done").await["replyText"],
-        "shell-allowed"
+        "shell-rejected"
     );
-    assert_eq!(
-        fs::read_to_string(workspace.join("shell-allow.txt")).unwrap(),
-        "approved bash output"
-    );
-    let executed_bash = execution(&data, conversation);
-    let bash_turn = executed_bash
-        .iter()
-        .find(|row| row["id"] == live_bash["turnId"] && row["kind"] == "agent_turn")
-        .unwrap();
-    let bash_call = &bash_turn["rounds"][0]["toolCalls"][0];
-    assert_eq!(bash_call["name"], "claude.Bash");
-    assert_eq!(bash_call["result"]["status"], "success");
-    assert_eq!(bash_call["result"]["exitCode"], 0);
+    assert!(!workspace.join("shell-allow.txt").exists());
     assert_cleanup(&trace(&workspace, "shell-allow"));
 
     // The new default applies to an independent workspace. L stays pinned.
@@ -507,17 +480,8 @@ exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
     assert_ne!(first["session"], second["session"]);
     assert_cleanup(&second);
 
-    // Rejecting a live Bash approval must never execute the command.
+    // A forged Bash request must never execute the command.
     submit(&mut client, second_ws, second_conversation, "shell-reject").await;
-    let live_reject = activity(&mut client, &data, "shell-reject", "responding").await;
-    let reject_review = approval(
-        &mut client,
-        second_ws,
-        second_conversation,
-        &live_reject["turnId"],
-    )
-    .await;
-    decide(&mut client, second_ws, &reject_review, "reject").await;
     assert_eq!(
         activity(&mut client, &data, "shell-reject", "done").await["replyText"],
         "shell-rejected"

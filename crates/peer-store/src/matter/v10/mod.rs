@@ -20,7 +20,7 @@ mod external_approvals;
 mod foreground_state;
 mod secondary_reads;
 mod slices;
-pub use foreground_state::{ForegroundSession, SettledForegroundProcess};
+pub use foreground_state::{ForegroundSession, SettledForegroundProcess, TurnPresenceMemo};
 mod direct_evidence;
 mod external_exit;
 mod foreground_records;
@@ -39,7 +39,7 @@ mod effects;
 mod preparation;
 mod progress;
 mod repair;
-pub use preparation::{DispatchPreparation, PreparedWorker, WorkerCheckpoint};
+pub use preparation::{DispatchPreparation, PreparedWorker, WorkerCheckpoint, WorkerPresence};
 pub use repair::RepairCard;
 mod waits;
 pub(super) use waits::suppress_wait_notices;
@@ -190,6 +190,11 @@ impl MatterKernelV10 {
         Ok(Self::open_live(data_home)?._guard)
     }
 
+    /// Unknown external effects and parked turns are live obligations even
+    /// when this process owns no active worker.
+    pub fn has_unsettled_execution(&self) -> Result<bool> {
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM matter_runs WHERE state!='settled') OR EXISTS(SELECT 1 FROM turn_attempts WHERE superseded_by_attempt_id IS NULL AND state NOT IN ('answered','failed','cancelled')) OR EXISTS(SELECT 1 FROM secondary_read_approvals WHERE phase!='closed') OR EXISTS(SELECT 1 FROM external_protocol_approvals WHERE phase!='closed')",[],|r|r.get(0))?)
+    }
     /// Only initialize an absent live database. Existing pre-v10 stores require offline cutover.
     pub fn open_live(data_home: &Path) -> Result<Self> {
         let path = data_home.join(super::MATTER_DATABASE);
@@ -310,6 +315,25 @@ impl MatterKernelV10 {
     pub fn register_bot(&mut self, workspace: &str, bot: &str) -> Result<String> {
         if workspace.is_empty() || !valid_registration(bot) {
             return Err(Error::Invalid);
+        }
+        // Verify the complete registration in a single deferred snapshot. A miss
+        // re-enters the serialized creation path and checks again under IMMEDIATE.
+        {
+            let snapshot = self.db.transaction()?;
+            version(&snapshot)?;
+            if let Some(logical) = snapshot
+                .query_row(
+                    "SELECT l.logical_conversation_id FROM logical_conversations l
+                 JOIN workspace_writer w ON w.workspace_id=l.workspace_id
+                 JOIN conversation_segments s ON s.logical_conversation_id=l.logical_conversation_id
+                 WHERE l.workspace_id=? AND l.bot_id=? AND s.state='active' LIMIT 1",
+                    params![workspace, bot],
+                    |row| row.get(0),
+                )
+                .optional()?
+            {
+                return Ok(logical);
+            }
         }
         let tx = self
             .db

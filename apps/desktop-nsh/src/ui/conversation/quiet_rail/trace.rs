@@ -835,6 +835,9 @@ mod waterfall {
                 .iter()
                 .map(|s| {
                     let mut t = clock.tools.get(&s.id).copied().unwrap_or_default();
+                    if s.trace["modelReasoning"] == true {
+                        return Default::default();
+                    }
                     t.duration = t.duration.or(s.duration_ms);
                     t.running = s.status == QuietStepStatus::Running;
                     t

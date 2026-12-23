@@ -265,14 +265,12 @@ impl PreparedEffect for Batch {
                                 run.check()?;
                                 #[cfg(feature = "test-fixtures")]
                                 barrier(&home, i, &run)?;
-                                let path = resolve(&workspace, lane.args["path"].as_str().unwrap_or("."))?;
-                                if !path.exists() {
-                                    return Err(HostError("file_unavailable"));
+                                let path = crate::providers::local_access::literal(&workspace, lane.args["path"].as_str().unwrap_or("."))?;
+                                if crate::harness::permissions::protected_runtime_path(path.strip_prefix(&workspace).unwrap_or(&path))
+                                    || (!path.starts_with(&workspace) && run.port.data_root.as_ref().is_some_and(|root| crate::providers::local_access::private(&path, root))) {
+                                    return Err(HostError("protected_tool_target_denied"));
                                 }
-                                run.authorize_path(&path).map_err(|error| match error.0 {
-                                    "git_read_permission_denied" => HostError("file_read_permission_denied"),
-                                    _ => error,
-                                })?;
+                                run.authorize_path(&path)?;
                                 let scan = scans.lock().map_err(|_| HostError("batch_worker_failed"))?
                                     .entry(path.clone()).or_default().clone();
                                 scan::search_with_files(&path, &workspace, &lane.args, &run, true, || {
@@ -309,10 +307,11 @@ impl PreparedEffect for Batch {
             if results.iter().any(Value::is_null) {
                 return EffectOutcome::failed("batch_worker_failed");
             }
-            let value = match output(&results, self.concurrency, self.args["dedupe"] != false) {
+            let mut value = match output(&results, self.concurrency, self.args["dedupe"] != false) {
                 Ok(v) => v,
                 Err(e) => return EffectOutcome::failed(e.0),
             };
+            port.scan.annotate(&mut value);
             let error = control.or_else(|| {
                 if value["failedCount"] == value["laneCount"] {
                     Some("all_search_lanes_failed")

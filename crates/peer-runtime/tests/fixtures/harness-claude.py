@@ -36,10 +36,7 @@ if "--settings" in sys.argv:
     disallowed = set(arg("--disallowedTools").split(","))
     assert "PowerShell" not in tools and "NotebookEdit" not in tools
     assert {"PowerShell", "NotebookEdit"}.issubset(disallowed)
-    if "Write" not in tools:
-        assert "Bash" not in tools and "Bash" in disallowed
-    else:
-        assert "Bash" in tools and "Bash" not in disallowed
+    assert "Bash" not in tools and "Bash" in disallowed
     assert arg("--allowedTools") == ""
 assert not any("API_KEY" in key for key in os.environ)
 mode = "resume" if "--resume" in sys.argv else "new"
@@ -47,6 +44,16 @@ session = arg("--resume" if mode == "resume" else "--session-id") if "--settings
 init = receive()
 assert init["request"]["subtype"] == "initialize"
 send("control_response", response={"subtype": "success", "request_id": init["request_id"]})
+if "--mcp-config" in sys.argv:
+    import urllib.request
+    server = json.loads(arg("--mcp-config"))["mcpServers"]["peer_control"]
+    assert "PEER_CLI_BIN" not in os.environ
+    for method in ("initialize", "notifications/initialized", "tools/list"):
+        payload = dict(jsonrpc="2.0",method=method,params={"protocolVersion":"2025-06-18"} if method=="initialize" else {})
+        if method != "notifications/initialized": payload["id"]=1
+        req=urllib.request.Request(server["url"],json.dumps(payload).encode(),{"Authorization":"Bearer "+os.environ["PEER_CONTROL_MCP_TOKEN"],"Content-Type":"application/json"})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=3) as response:
+            if method=="tools/list": assert json.load(response)["result"]["tools"]
 line = sys.stdin.readline()
 if not line:
     sys.exit(0)

@@ -3329,6 +3329,7 @@ async fn adr161_legacy_inventory_reaches_worker_and_verifier_endpoints() {
 }
 
 async fn run_read_only_worker_and_verifier(home: tempfile::TempDir) {
+    seed_injected_model(home.path());
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "peer phase 3\n").unwrap();
 
@@ -3557,6 +3558,7 @@ async fn run_read_only_worker_and_verifier(home: tempfile::TempDir) {
 #[tokio::test]
 async fn delegated_verifier_corrects_an_invalid_line_range_and_returns_a_verdict() {
     let home = tempdir().unwrap();
+    seed_injected_model(home.path());
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "peer phase 3\nsecond line\n").unwrap();
 
@@ -3755,6 +3757,7 @@ async fn delegated_verifier_corrects_an_invalid_line_range_and_returns_a_verdict
 #[tokio::test]
 async fn adr152_g03_worker_and_independent_verifier_cross_old_hard_limits() {
     let home = tempdir().unwrap();
+    seed_injected_model(home.path());
     let ws = tempdir().unwrap();
     for index in 0..136 {
         fs::write(
@@ -8012,6 +8015,7 @@ async fn spawn_omitting_criterion_description_wait_keeps_live_activity_and_wake_
 async fn independent_verifier_handles_missing_parent_read_and_repairs_unindexed_ref_without_tools()
 {
     let home = tempdir().unwrap();
+    seed_injected_model(home.path());
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "peer verifier repair\n").unwrap();
 
@@ -8093,11 +8097,13 @@ async fn independent_verifier_handles_missing_parent_read_and_repairs_unindexed_
         }),
         // Attempt 0 Turn 2: confirm prior tool failed recoverably, then read readme.md
         Box::new(|req| {
-            let msgs_str = serde_json::to_string(&req["messages"]).unwrap();
-            assert!(
-                msgs_str.contains("file_unavailable"),
-                "expected recoverable file_unavailable tool result, got {msgs_str}"
-            );
+            let message = req["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(message["role"], "tool");
+            let result: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+            assert_eq!(result["error"]["code"], "directory_unavailable");
+            assert_eq!(result["error"]["recoverable"], true);
+            assert_eq!(result["dispatchOutcome"], "not_dispatched");
+            assert!(!result["evidenceRefs"].as_array().unwrap().is_empty());
             sse_tool_call("v-read", "read_file", &json!({ "path": "readme.md" }))
         }),
         // Attempt 0 Turn 3: emit passed: true with string missingEvidence + 1 valid worker ref + 1 raw file path
@@ -8230,6 +8236,7 @@ async fn independent_verifier_handles_missing_parent_read_and_repairs_unindexed_
 #[tokio::test]
 async fn independent_verifier_rejects_fabricated_refs_after_repair_and_records_conversation_id() {
     let home = tempdir().unwrap();
+    seed_injected_model(home.path());
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "peer strict refs\n").unwrap();
 
@@ -8380,6 +8387,7 @@ async fn independent_verifier_rejects_fabricated_refs_after_repair_and_records_c
 #[tokio::test]
 async fn command_and_manual_criteria_reach_human_gate_and_confirm_cleanly() {
     let home = tempdir().unwrap();
+    seed_injected_model(home.path());
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "pr 334 verified\n").unwrap();
 
@@ -8685,6 +8693,7 @@ async fn command_and_manual_criteria_reach_human_gate_and_confirm_cleanly() {
 #[tokio::test]
 async fn command_and_model_review_session_auto_accepts_under_auto_policy() {
     let home = tempdir().unwrap();
+    seed_injected_model(home.path());
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "auto accept check\n").unwrap();
 
@@ -10800,6 +10809,7 @@ async fn readonly_research_session_follows_the_bots_saved_access_policy_for_git(
         (LocalAccessLevel::AskBeforeLocal, 1),
     ] {
         let home = tempdir().unwrap();
+        seed_injected_model(home.path());
         let ws = tempdir().unwrap();
         let outside = tempdir().unwrap();
         let includes = research_repository(ws.path(), outside.path());
@@ -13589,6 +13599,7 @@ async fn direct_resource_hold_queues_native_worker_even_after_scheduler_promotio
     use peer_store::{ResourceAcquire, checkout_write_scope};
 
     let home = tempdir().unwrap();
+    seed_injected_model(home.path());
     let root = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(root.path(), Some("ClaimBot")).unwrap();

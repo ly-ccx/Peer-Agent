@@ -56,6 +56,7 @@ pub fn runtimes_settings_view(
     directory: RuntimeDirectoryState,
     provider_model_count: usize,
     airspace: OverlayAirspaceCoordinator,
+    defaults: View,
     callbacks: RuntimesCallbacks,
 ) -> View {
     if directory.entries.is_empty() {
@@ -126,7 +127,14 @@ pub fn runtimes_settings_view(
         } else {
             entry.models.len()
         };
-        let version_lbl = runtime_subtitle(&entry.version_label, count, zh);
+        let checking = entry.probe_state == "probing";
+        let version_lbl = if entry.admitted || entry.is_builtin {
+            runtime_subtitle(&entry.version_label, count, zh)
+        } else if entry.version_label.is_empty() {
+            entry.protocol_label.clone()
+        } else {
+            entry.version_label.clone()
+        };
         let status_lbl = entry.status_label.clone();
         let kind = entry.kind.clone();
         let acp_id = entry.acp_product_id.clone();
@@ -225,7 +233,11 @@ pub fn runtimes_settings_view(
                                         .items_center()
                                         .gap(px(4.0))
                                         .flex_shrink_0()
-                                        .child(status_dot(tone, 6.0, None, pal))
+                                        .child(if checking {
+                                            crate::ui::controls::spinner(12., pal.graphite_soft)
+                                        } else {
+                                            status_dot(tone, 6., None, pal)
+                                        })
                                         .child(
                                             text(status_lbl.clone())
                                                 .text_size(px(FONT_SIZE_MICRO))
@@ -244,42 +256,13 @@ pub fn runtimes_settings_view(
         .flex_col()
         .gap(px(12.0))
         .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(if zh {
-                        "执行引擎"
-                    } else {
-                        "Execution Engines"
-                    })
-                    .text_size(px(FONT_SIZE_TITLE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.graphite_base),
-                )
-                .child(
-                    secondary_button(
-                        theme,
-                        if zh { "添加" } else { "Add" },
-                        Some(PeerIconName::Plus),
-                        move || {
-                            editor.set(None);
-                            catalog_tab.set(0);
-                            catalog_search.set(String::new());
-                            wizard_open.set(true);
-                        },
-                    )
-                    .test_id("engine-add"),
-                ),
-        )
-        .child(
             raised_section_card(theme)
                 .w_full()
                 .p(px(8.0))
                 .flex_col()
-                .child(scroll().max_h(px(440.0)).child(master_list)),
+                // Leave room for eight two-line entries and the trailing inset
+                // before the list starts scrolling at the standard text size.
+                .child(scroll().max_h(px(472.0)).child(master_list.pb(px(8.0)))),
         )
         // Idle process pool card
         .child(
@@ -386,13 +369,51 @@ pub fn runtimes_settings_view(
             )
         }));
 
-    view()
+    let header = view()
         .w_full()
         .flex_row()
-        .items_start()
-        .gap(px(24.0))
-        .child(master_column)
-        .child(detail_column)
+        .items_center()
+        .justify_between()
+        .child(
+            text(if zh {
+                "执行引擎"
+            } else {
+                "Execution Engines"
+            })
+            .text_size(px(FONT_SIZE_TITLE))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.graphite_base),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(defaults)
+                .child(
+                    secondary_button(
+                        theme,
+                        if zh { "添加" } else { "Add" },
+                        Some(PeerIconName::Plus),
+                        move || {
+                            editor.set(None);
+                            catalog_tab.set(0);
+                            catalog_search.set(String::new());
+                            wizard_open.set(true);
+                        },
+                    )
+                    .test_id("engine-add"),
+                ),
+        );
+    view().w_full().flex_col().gap(px(18.)).child(header).child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_start()
+            .gap(px(20.))
+            .child(master_column)
+            .child(detail_column),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -414,39 +435,14 @@ fn render_runtime_detail(
     let eid_probe = entry.instance_id.clone();
     let busy = recovery.installing || recovery.probing;
     let primary_action_btn = if busy {
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(7.))
-            .child(super::usage::loading_motion(
-                view().child(crate::ui::icons::peer_icon(
-                    PeerIconName::Refresh,
-                    14.,
-                    p.graphite_soft,
-                )),
-                true,
-            ))
-            .child(
-                text(match (zh, recovery.installing) {
-                    (true, true) => "正在安装…",
-                    (false, true) => "Installing…",
-                    (true, false) => "正在探测…",
-                    _ => "Checking…",
-                })
-                .text_color(p.graphite_soft)
-                .text_size(px(FONT_SIZE_META)),
-            )
-    } else if entry.admitted && !entry.is_default {
-        let def_cb = Rc::clone(&cbs.on_set_default);
-        primary_button(
+        crate::ui::controls::busy_button(
             theme,
-            if zh {
-                "设为默认引擎"
-            } else {
-                "Set as default"
+            match (zh, recovery.installing) {
+                (true, true) => "正在安装…",
+                (false, true) => "Installing…",
+                (true, false) => "正在检测",
+                _ => "Checking…",
             },
-            Some(PeerIconName::Check),
-            move || def_cb(eid_default.clone()),
         )
     } else {
         let probe_cb = Rc::clone(&cbs.on_probe);
@@ -460,22 +456,21 @@ fn render_runtime_detail(
     };
 
     // Restrained header actions: STRICTLY 1 primary button + `···` borderless overflow menu!
-    let probe_menu_cb = Rc::clone(&cbs.on_probe);
-    let probe_kind = entry.instance_id.clone();
-    let mut overflow_items = vec![OverflowMenuAction {
-        key: "probe".to_owned(),
-        label: if zh {
-            "重新探测引擎"
-        } else {
-            "Re-probe runtime"
-        }
-        .to_owned(),
-        icon: Some(PeerIconName::Refresh),
-        danger: false,
-        on_select: Rc::new(move || probe_menu_cb(probe_kind.clone())),
-    }];
-    if busy || !entry.admitted || entry.is_default {
-        overflow_items.clear();
+    let mut overflow_items = Vec::new();
+    if !busy && entry.admitted && !entry.is_default {
+        let cb = Rc::clone(&cbs.on_set_default);
+        overflow_items.push(OverflowMenuAction {
+            key: "set-default".into(),
+            label: if zh {
+                "设为默认引擎"
+            } else {
+                "Set as default"
+            }
+            .into(),
+            icon: Some(PeerIconName::Check),
+            danger: false,
+            on_select: Rc::new(move || cb(eid_default.clone())),
+        });
     }
     overflow_items.extend(recovery.menu);
 
@@ -536,7 +531,11 @@ fn render_runtime_detail(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(status_dot(entry_tone(entry), 6., None, p))
+                                .child(if recovery.probing {
+                                    crate::ui::controls::spinner(12., p.graphite_soft)
+                                } else {
+                                    status_dot(entry_tone(entry), 6., None, p)
+                                })
                                 .child(
                                     text(entry.status_label.clone())
                                         .text_size(px(FONT_SIZE_META))
@@ -610,6 +609,15 @@ fn render_runtime_detail(
                 entry.models.len().max(provider_model_count)
             )
         }
+    } else if !entry.admitted {
+        match (zh, entry.probe_state.as_str()) {
+            (true, "probing") => "正在检测",
+            (true, "unconfigured") => "启用后检测",
+            (true, "auth_required") => "登录后检测",
+            (true, _) => "待检测",
+            _ => "Pending check",
+        }
+        .into()
     } else if !entry.models.is_empty() {
         if zh {
             format!("已探测 {} 个模型", entry.models.len())
@@ -794,29 +802,17 @@ fn render_runtime_detail(
                 .gap(px(12.0))
                 .child(stat_summary_cell(
                     theme,
-                    if zh {
-                        "全局默认引擎"
-                    } else {
-                        "Global default"
-                    },
-                    if entry.is_default {
-                        if zh {
-                            "当前全局默认"
-                        } else {
-                            "Current default"
+                    if zh { "接入协议" } else { "Protocol" },
+                    protocol_label(entry, zh),
+                    Some(
+                        match (zh, entry.is_default) {
+                            (true, true) => "新建 Bot 默认引擎",
+                            (true, false) => "可按 Bot 单独选用",
+                            (false, true) => "Default for new Bots",
+                            (false, false) => "Selectable per Bot",
                         }
-                    } else if !entry.admitted || busy {
-                        if zh {
-                            "就绪后可设置"
-                        } else {
-                            "Available when ready"
-                        }
-                    } else if zh {
-                        "可选按需切换"
-                    } else {
-                        "Available on demand"
-                    },
-                    None,
+                        .into(),
+                    ),
                 ))
                 .child(stat_summary_cell(
                     theme,
@@ -839,6 +835,81 @@ fn render_runtime_detail(
                     }),
                 ));
 
+            let stat_grid =
+                if zh && entry.acp_product_id.as_deref() == Some("pi") && !entry.admitted {
+                    let main = entry.companion_version.as_deref().unwrap_or(
+                        if entry
+                            .diagnostic
+                            .as_deref()
+                            .is_some_and(|c| c.contains("missing_companion"))
+                        {
+                            "未检测到 pi"
+                        } else {
+                            "待检测"
+                        },
+                    );
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_stretch()
+                        .gap(px(12.))
+                        .child(stat_summary_cell(
+                            theme,
+                            "ACP 适配器",
+                            format!("pi-acp {}", entry.version_label),
+                            None,
+                        ))
+                        .child(stat_summary_cell(
+                            theme,
+                            "Pi 主程序",
+                            main,
+                            Some("需要 0.81.0 或更高版本".into()),
+                        ))
+                        .child(stat_summary_cell(theme, "可用模型", "配置后检测", None))
+                } else if zh
+                    && entry.acp_product_id.as_deref() == Some("cursor_agent")
+                    && !entry.admitted
+                {
+                    let account = match entry.account_status.as_str() {
+                        "authenticated" => "已登录",
+                        "auth_required" => "需登录",
+                        _ => "暂未确认",
+                    };
+                    let stage = entry.diagnostic.as_deref().unwrap_or_default();
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_stretch()
+                        .gap(px(12.))
+                        .child(stat_summary_cell(
+                            theme,
+                            "账号状态",
+                            account,
+                            Some(
+                                if entry.status_diagnostic.is_some() {
+                                    "状态查询未通过"
+                                } else {
+                                    "优先使用 JSON 核验"
+                                }
+                                .into(),
+                            ),
+                        ))
+                        .child(stat_summary_cell(
+                            theme,
+                            "ACP 会话",
+                            if stage.contains("session_new") {
+                                "建会话未通过"
+                            } else if stage.contains("initialize") {
+                                "初始化未通过"
+                            } else {
+                                "待核验"
+                            },
+                            None,
+                        ))
+                        .child(stat_summary_cell(theme, "可用模型", "连接后检测", None))
+                } else {
+                    stat_grid
+                };
             let open_prov = Rc::clone(&cbs.on_open_providers);
             let guidance_card = if !entry.is_builtin && (!entry.admitted || busy) {
                 recovery::guidance(
@@ -990,6 +1061,31 @@ fn render_runtime_detail(
         .child(tab_body)
 }
 
+fn protocol_label(entry: &RuntimeDirectoryEntry, zh: bool) -> &'static str {
+    match (zh, entry.is_builtin, entry.kind.as_str()) {
+        (true, true, _) => "内置原生内核",
+        (false, true, _) => "Built-in core",
+        (true, _, "acp") => "ACP 协议",
+        (false, _, "acp") => "ACP",
+        (true, _, _) => "CLI 原生接入",
+        (false, _, _) => "Native CLI",
+    }
+}
+
+#[test]
+fn protocol_is_local_to_the_selected_engine() {
+    let mut entry = RuntimeDirectoryEntry {
+        kind: "acp".into(),
+        ..Default::default()
+    };
+    assert_eq!(protocol_label(&entry, true), "ACP 协议");
+    entry.is_default = true;
+    assert_eq!(protocol_label(&entry, true), "ACP 协议");
+    entry.kind = "codex".into();
+    assert_eq!(protocol_label(&entry, true), "CLI 原生接入");
+    entry.is_builtin = true;
+    assert_eq!(protocol_label(&entry, true), "内置原生内核");
+}
 fn entry_tone(entry: &RuntimeDirectoryEntry) -> StatusTone {
     match entry.probe_state.as_str() {
         "ready" | "connected" if entry.admitted => StatusTone::Success,

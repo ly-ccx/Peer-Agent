@@ -5547,7 +5547,7 @@ mod persistent_workspace;
 
 #[cfg(unix)]
 #[tokio::test]
-async fn acp_default_direct_turn_uses_core_approval_and_warm_pool() {
+async fn acp_default_direct_turn_uses_core_approval_and_isolated_mounts() {
     acp_fixture("approval").await
 }
 #[cfg(unix)]
@@ -5571,7 +5571,7 @@ async fn acp_fixture(case: &str) {
     fs::write(
         &executable,
         include_str!("../../peer-runtime/tests/fixtures/harness-acp.py")
-        .replace(r#"agentCapabilities={"loadSession": True}"#,r#"agentCapabilities={"loadSession": True,"promptCapabilities":{"image":True}}"#)
+        .replace(r#"agentCapabilities={"loadSession": True,"mcpCapabilities":{"http":True}}"#,r#"agentCapabilities={"loadSession": True,"mcpCapabilities":{"http":True},"promptCapabilities":{"image":True}}"#)
         .replace(r#"mode = params["prompt"][0]["text"]"#,r#"mode = params["prompt"][-1]["text"]
         if "after-stop-image" in mode:
             assert params["prompt"][0]["type"] == "image" and params["prompt"][0]["data"] == "iVBORw0KGgo="
@@ -5631,7 +5631,7 @@ async fn acp_fixture(case: &str) {
         .call("project.bot.hostConfigure", json!({"enabled":true}))
         .await;
 
-    let mut warm_pid = None;
+    let mut managed_pids = std::collections::BTreeSet::new();
     let modes = match case {
         "approval" => vec![("deny", "reject"), ("allow", "approve")],
         "stop" => vec![("stop", "")],
@@ -5738,7 +5738,11 @@ async fn acp_fixture(case: &str) {
             let slot = &status["slots"][0];
             assert_eq!(slot["state"], "busy", "{status}");
             let pid = slot["pid"].as_u64().unwrap();
-            assert_eq!(*warm_pid.get_or_insert(pid), pid);
+            // Each MCP bearer and its child process belong to just one attempt.
+            assert!(
+                managed_pids.insert(pid),
+                "stale managed ACP process was reused"
+            );
             let busy = client
                 .call("runtime.pool.release", json!({"all":true}))
                 .await;
@@ -5790,7 +5794,8 @@ async fn acp_fixture(case: &str) {
     let released = client
         .call("runtime.pool.release", json!({"instanceId":"acp-test"}))
         .await;
-    assert_eq!(released, json!({"releasedCount":1,"skippedBusyCount":0}));
+    // Managed children retire when the turn ends, before explicit pool release.
+    assert_eq!(released, json!({"releasedCount":0,"skippedBusyCount":0}));
     assert_eq!(
         client.call("runtime.pool.status", json!({})).await,
         json!({"slots":[]})

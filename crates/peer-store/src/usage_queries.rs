@@ -118,175 +118,9 @@ fn parse_ymd(raw: &str) -> Option<Date> {
     Date::from_calendar_date(year, month, day).ok()
 }
 
-#[derive(Default)]
-pub(crate) struct UsageRequestCoverage {
-    pub(crate) rows: Vec<Value>,
-    pub(crate) truncated: bool,
-    pub(crate) damaged: bool,
-}
-
-pub fn read_usage_request_tail(data_home: &Path, max_rows: usize) -> Vec<Value> {
-    read_request_tail(data_home, max_rows).rows
-}
-
-pub(crate) fn read_usage_request_coverage(data_home: &Path) -> UsageRequestCoverage {
-    read_request_tail(data_home, MAX_READ_LIMIT)
-}
-
-fn read_request_tail(data_home: &Path, max_rows: usize) -> UsageRequestCoverage {
-    let dir = data_home.join("usage");
-    let mut result = UsageRequestCoverage::default();
-    let mut names = Vec::new();
-    if files::raw_identity(&dir).is_err() {
-        result.damaged = true;
-        return result;
-    }
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries {
-            let Ok(entry) = entry else {
-                result.damaged = true;
-                continue;
-            };
-            let name = entry.file_name();
-            if name
-                .to_str()
-                .is_some_and(crate::usage_ledger::monthly::shard)
-            {
-                if entry.file_type().is_ok_and(|ty| ty.is_file()) {
-                    names.push(entry.path())
-                } else {
-                    result.damaged = true
-                }
-            }
-        }
-    }
-    names.sort();
-    let limit = max_rows.clamp(1, MAX_READ_LIMIT);
-    let mut seen = std::collections::HashSet::new();
-    for path in names {
-        let part = read_shard_tail(&path, limit);
-        result.damaged |= part.damaged;
-        result.truncated |= part.truncated;
-        result.rows.extend(part.rows.into_iter().filter(|r| {
-            if let (Some(c), Some(t)) = (r["conversationId"].as_str(), r["id"].as_str())
-                && r["usageScope"] == "runtime_turn"
-            {
-                return seen.insert((c.to_owned(), t.to_owned()));
-            }
-            true
-        }));
-        if result.rows.len() > limit {
-            result
-                .rows
-                .sort_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()));
-            result.rows.drain(..result.rows.len() - limit);
-            result.truncated = true;
-        }
-    }
-    result
-}
-fn read_shard_tail(file_path: &Path, max_rows: usize) -> UsageRequestCoverage {
-    let (mut file, ident) = match files::open(file_path, u64::MAX) {
-        Ok(Some(file)) => file,
-        Ok(None) => return UsageRequestCoverage::default(),
-        Err(_) => {
-            return UsageRequestCoverage {
-                damaged: true,
-                ..Default::default()
-            };
-        }
-    };
-    let mut damaged = false;
-    let limit = max_rows.clamp(1, MAX_READ_LIMIT);
-    let mut position = ident.size;
-    let mut bytes_read = 0usize;
-    let mut newlines = 0usize;
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
-
-    while position > 0 && bytes_read < MAX_TAIL_BYTES && newlines <= limit {
-        let size = (CHUNK_BYTES as u64)
-            .min(position)
-            .min((MAX_TAIL_BYTES - bytes_read) as u64) as usize;
-        if size == 0 {
-            break;
-        }
-        position -= size as u64;
-        if file.seek(SeekFrom::Start(position)).is_err() {
-            damaged = true;
-            break;
-        }
-        let mut buf = vec![0u8; size];
-        let Ok(count) = file.read(&mut buf) else {
-            damaged = true;
-            break;
-        };
-        if count == 0 {
-            damaged = true;
-            break;
-        }
-        buf.truncate(count);
-        newlines += buf.iter().filter(|&&b| b == b'\n').count();
-        bytes_read += count;
-        chunks.push(buf);
-        if count < size {
-            damaged = true;
-            break;
-        }
-    }
-
-    let total_len: usize = chunks.iter().map(Vec::len).sum();
-    let mut combined = Vec::with_capacity(total_len);
-    for chunk in chunks.iter().rev() {
-        combined.extend_from_slice(chunk);
-    }
-
-    let mut lines: Vec<&[u8]> = combined
-        .split(|&b| b == b'\n')
-        .filter(|slice| !slice.iter().all(u8::is_ascii_whitespace))
-        .collect();
-    if position > 0 && !lines.is_empty() {
-        lines.remove(0);
-    }
-    let start = lines.len().saturating_sub(limit);
-    let mut rows = Vec::with_capacity(lines.len() - start);
-    for slice in &lines[start..] {
-        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(slice) {
-            rows.push(Value::Object(map));
-        } else {
-            damaged = true;
-        }
-    }
-
-    UsageRequestCoverage {
-        rows: fold_prediction_usage(rows),
-        truncated: position > 0 || start > 0,
-        damaged,
-    }
-}
-
-fn fold_prediction_usage(rows: Vec<Value>) -> Vec<Value> {
-    let mut latest_idx: HashMap<String, usize> = HashMap::new();
-    for (idx, row) in rows.iter().enumerate() {
-        if row["requestPurpose"].as_str() == Some("input_prediction")
-            && let Some(id) = row["id"].as_str()
-        {
-            latest_idx.insert(id.to_owned(), idx);
-        }
-    }
-    rows.into_iter()
-        .enumerate()
-        .filter(|(idx, row)| {
-            if row["requestPurpose"].as_str() != Some("input_prediction") {
-                return true;
-            }
-            match row["id"].as_str() {
-                Some(id) => latest_idx.get(id) == Some(idx),
-                None => true,
-            }
-        })
-        .map(|(_, row)| row)
-        .collect()
-}
+mod tail;
+pub use tail::read_usage_request_tail;
+pub(crate) use tail::{Fact as UsageFact, read_usage_request_coverage};
 
 fn load_flattened_providers(data_home: &Path) -> Vec<Value> {
     let path = data_home.join("llm-providers.json");
@@ -606,12 +440,12 @@ pub(crate) fn runtime_channel(v: &Value) -> Option<&str> {
     }
     None
 }
-fn runtime_match(v: &Value, filter: Option<&str>) -> bool {
+fn runtime_match(v: &UsageFact, filter: Option<&str>) -> bool {
     filter.is_none_or(|id| {
-        let kind = canonical_runtime(v["runtimeKind"].as_str().unwrap_or("peer"));
+        let kind = v.kind.as_ref();
         let id = canonical_runtime(id);
         id == kind
-            || runtime_channel(v) == Some(id)
+            || v.channel.as_deref() == Some(id)
             || (id == "acp" && matches!(kind, "antigravity" | "cursor" | "opencode" | "pi"))
     })
 }
@@ -622,15 +456,14 @@ pub fn stats_for_runtime(
 ) -> Value {
     let providers = load_flattened_providers(data_home);
     let provider_index = ProviderIndex::from_providers(&providers);
-    let mut requests = read_usage_request_tail(data_home, MAX_READ_LIMIT);
-    requests.retain(|r| runtime_match(r, runtime));
+    let requests = read_usage_request_coverage(data_home);
     let generated_at = generated_at.map(str::to_owned).unwrap_or_else(|| {
         OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .unwrap_or_default()
     });
 
-    if runtime.is_some() || !requests.is_empty() {
+    if runtime.is_some() || !requests.rows.is_empty() {
         let mut totals = FullTokenBucket::default();
         let mut by_provider: HashMap<String, GroupRow> = HashMap::new();
         let mut by_model: HashMap<String, GroupRow> = HashMap::new();
@@ -639,24 +472,32 @@ pub fn stats_for_runtime(
         let mut has_any_pricing = false;
         let mut request_count = 0u64;
 
-        for row in &requests {
-            let bucket = FullTokenBucket::from_row(row);
-            if bucket.is_zero_io() && row["providerRequestCount"].as_u64().unwrap_or_default() == 0
-            {
+        for row in requests.rows.iter().filter(|r| runtime_match(r, runtime)) {
+            let bucket = row.bucket.clone();
+            if bucket.is_zero_io() && row.count.unwrap_or_default() == 0 {
                 continue;
             }
             request_count += 1;
             totals.add(&bucket);
 
-            let cost = finite_f64(&row["estimatedCostUsd"]);
-            let priced = cost > 0.0
-                || (!row["estimatedCostUsd"].is_null() && !row["pricingSource"].is_null());
+            let cost = finite_f64(&row.cost);
+            let priced = row.priced;
 
-            let raw_mp_id = trimmed_str(&row["modelProviderId"])
+            let raw_mp_id = row
+                .provider
+                .as_deref()
+                .map(peer_protocol::javascript_trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
                 .unwrap_or_else(|| UNBOUND_PROVIDER_KEY.to_owned());
             let (comp_group, comp_model) = split_composite_provider_id(&raw_mp_id);
-            let p_key = if let Some(written) =
-                trimmed_str(&row["groupId"]).filter(|g| g != UNBOUND_PROVIDER_KEY)
+            let p_key = if let Some(written) = row
+                .group
+                .as_deref()
+                .map(peer_protocol::javascript_trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .filter(|g| g != UNBOUND_PROVIDER_KEY)
             {
                 written
             } else if !comp_group.is_empty() {
@@ -675,9 +516,11 @@ pub fn stats_for_runtime(
                 raw_mp_id.clone()
             };
 
-            let row_provider_name = trimmed_str(&row["providerName"]);
+            let row_provider_name = row.name.clone();
             let display_model = {
-                let recorded = trimmed_str(&row["model"])
+                let recorded = row
+                    .model
+                    .clone()
                     .or_else(|| row_provider_name.clone())
                     .unwrap_or_else(|| raw_mp_id.clone());
                 if raw_mp_id == UNBOUND_PROVIDER_KEY {
@@ -747,7 +590,7 @@ pub fn stats_for_runtime(
                 m_entry.estimated_cost_usd += cost;
             }
 
-            let r_key = trimmed_str(&row["role"]).unwrap_or_else(|| "unknown".to_owned());
+            let r_key = row.role.clone().unwrap_or_else(|| "unknown".to_owned());
             let r_entry = by_role.entry(r_key.clone()).or_insert_with(|| GroupRow {
                 key: r_key.clone(),
                 label: r_key,
@@ -1057,8 +900,7 @@ pub fn daily_for_runtime(
     local_offset_minutes: i32,
     runtime: Option<&str>,
 ) -> Value {
-    let mut rows = read_usage_request_tail(data_home, MAX_READ_LIMIT);
-    rows.retain(|r| runtime_match(r, runtime));
+    let rows = read_usage_request_coverage(data_home);
     let resolved_range = match range {
         Some("7d" | "1m" | "3m" | "6m" | "1y") => range.unwrap(),
         _ => "1m",
@@ -1096,20 +938,20 @@ pub fn daily_for_runtime(
 
     let mut request_count = 0u64;
     let mut priced_request_count = 0u64;
-    for row in &rows {
-        let Some(date) = to_local_date(row["at"].as_str(), end_dt, offset) else {
+    for row in rows.rows.iter().filter(|r| runtime_match(r, runtime)) {
+        let Some(date) = to_local_date(row.at.as_deref(), end_dt, offset) else {
             continue;
         };
         let key = format_date_ymd(date);
         let Some(bucket) = days_map.get_mut(&key) else {
             continue;
         };
-        let inp = finite_f64(&row["inputTokens"]);
-        let out = finite_f64(&row["outputTokens"]);
-        let cr = finite_f64(&row["cacheReadTokens"]);
-        let cw = finite_f64(&row["cacheWriteTokens"]);
-        let tot = inp + out + cr + cw + unsplit_tokens(row) as f64;
-        let weight = finite_f64(&row["providerRequestCount"]).floor().max(1.0) as u64;
+        let inp = row.bucket.input_tokens;
+        let out = row.bucket.output_tokens;
+        let cr = row.bucket.cache_read_tokens;
+        let cw = row.bucket.cache_write_tokens;
+        let tot = inp + out + cr + cw + row.extra as f64;
+        let weight = row.weight;
 
         bucket.input += inp;
         bucket.output += out;
@@ -1119,7 +961,7 @@ pub fn daily_for_runtime(
         bucket.requests += weight;
         request_count += weight;
 
-        if let Some(cost) = optional_f64(&row["estimatedCostUsd"]) {
+        if let Some(cost) = optional_f64(&row.cost) {
             bucket.cost += cost;
             bucket.has_cost = true;
             priced_request_count += weight;
@@ -1175,7 +1017,7 @@ pub fn daily_for_runtime(
             "activeDayCount": active_day_count,
         },
         "notes": {
-            "emptyLog": rows.is_empty(),
+            "emptyLog": !rows.rows.iter().any(|r|runtime_match(r,runtime)),
             "scope": "request-log-only",
         },
     })

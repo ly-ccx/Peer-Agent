@@ -23,7 +23,7 @@ pub fn sort_reasoning_efforts(efforts: impl IntoIterator<Item = String>) -> Vec<
     efforts
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoutingTargetBinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,4 +74,14 @@ mod tests {
             ]
         );
     }
+}
+
+/// Seed for future Bots. Existing Bot and Run bindings are never overwritten.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NewBotDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_target: Option<RoutingTargetBinding>,
+    #[serde(default)]
+    pub fallback_targets: Vec<RoutingTargetBinding>,
 }

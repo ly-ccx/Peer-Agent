@@ -13,6 +13,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod roster;
+fn edit_default() -> bool {
+    true
+}
+fn is_true(b: &bool) -> bool {
+    *b
+}
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 const NAME_MAX: usize = 40;
 const MAX_PROFILE_BYTES: u64 = 2 * 1024 * 1024;
 const AVATAR_BYTES: u64 = 1024 * 1024;
@@ -199,6 +209,17 @@ pub enum BotKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_bot_defaults: Option<peer_protocol::model_routing::NewBotDefaults>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagent_roster: Vec<peer_protocol::subagent_roster::BotSubagentProfile>,
+    #[serde(default = "edit_default", skip_serializing_if = "is_true")]
+    pub allow_chat_roster_edit: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub subagent_roster_revision: u64,
+    #[serde(default, skip_serializing)]
+    pub(crate) roster_operations: Vec<Value>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_id: Option<String>,
     #[serde(default = "default_schema_version")]
@@ -547,6 +568,18 @@ impl BotProfileStore {
                 if let Some(binding) = stored.get("runtimeBinding") {
                     target.insert("runtimeBinding".into(), binding.clone());
                 }
+                for k in [
+                    "subagentRoster",
+                    "allowChatRosterEdit",
+                    "subagentRosterRevision",
+                    "rosterOperations",
+                    "newBotDefaults",
+                ] {
+                    target.remove(k);
+                    if let Some(v) = stored.get(k) {
+                        target.insert(k.into(), v.clone());
+                    }
+                }
                 target.remove("memoryEnabled");
                 if let Some(flag) = stored.get("memoryEnabled") {
                     if !flag.is_boolean() {
@@ -592,7 +625,7 @@ impl BotProfileStore {
             return Ok(profile);
         }
         profile.registration_id = Some(registration);
-        let mut bytes = serde_json::to_vec_pretty(&profile)
+        let mut bytes = serde_json::to_vec_pretty(&profile.disk_document()?)
             .map_err(|_| ProjectError::code("SERIALIZE_ERROR"))?;
         bytes.push(b'\n');
         crate::atomic_write_guarded(&self.profile_file(workspace), &bytes, || {
@@ -622,7 +655,11 @@ impl BotProfileStore {
         let (avatar, avatar_salt) = self
             .choose_generated_avatar(input.workspace_id, input.avatar_salt)
             .ok_or_else(|| ProjectError::code("AVATAR_EXHAUSTED"))?;
-        let profile = Self::initial_profile(input, name, conv, avatar, Some(avatar_salt));
+        let mut profile = Self::initial_profile(input, name, conv, avatar, Some(avatar_salt));
+        profile.new_bot_defaults = self
+            .projects_dir
+            .parent()
+            .and_then(peer_runtime::model_catalog::new_bot_defaults);
         Ok((Self::write_locked(&path, &profile, &lock, false)?, true))
     }
 
@@ -635,6 +672,11 @@ impl BotProfileStore {
     ) -> BotProfile {
         let at = now_iso();
         BotProfile {
+            new_bot_defaults: None,
+            subagent_roster: vec![],
+            allow_chat_roster_edit: true,
+            subagent_roster_revision: 0,
+            roster_operations: vec![],
             registration_id: Some(uuid::Uuid::new_v4().to_string()),
             schema_version: 1,
             workspace_id: input.workspace_id.to_owned(),
@@ -798,7 +840,7 @@ impl BotProfileStore {
         }
         current.runtime_binding = binding;
         current.updated_at = Some(now_iso());
-        let mut bytes = serde_json::to_vec_pretty(&current)
+        let mut bytes = serde_json::to_vec_pretty(&current.disk_document()?)
             .map_err(|_| ProjectError::code("SERIALIZE_ERROR"))?;
         bytes.push(b'\n');
         crate::atomic_write_guarded(&self.profile_file(workspace), &bytes, || {

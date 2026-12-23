@@ -343,8 +343,21 @@ fn evaluate_guards(
                     Component::ParentDir | Component::CurDir => return Err(InvalidFacts),
                     Component::Normal(name) => {
                         let name = name.to_str().ok_or(InvalidFacts)?;
-                        if name.eq_ignore_ascii_case(".ssh")
-                            || name.eq_ignore_ascii_case("soul.md")
+                        if matches!(
+                            name.to_lowercase().as_str(),
+                            ".ssh"
+                                | ".aws"
+                                | ".gnupg"
+                                | ".kube"
+                                | ".netrc"
+                                | ".env"
+                                | "keychains"
+                                | "cookies"
+                                | "login data"
+                                | "local state"
+                                | "key4.db"
+                                | "logins.json"
+                        ) || name.eq_ignore_ascii_case("soul.md")
                             || previous_git && name.eq_ignore_ascii_case("hooks")
                         {
                             return Err(SensitivePath);
@@ -392,7 +405,10 @@ fn evaluate_guards(
                 executable,
                 "sh" | "bash" | "zsh" | "dash" | "fish" | "pwsh" | "powershell" | "cmd"
             );
-            if force_push
+            if matches!(
+                executable,
+                "sudo" | "su" | "doas" | "pkexec" | "runas" | "rm" | "diskutil"
+            ) || force_push
                 || root_removal
                 || unchecked_shell
                 || executable == "git" && has("reset") && has("--hard") && !destructive_grant

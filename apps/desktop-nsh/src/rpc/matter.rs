@@ -161,6 +161,12 @@ pub struct MatterRunItem {
     pub manifest_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub attempt_id: Option<String>,
+    #[serde(default)]
+    pub result_id: Option<String>,
     pub state: String,
     #[serde(default)]
     pub host_status: Option<String>,
@@ -191,6 +197,15 @@ pub struct MatterRunItem {
 }
 
 impl MatterRunItem {
+    pub(crate) fn review_key(&self, ws: &str) -> super::worker_conversation::RunKey {
+        super::worker_conversation::RunKey {
+            ws: ws.into(),
+            session: self.session_id.clone(),
+            epoch: self.follow_up_epoch,
+            expected: self.worker_conversation_id.clone(),
+        }
+    }
+
     pub fn route_key(&self, ws: &str) -> String {
         json!([ws, self.session_id, self.follow_up_epoch, self.run_id]).to_string()
     }
@@ -211,13 +226,21 @@ impl MatterRunItem {
     }
 
     pub fn is_failed(&self) -> bool {
+        if self.is_active()
+            || matches!(
+                self.host_status.as_deref(),
+                Some("accepted" | "completed" | "result_ready" | "cancelled")
+            )
+        {
+            return false;
+        }
         matches!(
             self.state.trim().to_ascii_lowercase().as_str(),
             "failed" | "error"
         ) || self
             .host_status
             .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("failed"))
+            .is_some_and(|s| matches!(s, "failed" | "verification_failed" | "blocked"))
             || self.failure_code.is_some()
     }
 }
@@ -226,6 +249,12 @@ impl MatterRunItem {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MatterCollaborationEvent {
+    #[serde(default)]
+    pub actor: String,
+    #[serde(default)]
+    pub raw_body: Option<String>,
+    #[serde(default)]
+    pub facts: Value,
     #[serde(default)]
     pub reply_to: Option<String>,
     #[serde(default)]
@@ -415,12 +444,28 @@ pub struct MatterDeliveryCandidate {
     pub report_path: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DecisionSubmission {
+    #[default]
+    Open,
+    Staged,
+    Submitting(String),
+    Rejected,
+    UnknownPending(String),
+    Settled,
+}
+
 /// Complete hydrated state for one Matter in `MatterDetailView`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MatterDetailSnapshot {
+    pub decision_only: bool,
+    pub other_human_gate: bool,
+    pub decision_syncing: bool,
+    pub submission: DecisionSubmission,
     pub created_at: String,
     pub criterion_status: Vec<String>,
     pub activity_cursor: Value,
+    pub review_target: Option<(String, Value)>,
     pub run_times: std::collections::BTreeMap<String, (String, String)>,
     pub decision_source: Value,
     pub decision_answers: std::collections::BTreeMap<String, Value>,
@@ -653,9 +698,19 @@ pub(crate) fn decode_gate(val: &Value, matter_id: &str) -> Option<DecisionGateCa
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let status = match obj.get("status").and_then(Value::as_str).unwrap_or("open") {
-        "answered" | "resolved" | "cancelled" | "expired" => DecisionGateStatus::Answered,
-        _ => DecisionGateStatus::Open,
+    let legacy = val["gateId"].is_null() && val["requestId"].is_string();
+    if gate_id.is_empty() || !val["linkedCoordinationRequestId"].is_null() {
+        return None;
+    }
+    let status = match val["status"].as_str() {
+        Some("cancelled" | "canceled") => DecisionGateStatus::Cancelled,
+        Some("expired") => DecisionGateStatus::Expired,
+        Some("answered" | "resolved") => DecisionGateStatus::Answered,
+        _ if legacy && val["answerReceiptId"].is_string() => DecisionGateStatus::Answered,
+        _ if !val["settledAt"].is_null() => DecisionGateStatus::Unknown,
+        Some("open") => DecisionGateStatus::Open,
+        None if legacy && val["status"].is_null() => DecisionGateStatus::Open,
+        _ => DecisionGateStatus::Unknown,
     };
     let options: Vec<DecisionGateOption> = question
         .get("options")
@@ -696,7 +751,25 @@ pub(crate) fn decode_gate(val: &Value, matter_id: &str) -> Option<DecisionGateCa
             })
         })
         .map(str::to_owned);
+    let summary = val["ownerReplySummary"]
+        .as_str()
+        .map(str::to_owned)
+        .or(summary)
+        .or_else(|| val["answerText"].as_str().map(str::to_owned))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|o| val["answerOptionId"] == o.id)
+                .map(|o| o.label.clone())
+        });
     Some(DecisionGateCardModel {
+        binding: String::new(),
+        number: 0,
+        created_at: val["createdAt"].as_str().unwrap_or_default().into(),
+        source_turn: val["turnId"]
+            .as_str()
+            .or(val["sourceTurnId"].as_str())
+            .map(str::to_owned),
         gate_id,
         matter_id: matter_id.to_owned(),
         question_id,
@@ -786,6 +859,9 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
 
     let last_answered_gate = m
         .get("lastGate")
+        .filter(|v| v.is_object())
+        .or_else(|| m.get("lastDecisionReceipt"))
+        .or_else(|| m.get("needsYouDecision"))
         .and_then(|v| decode_gate(v, &matter_id))
         .filter(|g| g.status == DecisionGateStatus::Answered);
 
@@ -803,7 +879,7 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
         .and_then(|v| serde_json::from_value::<MatterWorktreeFacts>(v.clone()).ok());
 
     let mut run_times = std::collections::BTreeMap::new();
-    let runs = raw
+    let runs: Vec<MatterRunItem> = raw
         .get("runs")
         .or_else(|| m.get("runs"))
         .and_then(Value::as_array)
@@ -835,14 +911,19 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
                         name if name.is_empty() || name.contains('_') => "执行助手".into(),
                         _ => role_label,
                     };
-                    let executor_kind = r
-                        .get("executorKind")
-                        .or_else(|| r.get("runtimeKind"))
-                        .or_else(|| r.get("engine"))
-                        .or_else(|| r.get("runtime").and_then(|rt| rt.get("kind")))
-                        .and_then(Value::as_str)
-                        .unwrap_or("peer")
-                        .to_owned();
+                    let identity = &r["runtimeIdentity"];
+                    let executor_kind = identity_field(
+                        &[
+                            &identity["manifestId"],
+                            &identity["runRuntimeKind"],
+                            &r["engine"],
+                            &r["executorKind"],
+                            &r["runtimeKind"],
+                            &r["runtime"]["kind"],
+                        ],
+                        false,
+                    )
+                    .unwrap_or_default();
                     let steps = {
                         r["steps"]
                             .as_array()
@@ -918,11 +999,25 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
                             .unwrap_or(0),
                         role_label,
                         executor_kind,
-                        manifest_id: r
-                            .get("manifestId")
-                            .and_then(Value::as_str)
+                        manifest_id: identity_field(
+                            &[&identity["manifestId"], &r["manifestId"]],
+                            false,
+                        ),
+                        model: identity_field(&[&identity["model"], &r["model"]], false),
+                        effort: identity_field(
+                            &[
+                                &identity["effort"],
+                                &identity["reasoningEffort"],
+                                &r["effort"],
+                                &r["reasoningEffort"],
+                            ],
+                            true,
+                        ),
+                        attempt_id: r["attemptId"].as_str().map(str::to_owned),
+                        result_id: r["resultId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
                             .map(str::to_owned),
-                        model: r.get("model").and_then(Value::as_str).map(str::to_owned),
                         state: r
                             .get("state")
                             .and_then(Value::as_str)
@@ -957,7 +1052,6 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
                         summary: r
                             .get("summary")
                             .or_else(|| r["finalizationState"].get("summary"))
-                            .or_else(|| r.get("failureMessage"))
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned(),
@@ -981,10 +1075,16 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
                             .and_then(|fs| fs.get("kind"))
                             .and_then(Value::as_str)
                             .map(str::to_owned),
-                        failure_code: r
-                            .get("failureCode")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
+                        failure_code: if r["hostStatus"] == "awaiting_outcome" {
+                            Some("execution_outcome_unknown".into())
+                        } else {
+                            ["failureReasonCode", "failureCode", "blockReason"]
+                                .into_iter()
+                                .find_map(|key| {
+                                    r[key].as_str().filter(|code| !code.trim().is_empty())
+                                })
+                                .map(str::to_owned)
+                        },
                         failure_message: r
                             .get("failureMessage")
                             .and_then(Value::as_str)
@@ -1004,6 +1104,22 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
         .unwrap_or_default();
 
     let activities = decode_matter_events(raw);
+    // Core deliberately strips settled legacy requests from the live document.
+    // Only an explicitly linked answer receipt in the admitted history can restore it.
+    let last_answered_gate = last_answered_gate.or_else(|| {
+        activities
+            .iter()
+            .rev()
+            .filter(|e| {
+                e.kind == "decision_answered"
+                    && e.facts["requestId"].is_string()
+                    && e.facts["answerReceiptId"].is_string()
+            })
+            .find_map(|e| {
+                decode_gate(&e.facts, &matter_id)
+                    .filter(|g| g.status == DecisionGateStatus::Answered)
+            })
+    });
     let next_activity_seq = raw.get("nextActivitySeq").and_then(Value::as_i64);
     let activity_cursor = raw["activityPage"]["nextCursor"].clone();
     let has_more_activities = !activity_cursor.is_null();
@@ -1074,10 +1190,34 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
         })
         .unwrap_or_default();
 
+    let failure_card = runs.first().and_then(|run| {
+        let f = &raw["currentFailure"];
+        if f["runId"] != run.run_id
+            || f["sessionId"] != run.session_id
+            || f["followUpEpoch"] != run.follow_up_epoch
+            || run.is_active()
+            || matches!(
+                run.host_status.as_deref(),
+                Some("accepted" | "result_ready" | "completed")
+            )
+        {
+            return None;
+        }
+        Some(FailureCardModel {
+            cause_code: f["code"].as_str()?.into(),
+            diagnostic_id: f["diagnosticId"].as_str().unwrap_or_default().into(),
+            ..Default::default()
+        })
+    });
     Some(MatterDetailSnapshot {
         created_at: m["createdAt"].as_str().unwrap_or_default().into(),
         criterion_status,
         activity_cursor,
+        decision_only: false,
+        other_human_gate: m["otherHumanGate"] == true,
+        decision_syncing: false,
+        submission: Default::default(),
+        review_target: None,
         run_times,
         decision_source: m
             .get("openGate")
@@ -1129,7 +1269,7 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
         close_preview_verified: false,
         closing_blockers,
         evidence_refs,
-        failure_card: None,
+        failure_card,
         finalization_retryable: false,
         can_reopen: m["actions"]["reopen"] == true,
         cancel_reason: m
@@ -1143,6 +1283,22 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
 mod timeline;
 pub use timeline::decode_matter_events;
 pub(crate) use timeline::merge as merge_matter_events;
+
+pub(crate) fn identity_field(fields: &[&Value], effort: bool) -> Option<String> {
+    fields
+        .iter()
+        .filter_map(|v| v.as_str())
+        .map(str::trim)
+        .find(|v| {
+            !v.is_empty()
+                && !matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "unknown" | "null" | "n/a" | "-"
+                )
+                && (effort || !v.eq_ignore_ascii_case("default"))
+        })
+        .map(str::to_owned)
+}
 
 #[cfg(test)]
 mod tests {
@@ -1223,5 +1379,28 @@ mod tests {
                 MatterClosingBlocker::MissingAcceptance
             ]
         );
+    }
+    #[test]
+    fn failure_requires_matching_core_head() {
+        let mut raw = json!({"matter":{"matterId":"m"},"runs":[{"runId":"r","sessionId":"s","followUpEpoch":1,"hostStatus":"failed","state":"settled","failureCode":"git_path_not_found","runtimeIdentity":{"manifestId":"peer","model":"actual","effort":"high"}}]});
+        let read = |v: &Value| decode_matter_detail("w", v).unwrap();
+        assert!(read(&raw).failure_card.is_none());
+        raw["currentFailure"] =
+            json!({"runId":"r","sessionId":"s","followUpEpoch":1,"code":"git_path_not_found"});
+        let d = read(&raw);
+        assert_eq!(d.runs[0].model.as_deref(), Some("actual"));
+        assert_eq!(d.runs[0].effort.as_deref(), Some("high"));
+        let f = d.failure_card.unwrap();
+        assert!(f.turn_id.is_empty() && !f.retryable && f.diagnostic_id.is_empty());
+        raw["currentFailure"]["followUpEpoch"] = json!(0);
+        assert!(read(&raw).failure_card.is_none());
+        raw["currentFailure"]["followUpEpoch"] = json!(1);
+        for state in ["running", "completed"] {
+            raw["runs"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, json!({"runId":"new","state":state}));
+            assert!(read(&raw).failure_card.is_none());
+        }
     }
 }

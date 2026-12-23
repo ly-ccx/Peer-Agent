@@ -1,15 +1,11 @@
-//! Settings Center `routing` panel.
-//!
-//! Primary model, fallback model, and role assignments ALL strictly reuse the Wave 2
-//! unified 3-in-1 Engine + Model + Reasoning Effort selector (`unified_runtime_capsule_trigger`
-//! and `unified_runtime_popover_overlay`), driven 100% dynamically by Peer Core's
-//! `RuntimeCatalogState` with zero split dropdowns and zero hardcoded models/efforts.
-
-#![forbid(unsafe_code)]
-
+//! New Bot defaults in the shared engine page header.
 use std::rc::Rc;
 
-use nsh_core::{element::View, geometry::px, prelude::*};
+use nsh_core::{
+    element::{View, overlay},
+    geometry::px,
+    prelude::*,
+};
 
 use crate::{
     rpc::{ModelRoutingState, RuntimeBinding, RuntimeCatalogState},
@@ -18,15 +14,15 @@ use crate::{
         composer::runtime_capsule::{
             unified_runtime_capsule_trigger, unified_runtime_popover_overlay,
         },
-        controls::{settings_row, settings_section_card},
+        controls::popover_card,
         i18n::{Locale, UiStrings},
-        theme::{FONT_SIZE_DISPLAY, FONT_SIZE_META, FrostTheme},
+        icons::{PeerIconName, executor_brand_icon, peer_icon},
+        theme::FrostTheme,
     },
 };
 
-/// Renders the Model Routing (`routing`) page reusing the unified 3-in-1 runtime selector.
 #[allow(clippy::too_many_arguments)]
-pub fn routing_settings_view(
+pub fn new_bot_defaults(
     theme: Signal<FrostTheme>,
     locale: Locale,
     routing: ModelRoutingState,
@@ -36,7 +32,6 @@ pub fn routing_settings_view(
 ) -> View {
     let zh = locale.is_zh();
     let strings = UiStrings::for_locale(locale);
-    let p = theme.get().palette();
 
     let live = use_context::<crate::ui::runtime_fields::RuntimeFields>()
         .map(|f| f.routing)
@@ -45,68 +40,11 @@ pub fn routing_settings_view(
     let runtime_anchor = signal(nsh_core::element::element_ref());
     let popover_open = signal(false);
 
-    let mut roles_card = settings_section_card(
-        theme,
-        if zh {
-            "协作角色"
-        } else {
-            "Role-Based Routing"
-        },
-        Some(
-            if zh {
-                "点击右侧的模型可单独调整角色设置。"
-            } else {
-                "Choose a model and reasoning effort for each role."
-            }
-            .to_owned(),
-        ),
-    );
-
-    for role in &routing.roles {
-        let rid = role.role_id.clone();
-        let role_id = rid.clone();
-        let binding = computed(move || {
-            live.with(|r| {
-                r.roles
-                    .iter()
-                    .find(|row| row.role_id == role_id)
-                    .map(|row| row.binding.clone())
-            })
-        });
-        let label = if zh {
-            role.label_zh.clone()
-        } else {
-            role.label_en.clone()
-        };
-        let desc = if zh {
-            role.description_zh.clone()
-        } else {
-            role.description_en.clone()
-        };
-        let cat_row = catalog.clone();
-
-        roles_card = roles_card.child(settings_row(
-            theme,
-            label,
-            Some(desc),
-            unified_runtime_capsule_trigger(
-                theme,
-                strings,
-                cat_row,
-                binding,
-                runtime_anchor,
-                popover_open,
-                airspace,
-                false,
-                Some((active_slot, rid)),
-            ),
-        ));
-    }
     let primary_binding = computed(move || live.with(|r| Some(r.primary.clone())));
     let fallback_binding = computed(move || live.with(|r| r.fallback.clone()));
     let cat_primary = catalog.clone();
     let cat_fallback = catalog.clone();
-    let cat_pop = catalog;
+    let cat_pop = catalog.clone();
 
     let picker_motion = crate::ui::motion::Presence::popover(move || {
         popover_open.get() && active_slot.get().is_some()
@@ -120,11 +58,7 @@ pub fn routing_settings_view(
                 live.with(|r| match active_id.as_str() {
                     "primary" => Some(r.primary.clone()),
                     "fallback" => r.fallback.clone(),
-                    _ => r
-                        .roles
-                        .iter()
-                        .find(|r| r.role_id == active_id)
-                        .map(|r| r.binding.clone()),
+                    _ => None,
                 })
             });
             let cb = Rc::clone(&on_update_slot);
@@ -145,92 +79,196 @@ pub fn routing_settings_view(
         },
     );
 
-    view()
-        .w_full()
-        .flex_col()
-        .gap(px(24.0))
-        .child(
+    let p = theme.get().palette();
+    let open = signal(
+        crate::ui::surface_effects::capture()
+            && std::env::var("PEER_NSH_CAPTURE_SUITE")
+                .is_ok_and(|s| s == "r39-settings-engines-plan-a-popover"),
+    );
+    let button = nsh_core::element::element_ref();
+    let bounds = signal(None);
+    effect(move || {
+        let _viewport = nsh_core::element::window();
+        if open.get() {
+            let _measure = spawn(async move {
+                let _ = bounds.try_set(button.measure().await);
+            });
+        }
+    });
+    let label = if zh { "默认与备选" } else { "Defaults" };
+    let trigger = view()
+        .element_ref(&button)
+        .test_id("engine-defaults-trigger")
+        .label(label)
+        .cursor_pointer()
+        .flex_row()
+        .items_center()
+        .gap(px(7.))
+        .px(px(11.))
+        .h(px(30.))
+        .rounded(px(9.))
+        .bg(move || {
+            if open.get() {
+                p.paper_raised
+            } else {
+                p.control_fill
+            }
+        })
+        .hover(move |s| s.bg(p.control_hover))
+        .on_press(move || open.set(!open.get_untracked()))
+        .child(text(label).text_size(px(11.5)).text_color(p.graphite_soft))
+        .child(view().w(px(1.)).h(px(11.)).bg(p.hairline))
+        .child(dynamic(move || {
+            let (kind, manifest, model, _) =
+                crate::ui::composer::runtime_capsule::resolve_capsule_summary(
+                    &catalog,
+                    primary_binding.get().as_ref(),
+                    strings,
+                );
             view()
-                .flex_col()
-                .gap(px(4.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .child(executor_brand_icon(
+                    &kind,
+                    manifest.as_deref(),
+                    15.,
+                    theme.get().is_dark(),
+                ))
                 .child(
-                    text(if zh {
-                        "引擎与模型分工"
-                    } else {
-                        "Engine & Model Routing"
-                    })
-                    .text_size(px(FONT_SIZE_DISPLAY))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.graphite_base),
+                    text(model)
+                        .max_w(px(200.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.graphite_base),
                 )
+                .child(peer_icon(
+                    if open.get() {
+                        PeerIconName::ChevronUp
+                    } else {
+                        PeerIconName::ChevronDown
+                    },
+                    12.,
+                    p.graphite_soft,
+                ))
+        }));
+    let presence = crate::ui::motion::Presence::popover(move || open.get());
+    let layer = when(
+        move || presence.mounted.get(),
+        move || {
+            let dismiss = move || open.set(false);
+            let row =
+                |name: &'static str, hint: &'static str, slot: &'static str, catalog, binding| {
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .py(px(8.))
+                        .child(
+                            view()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    text(name)
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.graphite_base),
+                                )
+                                .child(text(hint).text_size(px(11.)).text_color(p.graphite_soft)),
+                        )
+                        .child(unified_runtime_capsule_trigger(
+                            theme,
+                            strings,
+                            catalog,
+                            binding,
+                            runtime_anchor,
+                            popover_open,
+                            airspace,
+                            false,
+                            Some((active_slot, slot.into())),
+                        ))
+                };
+            overlay()
+                .w_full()
+                .h_full()
+                .on_cancel(dismiss)
+                .pointer_events(move || presence.pointer())
+                .child(view().absolute().inset_0().on_press(dismiss))
                 .child(
-                    text(if zh {
-                        "为主对话、备选方案和各个角色选择执行引擎、模型与思考力度。"
-                    } else {
-                        "Choose an engine, model and reasoning effort for each role."
-                    })
-                    .text_size(px(FONT_SIZE_META))
-                    .text_color(p.graphite_soft),
-                ),
-        )
-        .child(
-            settings_section_card(
-                theme,
-                if zh { "默认模型与备选模型" } else { "Primary & Fallback" },
-                Some(
-                    if zh {
-                        "主模型受限或不可用时，自动尝试备选模型。"
-                    } else {
-                        "Smoothly falls back when the primary channel is rate-limited or unavailable."
-                    }
-                    .to_owned(),
-                ),
-            )
-            .child(settings_row(
-                theme,
-                if zh { "全局默认主模型" } else { "Global primary" },
-                Some(
-                    if zh {
-                        "新机器人与未单独指定引擎的对话默认采用此配置"
-                    } else {
-                        "Used by default for new bots and conversations"
-                    }
-                    .to_owned(),
-                ),
-                unified_runtime_capsule_trigger(
-                        theme,
-                        strings,
-                        cat_primary,
-                        primary_binding,
-                        runtime_anchor,
-                        popover_open,
-                        airspace,
-                        false,
-                    Some((active_slot,"primary".into())),),
-            ))
-            .child(settings_row(
-                theme,
-                if zh { "备选模型" } else { "Fallback engine" },
-                Some(
-                    if zh {
-                        "主模型限流或网络异常时自动回退"
-                    } else {
-                        "Automatic failover when primary hits quota limits"
-                    }
-                    .to_owned(),
-                ),
-                unified_runtime_capsule_trigger(
-                        theme,
-                        strings,
-                        cat_fallback,
-                        fallback_binding,
-                        runtime_anchor,
-                        popover_open,
-                        airspace,
-                        false,
-                    Some((active_slot,"fallback".into())),),
-            )),
-        )
-        .child(roles_card)
-        .child(popover_layer)
+                    presence
+                        .bind(view().absolute())
+                        .top(move || {
+                            px(bounds
+                                .get()
+                                .map_or(68., |m| m.page.y.0 + m.frame.size.height.0 + 8.))
+                        })
+                        .left(move || {
+                            let max = (nsh_core::element::window().width.0 - 450.).max(10.);
+                            px(bounds.get().map_or(max, |m| {
+                                (m.page.x.0 + m.frame.size.width.0 + 76. - 440.).clamp(10., max)
+                            }))
+                        })
+                        .child(
+                            popover_card(theme)
+                                .test_id("engine-defaults-panel")
+                                .rounded(px(13.))
+                                .w(px(440.))
+                                .p(px(16.))
+                                .flex_col()
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .mb(px(12.))
+                                        .child(
+                                            text(if zh {
+                                                "默认与限流备选"
+                                            } else {
+                                                "Default and fallback"
+                                            })
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.graphite_base),
+                                        )
+                                        .child(
+                                            text(if zh {
+                                                "改即自动保存"
+                                            } else {
+                                                "Saved automatically"
+                                            })
+                                            .text_size(px(11.))
+                                            .text_color(p.graphite_soft),
+                                        ),
+                                )
+                                .child(row(
+                                    if zh { "新建 Bot 默认" } else { "New Bots" },
+                                    if zh {
+                                        "不影响已有 Bot"
+                                    } else {
+                                        "New Bots only"
+                                    },
+                                    "primary",
+                                    cat_primary.clone(),
+                                    primary_binding,
+                                ))
+                                .child(row(
+                                    if zh { "限流自动备选" } else { "Fallback" },
+                                    if zh {
+                                        "超额时自动兜底"
+                                    } else {
+                                        "On rate limit"
+                                    },
+                                    "fallback",
+                                    cat_fallback.clone(),
+                                    fallback_binding,
+                                )),
+                        ),
+                )
+        },
+    );
+    trigger.child(layer).child(popover_layer)
 }

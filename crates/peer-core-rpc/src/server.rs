@@ -821,6 +821,7 @@ impl Drop for BackgroundCounterGuard {
 
 #[derive(Clone)]
 pub(crate) struct LocalBackgroundSpawner {
+    admission: Arc<Mutex<bool>>,
     local_tx: mpsc::UnboundedSender<LocalJob>,
     io_handle: Option<tokio::runtime::Handle>,
     active_background: Arc<AtomicUsize>,
@@ -828,19 +829,23 @@ pub(crate) struct LocalBackgroundSpawner {
 }
 
 impl LocalBackgroundSpawner {
-    fn bg_guard(&self) -> BackgroundCounterGuard {
+    fn bg_guard(&self) -> Option<BackgroundCounterGuard> {
+        let closed = self.admission.lock().ok()?;
+        if *closed {
+            return None;
+        }
         self.active_background.fetch_add(1, Ordering::SeqCst);
-        BackgroundCounterGuard {
+        Some(BackgroundCounterGuard {
             counter: Arc::clone(&self.active_background),
             notify: Arc::clone(&self.background_done),
-        }
+        })
     }
 
     pub(crate) fn spawn<F>(&self, spawn_fn: F) -> Result<(), RpcError>
     where
         F: FnOnce(BackgroundCounterGuard) + Send + 'static,
     {
-        let guard = self.bg_guard();
+        let guard = self.bg_guard().ok_or_else(RpcError::shutting_down)?;
         let res = self.local_tx.send(Box::new(move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || spawn_fn(guard)));
         }));
@@ -873,7 +878,9 @@ impl LocalBackgroundSpawner {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + 'static,
     {
-        let guard = self.bg_guard();
+        let Some(guard) = self.bg_guard() else {
+            return false;
+        };
         let runner = move || {
             let _guard = guard;
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -898,12 +905,14 @@ impl LocalBackgroundSpawner {
 }
 
 pub struct CoreEngine {
+    admission: Arc<Mutex<bool>>,
     pub config: CoreServerConfig,
     pub started_at: Instant,
     pub hub: Arc<PeerHub>,
     pub shutdown: CancellationToken,
     pub daemon_meta: Option<DaemonRuntimeMeta>,
-    pub(crate) remote_access: Option<Arc<crate::remote_access_rpc::RemoteAccess>>,
+    pub(crate) remote_access: std::sync::OnceLock<Arc<crate::remote_access_rpc::RemoteAccess>>,
+    pub(crate) recovery: crate::recovery::Recovery,
     memory_root_at_startup: MemoryRootStatus,
     computer_use: Arc<crate::computer_use_rpc::ComputerUseService>,
     draining: AtomicBool,
@@ -923,7 +932,7 @@ pub struct CoreEngine {
     pub(crate) task_overview: Arc<crate::task_overview_rpc::TaskOverviewState>,
     pub(crate) notifications: Arc<crate::notifications_rpc::NotificationService>,
     pub project_host: Arc<ProjectHostRuntime>,
-    routine_wake: Arc<Notify>,
+    pub(crate) routine_wake: Arc<Notify>,
     project_io: Arc<ProjectIo>,
     local_tx: mpsc::UnboundedSender<LocalJob>,
     local_stop: CancellationToken,
@@ -1000,7 +1009,9 @@ impl CoreEngine {
         ));
         let active_background = Arc::new(AtomicUsize::new(0));
         let background_done = Arc::new(Notify::new());
+        let admission = Arc::new(Mutex::new(false));
         let spawner = LocalBackgroundSpawner {
+            admission: admission.clone(),
             local_tx: local_tx.clone(),
             io_handle: tokio::runtime::Handle::try_current().ok(),
             active_background: Arc::clone(&active_background),
@@ -1031,17 +1042,6 @@ impl CoreEngine {
         }
         project_host.set_routine_timeout(config.routine_timeout);
         project_host.bind_routine_tools(Arc::clone(&routine_wake));
-        if daemon_meta.is_some() {
-            project_host
-                .start_bot_bus()
-                .map_err(|e| io::Error::other(e.detail))?;
-            project_host.start_groups();
-            project_host.start_routines(Arc::clone(&routine_wake));
-        }
-
-        let remote_access = daemon_meta.as_ref().and_then(|_| {
-            crate::remote_access_rpc::RemoteAccess::open(&config.data_home, shutdown.clone()).ok()
-        });
         let resource_edit = Arc::new(crate::resource_edit_rpc::ResourceEditService::new(
             config.data_home.clone(),
         ));
@@ -1060,9 +1060,11 @@ impl CoreEngine {
             hub,
             shutdown,
             daemon_meta,
-            remote_access,
+            remote_access: Default::default(),
+            recovery: crate::recovery::Recovery::new(),
             memory_root_at_startup,
             computer_use: Arc::new(computer_use),
+            admission,
             draining: AtomicBool::new(false),
             access,
             runtime,
@@ -1090,8 +1092,9 @@ impl CoreEngine {
             background_done,
             local_thread: Mutex::new(Some(local_thread)),
         });
-        if let Some(access) = &engine.remote_access {
-            access.bind_core(Arc::downgrade(&engine));
+        if engine.daemon_meta.is_some() {
+            engine.project_host.install_group_listener();
+            engine.recovery.begin(&engine);
         }
         Ok(engine)
     }
@@ -1135,6 +1138,45 @@ impl CoreEngine {
         .map_err(|_| RpcError::internal_error("Computer Use host unavailable"))?
     }
 
+    pub(crate) async fn retire_if_idle(self: &Arc<Self>, clients: usize) -> bool {
+        let generation = self.hub.next_client_id.load(Ordering::SeqCst);
+        let idle = || {
+            !self.is_draining()
+                && self.hub.next_client_id.load(Ordering::SeqCst) == generation
+                && self.hub.connected_counts() == (clients, clients)
+                && self.active_background.load(Ordering::SeqCst) == 0
+                && self.recovery.ready_for_exit()
+                && self.streams.list_active()["streams"] == json!([])
+                && self.project_host.idle_for_exit()
+        };
+        for phase in 0..2 {
+            if !idle() {
+                return false;
+            }
+            let core = self.clone();
+            if !tokio::task::spawn_blocking(move || {
+                core.remote_access.get().is_some_and(|r| r.idle_for_exit())
+                    && core.project_host.durable_idle()
+            })
+            .await
+            .unwrap_or(false)
+            {
+                return false;
+            }
+            if phase == 0 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+        }
+        let Ok(mut closed) = self.admission.lock() else {
+            return false;
+        };
+        if *closed || !idle() {
+            return false;
+        }
+        *closed = true;
+        self.draining.store(true, Ordering::SeqCst);
+        true
+    }
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::SeqCst)
     }
@@ -1180,6 +1222,9 @@ impl CoreEngine {
     pub async fn shutdown_and_drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
         self.shutdown.cancel();
+        if self.daemon_meta.is_some() {
+            self.recovery.drain().await
+        }
         let engine = Arc::clone(&self.computer_use);
         let _ = tokio::task::spawn_blocking(move || engine.shutdown()).await;
         self.project_host.begin_shutdown();
@@ -1312,6 +1357,7 @@ impl ServerContext {
         F: FnOnce(BackgroundCounterGuard) + Send + 'static,
     {
         LocalBackgroundSpawner {
+            admission: self.engine.admission.clone(),
             local_tx: self.local_tx.clone(),
             io_handle: tokio::runtime::Handle::try_current().ok(),
             active_background: Arc::clone(&self.active_background),
@@ -1320,7 +1366,7 @@ impl ServerContext {
         .spawn(spawn_fn)
     }
 
-    fn authenticate_bundle(
+    async fn authenticate_bundle(
         &self,
         bundle: crate::protocol::BundleIdentity,
         pid: Option<u32>,
@@ -1333,11 +1379,14 @@ impl ServerContext {
                 .parent()
                 .and_then(std::path::Path::parent)
                 .is_some_and(|c| c.join("Resources") == bundle.resources)
-            && let Ok(hash) = peer_runtime::credentials::bind_signed_bundle(
-                &bundle.executable,
-                pid,
-                &bundle.native_cdhash,
-            )
+            && let Ok(Ok(hash)) = crate::verification::bounded(move || {
+                peer_runtime::credentials::bind_signed_bundle(
+                    &bundle.executable,
+                    pid,
+                    &bundle.native_cdhash,
+                )
+            })
+            .await
         {
             return Ok(hash);
         }
@@ -1348,7 +1397,7 @@ impl ServerContext {
         ))
     }
 
-    fn initialize(&self, params_value: Value, pid: Option<u32>) -> Result<Value, RpcError> {
+    async fn initialize(&self, params_value: Value, pid: Option<u32>) -> Result<Value, RpcError> {
         let mut params: InitializeParams = serde_json::from_value(params_value)
             .map_err(|err| RpcError::invalid_params(format!("Invalid initialize params: {err}")))?;
         params.validate()?;
@@ -1367,10 +1416,13 @@ impl ServerContext {
         if self.engine.hub.is_client_initialized(self.client_id) {
             return Err(RpcError::already_initialized());
         }
-        let bound_cdhash = params
-            .bundle
-            .map(|bundle| self.authenticate_bundle(bundle, pid))
-            .transpose()?;
+        let bound_cdhash = match params.bundle {
+            Some(bundle) => Some(self.authenticate_bundle(bundle, pid).await?),
+            None => None,
+        };
+        if self.engine.is_draining() {
+            return Err(RpcError::shutting_down());
+        }
         // Older Desktop clients can still connect with their other capabilities.
         // Retired external-browser tools cannot re-enter the runtime projection.
         params.external_capabilities.retain(|cap| {
@@ -1416,7 +1468,11 @@ impl ServerContext {
         serde_json::to_value(result).map_err(|err| RpcError::internal_error(err.to_string()))
     }
 
-    fn begin_shutdown(&self, params: &Value) -> Result<(Value, bool), RpcError> {
+    async fn begin_shutdown(
+        &self,
+        params: &Value,
+        no_requests: bool,
+    ) -> Result<(Value, bool), RpcError> {
         if self.engine.daemon_meta.is_none() {
             self.engine.draining.store(true, Ordering::SeqCst);
             let value = serde_json::to_value(ShutdownResult {
@@ -1438,7 +1494,11 @@ impl ServerContext {
         let shutdown_if_last = params.get("shutdownIfLast").and_then(Value::as_bool) == Some(true);
         let (total, _) = self.engine.hub.connected_counts();
         let remaining = total.saturating_sub(1);
-        let will_stop = shutdown_daemon || (shutdown_if_last && remaining == 0);
+        let will_stop = if params["shutdownIfIdle"] == true {
+            no_requests && remaining == 0 && self.engine.retire_if_idle(1).await
+        } else {
+            shutdown_daemon || (shutdown_if_last && remaining == 0)
+        };
         if will_stop {
             self.engine.draining.store(true, Ordering::SeqCst);
         }
@@ -1496,6 +1556,14 @@ impl ServerContext {
         method: &str,
         params: Value,
     ) -> Result<Value, RpcError> {
+        if self.engine.daemon_meta.is_some()
+            && self.engine.hub.is_client_initialized(self.client_id)
+        {
+            if method == "core.recoveryStatus" {
+                return Ok(self.engine.recovery.progress());
+            }
+            self.engine.recovery.admit(method, &params).await?;
+        }
         self.dispatch_request(method, params).await
     }
 
@@ -1647,7 +1715,7 @@ impl ServerContext {
             return Box::pin(crate::runtime_rpc::instances(self, operation, params));
         }
         if let Some(operation) = method.strip_prefix("remoteAccess.") {
-            let Some(access) = self.engine.remote_access.as_ref() else {
+            let Some(access) = self.engine.remote_access.get() else {
                 return ready_rpc(Err(RpcError::internal_error(
                     "Remote access requires an available local daemon",
                 )));
@@ -2057,6 +2125,9 @@ impl ServerContext {
             "runtime.projection.get" => ready_rpc(
                 crate::settings_rpc::handle_runtime_projection_get(self, params),
             ),
+            "settings.get" if params["initialRoster"] == true => {
+                Box::pin(crate::settings_rpc::startup_settings(self))
+            }
             "settings.get" => Box::pin(crate::settings_rpc::handle_settings_get(self)),
             "settings.update" => {
                 Box::pin(crate::settings_rpc::handle_settings_update(self, params))
@@ -2555,7 +2626,14 @@ impl ServerContext {
                 Box::pin(project_bot_live::handle_host_configure(self, params))
             }
             "project.bot.ensureGlobal" => {
-                ready_rpc(project_bot_live::handle_ensure_global(self, params))
+                let ctx = Arc::clone(self);
+                Box::pin(async move {
+                    tokio::task::spawn_blocking(move || {
+                        project_bot_live::handle_ensure_global(&ctx, params)
+                    })
+                    .await
+                    .map_err(|_| RpcError::internal_error("global identity check failed"))?
+                })
             }
             "project.bot.globalPreferences.get" => {
                 ready_rpc(project_bot_live::handle_global_preferences(self))
@@ -2582,9 +2660,6 @@ impl ServerContext {
             }
             "project.bot.decideObligation" => {
                 Box::pin(project_bot_live::handle_decide_obligation(self, params))
-            }
-            "project.worktree.listFencedCleanupCandidates" => {
-                ready_rpc(crate::project_worktree::handle(self, params, false))
             }
             "project.worktree.ownerClearFenceAndRemove" => {
                 ready_rpc(crate::project_worktree::handle(self, params, true))
@@ -2674,7 +2749,15 @@ where
     let mut line_reader = BoundedLineReader::new(reader);
     let writer_handle = FrameWriterHandle::spawn(writer);
     let client_writer = writer_handle.writer();
-    let client_id = engine.hub.register_client(client_writer.clone());
+    let client_id = {
+        let Ok(closed) = engine.admission.lock() else {
+            return Ok(());
+        };
+        if *closed {
+            return Ok(());
+        }
+        engine.hub.register_client(client_writer.clone())
+    };
     let context = engine.context_for_client(client_id);
     let shutdown = engine.shutdown.clone();
     let mut tasks = JoinSet::new();
@@ -2811,6 +2894,11 @@ where
         };
 
         let params = obj.get("params").cloned().unwrap_or(Value::Null);
+        if method == "core.shutdown" {
+            // Requests can finish while next_line is parked. A completed
+            // handle is not an in-flight caller. Never abort a live request.
+            while tasks.try_join_next().is_some() {}
+        }
         match reply_id {
             // Invalid `id` type present on a request.
             None if obj.contains_key("id") => {
@@ -2827,7 +2915,8 @@ where
             // Notification (no `"id"` field).
             None => {
                 if method == "core.shutdown"
-                    && let Ok((_, will_stop)) = context.begin_shutdown(&params)
+                    && let Ok((_, will_stop)) =
+                        context.begin_shutdown(&params, tasks.is_empty()).await
                 {
                     disconnecting = true;
                     stop_daemon = will_stop;
@@ -2837,19 +2926,22 @@ where
             // Request with valid `"id"`.
             Some(Some(id)) => match method {
                 "core.initialize" => {
-                    let response = format_reply(id, context.initialize(params, pid));
+                    let response = format_reply(id, context.initialize(params, pid).await);
                     if let Err(write_err) = client_writer.send_value(&response).await {
                         break Err(write_err);
                     }
                 }
                 "core.rebindBundle" if engine.hub.is_client_initialized(client_id) => {
-                    let result = serde_json::from_value(params)
-                        .map_err(|_| RpcError::invalid_params("Invalid bundle"))
-                        .and_then(|bundle| context.authenticate_bundle(bundle, pid))
-                        .map(|h| json!({"boundCdhash":h}));
+                    let result = match serde_json::from_value(params) {
+                        Ok(bundle) => context
+                            .authenticate_bundle(bundle, pid)
+                            .await
+                            .map(|h| json!({"boundCdhash":h})),
+                        Err(_) => Err(RpcError::invalid_params("Invalid bundle")),
+                    };
                     client_writer.send_value(&format_reply(id, result)).await?;
                 }
-                "core.shutdown" => match context.begin_shutdown(&params) {
+                "core.shutdown" => match context.begin_shutdown(&params, tasks.is_empty()).await {
                     Ok((val, will_stop)) => {
                         disconnecting = true;
                         stop_daemon = will_stop;

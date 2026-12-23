@@ -2,6 +2,145 @@
 use super::*;
 pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
     let (paper, dark) = match suite {
+        "r40-group-approval-card" => (
+            "r40-group-approval-card-paper-2x.png",
+            "r40-group-approval-card-obsidian-2x.png",
+        ),
+        "r40-bot-created-group-sidebar-and-link" => (
+            "r40-bot-created-group-sidebar-and-link-paper-2x.png",
+            "r40-bot-created-group-sidebar-and-link-obsidian-2x.png",
+        ),
+        "r40-bot-group-thread-attribution" => (
+            "r40-bot-group-thread-attribution-paper-2x.png",
+            "r40-bot-group-thread-attribution-obsidian-2x.png",
+        ),
+
+        "r39-settings-engines-plan-a-closed" => (
+            "r39-settings-engines-plan-a-closed-paper-2x.png",
+            "r39-settings-engines-plan-a-closed-obsidian-2x.png",
+        ),
+        "r39-settings-engines-plan-a-popover" => (
+            "r39-settings-engines-plan-a-popover-paper-2x.png",
+            "r39-settings-engines-plan-a-popover-obsidian-2x.png",
+        ),
+        "r39-regression-subagent-and-timeline" => (
+            "r39-regression-subagent-and-timeline-paper-2x.png",
+            "r39-regression-subagent-and-timeline-obsidian-2x.png",
+        ),
+
+        "r38-failure-card-human-clean" => (
+            "r38-failure-card-human-clean-paper-2x.png",
+            "r38-failure-card-human-clean-obsidian-2x.png",
+        ),
+        "r38-no-stale-failure-when-running" => (
+            "r38-no-stale-failure-when-running-paper-2x.png",
+            "r38-no-stale-failure-when-running-obsidian-2x.png",
+        ),
+        "r38-subagent-model-effort-local-time" => (
+            "r38-subagent-model-effort-local-time-paper-2x.png",
+            "r38-subagent-model-effort-local-time-obsidian-2x.png",
+        ),
+
+        "r37-cleanup-approval-trash-card" => (
+            "r37-cleanup-approval-trash-card-paper-2x.png",
+            "r37-cleanup-approval-trash-card-obsidian-2x.png",
+        ),
+        "r37-drawer-no-dup-and-remembered-dir" => (
+            "r37-drawer-no-dup-and-remembered-dir-paper-2x.png",
+            "r37-drawer-no-dup-and-remembered-dir-obsidian-2x.png",
+        ),
+        "r37-drawer-brain" => (
+            "r37-drawer-brain-paper-2x.png",
+            "r37-drawer-brain-obsidian-2x.png",
+        ),
+        "r37-privacy-skip-and-natural-settle" => (
+            "r37-privacy-skip-and-natural-settle-paper-2x.png",
+            "r37-privacy-skip-and-natural-settle-obsidian-2x.png",
+        ),
+
+        "r36-decision-settled-by-main-chat" => (
+            "r36-decision-settled-by-main-chat-paper-2x.png",
+            "r36-decision-settled-by-main-chat-obsidian-2x.png",
+        ),
+        "r37-subagent-equal-height-three-cards" => (
+            "r37-subagent-equal-height-three-cards-paper-2x.png",
+            "r37-subagent-equal-height-three-cards-obsidian-2x.png",
+        ),
+        "r36-subagent-running-trace-waterfall" => (
+            "r36-subagent-running-trace-waterfall-paper-2x.png",
+            "r36-subagent-running-trace-waterfall-obsidian-2x.png",
+        ),
+        "r36-subagent-done-orca-matter" => (
+            "r36-subagent-done-orca-matter-paper-2x.png",
+            "r36-subagent-done-orca-matter-obsidian-2x.png",
+        ),
+        "r36-subagent-drawer-closed" => (
+            "r36-subagent-drawer-closed-paper-2x.png",
+            "r36-subagent-drawer-closed-obsidian-2x.png",
+        ),
+
+        "r35-mid-chat-inline-decision-and-clean-right" => (
+            "r35-mid-chat-inline-decision-and-clean-right-paper-2x.png",
+            "r35-mid-chat-inline-decision-and-clean-right-obsidian-2x.png",
+        ),
+        "r35-decision-settled-both-sides-sync" => (
+            "r35-decision-settled-both-sides-sync-paper-2x.png",
+            "r35-decision-settled-both-sides-sync-obsidian-2x.png",
+        ),
+        "r35-right-timeline-scrolled-jump-btn" => (
+            "r35-right-timeline-scrolled-jump-btn-paper-2x.png",
+            "r35-right-timeline-scrolled-jump-btn-obsidian-2x.png",
+        ),
+
+        "r32-bot-drawer-roster-and-chat-receipt" => (
+            "r32-bot-drawer-roster-and-chat-receipt-paper-2x.png",
+            "r32-bot-drawer-roster-and-chat-receipt-obsidian-2x.png",
+        ),
+        "r32-bot-drawer-roster-edit-form" => (
+            "r32-bot-drawer-roster-edit-form-paper-2x.png",
+            "r32-bot-drawer-roster-edit-form-obsidian-2x.png",
+        ),
+        "r32-bot-drawer-roster-disabled-guard" => (
+            "r32-bot-drawer-roster-disabled-guard-paper-2x.png",
+            "r32-bot-drawer-roster-disabled-guard-obsidian-2x.png",
+        ),
+        "r32-settings-ai-three-items-and-defaults" => (
+            "r32-settings-ai-three-items-and-defaults-paper-2x.png",
+            "r32-settings-ai-three-items-and-defaults-obsidian-2x.png",
+        ),
+        "r32-usage-hourly-time-clean" => (
+            "r32-usage-hourly-time-clean-paper-2x.png",
+            "r32-usage-hourly-time-clean-obsidian-2x.png",
+        ),
+
+        "r30-engine-omp-onboarding" => (
+            "r30-engine-omp-onboarding-paper-2x.png",
+            "r30-engine-omp-onboarding-obsidian-2x.png",
+        ),
+        "r30-engine-pi-missing-companion" => (
+            "r30-engine-pi-missing-companion-paper-2x.png",
+            "r30-engine-pi-missing-companion-obsidian-2x.png",
+        ),
+        "r30-engine-opencode-discovered" => (
+            "r30-engine-opencode-discovered-paper-2x.png",
+            "r30-engine-opencode-discovered-obsidian-2x.png",
+        ),
+        "r30-engine-cursor-json-and-recovery" => (
+            "r30-engine-cursor-json-and-recovery-paper-2x.png",
+            "r30-engine-cursor-json-and-recovery-obsidian-2x.png",
+        ),
+        "r30-engine-cold-probing-progressive" => (
+            "r30-engine-cold-probing-progressive-paper-2x.png",
+            "r30-engine-cold-probing-progressive-obsidian-2x.png",
+        ),
+        "r30-matter-needsyou-borderless" => (
+            "r30-matter-needsyou-borderless-paper-2x.png",
+            "r30-matter-needsyou-borderless-obsidian-2x.png",
+        ),
+        "r29-engine-install-spinner" => (
+            "r29-engine-install-spinner-paper-2x.png",
+            "r29-engine-install-spinner-obsidian-2x.png",
+        ),
         "r29-processing-runtime" => (
             "r29-processing-runtime-paper-2x.png",
             "r29-processing-runtime-obsidian-2x.png",
@@ -42,6 +181,18 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
         "r28-link-notice" => (
             "r28-link-notice-paper-2x.png",
             "r28-link-notice-obsidian-2x.png",
+        ),
+        "r34-task-workspace-four-identities-live" => (
+            "r34-task-workspace-four-identities-live-paper-2x.png",
+            "r34-task-workspace-four-identities-live-obsidian-2x.png",
+        ),
+        "r34-task-workspace-completed-delivery" => (
+            "r34-task-workspace-completed-delivery-paper-2x.png",
+            "r34-task-workspace-completed-delivery-obsidian-2x.png",
+        ),
+        "r34-task-workspace-with-matter-drawer" => (
+            "r34-task-workspace-with-matter-drawer-paper-2x.png",
+            "r34-task-workspace-with-matter-drawer-obsidian-2x.png",
         ),
         "r28-task-workspace-main-stage" => (
             "r28-task-workspace-main-stage-paper-2x.png",
@@ -104,6 +255,7 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
             "r25-tray-and-security-paper-2x.png",
             "r25-tray-and-security-obsidian-2x.png",
         ),
+        "r32-tray" => ("r32-tray-paper-2x.png", "r32-tray-obsidian-2x.png"),
         "r25-tray" => (
             "r25-tray-clean-paper-2x.png",
             "r25-tray-clean-obsidian-2x.png",
@@ -274,7 +426,11 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
         ),
         _ => return None,
     };
-    let settings = suite.starts_with("r26-engine")
+    let suite = scene(suite);
+    let settings = suite.starts_with("r32-settings")
+        || suite.starts_with("r32-usage")
+        || suite.starts_with("r30-engine-")
+        || suite.starts_with("r26-engine")
         || suite == "r27-engine-delete"
         || suite == "r28-engines-acp-connected-and-ready"
         || suite.starts_with("r26-remote")
@@ -287,6 +443,7 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                 | "r25-security"
                 | "r25-usage"
                 | "r25-omp"
+                | "r29-engine-install-spinner"
                 | "r23-appearance"
                 | "tahoe-settings"
                 | "tahoe-runtime-unready-guide"
@@ -306,7 +463,11 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
             } else {
                 ShellViewMode::Main
             },
-            select_group: (suite == "r26-group-followup-stop").then_some("grp-v020-train"),
+            select_group: (matches!(
+                suite,
+                "r26-group-followup-stop" | "r40-bot-group-thread-attribution"
+            ))
+            .then_some("grp-v020-train"),
             select_bot_idx: Some(
                 if matches!(
                     suite,
@@ -317,21 +478,39 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                     1
                 },
             ),
-            popover: if suite == "r25-tray" {
+            popover: if matches!(suite, "r25-tray" | "r32-tray") {
                 CapturePopoverMode::TrayPopover
             } else if suite == "tahoe-fast-mode-picker" || suite == "r28-composer-auto-model-acp" {
                 CapturePopoverMode::RuntimeCapsule
             } else {
                 CapturePopoverMode::None
             },
-            right_route: if suite.starts_with("r29-matter-")
+            right_route: if (suite.starts_with("r35-")
+                || matches!(
+                    suite,
+                    "r36-decision-settled-by-main-chat" | "r37-privacy-skip-and-natural-settle"
+                ))
+                || suite.starts_with("r29-matter-")
+                || matches!(
+                    suite,
+                    "r38-failure-card-human-clean" | "r38-no-stale-failure-when-running"
+                )
+                || suite == "r30-matter-needsyou-borderless"
                 || suite == "r28-matter-detail-collab-wide"
             {
                 Some(RightPanelRoute::MatterDetail("r28".into()))
-            } else if matches!(
-                suite,
-                "r28-task-workspace-main-stage" | "r28-narrow-task-workspace"
-            ) {
+            } else if suite.starts_with("r36-subagent-")
+                || suite == "r37-subagent-equal-height-three-cards"
+                || suite == "r38-subagent-model-effort-local-time"
+                || matches!(
+                    suite,
+                    "r28-task-workspace-main-stage"
+                        | "r28-narrow-task-workspace"
+                        | "r34-task-workspace-four-identities-live"
+                        | "r34-task-workspace-completed-delivery"
+                        | "r34-task-workspace-with-matter-drawer"
+                )
+            {
                 Some(RightPanelRoute::TaskWorkspace {
                     matter_id: "r28".into(),
                     run_id: "capture-run".into(),
@@ -350,21 +529,98 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                 SettingsSection::Remote
             } else if matches!(suite, "r25-security" | "r26-security-and-main-regression") {
                 SettingsSection::Rules
-            } else if suite == "r25-usage" {
+            } else if suite == "r25-usage" || suite.starts_with("r32-usage") {
                 SettingsSection::Usage
             } else if suite == "r23-appearance" {
                 SettingsSection::Appearance
-            } else if suite == "tahoe-fast-mode-routing" {
-                SettingsSection::Routing
             } else {
                 SettingsSection::Runtimes
             }),
-            bot_drawer_open: suite == "tahoe-motion-surfaces",
+            bot_drawer_open: suite.starts_with("r37-drawer-")
+                || suite == "tahoe-motion-surfaces"
+                || suite.starts_with("r32-bot"),
         })
         .collect(),
     )
 }
+fn scene(suite: &str) -> &str {
+    match suite {
+        "r39-regression-subagent-and-timeline" => "r38-subagent-model-effort-local-time",
+        "r39-settings-engines-plan-a-closed" | "r39-settings-engines-plan-a-popover" => {
+            "r30-engine-opencode-discovered"
+        }
+        other => other,
+    }
+}
 pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
+    let suite = scene(suite);
+    if suite.starts_with("r40-") {
+        prepare_groups(s, dir, suite);
+        return;
+    }
+    if suite.starts_with("r37-drawer-") {
+        prepare_roster(s, dir, suite);
+        let ws = s.bots[1].workspace_id.clone();
+        s.remembered_directories.insert(
+            ws.clone(),
+            vec![crate::rpc::VaultApprovalRuleItem {
+                rule_id: "fixture".into(),
+                workspace_id: Some(ws),
+                scope_label: "/Users/demo/Documents/设计稿".into(),
+                revision: 1,
+                ..Default::default()
+            }],
+        );
+        return;
+    }
+    if suite == "r37-cleanup-approval-trash-card" {
+        use serde_json::json;
+        composer_capture::prepare_actions(s, dir);
+        let bot = &mut s.bots[1];
+        bot.name = Some("磁盘清理大师".into());
+        bot.profile.display_name = "磁盘清理大师".into();
+        bot.preview = "请确认要清理的缓存".into();
+        let c = s.conversations.get_mut(&bot.workspace_id).unwrap();
+        c.messages=crate::rpc::decode_read_conversation(&json!({"messages":[
+           {"id":"ask","kind":"user_input","createdAt":"2026-12-22T15:06:00Z","content":"帮我找出可以回收的旧开发缓存。"},
+           {"id":"answer","kind":"agent_reply","createdAt":"2026-12-22T15:11:00Z","content":"找到三处旧缓存，共约 4.8 GB。请核对下面的清单。"}
+        ]})).messages.into();
+        c.draft_quote = None;
+        c.draft_attachments.clear();
+        c.live_turn = None;
+        c.pending=std::sync::Arc::new(vec![crate::state::approvals::Pending{
+            id:"capture-trash".into(),session:String::new(),created_at:String::new(),title:"移入废纸篓".into(),policy:json!(1),actions:vec!["allow_once".into(),"deny".into()],obligation:false,upload:false,
+            review:json!({"fileReview":{"version":1,"method":"trash","digest":"capture","totalBytes":4800000000_u64,"items":[
+                {"path":"/Users/demo/Library/Caches/Build/archive.zip","bytes":2400000000_u64},
+                {"path":"/Users/demo/Library/Caches/Preview/index.bin","bytes":1600000000},
+                {"path":"/Users/demo/Library/Caches/Render/model.bin","bytes":800000000}
+            ]}}).to_string()
+        }]);
+        return;
+    }
+    if suite.starts_with("r32-bot") {
+        prepare_roster(s, dir, suite);
+        return;
+    }
+    if suite.starts_with("r32-settings") {
+        prepare_r28(s, dir, "r28-engines-acp-connected-and-ready");
+        return;
+    }
+    let suite = if suite.starts_with("r32-usage") {
+        "r25-usage"
+    } else {
+        suite
+    };
+
+    if suite.starts_with("r30-engine-") {
+        crate::state_wave4::onboarding::prepare(s, suite);
+        return;
+    }
+    let suite = if suite == "r30-matter-needsyou-borderless" {
+        "r29-matter-narrow-needsyou"
+    } else {
+        suite
+    };
     if suite == "r29-processing-runtime" {
         use serde_json::json;
         composer_capture::prepare_actions(s, dir);
@@ -452,7 +708,95 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
         }
         return;
     }
-    if suite.starts_with("r28-") {
+    if suite.starts_with("r38-")
+        || suite.starts_with("r36-subagent-")
+        || suite == "r37-subagent-equal-height-three-cards"
+    {
+        let done = suite.ends_with("done-orca-matter");
+        prepare_r28(
+            s,
+            dir,
+            if done {
+                "r34-task-workspace-completed-delivery"
+            } else {
+                "r34-task-workspace-four-identities-live"
+            },
+        );
+        if let Some(d) = s.matter_details.get_mut("r28") {
+            d.done_means = vec!["列出超过 1 GB 的开发缓存，标明占用情况，不删除文件。".into()];
+            d.runs[0].role_label = "复查余量与只读权限".into();
+            let mut earlier = d.runs[0].clone();
+            earlier.session_id = "initial-inventory".into();
+            earlier.run_id = "initial".into();
+            earlier.role_label = "初轮磁盘盘点".into();
+            earlier.state = "completed".into();
+            earlier.summary = "已核对本地卷容量与临时构建目录。".into();
+            d.run_times.insert(
+                earlier.run_id.clone(),
+                ("2026-12-22T15:01:00Z".into(), "2026-12-22T15:05:00Z".into()),
+            );
+            d.run_times.insert(
+                d.runs[0].run_id.clone(),
+                (
+                    "2026-12-22T15:08:00Z".into(),
+                    if done {
+                        "2026-12-22T15:11:00Z".into()
+                    } else {
+                        String::new()
+                    },
+                ),
+            );
+            d.activities = crate::rpc::decode_matter_events(
+                &json!({"events":[{"seq":1,"kind":"matter_created","authorRole":"bot","body":"创建了此任务","createdAt":"2026-12-22T15:00:00Z"}]}),
+            );
+            if suite.starts_with("r38-") {
+                let ws = s.bots[1].workspace_id.clone();
+                let mut rows = vec![
+                    json!({"id":"ask","role":"user","content":"帮我核对开发缓存和临时目录的占用，先不要删除文件。"}),
+                ];
+                if suite == "r38-failure-card-human-clean" {
+                    rows.push(json!({"id":"timeout","kind":"system_card","card":"agent_unavailable","role":"assistant","turnId":"turn-inventory","replyTo":["ask"],"meta":{"diagnostic":{"causeCode":"model_timeout","retryable":true}},"cards":[{"actions":[{"id":"retry","payload":{"turnId":"turn-inventory"}}]}]}));
+                } else {
+                    rows.push(json!({"kind":"agent_reply","id":"active","content":"上次检查时有一个临时目录已被清理。我会继续核对其余目录，单独列出未覆盖的位置。"}));
+                }
+                s.conversations.get_mut(&ws).unwrap().messages =
+                    crate::rpc::decode_read_conversation(&json!({"messages":rows}))
+                        .messages
+                        .into();
+                d.activities.extend(crate::rpc::decode_matter_events(&json!({"events":[
+                    {"seq":2,"kind":"run_started","authorRole":"host","body":"开始执行","artifactPath":"runs/r28-0/spec.md","payload":{"runId":"r28-0","sessionId":"r28-run","executionContract":{},"contractDigest":"fixture"},"createdAt":"2026-12-22T15:08:00Z"},
+                    {"seq":3,"kind":"status_changed","actorKind":"host","payload":{"runId":"r28-0","previousState":"queued","previousHostStatus":"queued","from":"queued","to":"running","hostStatus":"running","state":"running"},"createdAt":"2026-12-22T15:08:01Z"}
+                ]})));
+                d.runs[0].effort = Some("high".into());
+                earlier.state = "failed".into();
+                earlier.failure_code = Some("git_path_not_found".into());
+                earlier.summary.clear();
+                if suite == "r38-failure-card-human-clean" {
+                    d.runs[0].state = "failed".into();
+                    d.runs[0].failure_code = Some("git_path_not_found".into());
+                    d.status = "waiting".into();
+                    d.failure_card = Some(crate::rpc::FailureCardModel {
+                        cause_code: "git_path_not_found".into(),
+                        ..Default::default()
+                    });
+                    return;
+                }
+            }
+            d.runs.push(earlier);
+        }
+        return;
+    }
+    if suite.starts_with("r35-")
+        || matches!(
+            suite,
+            "r36-decision-settled-by-main-chat" | "r37-privacy-skip-and-natural-settle"
+        )
+    {
+        prepare_r28(s, dir, suite);
+        prepare_decision(s, suite);
+        return;
+    }
+    if suite.starts_with("r28-") || suite.starts_with("r34-task-workspace-") {
         prepare_r28(s, dir, suite);
         return;
     }
@@ -467,6 +811,7 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
                 | "r25-security"
                 | "r25-usage"
                 | "r25-omp"
+                | "r29-engine-install-spinner"
                 | "r23-appearance"
                 | "tahoe-settings"
                 | "tahoe-runtime-unready-guide"
@@ -482,6 +827,15 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
     {
         apply_wave4_verification_fixture(s);
         crate::state_wave4::catalog_fixture(&mut s.runtime_directory);
+        if suite == "r29-engine-install-spinner" {
+            s.installation = Some(crate::state_wave4::Installation::Running(
+                "omp".into(),
+                None,
+                None,
+            ));
+            s.install_log.phase = "installing_package".into();
+            s.install_log.lines = ["正在安装 OMP".into()].into();
+        }
         if suite == "r25-providers" {
             s.providers.swap(0, 1);
             s.providers[0].budget_currency = "USD".into();
@@ -619,6 +973,23 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
             fast_mode: Some(true),
             ..Default::default()
         };
+        return;
+    }
+    if suite == "r32-tray" {
+        composer_capture::prepare_actions(s, dir);
+        s.bots.truncate(3);
+        for (bot, preview) in s.bots.iter_mut().zip([
+            "**所有测试照常执行**，已完成回归检查。",
+            "Agent unavailable",
+            "已整理本周的工作摘要。",
+        ]) {
+            bot.active_sessions.clear();
+            bot.state.running = 0;
+            bot.state.needs_you = 0;
+            bot.state.agent_status = None;
+            bot.preview = preview.into();
+            bot.last_preview_card = None;
+        }
         return;
     }
     if suite == "r25-tray" {
@@ -998,6 +1369,7 @@ fn r26(s: &mut crate::state::RuntimeSnapshot, suite: &str) {
             c.draft_attachments.clear();
             if suite == "r26-approval-and-gate" {
                 c.pending = std::sync::Arc::new(vec![crate::state::approvals::Pending {
+                    created_at: String::new(),
                     id: "example".into(),
                     session: String::new(),
                     title: "工具审批 · 写入文件".into(),
@@ -1157,7 +1529,7 @@ fn prepare_r28(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
         return;
     }
     let path = "/workspace/release-notes".to_owned();
-    let r = MatterRunItem {
+    let mut r = MatterRunItem {
         session_id: "r28-run".into(),
         run_id: "r28-0".into(),
         worker_conversation_id: Some("worker-r28".into()),
@@ -1171,6 +1543,19 @@ fn prepare_r28(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
         summary: "版本号已核对，归档检查进行中。".into(),
         ..Default::default()
     };
+    if suite.starts_with("r34-task-workspace-") {
+        r.is_read_only = true;
+        r.steps = vec![Default::default(); 2];
+        r.elapsed_label = Some("12.6s".into());
+        r.model = Some("gpt-6.3-astra".into());
+        r.executor_kind = "peer".into();
+        r.manifest_id = None;
+        r.worktree_path = None;
+        r.summary = "核对开发缓存与构建目录，不执行清理。".into();
+        if suite.ends_with("completed-delivery") {
+            r.state = "completed".into()
+        }
+    }
     let events = crate::rpc::matter::decode_matter_events(&json!({"events":[
     {"seq":1,"kind":"question","body":"发布说明需要覆盖哪些平台？","authorRole":"worker","blocking":true},
     {"seq":2,"kind":"reply","body":"请覆盖 macOS、Windows 和 Linux。","authorRole":"bot"},
@@ -1185,7 +1570,12 @@ fn prepare_r28(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
             workspace_id: ws,
             matter_id: "r28".into(),
             number: 5,
-            title: "核对发布说明与安装步骤".into(),
+            title: if suite.starts_with("r34-") {
+                "盘点本机开发缓存与临时目录"
+            } else {
+                "核对发布说明与安装步骤"
+            }
+            .into(),
             goal: "核对双语说明、版本号和归档，整理检查报告。".into(),
             spec_markdown: "逐项核对安装步骤，并标注缺少说明的平台。".into(),
             activities: events,
@@ -1197,6 +1587,299 @@ fn prepare_r28(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
                 branch: Some("review/release-notes".into()),
                 ..Default::default()
             }),
+            ..Default::default()
+        },
+    );
+    if suite.starts_with("r34-task-workspace-")
+        && let Some(detail) = s.matter_details.get_mut("r28")
+    {
+        detail.goal = "只读核对开发缓存和临时构建目录的磁盘占用。".into();
+        detail.spec_markdown="排除运行中的 r31。逐项记录目录大小和最后修改时间，占用情况无法确认时标明未知。不得删除文件。".into();
+        detail.activities.clear();
+        detail.worktree_facts = None;
+        if suite.ends_with("completed-delivery") {
+            detail.status = "completed".into()
+        }
+    }
+}
+
+fn prepare_roster(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
+    use serde_json::json;
+    composer_capture::prepare_actions(s, dir);
+    s.runtime_catalog
+        .engines
+        .push(crate::rpc::RuntimeEngineOption {
+            id: "local:claude".into(),
+            instance_id: Some("local:claude".into()),
+            kind: "claude_code".into(),
+            display_name: "Claude Code".into(),
+            ..Default::default()
+        });
+    let disabled = suite.ends_with("disabled-guard");
+    let name = if disabled {
+        "技术总监"
+    } else {
+        "美术总监"
+    };
+    let bot = &mut s.bots[1];
+    bot.profile.display_name = name.into();
+    bot.name = Some(name.into());
+    bot.preview = "子 Agent 点名册".into();
+    bot.state = Default::default();
+    let ws = bot.workspace_id.clone();
+    let conv = bot.effective_conversation_id();
+    let main = json!({"name":"角色建模","id":"modeling_3d","description":"角色、道具和场景需要高精度建模时派给我。","runtimeInstanceId":"local:codex","modelId":"gpt-6.3-astra","reasoningEffort":"high","state":"ready","available":true});
+    let other = json!({"name":"材质设计","id":"material","description":"制作材质贴图，检查色彩与灯光表现。","runtimeInstanceId":"local:claude","modelId":"claude-sonnet-4-6","state":"login_required","available":false});
+    let items = if disabled {
+        json!([{"name":"代码审查","id":"review","description":"检查改动与测试覆盖，列出需要修复的问题。","runtimeInstanceId":"local:codex","modelId":"gpt-6.3-astra","state":"ready","available":true}])
+    } else {
+        json!([main, other])
+    };
+    let state = s.subagent_rosters.entry(ws.clone()).or_default();
+    state.data = json!({"workspaceId":ws,"registrationId":"fixture","revision":2,"allowChatRosterEdit":!disabled,"items":items});
+    let thread = s.conversations.get_mut(&ws).unwrap();
+    thread.logical_conversation_id = conv;
+    thread.draft_quote = None;
+    thread.draft_attachments.clear();
+    thread.live_turn = None;
+    let question = if disabled {
+        "把代码审查从点名册里移除。"
+    } else {
+        "在我的点名册里添加角色建模，复杂的角色和场景交给它，思考力度选高。"
+    };
+    let answer = if disabled {
+        "此 Bot 已关闭对话修改点名册。请在「机器人设置」的「大脑」中开启后再试。"
+    } else {
+        "已添加角色建模。以后遇到高精度建模任务，我会优先匹配这个档位。"
+    };
+    thread.messages.replace(vec![
+        crate::rpc::ConversationMessage {
+            id: "roster-user".into(),
+            role: crate::rpc::ConversationRole::User,
+            input_id: Some("input-1".into()),
+            content: question.into(),
+            ..Default::default()
+        },
+        crate::rpc::ConversationMessage {
+            id: "roster-reply".into(),
+            role: crate::rpc::ConversationRole::Assistant,
+            content: answer.into(),
+            ..Default::default()
+        },
+    ]);
+    if !disabled {
+        state.committed(&json!({"ok":true,"changed":true,"replayed":false,"registrationId":"fixture","workspaceId":ws,"rosterRevision":2,"profileId":"modeling_3d","action":"add","operationId":"fixture-add","item":main,"inputId":"input-1"}));
+    }
+}
+
+fn prepare_decision(s: &mut crate::state::RuntimeSnapshot, suite: &str) {
+    use crate::rpc::*;
+    use serde_json::json;
+    let settled = suite.contains("settled");
+    let bot = &mut s.bots[1];
+    bot.name = Some("磁盘清理大师".into());
+    bot.profile.display_name = "磁盘清理大师".into();
+    bot.preview = if settled {
+        "已收到决定，继续补测磁盘余量。"
+    } else {
+        "等待你决定是否补测磁盘余量。"
+    }
+    .into();
+    let ws = bot.workspace_id.clone();
+    let cid = bot.effective_conversation_id();
+    let t = s.conversations.get_mut(&ws).unwrap();
+    t.logical_conversation_id = cid.clone();
+    t.messages=decode_read_conversation(&json!({"messages":[
+        {"id":"ask","kind":"user_input","createdAt":"2026-12-22T15:06:00Z","content":"帮我盘点开发缓存和临时目录，先别删除文件。"},
+        {"id":"update","kind":"agent_reply","createdAt":"2026-12-22T15:11:00Z","content":"已完成首轮盘点，发现三处旧构建目录。报告里还缺磁盘余量和临时目录的实际占用。"}
+    ]})).messages.into();
+    let mut d = s.matter_details.remove("r28").unwrap();
+    d.number = 1;
+    d.title = "盘点本机开发缓存与临时目录".into();
+    d.goal = "核对容量和占用，不删除文件。".into();
+    d.spec_markdown = d.goal.clone();
+    d.worktree_facts = None;
+    d.status = if settled { "running" } else { "waiting" }.into();
+    let p = s.projections.get_mut(&ws).unwrap();
+    p.logical_conversation_id = cid;
+    p.items = vec![MatterProjectionItem {
+        matter_id: "r28".into(),
+        number: Some(1),
+        title: d.title.clone(),
+        action_ids: if settled { vec![] } else { vec!["a".into()] },
+        presentation: Some(MatterPresentationV1 {
+            phase: if settled {
+                MatterPresentationPhase::Running
+            } else {
+                MatterPresentationPhase::NeedsUser
+            },
+            tone: if settled {
+                MatterPresentationTone::Active
+            } else {
+                MatterPresentationTone::Warn
+            },
+            badge_label: LocalizedText {
+                zh: if settled { "进行中" } else { "需要你" }.into(),
+                en: "Review".into(),
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    }];
+    p.actions =
+        vec![json!({"actionId":"a","kind":"decision_gate","version":1,"subject":{"gateId":"g"}})];
+    p.items[0].action_ids = vec!["a".into()];
+    let r = &mut d.runs[0];
+    r.run_id = "5b39a5e7-f182-4210-8ddc-0ad0231717a6".into();
+    r.role_label = "磁盘调研".into();
+    r.report_path = Some(format!("runs/{}/report.md", r.run_id));
+    r.state = "completed".into();
+    r.worktree_path = None;
+    r.summary = "已核对三处旧构建目录，尚未检查磁盘余量。".into();
+    d.review_target = Some((
+        r.route_key(&ws),
+        json!({"workspaceId":ws,"sessionId":r.session_id,"conversationId":r.worker_conversation_id,"resultId":"result","reviewRevision":1}),
+    ));
+    d.run_times.insert(
+        r.run_id.clone(),
+        ("2026-12-22T15:08:00Z".into(), "2026-12-22T15:11:00Z".into()),
+    );
+    d.activities = crate::rpc::decode_matter_events(&json!({"events":[
+        {"seq":1,"kind":"run_started","authorRole":"host","body":"Run started.","runId":r.run_id,"artifactPath":"spec.md","createdAt":"2026-12-22T15:08:00Z"},
+        {"seq":2,"kind":"status_changed","authorRole":"host","payload":{"runId":r.run_id,"from":"completed","to":"completed"}},
+        {"seq":3,"kind":"run_settled","authorRole":"host","payload":{"runId":r.run_id,"ref":"result"}}
+    ]}));
+    if suite.contains("scrolled") {
+        for (i, body) in [
+            "先排除正在使用的目录。",
+            "已核对运行中的构建。",
+            "记录目录最后修改时间。",
+            "已整理旧构建目录清单。",
+            "请补充磁盘用量。",
+            "还需要确认是否允许只读补测。",
+        ]
+        .iter()
+        .enumerate()
+        {
+            d.activities.extend(crate::rpc::decode_matter_events(&json!({"events":[{"seq":i+4,"kind":"comment","authorRole":if i%2==0{"user"}else{"worker"},"body":body,"createdAt":format!("2026-12-22T15:0{i}:00Z")}]})));
+        }
+    }
+    let src = json!({"gateId":"g","version":1,"status":"open","createdAt":"2026-12-22T15:12:00Z","contextMd":"只读查询容量并按大小排序，不修改或删除任何文件。","questions":[{"questionId":"q","prompt":"是否允许补测磁盘余量和 /tmp 实际占用？","allowFreeText":true,"options":[{"id":"yes","label":"允许补测，只查看、不清理","recommended":true},{"id":"no","label":"先停在这里"}]}]});
+    if suite == "r37-privacy-skip-and-natural-settle" {
+        // Render a projected fixture. No submission or settlement is performed by capture.
+        let source = json!({"gateId":"g","version":2,"status":"answered","createdAt":"2026-12-22T15:12:00Z","questions":[{"questionId":"lang","prompt":"先分析哪个主题？","options":[{"id":"cn","label":"磁盘容量"},{"id":"en","label":"构建耗时"}]}],"answers":[{"questionId":"lang","optionId":"cn"}],"ownerReplySummary":"主人在对话中回复：我选磁盘容量"});
+        d.open_gate = None;
+        d.last_answered_gate = crate::rpc::matter::decode_gate(&source, "r28");
+        d.decision_source = source;
+        p.actions.clear();
+        p.items[0].action_ids.clear();
+        bot.preview = "收到，先整理磁盘容量。".into();
+        t.messages=decode_read_conversation(&json!({"messages":[
+            {"id":"ask","kind":"user_input","createdAt":"2026-12-22T15:06:00Z","content":"帮我盘点开发缓存和临时目录，先别删除文件。"},
+            {"id":"update","kind":"agent_reply","createdAt":"2026-12-22T15:11:00Z","content":"已自动跳过系统隐私目录。\n\n先分析哪个主题？"},
+            {"id":"choice","kind":"user_input","createdAt":"2026-12-22T15:13:00Z","content":"我选磁盘容量"},
+            {"id":"follow","kind":"agent_reply","createdAt":"2026-12-22T15:14:00Z","content":"收到，先整理磁盘容量。"}
+        ]})).messages.into();
+        crate::state::decisions::index::accept(s, d);
+        return;
+    }
+    if suite == "r36-decision-settled-by-main-chat" {
+        // Render a projected fixture. No submission or settlement is performed by capture.
+        let source = json!({"gateId":"g","version":2,"status":"answered","createdAt":"2026-12-22T15:12:00Z","questions":[{"questionId":"lang","prompt":"报告使用哪种语言？","options":[{"id":"cn","label":"中文"},{"id":"en","label":"英文"}]}],"answers":[{"questionId":"lang","optionId":"cn"}],"ownerReplySummary":"主人在对话中回复：#1 选中文"});
+        d.open_gate = None;
+        d.last_answered_gate = crate::rpc::matter::decode_gate(&source, "r28");
+        d.decision_source = source;
+        p.actions.clear();
+        p.items[0].action_ids.clear();
+        bot.preview = "收到，报告会用中文整理。".into();
+        t.messages=decode_read_conversation(&json!({"messages":[
+            {"id":"ask","kind":"user_input","createdAt":"2026-12-22T15:06:00Z","content":"帮我盘点开发缓存和临时目录，先别删除文件。"},
+            {"id":"update","kind":"agent_reply","createdAt":"2026-12-22T15:11:00Z","content":"已完成首轮盘点。报告使用哪种语言？"},
+            {"id":"choice","kind":"user_input","createdAt":"2026-12-22T15:13:00Z","content":"#1 选中文"},
+            {"id":"follow","kind":"agent_reply","createdAt":"2026-12-22T15:14:00Z","content":"收到，报告会用中文整理。"}
+        ]})).messages.into();
+        crate::state::decisions::index::accept(s, d);
+        return;
+    }
+    d.open_gate = crate::rpc::matter::decode_gate(&src, "r28");
+    d.decision_source = src;
+    crate::state::decisions::index::accept(s, d);
+    if settled {
+        // Drive the same rendered command and commit reducer with an isolated response.
+        let g = &s.conversations[&ws].decisions[0];
+        let req = AnswerDecisionRequest {
+            workspace_id: ws.clone(),
+            matter_id: g.matter_id.clone(),
+            gate_id: g.gate_id.clone(),
+            question_id: g.question_id.clone(),
+            binding: g.binding.clone(),
+            option_id: Some("yes".into()),
+            text: None,
+        };
+        let (method, params) =
+            crate::state::decisions::request(s, &req).expect("capture decision action");
+        assert_eq!(method, "project.bot.answerDecisionGate");
+        assert_eq!(params["expectedVersion"], 1);
+        crate::state::decisions::committed(s, &req);
+        s.matter_details.get_mut("r28").unwrap().decision_syncing = false;
+        let p = s.projections.get_mut(&ws).unwrap();
+        p.actions.clear();
+        p.items[0].action_ids.clear();
+    }
+}
+
+fn prepare_groups(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
+    use serde_json::json;
+    composer_capture::prepare_actions(s, dir);
+    let names = ["小林", "设计", "客户端"];
+    let mut members = Vec::new();
+    for (b, n) in s.bots.iter_mut().skip(1).zip(names) {
+        b.name = Some(n.into());
+        b.profile.display_name = n.into();
+        b.preview = String::new();
+        members.push(json!({"botId":b.workspace_id,"name":n}));
+    }
+    let a = s.bots[1].workspace_id.clone();
+    let b = s.bots[2].workspace_id.clone();
+    let c = s.conversations.get_mut(&a).unwrap();
+    c.draft_quote = None;
+    c.draft_attachments.clear();
+    c.live_turn = None;
+    let approval = suite == "r40-group-approval-card";
+    let answer = if approval {
+        "我会把设计和客户端拉进同一个群，先请设计说明复现条件。请确认下面的成员和开场白。"
+    } else {
+        "已创建「切换闪屏会诊」，并请设计先说明复现条件。你可以在群里查看讨论，随时补充信息。"
+    };
+    c.messages=crate::rpc::decode_read_conversation(&json!({"messages":[
+        {"id":"ask","kind":"user_input","createdAt":"2026-12-23T01:35:00Z","content":"让设计和客户端一起看看切换闪屏的问题，我想旁听。"},
+        {"id":"reply","kind":"agent_reply","createdAt":"2026-12-23T01:35:12Z","content":answer}
+    ]})).messages.into();
+    let opening = "请设计先说明闪屏的复现条件，再交给客户端定位。";
+    let title = "切换闪屏会诊";
+    s.groups.clear();
+    if approval {
+        c.pending=std::sync::Arc::new(vec![crate::state::approvals::Pending{
+            id:"capture-group".into(),session:String::new(),created_at:String::new(),title:"local.group.create".into(),policy:json!(1),actions:vec!["allow_once".into(),"deny".into()],obligation:false,upload:false,
+            review:json!({"groupReview":{"version":1,"action":"group_create","digest":"capture","actorBotId":a,"members":members,"title":title,"text":opening,"replyToBotId":b}}).to_string()
+        }]);
+        return;
+    }
+    c.pending = Default::default();
+    let id = "grp-v020-train";
+    let meta = json!({"id":id,"memberBotIds":members.iter().map(|m|m["botId"].clone()).collect::<Vec<_>>(),"title":title,"revision":1,"createdByBotId":a,"createdByName":names[0],"coordinatorBotId":a});
+    s.groups.push(serde_json::from_value(json!({"meta":meta,"latestSeq":3,"botReceipt":{"actorBotId":a,"groupChatId":id,"status":"accepted","messageId":"opening","seq":2}})).unwrap());
+    let events=crate::rpc::decode_group_window(&json!({"ok":true,"latestSeq":3,"events":[
+        {"groupId":id,"seq":1,"eventId":"create","authorKind":"system","type":"member_changed","payload":{"meta":meta}},
+        {"groupId":id,"seq":2,"eventId":"opening","messageId":"opening","authorKind":"bot","authorBotId":a,"type":"bot_message","payload":{"authorName":names[0],"text":opening}},
+        {"groupId":id,"seq":3,"eventId":"reply","messageId":"reply","authorKind":"bot","authorBotId":b,"type":"bot_message","payload":{"authorName":names[1],"text":"深色模式下，从项目详情快速切回列表时，第一帧会短暂显示白底。请客户端检查背景色的应用时机。"}}
+    ]})).events;
+    s.group_threads.insert(
+        id.into(),
+        crate::state::GroupThreadState {
+            loaded: true,
+            events: events.into(),
+            latest_seq: 3,
             ..Default::default()
         },
     );

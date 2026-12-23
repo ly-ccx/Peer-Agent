@@ -10,6 +10,7 @@ pub struct WorkspaceHeartbeat {
     identity: SqliteFile,
     version: i64,
     detail_version: i64,
+    pending_only: BTreeSet<(String, String)>,
     idle: BTreeSet<(String, String)>,
     maintenance_detail: BTreeMap<(String, String), MaintenanceNeedDetail>,
     #[cfg(test)]
@@ -48,6 +49,7 @@ impl WorkspaceHeartbeat {
             identity,
             version,
             detail_version: version,
+            pending_only: Default::default(),
             idle: Default::default(),
             maintenance_detail: Default::default(),
             #[cfg(test)]
@@ -124,6 +126,30 @@ impl WorkspaceHeartbeat {
         owner: &str,
         now: i64,
     ) -> Result<BTreeSet<String>> {
+        self.renew_batch(home, candidates, owner, now, false)
+    }
+
+    /// The host also drives due work separately. Unstarted briefs without any
+    /// attempt, wait, mailbox or delivery cannot require a foreground pump.
+    /// Never reuse that weaker proof for the maintenance or idle contracts.
+    pub fn renew_quiet_host_batch(
+        &mut self,
+        home: &Path,
+        candidates: &[(&str, &str)],
+        owner: &str,
+        now: i64,
+    ) -> Result<BTreeSet<String>> {
+        self.renew_batch(home, candidates, owner, now, true)
+    }
+
+    fn renew_batch(
+        &mut self,
+        home: &Path,
+        candidates: &[(&str, &str)],
+        owner: &str,
+        now: i64,
+        allow_pending: bool,
+    ) -> Result<BTreeSet<String>> {
         let path = super::super::MatterStore::new(home)
             .admitted_path()
             .map_err(|_| Error::Invalid)?;
@@ -147,6 +173,16 @@ impl WorkspaceHeartbeat {
         {
             let mut idle = tx.prepare_cached(concat!(
                 "SELECT 1 FROM logical_conversations c WHERE c.workspace_id=?1 AND c.bot_id=?2 AND ",
+                "NOT EXISTS (SELECT 1 FROM matters WHERE scope=?1 AND (status NOT IN ('delivered','cancelled') OR coalesce(cancel_json->>'settling',0)!=0)) ",include_str!("idle.sql")
+            ))?;
+            let mut pending = tx.prepare_cached(concat!(
+                "SELECT 1 FROM logical_conversations c WHERE c.workspace_id=?1 AND c.bot_id=?2
+                 AND NOT EXISTS(SELECT 1 FROM matters WHERE scope=?1 AND
+                   (status!='pending' OR waiting_json IS NOT NULL OR delivery_json IS NOT NULL
+                   OR active_run_id IS NOT NULL OR (cancel_json IS NOT NULL AND
+                     (json_type(cancel_json,'$.reason') IS NOT 'null' OR
+                      json_type(cancel_json,'$.settling') IS NOT 'false'))))
+                 AND NOT EXISTS(SELECT 1 FROM matter_runs WHERE scope=?1) ",
                 include_str!("idle.sql")
             ))?;
             let mut renew = tx.prepare_cached(
@@ -155,11 +191,21 @@ impl WorkspaceHeartbeat {
             )?;
             for &(workspace, bot) in candidates {
                 let key = (workspace.to_owned(), bot.to_owned());
-                if !self.idle.contains(&key) && !idle.exists(params![workspace, bot])? {
+                let only_briefs = allow_pending && self.pending_only.contains(&key);
+                let quiet = self.idle.contains(&key)
+                    || (!only_briefs && idle.exists(params![workspace, bot])?);
+                if !quiet
+                    && !only_briefs
+                    && !(allow_pending && pending.exists(params![workspace, bot])?)
+                {
                     continue;
                 }
                 if renew.execute(params![until, workspace, owner, now])? == 1 {
-                    self.idle.insert(key);
+                    if quiet {
+                        self.idle.insert(key);
+                    } else {
+                        self.pending_only.insert(key);
+                    }
                     renewed.insert(workspace.to_owned());
                 }
             }
@@ -192,7 +238,7 @@ fn maintenance_need_detail_on_conn(
                 EXISTS (
                     SELECT 1 FROM logical_conversations c WHERE c.workspace_id=?1 AND (
                         CASE WHEN c.bot_id=?2 THEN 0 ELSE NOT (",
-            include_str!("idle.sql"),
+            "NOT EXISTS (SELECT 1 FROM matters WHERE scope=?1 AND (status NOT IN ('delivered','cancelled') OR coalesce(cancel_json->>'settling',0)!=0)) ",include_str!("idle.sql"),
             ") END)
                 ),
                 EXISTS (

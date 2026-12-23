@@ -14,7 +14,7 @@
 
 use crate::rpc::{
     DecisionGateCardModel, DecisionGateStatus, FailureCardModel, MatterClosingBlocker,
-    MatterDetailSnapshot, MatterPresentationPhase,
+    MatterDetailSnapshot,
 };
 use crate::ui::i18n::Locale;
 
@@ -157,43 +157,18 @@ pub fn select_matter_focus_slot(detail: &MatterDetailSnapshot, locale: Locale) -
     }
 
     // ── Priority 2: FailureReceiptCard (redacted diagnostics + one-click retry) ──
-    if let Some(failure) = detail.failure_card.as_ref() {
+    if let Some(failure) = detail.failure_card.as_ref()
+        && detail.runs.first().is_some_and(|r| {
+            r.is_failed()
+                || r.state == "unknown"
+                || r.state == "blocked"
+                || r.host_status.as_deref() == Some("awaiting_outcome")
+        })
+    {
         return MatterFocusSlot::FailureReceipt {
             failure: failure.clone(),
         };
     }
-    let has_failed_phase = detail
-        .presentation
-        .as_ref()
-        .is_some_and(|p| p.phase == MatterPresentationPhase::Failed)
-        || detail.runs.iter().any(|r| r.is_failed() && !r.is_active());
-    if has_failed_phase && let Some(failed_run) = detail.runs.iter().find(|r| r.is_failed()) {
-        return MatterFocusSlot::FailureReceipt {
-            failure: FailureCardModel {
-                turn_id: failed_run.run_id.clone(),
-                friendly_message: failed_run.failure_message.clone().unwrap_or_else(|| {
-                    if zh {
-                        "子执行现场未能完成，脱敏诊断已就绪，可一键重试。"
-                    } else {
-                        "Child execution failed. Redacted diagnostics are ready for retry."
-                    }
-                    .to_owned()
-                }),
-                stage_label: failed_run.role_label.clone(),
-                cause_code: failed_run
-                    .failure_code
-                    .clone()
-                    .unwrap_or_else(|| "EXECUTION_FAILED".to_owned()),
-                diagnostic_id: failed_run
-                    .diagnostic_id
-                    .clone()
-                    .unwrap_or_else(|| format!("diag-{}", failed_run.run_id)),
-                duration_label: failed_run.elapsed_label.clone(),
-                retryable: true,
-            },
-        };
-    }
-
     // ── Priority 3: DeliveryReviewCard (conflicts / dirty / merge-ready / acceptance) ──
     let has_diff = detail
         .diff_summary
@@ -403,6 +378,10 @@ mod tests {
             revision: 3,
             brief_revision: 1,
             open_gate: Some(DecisionGateCardModel {
+                binding: String::new(),
+                created_at: String::new(),
+                number: 0,
+                source_turn: None,
                 gate_id: "gate-1".to_owned(),
                 matter_id: "m-1".to_owned(),
                 question_id: "q-1".to_owned(),
@@ -419,7 +398,7 @@ mod tests {
                 answered_time: None,
             }),
             failure_card: Some(FailureCardModel {
-                turn_id: "run-fail".to_owned(),
+                turn_id: String::new(),
                 friendly_message: "上游模型超时".to_owned(),
                 stage_label: "verify".to_owned(),
                 cause_code: "TIMEOUT".to_owned(),
@@ -463,6 +442,11 @@ mod tests {
 
         // 2. Removing open gate -> FailureReceipt wins
         m.open_gate = None;
+        assert!(!matches!(
+            select_matter_focus_slot(&m, Locale::ZhCn),
+            MatterFocusSlot::FailureReceipt { .. }
+        ));
+        m.runs[0].state = "failed".into();
         let s2 = select_matter_focus_slot(&m, Locale::ZhCn);
         assert_eq!(s2.priority_rank(), 2);
         assert_eq!(s2.rendered_hero_card_count(), 1);
@@ -470,6 +454,7 @@ mod tests {
 
         // 3. Removing failure -> DeliveryReview wins
         m.failure_card = None;
+        m.runs[0].state = "running".into();
         let s3 = select_matter_focus_slot(&m, Locale::ZhCn);
         assert_eq!(s3.priority_rank(), 3);
         assert_eq!(s3.rendered_hero_card_count(), 1);

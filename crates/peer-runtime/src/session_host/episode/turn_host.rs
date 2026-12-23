@@ -253,6 +253,7 @@ impl TurnHost for GoalTurnHost<'_, '_> {
             permission: effect.permission(),
             role: HostExecutionRole::Worker,
             shell_risk: effect.risk(),
+            prepared_read: effect.prepared_read(),
         };
         let identity = identity();
         let protected = providers.write_scope().is_some();
@@ -342,7 +343,14 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         {
             hooks.decision = HookDecision::Deny;
         }
-        let mut authorization = if unowned_stop {
+        let mut authorization = if effect
+            .read_only_diagnostic()
+            .is_some_and(|f| f["kind"] == "denied")
+        {
+            crate::session_host::tool_authorization::ToolAuthorization::not_dispatched(HostError(
+                "read_only_shell_denied",
+            ))
+        } else if unowned_stop {
             crate::session_host::tool_authorization::ToolAuthorization::not_dispatched(HostError(
                 "shell_task_not_found",
             ))

@@ -981,20 +981,21 @@ async fn phase1a_daemon_file_directory_and_git_rules() {
             .tool("swapped-read", "read_file", json!({"path":"proof.txt"}))
             .await;
         daemon.submit(&bot, "swapped-read").await;
-        daemon
+        // ADR 169 requires a replaced target to fail closed before prompting.
+        let settled = daemon
             .wait("presence.changed", |params| {
-                params["entityId"] == bot && params["state"] == "needs_you"
+                params["entityId"] == bot
+                    && matches!(params["state"].as_str(), Some("idle" | "needs_you"))
             })
             .await;
-        let card = daemon.approval(&bot).await;
-        assert_eq!(card["allowedDecisions"], json!(["allow_once", "deny"]));
-        let denied = daemon.rpc("project.bot.decideApproval",json!({"workspaceId":bot,"approvalId":card["refs"]["approvalId"],"decision":"deny","expectedPolicyRevision":card["policyRevision"],"operationId":"deny-swapped-read"})).await;
-        assert_eq!(denied["approval"]["state"], "denied");
-        daemon
-            .wait("presence.changed", |params| {
-                params["entityId"] == bot && params["state"] == "idle"
-            })
+        assert_eq!(settled["state"], "idle", "{settled}");
+        let detail = daemon
+            .rpc("project.bot.get", json!({"workspaceId":bot}))
             .await;
+        let cards = daemon.rpc("project.bot.listApprovals", json!({
+            "workspaceId":bot,"conversationId":detail["profile"]["agentConversationId"],"directTurn":true
+        })).await;
+        assert_eq!(cards["directCards"], json!([]), "{cards}");
         assert!(
             model
                 .requests

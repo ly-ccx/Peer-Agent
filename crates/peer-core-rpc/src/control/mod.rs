@@ -18,7 +18,9 @@ pub(crate) fn start_domains(host: &Arc<ProjectHostRuntime>, cancel: &Cancellatio
 pub(crate) fn local_only(method: &str) -> bool {
     matches!(
         method,
-        "bus.list_bots"
+        "project.bot.roster.get"
+            | "project.bot.roster.patch"
+            | "bus.list_bots"
             | "bus.send"
             | "bus.inbox"
             | "bus.reply"

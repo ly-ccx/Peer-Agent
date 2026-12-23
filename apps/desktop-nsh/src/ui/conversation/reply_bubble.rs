@@ -54,12 +54,18 @@ fn preparing_reply(
     let p = theme.get().palette();
     let alpha = signal(1_f32);
     if !nsh_core::element::reduce_motion() && !crate::ui::surface_effects::capture() {
-        let start = std::time::Instant::now();
-        let task = set_interval(std::time::Duration::from_millis(40), move || {
-            let phase = start.elapsed().as_secs_f32() * std::f32::consts::TAU / 2.2;
-            alpha.set(0.7 + 0.25 * phase.cos());
+        effect(move || {
+            if !crate::ui::controls::motion_visible() {
+                alpha.set(1.);
+                return;
+            }
+            let start = std::time::Instant::now();
+            let task = set_interval(std::time::Duration::from_millis(40), move || {
+                let phase = start.elapsed().as_secs_f32() * std::f32::consts::TAU / 2.2;
+                alpha.set(0.7 + 0.25 * phase.cos());
+            });
+            cleanup(move || task.cancel());
         });
-        cleanup(move || task.cancel());
     }
     view()
         .flex_row()
@@ -429,7 +435,7 @@ fn user_footer(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct LiveMarkdown {
+pub(crate) struct LiveMarkdown {
     pub(super) wide: bool,
     pub(super) source: Memo<Option<String>>,
     pub(super) raw: Memo<String>,
@@ -452,6 +458,37 @@ pub(super) fn bot_message_bubble(
     live: Option<LiveMarkdown>,
     airspace: OverlayAirspaceCoordinator,
     callbacks: &MessageRowCallbacks,
+) -> View {
+    reply_content(
+        theme,
+        strings,
+        bot_name,
+        msg,
+        highlighted,
+        live_placeholder_chars,
+        live,
+        airspace,
+        callbacks.on_open_link.clone(),
+        callbacks.on_expand_canvas.clone(),
+        callbacks.on_quote.clone(),
+        Some(&callbacks.cards),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reply_content(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    bot_name: &str,
+    msg: &ConversationMessage,
+    highlighted: bool,
+    live_placeholder_chars: Option<usize>,
+    live: Option<LiveMarkdown>,
+    airspace: OverlayAirspaceCoordinator,
+    on_open_link: Rc<dyn Fn(String)>,
+    on_expand_canvas: crate::ui::canvas::ExpandCanvas,
+    quote_cb: Rc<dyn Fn(QuoteReference)>,
+    cards: Option<&CardCallbacks>,
 ) -> View {
     let p = theme.get().palette();
 
@@ -494,7 +531,7 @@ pub(super) fn bot_message_bubble(
             bubble.child(super::markdown::streaming_view(
                 strings,
                 active.source,
-                callbacks.on_open_link.clone(),
+                on_open_link.clone(),
             ))
         } else {
             bubble.child(rich_markdown_view(
@@ -503,12 +540,15 @@ pub(super) fn bot_message_bubble(
                 &msg.content,
                 msg.streaming,
                 airspace,
-                Rc::clone(&callbacks.on_open_link),
-                callbacks.on_expand_canvas.clone(),
+                on_open_link,
+                on_expand_canvas,
             ))
         };
         outer = outer.child(bubble);
-    } else if msg.streaming && msg.cards.is_empty() {
+    } else if msg.streaming
+        && msg.cards.is_empty()
+        && (cards.is_some() || msg.quiet_steps.is_empty())
+    {
         outer = outer.child(preparing_reply(theme, strings, msg));
     }
 
@@ -528,19 +568,21 @@ pub(super) fn bot_message_bubble(
     }
 
     // Structured cards always take 100% width.
-    if !msg.cards.is_empty() {
+    if !msg.cards.is_empty()
+        && let Some(cards) = cards
+    {
         outer = outer.child(anchored_cards(
             theme,
             strings,
             &msg.cards,
-            &callbacks.cards,
+            cards,
             msg.reply_to.first().cloned(),
         ));
     }
 
     // Borderless MessageActionBar (copy, quote reply, toggle details — zero borders).
     let copy_text = msg.content.clone();
-    let quote_cb = Rc::clone(&callbacks.on_quote);
+
     let quote_ref = QuoteReference {
         message_id: msg.id.clone(),
         sender_name: bot_name.to_owned(),

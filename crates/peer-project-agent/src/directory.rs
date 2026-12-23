@@ -3109,24 +3109,91 @@ impl BotDirectory {
         out
     }
 
+    // Never infer an identity from a directory name. Recheck the source after
+    // joining registration facts so a concurrent profile swap cannot mix eras.
+    fn roster_candidate(
+        &self,
+        id: &str,
+        kernel: &std::cell::OnceCell<Option<peer_store::matter::v10::MatterKernelV10>>,
+    ) -> Result<Option<BotProfile>, ProjectError> {
+        retry_version_changed(|| {
+            if crate::global_bot::bootstrap_incomplete(&self.data_home, id) {
+                return Ok(None);
+            }
+            let path = self.profiles.profile_file(id);
+            let revision = SourceRevision::read(&path)?;
+            let profile = self.profiles.read_strict(id);
+            if SourceRevision::read(&path)? != revision {
+                return Err(StoreError::VersionChanged.into());
+            }
+            let Some(profile) = profile? else {
+                if self.registry.get(id)?.is_some() {
+                    return Err(ProjectError::code("PROFILE_MISSING"));
+                }
+                return Ok(None);
+            };
+            if !profile.is_active() {
+                return Ok(None);
+            }
+            if let Some(bot) = &profile.registration_id {
+                kernel
+                    .get_or_init(|| {
+                        peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home).ok()
+                    })
+                    .as_ref()
+                    .ok_or_else(|| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
+                    .logical_for_bot(id, bot)
+                    .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
+                    .ok_or_else(|| ProjectError::code("REGISTRATION_CONFLICT"))?;
+            }
+            let snapshot = ProfileSnapshot {
+                profile,
+                path,
+                revision,
+            };
+            snapshot.check()?;
+            Ok(Some(snapshot.profile))
+        })
+    }
+
+    pub fn initial_roster(&self) -> Result<(Vec<BotListItem>, usize), ProjectError> {
+        let mut items = Vec::new();
+        let mut isolated = 0;
+        let kernel = std::cell::OnceCell::new();
+        for id in self.profiles.list_workspace_ids() {
+            match self.roster_candidate(&id, &kernel) {
+                Ok(Some(profile)) => items.push(project_bot_list_item(
+                    self.presented_profile(profile),
+                    None,
+                    &[],
+                    &[],
+                    None,
+                )),
+                Ok(None) => (),
+                Err(error) => {
+                    isolated += 1;
+                    eprintln!("initial_roster isolated project code={}", error.code);
+                }
+            }
+        }
+        if items.is_empty() {
+            return Err(ProjectError::code("ROSTER_UNAVAILABLE"));
+        }
+        Ok((sort_bot_list(items), isolated))
+    }
     pub fn project_rows(
         &self,
         sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
     ) -> Vec<BotRowProjection> {
-        // Cache aging describes one complete catalog pass. Concurrent reads of
-        // this directory share the pass lock, and other directories own their caches.
-        let mut cache = self.histories.lock().unwrap_or_else(|e| e.into_inner());
-        let index = self.conversations.full_history_index().ok();
+        let cache = || self.histories.lock().unwrap_or_else(|e| e.into_inner());
+        let history_index = std::cell::OnceCell::new();
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         let kernel = std::cell::OnceCell::new();
         let mut rows = Vec::new();
         for workspace in self.profiles.list_workspace_ids() {
-            let Some(profile) = self.profiles.read(&workspace).filter(BotProfile::is_active) else {
+            let Ok(Some(profile)) = self.roster_candidate(&workspace, &kernel) else {
                 continue;
             };
-            if crate::global_bot::bootstrap_incomplete(&self.data_home, &workspace) {
-                continue;
-            }
             if profile.registration_id.is_some() {
                 rows.push(
                     self.catalog_row(&kernel, profile, sessions_by_workspace, now_ms)
@@ -3137,11 +3204,12 @@ impl BotDirectory {
             let profile = self.presented_profile(profile);
             let id = Self::summary_conversation_id(&profile).unwrap_or("");
             let key = (workspace.clone(), id.to_owned());
+            let index = history_index.get_or_init(|| self.conversations.full_history_index().ok());
             let stamp = index
                 .as_ref()
                 .filter(|i| i.contains(id))
                 .and_then(|_| self.conversations.history_body_revision(id).ok());
-            let cached = stamp.as_ref().and_then(|s| cache.get(&key, s, |_| true));
+            let cached = stamp.as_ref().and_then(|s| cache().get(&key, s, |_| true));
             let facts = cached.unwrap_or_else(|| {
                 let indexed = index
                     .as_ref()
@@ -3168,7 +3236,7 @@ impl BotDirectory {
                             .sum::<usize>()
                             .saturating_mul(16)
                     };
-                    cache.insert(
+                    cache().insert(
                         key,
                         stamp,
                         Arc::clone(&facts),
@@ -3186,7 +3254,7 @@ impl BotDirectory {
                 Some(&facts.row),
             ));
         }
-        cache.finish_pass();
+        cache().finish_pass();
         rows
     }
 

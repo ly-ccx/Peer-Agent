@@ -201,7 +201,12 @@ pub(super) fn settings_specs(usage: bool) -> Vec<ShotSpec> {
                 Paper,
                 Some(Appearance),
             ),
-            ("routingPaper", "routing-paper-2x.png", Paper, Some(Routing)),
+            (
+                "defaultsPaper",
+                "defaults-paper-2x.png",
+                Paper,
+                Some(Runtimes),
+            ),
             (
                 "providersObsidian",
                 "providers-obsidian-2x.png",
@@ -227,10 +232,10 @@ pub(super) fn settings_specs(usage: bool) -> Vec<ShotSpec> {
                 Some(Appearance),
             ),
             (
-                "routingObsidian",
-                "routing-obsidian-2x.png",
+                "defaultsObsidian",
+                "defaults-obsidian-2x.png",
                 Obsidian,
-                Some(Routing),
+                Some(Runtimes),
             ),
         ]
     };

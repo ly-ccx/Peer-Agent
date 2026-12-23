@@ -248,9 +248,8 @@ fn link_workspace<'a>(
     snap: &'a RuntimeSnapshot,
     sel: &Option<RosterSelection>,
 ) -> Option<&'a BotListItem> {
-    match sel.as_ref()? {
-        RosterSelection::Bot(ws) => snap.bots.iter().find(|b| &b.workspace_id == ws),
-        RosterSelection::Group(_) => {
+    match sel {
+        Some(RosterSelection::Group(_)) => {
             let id = active_group(snap, sel)?
                 .meta
                 .coordinator_bot_id
@@ -259,24 +258,26 @@ fn link_workspace<'a>(
                 .iter()
                 .find(|b| b.effective_bot_id() == id || b.workspace_id == id)
         }
+        Some(RosterSelection::Bot(ws)) => snap
+            .bots
+            .iter()
+            .find(|b| b.workspace_id == *ws)
+            .or_else(|| snap.bots.iter().find(|b| b.effective_bot_id() == ws)),
+        None => snap
+            .bots
+            .iter()
+            .find(|b| b.is_global())
+            .or_else(|| snap.bots.first()),
     }
 }
 fn active_bot<'a>(
     snap: &'a RuntimeSnapshot,
     sel: &Option<RosterSelection>,
 ) -> Option<&'a BotListItem> {
-    match sel {
-        Some(RosterSelection::Bot(ws_id)) => snap
-            .bots
-            .iter()
-            .find(|b| b.workspace_id == *ws_id)
-            .or_else(|| snap.bots.first()),
-        Some(RosterSelection::Group(_)) => None,
-        None => snap
-            .bots
-            .iter()
-            .find(|b| b.is_global())
-            .or_else(|| snap.bots.first()),
+    if matches!(sel, Some(RosterSelection::Group(_))) {
+        None
+    } else {
+        link_workspace(snap, sel)
     }
 }
 
@@ -310,6 +311,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         .unwrap_or_else(|| signal(props.initial_theme));
     let fields = super::runtime_fields::RuntimeFields::new(&initial);
     provide_context(fields);
+    super::conversation::cards::provide_drafts();
     let sizes = super::conversation::markdown::ChatSizes(signal((
         initial.settings_state.body_font_size,
         initial.settings_state.code_font_size,
@@ -372,13 +374,13 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let workbench_doc_mode = signal(DocumentViewMode::Diff);
     let links_bridge = bridge.clone();
     let link_generation = signal(0u64);
-    provide_context(super::action_feedback::LocalLink(Rc::new(move |raw| {
+    let local_link = super::action_feedback::LocalLink(Rc::new(move |raw| {
         let sel = selection.get_untracked();
         let snap = links_bridge.snapshot();
         let Some(bot) = link_workspace(&snap, &sel) else {
             return super::action_feedback::notice(
                 &links_bridge,
-                "当前对话未绑定工作区。",
+                "当前助手尚未绑定项目工作区，无法解析相对路径。",
                 "No workspace is bound to this conversation.",
             );
         };
@@ -430,7 +432,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
             work_panel_open.set(true);
             wide.set(true);
         });
-    })));
+    }));
+    provide_context(local_link.clone());
 
     let default_diff =
         computed(move || snapshot.with(|s| DiffDisplayMode::from(s.settings_state.diff_style)));
@@ -731,7 +734,15 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                         }
                         AppCommand::SetBotDrawerOpen(open) => {
                             if open {
-                                let _ = bot_drawer_tab.try_set(BotDrawerTab::Overview);
+                                let brain = super::surface_effects::capture()
+                                    && std::env::var("PEER_NSH_CAPTURE_SUITE").is_ok_and(|v| {
+                                        v.starts_with("r32-bot") || v == "r37-drawer-brain"
+                                    });
+                                let _ = bot_drawer_tab.try_set(if brain {
+                                    BotDrawerTab::Brain
+                                } else {
+                                    BotDrawerTab::Overview
+                                });
                             }
                             let _ = bot_drawer_open.try_set(open);
                         }
@@ -1060,7 +1071,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                         if let Some(g) = snapshot.with_untracked(|s| {
                             s.groups.iter().find(|g| g.meta.id == *req_id).cloned()
                         }) {
-                            group_editor_mode.set(Some(GroupEditorMode::Edit(g)));
+                            group_editor_mode.set(Some(GroupEditorMode::Edit(Box::new(g))));
                         }
                     }
                     RosterMenuActionId::Archive => {
@@ -1232,6 +1243,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let settings_bridge = bridge.clone();
     let overlays_bridge = bridge.clone();
     let quota_bridge = bridge.clone();
+    #[cfg(target_os = "macos")]
+    let configure_main = std::cell::Cell::new(props.subscribe_bridge && !embedded);
     let wave4_signals = Wave4OverlaySignals {
         drawer_motion,
         search_motion,
@@ -1304,7 +1317,15 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         .label("Peer Agent")
         .on_mouse_move(move |_: &MouseEvent| ambient.wake())
         .on_mouse_up(move |_: &MouseEvent| ambient.wake())
-        .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| columns.window.set(b.size.width.0))
+        .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
+            #[cfg(target_os = "macos")]
+            if configure_main.replace(false) {
+                drop(nsh_core::element::run_on_main_thread(
+                    crate::platform::configure_main_color_space,
+                ));
+            }
+            columns.window.set(b.size.width.0);
+        })
         .on_key_down(move |ev: &KeyEvent| {
             ambient.wake();
             boot.skip();
@@ -1512,10 +1533,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
             let left_open = sidebar_motion.mounted.get();
             let panel_bridge = right_bridge.clone();
             let sel = selection.get();
-            let active_ws_id = active_bot(&snap, &sel)
+            let active_ws_id = link_workspace(&snap, &sel)
                 .map(|b| b.workspace_id.clone())
-                .or_else(|| link_workspace(&snap, &sel).map(|b| b.workspace_id.clone()))
-                .or_else(|| snap.bots.first().map(|b| b.workspace_id.clone()))
                 .unwrap_or_else(|| "ws-global".to_owned());
             let active_ws_path = snap
                 .bots
@@ -1548,6 +1567,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                 .flex_row()
                 .child(
                     center_paper_card(
+                        local_link.clone(),
                         theme,
                         snapshot,
                         selection,
@@ -1705,7 +1725,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                         strings,
                         mode,
                         snap_cur.bots.clone(),
-                        snap_cur.custom_avatars.clone(),
+                        (*snap_cur.custom_avatars).clone(),
                         GroupEditorCallbacks {
                             on_create: Rc::new(move |sub: GroupEditorSubmit| {
                                 b_create.send_worker_command(AppCommand::CreateGroupChat {
@@ -1760,61 +1780,72 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                     overlay()
                         .w_full()
                         .h_full()
-                        .child(view().absolute().top(px(54.0)).right(px(16.0)).child(
-                            tray_popover_card(
-                                theme,
-                                &tray_snap,
-                                tray_mode,
-                                Rc::new(move |act: TrayAction| match act {
-                                    TrayAction::OpenBot {
-                                        workspace_id,
-                                        matter_id,
-                                    } => {
-                                        capture_popover_mode.set(CapturePopoverMode::None);
-                                        selection.set(Some(RosterSelection::Bot(workspace_id)));
-                                        if let Some(mid) = matter_id {
-                                            right_route.set(RightPanelRoute::MatterDetail(mid));
-                                            work_panel_open.set(true);
+                        .child(
+                            view()
+                                .absolute()
+                                .top(px(54.0))
+                                .right(px(16.0))
+                                .when(
+                                    std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref()
+                                        == Ok("r32-tray"),
+                                    |v| v.p(px(14.)).bg(theme.get().palette().state_warn),
+                                )
+                                .child(tray_popover_card(
+                                    theme,
+                                    &tray_snap,
+                                    tray_mode,
+                                    Rc::new(move |act: TrayAction| match act {
+                                        TrayAction::OpenBot {
+                                            workspace_id,
+                                            matter_id,
+                                        } => {
+                                            capture_popover_mode.set(CapturePopoverMode::None);
+                                            selection.set(Some(RosterSelection::Bot(workspace_id)));
+                                            if let Some(mid) = matter_id {
+                                                right_route.set(RightPanelRoute::MatterDetail(mid));
+                                                work_panel_open.set(true);
+                                            }
                                         }
-                                    }
-                                    TrayAction::OpenSettings => {
-                                        capture_popover_mode.set(CapturePopoverMode::None);
-                                        view_mode.set(ShellViewMode::SettingsCenter);
-                                    }
-                                    TrayAction::OpenUpdates => {
-                                        capture_popover_mode.set(CapturePopoverMode::None);
-                                        settings_section.set(SettingsSection::Updates);
-                                        view_mode.set(ShellViewMode::SettingsCenter);
-                                    }
-                                    TrayAction::CheckUpdates => {
-                                        b_act.send_worker_command(AppCommand::CheckForUpdates);
-                                    }
-                                    TrayAction::OpenUsage => {
-                                        capture_popover_mode.set(CapturePopoverMode::None);
-                                        usage_modal_open.set(true);
-                                    }
-                                    TrayAction::OpenAutomations => {
-                                        capture_popover_mode.set(CapturePopoverMode::None);
-                                        automations_open.set(true);
-                                    }
-                                    TrayAction::ToggleAutomations(paused) => {
-                                        b_act.send_worker_command(
-                                            AppCommand::ToggleAllAutomations(paused),
-                                        );
-                                    }
-                                    TrayAction::NewConversation => {
-                                        capture_popover_mode.set(CapturePopoverMode::None);
-                                        b_act.send_ui_command(AppCommand::StartCurrentConversation);
-                                    }
-                                    TrayAction::OpenMain | TrayAction::Dismiss => {
-                                        capture_popover_mode.set(CapturePopoverMode::None);
-                                    }
-                                    TrayAction::Quit => {
-                                        capture_popover_mode.set(CapturePopoverMode::None);
-                                    }
-                                }),
-                            ),
-                        ))
+                                        TrayAction::OpenSettings => {
+                                            capture_popover_mode.set(CapturePopoverMode::None);
+                                            view_mode.set(ShellViewMode::SettingsCenter);
+                                        }
+                                        TrayAction::OpenUpdates => {
+                                            capture_popover_mode.set(CapturePopoverMode::None);
+                                            settings_section.set(SettingsSection::Updates);
+                                            view_mode.set(ShellViewMode::SettingsCenter);
+                                        }
+                                        TrayAction::CheckUpdates => {
+                                            b_act.send_worker_command(AppCommand::CheckForUpdates);
+                                        }
+                                        TrayAction::OpenUsage => {
+                                            capture_popover_mode.set(CapturePopoverMode::None);
+                                            usage_modal_open.set(true);
+                                        }
+                                        TrayAction::OpenAutomations => {
+                                            capture_popover_mode.set(CapturePopoverMode::None);
+                                            automations_open.set(true);
+                                        }
+                                        TrayAction::ToggleAutomations(paused) => {
+                                            b_act.send_worker_command(
+                                                AppCommand::ToggleAllAutomations(paused),
+                                            );
+                                        }
+                                        TrayAction::NewConversation => {
+                                            capture_popover_mode.set(CapturePopoverMode::None);
+                                            b_act.send_ui_command(
+                                                AppCommand::StartCurrentConversation,
+                                            );
+                                        }
+                                        TrayAction::OpenMain | TrayAction::Dismiss => {
+                                            capture_popover_mode.set(CapturePopoverMode::None);
+                                        }
+                                        TrayAction::Quit => {
+                                            capture_popover_mode.set(CapturePopoverMode::None);
+                                        }
+                                    }),
+                                )),
+                        )
                         .into_element()
                 },
             );
@@ -1863,6 +1894,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
 
 #[allow(clippy::too_many_arguments)]
 fn center_paper_card(
+    local_link: super::action_feedback::LocalLink,
     theme: Signal<FrostTheme>,
     snapshot: Signal<RuntimeSnapshot>,
     selection: Signal<Option<RosterSelection>>,
@@ -2027,13 +2059,7 @@ fn center_paper_card(
         .flex_shrink_0()
         .window_drag(true)
         .child(
-            super::surface_effects::island(theme.get(), 18.)
-                .h(px(36.))
-                .px(px(8.))
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .min_w_0()
+            super::surface_effects::header_island(theme.get(), false)
                 .when(!sidebar_open.get(), |v| {
                     v.child(icon_button(
                         theme,
@@ -2054,13 +2080,7 @@ fn center_paper_card(
                 }),
         )
         .child(
-            super::surface_effects::island(theme.get(), 18.)
-                .h(px(36.))
-                .px(px(4.))
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .flex_shrink_0()
+            super::surface_effects::header_island(theme.get(), true)
                 .when_some(group_edit_target, |row, g| {
                     row.child(icon_button(
                         theme,
@@ -2069,7 +2089,9 @@ fn center_paper_card(
                         28.0,
                         strings.group_editor_edit_title,
                         || false,
-                        move || group_editor_mode.set(Some(GroupEditorMode::Edit(g.clone()))),
+                        move || {
+                            group_editor_mode.set(Some(GroupEditorMode::Edit(Box::new(g.clone()))))
+                        },
                     ))
                 })
                 .child(icon_button(
@@ -2174,7 +2196,6 @@ fn center_paper_card(
         )
     } else if let Some(bot) = bot_opt {
         let ws_id = bot.workspace_id.clone();
-        let conv_id = bot.logical_conversation_id.clone();
         let current = fields
             .live
             .with_untracked(|s| s.conversations.get(&ws_id).cloned())
@@ -2210,9 +2231,9 @@ fn center_paper_card(
         let ws_retry = ws_id.clone();
         let b_rt = bridge.clone();
         let ws_rt = ws_id.clone();
-        let conv_rt = [conv_id, thread.logical_conversation_id.clone()]
-            .into_iter()
-            .find(|id| !id.trim().is_empty() && !id.starts_with("bot:"));
+        let conv_rt = fields
+            .live
+            .with_untracked(|s| s.main_runtime_conversation_id(&ws_rt));
         let b_acc = bridge.clone();
         let ws_acc = ws_id.clone();
         let revision = snap.access_revisions.get(&ws_acc).copied();
@@ -2299,7 +2320,7 @@ fn center_paper_card(
                           question_id: String,
                           option_id: Option<String>,
                           free_text: Option<String>,
-                          summary: String| {
+                          binding: String| {
                         b_dec.send_worker_command(AppCommand::AnswerDecisionGate {
                             workspace_id: ws_dec.clone(),
                             matter_id,
@@ -2307,7 +2328,7 @@ fn center_paper_card(
                             question_id,
                             option_id,
                             text: free_text,
-                            summary,
+                            binding,
                         });
                     },
                 ),
@@ -2373,7 +2394,10 @@ fn center_paper_card(
                 on_cancel_prediction: Rc::new(move |cid: String| {
                     b_cpred.send_worker_command(AppCommand::CancelInputPrediction(cid));
                 }),
-                on_open_link: super::action_feedback::link(bridge.clone()),
+                on_open_link: super::action_feedback::routed_link(
+                    bridge.clone(),
+                    Some(local_link.clone()),
+                ),
                 on_expand_canvas: Some(Rc::new(move |artifact| {
                     b_canvas.send_worker_command(AppCommand::ExpandCanvasInWorkbench {
                         workspace_id: ws_canvas.clone(),
@@ -2455,7 +2479,10 @@ fn center_paper_card(
                         before_cursor,
                     });
                 }),
-                on_open_link: super::action_feedback::link(bridge.clone()),
+                on_open_link: super::action_feedback::routed_link(
+                    bridge.clone(),
+                    Some(local_link.clone()),
+                ),
                 on_expand_canvas: None,
             },
         )
@@ -2759,6 +2786,215 @@ pub(super) fn right_panel_host(
     let p = theme.get().palette();
     let route = right_route.get();
 
+    let detail_callbacks = |detail: &crate::rpc::MatterDetailSnapshot| {
+        let mid = detail.matter_id.clone();
+        let ws_id = detail.workspace_id.clone();
+        let b_dec = bridge.clone();
+        let expected_revision = detail.revision;
+        let b_close = bridge.clone();
+        let b_merge = bridge.clone();
+        let b_res = bridge.clone();
+        let b_retry = bridge.clone();
+        let b_force = bridge.clone();
+        let b_reopen = bridge.clone();
+        let title = format!("#{} {}", detail.number, detail.title);
+        let b_win = bridge.clone();
+        let b_file = bridge.clone();
+
+        let ws_dec = ws_id.clone();
+        let mid_dec = mid.clone();
+        let ws_close = ws_id.clone();
+        let mid_close = mid.clone();
+        let ws_merge = ws_id.clone();
+        let mid_merge = mid.clone();
+        let ws_res = ws_id.clone();
+        let mid_res = mid.clone();
+        let ws_retry = ws_id.clone();
+        let mid_retry = mid.clone();
+        let ws_force = ws_id.clone();
+        let mid_force = mid.clone();
+        let ws_reopen = ws_id.clone();
+        let mid_reopen = mid.clone();
+        let ws_win = ws_id.clone();
+        let ws_file = ws_id.clone();
+        let mid_run = mid.clone();
+        MatterDetailCallbacks {
+            selected_run: None,
+            on_selected_trace: None,
+            on_back_to_overview: Rc::new(move || {
+                right_route.set(RightPanelRoute::Overview);
+            }),
+            on_close_panel: Rc::new(move || work_panel_open.set(false)),
+            on_open_in_window: Rc::new(move |m_id: String| {
+                b_win.send_worker_command(AppCommand::OpenResourceWindow {
+                    workspace_id: ws_win.clone(),
+                    title: title.clone(),
+                    tab: ResourceWindowTab {
+                        id: next_op_id("rw-matter"),
+                        title: title.clone(),
+                        kind: WorkbenchTabId::Documents,
+                        file_path: None,
+                        matter_id: Some(m_id),
+                    },
+                });
+            }),
+            on_export_markdown: {
+                let b = bridge.clone();
+                let ws = ws_id.clone();
+                Rc::new(move |id| {
+                    let b = b.clone();
+                    let ws = ws.clone();
+                    let _job = spawn(async move {
+                        if let Some(markdown) = b.export_matter(ws, id).await {
+                            super::action_feedback::copy(b, markdown);
+                        } else {
+                            super::action_feedback::notice(
+                                &b,
+                                "任务书导出失败",
+                                "Could not export the task",
+                            );
+                        }
+                    });
+                })
+            },
+            on_select_run: Rc::new(move |run_id: String| {
+                right_route.set(RightPanelRoute::TaskWorkspace {
+                    matter_id: mid_run.clone(),
+                    run_id,
+                });
+            }),
+            on_open_evidence_file: Rc::new(move |path: String| {
+                b_file.send_worker_command(AppCommand::OpenWorkspaceFile {
+                    workspace_id: ws_file.clone(),
+                    path,
+                });
+                workbench_tab.set(WorkbenchTabId::Documents);
+                workbench_doc_mode.set(DocumentViewMode::Preview);
+                right_route.set(RightPanelRoute::Workbench(WorkbenchTabId::Documents));
+            }),
+            on_load_more_events: {
+                let b = bridge.clone();
+                let ws = ws_id.clone();
+                let m = mid.clone();
+                Rc::new(move || {
+                    b.send_worker_command(AppCommand::MoreMatterEvents(ws.clone(), m.clone()))
+                })
+            },
+            on_open_external_url: super::action_feedback::link(bridge.clone()),
+            on_expand_canvas: {
+                let b = bridge.clone();
+                let ws = ws_id.clone();
+                Some(Rc::new(move |artifact| {
+                    b.send_worker_command(AppCommand::ExpandCanvasInWorkbench {
+                        workspace_id: ws.clone(),
+                        artifact,
+                    });
+                    workbench_tab.set(WorkbenchTabId::Pages);
+                    right_route.set(RightPanelRoute::Workbench(WorkbenchTabId::Pages));
+                }))
+            },
+            focus: FocusCardCallbacks {
+                on_answer_decision: Rc::new(
+                    move |gate_id, question_id, option_id, free_text, binding| {
+                        b_dec.send_worker_command(AppCommand::AnswerDecisionGate {
+                            workspace_id: ws_dec.clone(),
+                            matter_id: mid_dec.clone(),
+                            gate_id,
+                            question_id,
+                            option_id,
+                            text: free_text,
+                            binding,
+                        });
+                    },
+                ),
+                on_draft_rerun: Rc::new(crate::ui::matter::matter_composer::draft_rerun(
+                    detail, None, strings,
+                )),
+                on_accept_delivery: Rc::new(move || {
+                    b_close.send_worker_command(AppCommand::CloseMatter {
+                        expected_revision,
+                        workspace_id: ws_close.clone(),
+                        matter_id: mid_close.clone(),
+                        operation_id: next_op_id("close"),
+                    });
+                }),
+                on_merge_worktree: Rc::new(move || {
+                    b_merge.send_worker_command(AppCommand::ResolveWorktreeHandoff {
+                        workspace_id: ws_merge.clone(),
+                        matter_id: mid_merge.clone(),
+                        operation_id: next_op_id("merge"),
+                        action: "merge".to_owned(),
+                    });
+                }),
+                on_resolve_conflicts: Rc::new(move || {
+                    b_res.send_worker_command(AppCommand::ResolveWorktreeHandoff {
+                        workspace_id: ws_res.clone(),
+                        matter_id: mid_res.clone(),
+                        operation_id: next_op_id("conflict"),
+                        action: "resolve_conflicts".to_owned(),
+                    });
+                }),
+                on_open_diff: {
+                    let matter_id = mid.clone();
+                    Rc::new(move |file| {
+                        right_route.set(RightPanelRoute::MatterChanges {
+                            matter_id: matter_id.clone(),
+                            run_id: None,
+                            file,
+                        })
+                    })
+                },
+                on_stop_run: {
+                    let b = bridge.clone();
+                    let ws = ws_id.clone();
+                    let m = mid.clone();
+                    Rc::new(move |sid| {
+                        b.send_worker_command(AppCommand::StopMatterSession(
+                            ws.clone(),
+                            m.clone(),
+                            sid,
+                        ))
+                    })
+                },
+                on_retry_finalization: Rc::new(move || {
+                    b_retry.send_worker_command(AppCommand::RetryMatterFinalization {
+                        workspace_id: ws_retry.clone(),
+                        matter_id: mid_retry.clone(),
+                        operation_id: next_op_id("retry-fin"),
+                    });
+                }),
+                on_review_exit: {
+                    let b = bridge.clone();
+                    let ws = ws_id.clone();
+                    let id = mid.clone();
+                    Rc::new(move |sessions| {
+                        b.send_worker_command(AppCommand::ReviewWorkerExit(
+                            ws.clone(),
+                            id.clone(),
+                            sessions,
+                        ))
+                    })
+                },
+                on_request_force_close: Rc::new(move |reason: String| {
+                    b_force.send_worker_command(AppCommand::ForceCloseMatter {
+                        expected_revision,
+                        workspace_id: ws_force.clone(),
+                        matter_id: mid_force.clone(),
+                        operation_id: next_op_id("force-close"),
+                        force_reason: reason,
+                    });
+                }),
+                on_reopen: Rc::new(move || {
+                    b_reopen.send_worker_command(AppCommand::ReopenMatter {
+                        workspace_id: ws_reopen.clone(),
+                        matter_id: mid_reopen.clone(),
+                        operation_id: next_op_id("reopen"),
+                        reason: "用户手动重新打开任务书".to_owned(),
+                    });
+                }),
+            },
+        }
+    };
     match route {
         RightPanelRoute::MatterDetail(ref matter_id) => {
             if let Some(detail) = snap
@@ -2766,226 +3002,12 @@ pub(super) fn right_panel_host(
                 .get(matter_id)
                 .filter(|d| d.workspace_id == active_ws_id)
             {
-                let mid = detail.matter_id.clone();
-                let ws_id = detail.workspace_id.clone();
-                let b_dec = bridge.clone();
-                let expected_revision = detail.revision;
-                let b_close = bridge.clone();
-                let b_merge = bridge.clone();
-                let b_res = bridge.clone();
-                let b_retry = bridge.clone();
-                let b_force = bridge.clone();
-                let b_reopen = bridge.clone();
-                let title = format!("#{} {}", detail.number, detail.title);
-                let b_win = bridge.clone();
-                let b_file = bridge.clone();
-
-                let ws_dec = ws_id.clone();
-                let mid_dec = mid.clone();
-                let ws_close = ws_id.clone();
-                let mid_close = mid.clone();
-                let ws_merge = ws_id.clone();
-                let mid_merge = mid.clone();
-                let ws_res = ws_id.clone();
-                let mid_res = mid.clone();
-                let ws_retry = ws_id.clone();
-                let mid_retry = mid.clone();
-                let ws_force = ws_id.clone();
-                let mid_force = mid.clone();
-                let ws_reopen = ws_id.clone();
-                let mid_reopen = mid.clone();
-                let ws_win = ws_id.clone();
-                let ws_file = ws_id.clone();
-                let mid_run = mid.clone();
                 return matter_detail_card(
                     theme,
                     locale,
                     detail,
                     airspace,
-                    MatterDetailCallbacks {
-                        on_back_to_overview: Rc::new(move || {
-                            right_route.set(RightPanelRoute::Overview);
-                        }),
-                        on_close_panel: Rc::new(move || work_panel_open.set(false)),
-                        on_open_in_window: Rc::new(move |m_id: String| {
-                            b_win.send_worker_command(AppCommand::OpenResourceWindow {
-                                workspace_id: ws_win.clone(),
-                                title: title.clone(),
-                                tab: ResourceWindowTab {
-                                    id: next_op_id("rw-matter"),
-                                    title: title.clone(),
-                                    kind: WorkbenchTabId::Documents,
-                                    file_path: None,
-                                    matter_id: Some(m_id),
-                                },
-                            });
-                        }),
-                        on_export_markdown: {
-                            let b = bridge.clone();
-                            let ws = ws_id.clone();
-                            Rc::new(move |id| {
-                                let b = b.clone();
-                                let ws = ws.clone();
-                                let _job = spawn(async move {
-                                    if let Some(markdown) = b.export_matter(ws, id).await {
-                                        super::action_feedback::copy(b, markdown);
-                                    } else {
-                                        super::action_feedback::notice(
-                                            &b,
-                                            "任务书导出失败",
-                                            "Could not export the task",
-                                        );
-                                    }
-                                });
-                            })
-                        },
-                        on_select_run: Rc::new(move |run_id: String| {
-                            right_route.set(RightPanelRoute::TaskWorkspace {
-                                matter_id: mid_run.clone(),
-                                run_id,
-                            });
-                        }),
-                        on_open_evidence_file: Rc::new(move |path: String| {
-                            b_file.send_worker_command(AppCommand::OpenWorkspaceFile {
-                                workspace_id: ws_file.clone(),
-                                path,
-                            });
-                            workbench_tab.set(WorkbenchTabId::Documents);
-                            workbench_doc_mode.set(DocumentViewMode::Preview);
-                            right_route.set(RightPanelRoute::Workbench(WorkbenchTabId::Documents));
-                        }),
-                        on_load_more_events: {
-                            let b = bridge.clone();
-                            let ws = ws_id.clone();
-                            let m = mid.clone();
-                            Rc::new(move || {
-                                b.send_worker_command(AppCommand::MoreMatterEvents(
-                                    ws.clone(),
-                                    m.clone(),
-                                ))
-                            })
-                        },
-                        on_open_external_url: super::action_feedback::link(bridge.clone()),
-                        on_expand_canvas: {
-                            let b = bridge.clone();
-                            let ws = ws_id.clone();
-                            Some(Rc::new(move |artifact| {
-                                b.send_worker_command(AppCommand::ExpandCanvasInWorkbench {
-                                    workspace_id: ws.clone(),
-                                    artifact,
-                                });
-                                workbench_tab.set(WorkbenchTabId::Pages);
-                                right_route.set(RightPanelRoute::Workbench(WorkbenchTabId::Pages));
-                            }))
-                        },
-                        focus: FocusCardCallbacks {
-                            on_answer_decision: Rc::new(
-                                move |gate_id, question_id, option_id, free_text, summary| {
-                                    b_dec.send_worker_command(AppCommand::AnswerDecisionGate {
-                                        workspace_id: ws_dec.clone(),
-                                        matter_id: mid_dec.clone(),
-                                        gate_id,
-                                        question_id,
-                                        option_id,
-                                        text: free_text,
-                                        summary,
-                                    });
-                                },
-                            ),
-                            on_retry_run: {
-                                let b = bridge.clone();
-                                let ws = ws_id.clone();
-                                Rc::new(move |turn_id| {
-                                    b.send_worker_command(AppCommand::RetryBotTurn {
-                                        workspace_id: ws.clone(),
-                                        turn_id,
-                                    })
-                                })
-                            },
-                            on_accept_delivery: Rc::new(move || {
-                                b_close.send_worker_command(AppCommand::CloseMatter {
-                                    expected_revision,
-                                    workspace_id: ws_close.clone(),
-                                    matter_id: mid_close.clone(),
-                                    operation_id: next_op_id("close"),
-                                });
-                            }),
-                            on_merge_worktree: Rc::new(move || {
-                                b_merge.send_worker_command(AppCommand::ResolveWorktreeHandoff {
-                                    workspace_id: ws_merge.clone(),
-                                    matter_id: mid_merge.clone(),
-                                    operation_id: next_op_id("merge"),
-                                    action: "merge".to_owned(),
-                                });
-                            }),
-                            on_resolve_conflicts: Rc::new(move || {
-                                b_res.send_worker_command(AppCommand::ResolveWorktreeHandoff {
-                                    workspace_id: ws_res.clone(),
-                                    matter_id: mid_res.clone(),
-                                    operation_id: next_op_id("conflict"),
-                                    action: "resolve_conflicts".to_owned(),
-                                });
-                            }),
-                            on_open_diff: {
-                                let matter_id = mid.clone();
-                                Rc::new(move |file| {
-                                    right_route.set(RightPanelRoute::MatterChanges {
-                                        matter_id: matter_id.clone(),
-                                        run_id: None,
-                                        file,
-                                    })
-                                })
-                            },
-                            on_stop_run: {
-                                let b = bridge.clone();
-                                let ws = ws_id.clone();
-                                let m = mid.clone();
-                                Rc::new(move |sid| {
-                                    b.send_worker_command(AppCommand::StopMatterSession(
-                                        ws.clone(),
-                                        m.clone(),
-                                        sid,
-                                    ))
-                                })
-                            },
-                            on_retry_finalization: Rc::new(move || {
-                                b_retry.send_worker_command(AppCommand::RetryMatterFinalization {
-                                    workspace_id: ws_retry.clone(),
-                                    matter_id: mid_retry.clone(),
-                                    operation_id: next_op_id("retry-fin"),
-                                });
-                            }),
-                            on_review_exit: {
-                                let b = bridge.clone();
-                                let ws = ws_id.clone();
-                                let id = mid.clone();
-                                Rc::new(move |sessions| {
-                                    b.send_worker_command(AppCommand::ReviewWorkerExit(
-                                        ws.clone(),
-                                        id.clone(),
-                                        sessions,
-                                    ))
-                                })
-                            },
-                            on_request_force_close: Rc::new(move |reason: String| {
-                                b_force.send_worker_command(AppCommand::ForceCloseMatter {
-                                    expected_revision,
-                                    workspace_id: ws_force.clone(),
-                                    matter_id: mid_force.clone(),
-                                    operation_id: next_op_id("force-close"),
-                                    force_reason: reason,
-                                });
-                            }),
-                            on_reopen: Rc::new(move || {
-                                b_reopen.send_worker_command(AppCommand::ReopenMatter {
-                                    workspace_id: ws_reopen.clone(),
-                                    matter_id: mid_reopen.clone(),
-                                    operation_id: next_op_id("reopen"),
-                                    reason: "用户手动重新打开任务书".to_owned(),
-                                });
-                            }),
-                        },
-                    },
+                    detail_callbacks(detail),
                 );
             }
         }
@@ -3010,6 +3032,7 @@ pub(super) fn right_panel_host(
                     run,
                     active_ws_path,
                     airspace,
+                    detail_callbacks(detail),
                     TaskWorkspaceCallbacks {
                         bot_name: snap
                             .bots
@@ -3297,4 +3320,23 @@ mod peek_tests {
         app.press("card").unwrap();
         app.wait_for("inside").unwrap();
     }
+}
+
+#[test]
+fn project_chat_links_and_composer_share_workspace_even_without_cached_path() {
+    let mut snap = RuntimeSnapshot::default();
+    let bot: BotListItem = serde_json::from_value(
+        serde_json::json!({"workspaceId":"repo","botId":"bot","logicalConversationId":"logical"}),
+    )
+    .unwrap();
+    snap.bots.push(bot);
+    for sel in [
+        None,
+        Some(RosterSelection::Bot("repo".into())),
+        Some(RosterSelection::Bot("bot".into())),
+    ] {
+        assert_eq!(link_workspace(&snap, &sel).unwrap().workspace_id, "repo");
+        assert_eq!(active_bot(&snap, &sel).unwrap().workspace_id, "repo");
+    }
+    assert!(link_workspace(&snap, &Some(RosterSelection::Bot("missing".into()))).is_none());
 }

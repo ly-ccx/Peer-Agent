@@ -86,6 +86,22 @@ pub fn decode_matter_events(raw: &Value) -> Vec<MatterCollaborationEvent> {
         if kind == "run_dispatched" && payload["state"] == "rejected" {
             kind = "run_dispatch_rejected";
         }
+        // One gate is mirrored in both ledgers with different activity/event IDs.
+        // Only a structured gate reference can coalesce that pair.
+        let gate = payload["gateId"].as_str().filter(|id| !id.is_empty());
+        if gate.is_some() {
+            kind = match kind {
+                "needs_you" => "decision_asked",
+                "owner_reply" => "decision_answered",
+                other => other,
+            };
+        }
+        if matches!(
+            kind,
+            "reservation_failed" | "execution_unknown" | "effect_unknown"
+        ) {
+            kind = "status_changed";
+        }
         let Some(label) = title(kind, true) else {
             continue;
         };
@@ -100,6 +116,11 @@ pub fn decode_matter_events(raw: &Value) -> Vec<MatterCollaborationEvent> {
         .find_map(Value::as_str)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("activity-{seq}"));
+        let activity_id = match (gate, kind) {
+            (Some(id), "decision_asked") => id.to_owned(),
+            (Some(id), "decision_answered") => format!("gate-answer:{id}"),
+            _ => activity_id,
+        };
         let role = [&ev["authorRole"], &ev["actorKind"], &ev["actorLabel"]]
             .into_iter()
             .find_map(Value::as_str)
@@ -152,11 +173,54 @@ pub fn decode_matter_events(raw: &Value) -> Vec<MatterCollaborationEvent> {
                 .get("closingBlockers")
                 .or_else(|| ev.get("closingBlockers")),
         );
+        let raw_body = (!body.is_empty()).then(|| body.clone());
+        if role == "host" && kind == "run_started" && body == "Run started." {
+            body.clear();
+        }
+        if body.is_empty() && kind == "status_changed" {
+            body = match ev["kind"].as_str() {
+                Some("reservation_failed") => "执行失败",
+                Some("execution_unknown" | "effect_unknown") => "执行结果未知",
+                _ if payload["cancelSettling"] == true => "正在取消",
+                _ => "",
+            }
+            .into();
+            for key in ["reason", "toStatus", "status", "state", "to"] {
+                if !body.is_empty() {
+                    break;
+                }
+                if let Some(state) = payload[key].as_str().filter(|s| !s.is_empty()) {
+                    body = match state {
+                        "blocked" => "执行受阻",
+                        "waiting" => "等待中",
+                        "running" | "in_progress" => "进行中",
+                        "cancelled" => "已取消",
+                        "failed" | "reservation_failed" => "执行失败",
+                        "effect_unknown" | "execution_unknown" => "执行结果未知",
+                        "pending" => "待处理",
+                        "completed" => "已完成",
+                        other => other,
+                    }
+                    .into();
+                    break;
+                }
+            }
+        }
         if body.is_empty() {
             body = label.into();
         }
         out.push(MatterCollaborationEvent {
-            reply_to: ev["replyTo"].as_str().map(str::to_owned),
+            actor: role.into(),
+            raw_body,
+            facts: payload.clone(),
+            reply_to: ev["replyTo"]
+                .as_str()
+                .or(if kind == "decision_answered" {
+                    gate
+                } else {
+                    None
+                })
+                .map(str::to_owned),
             run_id: ev["runId"]
                 .as_str()
                 .or(payload["runId"].as_str())
@@ -215,6 +279,17 @@ pub(crate) fn merge(detail: &mut MatterDetailSnapshot, incoming: Vec<MatterColla
                 existing.closing_blockers = ev.closing_blockers;
             }
             existing.actor_label = ev.actor_label;
+            existing.actor = ev.actor;
+            if ev.raw_body.is_some() {
+                existing.raw_body = ev.raw_body;
+            }
+            if let Some(facts) = ev.facts.as_object() {
+                if let Some(old) = existing.facts.as_object_mut() {
+                    old.extend(facts.clone())
+                } else {
+                    existing.facts = ev.facts;
+                }
+            }
             for r in ev.evidence_refs {
                 if !existing.evidence_refs.contains(&r) {
                     existing.evidence_refs.push(r);

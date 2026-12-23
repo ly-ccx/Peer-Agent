@@ -60,12 +60,22 @@ pub fn tool_schema(name: &str) -> Value {
         "mail_inbox" => "cursor limit",
         "mail_reply" => "!delivery_id !disposition !summary eta_ms !operation_id",
         "project_search" => "!query scope cursor limit",
+        "matter_cite_reply" => "!matter_id !gate_id !input_id !expected_version !revision",
         "matter_ask" => "!matter_id !revision !context_md !questions !operation_id",
         "worker_list" => "matter_id cursor limit",
         "worker_show" => "!run_id",
         "worker_read" => "!run_id after_seq limit",
+        "group_list" => "cursor limit",
+        "group_read" => "!group_id before_cursor after_seq limit",
+        "group_create" => "!operation_id !title !member_bot_ids text reply_to_bot_id",
+        "group_send" => "!operation_id !group_id !expected_revision !text reply_to_bot_id",
+        "bot_roster_list" => "",
+        "bot_roster_upsert" => {
+            "!id !name !runtime_instance_id !model_id reasoning_effort !description !expected_revision !operation_id"
+        }
+        "bot_roster_remove" => "!id !expected_revision !operation_id",
         "worker_start" => {
-            "!matter_id !revision !spec_ref runtime_spec access_mode workspace_binding delivery_contract !operation_id"
+            "!matter_id !revision !spec_ref profile runtime_spec access_mode workspace_binding delivery_contract !operation_id"
         }
         "worker_stop" | "worker_abandon" => "!run_id !expected_version !reason !operation_id",
         "worktree_list" | "worktree_ps" => "cursor limit",
@@ -90,6 +100,25 @@ pub fn tool_schema(name: &str) -> Value {
             required.push(k);
         }
         properties[k] = match k {
+            "member_bot_ids" => {
+                json!({"type":"array","minItems":1,"maxItems":6,"items":{"type":"string","minLength":1}})
+            }
+            "operation_id" if name.starts_with("group_") => {
+                json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"})
+            }
+            "limit" if name.starts_with("group_") => {
+                json!({"type":"integer","minimum":1,"maximum":if name=="group_list"{20}else{30}})
+            }
+            "title" if name == "group_create" => {
+                json!({"type":"string","minLength":1,"maxLength":80})
+            }
+            "text" if name.starts_with("group_") => {
+                json!({"type":"string","minLength":1,"maxLength":4096})
+            }
+            "expected_revision" if name.starts_with("bot_roster_") => {
+                json!({"type":"integer","minimum":0,"maximum":super::MAX_SAFE})
+            }
+            "id" | "profile" => json!({"type":"string","pattern":"^[a-z][a-z0-9_]{0,47}$"}),
             "access_mode" => json!({"type":"string","enum":["read_only","workspace_write"]}),
             "workspace_binding" => {
                 json!({"type":"string","enum":["in_place","git_worktree","auto"]})

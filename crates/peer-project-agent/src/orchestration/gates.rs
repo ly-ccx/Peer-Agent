@@ -18,6 +18,9 @@ pub(super) fn execute(
     tool: peer_runtime::control_mcp::ControlTool,
     args: &Value,
 ) -> Result<Value, crate::ProjectError> {
+    if tool == peer_runtime::control_mcp::ControlTool::MatterCiteReply {
+        return super::cite::execute(home, state, args);
+    }
     let id = args["matter_id"]
         .as_str()
         .ok_or_else(|| crate::ProjectError::code("INVALID_INPUT"))?;
@@ -55,6 +58,9 @@ pub(super) fn execute(
     if let Some(revision) = result["revision"].as_u64()
         && result["replayed"] == false
     {
+        if let Some(t) = &state.logical {
+            t.publish_commit(&result);
+        }
         state.matter.target = Some((id.to_owned(), revision));
         state.matter_changes.push(json!({"workspaceId":state.workspace_id,"matterId":id,"revision":revision,"gateId":result["gate"]["gateId"]}));
     }

@@ -259,8 +259,10 @@ pub fn handle_ensure_global(ctx: &ServerContext, params: Value) -> Result<Value,
     }
     match ctx.project_host.host().ensure_global_bot() {
         Ok(result) => {
-            ctx.project_host
-                .emit_changed(vec![result.workspace_id.clone()]);
+            if result.created {
+                ctx.project_host
+                    .emit_changed(vec![result.workspace_id.clone()]);
+            }
             Ok(
                 json!({ "ok": true, "workspaceId": result.workspace_id, "profile": result.profile, "created": result.created }),
             )

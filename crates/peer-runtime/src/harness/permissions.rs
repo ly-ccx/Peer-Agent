@@ -97,7 +97,7 @@ impl RuntimePermissionTranslator {
         use peer_sandbox::claude_shell_gate::{
             ClaudeShellAdmission, DenialReason, evaluate_claude_shell_admission,
         };
-        if matches!(self, Self::ReadOnly) {
+        if matches!(self, Self::ReadOnly | Self::FullAccess) {
             return DenialReason::PermissionTier;
         }
         match evaluate_claude_shell_admission(observed) {
@@ -114,17 +114,15 @@ impl RuntimePermissionTranslator {
             tools: match self {
                 Self::ReadOnly => "Read,Glob,Grep,LS",
                 Self::Ask | Self::AutoWorkspace | Self::FullAccess => {
-                    "Read,Glob,Grep,LS,Write,Edit,Bash"
+                    "Read,Glob,Grep,LS,Write,Edit"
                 }
             },
-            // ReadOnly never admits writes or shell; Ask/AutoWorkspace admit Bash
-            // strictly through the private PreToolUse -> ClaudeApprovalBridge live
-            // approval card; FullAccess admits Bash subject to hook and red-line
-            // checks. NotebookEdit and PowerShell stay disallowed across all tiers
-            // until equivalent command/path red-line bridges exist.
+            // No verified launch ticket is available for native shell tools.
             disallowed_tools: match self {
                 Self::ReadOnly => "Write,Edit,NotebookEdit,Bash,PowerShell",
-                Self::Ask | Self::AutoWorkspace | Self::FullAccess => "NotebookEdit,PowerShell",
+                Self::Ask | Self::AutoWorkspace | Self::FullAccess => {
+                    "NotebookEdit,Bash,PowerShell"
+                }
             },
             policy: self,
         }
@@ -170,8 +168,7 @@ impl ClaudePermissions {
         self.policy == RuntimePermissionTranslator::ReadOnly
     }
 
-    /// Bash under `FullAccess` still enforces the non-negotiable secret and
-    /// protected-path red line across all modes.
+    /// ADR 156 §5 forbids direct shell approval, including Full.
     pub fn allows_bash_command(self, command: &str) -> bool {
         self.allows_bash_command_with_attachments(command, None)
     }
@@ -181,12 +178,8 @@ impl ClaudePermissions {
         command: &str,
         attachment_root: Option<&Path>,
     ) -> bool {
-        self.policy == RuntimePermissionTranslator::FullAccess
-            && !command.trim().is_empty()
-            && !crate::providers::tool_security::command_accesses_protected_with_attachments(
-                command,
-                attachment_root,
-            )
+        let _ = (command, attachment_root);
+        false
     }
 
     /// Bash under `Ask` / `AutoWorkspace` is admitted to the live Core approval
@@ -316,6 +309,26 @@ pub(super) fn is_env_template_name(lower_name: &str) -> bool {
 }
 
 pub(crate) fn protected_runtime_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_lowercase();
+    if [
+        "/system",
+        "/.vol",
+        "/volumes",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/network",
+        "/net",
+        "/private/etc",
+        "/etc",
+        "/private/var/db",
+        "/private/var/root",
+    ]
+    .iter()
+    .any(|root| Path::new(&lower).starts_with(root))
+    {
+        return true;
+    }
     path.to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase()
@@ -324,13 +337,29 @@ pub(crate) fn protected_runtime_path(path: &Path) -> bool {
             let Component::Normal(name) = component else {
                 return false;
             };
-            let name = name.to_string_lossy().to_ascii_lowercase();
+            let name = name.to_string_lossy().to_lowercase();
             if is_env_template_name(&name) {
                 return false;
             }
             matches!(
                 name.as_str(),
                 ".git"
+                    | ".azure"
+                    | ".password-store"
+                    | ".secrets"
+                    | "secrets"
+                    | "keychains"
+                    | "keyrings"
+                    | "vault"
+                    | "protect"
+                    | "credential manager"
+                    | "firefox"
+                    | "chromium"
+                    | "google chrome"
+                    | "chrome"
+                    | "microsoft edge"
+                    | "brave-browser"
+                    | "safari"
                     | ".claude"
                     | ".peer-agent"
                     | ".ssh"
@@ -348,7 +377,23 @@ pub(crate) fn protected_runtime_path(path: &Path) -> bool {
                     | "webhook-sources.json"
                     | "id_rsa"
             ) || name.starts_with(".env")
-                || name.starts_with("id_rsa.")
+                || [
+                    "id_rsa",
+                    "id_ed25519",
+                    "id_dsa",
+                    "cookies",
+                    "login data",
+                    "local state",
+                    "key4.db",
+                    "key3.db",
+                    "logins.json",
+                    "signons.sqlite",
+                    "web data",
+                    "cookies.sqlite",
+                ]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+                || name.contains(".keychain")
         })
 }
 
@@ -438,8 +483,8 @@ mod tests {
                 LocalAccessLevel::AskBeforeLocal,
                 "workspace-write",
                 "on-request",
-                "Read,Glob,Grep,LS,Write,Edit,Bash",
-                "NotebookEdit,PowerShell",
+                "Read,Glob,Grep,LS,Write,Edit",
+                "NotebookEdit,Bash,PowerShell",
                 AskDecision,
             ),
             (
@@ -447,8 +492,8 @@ mod tests {
                 LocalAccessLevel::SessionLocal,
                 "workspace-write",
                 "on-request",
-                "Read,Glob,Grep,LS,Write,Edit,Bash",
-                "NotebookEdit,PowerShell",
+                "Read,Glob,Grep,LS,Write,Edit",
+                "NotebookEdit,Bash,PowerShell",
                 CheckGrant,
             ),
             (
@@ -456,8 +501,8 @@ mod tests {
                 LocalAccessLevel::FullLocal,
                 "workspace-write",
                 "on-request",
-                "Read,Glob,Grep,LS,Write,Edit,Bash",
-                "NotebookEdit,PowerShell",
+                "Read,Glob,Grep,LS,Write,Edit",
+                "NotebookEdit,Bash,PowerShell",
                 CheckGrant,
             ),
         ] {
@@ -507,7 +552,7 @@ mod tests {
             if level == FullAccess {
                 assert_eq!(claude.decide(Execute, true, false), CheckGrant);
                 assert_eq!(claude.decide(Write, false, false), CheckGrant);
-                assert!(claude.allows_bash_command("git status --short"));
+                assert!(!claude.allows_bash_command("git status --short"));
                 for blocked in [
                     "cat .env",
                     "cat ~/.ssh/id_rsa",
@@ -624,7 +669,7 @@ mod tests {
         let read_only = RuntimePermissionTranslator::ReadOnly.claude();
 
         let probe = format!("ffprobe '{}'", video.display());
-        assert!(full.allows_bash_command_with_attachments(&probe, Some(&att_root)));
+        assert!(!full.allows_bash_command_with_attachments(&probe, Some(&att_root)));
         assert!(!full.allows_bash_command_with_attachments(&probe, None));
         assert!(!ask.allows_bash_command_with_attachments(&probe, Some(&att_root)));
         assert!(ask.admits_bash_for_approval_with_attachments(&probe, Some(&att_root)));

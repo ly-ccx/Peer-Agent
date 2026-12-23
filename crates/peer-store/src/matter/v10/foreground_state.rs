@@ -286,6 +286,9 @@ impl Session {
                         if let Some(protocol)=db.query_row("SELECT protocol FROM external_protocol_approvals WHERE attempt_id=? AND turn_id=? AND phase IN ('approved','denied')",params![self.attempt,self.turn],|r|r.get::<_,String>(0)).optional()? {
                             let request=if protocol=="claude" {
                                 format!("claude:{}",external_approvals::claude_request(db,self.token(),p)?)
+                            } else if p.tool_call_id.starts_with("mcp-") {
+                                let key=external_approvals::group_request(self.token(),p,&protocol)?;
+                                format!("{protocol}:{key}")
                             } else {
                                 let key=p.tool_call_id.strip_prefix(&format!("{protocol}-")).ok_or(Error::Fenced)?;
                                 format!("{protocol}:{key}")
@@ -718,28 +721,92 @@ pub struct SettledForegroundProcess {
 /// Presence observes the last terminal record for the registered Bot. Never
 /// expose a private turn body, and never reuse stale success after a failure.
 pub type BotTurnPresence = (bool, bool, Option<(String, i64)>);
+#[derive(Default)]
+pub struct TurnPresenceMemo {
+    verified: Option<(String, String, String, String, String, bool)>,
+}
+impl crate::matter::MatterStore {
+    pub fn bot_presence_facts(
+        &self,
+        scope: &str,
+        bot: Option<&str>,
+        memo: &mut TurnPresenceMemo,
+    ) -> crate::matter::MatterStoreResult<(crate::matter::MatterPresenceFacts, BotTurnPresence)>
+    {
+        let stamp = self.observation_stamp();
+        let result = self.read(scope, |read| {
+            let Some(read) = read else {
+                return Ok(Default::default());
+            };
+            let turn = bot
+                .and_then(|b| read.cached_turn_presence(b, memo, stamp.as_deref()).ok())
+                .unwrap_or_default();
+            Ok((read.presence_facts()?, turn))
+        });
+        if result.is_err() || stamp != self.observation_stamp() {
+            memo.verified = None;
+        }
+        result
+    }
+}
 impl super::super::MatterRead<'_> {
     pub fn bot_turn_presence(&self, bot: &str) -> Result<BotTurnPresence> {
-        let row=self.db.query_row("SELECT a.state,a.model_turn_id,a.updated_at,r.record_json,r.digest
+        self.cached_turn_presence(bot, &mut TurnPresenceMemo::default(), None)
+    }
+
+    fn cached_turn_presence(
+        &self,
+        bot: &str,
+        memo: &mut TurnPresenceMemo,
+        stamp: Option<&str>,
+    ) -> Result<BotTurnPresence> {
+        let row=self.db.query_row("SELECT a.state,a.model_turn_id,a.updated_at,r.rowid,r.digest
           FROM logical_conversations c JOIN turn_attempts a USING(logical_conversation_id)
           LEFT JOIN foreground_execution_records r ON r.logical_conversation_id=c.logical_conversation_id
           AND r.attempt_id=a.attempt_id AND r.turn_id=a.model_turn_id AND r.record_id=r.turn_id
           WHERE c.workspace_id=? AND c.bot_id=? ORDER BY a.updated_at DESC,a.rowid DESC LIMIT 1",
-          params![self.scope,bot],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
-        let Some((state, turn, at, raw, digest)) = row else {
+          params![self.scope,bot],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
+        let Some((state, turn, at, record_row, digest)) = row else {
             return Ok(Default::default());
         };
-        let completion = if let ("answered", Some(turn), Some(raw), Some(digest)) =
-            (state.as_str(), turn, raw, digest)
+        let completion = if let ("answered", Some(turn), Some(rowid), Some(digest)) =
+            (state.as_str(), turn, record_row, digest)
         {
-            if hash(raw.as_bytes()) != digest {
-                return Err(Error::DigestConflict);
-            }
-            let record: Value = serde_json::from_str(&raw)?;
-            (record["kind"] == "agent_turn"
-                && record["turnId"] == turn
-                && record["meta"]["diagnosticTiming"]["completedForPresence"] == true)
-                .then(|| (format!("turn:{turn}"), at))
+            let valid = if let Some((old, w, b, id, d, valid)) = &memo.verified
+                && Some(old.as_str()) == stamp
+                && w == self.scope
+                && b == bot
+                && id == &turn
+                && d == &digest
+            {
+                *valid
+            } else {
+                memo.verified = None;
+                let raw: String = self.db.query_row(
+                    "SELECT record_json FROM foreground_execution_records WHERE rowid=?",
+                    [rowid],
+                    |r| r.get(0),
+                )?;
+                if hash(raw.as_bytes()) != digest {
+                    return Err(Error::DigestConflict);
+                }
+                let record: Value = serde_json::from_str(&raw)?;
+                let valid = record["kind"] == "agent_turn"
+                    && record["turnId"] == turn
+                    && record["meta"]["diagnosticTiming"]["completedForPresence"] == true;
+                if let Some(stamp) = stamp {
+                    memo.verified = Some((
+                        stamp.into(),
+                        self.scope.into(),
+                        bot.into(),
+                        turn.clone(),
+                        digest,
+                        valid,
+                    ));
+                }
+                valid
+            };
+            valid.then(|| (format!("turn:{turn}"), at))
         } else {
             None
         };

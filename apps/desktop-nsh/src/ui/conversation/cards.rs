@@ -31,7 +31,7 @@ use crate::{
         icons::{CraftedObjectKind, PeerIconName, crafted_object_icon, peer_icon},
         theme::{
             FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_CONTROL,
-            RADIUS_INSET, RADIUS_ROW, StatusTone,
+            RADIUS_ROW, StatusTone,
         },
     },
 };
@@ -100,6 +100,39 @@ pub(super) fn anchored_cards(
     stack
 }
 
+#[derive(Clone, Copy)]
+struct DecisionDrafts(Signal<std::collections::BTreeMap<String, String>>);
+pub(crate) fn provide_drafts() {
+    provide_context(DecisionDrafts(signal(Default::default())))
+}
+pub(crate) fn draft(g: &DecisionGateCardModel) -> (Signal<String>, impl Fn(&str) + 'static) {
+    let input = signal(String::new());
+    let key = format!("{}:{}", g.binding, g.question_id);
+    let shared = use_context::<DecisionDrafts>();
+    if let Some(d) = shared {
+        let id = key.clone();
+        if g.status == DecisionGateStatus::Answered {
+            let prefix = format!("{}:", g.binding);
+            d.0.update(|m| m.retain(|k, _| !k.starts_with(&prefix)));
+        } else {
+            effect(move || {
+                let next = d.0.with(|m| m.get(&id).cloned().unwrap_or_default());
+                if input.get_untracked() != next {
+                    input.set(next)
+                }
+            });
+        }
+    }
+    (input, move |s: &str| {
+        input.set(s.to_owned());
+        if let Some(d) = shared {
+            d.0.update(|m| {
+                m.insert(key.clone(), s.to_owned());
+            });
+        }
+    })
+}
+
 /// 1:1 Frost v2 「需要你拍板」 Decision Gate Card.
 /// - Open: amber status dot + `需要你拍板` + `查看任务书 >`, bold question, borderless
 ///   soft option strips (`control_fill`) with neutral `推荐` pill, native free-text reply
@@ -111,10 +144,20 @@ pub fn decision_gate_card(
     gate: DecisionGateCardModel,
     callbacks: CardCallbacks,
 ) -> View {
-    let free_text = signal(String::new());
+    let (free_text, edit) = draft(&gate);
     let composing = signal(false);
     let p = theme.get().palette();
 
+    if gate.status == DecisionGateStatus::UnknownPending {
+        let open = callbacks.on_open_matter.clone();
+        let mid = gate.matter_id.clone();
+        return crate::ui::controls::secondary_button(
+            theme,
+            "重新同步",
+            Some(PeerIconName::Refresh),
+            move || open(mid.clone()),
+        );
+    }
     if gate.status == DecisionGateStatus::Answered {
         let mut parts = vec![strings.decision_answered.to_owned()];
         if let Some(ref tm) = gate.answered_time
@@ -178,6 +221,20 @@ pub fn decision_gate_card(
             );
     }
 
+    if !matches!(
+        gate.status,
+        DecisionGateStatus::Open | DecisionGateStatus::Staged
+    ) {
+        return view().child(
+            text(
+                gate.answered_summary
+                    .clone()
+                    .unwrap_or_else(|| "正在同步决定…".into()),
+            )
+            .text_color(p.graphite_soft)
+            .text_size(px(12.)),
+        );
+    }
     let open_matter = Rc::clone(&callbacks.on_open_matter);
     let mid_header = gate.matter_id.clone();
     let link_hover = p.control_hover;
@@ -202,10 +259,14 @@ pub fn decision_gate_card(
                         .gap(px(7.0))
                         .child(status_dot(StatusTone::Warning, 7.0, None, p))
                         .child(
-                            text(strings.decision_needs_you)
-                                .text_size(px(FONT_SIZE_META))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.graphite_base),
+                            text(if gate.number > 0 {
+                                format!("{} · #{}", strings.decision_needs_you, gate.number)
+                            } else {
+                                strings.decision_needs_you.to_owned()
+                            })
+                            .text_size(px(FONT_SIZE_META))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.graphite_base),
                         ),
                 )
                 .child(
@@ -255,7 +316,7 @@ pub fn decision_gate_card(
         let qid = gate.question_id.clone();
         let oid = opt.id.clone();
         let lbl = sanitize_visible_prose(&opt.label);
-        let lbl_submit = lbl.clone();
+        let binding = gate.binding.clone();
         let hover_bg = p.control_hover;
         let ring = p.focus_ring;
         let recommended = opt.recommended;
@@ -286,7 +347,7 @@ pub fn decision_gate_card(
                         qid.clone(),
                         Some(oid.clone()),
                         None,
-                        lbl_submit.clone(),
+                        binding.clone(),
                     );
                 })
                 .label(lbl.clone())
@@ -309,6 +370,8 @@ pub fn decision_gate_card(
     if gate.allow_free_text {
         let on_ans_btn = Rc::clone(&callbacks.on_answer_decision);
         let on_ans_enter = Rc::clone(&callbacks.on_answer_decision);
+        let binding_b = gate.binding.clone();
+        let binding_e = gate.binding.clone();
         let mid_b = gate.matter_id.clone();
         let gid_b = gate.gate_id.clone();
         let qid_b = gate.question_id.clone();
@@ -336,7 +399,7 @@ pub fn decision_gate_card(
                         .caret_color(p.graphite_base)
                         .focus_visible(move |s| s.bg(theme.get().palette().control_hover))
                         .value(move || free_text.get())
-                        .on_change(move |v: &str| free_text.set(v.to_owned()))
+                        .on_change(edit)
                         .on_composition_change(move |c: &Composition| composing.set(c.composing))
                         .on_submit(move |val: &str| {
                             if composing.get_untracked() {
@@ -350,9 +413,8 @@ pub fn decision_gate_card(
                                     qid_e.clone(),
                                     None,
                                     Some(trimmed.to_owned()),
-                                    trimmed.to_owned(),
+                                    binding_e.clone(),
                                 );
-                                free_text.set(String::new());
                             }
                         })
                         .label(strings.free_text_placeholder),
@@ -364,16 +426,15 @@ pub fn decision_gate_card(
                     move || {
                         let cur = free_text.get_untracked();
                         let trimmed = cur.trim();
-                        if !trimmed.is_empty() {
+                        if !composing.get_untracked() && !trimmed.is_empty() {
                             on_ans_btn(
                                 mid_b.clone(),
                                 gid_b.clone(),
                                 qid_b.clone(),
                                 None,
                                 Some(trimmed.to_owned()),
-                                trimmed.to_owned(),
+                                binding_b.clone(),
                             );
-                            free_text.set(String::new());
                         }
                     },
                 )),
@@ -689,48 +750,22 @@ pub fn failure_card(
     anchor: Option<String>,
 ) -> View {
     let zh = strings.locale.is_zh();
-    fail.stage_label = super::recovery::stage(&fail.stage_label, zh).into();
-    if fail.cause_code == "MODEL_MISMATCH" {
-        fail.friendly_message=if zh{"当前引擎绑定或凭据可能已变化，请核对引擎与模型后重新发送。"}else{"The engine binding or credentials may have changed. Check the engine and model before resending."}.into();
-    } else if !zh {
-        fail.friendly_message = match fail.cause_code.as_str() {
-            "config_lock_busy" => "Model settings are busy. Your message is saved.",
-            "model_auth_rejected" | "OAUTH_FAILED" => {
-                "Authentication failed. Check your account or API key."
-            }
-            "model_http_rejected" => {
-                "The model rejected this input. Check the model and any attached images."
-            }
-            "runtime_protocol_timeout" | "model_timeout" => {
-                "The reply timed out. Check your connection and try again."
-            }
-            "UNKNOWN" => {
-                "Could not reply. Check your account and whether the model supports your input."
-            }
-            _ => "Could not reply. Check your engine settings.",
-        }
-        .into();
-    }
-    let code = fail.cause_code.to_ascii_uppercase();
-    let tr = |cn: &str, en: &str| if zh { cn.to_owned() } else { en.to_owned() };
-    let unsupported = code.contains("ATTACHMENT_UNSUPPORTED");
-    if unsupported {
-        fail.retryable = false;
-    }
-    if let Some(text) = crate::state::delivery::translated(&code, zh) {
-        fail.friendly_message = text.into();
-    } else if fail.friendly_message.trim().is_empty() {
-        fail.friendly_message = tr(
-            "本次请求未完成，未收到具体原因。请核对引擎和输入内容。",
-            "This request did not complete. Check the engine and input.",
-        );
-    } else if fail.friendly_message.contains('_') {
-        fail.friendly_message = crate::state::delivery::human(&fail.friendly_message, zh);
-    }
-    let diag_open = signal(false);
+    let explanation =
+        crate::state::failure::present(&fail.cause_code, &fail.diagnostic_id, false, zh);
+    let unsupported = fail
+        .cause_code
+        .to_ascii_uppercase()
+        .contains("ATTACHMENT_UNSUPPORTED");
+    fail.retryable &= !unsupported
+        && !explanation.unknown
+        && (!fail.turn_id.trim().is_empty() || anchor.is_some());
+    fail.friendly_message = explanation.title.into();
+    let diag_open = signal(crate::ui::matter::fixture::suite(
+        "r38-failure-card-human-clean",
+    ));
     let tid = fail.turn_id.clone();
     let recover = anchor
-        .filter(|_| !fail.retryable)
+        .filter(|_| !fail.retryable && !explanation.unknown)
         .zip(use_context::<super::recovery::Restore>());
     let settings = use_context::<super::recovery::EngineSettings>();
 
@@ -762,7 +797,7 @@ pub fn failure_card(
                                 .gap(px(7.0))
                                 .flex_1()
                                 .min_w_0()
-                                .child(peer_icon(PeerIconName::Warning, 15.0, p.state_danger))
+                                .child(status_dot(StatusTone::Error, 7., None, p))
                                 .child(
                                     text(sanitize_visible_prose(&fail.friendly_message))
                                         .text_size(px(FONT_SIZE_BODY))
@@ -777,11 +812,6 @@ pub fn failure_card(
                                     .text_color(p.graphite_mute),
                             )
                         }),
-                )
-                .child(
-                    text(fail.stage_label.clone())
-                        .text_size(px(FONT_SIZE_META))
-                        .text_color(p.graphite_soft),
                 )
                 .when_some(recover.clone(), |col, (id, restore)| {
                     let mut row = view().flex_row().flex_wrap().gap(px(8.)).child(
@@ -851,44 +881,61 @@ pub fn failure_card(
                 );
 
             if open {
-                col = col.child(
-                    view()
-                        .w_full()
-                        .p(px(10.0))
-                        .rounded(px(RADIUS_INSET))
-                        .bg(p.paper_sunken)
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(diag_row(
-                            strings.failure_stage_label,
-                            &sanitize_visible_prose(&fail.stage_label),
-                            p,
-                        ))
-                        .child(diag_row(strings.failure_cause_label, &fail.cause_code, p))
-                        .child(diag_row(strings.failure_diag_label, &fail.diagnostic_id, p)),
-                );
+                col = col.child(failure_details(theme, strings, &explanation));
             }
             col
         }))
 }
 
-fn diag_row(label: &str, value: &str, p: crate::ui::theme::FrostPalette) -> View {
+pub(crate) fn failure_details(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    explanation: &crate::state::failure::Failure,
+) -> View {
+    let value = explanation.copy.clone();
+    let copied = signal(false);
+    let bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
+        .unwrap_or_else(crate::state::RuntimeBridge::global);
     view()
         .w_full()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
+        .min_w_0()
+        .flex_col()
+        .gap(px(7.))
         .child(
-            text(label.to_owned())
-                .text_size(px(FONT_SIZE_MICRO))
-                .text_color(p.graphite_soft),
+            text(explanation.detail)
+                .text_size(px(FONT_SIZE_META))
+                .text_color(theme.get().palette().graphite_soft),
         )
-        .child(
-            text(value.to_owned())
-                .text_size(px(FONT_SIZE_MICRO))
-                .text_color(p.graphite_base),
-        )
+        .child(dynamic(move || {
+            let value = value.clone();
+            let bridge = bridge.clone();
+            let done = copied.get();
+            let title = match (strings.locale.is_zh(), done) {
+                (true, true) => "已复制",
+                (false, true) => "Copied",
+                (true, false) => "复制诊断信息",
+                (false, false) => "Copy diagnostics",
+            };
+            secondary_button(
+                theme,
+                title,
+                Some(if done {
+                    PeerIconName::Check
+                } else {
+                    PeerIconName::Copy
+                }),
+                move || {
+                    if !done {
+                        crate::ui::action_feedback::copy_with_feedback(
+                            bridge.clone(),
+                            value.clone(),
+                            Some(copied),
+                        )
+                    }
+                },
+            )
+            .test_id(title)
+        }))
 }
 
 /// ADR 163 single-line bottom blocked-matter notice rendered directly above the Composer.
@@ -896,10 +943,10 @@ pub fn needs_you_bottom_bar(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     banner: &NeedsYouBanner,
-    on_open_matter: Rc<dyn Fn(String)>,
+    locate: Rc<dyn Fn(String)>,
 ) -> View {
     let p = theme.get().palette();
-    let mid = banner.matter_id.clone();
+    let mid = banner.action_id.clone();
     let hover_bg = p.control_hover;
     let ring = p.focus_ring;
 
@@ -953,7 +1000,7 @@ pub fn needs_you_bottom_bar(
                         .outline_offset(px(1.0))
                         .outline_color(ring)
                 })
-                .on_press(move || on_open_matter(mid.clone()))
+                .on_press(move || locate(mid.clone()))
                 .label(strings.needs_you_bar_open)
                 .child(
                     text(strings.needs_you_bar_open)

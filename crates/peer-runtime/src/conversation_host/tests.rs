@@ -1329,7 +1329,8 @@ async fn adr152_g07_batch_search_shares_authorized_walks_and_skips_generated_dir
     let source = root.join("src");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("example.txt"), "Needle\nneedle\nneedle two\n").unwrap();
-    std::fs::write(outside.path().join("outside.txt"), "needle outside\n").unwrap();
+    std::fs::create_dir(outside.path().join(".ssh")).unwrap();
+    std::fs::write(outside.path().join(".ssh/outside.txt"), "needle outside\n").unwrap();
     for ignored in [
         "target",
         "dist",
@@ -1357,7 +1358,7 @@ async fn adr152_g07_batch_search_shares_authorized_walks_and_skips_generated_dir
             ),
             (
                 "search_files",
-                json!({"query":"needle","path":outside.path()}),
+                json!({"query":"needle","path":outside.path().join(".ssh")}),
             ),
         ]),
         stream("text"),
@@ -1993,3 +1994,135 @@ async fn check_managed_read(absolute: bool) {
 mod property_session_grant;
 
 use crate::pending;
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn delegated_builtin_diagnostics_bind_grants_and_denials_before_dispatch() {
+    let workspace = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".ssh")).unwrap();
+    std::fs::write(root.join(".ssh/sentinel"), "sensitive").unwrap();
+    std::fs::create_dir(root.join("ordinary")).unwrap();
+    let du = format!("du -sh {} | sort -hr | head -n 10", root.display());
+    let cases = [
+        (
+            "date '+%Y-%m-%d %H:%M:%S %Z (%z)'; echo '--- sw_vers ---'; sw_vers; echo '--- uname ---'; uname -a",
+            true,
+        ),
+        (
+            "echo '=== df -h (all) ==='; df -h; echo; echo '=== df -k / /System/Volumes/Data /private/tmp ==='; df -k / /System/Volumes/Data /private/tmp",
+            true,
+        ),
+        (du.as_str(), true),
+        ("du -h -d 1 .", true),
+        ("du -sh ./* 2>/dev/null | sort -hr | head -n 10", true),
+        ("lsof -nP +D . 2>&1 | wc -l", true),
+        ("ps aux", false),
+        ("lsof -i", false),
+        ("df -h; rm -rf /tmp/x", false),
+        ("df -h > /tmp/out", false),
+        ("echo $(whoami)", false),
+        ("diskutil eraseDisk x", false),
+        ("sudo df", false),
+        ("lsof", false),
+        ("du -sh ~/.ssh", false),
+    ];
+    for level in [
+        LocalAccessLevel::FullLocal,
+        LocalAccessLevel::SessionLocal,
+        LocalAccessLevel::RestrictedLocal,
+        LocalAccessLevel::AskBeforeLocal,
+    ] {
+        let data = tempfile::tempdir().unwrap();
+        let calls = cases
+            .iter()
+            .map(|(command, _)| ("bash", json!({"command":command})))
+            .collect::<Vec<_>>();
+        let (endpoint, served) = server(vec![tool_batch_stream(&calls), stream("text")]);
+        let outcome = read_only_bot_at_level(&data, level)
+            .execute_delegated(
+                &read_scope_options(&root, &["local.shell.exec".into()]),
+                &model(endpoint),
+                &mut NoInput,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        served.join().unwrap();
+        let messages = ConversationStore::new(data.path())
+            .read_committed(&outcome.session_id, None, 8 * 1024 * 1024)
+            .unwrap()
+            .history
+            .messages;
+        let rows = messages
+            .iter()
+            .flat_map(|m| m["segments"].as_array().into_iter().flatten())
+            .filter(|s| s["type"] == "tool-call")
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), cases.len(), "{rows:?}");
+        for (s, (cmd, valid)) in rows.iter().zip(cases) {
+            let result = &s["result"];
+            if valid {
+                assert_eq!(result["status"], "success", "{cmd}: {result}");
+                assert!(!result["output"].to_string().contains(".ssh"));
+                assert!(
+                    result["output"]["stdout"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty()),
+                    "{result}"
+                );
+            } else {
+                assert_eq!(result["status"], "denied", "{cmd}: {result}");
+                assert_eq!(
+                    result["evidence"]["dispatchOutcome"], "not_dispatched",
+                    "{result}"
+                );
+                assert_eq!(result["output"]["dispatched"], false, "{result}");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn delegated_missing_directory_continues_without_git_or_cancellation() {
+    let temp = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = temp.path().join("Wendy Marvell");
+    std::fs::create_dir_all(root.join("present")).unwrap();
+    std::fs::create_dir(root.join("removed")).unwrap();
+    std::fs::remove_dir(root.join("removed")).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (endpoint, served) = server(vec![
+        tool_batch_stream(&[("bash", json!({"command":"du -sh ./removed"}))]),
+        tool_batch_stream(&[("bash", json!({"command":"du -sh ./removed ./present"}))]),
+        stream("text"),
+    ]);
+    let out = read_only_bot(&data)
+        .execute_delegated(
+            &read_scope_options(&root, &["local.shell.exec".into()]),
+            &model(endpoint),
+            &mut NoInput,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.error, None);
+    assert_eq!(out.turns, 3);
+    let requests = served.join().unwrap();
+    let results = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| serde_json::from_str::<Value>(m["content"].as_str().unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(results[0]["error"]["code"], "directory_unavailable");
+    assert_eq!(results[1]["output"]["partial"], true);
+    assert!(
+        results[1]["output"]["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("present")
+    );
+    assert!(!json!(results).to_string().contains("git_path_not_found"));
+}

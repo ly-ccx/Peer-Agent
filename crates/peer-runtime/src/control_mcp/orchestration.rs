@@ -33,6 +33,13 @@ pub fn installed() -> impl Iterator<Item = ControlTool> {
 impl ControlTool {
     pub fn orchestration_capability(self) -> Option<&'static str> {
         Some(match self {
+            Self::GroupList => "local.group.list",
+            Self::GroupRead => "local.group.read",
+            Self::GroupCreate => "local.group.create",
+            Self::GroupSend => "local.group.send",
+            Self::BotRosterList => "local.bot.roster_list",
+            Self::BotRosterUpsert => "local.bot.roster_upsert",
+            Self::BotRosterRemove => "local.bot.roster_remove",
             Self::MatterCreate => "local.matter.matter_create",
             Self::MatterSpecWrite => "local.matter.matter_spec_write",
             Self::WorktreeHandoffResolve => "local.worktree.worktree_handoff_resolve",
@@ -46,6 +53,7 @@ impl ControlTool {
             Self::MailInbox => "local.bus.mail_inbox",
             Self::MailReply => "local.bus.mail_reply",
             Self::ProjectSearch => "local.bus.project_search",
+            Self::MatterCiteReply if self.mounted() => "local.matter.matter_cite_reply",
             Self::MatterAsk if self.mounted() => return super::gates::capability(self),
             _ if self.wire_name().starts_with("wait_") && self.mounted() => {
                 return super::waits::capability(self);
@@ -64,6 +72,9 @@ impl ControlTool {
         if self.orchestration_capability().is_none() {
             return Err(ControlError::UnsupportedMethod);
         }
+        if self.is_group() && !peer_protocol::orchestration::group::valid(self.wire_name(), input) {
+            return Err(bad);
+        }
         let schema = self.orchestration_schema();
         let obj = input.as_object().ok_or(bad)?;
         if !safe_body(input)
@@ -79,6 +90,11 @@ impl ControlTool {
             let field = schema["properties"].get(k).ok_or(bad)?;
             let ok = match k.as_str() {
                 "operation_id" | "idempotency_key" => v.as_str().is_some_and(valid_operation),
+                "profile" | "id" => {
+                    !obj.contains_key("runtime_spec")
+                        && v.as_str()
+                            .is_some_and(peer_protocol::subagent_roster::valid_id)
+                }
                 "limit" => v.as_u64().is_some_and(|n| (1..=100).contains(&n)),
 
                 "spec_body" => v.as_str().is_some_and(|s| nonblank(v) && s.len() <= 32768),
@@ -257,6 +273,28 @@ async fn managed_transport(
                 .or_else(|| data["output"]["code"].as_str())
                 .unwrap_or("PERMISSION_DENIED"),
         );
+        let details = if data["details"].is_object() {
+            &data["details"]
+        } else {
+            &data["output"]["details"]
+        };
+        if call
+            .as_ref()
+            .is_some_and(|(name, _)| name.starts_with("group_"))
+        {
+            peer_protocol::orchestration::group::copy_details(
+                data["error"].as_str().unwrap_or_default(),
+                details,
+                &mut error["details"],
+            );
+        }
+        if let Some(code @ ("PROFILE_NOT_READY" | "PROFILE_NOT_FOUND" | "ROSTER_EDIT_DISABLED")) =
+            details["causeCode"].as_str()
+        {
+            error = failure(code);
+            error["details"] = details.clone();
+            error["effect"] = json!("not_dispatched");
+        }
         if data["error"] == "INVALID_INPUT"
             && data["stage"] == "validation"
             && data["effect"] == "not_dispatched"
@@ -303,6 +341,8 @@ mod tests {
                 let name = key.as_str().unwrap();
                 let field = &schema["properties"][name];
                 input[name] = match name {
+                    "group_id" => json!("12345678-1234-4000-8000-123456789abc"),
+                    "member_bot_ids" => json!(["a", "b"]),
                     "brief" => json!({"title":"a","goal":"b","done_means":"c"}),
                     "questions" => {
                         json!([{"question_id":"q","prompt":"Choose","options":[{"id":"a","label":"A","recommended":true},{"id":"b","label":"B"}]}])
@@ -497,4 +537,28 @@ fn adr160_round27_contract() {
     assert!(
         ControlTool::WaitCreate.orchestration_schema()["properties"]["kind"]["enum"].is_array()
     );
+}
+#[test]
+fn roster_control_is_strict_and_accepts_initial_revision() {
+    let mut a = json!({"operation_id":"r32","expected_revision":0,"id":"art","name":"建模","runtime_instance_id":"sample","model_id":"auto","description":"制作模型"});
+    ControlTool::BotRosterUpsert
+        .validate_orchestration(&a)
+        .unwrap();
+    for key in [
+        "workspace",
+        "bot",
+        "allowChatRosterEdit",
+        "permission",
+        "path",
+        "credentials",
+    ] {
+        a[key] = json!("spoof");
+        assert!(
+            ControlTool::BotRosterUpsert
+                .validate_orchestration(&a)
+                .is_err()
+        );
+        a.as_object_mut().unwrap().remove(key);
+    }
+    assert!(ControlTool::WorkerStart.validate_orchestration(&json!({"matter_id":"m","revision":1,"spec_ref":"s","profile":"art","runtime_spec":{"instance_id":"x"},"operation_id":"abc"})).is_err());
 }

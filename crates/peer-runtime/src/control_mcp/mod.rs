@@ -39,6 +39,17 @@ impl McpScopeSpec {
     /// Shared by the frozen projection and per-call checks. The transport
     /// separately checks expiry and revocation on every request.
     pub(crate) fn permits(&self, tool: ControlTool) -> bool {
+        if tool.is_group()
+            && (self.matter_id.is_some()
+                || self.session_id.is_some()
+                || self.group_principal.as_deref() != Some(self.workspace_id.as_str())
+                || self.bot_id != self.workspace_id)
+        {
+            return false;
+        }
+        if tool.is_roster() && self.matter_id.is_some() {
+            return false;
+        }
         if tool == ControlTool::BrowserUse || !tool.mounted() || !self.allowed_tools.contains(&tool)
         {
             return false;
@@ -82,6 +93,7 @@ pub struct MailScope {
 }
 
 pub struct McpScopeSpec {
+    pub group_principal: Option<String>,
     pub bot_id: String,
     pub workspace_id: String,
     pub run_id: String,
@@ -99,6 +111,7 @@ pub struct McpScopeSpec {
 }
 
 pub struct McpScopeToken {
+    discovered: CancellationToken,
     spec: McpScopeSpec,
     bearer: Bearer,
     expires: std::time::Instant,
@@ -269,6 +282,7 @@ impl PeerControlMcpServer {
             mode,
             input_root: None,
             scope: Arc::new(McpScopeToken {
+                discovered: CancellationToken::new(),
                 spec,
                 bearer: Bearer::generate()?,
                 expires: std::time::Instant::now() + Duration::from_secs(86400),
@@ -486,6 +500,7 @@ mod visibility_tests {
         PeerControlMcpServer::mount(
             ManifestCatalog::get("codex").expect("codex manifest"),
             McpScopeSpec {
+                group_principal: None,
                 bot_id: "bot".into(),
                 workspace_id: "workspace".into(),
                 run_id: "run-1".into(),
@@ -509,8 +524,8 @@ mod visibility_tests {
     #[test]
     fn managed_mapping_has_no_orphans() {
         use peer_protocol::orchestration::{MANAGED, managed_route};
-        assert_eq!(MANAGED.len(), 49);
-        assert_eq!(MANAGED.iter().filter(|r| r.available()).count(), 48);
+        assert_eq!(MANAGED.len(), 57);
+        assert_eq!(MANAGED.iter().filter(|r| r.available()).count(), 56);
         for tool in ControlTool::ALL {
             let r = MANAGED.iter().find(|r| r.wire == tool.wire_name()).unwrap();
             assert_eq!(r.available(), tool != ControlTool::BrowserUse);
@@ -535,6 +550,14 @@ mod visibility_tests {
         assert_eq!(list["tools"].as_array().unwrap().len(), 6, "{list}");
         eprintln!("Thin result bytes = {}", list.to_string().len());
         assert!(list.to_string().len() <= 3355);
+        let spec = Arc::get_mut(&mut server.scope).unwrap();
+        spec.spec.group_principal = Some("workspace".into());
+        spec.spec.bot_id = "workspace".into();
+        spec.spec.session_id = None;
+        let eight = server.list();
+        assert_eq!(eight["tools"].as_array().unwrap().len(), 8);
+        eprintln!("Thin eight bytes = {}", eight.to_string().len());
+        assert!(eight.to_string().len() <= 4096);
         for t in ControlTool::ALL {
             assert_eq!(server.visible(t), t.thin_read());
             if !t.thin_read() {

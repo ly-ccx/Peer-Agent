@@ -49,6 +49,12 @@ pub(super) fn build(
         "reason": ctx.reason,
         "reasonCode": ctx.reason_code,
     });
+    if let Some(plan) = scope.get("groupReview") {
+        review["groupReview"] = plan.clone();
+    }
+    if let Some(plan) = scope.get("fileReview") {
+        review["fileReview"] = plan.clone();
+    }
     if let Some(path) = scope["path"].as_str() {
         review["targetPath"] = json!(redact_approval(path));
     }

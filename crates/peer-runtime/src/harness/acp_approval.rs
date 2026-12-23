@@ -343,6 +343,9 @@ fn admit_acp_tool_scoped(
             },
         )
     };
+    if request.allowed_once.is_none() {
+        return deny("single_use_permission_required");
+    }
     if payload_secret(tool) {
         return deny("protected_payload_denied");
     }
@@ -379,9 +382,10 @@ fn admit_acp_tool_scoped(
         };
         let structured = raw["serverName"] == crate::harness::launch_resources::acp_control_name()
             && raw["toolName"] == control_tool.wire_name()
-            && NON_MCP_RAW_INPUT_KEYS.iter().all(|k| raw.get(k).is_none());
+            && NON_MCP_RAW_INPUT_KEYS
+                .iter()
+                .all(|k| raw.get(k).is_none() && tool.get(k).is_none());
         if structured
-            && control_tool.thin_read()
             && crate::harness::launch_resources::allows_control_tool(&format!(
                 "mcp__peer_control__{}",
                 control_tool.wire_name()
@@ -889,6 +893,7 @@ fn protected_acp_path(path: &Path) -> bool {
 }
 
 pub(super) struct ControlSchemaDirectory {
+    since: std::time::SystemTime,
     home: PathBuf,
     directory: PathBuf,
 }
@@ -925,6 +930,7 @@ pub(super) fn antigravity_schema_dir(args: &[&str]) -> Option<ControlSchemaDirec
         return None;
     }
     Some(ControlSchemaDirectory {
+        since: std::time::SystemTime::now(),
         home,
         directory: configured.join("mcp/peer_control"),
     })
@@ -993,12 +999,28 @@ fn is_control_schema_read(
         let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
             return false;
         };
-        if target.parent() != Some(root.as_path())
+        // ACP often reports a workspace-relative location alongside an absolute
+        // raw path. Resolve parent steps without allowing a symlink in either.
+        let mut direct = PathBuf::new();
+        for part in joined.components() {
+            if part == Component::ParentDir {
+                if !direct.pop() {
+                    return false;
+                }
+            } else {
+                direct.push(part);
+                if !std::fs::symlink_metadata(&direct).is_ok_and(|m| !m.is_symlink()) {
+                    return false;
+                }
+            }
+        }
+        if direct != target
+            || target.parent() != Some(root.as_path())
             || joined.file_name() != target.file_name()
             || first.as_ref().is_some_and(|prior| *prior != target)
             || !(name == "instructions.md" || name.strip_suffix(".json").is_some_and(&projected))
             || !std::fs::symlink_metadata(&joined).is_ok_and(|meta| {
-                if !meta.is_file() {
+                if !meta.is_file() || !meta.modified().is_ok_and(|t| t >= schema_dir.since) {
                     return false;
                 }
                 #[cfg(unix)]
@@ -1598,6 +1620,7 @@ mod tests {
         let runtime = root.join(".gemini/antigravity-cli/mcp");
         let schema = runtime.join("peer_control");
         let schema_dir = ControlSchemaDirectory {
+            since: std::time::SystemTime::UNIX_EPOCH,
             home: root.clone(),
             directory: schema.clone(),
         };
@@ -1627,6 +1650,32 @@ mod tests {
         assert!(is_control_schema_read(
             &workspace,
             &read(relative, &expected),
+            &schema_dir,
+            projected
+        ));
+        let full_tool = schema.join("matter_submit.json");
+        assert!(is_control_schema_read(
+            &workspace,
+            &read(&full_tool, &full_tool),
+            &schema_dir,
+            |name| name == "matter_submit"
+        ));
+        let stale = ControlSchemaDirectory {
+            since: std::time::SystemTime::now() + std::time::Duration::from_secs(1),
+            home: root.clone(),
+            directory: schema.clone(),
+        };
+        assert!(!is_control_schema_read(
+            &workspace,
+            &read(relative, &expected),
+            &stale,
+            projected
+        ));
+        symlink(&schema, runtime.join("alias")).unwrap();
+        let alias = runtime.join("alias/matter_read.json");
+        assert!(!is_control_schema_read(
+            &workspace,
+            &read(&alias, &expected),
             &schema_dir,
             projected
         ));
@@ -1730,7 +1779,7 @@ mod tests {
     }
 
     #[test]
-    fn full_local_allows_execute_mcp_read_and_edit_without_an_allow_once_option() {
+    fn full_local_requires_a_single_use_option() {
         let (_dir, workspace) = workspace();
         let execute = permission(
             json!({
@@ -1763,22 +1812,23 @@ mod tests {
             &["allow_always"],
         );
         let full = RuntimePermissionTranslator::FullAccess.generic_acp();
-        for request in [&execute, &mcp, &read, &edit] {
-            assert!(
-                matches!(
-                    admit_acp_tool(&workspace, request, full),
-                    AcpAdmission::Allow
-                ),
-                "{request:?}"
-            );
+        for request in [&execute, &mcp, &edit] {
+            assert!(matches!(
+                admit_acp_tool(&workspace, request, full),
+                AcpAdmission::Deny(_)
+            ));
         }
+        assert!(matches!(
+            admit_acp_tool(&workspace, &read, full),
+            AcpAdmission::Allow
+        ));
         assert_eq!(
             execute.outcome_body(true, false, false)["outcome"],
             "cancelled"
         );
         assert_eq!(
-            execute.outcome_body(true, false, true)["optionId"],
-            "id-allow_always"
+            execute.outcome_body(true, false, true)["outcome"],
+            "cancelled"
         );
         assert_eq!(mcp.outcome_body(true, false, false)["outcome"], "cancelled");
         assert_eq!(
@@ -1934,14 +1984,14 @@ mod tests {
     }
 
     #[test]
-    fn durable_approval_prefers_allow_always_and_falls_back_to_allow_once() {
+    fn durable_approval_still_emits_only_allow_once() {
         let always = permission(
             json!({"toolCallId":"t","kind":"read","title":"read_file"}),
             &["allow_once", "allow_always", "reject_always"],
         );
         assert_eq!(
             always.outcome_body(true, false, true)["optionId"],
-            "id-allow_always"
+            "id-allow_once"
         );
         assert_eq!(
             always.outcome_body(true, false, false)["optionId"],
@@ -2007,7 +2057,11 @@ mod tests {
             }),
             &["allow_once"],
         );
-        for req in [&list_root, &grep_subdir, &run_root, &outside_read] {
+        assert!(matches!(
+            admit_acp_tool(&workspace, &run_root, full),
+            AcpAdmission::Deny(_)
+        ));
+        for req in [&list_root, &grep_subdir, &outside_read] {
             assert!(
                 matches!(admit_acp_tool(&workspace, req, full), AcpAdmission::Allow),
                 "{req:?}"
@@ -2243,6 +2297,74 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn current_full_and_thin_mounts_reject_spoofed_approvals() {
+        use crate::{
+            control_mcp::{ControlBroker, McpScopeSpec},
+            harness::{
+                HarnessRole,
+                launch_resources::{ExternalLaunchResources, acp_control_name},
+            },
+            manifest::RuntimeInstanceStore,
+        };
+        use peer_protocol::{
+            runtime_harness::{RuntimeBinding, RuntimeKind},
+            runtime_manifest::RuntimePermissionLevel,
+        };
+        let (dir, workspace) = workspace();
+        let instance = RuntimeInstanceStore::new(dir.path())
+            .freeze(Some(&RuntimeBinding {
+                kind: RuntimeKind::ClaudeCode,
+                ..Default::default()
+            }))
+            .unwrap();
+        for tier in [
+            RuntimePermissionLevel::Readonly,
+            RuntimePermissionLevel::Ask,
+        ] {
+            let thin = tier == RuntimePermissionLevel::Readonly;
+            let mut resources = ExternalLaunchResources::test_control();
+            resources
+                .mount_control(
+                    &instance,
+                    McpScopeSpec {
+                        group_principal: None,
+                        bot_id: "b".into(),
+                        workspace_id: "w".into(),
+                        run_id: "r".into(),
+                        attempt_id: "a".into(),
+                        instance_id: "i".into(),
+                        role: HarnessRole::Direct,
+                        matter_id: None,
+                        session_id: None,
+                        spec_path: None,
+                        report_target_path: None,
+                        allowed_tools: [ControlTool::MatterRead, ControlTool::MatterDispatch]
+                            .into(),
+                        permission_tier: tier,
+                        allow_global_memory: false,
+                        mail: None,
+                    },
+                    std::sync::Arc::new(ControlBroker::default()),
+                )
+                .await
+                .unwrap();
+            resources.run(async {
+                let server=acp_control_name();
+                for (name,expected) in [("matter_read",true),("matter_dispatch",!thin),("matter_cancel",false),("unknown",false)]{
+                    let tool=json!({"kind":"mcp","title":"Peer","toolCallId":"x","rawInput":{"serverName":server,"toolName":name}});
+                    let allow=|val| matches!(admit_acp_tool(&workspace,&permission(val,&["allow_once","reject_once"]),if thin{RuntimePermissionTranslator::ReadOnly}else{RuntimePermissionTranslator::Ask}.generic_acp()),AcpAdmission::Allow);
+                    assert_eq!(allow(tool.clone()),expected,"{name} thin={thin}");
+                    let mut changed=tool.clone();
+                    changed["rawInput"]["serverName"]=json!("peer_control_deadbeef");
+                    assert!(!allow(changed));
+                    let mut mixed=tool;
+                    mixed["rawInput"]["command"]=json!("date");
+                    assert!(!allow(mixed));
+                }
+            }).await;
+        }
+    }
     #[test]
     fn peer_control_names_require_a_current_thin_mount() {
         let (_dir, workspace) = workspace();

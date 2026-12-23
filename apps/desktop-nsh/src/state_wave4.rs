@@ -1,10 +1,13 @@
 //! Wave 4 modular state reducers, Core RPC dispatchers, and rich verification fixtures
-//! for the 11-section Settings Center, Bot Drawer + Cat Workshop, Usage Modal,
+//! for the 10-section Settings Center, Bot Drawer + Cat Workshop, Usage Modal,
 //! `Cmd+K` Global Search, Onboarding, Automations Center, and Skills/MCP Workbench.
 
 #![forbid(unsafe_code)]
 
+mod directories;
 mod install;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod onboarding;
 mod pairing;
 mod surfaces;
 use crate::{
@@ -23,7 +26,7 @@ use crate::{
         decode_mcp_servers, decode_model_routing, decode_providers_list,
         decode_remote_access_state, decode_routines_list, decode_runtime_catalog_with_llm,
         decode_runtime_directory, decode_sandbox_status, decode_security_center_extras,
-        default_shortcut_bindings, merge_usage_snapshot, sort_quota_channels,
+        default_shortcut_bindings, sort_quota_channels,
     },
     state::{AppCommand, RuntimeBridge, RuntimeSnapshot, apply_wave3_verification_fixture},
 };
@@ -118,6 +121,12 @@ fn retain_observations(
         row.probe_state.clone_from(&old.probe_state);
         row.status_label.clone_from(&old.status_label);
         row.diagnostic.clone_from(&old.diagnostic);
+        row.account_status.clone_from(&old.account_status);
+        row.status_diagnostic.clone_from(&old.status_diagnostic);
+        row.companion_version.clone_from(&old.companion_version);
+        if dir.revision == s.runtime_directory.revision {
+            row.command_preview.clone_from(&old.command_preview);
+        }
         row.cli_missing = old.cli_missing;
         if let Some(engine) = catalog.engines.iter_mut().find(|e| e.id == row.instance_id)
             && let Some(prev) = s.runtime_catalog.engines.iter().find(|e| {
@@ -153,6 +162,12 @@ fn merge_probe(
             .find(|e| e.instance_id == id)
     {
         *row = next;
+        if (row.admitted || row.probe_state == "auth_required")
+            && s.install_log.probe_target.as_deref() == Some(id)
+            && matches!(&s.installation,Some(Installation::Failed(_,reason)) if reason=="probe")
+        {
+            s.installation = None;
+        }
     }
     if let Some(next) = catalog.engines.into_iter().find(|e| e.id == id)
         && let Some(row) = s.runtime_catalog.engines.iter_mut().find(|e| e.id == id)
@@ -186,6 +201,28 @@ fn apply_directory(s: &mut RuntimeSnapshot, dir: RuntimeDirectoryState, partial:
 pub async fn hydrate_wave4_domains_rpc(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
     Box::pin(hydrate_domains(rpc, bridge, None)).await;
 }
+fn login_dispatched(s: &mut RuntimeSnapshot, id: &str, revision: u64) {
+    let dir = &mut s.runtime_directory;
+    if dir.revision != revision {
+        return;
+    }
+    dir.revision = revision.saturating_add(1);
+    if let Some(row) = dir.entries.iter_mut().find(|r| r.instance_id == id) {
+        row.admitted = false;
+        row.models.clear();
+        row.efforts.clear();
+        row.diagnostic = None;
+        row.status_diagnostic = None;
+        row.account_status = "unknown".into();
+        row.status_label = "待复查".into();
+        row.probe_state = "awaiting_login".into();
+    }
+    if let Some(engine) = s.runtime_catalog.engines.iter_mut().find(|r| r.id == id) {
+        engine.admitted = false;
+        engine.models.clear();
+        engine.supported_efforts.clear();
+    }
+}
 async fn hydrate_instance(rpc: &PeerRpcClient, bridge: &RuntimeBridge, id: &str) {
     bridge.update_snapshot(|s| s.probing_instance = Some(id.into()));
     Box::pin(hydrate_domains(rpc, bridge, Some(id))).await;
@@ -208,9 +245,6 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         rt_manifests_res,
         rt_pool_res,
         routing_res,
-        usage_snap,
-        usage_stats,
-        usage_daily,
         sandbox_res,
         sandbox_hooks_res,
         vault_rules_res,
@@ -232,9 +266,6 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         rpc.runtime_manifests_list(),
         rpc.runtime_pool_status(),
         rpc.model_routing_get(),
-        rpc.usage_snapshot(),
-        rpc.usage_stats(),
-        rpc.usage_daily("1m"),
         rpc.sandbox_status(),
         rpc.sandbox_hooks_list(),
         rpc.vault_rules_list(),
@@ -253,9 +284,6 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         || settings_raw_res.is_err()
         || global_rules_res.is_err()
         || routing_res.is_err()
-        || usage_snap.is_err()
-        || usage_daily.is_err()
-        || usage_stats.is_err()
         || sandbox_res.is_err()
         || sandbox_hooks_res.is_err()
         || vault_rules_res.is_err()
@@ -294,6 +322,7 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
     );
 
     let proposals = rpc.proposal_metadata().await;
+    let mut skip_probe = false;
     bridge.update_snapshot(|s| {
         if incomplete && s.command_error.is_none() {
             s.command_error = Some("部分设置未能加载，请重新打开设置重试".into());
@@ -312,6 +341,7 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         if raw_providers.is_some() {
             s.providers = parsed_providers;
         }
+        let previous_failure = s.runtime_directory.load_failed;
         s.runtime_directory.load_failed = true;
         if rt_instances_val.is_some() {
             let mut dir = decode_runtime_directory(
@@ -324,6 +354,25 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
                 return;
             }
             retain_observations(s, &mut initial_catalog, &mut dir);
+            skip_probe = target.is_none()
+                && !previous_failure
+                && rt_manifests_val.is_some()
+                && rt_pool_val.is_some()
+                && !dir.entries.iter().any(|r| {
+                    !r.is_builtin
+                        && matches!(r.probe_state.as_str(), "unprobed" | "probing" | "error")
+                })
+                && s.runtime_directory.configured == dir.configured
+                && bridge
+                    .last_probe
+                    .lock()
+                    .is_ok_and(|last| recent_probe(*last, s.generation, dir.revision));
+            for row in &mut dir.entries {
+                if row.probe_state == "unprobed" && target.is_none_or(|id| row.instance_id == id) {
+                    row.probe_state = "probing".into();
+                    row.status_label = "正在检测".into();
+                }
+            }
             if llm_catalog_val.is_none()
                 && let Some(peer) = initial_catalog
                     .engines
@@ -343,12 +392,6 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         if let Ok(val) = routing_res {
             s.model_routing = decode_model_routing(&val, &s.model_routing);
         }
-        merge_usage_snapshot(
-            &mut s.usage_state,
-            usage_snap.ok().as_ref(),
-            usage_stats.ok().as_ref(),
-            usage_daily.ok().as_ref(),
-        );
         crate::rpc::usage::reconcile_budget_cards(&mut s.usage_state, &s.providers);
         decode_sandbox_status(&sandbox_res.unwrap_or_default(), &mut s.security_state);
         decode_security_center_extras(
@@ -415,61 +458,132 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         }
     });
 
-    // Phase 2: probe external CLIs ONCE and enrich both `runtime_directory` and `runtime_catalog`.
-    let probes = match target {
-        Some(id) => rpc.probe_instance(id).await,
-        None => rpc.runtime_instances_probe_all().await,
-    };
-    if let Ok(probes_val) = probes
-        && rt_instances_val.is_some()
-        && crate::rpc::runtime::probe_current(rt_instances_val.as_ref(), &probes_val)
-    {
-        let enriched_catalog = decode_runtime_catalog_with_llm(
+    if skip_probe {
+        return;
+    }
+    // Subscribe before dispatch. The final snapshot repairs any dropped progress events.
+    let publish = |batch: &Value| {
+        if batch["revision"].as_u64().is_none()
+            || !crate::rpc::runtime::probe_current(rt_instances_val.as_ref(), batch)
+        {
+            return false;
+        }
+        let catalog = decode_runtime_catalog_with_llm(
             None,
             rt_instances_val.as_ref(),
             rt_manifests_val.as_ref(),
-            std::slice::from_ref(&probes_val),
+            std::slice::from_ref(batch),
             llm_catalog_val.as_ref(),
             raw_providers.as_ref(),
         );
-        let enriched_dir = rt_instances_val.as_ref().map(|_| {
-            decode_runtime_directory(
-                rt_instances_val.as_ref(),
-                rt_manifests_val.as_ref(),
-                Some(&probes_val),
-                rt_pool_val.as_ref(),
-            )
-        });
+        let dir = decode_runtime_directory(
+            rt_instances_val.as_ref(),
+            rt_manifests_val.as_ref(),
+            Some(batch),
+            rt_pool_val.as_ref(),
+        );
         bridge.update_snapshot(|s| {
-            if enriched_dir.as_ref().is_some_and(|dir| {
-                dir.revision != s.runtime_directory.revision
-                    || dir.configured != s.runtime_directory.configured
-            }) {
-                return;
-            }
-            if let Some(id) = target {
-                // A scoped response is sparse by contract. Publish only the
-                // requested observation, never the other unprobed entries.
-                if let Some(dir) = enriched_dir {
-                    merge_probe(s, dir, enriched_catalog, id);
+            for v in batch["probes"].as_array().into_iter().flatten() {
+                let Some(id) = v["instanceId"].as_str() else {
+                    continue;
+                };
+                if target.is_some_and(|t| t != id)
+                    || !dir.entries.iter().any(|e| {
+                        e.instance_id == id && !e.is_builtin && e.probe_state != "unprobed"
+                    })
+                {
+                    continue;
                 }
-                return;
+                merge_probe(s, dir.clone(), catalog.clone(), id);
             }
-            if !enriched_catalog.engines.is_empty() {
-                s.runtime_catalog = enriched_catalog;
+        });
+        true
+    };
+    let mut events = rpc.subscribe_events();
+    let request = async {
+        match target {
+            Some(id) => rpc.probe_instance(id).await,
+            None => rpc.runtime_instances_probe_all().await,
+        }
+    };
+    tokio::pin!(request);
+    let probes = loop {
+        tokio::select! {
+            result=&mut request=>break result,
+            msg=events.recv(),if target.is_none()=>match msg{
+                Ok(peer_core_rpc::LocalCoreEvent::Notification{method,params}) if method=="runtime.instances.probed"=>{publish(&params);},
+                Err(tokio::sync::broadcast::error::RecvError::Closed)=>break request.await,
+                _=>{}
             }
-            if let Some(dir) = enriched_dir
-                && dir.entries.iter().any(|e| e.is_builtin)
+        }
+    };
+    if !probes.as_ref().is_ok_and(publish) {
+        bridge.update_snapshot(|s| {
+            if rt_instances_val
+                .as_ref()
+                .is_some_and(|v| v["revision"] == s.runtime_directory.revision)
             {
-                apply_directory(s, dir, rt_pool_val.is_none() || rt_manifests_val.is_none());
+                s.runtime_directory.load_failed = true;
+                for row in &mut s.runtime_directory.entries {
+                    if row.probe_state == "probing" && target.is_none_or(|id| row.instance_id == id)
+                    {
+                        row.probe_state = "unprobed".into();
+                        row.status_label = "待检测".into();
+                    }
+                }
             }
         });
     } else {
-        tracing::warn!(
-            method = "runtime.instances.probe",
-            "runtime health check unavailable"
-        );
-        bridge.update_snapshot(|s| s.runtime_directory.load_failed = true);
+        let snap = bridge.snapshot();
+        let dir = snap.runtime_directory;
+        if target.is_none()
+            && !dir.load_failed
+            && !dir.entries.iter().any(|r| {
+                !r.is_builtin && matches!(r.probe_state.as_str(), "probing" | "unprobed" | "error")
+            })
+            && rt_instances_val
+                .as_ref()
+                .is_some_and(|v| v["revision"] == dir.revision)
+            && let Ok(mut last) = bridge.last_probe.lock()
+        {
+            *last = Some((snap.generation, dir.revision, std::time::Instant::now()));
+        }
+        for row in dir.entries.iter().filter(|r| {
+            !r.admitted
+                && !r.is_builtin
+                && !r.cli_missing
+                && target.is_none_or(|id| r.instance_id == id)
+                && matches!(r.probe_state.as_str(), "auth_required" | "error")
+                && dir.configured.iter().any(|v| {
+                    v["instanceId"] == r.instance_id
+                        && v["enabled"] == true
+                        && v["authMode"] == "byos"
+                })
+                && !r
+                    .diagnostic
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("companion")
+        }) {
+            let manifest = row.acp_product_id.as_deref().unwrap_or(&row.kind);
+            if let Some(command) = crate::platform::login::Login::preview(
+                rpc,
+                &row.instance_id,
+                manifest,
+                dir.revision,
+            )
+            .await
+            {
+                bridge.update_snapshot(|s| {
+                    if s.runtime_directory.revision == dir.revision
+                        && let Some(dest) =
+                            s.runtime_directory.entries.iter_mut().find(|v| *v == row)
+                    {
+                        dest.command_preview = Some(command);
+                    }
+                });
+            }
+        }
     }
     if let Ok(mut loaded) = bridge.settings_loaded.lock() {
         *loaded = (!incomplete).then(std::time::Instant::now);
@@ -864,18 +978,17 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 .login
                 .run(rpc, bridge, &id, &manifest, revision, copy)
                 .await;
-            if !copy || !ok {
-                bridge.update_snapshot(|s| {
-                    s.runtime_directory.entries.retain(|e| e.instance_id != id);
-                    s.runtime_catalog.engines.retain(|e| e.id != id);
-                });
+            if ok && !copy {
+                bridge.update_snapshot(|s| login_dispatched(s, &id, revision));
+            } else if !ok && !copy {
+                // A failed terminal receipt can follow a successful revision change.
                 hydrate_instance(rpc, bridge, &id).await;
             }
             if !ok {
                 bridge.update_snapshot(|s| {
                     s.command_error = Some(
                         if s.locale.starts_with("zh") {
-                            "登录操作未完成，请检查实例路径和配置后重试"
+                            "登录操作未完成，请查看当前引擎的配置提示或重新检测"
                         } else {
                             "Login action unavailable. Check the instance path and settings."
                         }
@@ -884,7 +997,10 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 });
             }
         }
-        AppCommand::ProbeInstance(id) => hydrate_instance(rpc, bridge, &id).await,
+        AppCommand::ProbeInstance(id) => {
+            bridge.login.reviewed(&id);
+            hydrate_instance(rpc, bridge, &id).await
+        }
         AppCommand::SetDefaultRuntimeInstance(instance_id) => {
             let rev = bridge.snapshot().runtime_directory.revision;
             crate::state::delivery::check(
@@ -916,7 +1032,9 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             if !rpc
                 .runtime_upsert(revision, instance)
                 .await
-                .is_ok_and(|receipt| receipt["revision"].is_u64())
+                .is_ok_and(|receipt| {
+                    receipt["revision"].is_u64() && receipt["instance"]["instanceId"] == id
+                })
             {
                 fail("引擎未保存，请检查路径和配置后重试")
             } else {
@@ -1209,18 +1327,22 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     fail("无法读取当前分工，请重试");
                     return;
                 };
-                let mut strong = current
-                    .pointer("/routing/tiers/strong")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
+                let mut defaults=current.pointer("/routing/newBotDefaults").cloned().unwrap_or_else(||json!({"primaryTarget":current.pointer("/routing/tiers/fast/primaryTarget"),"fallbackTargets":[]}));
                 if slot_id == "primary" {
-                    strong["primary"] = json!(model);
-                    strong["primaryTarget"] = target;
+                    defaults["primaryTarget"] = target;
                 } else {
-                    strong["fallbacks"] = json!([model]);
-                    strong["fallbackTargets"] = json!([target]);
+                    let mut values = defaults["fallbackTargets"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    if values.is_empty() {
+                        values.push(target)
+                    } else {
+                        values[0] = target
+                    }
+                    defaults["fallbackTargets"] = json!(values);
                 }
-                json!({"tiers":{"strong":strong}})
+                json!({"newBotDefaults":defaults})
             } else {
                 json!({"roles":{(slot_id):{"mode":"fixed","target":target}}})
             };
@@ -1277,6 +1399,24 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             }
         }
         AppCommand::RevokeVaultRule(rule_id) => {
+            let selected = bridge
+                .snapshot()
+                .remembered_directories
+                .into_iter()
+                .find_map(|(ws, rows)| {
+                    rows.into_iter()
+                        .find(|r| r.rule_id == rule_id)
+                        .map(|r| (ws, r.revision))
+                });
+            if let Some((ws, revision)) = selected {
+                crate::state::delivery::check(
+                    bridge,
+                    rpc.vault_rule_revoke(&rule_id, revision, &next_operation_id("revoke-folder"))
+                        .await,
+                );
+                directories::refresh(rpc, bridge, &ws).await;
+                return;
+            }
             let rev = bridge
                 .snapshot()
                 .security_state
@@ -1419,7 +1559,12 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     .insert((workspace_id, runtime_binding.is_some()), (edit, saved));
             });
         }
-        AppCommand::LoadBotMemory(workspace_id) => refresh_memory(rpc, bridge, workspace_id).await,
+        AppCommand::LoadBotMemory(workspace_id) => {
+            tokio::join!(
+                refresh_memory(rpc, bridge, workspace_id.clone()),
+                directories::refresh(rpc, bridge, &workspace_id)
+            );
+        }
         AppCommand::SetBotMemorySwitches {
             workspace_id,
             global_enabled,
@@ -1671,6 +1816,10 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         last_install_status: None,
         entries: vec![
             RuntimeDirectoryEntry {
+                command_preview: None,
+                account_status: String::new(),
+                status_diagnostic: None,
+                companion_version: None,
                 resolved_path: None,
                 catalog_unverified: false,
                 instance_id: "local:peer".to_owned(),
@@ -1706,6 +1855,10 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 ],
             },
             RuntimeDirectoryEntry {
+                command_preview: None,
+                account_status: String::new(),
+                status_diagnostic: None,
+                companion_version: None,
                 resolved_path: None,
                 catalog_unverified: false,
                 instance_id: "local:codex".to_owned(),
@@ -1736,6 +1889,10 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 ],
             },
             RuntimeDirectoryEntry {
+                command_preview: None,
+                account_status: String::new(),
+                status_diagnostic: None,
+                companion_version: None,
                 resolved_path: None,
                 catalog_unverified: false,
                 instance_id: "local:claude_code".to_owned(),
@@ -1761,6 +1918,10 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 efforts: vec!["medium".to_owned(), "high".to_owned(), "max".to_owned()],
             },
             RuntimeDirectoryEntry {
+                command_preview: None,
+                account_status: String::new(),
+                status_diagnostic: None,
+                companion_version: None,
                 resolved_path: None,
                 catalog_unverified: false,
                 instance_id: "local:gemini".to_owned(),
@@ -1786,6 +1947,10 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 efforts: Vec::new(),
             },
             RuntimeDirectoryEntry {
+                command_preview: None,
+                account_status: String::new(),
+                status_diagnostic: None,
+                companion_version: None,
                 resolved_path: None,
                 catalog_unverified: false,
                 instance_id: "local:qoder".to_owned(),
@@ -2313,7 +2478,7 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         channel: UpdateChannelPreference::Beta,
         phase: "up_to_date".to_owned(),
         latest_version: Some("0.2.0-rc.1".to_owned()),
-        release_notes: "v0.2.0-rc.1 Wave 4：11 分区全幅设置中心、实时猫猫工坊、四层统一用量、Cmd+K 全局检索、自动化守望与 Skills/Qoder/MCP 能力工作台。".to_owned(),
+        release_notes: "v0.2.0-rc.1 Wave 4：10 分区全幅设置中心、实时猫猫工坊、四层统一用量、Cmd+K 全局检索、自动化守望与 Skills/Qoder/MCP 能力工作台。".to_owned(),
         last_checked_label: Some("今天 13:00".to_owned()),
         export_path:None, last_exported_diagnostics: None,
     };
@@ -2917,4 +3082,22 @@ fn budget_unit_and_precision() {
     }
     assert_eq!(usd_limit("10", "CNY"), None);
     assert_eq!(usd_limit("10.4", "USD").as_deref(), Some("10.40"));
+}
+
+fn recent_probe(
+    last: Option<(u64, u64, std::time::Instant)>,
+    generation: u64,
+    revision: u64,
+) -> bool {
+    last.is_some_and(|(g, r, t)| {
+        g == generation && r == revision && t.elapsed() < std::time::Duration::from_secs(2)
+    })
+}
+#[test]
+fn directory_probe_dedup_resets_on_reconnect_or_revision() {
+    let last = Some((1, 3, std::time::Instant::now()));
+    assert!(recent_probe(last, 1, 3));
+    assert!(!recent_probe(last, 2, 3));
+    assert!(!recent_probe(last, 1, 4));
+    assert!(!recent_probe(None, 1, 3));
 }

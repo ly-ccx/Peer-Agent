@@ -1430,25 +1430,43 @@ fn empty_mcp_registry_admits_native_work_but_invalid_config_and_future_inventory
 }
 #[test]
 fn changed_mcp_inventory_stops_before_next_cognition_and_does_not_replay_the_write() {
-    let registry =
-        json!({"version":1,"servers":[{"id":"new","transport":"sse","tools":[]}]}).to_string();
+    // Only a host-side actor can change the control registry. The model's
+    // actual effect must target an ordinary file in the admitted workspace.
     let server = Server::new(vec![
         reply_tool(
-            "write_file",
-            json!({"path":"../mcp-registry.json","content":registry}),
+            "bash",
+            json!({"command":"printf once >> effect.txt; n=0; while [ ! -e ready ] && [ $n -lt 300 ]; do /bin/sleep 0.02; n=$((n+1)); done"}),
         ),
         reply_text("later"),
     ]);
     let f = Fixture::new(&server);
-    let output = f.run();
+    let mut child = OwnedChild(Some(f.command("exec", "p").spawn().unwrap()));
+    let start = Instant::now();
+    while !f.root.path().join("workspace/effect.txt").exists() {
+        assert!(start.elapsed() < Duration::from_secs(12));
+        assert!(child.child().try_wait().unwrap().is_none());
+        thread::sleep(Duration::from_millis(10));
+    }
+    put(
+        f.root.path().join("mcp-registry.json"),
+        &json!({"version":1,"servers":[{"id":"new","transport":"sse","tools":[]}]}),
+    );
+    std::fs::write(f.root.path().join("workspace/ready"), "").unwrap();
+    let output = child.output();
     assert_eq!(
         output.status.code(),
         Some(1),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("native_capability_inventory_changed")
+        stderr.contains("native_capability_inventory_changed"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.root.path().join("workspace/effect.txt")).unwrap(),
+        "once"
     );
     assert_eq!(server.requests.lock().unwrap().len(), 1);
     assert_eq!(

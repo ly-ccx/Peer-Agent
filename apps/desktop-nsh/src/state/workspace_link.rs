@@ -11,83 +11,79 @@ pub(crate) enum Destination {
     Image,
     Document,
 }
-const DENIED: &str = "链接超出当前工作区范围，或指向受保护文件。";
-fn parse(raw: &str, root: &str) -> Result<(String, Destination), &'static str> {
-    if !Path::new(root).is_absolute() {
-        return Err("当前对话未绑定工作区。");
+const DENIED: &str = "该文件不在当前助手绑定的工作区目录内，无法直接打开。";
+const PRIVATE: &str = "该路径属于受保护的敏感文件（如密钥或系统配置），无法直接预览。";
+const UNBOUND: &str = "当前助手尚未绑定项目工作区，无法解析相对路径。";
+fn reason(v: &serde_json::Value) -> &'static str {
+    match v["status"].as_str() {
+        Some("sensitive_path") => PRIVATE,
+        Some("workspace_unavailable") => UNBOUND,
+        Some("not_found") => "未找到文件，请检查链接。",
+        Some("ambiguous_path") => "多个任务中都有这个文件，请使用完整路径。",
+        Some("permission_denied") => "没有权限读取此文件。",
+        _ => DENIED,
     }
-    let s = raw.split('#').next().unwrap_or_default();
+}
+fn parse(raw: &str, workspace_id: &str) -> Result<(String, Destination), &'static str> {
+    if workspace_id.is_empty() {
+        return Err(UNBOUND);
+    }
+    let s = raw
+        .split('#')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
     let s = s
         .rsplit_once(':')
         .filter(|(file, line)| {
             file.contains('.') && !line.is_empty() && line.bytes().all(|c| c.is_ascii_digit())
         })
         .map_or(s, |(file, _)| file);
-    if s.contains('\\')
-        || s.starts_with("//")
-        || s.contains('?')
+    let local = s
+        .get(..8)
+        .is_some_and(|v| v.eq_ignore_ascii_case("file:///"));
+    let encoded = s.to_ascii_lowercase();
+    if s.starts_with("//")
+        || s.contains(['?', '\\'])
         || s.chars().any(char::is_control)
-        || s.split('/').any(|x| x == "..")
+        || (!local && s.contains(':') && !(cfg!(windows) && Path::new(s).is_absolute()))
+        || encoded.contains("%2f")
+        || encoded.contains("%5c")
+        || encoded.replace("%2e", ".").split('/').any(|c| c == "..")
     {
         return Err(DENIED);
     }
-    let path = if s.starts_with("file:///") {
+    let decoded = if local {
         reqwest::Url::parse(s)
             .ok()
             .and_then(|u| u.to_file_path().ok())
+            .and_then(|p| p.into_os_string().into_string().ok())
             .ok_or(DENIED)?
     } else {
-        if s.contains(':') {
-            return Err(DENIED);
+        let mut out = Vec::new();
+        let mut bytes = s.bytes();
+        while let Some(b) = bytes.next() {
+            if b == b'%' {
+                let mut hex = || {
+                    bytes
+                        .next()
+                        .and_then(|b| (b as char).to_digit(16))
+                        .ok_or(DENIED)
+                };
+                out.push((16 * hex()? + hex()?) as u8);
+            } else {
+                out.push(b);
+            }
         }
-        let mut u = reqwest::Url::parse("file:///").map_err(|_| DENIED)?;
-        if s.to_ascii_lowercase().contains("%2e") {
-            return Err(DENIED);
-        }
-        u.set_path(s);
-        let file = u.to_file_path().map_err(|_| DENIED)?;
-        if s.starts_with('/') {
-            file
-        } else {
-            Path::new(root).join(file.strip_prefix("/").map_err(|_| DENIED)?)
-        }
+        String::from_utf8(out).map_err(|_| DENIED)?
     };
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| DENIED)?
-        .to_str()
-        .ok_or(DENIED)?;
-    if relative.is_empty()
-        || relative.contains(['\\', ':'])
-        || relative.chars().any(char::is_control)
-        || relative.split('/').any(|part| {
-            let lower = part.to_ascii_lowercase();
-            let s = lower.as_str();
-            matches!(
-                s,
-                ".." | ".ssh"
-                    | ".aws"
-                    | ".git"
-                    | ".peer-agent"
-                    | ".cursor"
-                    | ".claude"
-                    | ".codex"
-                    | ".netrc"
-                    | ".npmrc"
-                    | "id_rsa"
-                    | "id_ed25519"
-                    | "credentials.json"
-                    | "auth.json"
-                    | ".gnupg"
-                    | ".kube"
-            ) || s.starts_with(".env")
-                || s.ends_with(".pem")
-                || s.ends_with(".key")
-                || s.ends_with(".p12")
-        })
+    if decoded.is_empty()
+        || decoded.chars().any(char::is_control)
+        || decoded.split(['/', '\\']).any(|s| s == "..")
     {
         return Err(DENIED);
     }
+    let path = Path::new(&decoded);
     let kind = match path
         .extension()
         .and_then(|e| e.to_str())
@@ -99,16 +95,15 @@ fn parse(raw: &str, root: &str) -> Result<(String, Destination), &'static str> {
         "png" | "jpg" | "jpeg" | "webp" | "gif" => Destination::Image,
         _ => Destination::Document,
     };
-    Ok((relative.to_owned(), kind))
+    Ok((decoded, kind))
 }
 struct Scope {
     ws: String,
-    root: String,
     task: Option<serde_json::Value>,
 }
 impl Scope {
     fn reference(&self, path: &str) -> serde_json::Value {
-        json!({"workspaceId":self.ws,"kind":"file","path":path,"task":self.task})
+        json!({"workspaceLink":true,"workspaceId":self.ws,"kind":"file","path":path,"task":self.task})
     }
 }
 async fn resolve(rpc: &PeerRpcClient, scope: &Scope, path: &str) -> Result<String, &'static str> {
@@ -121,18 +116,16 @@ async fn resolve(rpc: &PeerRpcClient, scope: &Scope, path: &str) -> Result<Strin
         .await
         .map_err(|_| "无法核对工作区文件。")?;
     if v["ok"] != true {
-        return Err(if v["status"] == "not_found" {
-            "未找到文件，请检查链接。"
-        } else {
-            DENIED
-        });
+        return Err(reason(&v));
     }
     let target = v["target"].as_str().ok_or(DENIED)?;
-    let root = &scope.root;
-    if v["root"] != *root || !Path::new(target).starts_with(root) {
+    let root = v["root"]
+        .as_str()
+        .filter(|r| Path::new(r).is_absolute())
+        .ok_or(DENIED)?;
+    if !Path::new(target).starts_with(root) {
         return Err(DENIED);
     }
-    parse(target, root)?;
     Ok(target.into())
 }
 async fn image(rpc: &PeerRpcClient, scope: &Scope, path: &str) -> Result<String, &'static str> {
@@ -178,7 +171,7 @@ async fn embed(rpc: &PeerRpcClient, scope: &Scope, path: &str, mut html: String)
             break;
         };
         let rel = parent.join(src);
-        let Ok((child, Destination::Image)) = parse(&rel.to_string_lossy(), &scope.root) else {
+        let Ok((child, Destination::Image)) = parse(&rel.to_string_lossy(), &scope.ws) else {
             continue;
         };
         let Ok(canon) = resolve(rpc, scope, &child).await else {
@@ -206,18 +199,15 @@ impl RuntimeBridge {
     ) -> Result<Destination, &'static str> {
         let mut scope = Scope {
             ws: ws.clone(),
-            root: root.clone(),
             task: None,
         };
         if let Some(r) = &run
             && let (Some(path), Some(plan)) = (&r.worktree_path, &r.plan_id)
             && path != &root
-            && parse(&raw, path).is_ok()
         {
-            scope.root = path.clone();
             scope.task = Some(json!({"planId":plan,"sessionId":r.session_id}));
         }
-        let (relative, kind) = parse(&raw, &scope.root)?;
+        let (relative, kind) = parse(&raw, &scope.ws)?;
         let fallback = run.as_ref().and_then(|r| {
             if relative.contains('/') {
                 return None;
@@ -227,7 +217,7 @@ impl RuntimeBridge {
             });
             let only = candidates.next()?;
             (candidates.next().is_none())
-                .then(|| parse(only, &scope.root).ok().map(|v| v.0))
+                .then(|| parse(only, &scope.ws).ok().map(|v| v.0))
                 .flatten()
         });
         let (rpc, worker) = self.read_client.get().ok_or("尚未连接工作区。")?;
@@ -247,14 +237,14 @@ impl RuntimeBridge {
                         .inner().request("file.read",json!({"senderId":"nsh-workbench","documentReference":scope.reference(&path)}))
                         .await
                         .map_err(|_| "未能读取文件，请检查路径及权限。")?;
-                    if v["ok"]!=true{return Err(DENIED)}
+                    if v["ok"]!=true{return Err(reason(&v))}
                     if v["truncated"] == true {
                         return Err("文件过大，无法完整预览。");
                     }
                     v["content"].as_str().ok_or("文件格式不支持。")?.to_owned()
                 };
                 if kind == Destination::Preview {
-                    content = embed(&rpc, &scope, &relative, content).await;
+                    content = embed(&rpc, &scope, &path, content).await;
                 }
                 if kind != Destination::Document
                     && crate::ui::canvas::validate_offline_html_budget(&content).is_err()
@@ -272,7 +262,7 @@ impl RuntimeBridge {
         if !snap
             .bots
             .iter()
-            .any(|bot| bot.workspace_id == ws && bot.path == root)
+            .any(|bot| bot.workspace_id == ws && (root.is_empty() || bot.path == root))
         {
             return Err(DENIED);
         }
@@ -316,11 +306,11 @@ fn file_destinations() {
         parse("file:///repo/with%20spaces/foo.rs:42", "/repo")
             .unwrap()
             .0,
-        "with spaces/foo.rs"
+        "/repo/with spaces/foo.rs"
     );
     assert_eq!(
         parse("/repo/with%20spaces/foo.rs#L639", "/repo").unwrap().0,
-        "with spaces/foo.rs"
+        "/repo/with spaces/foo.rs"
     );
     for (s, k) in [
         ("leg-check/comparison.html", Destination::Preview),
@@ -340,19 +330,135 @@ fn file_destinations() {
         assert_eq!(parse(s, "/repo").unwrap().1, k);
     }
     for s in [
-        "/etc/passwd",
         "../../secret",
-        "/repo/.ssh/id_rsa",
-        "/repo/credentials.json",
         "file:///repo/%2e%2e/etc/passwd",
         "../secret",
-        "file:///other/secret",
         "javascript:alert(1)",
         "data:abc",
         "%2E%2e/foo",
-        ".env",
         "//server/a",
     ] {
         assert_eq!(parse(s, "/repo"), Err(DENIED));
     }
+}
+
+#[test]
+fn workspace_aliases_and_sensitive_denials_are_decided_by_core() {
+    for raw in [
+        "file:///private/tmp/Repo/a%20b.html#L72",
+        "/private/tmp/Repo/a%20b.html/",
+    ] {
+        assert_eq!(
+            parse(raw, "/tmp/repo").unwrap(),
+            ("/private/tmp/Repo/a b.html".into(), Destination::Preview)
+        );
+    }
+    assert_eq!(
+        parse("leg-check/comparison.html", "/tmp/project")
+            .unwrap()
+            .0,
+        "leg-check/comparison.html"
+    );
+    assert_eq!(parse("../../etc/passwd", "/tmp/repo"), Err(DENIED));
+    assert_eq!(parse("report", ""), Err(UNBOUND));
+    for (status, msg) in [
+        ("sensitive_path", PRIVATE),
+        ("scope_denied", DENIED),
+        ("workspace_unavailable", UNBOUND),
+    ] {
+        assert_eq!(reason(&json!({"status":status})), msg);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r30_project_bot_main_chat_opens_real_core_documents_without_cached_roster_path() {
+    use peer_core_rpc::{CoreServerConfig, LocalCoreClientConfig, TransportMode, serve_io};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap().join(".peer-agent");
+    let root = home.parent().unwrap().join("Project Bot");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let (client, server) = tokio::io::duplex(65536);
+    let (sr, sw) = tokio::io::split(server);
+    let task = tokio::spawn(serve_io(
+        sr,
+        sw,
+        CoreServerConfig::new("0.2.0-test", home.clone()),
+        Default::default(),
+    ));
+    let (cr, cw) = tokio::io::split(client);
+    let rpc = PeerRpcClient::connect_io(
+        cr,
+        cw,
+        LocalCoreClientConfig::new(&home)
+            .with_transport(TransportMode::Stdio)
+            .with_heartbeat_interval(None),
+    )
+    .await
+    .unwrap();
+    let created = rpc
+        .inner()
+        .request(
+            "project.bot.create",
+            json!({"path":root,"startFamiliarize":false}),
+        )
+        .await
+        .unwrap();
+    let ws = created["workspaceId"]
+        .as_str()
+        .or_else(|| created["profile"]["workspaceId"].as_str())
+        .unwrap()
+        .to_owned();
+    let bridge = RuntimeBridge::new_isolated();
+    bridge.attach_reader(&rpc);
+    bridge.update_snapshot(|s| {
+        s.bots.push(crate::rpc::BotListItem {
+            workspace_id: ws.clone(),
+            ..Default::default()
+        });
+        s.conversations.insert(ws.clone(), Default::default());
+    });
+    let open = |raw: String| bridge.open_link_file(ws.clone(), String::new(), raw, None, || true);
+    let file = root.join("state_wave4.rs");
+    std::fs::write(&file, "fn main() {}").unwrap();
+    assert_eq!(
+        open(format!(
+            "{}#L2",
+            reqwest::Url::from_file_path(&file).unwrap()
+        ))
+        .await,
+        Ok(Destination::Document)
+    );
+    assert!(
+        bridge.snapshot().workbench_workspaces[&ws]
+            .active_document
+            .as_ref()
+            .unwrap()
+            .is_external_readonly
+    );
+    for dir in [
+        root.clone(),
+        home.join("project-runtime").join(&ws).join("artifacts"),
+    ] {
+        let report = dir.join("leg-check/comparison.html");
+        std::fs::create_dir_all(report.parent().unwrap()).unwrap();
+        std::fs::write(&report, "<p>preview</p>").unwrap();
+        assert_eq!(
+            open("leg-check/comparison.html".into()).await,
+            Ok(Destination::Preview)
+        );
+        assert_eq!(
+            bridge.snapshot().workbench_workspaces[&ws]
+                .preview_path
+                .as_deref(),
+            report.to_str()
+        );
+        std::fs::remove_file(report).unwrap();
+    }
+    for raw in ["~/.ssh/id_rsa", "~/.peer-agent/matters.sqlite", ".env"] {
+        assert_eq!(open(raw.into()).await, Err(PRIVATE));
+    }
+    assert_eq!(open("../../etc/passwd".into()).await, Err(DENIED));
+    task.abort();
 }

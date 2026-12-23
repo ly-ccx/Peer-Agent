@@ -60,6 +60,12 @@ pub struct GroupImage {
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatEventItem {
     #[serde(default)]
+    pub author_name: Option<String>,
+    #[serde(default)]
+    pub departed: bool,
+    #[serde(default)]
+    pub creator: Option<String>,
+    #[serde(default)]
     pub attachments: Vec<GroupImage>,
     #[serde(default)]
     pub turn_state: Option<String>,
@@ -265,6 +271,16 @@ pub fn decode_group_window(raw: &Value) -> GroupWindowResponse {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     GroupChatEventItem {
+                        author_name: payload["authorName"].as_str().map(str::to_owned),
+                        departed: payload["authorStatus"] == "archived_member",
+                        creator: if seq == 1
+                            && kind == GroupEventKind::MemberChanged
+                            && payload["meta"]["createdByBotId"].is_string()
+                        {
+                            payload["meta"]["createdByName"].as_str().map(str::to_owned)
+                        } else {
+                            None
+                        },
                         attachments: serde_json::from_value(payload["attachments"].clone())
                             .unwrap_or_default(),
                         turn_state: payload["state"].as_str().map(str::to_owned),

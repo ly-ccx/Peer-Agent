@@ -133,6 +133,14 @@ impl MatterKernelV10 {
                 body["matterVersion"] = json!(revision);
                 body["reopenEpoch"]=json!(reopen);
                 body["briefRevision"] = json!(brief);
+                // The timeline input is the owner receipt. Index this boundary for
+                // Matter retries without answering any open gate or copying text.
+                if admission.is_some() && !matches!(task.surface,"decision_gate"|"auto_wake"|"auto-wake"){
+                    let seq:i64=db.query_row("UPDATE matters SET retry_total=0,retry_idle=0,activity_seq=activity_seq+1 WHERE scope=? AND matter_id=? RETURNING activity_seq",
+                        params![op.fence.workspace,task.matter],|r|r.get(0))?;
+                    db.execute("INSERT INTO matter_activities(activity_id,matter_id,seq,kind,actor_kind,body,payload_json,operation_id,created_at) VALUES(?,?,?,'comment','user','',?,?,?)",
+                        params![op.scoped(),task.matter,seq,json!({"input":input,"matterVersion":revision}).to_string(),op.key,at])?;
+                }
             }
             let attempt = id();
             let entity = hash(json!([l, input]).to_string().as_bytes());

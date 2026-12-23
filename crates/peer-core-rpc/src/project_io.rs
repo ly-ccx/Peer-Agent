@@ -60,6 +60,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "vault.rules.revoke" => (Write, |ctx, params| {
             crate::vault::handle(ctx, "vault.rules.revoke", params)
         }),
+        "project.worktree.listFencedCleanupCandidates" => (Background, |ctx, p| {
+            crate::project_worktree::handle(ctx, p, false)
+        }),
         "presence.snapshot" => (Background, crate::project_host::presence::snapshot),
         "presence.markRead" => (Write, crate::project_host::presence::mark_read),
         "page.list" => (Background, |ctx, params| pages::handle(ctx, "list", params)),
@@ -71,6 +74,8 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "page.update" => (Write, |ctx, params| pages::handle(ctx, "update", params)),
         "page.archive" => (Write, |ctx, params| pages::handle(ctx, "archive", params)),
         "page.pin" => (Write, |ctx, params| pages::handle(ctx, "pin", params)),
+        "project.bot.roster.get" => (Interactive, project_bot_read::roster_get),
+        "project.bot.roster.patch" => (Write, project_bot_read::roster_patch),
         "project.bot.get" => (Interactive, project_bot_read::handle_bot_get),
         "project.bot.readQuietItemDetail" => (
             Interactive,
@@ -481,14 +486,15 @@ impl ProjectIo {
         })
     }
 
-    async fn run_coalesced_presence(
+    async fn run_coalesced_read(
         self: &Arc<Self>,
+        method: &str,
         context: Arc<ServerContext>,
         lane: Lane,
         params: Value,
         handle: Handler,
     ) -> Reply {
-        let key = params.to_string();
+        let key = format!("{method}:{params}");
         loop {
             match self.presence_flight(&key) {
                 PresenceAdmission::Follow(mut receive) => {
@@ -523,9 +529,12 @@ impl ProjectIo {
         params: Value,
         handle: Handler,
     ) -> Reply {
-        if method.as_ref() == "presence.snapshot" {
+        if matches!(
+            method.as_ref(),
+            "presence.snapshot" | "project.worktree.listFencedCleanupCandidates"
+        ) {
             return self
-                .run_coalesced_presence(context, lane, params, handle)
+                .run_coalesced_read(&method, context, lane, params, handle)
                 .await;
         }
         let admission = Arc::new(self.admit(lane)?);
@@ -770,6 +779,10 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (lane, _) = operation("presence.snapshot", &json!({})).expect("presence.snapshot");
         assert!(matches!(lane, Lane::Background));
+        let (list_lane, _) =
+            operation("project.worktree.listFencedCleanupCandidates", &json!({})).unwrap();
+        assert!(matches!(list_lane, Lane::Background));
+        assert!(operation("project.worktree.ownerClearFenceAndRemove", &json!({})).is_none());
         let (conv_lane, _) = operation(
             "project.bot.readConversation",
             &json!({"workspaceId": "ws-1", "conversationId": "conv-1", "view": "interactions"}),

@@ -1,4 +1,4 @@
-//! Full-width 11-section Settings Center (`224pt` left nav + 100% full-width floating
+//! Full-width 10-section Settings Center (`224pt` left nav + 100% full-width floating
 //! Frost v2 paper card, zero centered black gutters, zero horizontal divider lines,
 //! 3 compatibility aliases `git`/`model`/`models`, and automatic preference persistence).
 
@@ -32,7 +32,7 @@ use crate::{
             },
             providers::{ProvidersCallbacks, providers_settings_view},
             remote::{RemoteAccessCallbacks, remote_settings_view},
-            routing::routing_settings_view,
+            routing::new_bot_defaults,
             runtimes::{RuntimesCallbacks, runtimes_settings_view},
             security::{SecurityCallbacks, security_settings_view},
             updates::{UpdatesCallbacks, updates_settings_view},
@@ -66,7 +66,7 @@ pub enum NavigationTarget {
     CloseSettings,
 }
 
-/// Callback bundle connecting the 11-section Settings Center to `shell.rs` and `RuntimeBridge`.
+/// Callback bundle connecting the 10-section Settings Center to `shell.rs` and `RuntimeBridge`.
 #[derive(Clone)]
 pub struct SettingsCenterCallbacks {
     pub on_close: Rc<dyn Fn()>,
@@ -106,7 +106,7 @@ pub struct SettingsCenterCallbacks {
     pub on_export_diagnostics: Rc<dyn Fn()>,
 }
 
-/// Renders the full-width 11-section Settings Center (`224pt` nav + 100% full-width paper card).
+/// Renders the full-width 10-section Settings Center (`224pt` nav + 100% full-width paper card).
 #[allow(clippy::too_many_arguments)]
 pub fn settings_center_view(
     theme: Signal<FrostTheme>,
@@ -345,6 +345,14 @@ pub fn settings_center_view(
                                     fields.directory.get(),
                                     provider_models,
                                     airspace,
+                                    new_bot_defaults(
+                                        theme,
+                                        locale,
+                                        fields.routing.get_untracked(),
+                                        fields.catalog.get_untracked(),
+                                        airspace,
+                                        Rc::clone(&cbs_content.on_update_routing),
+                                    ),
                                     RuntimesCallbacks {
                                         on_set_default: Rc::clone(
                                             &cbs_content.on_set_default_runtime,
@@ -393,14 +401,6 @@ pub fn settings_center_view(
                                     on_cancel_oauth: Rc::clone(&cbs_content.on_cancel_oauth),
                                     on_save_budget: Rc::clone(&cbs_content.on_save_budget),
                                 },
-                            ),
-                            SettingsSection::Routing => routing_settings_view(
-                                theme,
-                                locale,
-                                fields.routing.get_untracked(),
-                                fields.catalog.get_untracked(),
-                                airspace,
-                                Rc::clone(&cbs_content.on_update_routing),
                             ),
                             SettingsSection::Usage => usage_settings_view(
                                 theme,
@@ -535,19 +535,23 @@ pub fn settings_center_view(
                 cleanup(move || task.cancel());
                 let toast =
                     super::motion::Presence::panel(move || show.get(), false, 4., 150., 150.);
-                feedback = feedback.child(when(
-                    move || toast.mounted.get(),
-                    move || {
-                        toast.bind(
-                            view().child(
-                                text(if zh_init { "已保存" } else { "Saved" })
-                                    .px(px(16.))
-                                    .py(px(8.))
-                                    .text_color(pal.graphite_soft),
-                            ),
-                        )
-                    },
-                ));
+                // A save confirmation can overlap the provider menu anchor.
+                // Keep clicks available underneath it. Error retries stay interactive.
+                feedback = feedback
+                    .pointer_events(nsh_core::PointerEvents::None)
+                    .child(when(
+                        move || toast.mounted.get(),
+                        move || {
+                            toast.bind(
+                                view().child(
+                                    text(if zh_init { "已保存" } else { "Saved" })
+                                        .px(px(16.))
+                                        .py(px(8.))
+                                        .text_color(pal.graphite_soft),
+                                ),
+                            )
+                        },
+                    ));
             }
             feedback
         }))

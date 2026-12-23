@@ -52,6 +52,39 @@ pub(super) fn claude_request(
     ))?))
 }
 
+// The control Broker issues its own call id. This is a Peer operation
+// inside an authenticated external turn, not a driver permission frame.
+// Bind both opening and closing to the exact prepared group dispatch.
+pub(super) fn group_request(
+    c: ForegroundExecution,
+    p: &peer_protocol::ConversationPendingTool,
+    protocol: &str,
+) -> Result<String> {
+    let nonce = p.tool_call_id.strip_prefix("mcp-").ok_or(Error::Fenced)?;
+    if !matches!(
+        p.capability_id.as_str(),
+        "local.group.create" | "local.group.send"
+    ) || !uuid::Uuid::parse_str(nonce)
+        .is_ok_and(|u| u.get_version_num() == 4 && u.to_string() == nonce)
+    {
+        return Err(Error::Fenced);
+    }
+    Ok(hash(&serde_json::to_vec(&(
+        "group.control.v1",
+        protocol,
+        c.fence.workspace,
+        c.bot,
+        c.logical,
+        c.generation,
+        c.attempt,
+        c.turn,
+        &p.tool_call_id,
+        &p.dispatch_id,
+        &p.capability_id,
+        &p.args_digest,
+    ))?))
+}
+
 fn identity(
     db: &Connection,
     c: ForegroundExecution,
@@ -74,12 +107,20 @@ fn identity(
             } else {
                 "codex"
             };
-            let key = p
-                .tool_call_id
-                .strip_prefix(&format!("{protocol}-"))
-                .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or(Error::Fenced)?;
-            (protocol, key.to_owned())
+            let key = if p.tool_call_id.starts_with("mcp-") {
+                let plan = &row["approvalScope"]["groupReview"];
+                if plan["version"] != 1 || plan["digest"].as_str().is_none_or(|s| s.len() != 64) {
+                    return Err(Error::Fenced);
+                }
+                group_request(c, p, protocol)?
+            } else {
+                p.tool_call_id
+                    .strip_prefix(&format!("{protocol}-"))
+                    .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or(Error::Fenced)?
+                    .to_owned()
+            };
+            (protocol, key)
         }
         _ => return Err(Error::Fenced),
     };

@@ -5,7 +5,7 @@
 //! - `peer://bot/<workspaceId>`
 //! - `peer://group/<groupId>`
 //! - `peer://matter/<matterId>` (optional `?workspace=<workspaceId>`)
-//! - `peer://settings/<section>` (all 11 official sections + Wave 4's 3 aliases `git`/`model`/`models`)
+//! - `peer://settings/<section>` (all 10 official sections + Wave 4's 3 aliases `git`/`model`/`models`)
 //! - `peer://oauth/callback?code=...&state=...` (fed directly into Wave 4 `OAuthSessionState`)
 //!
 //! All unknown schemes, unknown hosts, path traversals (`..`, `%2e%2e`, `%2f`, `%5c`),

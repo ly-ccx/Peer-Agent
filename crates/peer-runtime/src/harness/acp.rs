@@ -234,15 +234,11 @@ impl AcpPermission {
     }
 
     /// A single approval requires `allow_once`.
-    /// A durable approval prefers `allow_always`. Rejection prefers `reject_once`,
+    /// Peer retains durable decisions locally. Rejection prefers `reject_once`,
     /// then `reject_always`, and otherwise cancels instead of inventing a deny.
-    pub(super) fn outcome_body(&self, allow: bool, cancelled: bool, permanent: bool) -> Value {
+    pub(super) fn outcome_body(&self, allow: bool, cancelled: bool, _permanent: bool) -> Value {
         let option = if cancelled {
             None
-        } else if allow && permanent {
-            self.allow_always
-                .as_deref()
-                .or(self.allowed_once.as_deref())
         } else if allow {
             self.allowed_once.as_deref()
         } else {
@@ -499,6 +495,9 @@ impl GenericAcpClientDriver {
         if manifest.transport != RuntimeTransport::AcpStdio {
             return Err("runtime_acp_transport_unavailable");
         }
+        let antigravity_schema_dir = (!probe && manifest.id == "antigravity_acp")
+            .then(|| approval::antigravity_schema_dir(args))
+            .flatten();
         let cli = ManagedCli::spawn_acp(launch, args, cwd, probe, manifest.acp_policy.as_ref())
             .await
             .map_err(|_| "runtime_spawn_failed")?;
@@ -521,9 +520,7 @@ impl GenericAcpClientDriver {
             deferred: VecDeque::new(),
             prompt_rpc_error_code: None,
             usage_fields: json!({}),
-            antigravity_schema_dir: (!probe && manifest.id == "antigravity_acp")
-                .then(|| approval::antigravity_schema_dir(args))
-                .flatten(),
+            antigravity_schema_dir,
         };
         let info = json!({"name":"peer", "version":env!("CARGO_PKG_VERSION")});
         // V1 servers recognize clientInfo/clientCapabilities and explicitly
@@ -928,6 +925,9 @@ impl GenericAcpClientDriver {
         let managed_model =
             super::launch_resources::gateway_model().map(|model| format!("peer-gateway/{model}"));
         let model = managed_model.as_deref().or(model);
+        if super::launch_resources::control_endpoint().is_some() && !self.supports_http_mcp() {
+            return Err("runtime_control_http_unavailable");
+        }
         let base = json!({"cwd":self.cwd,"mcpServers":self.managed_mcp_servers()});
         let (options, resume_diagnostic) = match resume {
             Some(session) if self.session.as_deref() == Some(session) => (None, None),
@@ -953,6 +953,7 @@ impl GenericAcpClientDriver {
                     Err(
                         reason @ ("runtime_acp_method_unsupported"
                         | "runtime_acp_session_missing"
+                        | "runtime_acp_internal_error"
                         | "runtime_acp_request_failed"),
                     ) => (Some(self.new_session(base).await?), Some(reason)),
                     Err(error) => return Err(error),
@@ -1016,6 +1017,7 @@ impl GenericAcpClientDriver {
             self.apply_effort(requested).await?;
         }
         self.apply_speed().await?;
+        super::launch_resources::require_discovery().await?;
         Ok(AcpOpened {
             model: self.model.clone(),
             effort: self.effort.clone(),
@@ -1649,6 +1651,9 @@ fn safe_label(value: &Value) -> Option<String> {
 
 fn result(frame: Value) -> Result<Value, &'static str> {
     let message = frame["error"]["message"].as_str().unwrap_or("");
+    if frame["error"]["code"].as_i64() == Some(-32603) {
+        return Err("runtime_acp_internal_error");
+    }
     if message
         .to_ascii_lowercase()
         .contains("authentication required")

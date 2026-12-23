@@ -12,30 +12,6 @@ pub(crate) struct EngineSettings(pub Rc<dyn Fn()>);
 #[derive(Clone)]
 pub(super) struct Restore(pub Rc<dyn Fn(String)>, pub Signal<Option<String>>);
 
-pub(super) fn stage(value: &str, zh: bool) -> &'static str {
-    let (cn, en) = match value {
-        "paused" => ("已暂停", "Paused"),
-        "submit" => ("提交消息", "Submitting message"),
-        "frozen" => ("核对模型与绑定", "Checking model & binding"),
-        "queued" => ("排队调度", "Scheduling"),
-        "tool" => ("工具执行", "Running tools"),
-        "admission" => ("核对权限", "Checking access"),
-        "selection" | "model_load" => ("加载模型", "Loading model"),
-        "profile" | "config" => ("读取配置", "Reading settings"),
-        "oauth" | "helper_lookup" | "helper_spawn" | "helper_get" => {
-            ("核对凭据", "Checking credentials")
-        }
-        "verification" => ("核验结果", "Verifying results"),
-        "timeline" => ("保存记录", "Saving history"),
-        "lease_recovery" => ("恢复任务", "Recovering task"),
-        "running" | "stream_response" | "codex_turn" | "acp_turn" | "claude_turn" => {
-            ("生成回复", "Generating reply")
-        }
-        _ => ("阶段未记录", "Stage unavailable"),
-    };
-    if zh { cn } else { en }
-}
-
 pub(super) fn install(
     ws: String,
     messages: Signal<crate::state::History<ConversationMessage>>,

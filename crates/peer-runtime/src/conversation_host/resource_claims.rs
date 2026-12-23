@@ -295,6 +295,28 @@ impl Host<'_> {
         effect: &dyn PreparedEffect,
     ) -> Result<Vec<ExecutionResourceScope>, HostError> {
         let scopes = effect.scopes()?;
+        if let Some(facts) = effect.write_scope_facts()
+            && (facts["kind"] == "external_write" || facts["kind"] == "recoverable_cleanup")
+        {
+            if effect.permission() != ProviderPermission::FileWrite
+                || !effect.requires_once_approval()
+                || self.direct_remote
+                || self.direct_background
+                || self.automation_policy.is_some()
+                || self.access.bot_principal()?.is_none()
+                || self.worker.is_some()
+                || self.is_managed_worktree_checkout()
+                || !(self.surface == ExecutionSurface::DirectTurn || self.managed_worker())
+                || self
+                    .delegated_contract
+                    .as_ref()
+                    .is_some_and(|c| c.read_only)
+                || scopes.is_empty() || !facts["fileReview"]["items"].as_array().is_some_and(|items|items.len()==scopes.len() && items.iter().zip(&scopes).all(|(i,s)|matches!(s,ExecutionResourceScope::File{path} if i["path"]==*path)))
+            {
+                return Err(HostError("execution_resource_scope_denied"));
+            }
+            return Ok(scopes);
+        }
         if self.surface != ExecutionSurface::DirectTurn && !self.managed_worker() {
             return Ok(scopes);
         }

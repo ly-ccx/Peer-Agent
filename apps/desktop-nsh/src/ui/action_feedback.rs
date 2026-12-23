@@ -10,6 +10,13 @@ pub(super) fn notice(b: &RuntimeBridge, zh: &str, en: &str) {
     })
 }
 pub(super) fn copy(b: Arc<RuntimeBridge>, value: String) {
+    copy_with_feedback(b, value, None);
+}
+pub(super) fn copy_with_feedback(
+    b: Arc<RuntimeBridge>,
+    value: String,
+    local: Option<Signal<bool>>,
+) {
     let write = set_clipboard_text(value.clone());
     let _job = spawn(async move {
         let ok = match write.await {
@@ -17,7 +24,14 @@ pub(super) fn copy(b: Arc<RuntimeBridge>, value: String) {
             ClipboardWrite::Requested => clipboard_text().await == value,
             _ => false,
         };
-        if ok {
+        if let Some(feedback) = local
+            && ok
+        {
+            if feedback.try_set(true) {
+                nsh_core::element::timer(std::time::Duration::from_millis(1500)).await;
+                feedback.try_set(false);
+            }
+        } else if ok {
             notice(&b, "已复制到剪贴板", "Copied to clipboard")
         } else {
             notice(&b, "复制失败，请重试", "Copy failed. Try again.")
@@ -27,7 +41,9 @@ pub(super) fn copy(b: Arc<RuntimeBridge>, value: String) {
 #[derive(Clone)]
 pub(super) struct LocalLink(pub Rc<dyn Fn(String)>);
 pub(super) fn link(b: Arc<RuntimeBridge>) -> Rc<dyn Fn(String)> {
-    let local = use_context::<LocalLink>();
+    routed_link(b, use_context::<LocalLink>())
+}
+pub(super) fn routed_link(b: Arc<RuntimeBridge>, local: Option<LocalLink>) -> Rc<dyn Fn(String)> {
     Rc::new(move |url| {
         let Some(link) = reqwest::Url::parse(&url)
             .ok()
@@ -38,7 +54,7 @@ pub(super) fn link(b: Arc<RuntimeBridge>) -> Rc<dyn Fn(String)> {
             }
             return notice(
                 &b,
-                "当前对话未绑定工作区。",
+                "当前窗口无法打开本地链接，请在工作台中打开。",
                 "No workspace is bound to this conversation.",
             );
         };

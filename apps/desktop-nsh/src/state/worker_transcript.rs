@@ -9,6 +9,17 @@ pub(crate) struct Transcript {
     pub live: Option<Arc<Value>>,
     pub error: Option<String>,
 }
+pub(crate) fn source_time(row: &Value) -> Option<String> {
+    ["createdAt", "at", "timestamp"]
+        .into_iter()
+        .find_map(|key| {
+            let raw = row[key]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| row[key].as_i64().map(|v| v.to_string()))?;
+            crate::local_time::instant(&raw).map(|_| raw)
+        })
+}
 impl Transcript {
     pub fn apply(&mut self, page: Value, tail: Value, older: bool) {
         self.error = None;
@@ -24,6 +35,17 @@ impl Transcript {
                 let Some(id) = v["id"].as_str().filter(|s| !s.is_empty()) else {
                     continue;
                 };
+                let mut v = v.clone();
+                if source_time(&v).is_none()
+                    && let Some(at) = self
+                        .rows
+                        .iter()
+                        .chain(self.live.iter())
+                        .find(|r| r["id"] == id)
+                        .and_then(|r| source_time(r))
+                {
+                    v["createdAt"] = json!(at);
+                }
                 if let Some(old) = self.rows.iter_mut().find(|r| r["id"] == id) {
                     if !older {
                         *old = Arc::new(v.clone());
@@ -47,6 +69,11 @@ impl Transcript {
         if stream == self.stream && revision < self.rev {
             return;
         }
+        let prior = self
+            .live
+            .as_ref()
+            .filter(|_| self.stream == stream)
+            .cloned();
         self.stream = stream.into();
         self.rev = revision;
         self.live = None;
@@ -74,16 +101,13 @@ impl Transcript {
                     })
             })
         });
+        let at = prior
+            .filter(|v| v["id"] == id)
+            .and_then(|v| source_time(&v))
+            .or_else(|| source_time(&tail));
         self.live = Some(Arc::new(
-            json!({"id":id,"role":"assistant","content":tail["accumulatedText"],"segments":parts,"live":tail["isStreaming"],"interrupted":tail["interrupted"]}),
+            json!({"createdAt":at,"streamFailure":tail["streamFailure"],"id":id,"turnId":tail["turnId"],"role":"assistant","content":tail["accumulatedText"],"segments":parts,"live":tail["isStreaming"],"interrupted":tail["interrupted"]}),
         ));
-    }
-    pub fn get(&self, i: usize) -> Option<&Arc<Value>> {
-        if i == self.rows.len() {
-            self.live.as_ref()
-        } else {
-            self.rows.get(i)
-        }
     }
 }
 #[test]
@@ -106,4 +130,158 @@ fn history_owns_settled_id_and_reset_replaces_tail() {
         false,
     );
     assert!(t.live.is_none());
+}
+
+// Group the presentation only. Keep raw message IDs for pagination and live reconciliation.
+impl Transcript {
+    pub(crate) fn turns(&self) -> Vec<Arc<Value>> {
+        let mut out: Vec<Arc<Value>> = vec![];
+        for m in self.rows.iter().chain(self.live.iter()) {
+            let content = m["content"].as_str().unwrap_or_default().trim();
+            if m["role"] != "assistant" {
+                if !content.is_empty() {
+                    out.push(m.clone())
+                }
+                continue;
+            }
+            let mut parts = m["segments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|s| {
+                    s["type"] == "tool-call"
+                        || matches!(s["type"].as_str(), Some("text" | "thinking"))
+                            && s["content"].as_str().is_some_and(|s| !s.trim().is_empty())
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if !content.is_empty() && !parts.iter().any(|s| s["type"] == "text") {
+                parts.push(json!({"type":"text","content":content}));
+            }
+            if parts.is_empty() && m["interrupted"] != true && !m["streamFailure"].is_object() {
+                continue;
+            }
+            if let Some(prev) = out.last_mut()
+                && prev["role"] == "assistant"
+                && prev["interrupted"] != true
+                && !prev["streamFailure"].is_object()
+                && (m["turnId"].is_null()
+                    || prev["turnId"].is_null()
+                    || m["turnId"] == prev["turnId"])
+            {
+                let group = Arc::make_mut(prev);
+                if group["turnId"].is_null() {
+                    group["turnId"] = m["turnId"].clone()
+                }
+                if source_time(group).is_none() {
+                    group["createdAt"] = json!(source_time(m));
+                }
+                let segments = group["segments"].as_array_mut().unwrap();
+                // A cumulative tail can repeat previously persisted prose and reasoning
+                // after its tool IDs have already been reconciled. Keep distinct turns.
+                if self.live.as_ref().is_some_and(|live| Arc::ptr_eq(live, m))
+                    || m["turnId"].is_string()
+                {
+                    let mut prior = segments.iter().filter(|s| s["type"] != "tool-call");
+                    let mut prefix = 0;
+                    for seg in &parts {
+                        if seg["type"] == "tool-call" {
+                            break;
+                        }
+                        if !prior.next().is_some_and(|old| {
+                            old["type"] == seg["type"] && old["content"] == seg["content"]
+                        }) {
+                            break;
+                        }
+                        prefix += 1;
+                    }
+                    if prefix > 1
+                        || (prefix == 1
+                            && self.live.as_ref().is_some_and(|live| Arc::ptr_eq(live, m)))
+                    {
+                        parts.drain(..prefix);
+                    }
+                }
+                segments.extend(parts);
+                for k in ["live", "interrupted", "streamFailure"] {
+                    group[k] = m[k].clone()
+                }
+            } else {
+                let mut row = (**m).clone();
+                row["segments"] = Value::Array(parts);
+                out.push(Arc::new(row))
+            }
+        }
+        out
+    }
+}
+#[test]
+fn groups_visible_segments_without_mutating_history() {
+    let mut t = Transcript::default();
+    t.apply(json!({"window":[{"id":"empty","role":"assistant","content":"  "},{"id":"a","role":"assistant","segments":[{"type":"thinking","content":"plan"},{"type":"text","content":" "}]},{"id":"b","role":"assistant","turnId":"1","content":"done"},{"id":"c","role":"assistant","turnId":"2","content":"next"}]}),Value::Null,false);
+    let turns = t.turns();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["segments"].as_array().unwrap().len(), 2);
+    assert_eq!(t.rows.len(), 4);
+}
+
+#[test]
+fn cumulative_tail_does_not_duplicate_prose_or_thinking_across_tool_rows() {
+    let mut t = Transcript::default();
+    let mut parts = vec![json!({"type":"text","content":"我先读取权威规格文件。"})];
+    for i in 0..4 {
+        parts.push(json!({"type":"tool-call","toolCallId":i.to_string()}));
+        parts.push(json!({"type":"thinking","content":format!("plan {i}")}));
+    }
+    let page = json!({"window":[{"role":"assistant","id":"saved","turnId":"a","segments":parts}]});
+    parts.push(json!({"type":"text","content":"done"}));
+    t.apply(
+        page,
+        json!({"streamId":"live","turnId":"a","segments":parts}),
+        false,
+    );
+    let rows = t.turns();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["segments"], json!(parts));
+    t.apply(
+        Value::Null,
+        json!({"streamId":"next","turnId":"b","segments":parts}),
+        false,
+    );
+    assert_eq!(t.turns().len(), 2);
+}
+
+#[test]
+fn worker_times_keep_source_through_settlement() {
+    use chrono::{DateTime, Local};
+    for stamp in [
+        "2026-12-23T03:55:00Z",
+        "2026-12-23T11:55:00+08:00",
+        "2026-12-23T23:59:00Z",
+    ] {
+        let dt = DateTime::parse_from_rfc3339(stamp).unwrap();
+        for value in [
+            json!(stamp),
+            json!(dt.timestamp_millis()),
+            json!(dt.timestamp_millis().to_string()),
+        ] {
+            let mut t = Transcript::default();
+            t.apply(
+                Value::Null,
+                json!({"streamId":"a","assistantMessageId":"id","at":value}),
+                false,
+            );
+            t.apply(
+                Value::Null,
+                json!({"streamId":"a","assistantMessageId":"id","streamRevision":1}),
+                false,
+            );
+            t.apply(json!({"window":[{"id":"id"}]}), Value::Null, false);
+            assert_eq!(
+                crate::local_time::display(&source_time(&t.rows[0]).unwrap()),
+                dt.with_timezone(&Local).format("%H:%M").to_string()
+            );
+        }
+    }
+    assert!(source_time(&json!({"createdAt":"invalid"})).is_none());
 }

@@ -110,7 +110,7 @@ try {
   for (const entry of catalog) {
     for (const path of [entry.path, ...entry.aliases] as string[][]) {
       if (!path.length || path[0].startsWith('-')) continue;
-      if (path[0] === 'bot') commands.set('bot', 'Compatibility alias for bots matter');
+      if (path[0] === 'bot' && !commands.has('bot')) commands.set('bot', 'Compatibility alias for bots matter');
       for (let i = 1; i < path.length; i++) {
         const parent = path.slice(0, i).join(' ');
         add(parent, [...(children.get(parent) ?? []), path[i]]);

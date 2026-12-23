@@ -2,7 +2,7 @@
 //! divider lines, zero bare transparent blocks, inline autosave,
 //! coordinated with `OverlayAirspaceCoordinator` via `OVERLAY_BOT_DRAWER`):
 //! 1. 概况与身份 (`CatAvatarWorkshop`, display name, role description, workspace path);
-//! 2. 大脑与能力 (Unified Wave 2 3-in-1 Engine/Model/Effort selector, access scope, instructions);
+//! 2. 大脑与能力 (Unified Wave 2 3-in-1 Engine/Model/Effort selector, instructions);
 //! 3. 记忆 (Global/Project switches, `MEMORY.md` & `topics/` list, Pending Review Suggestions);
 //! 4. 规则与权限 (Bot-scoped standing rules & revoke);
 //! 5. 任务与历史 (Active matters summary & quick actions).
@@ -20,7 +20,7 @@ use nsh_core::{
 use crate::{
     rpc::{
         BotAvatarModel, BotListItem, BotMemoryState, ProjectionSnapshot, RuntimeBinding,
-        RuntimeCatalogState, VaultApprovalRuleItem, WorkspaceAccessLevel,
+        RuntimeCatalogState, VaultApprovalRuleItem,
     },
     ui::{
         airspace::OverlayAirspaceCoordinator,
@@ -85,8 +85,7 @@ pub struct BotDrawerCallbacks {
     pub on_save_profile: SaveProfile,
     pub on_instructions: Rc<dyn Fn()>,
     pub on_tools: Rc<dyn Fn(bool)>,
-    pub on_switch_runtime: Rc<dyn Fn(RuntimeBinding, std::time::Instant)>,
-    pub on_set_access: Rc<dyn Fn(WorkspaceAccessLevel)>,
+    pub on_switch_runtime: Rc<dyn Fn(RuntimeBinding)>,
     pub on_set_memory_switches: Rc<dyn Fn(bool, bool)>,
     pub on_resolve_candidate: Rc<dyn Fn(String, bool)>,
     pub on_revoke_rule: Rc<dyn Fn(String)>,
@@ -102,7 +101,6 @@ pub fn bot_settings_drawer_overlay(
     bot: BotListItem,
     custom_avatar_url: Option<String>,
     runtime_catalog: RuntimeCatalogState,
-    access_level: WorkspaceAccessLevel,
     memory_state: BotMemoryState,
     approval_rules: Vec<VaultApprovalRuleItem>,
     projection: Option<ProjectionSnapshot>,
@@ -118,41 +116,31 @@ pub fn bot_settings_drawer_overlay(
     let ws = bot.workspace_id.clone();
     let global = bot.is_global();
     let send = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
+    let roster_ws = ws.clone();
     let ws_bind = ws.clone();
-    let default_binding = bot.profile.runtime_binding.clone();
+    let default_binding = bot
+        .active_runtime_binding
+        .clone()
+        .or_else(|| bot.profile.runtime_binding.clone());
     let ws_runtime = ws.clone();
     let ws_memory = ws.clone();
     let ws_path = ws.clone();
     let spec_sig = signal(bot.avatar_spec());
     let custom_img_sig = signal(custom_avatar_url);
-    let ws_access = ws.clone();
     let global_mem_sig = signal(memory_state.global_memory_enabled);
     let proj_mem_sig = signal(memory_state.project_memory_enabled);
     let runtime_anchor = signal(nsh_core::element::element_ref());
     let runtime_pop_open = signal(false);
     let pending = signal(None::<std::time::Instant>);
-    let runtime_edit = signal(None::<(std::time::Instant, RuntimeBinding)>);
     let unsaved = signal(false);
     let profile_key = (ws.clone(), false);
-    let runtime_key = (ws.clone(), true);
     effect(move || {
         if let Some(s) = surface {
-            let (profile, runtime) = s.0.with(|s| {
-                (
-                    s.profile_results.get(&profile_key).copied(),
-                    s.profile_results.get(&runtime_key).copied(),
-                )
-            });
+            let profile = s.0.with(|s| s.profile_results.get(&profile_key).copied());
             if let Some((edit, saved)) = profile
                 && pending.get_untracked() == Some(edit)
             {
                 pending.set(None);
-                unsaved.set(!saved);
-            }
-            if let Some((edit, saved)) = runtime
-                && runtime_edit.with_untracked(|v| v.as_ref().is_some_and(|(rev, _)| *rev == edit))
-            {
-                runtime_edit.set(None);
                 unsaved.set(!saved);
             }
         }
@@ -167,21 +155,8 @@ pub fn bot_settings_drawer_overlay(
         }
     });
 
-    let bot_binding = computed(move || {
-        if let Some((_, binding)) = runtime_edit.get() {
-            return Some(binding);
-        }
-        surface
-            .and_then(|s| {
-                s.0.with(|s| {
-                    s.bots
-                        .iter()
-                        .find(|b| b.workspace_id == ws_runtime)
-                        .map(|b| b.profile.runtime_binding.clone())
-                })
-            })
-            .unwrap_or_else(|| default_binding.clone())
-    });
+    let bot_binding =
+        crate::ui::runtime_fields::RuntimeFields::binding(ws_runtime, default_binding);
     let path = computed(move || {
         surface
             .and_then(|s| {
@@ -194,19 +169,26 @@ pub fn bot_settings_drawer_overlay(
             })
             .unwrap_or_default()
     });
-    let access = computed(move || {
-        surface
-            .and_then(|s| s.0.with(|s| s.access_policies.get(&ws_access).copied()))
-            .unwrap_or(access_level)
-    });
     let memory_id = ws_memory.clone();
     let memory = computed(move || {
         surface.and_then(|s| s.0.with(|s| s.bot_memories.get(&memory_id).cloned()))
+    });
+    let rule_owner = ws.clone();
+    let folder_owner = ws.clone();
+    let folders = computed(move || {
+        surface
+            .and_then(|s| {
+                s.0.with(|s| s.remembered_directories.get(&folder_owner).cloned())
+            })
+            .unwrap_or_default()
     });
     let rules = computed(move || {
         surface
             .map(|s| s.0.with(|s| s.security_state.approval_rules.clone()))
             .unwrap_or_else(|| approval_rules.clone())
+            .into_iter()
+            .filter(|r| r.workspace_id.as_ref() == Some(&rule_owner))
+            .collect::<Vec<_>>()
     });
     let dirty_name = signal(false);
     let name_version = signal(0u64);
@@ -304,7 +286,7 @@ pub fn bot_settings_drawer_overlay(
                         .text_size(px(FONT_SIZE_MICRO))
                         .text_color(p.state_warn),
                 )
-            } else if pending.get().is_some() || runtime_edit.get().is_some() {
+            } else if pending.get().is_some() {
                 view().child(
                     text(if zh { "保存中…" } else { "Saving…" })
                         .text_size(px(FONT_SIZE_MICRO))
@@ -412,10 +394,17 @@ pub fn bot_settings_drawer_overlay(
                                             if let Ok(Some(paths))=pick_paths(nsh_core::file_dialog::OpenDialog::folders()).await && let Some(path)=paths.first() && let Some(cb)=dispatch{(cb.0)(crate::state::AppCommand::RebindFolder(id,path.to_string_lossy().into_owned()))}
                                         });
                                     })
-                                })))
+                                }))
+                            .when(!folders.get().is_empty(),|mut card|{
+                                for folder in folders.get(){
+                                    let revoke=callbacks.on_revoke_rule.clone();
+                                    card=card.child(settings_row(theme,if zh{"已记住的目录"}else{"Remembered folder"},Some(folder.scope_label),
+                                        icon_button(theme,PeerIconName::Close,13.,26.,if zh{"撤销此目录的写入权限"}else{"Revoke write access"},||false,move||revoke(folder.rule_id.clone()))));
+                                }
+                                card
+                            }))
                 }
                 BotDrawerTab::Brain => {
-                    let set_acc_cb = Rc::clone(&callbacks.on_set_access);
                     let open=callbacks.on_instructions.clone();let caps=callbacks.on_tools.clone();let auto=callbacks.on_tools.clone();
                     view()
                         .w_full()
@@ -425,15 +414,15 @@ pub fn bot_settings_drawer_overlay(
                             settings_section_card(
                                 theme,
                                 if zh {
-                                    "默认执行引擎与思考力度"
+                                    "执行引擎与思考力度"
                                 } else {
-                                    "Default Engine, Model & Effort"
+                                    "Engine, Model & Effort"
                                 },
                                 Some(
                                     if zh {
-                                        "设置这个机器人的默认引擎、模型和思考力度。"
+                                        "设置这个机器人当前使用的执行引擎、模型和思考力度，与主对话输入框实时同步。"
                                     } else {
-                                        "Unified 3-in-1 selector populated dynamically by Peer Core."
+                                        "This bot’s engine, model and effort stay in sync with the main chat."
                                     }
                                     .to_owned(),
                                 ),
@@ -454,14 +443,7 @@ runtime_anchor,
                                 ),
                             )),
                         )
-                        .child(
-                            settings_section_card(
-                                theme,
-                                if zh { "本地执行权限级别" } else { "Local Access Scope" },
-                                None,
-                            )
-                            .child(crate::ui::composer::worktree_pill::access_scope_trigger(theme,strings,access.get(),set_acc_cb,airspace,false)),
-                        )
+                        .child(super::subagent_roster::card(theme,strings,roster_ws.clone(),runtime_catalog.clone(),airspace))
                         .child(settings_section_card(theme,if zh{"指示与工具"}else{"Instructions and tools"},None)
                             .child(settings_row(theme,if zh{"全局工作指示"}else{"Global instructions"},Some(if zh{"适用于所有机器人"}else{"Applies to all bots"}.into()),secondary_button(theme,if zh{"编辑"}else{"Edit"},None,move||open())))
                             .child(settings_row(theme,if zh{"技能与 MCP 服务"}else{"Skills & MCP"},None,secondary_button(theme,if zh{"管理"}else{"Manage"},None,move||caps(false))))
@@ -700,13 +682,7 @@ runtime_anchor,
             }
         })));
 
-    let commit = callbacks.on_switch_runtime;
-    let rt_commit: Rc<dyn Fn(RuntimeBinding)> = Rc::new(move |binding| {
-        let edit = std::time::Instant::now();
-        runtime_edit.set(Some((edit, binding.clone())));
-        unsaved.set(false);
-        commit(binding, edit);
-    });
+    let rt_commit = callbacks.on_switch_runtime;
     let picker_motion = crate::ui::motion::Presence::popover(move || runtime_pop_open.get());
     let rt_popover = when(
         move || picker_motion.mounted.get(),

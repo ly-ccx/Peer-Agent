@@ -29,18 +29,103 @@ pub enum TaskFailure {
 impl TaskRequest<'_> {
     pub async fn execute(self, cancel: &CancellationToken) -> Result<String, TaskFailure> {
         use TaskFailure::*;
-        let (mut binding, instance) = RuntimeInstanceStore::new(self.home)
+        let (binding, instance) = RuntimeInstanceStore::new(self.home)
             .freeze_worker(None, Some(self.binding))
             .map_err(|_| Unavailable)?;
+        let turn = match &self.claim {
+            TransportClaim::Gate(t) => t.attempt.clone(),
+            TransportClaim::Mail(t) => t.attempt.clone(),
+            TransportClaim::Input(t) => t.turn.clone(),
+        };
+        let run = self.claim.run().to_owned();
+        let attempt = self.claim.attempt().to_owned();
+        let workspace = self.claim.workspace().to_owned();
+        let matter = self.claim.matter().map(str::to_owned);
+        let request = IsolatedRequest {
+            home: self.home,
+            logical: self.logical,
+            workspace: &workspace,
+            binding: &binding,
+            model_selection: self.model_selection,
+            prompt: self.prompt,
+            authority: self.authority,
+        };
+        let response = request
+            .drive(
+                &instance,
+                EpisodeScope {
+                    run,
+                    attempt,
+                    turn,
+                    matter,
+                    transcript: HarnessTranscript::task(self.home, self.logical, self.claim),
+                },
+                cancel,
+            )
+            .await?;
+        let candidate: Candidate = serde_json::from_str(&response).map_err(|_| Failed)?;
+        checked_reply(candidate.reply)
+    }
+}
+
+fn checked_reply(reply: String) -> Result<String, TaskFailure> {
+    if reply.trim().is_empty() || reply.len() > 16384 {
+        return Err(TaskFailure::Failed);
+    }
+    Ok(reply)
+}
+struct EpisodeScope {
+    run: String,
+    attempt: String,
+    turn: String,
+    matter: Option<String>,
+    transcript: HarnessTranscript,
+}
+pub struct IsolatedRequest<'a> {
+    pub home: &'a Path,
+    pub logical: &'a str,
+    pub workspace: &'a str,
+    pub binding: &'a RuntimeBinding,
+    pub model_selection: Option<&'a serde_json::Value>,
+    pub prompt: &'a str,
+    pub authority: &'a (dyn Fn() -> bool + Send + Sync),
+}
+impl IsolatedRequest<'_> {
+    pub async fn group_speaker(
+        self,
+        instance: &crate::manifest::FrozenRuntimeInstance,
+        cancel: &CancellationToken,
+    ) -> Result<String, TaskFailure> {
+        let transcript = HarnessTranscript::group_speaker(self.home, self.logical, self.workspace)
+            .map_err(|_| TaskFailure::Unavailable)?;
+        let id = format!("speaker-{}", self.logical);
+        let scope = EpisodeScope {
+            run: id.clone(),
+            attempt: id.clone(),
+            turn: id,
+            matter: None,
+            transcript,
+        };
+        checked_reply(self.drive(instance, scope, cancel).await?)
+    }
+    async fn drive(
+        self,
+        instance: &crate::manifest::FrozenRuntimeInstance,
+        scope: EpisodeScope,
+        cancel: &CancellationToken,
+    ) -> Result<String, TaskFailure> {
+        use TaskFailure::*;
+        let mut binding = self.binding.clone();
         let permission = RuntimePermissionTranslator::ReadOnly;
         if !(self.authority)() || cancel.is_cancelled() {
             return Err(Unavailable);
         }
-        admit_worker_instance(&instance, &binding, permission)
+        admit_worker_instance(instance, &binding, permission)
             .await
             .map_err(|_| Unavailable)?;
         let directory = tempfile::tempdir().map_err(|_| Unavailable)?;
         let mut identity = RuntimeFrozenIdentity {
+            control_fingerprint: None,
             fast_mode: binding.fast_mode,
             run_runtime_kind: instance.kind(),
             runtime_instance_id: instance.instance.settings.instance_id.clone(),
@@ -58,22 +143,18 @@ impl TaskRequest<'_> {
             account_scope: None,
             account_usage_revision: None,
             worktree_id: None,
-            run_id: self.claim.run().to_owned(),
-            turn_id: match &self.claim {
-                TransportClaim::Gate(t) => t.attempt.clone(),
-                TransportClaim::Mail(t) => t.attempt.clone(),
-                TransportClaim::Input(t) => t.turn.clone(),
-            },
-            attempt_id: self.claim.attempt().to_owned(),
+            run_id: scope.run,
+            turn_id: scope.turn,
+            attempt_id: scope.attempt,
         };
         let resources = ExternalLaunchResources::prepare(
             ExternalGatewayRequest {
                 home: self.home,
                 conversation: self.logical,
-                workspace: self.claim.workspace(),
-                matter: self.claim.matter(),
+                workspace: self.workspace,
+                matter: scope.matter.as_deref(),
                 role: "project_agent",
-                instance: &instance,
+                instance,
                 identity: &identity,
                 model_selection: self.model_selection,
             },
@@ -91,7 +172,7 @@ impl TaskRequest<'_> {
             primary: None,
             home: self.home,
             cwd: directory.path(),
-            instance: &instance,
+            instance,
             binding: &binding,
             permissions: permission,
             resume: None,
@@ -126,7 +207,7 @@ impl TaskRequest<'_> {
         let episode = WorkerEpisode {
             tools: None,
             identity,
-            transcript: HarnessTranscript::task(self.home, self.logical, self.claim),
+            transcript: scope.transcript,
             prompt: self.prompt,
             prompt_without_control: None,
             cancel,
@@ -135,13 +216,7 @@ impl TaskRequest<'_> {
             observe: &mut observe,
         };
         match resources.run(transport.run(&bridge, episode)).await {
-            Ok(WorkerCompletion::Completed) if !invalid && (self.authority)() => {
-                let candidate: Candidate = serde_json::from_str(&response).map_err(|_| Failed)?;
-                if candidate.reply.trim().is_empty() || candidate.reply.len() > 16384 {
-                    return Err(Failed);
-                }
-                Ok(candidate.reply)
-            }
+            Ok(WorkerCompletion::Completed) if !invalid && (self.authority)() => Ok(response),
             Ok(WorkerCompletion::Failed) => Err(Failed),
             _ => Err(Unknown),
         }

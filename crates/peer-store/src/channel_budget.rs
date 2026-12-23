@@ -238,11 +238,11 @@ fn summarize(
         .flatten()
         .filter_map(|m| Some((m["id"].as_str()?, m["groupId"].as_str()?)))
         .collect();
-    let row_group = |row: &Value| {
-        row["groupId"]
-            .as_str()
+    let row_group = |row: &crate::usage_queries::UsageFact| {
+        row.group
+            .as_deref()
             .or_else(|| {
-                let id = row["modelProviderId"].as_str()?;
+                let id = row.provider.as_deref()?;
                 Some(
                     model_groups
                         .get(id)
@@ -253,10 +253,10 @@ fn summarize(
             })
             .map(str::to_owned)
     };
-    let in_window = |at: &Value| at.as_str().and_then(utc).map(|at| at >= start && at < now);
+    let in_window = |at: Option<&str>| at.and_then(utc).map(|at| at >= start && at < now);
 
     for row in &log.rows {
-        if let Some(requests) = row["requestBreakdown"].as_array().filter(|r| !r.is_empty()) {
+        if let Some(requests) = row.breakdown.as_deref().filter(|r| !r.is_empty()) {
             for request in requests {
                 let Some(id) = request["id"].as_str() else {
                     spend.has_gaps = true;
@@ -268,7 +268,7 @@ fn summarize(
                 {
                     continue;
                 }
-                match in_window(&request["at"]) {
+                match in_window(request["at"].as_str()) {
                     Some(true) if seen.insert(id) => {
                         spend.observe(&request["estimatedCostUsd"], 1)?
                     }
@@ -277,11 +277,11 @@ fn summarize(
                 }
             }
             // A count mismatch records observations the writer could not attribute.
-            if let Some(count) = row["providerRequestCount"].as_u64()
+            if let Some(count) = row.count
                 && count > requests.len() as u64
                 && row_group(row).is_some_and(|id| group_ids.contains(id.as_str()))
             {
-                match in_window(&row["at"]) {
+                match in_window(row.at.as_deref()) {
                     Some(true) => spend.observe(&Value::Null, count - requests.len() as u64)?,
                     None => spend.has_gaps = true,
                     Some(false) => {}
@@ -292,14 +292,8 @@ fn summarize(
         if !row_group(row).is_some_and(|id| group_ids.contains(id.as_str())) {
             continue;
         }
-        match in_window(&row["at"]) {
-            Some(true) => spend.observe(
-                &row["estimatedCostUsd"],
-                row["providerRequestCount"]
-                    .as_u64()
-                    .unwrap_or(1)
-                    .clamp(1, 1_000_000),
-            )?,
+        match in_window(row.at.as_deref()) {
+            Some(true) => spend.observe(&row.cost, row.count.unwrap_or(1).clamp(1, 1_000_000))?,
             None => spend.has_gaps = true,
             _ => {}
         }

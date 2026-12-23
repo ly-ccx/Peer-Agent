@@ -341,6 +341,18 @@ impl SessionSupervisor {
                 self.publish_isolation_result(plan)?;
                 return Ok(self.summarize(plan));
             }
+        } else if (requested == "none" || plan["delegationOrigin"]["readOnly"] == true)
+            && target_repo.is_none()
+            && base_ref.is_none()
+            && review_commit.is_none()
+            && !prior["repoKey"].is_string()
+            && !prior["isolationDiagnostic"]["repoInput"].is_string()
+            && !prior["pendingReviewCommit"].is_string()
+            && !prior["pendingBaseRef"].is_string()
+            && requested != "worktree"
+        {
+            worktree::workbench::guard_path(&self.data_home, workspace, Path::new(""), "")?;
+            plan["deliveryBinding"] = worktree::in_place_binding(requested, workspace);
         } else {
             let target_repo = target_repo
                 .or_else(|| prior["repoKey"].as_str())

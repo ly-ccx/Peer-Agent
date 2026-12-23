@@ -75,7 +75,7 @@ pub(super) async fn probe() -> SandboxProbe {
     }
 }
 
-fn trusted_bwrap() -> Option<PathBuf> {
+pub(super) fn trusted_bwrap() -> Option<PathBuf> {
     ["/usr/bin/bwrap", "/bin/bwrap"]
         .into_iter()
         .find_map(|path| {

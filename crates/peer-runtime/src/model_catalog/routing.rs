@@ -55,6 +55,70 @@ fn peer_target(value: &Value, parameters: &Value) -> Option<RoutingTargetBinding
     .filter(|target| target.model_id.is_some())
 }
 
+pub fn new_bot_defaults(home: &Path) -> Option<peer_protocol::model_routing::NewBotDefaults> {
+    serde_json::from_value(
+        read_settings_model_routing(home)?
+            .get("newBotDefaults")?
+            .clone(),
+    )
+    .ok()
+}
+
+pub fn new_bot_binding(
+    home: &Path,
+    defaults: &peer_protocol::model_routing::NewBotDefaults,
+    policy: Option<&Value>,
+    external: bool,
+) -> Option<RuntimeBinding> {
+    for target in defaults
+        .primary_target
+        .iter()
+        .chain(&defaults.fallback_targets)
+    {
+        if target.runtime_id() == PEER_ROUTING_RUNTIME {
+            if let Some(c) = native_candidate(home, "project_agent", policy, target, false) {
+                return Some(RuntimeBinding {
+                    kind: RuntimeKind::Peer,
+                    instance_id: Some("peer-builtin".into()),
+                    model: Some(format!("{}::{}", c.entry.provider_id, c.entry.model_id)),
+                    effort: target.reasoning_effort.clone(),
+                    fast_mode: target.fast_mode,
+                    ..Default::default()
+                });
+            }
+        } else if external
+            && let Some(RoutedRoleTarget::External { binding, .. }) =
+                external_candidate(home, "project_agent", policy, target, false)
+        {
+            return Some(binding);
+        }
+    }
+    None
+}
+
+pub fn background_candidate(
+    home: &Path,
+    role: &str,
+    policy: Option<&Value>,
+    binding: &RuntimeBinding,
+) -> Option<ExecSelection> {
+    if !matches!(
+        role,
+        "memory_curator" | "objective_probe" | "compactor" | "visual_verifier"
+    ) || binding.kind != RuntimeKind::Peer
+        || binding.model.is_none()
+        || role_model_setting(role, policy, read_settings_model_routing(home).as_ref()).is_some()
+    {
+        return None;
+    }
+    let current = resolve_harness_model(home, "project_agent", policy, binding).ok()?;
+    let target = RoutingTargetBinding {
+        model_id: Some(current.entry.entry_id.unwrap_or(current.entry.provider_id)),
+        reasoning_effort: binding.effort.clone(),
+        ..Default::default()
+    };
+    native_candidate(home, role, policy, &target, role == "visual_verifier")
+}
 fn configured_route(home: &Path, role: &str, policy: Option<&Value>) -> Option<Route> {
     let routing = read_settings_model_routing(home);
     let setting = role_model_setting(role, policy, routing.as_ref());
@@ -112,7 +176,7 @@ fn apply_role_parameters(target: &mut RoutingTargetBinding, setting: &Value) {
     }
 }
 
-fn scope_allows(policy: Option<&Value>, id: &str, family: &str, local: bool) -> bool {
+pub fn scope_allows(policy: Option<&Value>, id: &str, family: &str, local: bool) -> bool {
     let Some(scope) = policy.and_then(|policy| policy.get("scope")) else {
         return true;
     };

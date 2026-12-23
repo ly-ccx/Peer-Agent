@@ -14,7 +14,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::HashMap,
+    collections::VecDeque,
     sync::{OnceLock, RwLock},
 };
 
@@ -1029,18 +1029,22 @@ struct CatCacheKey {
 }
 
 fn cached_cat_svg(spec: BotAvatarSpec, dark: bool, mood: CatMood) -> ImageSrc {
-    static CACHE: OnceLock<RwLock<HashMap<CatCacheKey, ImageSrc>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    static CACHE: OnceLock<RwLock<VecDeque<(CatCacheKey, ImageSrc)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(VecDeque::new()));
     let key = CatCacheKey { spec, dark, mood };
-    if let Ok(guard) = cache.read()
-        && let Some(src) = guard.get(&key)
+    if let Ok(mut guard) = cache.write()
+        && let Some(i) = guard.iter().position(|(k, _)| k == &key)
+        && let Some(item) = guard.remove(i)
     {
-        return src.clone();
+        let src = item.1.clone();
+        guard.push_front(item);
+        return src;
     }
     let markup = cat_avatar_svg(&spec, dark, mood);
     let src = ImageSrc::svg_markup(&markup);
     if let Ok(mut guard) = cache.write() {
-        guard.insert(key, src.clone());
+        guard.push_front((key, src.clone()));
+        guard.truncate(256);
     }
     src
 }

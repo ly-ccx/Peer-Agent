@@ -441,6 +441,11 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        // Descriptor publication only guarantees transport availability. The
+        // first lease RPC waits for recovery of the previous generation.
+        let mut ready_client = connect(home.path()).await.unwrap();
+        assert!(snapshot(&mut ready_client).await.unwrap().leases.is_empty());
+        drop(ready_client);
         let bus = BotBus::open(home.path()).unwrap();
         let result = HostResourceLease(&bus)
             .request(&bot, "build", HostResourceKind::GpuExclusive, 60_000, false)

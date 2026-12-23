@@ -81,6 +81,7 @@ async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
         let frozen =
             std::path::Path::new(plan["deliveryBinding"]["worktreePath"].as_str().unwrap());
         let binding = |operation: &str, review_commit| RunBinding {
+            roster: None,
             requested_contract: RunBinding::from_previous(
                 &plan["delegationOrigin"],
                 &plan["deliveryBinding"],

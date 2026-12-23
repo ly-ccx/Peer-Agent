@@ -64,7 +64,7 @@ fn offline_contract_and_public_roots_are_bidirectional() {
     for (family, actions) in [
         (
             "matter",
-            "list show create update ask answer resolve cancel handoff spec-write",
+            "list show create update ask answer cite-reply resolve cancel handoff spec-write",
         ),
         ("worker", "list show read start stop abandon"),
         (
@@ -98,6 +98,7 @@ async fn managed_cli_never_falls_back_to_owner_on_denial_or_revocation() {
     let server = PeerControlMcpServer::mount(
         ManifestCatalog::get("codex").unwrap(),
         McpScopeSpec {
+            group_principal: None,
             bot_id: "bot".into(),
             workspace_id: "workspace".into(),
             run_id: "run".into(),

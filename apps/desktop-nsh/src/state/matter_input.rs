@@ -40,7 +40,7 @@ impl Draft {
         Some(match self.mode {
             Mode::Bot => (
                 "project.bot.submitInput",
-                json!({"workspaceId":ws,"matterId":mid,"inputId":self.op,"surface":"desktop","text":text}),
+                json!({"workspaceId":ws,"matterId":mid,"expectedVersion":(revision>0).then_some(revision),"inputId":self.op,"surface":"desktop","text":text}),
             ),
             Mode::Note => (
                 "project.matter.comment",
@@ -144,6 +144,7 @@ fn bot_draft_has_no_worker_target_and_revision_has_checklist() {
     assert_eq!(method, "project.bot.submitInput");
     assert!(p.get("taskRefs").is_none());
     assert_eq!(p["matterId"], "m");
+    assert_eq!(p["expectedVersion"], 2);
     d.mode = Mode::Revision;
     assert_eq!(
         d.request("w", "m", 2, &Value::Null).unwrap().1["mustFix"],

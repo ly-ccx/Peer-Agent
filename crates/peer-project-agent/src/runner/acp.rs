@@ -22,7 +22,7 @@ fn acp_env_timeout_ms(key: &str) -> Option<Duration> {
         .map(Duration::from_millis)
 }
 
-fn check_open_authority(
+pub(super) fn check_open_authority(
     cancel: &CancellationToken,
     admitted: impl FnOnce() -> bool,
 ) -> Result<(), &'static str> {
@@ -160,6 +160,7 @@ impl ProjectAgentRunner {
             return Ok(outcome);
         }
         let mut frozen = previous.clone().unwrap_or_else(|| RuntimeFrozenIdentity {
+            control_fingerprint: None,
             run_runtime_kind: RuntimeKind::Acp,
             runtime_instance_id: settings.instance_id.clone(),
             manifest_id: Some(selection.instance.manifest().id.clone()),
@@ -245,8 +246,15 @@ impl ProjectAgentRunner {
         }
         .launch_resources(&selection.instance, &frozen, cancel)
         .await;
+        let mut authority = peer_runtime::harness::AuthorityGuard::subscribe(
+            &self.data_home,
+            opts.workspace_id,
+            &still_admitted,
+        )
+        .map_err(ProjectError::code)?;
         let run = async {
             let external_launch::ExternalLaunch { resources: launch, control, context_note } = launched?;
+            frozen.control_fingerprint=control.as_ref().and_then(|c|c.fingerprint.clone());
             let gateway_model = launch.model().map(str::to_owned);
             content.gateway = gateway_model.is_some();
             launch.run(async {
@@ -276,7 +284,7 @@ impl ProjectAgentRunner {
                     opts.conversation_id,
                     input,
                     &selection.instance.manifest().id,
-                    same_instance,
+                    |id| same_instance(id) && crate::runtime_binding::same_control(id,&frozen),
                     crate::runtime_binding::ExternalResumeMode::DispatchSession,
                 )?;
                 let has_initial_context = prepared.prompt != input.text;
@@ -289,7 +297,9 @@ impl ProjectAgentRunner {
                     }
                 };
                 let mut lease = Some(acquire(false, &mut content.acp_timeout).await.map_err(ProjectError::code)?);
-                let context_note=if lease.as_mut().is_some_and(|l|l.driver().has_managed_control()) {context_note}else{None};
+                if control.is_some() && !lease.as_mut().is_some_and(|l|l.driver().has_managed_control()) {
+                    return Err(ProjectError::new("runtime_control_http_unavailable","此引擎未提供受控工具连接，尚未发送消息。请检查引擎的 HTTP MCP 支持。"));
+                }
                 let mut prompt = crate::attachments::append_external_text_attachments(
                     external_launch::with_context_note(context_note.as_deref(), prepared.prompt),
                     &prepared_attachments.text_blocks,
@@ -405,20 +415,13 @@ impl ProjectAgentRunner {
                         port.as_mut(), None, &approval_cancel, providers,
                     ).await.map_err(|error| error.0)?);
                     external_launch::admit_external_direct_turn(host, global_bot, remote_turn);
-                    let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
-                    let revoked = async {
-                        loop {
-                            interval.tick().await;
-                            if !still_admitted() { return; }
-                        }
-                    };
-                    tokio::pin!(revoked);
+
                     let (turn_budget, idle_budget) = self.acp_turn_budgets(prepared_input.is_wake);
                     let mut turn_deadline = tokio::time::Instant::now() + turn_budget;
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err("CANCELLED"),
-                        _ = &mut revoked => return Err("runtime_authority_changed"),
+                        _ = authority.revoked(&still_admitted) => return Err("runtime_authority_changed"),
                         dispatch = driver.start(frozen.clone(), transcript, &prompt, &prepared_attachments.images) => dispatch?,
                         _ = tokio::time::sleep_until(turn_deadline) => return Err("runtime_turn_timeout"),
                     }
@@ -433,7 +436,7 @@ impl ProjectAgentRunner {
                         let event = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err("CANCELLED"),
-                            _ = &mut revoked => return Err("runtime_authority_changed"),
+                            _ = authority.revoked(&still_admitted) => return Err("runtime_authority_changed"),
                             event = peer_runtime::harness::drive_managed_engine(host, driver.next()) => event?,
                             _ = tokio::time::sleep_until(wait_deadline) => return Err("runtime_turn_timeout"),
                         };
@@ -450,12 +453,13 @@ impl ProjectAgentRunner {
                                 _ => Err("runtime_acp_turn_failed"),
                             },
                             AcpEvent::Permission(request) => {
+                                authority.revalidate(&still_admitted)?;
                                 let approval_started = tokio::time::Instant::now();
                                 self.project_external_approval(opts.workspace_id, &mut content, true);
                                 let mut observe = |event| self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event);
                                 tokio::select! {
                                     biased;
-                                    _ = &mut revoked => {
+                                    _ = authority.revoked(&still_admitted) => {
                                         approval_cancel.cancel();
                                         return Err("runtime_authority_changed");
                                     }
@@ -518,6 +522,14 @@ impl ProjectAgentRunner {
         }.await;
         content.acp_setup_timing = Some((started_ms, started.elapsed().as_millis() as i64));
 
+        let run = run.and_then(|()| {
+            if cancel.is_cancelled() {
+                return Err(ProjectError::code("CANCELLED"));
+            }
+            authority
+                .revalidate(&still_admitted)
+                .map_err(ProjectError::code)
+        });
         if let Some(code) = interruption_code
             .or_else(|| run.as_ref().err().map(|err| err.code))
             .or_else(|| {
@@ -1293,7 +1305,19 @@ mod tests {
         use std::{fs, os::unix::fs::PermissionsExt};
 
         let binary = home.join(name);
-        fs::write(&binary, script).unwrap();
+        fs::write(
+            &binary,
+            script.replacen(
+                "\n",
+                concat!(
+                    "\n",
+                    include_str!("../../../peer-runtime/tests/fixtures/control-discovery.py"),
+                    "\n"
+                ),
+                1,
+            ),
+        )
+        .unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
         let store = RuntimeInstanceStore::new(home);
         let mut settings = preset(ManifestCatalog::get("opencode").unwrap()).settings;
@@ -1360,9 +1384,10 @@ for raw in sys.stdin:
     frame = json.loads(raw)
     method, id_ = frame.get("method"), frame.get("id")
     if method == "initialize":
-        reply(id_, protocolVersion=1, agentCapabilities={"loadSession": True},
+        reply(id_, protocolVersion=1, agentCapabilities={"loadSession": True,"mcpCapabilities":{"http":True}},
               agentInfo={"name": "fixture", "version": "2.4.5"})
     elif method in ("session/new", "session/load"):
+        discover_control(frame["params"]["mcpServers"])
         reply(id_, sessionId=session, models={"currentModelId": "fixture-model",
               "availableModels": [{"modelId": "fixture-model", "name": "Fixture"}]})
     elif method == "session/prompt":
@@ -1549,9 +1574,10 @@ for raw in sys.stdin:
     frame = json.loads(raw)
     method, id_ = frame.get("method"), frame.get("id")
     if method == "initialize":
-        reply(id_, protocolVersion=1, agentCapabilities={{"loadSession": True}},
+        reply(id_, protocolVersion=1, agentCapabilities={{"loadSession": True,"mcpCapabilities":{{"http":True}}}},
               agentInfo={{"name": "fixture", "version": "2.4.5"}})
     elif method in ("session/new", "session/load"):
+        discover_control(frame["params"]["mcpServers"])
         reply(id_, sessionId=session, models={{"currentModelId": "fixture-model",
               "availableModels": [{{"modelId": "fixture-model", "name": "Fixture"}}]}})
     elif method == "session/prompt":

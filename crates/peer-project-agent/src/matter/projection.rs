@@ -121,12 +121,28 @@ fn project_worker_approval(home: &std::path::Path, scope: &str, run: &mut Value)
 }
 
 fn project_run_host_status(read: &MatterRead<'_>, scope: &str, run: &mut Value) {
-    if let Some(checkpoint) = run_plan_snapshot(read, scope, run)
-        && let Some(identity) = crate::session_projection::frozen_runtime_identity(&checkpoint)
-    {
-        run["attemptId"] = identity["attemptId"].clone();
-        run["runtimeIdentity"] = identity.clone();
+    let checkpoint = run_plan_snapshot(read, scope, run);
+    if let Some(plan) = checkpoint.as_ref() {
+        if let Some(identity) = crate::session_projection::frozen_runtime_identity(plan) {
+            run["attemptId"] = identity["attemptId"].clone();
+            run["runtimeIdentity"] = identity.clone();
+        } else if let Some(fields) = run.as_object_mut() {
+            // An unadmitted epoch has no identity. Older immutable run records
+            // without a checkpoint keep their own explicit launch binding.
+            fields.remove("runtimeIdentity");
+        }
+        let worker = &plan["delegationOrigin"]["modelSelection"]["worker"];
+        for (key, field) in [("model", "modelId"), ("effort", "reasoningEffort")] {
+            if let Some(v) = identity_text(&worker[field], key == "effort") {
+                run[key] = json!(v);
+            }
+        }
     }
+    let summary = summarize_run(run);
+    for key in ["engine", "model", "effort"] {
+        run[key] = summary[key].clone();
+    }
+    run["reasoningEffort"] = run["effort"].clone();
     if run["hostStatus"] == "result_ready"
         && run["resultRevision"].is_string()
         && run["acceptance"]["resultRevision"] == run["resultRevision"]
@@ -227,11 +243,50 @@ fn slice(
     Ok((items, next))
 }
 
+fn identity_text(v: &Value, effort: bool) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| {
+        !s.is_empty()
+            && !matches!(
+                s.to_ascii_lowercase().as_str(),
+                "unknown" | "null" | "n/a" | "-"
+            )
+            && (effort || !s.eq_ignore_ascii_case("default"))
+    })
+}
 pub(crate) fn matter_run_engine(run: &Value) -> Option<&str> {
-    run["runtimeIdentity"]["manifestId"]
-        .as_str()
-        .or_else(|| run["runtimeIdentity"]["runRuntimeKind"].as_str())
-        .or_else(|| run["engine"].as_str())
+    [
+        &run["runtimeIdentity"]["manifestId"],
+        &run["runtimeIdentity"]["runRuntimeKind"],
+        &run["engine"],
+    ]
+    .into_iter()
+    .find_map(|v| identity_text(v, false))
+}
+
+fn current_failure(doc: &Value, run: &Value) -> Option<Value> {
+    let id = run["runId"].as_str().filter(|s| !s.is_empty())?;
+    let session = run["sessionId"].as_str().filter(|s| !s.is_empty())?;
+    let epoch = run["followUpEpoch"].as_u64()?;
+    if matches!(doc["status"].as_str(), Some("cancelled" | "delivered"))
+        || doc["activeRunId"]
+            .as_str()
+            .is_some_and(|active| active != id)
+        || doc["pendingHandoff"].is_object()
+    {
+        return None;
+    }
+    let code = match run["hostStatus"].as_str()? {
+        "awaiting_outcome" => "execution_outcome_unknown",
+        "failed" | "verification_failed" | "blocked" => run["failureReasonCode"]
+            .as_str()
+            .or_else(|| run["failureCode"].as_str())
+            .or_else(|| run["blockReason"].as_str())
+            .unwrap_or("execution_failed"),
+        _ => return None,
+    };
+    Some(
+        json!({"runId":id,"sessionId":session,"followUpEpoch":epoch,"code":code,"diagnosticId":run["diagnosticId"]}),
+    )
 }
 
 pub(super) fn matter_run_live(run: &Value) -> bool {
@@ -254,8 +309,8 @@ pub(crate) fn summarize_run(run: &Value) -> Value {
         "hostStatus": run["hostStatus"].as_str(),
         "phase": run["phase"].as_str().or_else(|| binding["phase"].as_str()),
         "engine": matter_run_engine(run),
-        "model": runtime["model"].as_str().or_else(|| run["model"].as_str()),
-        "effort": runtime["effort"].as_str().or_else(|| run["effort"].as_str()),
+        "model": identity_text(&runtime["model"],false).or_else(||identity_text(&run["model"],false)),
+        "effort": ([&runtime["effort"],&runtime["reasoningEffort"],&run["effort"]].into_iter().find_map(|v|identity_text(v,true))),
         "worktreePath": binding["worktreePath"].as_str().or_else(|| run["worktreePath"].as_str()),
         "branch": binding["branch"].as_str().or_else(|| run["git"]["taskBranch"].as_str()),
         "baseSha": binding["baseSha"].as_str().or_else(|| run["git"]["baseSha"].as_str()),
@@ -715,14 +770,11 @@ impl MatterService {
                 None
             };
             crate::orchestration::project_detail(read, &id, &mut doc)?;
-            let awaiting_approval = runs
-                .first()
+            let awaiting_approval = latest
+                .as_ref()
                 .is_some_and(|r| r["hostStatus"] == "awaiting_approval");
-            let failure_code = runs.first().and_then(|r| {
-                r["failureCode"]
-                    .as_str()
-                    .or_else(|| r["blockReason"].as_str())
-            });
+            let failure = latest.as_ref().and_then(|run| current_failure(&doc, run));
+            let failure_code = failure.as_ref().and_then(|f| f["code"].as_str());
             let doc_snapshot = doc.clone();
             attach_presentation(
                 &self.home,
@@ -749,6 +801,9 @@ impl MatterService {
                 "activities":activities, "nextActivitySeq":next_activity,"lastActivitySeq":last,
                 "activityPage":activity_page,
             });
+            if offset == 0 {
+                detail["currentFailure"] = json!(failure);
+            }
             if include_active_run {
                 detail["activeRun"] = json!(active_run);
             }
@@ -1405,4 +1460,21 @@ fn clean_legacy_gate_remains_blocked() {
         run["verificationV2"]["deterministic_gate"],
         json!({"state":"blocked","codes":["no_code_changes"]})
     );
+}
+
+#[test]
+fn current_failure_and_worker_identity_are_scoped() {
+    let doc = json!({"activeRunId":"next"});
+    let mut run = json!({"runId":"old","sessionId":"s","followUpEpoch":2,"hostStatus":"failed","model":"default","runtimeIdentity":{"effort":"high","model":"actual","manifestId":"peer"}});
+    assert!(current_failure(&doc, &run).is_none());
+    assert_eq!(summarize_run(&run)["model"], "actual");
+    assert_eq!(summarize_run(&run)["effort"], "high");
+    run["runtimeIdentity"] = Value::Null;
+    assert!(summarize_run(&run)["model"].is_null());
+    run["runId"] = json!("next");
+    assert!(current_failure(&doc, &run).is_some());
+    for s in ["running", "result_ready", "accepted"] {
+        run["hostStatus"] = json!(s);
+        assert!(current_failure(&doc, &run).is_none());
+    }
 }

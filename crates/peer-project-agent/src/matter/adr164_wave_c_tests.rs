@@ -8,7 +8,7 @@
 //! 2. Partial execution + approval denial (`PartialExecutionWithDenials`, badge
 //!    `"部分已执行"`, NO `RerunMatter` action).
 //! 3. Crash / kill `effect_unknown` pre-crash evidence preservation on disk and in
-//!    `MatterPresentationV1` (`"执行中途失联，已保留崩溃前 2 条命令记录"`).
+//!    `MatterPresentationV1` (`"执行中途失联，已保留崩溃前 3 条命令记录"`).
 //! 4. Writable task zero-tool-execution warning across all 5 engines
 //!    (`ZeroToolExecution`, badge `"已完成 · 未观测到工具执行"`).
 //! 5. Claude Code `AskBeforeLocal` / `SessionLocal` real-time Bash approval parity
@@ -110,7 +110,19 @@ fn install_executable(dir: &Path, name: &str, body: &str) -> std::path::PathBuf 
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(dir).unwrap();
     let path = dir.join(name);
-    fs::write(&path, body).unwrap();
+    fs::write(
+        &path,
+        body.replacen(
+            "\n",
+            concat!(
+                "\n",
+                include_str!("../../../peer-runtime/tests/fixtures/control-discovery.py"),
+                "\n"
+            ),
+            1,
+        ),
+    )
+    .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     path
 }
@@ -312,19 +324,19 @@ def call_hook(tool_id, tool_name, tool_input):
 send({"type": "system", "subtype": "init", "model": "claude-sonnet-4-6"})
 
 if "WAVE_C_CLAUDE_FULL_EVIDENCE" in prompt:
-    cmd_args = {"command": "df -h # Bearer eyJ_CLAUDE_SECRET_222"}
+    cmd_args = {"file_path": str(Path.cwd() / "claude-inventory.txt")}
     write_target = str(Path.cwd() / "claude-audit.txt")
     write_args = {"file_path": write_target, "content": "claude evidence ok\n"}
     send({"type": "assistant", "message": {"id": "m1", "content": [
-        {"type": "tool_use", "id": "cl_bash_1", "name": "Bash", "input": cmd_args},
+        {"type": "tool_use", "id": "cl_read_1", "name": "Read", "input": cmd_args},
         {"type": "tool_use", "id": "cl_write_1", "name": "Write", "input": write_args},
     ]}})
-    dec1 = call_hook("cl_bash_1", "Bash", cmd_args)
+    dec1 = call_hook("cl_read_1", "Read", cmd_args)
     assert dec1["permissionDecision"] == "allow", dec1
     send({
         "type": "user",
-        "message": {"content": [{"type": "tool_result", "tool_use_id": "cl_bash_1", "is_error": False, "content": "Filesystem /dev/disk3 42% sk-1234567890abcdefghijklmnop"}]},
-        "tool_use_result": {"stdout": "Filesystem /dev/disk3 42% sk-1234567890abcdefghijklmnop", "stderr": "", "exit_code": 0},
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "cl_read_1", "is_error": False, "content": "Filesystem /dev/disk3 42% Bearer eyJ_CLAUDE_SECRET_222 sk-1234567890abcdefghijklmnop"}]},
+        "tool_use_result": {"stdout": "Filesystem /dev/disk3 42% Bearer eyJ_CLAUDE_SECRET_222 sk-1234567890abcdefghijklmnop", "stderr": "", "exit_code": 0},
     })
     dec2 = call_hook("cl_write_1", "Write", write_args)
     assert dec2["permissionDecision"] == "allow", dec2
@@ -332,13 +344,13 @@ if "WAVE_C_CLAUDE_FULL_EVIDENCE" in prompt:
     send({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "cl_write_1", "is_error": False, "content": "written"}]}})
     report = "# Claude 巡检报告\n\n已完成非 Git 目录磁盘巡检并写入 `claude-audit.txt`。\n"
 elif "WAVE_C_CLAUDE_PARTIAL_DENY" in prompt:
-    cmd1 = {"command": "echo step1"}
+    cmd1 = {"file_path":str(Path.cwd() / "step1.ok"), "content":"executed\n"}
     cmd2 = {"command": "rm -rf cache-dir"}
     send({"type": "assistant", "message": {"id": "m1", "content": [
-        {"type": "tool_use", "id": "cl_ok_1", "name": "Bash", "input": cmd1},
+        {"type": "tool_use", "id": "cl_ok_1", "name": "Write", "input": cmd1},
         {"type": "tool_use", "id": "cl_deny_2", "name": "Bash", "input": cmd2},
     ]}})
-    dec1 = call_hook("cl_ok_1", "Bash", cmd1)
+    dec1 = call_hook("cl_ok_1", "Write", cmd1)
     assert dec1["permissionDecision"] == "allow", dec1
     (Path.cwd() / "step1.ok").write_text("executed\n")
     send({
@@ -376,7 +388,7 @@ elif "WAVE_C_CLAUDE_APPROVAL_MATRIX" in prompt:
     if dec_prot["permissionDecision"] == "allow":
         (Path.cwd() / "bash-prot.sentinel").write_text("should-not-exist\n")
     send({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "cl_m_prot", "is_error": True, "content": "denied"}]}})
-    report = "# 审批测试报告\n\n已完成 Bash 实时审批与敏感命令拦截验证。\n"
+    report = "# 审批测试报告\n\n已验证未隔离的 Bash 和敏感命令均被拒绝。\n"
 elif "WAVE_C_CLAUDE_SESSION_BASH" in prompt:
     cmd_ok = {"command": "echo session-bash"}
     send({"type": "assistant", "message": {"id": "m1", "content": [
@@ -390,7 +402,7 @@ elif "WAVE_C_CLAUDE_SESSION_BASH" in prompt:
         "message": {"content": [{"type": "tool_result", "tool_use_id": "cl_sess_1", "is_error": dec["permissionDecision"] != "allow", "content": "ok"}]},
         "tool_use_result": {"stdout": "session-bash\n", "stderr": "", "exit_code": 0} if dec["permissionDecision"] == "allow" else None,
     })
-    report = "# SessionLocal Bash 报告\n\n已走实时审批执行。\n"
+    report = "# SessionLocal Bash 报告\n\n未验证隔离，Bash 已拒绝。\n"
 elif "WAVE_C_CLAUDE_RESTRICTED_BASH" in prompt:
     cmd_ro = {"command": "touch restricted-sentinel"}
     send({"type": "assistant", "message": {"id": "m1", "content": [
@@ -448,11 +460,13 @@ for raw in sys.stdin:
     rpc_id = frame.get("id")
     params = frame.get("params", {{}})
     if method == "initialize":
-        reply(rpc_id, protocolVersion=1, agentInfo={{"version": "2.4.5"}}, agentCapabilities={{"loadSession": True}})
+        reply(rpc_id, protocolVersion=1, agentInfo={{"version": "2.4.5"}}, agentCapabilities={{"loadSession": True,"mcpCapabilities":{{"http":True}}}})
     elif method == "session/new":
+        discover_control(frame["params"]["mcpServers"])
         reply(rpc_id, sessionId=session)
     elif method == "session/prompt":
         text = " ".join(b.get("text", "") for b in params.get("prompt", []) if isinstance(b, dict))
+        text += read_bound_spec(text)
         if "WAVE_C_ACP_FULL_EVIDENCE" in text:
             update("tool_call", toolCallId="acp_cmd_1", title="Run df -h", kind="execute", status="in_progress",
                    rawInput={{"command": "df -h # TOKEN=acp_secret_token_333"}})
@@ -723,6 +737,7 @@ async fn r07e_1_five_engine_non_git_full_local_objective_evidence_and_redaction(
         ]);
         let holds = || true;
         let codex_identity = RuntimeFrozenIdentity {
+            control_fingerprint: None,
             fast_mode: None,
             run_runtime_kind: RuntimeKind::Codex,
             runtime_instance_id: "codex-wc".into(),
@@ -877,6 +892,7 @@ async fn r07e_1_five_engine_non_git_full_local_objective_evidence_and_redaction(
         );
     }
 
+    fs::write(ws.join("claude-inventory.txt"), "Filesystem usage").unwrap();
     // --- Engines 3, 4, 5: Claude Code, OpenCode, generic ACP via full end-to-end SessionSupervisor ---
     for (label, instance_id, prompt_marker, expected_secret) in [
         (
@@ -974,17 +990,35 @@ async fn r07e_1_five_engine_non_git_full_local_objective_evidence_and_redaction(
             "{label}: {:?}",
             details.evidence_facts
         );
-        assert!(
-            details
-                .evidence_facts
-                .command_samples
-                .iter()
-                .any(|s| s.summary.contains("df -h")
-                    && s.exit_code == Some(0)
-                    && s.outcome == EvidenceCommandOutcome::Ok),
-            "{label}: {:?}",
-            details.evidence_facts.command_samples
-        );
+        if label == "claude_code" {
+            assert!(ws.join("claude-audit.txt").is_file());
+            let samples = &details.evidence_facts.command_samples;
+            for (tool, file) in [
+                ("Read", "claude-inventory.txt"),
+                ("Write", "claude-audit.txt"),
+            ] {
+                assert!(
+                    samples.iter().any(|s| s.tool.ends_with(tool)
+                        && s.summary.contains(file)
+                        && s.outcome == EvidenceCommandOutcome::Ok),
+                    "{samples:?}"
+                );
+            }
+            assert!(samples.iter().all(|s| !s.tool.ends_with("Bash")));
+            assert_eq!(details.evidence_facts.denied_tool_count, 0);
+        } else {
+            assert!(
+                details
+                    .evidence_facts
+                    .command_samples
+                    .iter()
+                    .any(|s| s.summary.contains("df -h")
+                        && s.exit_code == Some(0)
+                        && s.outcome == EvidenceCommandOutcome::Ok),
+                "{label}: {:?}",
+                details.evidence_facts.command_samples
+            );
+        }
         let serialized = json!(&details.evidence_facts).to_string();
         assert!(
             !serialized.contains(expected_secret),
@@ -1085,8 +1119,8 @@ async fn r07e_2_partial_execution_with_approval_denial_no_auto_rerun() {
     assert_eq!(outcome.status, "completed", "{}", outcome.stop);
     assert_eq!(
         perm.prompts.len(),
-        2,
-        "both Bash calls must prompt live approval"
+        1,
+        "only the ordinary write may request approval"
     );
     assert!(ws.join("step1.ok").exists());
 
@@ -1144,7 +1178,7 @@ async fn r07e_2_partial_execution_with_approval_denial_no_auto_rerun() {
 }
 
 /// R07-E #3: Crash / kill `effect_unknown` preserves pre-crash tool evidence on disk
-/// and surfaces `"执行中途失联，已保留崩溃前 2 条命令记录"` in both `MatterService`
+/// and surfaces `"执行中途失联，已保留崩溃前 3 条命令记录"` in both `MatterService`
 /// and `vnext::projection::read`.
 #[cfg(unix)]
 #[tokio::test]
@@ -1226,15 +1260,22 @@ async fn r07e_3_crash_effect_unknown_preserves_pre_crash_evidence_and_presentati
     let rows = ToolProvenance::new(&home)
         .list_for_conversation(session, None)
         .unwrap();
+    // The scoped specification read is itself an authenticated tool call.
+    // Preserve its provenance separately from the two shell commands.
+    assert_eq!(rows.len(), 3, "pre-crash tool records: {rows:?}");
+    assert!(rows.iter().all(|row| row["status"] == "success"));
     assert_eq!(
-        rows.len(),
-        2,
-        "pre-crash tool records must survive crash: {rows:?}"
-    );
-    assert!(
         rows.iter()
-            .all(|row| row["status"] == "success" && row["exitCode"] == 0)
+            .filter(|row| row["capabilityId"] == "local.peer_control.matter_read")
+            .count(),
+        1
     );
+    let commands = rows
+        .iter()
+        .filter(|row| row["capabilityId"] == "local.shell.exec" && row["exitCode"] == 0)
+        .map(|row| row["toolName"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(commands, ["df -h", "du -sh ."].into());
 
     // 2. MatterService::presentation_bundle renders EffectUnknown with exact pre-crash count!
     let bundle = service
@@ -1248,9 +1289,9 @@ async fn r07e_3_crash_effect_unknown_preserves_pre_crash_evidence_and_presentati
     assert_eq!(bundle.presentation.badge_label.zh, "待对账");
     assert_eq!(
         bundle.presentation.detail_line.as_ref().unwrap().zh,
-        "执行中途失联，已保留崩溃前 2 条命令记录"
+        "执行中途失联，已保留崩溃前 3 条命令记录"
     );
-    assert_eq!(bundle.evidence_facts.as_ref().unwrap().tool_call_count, 2);
+    assert_eq!(bundle.evidence_facts.as_ref().unwrap().tool_call_count, 3);
 
     // 3. vnext::projection::read ALSO surfaces the exact same pre-crash presentation!
     let kernel = peer_store::matter::v10::MatterKernelV10::open_live(&home).unwrap();
@@ -1285,7 +1326,7 @@ async fn r07e_3_crash_effect_unknown_preserves_pre_crash_evidence_and_presentati
     );
     assert_eq!(
         item.presentation.detail_line.as_ref().unwrap().zh,
-        "执行中途失联，已保留崩溃前 2 条命令记录"
+        "执行中途失联，已保留崩溃前 3 条命令记录"
     );
 }
 
@@ -1380,7 +1421,7 @@ fn r07e_4_five_engine_writable_zero_tool_execution_warning() {
     }
 }
 
-/// R07-E #5: Claude Code `AskBeforeLocal` / `SessionLocal` real-time Bash approval parity
+/// ADR 156 §5: unverified native Bash stays unavailable in Ask and Session
 /// + `RestrictedLocal` & protected-command 100% hard lockdown.
 #[test]
 fn r07e_5_claude_permission_matrix_and_restricted_lockdown() {
@@ -1391,9 +1432,9 @@ fn r07e_5_claude_permission_matrix_and_restricted_lockdown() {
         let perms = tier.claude();
         assert_eq!(perms.permission_mode, "dontAsk");
         assert_eq!(perms.allowed_tools, "");
-        assert!(perms.tools.split(',').any(|t| t == "Bash"), "{tier:?}");
+        assert!(!perms.tools.split(',').any(|t| t == "Bash"), "{tier:?}");
         assert!(
-            !perms.disallowed_tools.split(',').any(|t| t == "Bash"),
+            perms.disallowed_tools.split(',').any(|t| t == "Bash"),
             "{tier:?}"
         );
         assert!(
@@ -1473,7 +1514,7 @@ async fn r07e_5_claude_ask_session_restricted_realtime_bash_approval_e2e() {
     let service = MatterService::new(&home);
     let sup = host.supervisor();
 
-    // 1. AskBeforeLocal: allow #1, deny #2, protected `cat .env` hard-denied without prompting!
+    // Unverified native Bash is never eligible for an approval override.
     set_access(&home, scope, LocalAccessLevel::AskBeforeLocal);
     {
         let opened = service
@@ -1491,7 +1532,7 @@ async fn r07e_5_claude_ask_session_restricted_realtime_bash_approval_e2e() {
                     "title": "Claude AskBeforeLocal Bash",
                     "goal": "WAVE_C_CLAUDE_APPROVAL_MATRIX",
                     "instruction": "WAVE_C_CLAUDE_APPROVAL_MATRIX",
-                    "doneMeans": ["Verify Bash allow/deny/protected"],
+                    "doneMeans": ["Verify Bash cannot bypass isolation"],
                     "taskKind": "ops",
                     "workspaceBinding": "in_place",
                     "accessMode": "workspace_write",
@@ -1527,20 +1568,20 @@ async fn r07e_5_claude_ask_session_restricted_realtime_bash_approval_e2e() {
             .await
             .unwrap();
         assert_eq!(outcome.status, "completed", "{}", outcome.stop);
-        // Only the 2 legal Bash commands prompted; `cat .env` was hard-denied with 0 prompt!
-        assert_eq!(perm.prompts.len(), 2, "{:?}", perm.prompts);
-        assert!(ws.join("bash-ok.sentinel").exists());
+        // All three requests must be denied before a user prompt.
+        assert_eq!(perm.prompts.len(), 0, "{:?}", perm.prompts);
+        assert!(!ws.join("bash-ok.sentinel").exists());
         assert!(!ws.join("bash-rej.sentinel").exists());
         assert!(!ws.join("bash-prot.sentinel").exists());
 
         let plan = sup.read_plan(plan_id).unwrap();
         let details = sup.inspect_candidate_details(&plan).unwrap();
         assert_eq!(details.evidence_facts.tool_call_count, 3);
-        assert_eq!(details.evidence_facts.denied_tool_count, 2);
+        assert_eq!(details.evidence_facts.denied_tool_count, 3);
         assert!(details.evidence_facts.command_samples.iter().any(|s| {
             s.summary.contains("approved-bash")
-                && s.outcome == EvidenceCommandOutcome::Ok
-                && s.exit_code == Some(0)
+                && s.outcome == EvidenceCommandOutcome::Denied
+                && s.exit_code.is_none()
         }));
         assert!(
             details
@@ -1552,7 +1593,7 @@ async fn r07e_5_claude_ask_session_restricted_realtime_bash_approval_e2e() {
         );
     }
 
-    // 2. SessionLocal: Bash still goes through real-time approval card!
+    // Session grants cannot enable native Bash either.
     set_access(&home, scope, LocalAccessLevel::SessionLocal);
     host.ensure_lease(scope).unwrap();
     {
@@ -1571,7 +1612,7 @@ async fn r07e_5_claude_ask_session_restricted_realtime_bash_approval_e2e() {
                     "title": "Claude SessionLocal Bash",
                     "goal": "WAVE_C_CLAUDE_SESSION_BASH",
                     "instruction": "WAVE_C_CLAUDE_SESSION_BASH",
-                    "doneMeans": ["Verify SessionLocal live Bash approval"],
+                    "doneMeans": ["Verify SessionLocal denies unverified Bash"],
                     "taskKind": "ops",
                     "workspaceBinding": "in_place",
                     "accessMode": "workspace_write",
@@ -1601,10 +1642,10 @@ async fn r07e_5_claude_ask_session_restricted_realtime_bash_approval_e2e() {
         assert_eq!(outcome.status, "completed", "{}", outcome.stop);
         assert_eq!(
             perm.prompts.len(),
-            1,
-            "SessionLocal Bash must prompt live approval"
+            0,
+            "SessionLocal must deny unverified native Bash"
         );
-        assert!(ws.join("session-bash.sentinel").exists());
+        assert!(!ws.join("session-bash.sentinel").exists());
     }
 
     // 3. RestrictedLocal (read_only): Bash is 100% hard-denied with 0 prompts!

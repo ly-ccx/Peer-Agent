@@ -23,6 +23,9 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) mod control;
+mod projection;
+pub use control::{GroupListener, hop_limit};
 type Result<T> = std::result::Result<T, ProjectError>;
 
 pub struct GroupChatOrchestrator {
@@ -34,6 +37,8 @@ pub struct GroupChatOrchestrator {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_receipt: Option<Value>,
     pub meta: GroupChatMeta,
     pub effective_members: Vec<GroupMember>,
     pub latest_seq: u64,
@@ -67,6 +72,19 @@ struct Activity {
 impl Activity {
     fn observe(&mut self, row: &GroupEvent) {
         match (row.kind, row.payload["state"].as_str()) {
+            (GroupEventKind::BotMessage, Some("accepted"))
+                if row.author_kind == GroupAuthorKind::Bot
+                    && row.turn_id.is_some()
+                    && row.author_bot_id.is_some()
+                    && row.payload["triggerRef"]["directed"] == true
+                    && row.payload["route"].as_array().is_some_and(|r| {
+                        r.len() == 1 && r[0].as_str() != row.author_bot_id.as_deref()
+                    }) =>
+            {
+                self.turn_id.clone_from(&row.turn_id);
+                self.input_seq = row.seq;
+                self.state = Some("accepted".into());
+            }
             (GroupEventKind::UserInput, Some("accepted")) => {
                 self.turn_id.clone_from(&row.turn_id);
                 self.input_seq = row.seq;
@@ -198,6 +216,7 @@ impl GroupChatOrchestrator {
             let id = Uuid::new_v4().to_string();
             let now = now_iso();
             let meta = GroupChatMeta {
+created_by_bot_id:None,created_by_name:None,
                 id: id.clone(),
                 title: request.title,
                 description,
@@ -215,7 +234,7 @@ impl GroupChatOrchestrator {
                     meta,
                     GroupEventKind::MemberChanged,
                     operation,
-                    json!({"members": roster(&members), "archivedMembers": []}),
+                    json!({"members": roster(&members),"registrations":control::registrations(&members), "archivedMembers": []}),
                 )
             })
         })
@@ -232,8 +251,19 @@ impl GroupChatOrchestrator {
                 .iter()
                 .filter_map(|id| self.profile(id))
                 .collect();
+            let idx = projection::index(journal)?;
             let (activity, _) = observe_read(journal, None, None)?;
+            let bot_receipt = if snapshot.meta.archived {
+                None
+            } else {
+                idx.last_action.clone().filter(|r| {
+                    members
+                        .iter()
+                        .any(|m| r["actorBotId"] == m.workspace_id && idx.floor(m).is_ok())
+                })
+            };
             Ok(GroupView {
+                bot_receipt,
                 meta: snapshot.meta.clone(),
                 effective_members: roster(&members),
                 latest_seq: snapshot.latest_seq,
@@ -277,7 +307,14 @@ impl GroupChatOrchestrator {
             let snapshot = journal.snapshot().ok_or(StoreError::NotFound)?;
             for event in &mut window.events {
                 if let Some(payload) = event.payload.as_object_mut() {
-                    for key in ["operation", "receipt", "route"] {
+                    for key in [
+                        "operation",
+                        "receipt",
+                        "route",
+                        "triggerRef",
+                        "openingKey",
+                        "registrations",
+                    ] {
                         payload.remove(key);
                     }
                     if event.kind == GroupEventKind::BotMessage
@@ -325,7 +362,7 @@ impl GroupChatOrchestrator {
                     .collect();
                 Ok((
                     GroupEventKind::MemberChanged,
-                    json!({"members": roster(&members), "archivedMembers": archived_members}),
+                    json!({"members": roster(&members),"registrations":control::registrations(&members), "archivedMembers": archived_members}),
                 ))
             },
         )

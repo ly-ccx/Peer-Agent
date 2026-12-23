@@ -1021,10 +1021,9 @@ printf 'custom v2.4.5\n'
             assert!(data.path().join("work-account/observed").is_file());
         }
         assert_eq!(probe["admitted"], false);
-        assert_eq!(
-            probe["installationPath"],
-            json!(command.canonicalize().unwrap())
-        );
+        for field in ["installationPath", "displayPath", "resolvedPath"] {
+            assert!(probe[field].is_null(), "failed probe leaked {field}");
+        }
         let refusal = client
             .call("runtime.instances.setDefault", json!({"instanceId":id}))
             .await;

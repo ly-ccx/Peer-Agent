@@ -24,6 +24,8 @@ const SELECTION: &[&str] = &[
     "surface",
     "kind",
     "workerRuntimeSelection",
+    "profileId",
+    "rosterRevision",
     "modelSelection",
     "resourceTags",
     "requiredCapabilities",
@@ -301,7 +303,7 @@ pub(crate) fn project(row: Value) -> Value {
     }
     plan
 }
-pub(super) fn worker_store(home: &Path) -> MatterStore {
+pub(crate) fn worker_store(home: &Path) -> MatterStore {
     MatterStore::new(home).with_registration(|home, w| {
         crate::BotProfileStore::new(home)
             .read(w)
@@ -518,6 +520,187 @@ mod tests {
         TerminationKind, WorkerCheckpoint,
     };
 
+    #[test]
+    #[ignore = "manual scale comparison against the pre-index inventory path"]
+    fn worker_read_scale() {
+        for (workspaces, total) in [(7, 100), (50, 1000)] {
+            let home = tempfile::tempdir().unwrap();
+            let host = crate::NativeProjectHost::new(home.path(), "scale", Some(1)).unwrap();
+            let mut roots = vec![];
+            let mut ids = vec![];
+            for w in 0..workspaces {
+                let workspace = tempfile::tempdir().unwrap();
+
+                let (entry, profile) = host
+                    .bind_workspace(workspace.path(), Some("Timestamp Bot"))
+                    .unwrap();
+                let scope = &entry.workspace_id;
+                host.ensure_lease(scope).unwrap();
+                let parent = profile.agent_conversation_id.as_deref().unwrap();
+
+                let service = MatterService::new(home.path());
+                let create_matter = |op: &str, title: &str| -> String {
+                    let opened = service
+                        .create_user(
+                            scope,
+                            op,
+                            serde_json::from_value(json!({
+                                "title": title,
+                                "goal": "Verify real v10 timestamps",
+                                "doneMeans": "Done",
+                            }))
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    opened.receipt["matterId"].as_str().unwrap().to_owned()
+                };
+
+                let store = worker_store(home.path());
+                let spawned_at = "2026-12-17T10:40:00.000Z";
+                let reserve = |matter: &str, plan_id: &str, session_id: &str, op: &str| -> String {
+                    let token = store
+                        .write(scope, |tx| {
+                            tx.begin_worker_preparation(DispatchPreparation {
+                                operation: op,
+                                matter,
+                                session: session_id,
+                                epoch: 0,
+                                attempt: 1,
+                                brief_revision: 1,
+                            })
+                        })
+                        .unwrap();
+                    let run = json!({
+                        "runId": session_id,
+                        "sessionId": session_id,
+                        "attemptNo": 1,
+                        "briefRevision": 1,
+                        "planId": plan_id,
+                        "executionMode": "read_only_research",
+                        "state": "queued",
+                        "isolation": "none",
+                        "executionContract": {
+                            "execution_mode": "read_only_research",
+                            "kind": "research",
+                            "isolation": "none",
+                            "deliveryContract": "research_report"
+                        },
+                        "deliveryBinding": {
+                            "executionIsolation": "none",
+                            "executionRoot": workspace.path().display().to_string()
+                        }
+                    });
+                    let c = WorkerCheckpoint {
+                        plan_id: plan_id.to_owned(),
+                        version: 0,
+                        resume: json!({
+                            "createdAt": spawned_at,
+                            "parentConversationId": parent,
+                            "originWorkspacePath": workspace.path().display().to_string(),
+                            "instruction": "x".repeat(32768)
+                        }),
+                        // Seed stale runner timestamps to prove queued runs never fabricate startedAt/endedAt.
+                        progress: json!({
+                            "phase": "queued",
+                            "updatedAt": spawned_at,
+                            "runner": {
+                                "status": "queued",
+                                "startedAt": "2026-12-17T00:00:00.000Z",
+                                "endedAt": "2026-12-17T00:00:05.000Z"
+                            },
+                            "taskStatus": "pending",
+                            "evidenceRefs": []
+                        }),
+                    };
+                    store
+                        .write(scope, |tx| tx.reserve_prepared_worker(token, &run, &c))
+                        .unwrap()
+                };
+
+                for i in (w..total).step_by(workspaces) {
+                    let matter = create_matter(&format!("create-{i}"), "Scale");
+                    reserve(
+                        &matter,
+                        &format!("plan-matter-scale-{i}"),
+                        &format!("session-{i}"),
+                        &format!("op-{i}"),
+                    );
+                }
+                roots.push(workspace);
+                ids.push(scope.clone());
+            }
+            let scope = &ids[0];
+            let store = worker_store(home.path());
+            for mode in ["baseline", "candidate"] {
+                if std::env::var("PEER_SCALE_PATH").is_ok_and(|v| v != mode) {
+                    continue;
+                }
+
+                println!("BEGIN {workspaces} {total} {mode}");
+                let sample = std::env::var_os("PEER_SCALE_HOLD").is_some();
+                if sample {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                let start = std::time::Instant::now();
+                let old = || host.supervisor().workspace_matter_plans(scope);
+                let targets: std::collections::HashMap<String, String> = if mode == "baseline" {
+                    old()
+                        .into_iter()
+                        .map(|p| {
+                            (
+                                p["delegationOrigin"]["sessionId"].as_str().unwrap().into(),
+                                p["delegationOrigin"]["matterId"].as_str().unwrap().into(),
+                            )
+                        })
+                        .collect()
+                } else {
+                    store.worker_targets(scope).unwrap()
+                };
+                let wake = start.elapsed();
+                assert_eq!(targets.len(), total.div_ceil(workspaces));
+                let begin = std::time::Instant::now();
+                let index = (mode == "candidate").then(|| store.worker_operations(scope).unwrap());
+                for i in 0..8 {
+                    let op = format!("unknown-{i}");
+                    let found = if let Some(index) = &index {
+                        index.contains_key(&op)
+                    } else {
+                        old()
+                            .iter()
+                            .any(|p| p["delegationOrigin"]["matterDispatchOperation"] == op)
+                    };
+                    assert!(!found);
+                }
+                let dispatch = begin.elapsed();
+                let begin = std::time::Instant::now();
+                let key = if mode == "baseline" {
+                    host.supervisor()
+                        .find_plan_by_session(scope, "session-0")
+                        .unwrap()["planId"]
+                        .clone()
+                } else {
+                    let id = store
+                        .worker_session_plans(scope, "session-0")
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                    host.supervisor().read_plan(&id).unwrap()["planId"].clone()
+                };
+                assert_eq!(key, "plan-matter-scale-0");
+                println!(
+                    "END {workspaces} {total} {mode} wake_us={} dispatch8_us={} session_us={} rows={}",
+                    wake.as_micros(),
+                    dispatch.as_micros(),
+                    begin.elapsed().as_micros(),
+                    targets.len()
+                );
+                if sample {
+                    std::thread::sleep(std::time::Duration::from_secs(61));
+                }
+            }
+        }
+    }
+
     fn sample_row(state: &str, run: Value, runner: Value) -> Value {
         json!({
             "workspaceId": "ws-1",
@@ -709,6 +892,31 @@ mod tests {
             "prep-v10-timing-1",
         );
 
+        let expected = store
+            .worker_inventory(None)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r["workspaceId"] == *scope)
+            .map(|r| {
+                (
+                    r["sessionId"].as_str().unwrap().to_owned(),
+                    r["matterId"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(store.worker_targets(scope).unwrap(), expected);
+        assert_eq!(
+            store
+                .worker_session_plans(scope, "sess-v10-timing-1")
+                .unwrap(),
+            ["plan-matter-v10-timing-1"]
+        );
+        assert_eq!(
+            store.worker_operations(scope).unwrap()["prep-v10-timing-1"].0,
+            matter_run
+        );
+        assert!(store.worker_targets("unregistered").unwrap().is_empty());
+
         let find_listed = |sid: &str| -> Value {
             crate::session_projection::list_sessions_projected(
                 home.path(),
@@ -723,6 +931,57 @@ mod tests {
             .expect("listed session")
         };
 
+        let validate_projection = || {
+            let mut expected = store
+                .worker_inventory(None)
+                .unwrap()
+                .into_iter()
+                .filter(|row| row["workspaceId"] == *scope)
+                .collect::<Vec<_>>();
+            let mut scoped = store.workspace_workers(scope).unwrap();
+            for rows in [&mut expected, &mut scoped] {
+                rows.sort_by_key(|row| row["planId"].as_str().unwrap().to_owned());
+            }
+            assert_eq!(scoped, expected);
+            for row in &scoped {
+                assert_eq!(
+                    store
+                        .worker_inventory(row["planId"].as_str())
+                        .unwrap()
+                        .as_slice(),
+                    std::slice::from_ref(row)
+                );
+            }
+            assert!(store.workspace_workers("unregistered").unwrap().is_empty());
+            let sessions = host.supervisor().list_sessions(scope);
+            let projection = host.supervisor().workspace_presence_sessions(scope);
+            assert_eq!(sessions.len(), projection.len());
+            assert_eq!(
+                host.supervisor().has_queued_worker(scope),
+                sessions.iter().any(|s| s.status == "queued")
+            );
+            for full in sessions {
+                let narrow = projection
+                    .iter()
+                    .find(|s| s.session_id == full.session_id)
+                    .unwrap();
+                assert_eq!(
+                    (
+                        &narrow.status,
+                        &narrow.phase,
+                        &narrow.result_accepted_at,
+                        narrow.follow_up_epoch
+                    ),
+                    (
+                        &full.status,
+                        &full.phase,
+                        &full.result_accepted_at,
+                        full.follow_up_epoch
+                    )
+                );
+            }
+        };
+        validate_projection();
         // 1. Queued: spawnedAt is present; startedAt and endedAt must be absent/null.
         let queued = find_listed("sess-v10-timing-1");
         assert_eq!(queued["spawnedAt"], spawned_at);
@@ -880,6 +1139,7 @@ mod tests {
             )
             .unwrap();
 
+        validate_projection();
         let cancelled = find_listed("sess-v10-cancel-1");
         assert!(cancelled.get("startedAt").is_none(), "{cancelled}");
         assert_eq!(cancelled["endedAt"], expected_cancel_end);

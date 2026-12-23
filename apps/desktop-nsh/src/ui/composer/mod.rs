@@ -103,6 +103,46 @@ pub struct ComposerViewProps {
     pub callbacks: ComposerCallbacks,
 }
 
+pub(crate) fn dock_frame() -> View {
+    view()
+        .w_full()
+        .items_center()
+        .px(px(16.))
+        .pb(px(14.))
+        .flex_shrink_0()
+}
+pub(crate) fn dock_column() -> View {
+    view().w_full().max_w(px(680.)).min_w_0()
+}
+pub(crate) fn dock_card(theme: Signal<FrostTheme>, dragging_files: Signal<bool>) -> View {
+    let p = theme.get().palette();
+    super::surface_effects::island(theme.get(), 22.)
+        .w_full()
+        .pl(px(12.0))
+        .pr(px(10.0))
+        .py(px(10.0))
+        .bg(move || {
+            let pal = theme.get().palette();
+            if dragging_files.get() {
+                pal.paper_hover
+            } else {
+                pal.control_composer.opacity(0.)
+            }
+        })
+        .border_1()
+        .border_color(move || {
+            let pal = theme.get().palette();
+            if dragging_files.get() {
+                pal.hairline_strong
+            } else {
+                pal.hairline
+            }
+        })
+        .focus_within(move |s| s.border_color(p.hairline_strong))
+        .flex_col()
+        .gap(px(8.0))
+}
+
 /// Renders the complete Frost v2 Composer card + floating popovers.
 pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let ComposerViewProps {
@@ -199,32 +239,8 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let cancel_pred_key = Rc::clone(&callbacks.on_cancel_prediction);
     let cid_key = composer_instance_id.clone();
 
-    let card = super::surface_effects::island(theme.get(), 22.)
+    let card = dock_card(theme, dragging_files)
         .test_id("composer-card")
-        .w_full()
-        .pl(px(12.0))
-        .pr(px(10.0))
-        .py(px(10.0))
-        .bg(move || {
-            let pal = theme.get().palette();
-            if dragging_files.get() {
-                pal.paper_hover
-            } else {
-                pal.control_composer.opacity(0.)
-            }
-        })
-        .border_1()
-        .border_color(move || {
-            let pal = theme.get().palette();
-            if dragging_files.get() {
-                pal.hairline_strong
-            } else {
-                pal.hairline.opacity(0.)
-            }
-        })
-        .focus_within(move |s| s.border_color(p.hairline_strong))
-        .flex_col()
-        .gap(px(8.0))
         .on_file_drag_enter(move |_: &FileDragEvent| dragging_files.set(true))
         .on_file_drag_leave(move || dragging_files.set(false))
         .on_file_drop(move |ev: &FileDropEvent| {

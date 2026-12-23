@@ -83,12 +83,61 @@ impl EffectRevocation {
     }
 }
 
+/// Shared across all lanes and traversals of one effect.
+pub(crate) struct ScanBudget {
+    pub private: std::sync::atomic::AtomicBool,
+    pub partial: std::sync::atomic::AtomicBool,
+    entries: std::sync::atomic::AtomicUsize,
+    bytes: std::sync::atomic::AtomicUsize,
+    deadline: std::time::Instant,
+}
+impl Default for ScanBudget {
+    fn default() -> Self {
+        Self {
+            private: Default::default(),
+            partial: Default::default(),
+            entries: std::sync::atomic::AtomicUsize::new(50_000),
+            bytes: std::sync::atomic::AtomicUsize::new(64 * 1024 * 1024),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+        }
+    }
+}
+impl ScanBudget {
+    pub fn take(&self, bytes: Option<usize>) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let budget = if bytes.is_some() {
+            &self.bytes
+        } else {
+            &self.entries
+        };
+        if std::time::Instant::now() >= self.deadline
+            || budget
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(bytes.unwrap_or(1)))
+                .is_err()
+        {
+            self.partial.store(true, Relaxed);
+            return false;
+        }
+        true
+    }
+    pub fn annotate(&self, value: &mut serde_json::Value) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.private.load(Relaxed) {
+            value["privacyNotice"] = "已自动跳过系统隐私目录".into();
+        }
+        if self.partial.load(Relaxed) {
+            value["truncated"] = true.into();
+        }
+    }
+}
 #[derive(Clone)]
 pub struct EffectAdmission {
     pub(crate) sender: mpsc::Sender<AdmissionRequest>,
     cancel: CancellationToken,
     revocation: Option<EffectRevocation>,
     pub(crate) owner: Option<Recorder>,
+    pub(crate) data_root: Option<std::path::PathBuf>,
+    pub(crate) scan: Arc<ScanBudget>,
     pub(crate) confined_reads: bool,
     pub(crate) project_search: bool,
 }
@@ -150,6 +199,8 @@ impl EffectAdmission {
                 cancel,
                 revocation: None,
                 owner: None,
+                data_root: None,
+                scan: Default::default(),
                 confined_reads: false,
                 project_search: false,
             },
@@ -187,6 +238,8 @@ impl EffectAdmission {
                 cancel: cancel.clone(),
                 revocation: None,
                 owner: None,
+                data_root: None,
+                scan: Default::default(),
                 confined_reads: false,
                 project_search: false,
             },

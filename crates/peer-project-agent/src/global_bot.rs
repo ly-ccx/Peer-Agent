@@ -197,7 +197,22 @@ fn prepare_sandbox(
 fn entry_claims_sandbox(entry: &ProjectRegistryEntry, sandbox: &Path) -> bool {
     [&entry.path, &entry.real_path].into_iter().any(|path| {
         let path = Path::new(path);
-        path_eq(path, sandbox) || fs::canonicalize(path).is_ok_and(|real| path_eq(&real, sandbox))
+        if path_eq(path, sandbox) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(path).is_ok_and(|candidate| {
+                fs::metadata(sandbox).is_ok_and(|target| {
+                    (candidate.dev(), candidate.ino()) == (target.dev(), target.ino())
+                })
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            fs::canonicalize(path).is_ok_and(|real| path_eq(&real, sandbox))
+        }
     })
 }
 

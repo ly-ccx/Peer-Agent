@@ -26,6 +26,12 @@ impl TurnContent {
             return;
         };
         let cause = match code {
+            "runtime_control_http_unavailable" => C::RuntimeControlHttpUnavailable,
+            "runtime_control_discovery_timeout" => C::RuntimeControlDiscoveryTimeout,
+            "runtime_control_empty"
+            | "runtime_control_approval_unavailable"
+            | "runtime_control_mcp_unavailable"
+            | "runtime_control_unavailable" => C::RuntimeControlUnavailable,
             "runtime_process_exited" => C::ProcessExited,
             "runtime_disconnected" => C::StreamDisconnected,
             "runtime_frame_limit" => C::FrameLimit,
@@ -37,10 +43,10 @@ impl TurnContent {
             _ => C::EngineError,
         };
         let mut facts = FailureFacts::new(
-            if engine == "acp" {
-                S::AcpTurn
-            } else {
-                S::ClaudeTurn
+            match engine {
+                "acp" => S::AcpTurn,
+                "codex" => S::CodexTurn,
+                _ => S::ClaudeTurn,
             },
             cause,
         );
@@ -749,6 +755,7 @@ impl ProjectAgentRunner {
             instance_id.as_str()
         };
         let mut frozen = previous.clone().unwrap_or_else(|| RuntimeFrozenIdentity {
+            control_fingerprint: None,
             run_runtime_kind: RuntimeKind::Codex,
             runtime_instance_id: runtime_id.into(),
             manifest_id: Some(selection.instance.manifest().id.clone()),
@@ -802,8 +809,15 @@ impl ProjectAgentRunner {
             control,
             context_note,
         } = launched;
+        frozen.control_fingerprint = control.as_ref().and_then(|c| c.fingerprint.clone());
         let gateway_model = launch.model().map(str::to_owned);
         content.gateway = gateway_model.is_some();
+        let mut authority = peer_runtime::harness::AuthorityGuard::subscribe(
+            &self.data_home,
+            opts.workspace_id,
+            &still_admitted,
+        )
+        .map_err(ProjectError::code)?;
         let turn = launch.run(async {
             if let Some(previous) = previous.as_ref()
                 && transcript.receipt(previous).map_err(ProjectError::code)?.is_some() {
@@ -832,7 +846,7 @@ impl ProjectAgentRunner {
                 opts.conversation_id,
                 input,
                 &selection.instance.manifest().id,
-                |identity| same_instance(identity, runtime_id, &config_fingerprint, legacy_account),
+                |identity| same_instance(identity, runtime_id, &config_fingerprint, legacy_account) && crate::runtime_binding::same_control(identity,&frozen),
                 crate::runtime_binding::ExternalResumeMode::DispatchSession,
             )?;
             let mut prompt = crate::attachments::append_external_text_attachments(
@@ -856,6 +870,7 @@ impl ProjectAgentRunner {
             let mut lease = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
+                _ = authority.revoked(&still_admitted) => return Err(ProjectError::code("runtime_authority_changed")),
                 result = CodexLease::acquire(&self.data_home, &workspace, instance, binding, sandbox_ceiling) => result,
             }.map_err(|denial| ProjectError::new(denial.code, json!(denial).to_string()))?;
             let harness = lease.driver();
@@ -876,6 +891,7 @@ impl ProjectAgentRunner {
                 let opened = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
+                    _ = authority.revoked(&still_admitted) => return Err(ProjectError::code("runtime_authority_changed")),
                     result = harness.drive(CodexOperation::Open { model: gateway_model.or_else(|| binding.model.clone()), resume }) => result,
                 }.map_err(ProjectError::code)?;
                 let CodexObservation::Thread { model, effort, replaced_thread, .. } = opened else {
@@ -915,6 +931,7 @@ impl ProjectAgentRunner {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
+                    _ = authority.revoked(&still_admitted) => return Err(ProjectError::code("runtime_authority_changed")),
                     result = harness.drive_with_dispatch(CodexOperation::Start {
                         identity: Box::new(frozen.clone()),
                         transcript: Box::new(transcript),
@@ -922,19 +939,12 @@ impl ProjectAgentRunner {
                         images: prepared_attachments.images,
                     }, Some(&mut on_dispatched)) => result.map_err(ProjectError::code)?,
                 };
-                let mut guard = tokio::time::interval(std::time::Duration::from_millis(100));
-                let revoked = async {
-                    loop {
-                        guard.tick().await;
-                        if !still_admitted() { return; }
-                    }
-                };
-                tokio::pin!(revoked);
+
                 loop {
                     let observation = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
-                        _ = &mut revoked => return Err(ProjectError::code("runtime_authority_changed")),
+                        _ = authority.revoked(&still_admitted) => return Err(ProjectError::code("runtime_authority_changed")),
                         observation = peer_runtime::harness::drive_managed_engine(direct.as_mut().expect("direct host opened"), harness.drive(CodexOperation::Next)) => observation.map_err(ProjectError::code)?,
                     };
                     match observation {
@@ -946,14 +956,27 @@ impl ProjectAgentRunner {
                             _ => return Err(codex_failure(failure)),
                         }},
                         CodexObservation::Approval { ticket, item, .. } => {
+                            authority.revalidate(&still_admitted).map_err(ProjectError::code)?;
                             self.project_external_approval(opts.workspace_id, &mut content, true);
-                            if let Some(host) = direct.as_mut()
-                                && let Some(observed) = bridge.review_observed(
-                                    harness, host, ticket, item, &approval_cancel,
-                                    &mut |observed| self.project_codex_observation(opts.workspace_id, &mut content, observed),
-                                ).await.map_err(ProjectError::code)?
-                            {
-                                self.project_codex_observation(opts.workspace_id, &mut content, observed);
+                            if let Some(host) = direct.as_mut() {
+                                let observed = {
+                                    let mut observe = |observed| self.project_codex_observation(opts.workspace_id, &mut content, observed);
+                                    let review = bridge.review_observed(harness, host, ticket, item, &approval_cancel, &mut observe);
+                                    tokio::pin!(review);
+                                    tokio::select! {
+                                        biased;
+                                        _ = authority.revoked(&still_admitted) => {
+                                            // Let the bridge decline the ticket and drain the effect.
+                                            approval_cancel.cancel();
+                                            let _ = review.await;
+                                            return Err(ProjectError::code("runtime_authority_changed"));
+                                        }
+                                        result = &mut review => result.map_err(ProjectError::code)?,
+                                    }
+                                };
+                                if let Some(observed) = observed {
+                                    self.project_codex_observation(opts.workspace_id, &mut content, observed);
+                                }
                             }
                             self.project_external_approval(opts.workspace_id, &mut content, false);
                         }
@@ -1002,6 +1025,19 @@ impl ProjectAgentRunner {
             run
         }).await;
 
+        let turn = turn.and_then(|()| {
+            if cancel.is_cancelled() {
+                return Err(ProjectError::code("CANCELLED"));
+            }
+            authority
+                .revalidate(&still_admitted)
+                .map_err(ProjectError::code)
+        });
+        if let Err(error) = &turn
+            && error.code.starts_with("runtime_control_")
+        {
+            content.record_interruption(opts.conversation_id, "codex", error.code, None, None);
+        }
         let end = self.settle_external_turn(
             opts,
             &frozen,
@@ -1742,6 +1778,7 @@ mod tests {
             .scoped(|| runner.prepare_external_turn_input(&opts, None))
             .unwrap();
         let frozen = RuntimeFrozenIdentity {
+            control_fingerprint: None,
             fast_mode: None,
             run_runtime_kind: RuntimeKind::Codex,
             runtime_instance_id: "local:codex".into(),
@@ -1826,6 +1863,7 @@ mod tests {
             .scoped(|| runner.prepare_external_turn_input(&fail_opts, None))
             .unwrap();
         let fail_frozen = RuntimeFrozenIdentity {
+            control_fingerprint: None,
             run_id: fail_prepared.turn_id.clone(),
             turn_id: fail_prepared.turn_id.clone(),
             attempt_id: fail_prepared.turn_id.clone(),
@@ -1886,6 +1924,7 @@ mod tests {
             .scoped(|| runner.prepare_external_turn_input(&auth_opts, None))
             .unwrap();
         let auth_frozen = RuntimeFrozenIdentity {
+            control_fingerprint: None,
             run_id: auth_prepared.turn_id.clone(),
             turn_id: auth_prepared.turn_id.clone(),
             attempt_id: auth_prepared.turn_id.clone(),

@@ -2495,6 +2495,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "landlock"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
+dependencies = [
+ "enumflags2",
+ "libc",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3311,6 +3322,9 @@ dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
  "httparse",
+ "landlock",
+ "libc",
+ "seccompiler",
  "serde",
  "serde_json",
  "subtle",
@@ -3330,6 +3344,8 @@ dependencies = [
  "hmac 0.12.1",
  "iana-time-zone",
  "image",
+ "kqueue",
+ "notify",
  "peer-protocol",
  "peer-store",
  "proptest",
@@ -3343,6 +3359,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "time",
+ "tokio",
  "url",
  "uuid",
  "winsafe",
@@ -4234,6 +4251,15 @@ dependencies = [
  "hybrid-array",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

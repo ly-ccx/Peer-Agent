@@ -9,10 +9,13 @@ mod batch;
 mod edit;
 pub(super) use batch::BatchSearchProvider;
 mod locale;
+mod review;
 mod scan;
 #[cfg(test)]
 pub(crate) use scan::SCANNED_DIRECTORIES;
 mod target;
+#[cfg(target_os = "macos")]
+pub(super) mod trash;
 mod write;
 const READ_BYTES: usize = 2_000_000;
 const WRITE_BYTES: usize = 128 * 1024;
@@ -50,6 +53,7 @@ struct FileEffect {
     operation: Operation,
     snapshots: Snapshots,
     target: Option<target::Target>,
+    file_review: Option<Value>,
     write_scope: Option<write_scope::WriteScope>,
     port: Option<EffectAdmission>,
     #[cfg(feature = "test-fixtures")]
@@ -152,6 +156,18 @@ pub(crate) fn matches_reviewed_file(path: &Path, expected: &str) -> bool {
 }
 
 fn read_handle_bytes(file: &mut std::fs::File, limit: usize) -> Result<Vec<u8>, HostError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file
+            .metadata()
+            .map_err(|_| HostError("file_unavailable"))?
+            .nlink()
+            != 1
+        {
+            return Err(HostError("file_unavailable"));
+        }
+    }
     if !file
         .metadata()
         .map_err(|_| HostError("file_unavailable"))?
@@ -416,9 +432,23 @@ impl CapabilityProvider for FileProvider {
         } else {
             string(&args, "path")?
         };
+        let literal;
+        let raw_path = if !operation.write() && !matter_alias(raw_path) {
+            literal = super::local_access::literal(&canonical_workspace, raw_path.trim())?;
+            literal.to_str().ok_or(HostError("invalid_path"))?
+        } else {
+            raw_path
+        };
         let scope = scope.filter(|_| operation.write());
         let path = if let Some(scope) = scope {
-            scope.file(&canonical_workspace, raw_path)?
+            match scope.file(&canonical_workspace, raw_path) {
+                Ok(path) => path,
+                // Delivery checkouts never acquire a second write root, even
+                // if the owner could approve this path in a direct turn.
+                Err(error) if scope.task_repository.is_some() => return Err(error.into()),
+                Err(error) => review::candidate(&canonical_workspace, _home, raw_path, false)
+                    .map_err(|_| error)?,
+            }
         } else if operation == Operation::Write {
             target::resolve_write(&canonical_workspace, raw_path)?
         } else {
@@ -510,6 +540,17 @@ impl CapabilityProvider for FileProvider {
             }
             Operation::Image | Operation::List => {}
         }
+        let external = operation.write()
+            && !path.starts_with(&canonical_workspace)
+            && !scope.is_some_and(|s| s.contains(&path));
+        let file_review = if external {
+            if review::candidate(&canonical_workspace, _home, raw_path, false)? != path {
+                return Err(HostError("write_scope_denied").into());
+            }
+            Some(review::freeze(&path, &args)?)
+        } else {
+            None
+        };
         let target = operation
             .write()
             .then(|| target::Target::inspect(&path))
@@ -524,6 +565,7 @@ impl CapabilityProvider for FileProvider {
             operation,
             snapshots: self.snapshots.clone(),
             target,
+            file_review,
             write_scope: scope.cloned(),
             port: None,
             #[cfg(feature = "test-fixtures")]
@@ -587,7 +629,12 @@ impl FileEffect {
                     json!({"path":scan::display(&self.workspace,&self.path),"mimeType":mime,"bytes":bytes.len(),"contentHash":format!("{:x}",Sha256::digest(&bytes))}),
                 );
             }
-            Operation::List => return scan::list(&self.path, &self.workspace, run),
+            Operation::List => {
+                return scan::list(&self.path, &self.workspace, run).map_err(|error| match error {
+                    HostError("file_unavailable") => HostError(self.read_path_unavailable()),
+                    other => other,
+                });
+            }
             Operation::Search => return scan::search(&self.path, &self.workspace, &self.args, run),
             Operation::Read => {
                 let (text, hash) = read_handle(&mut run.open_read(&self.path)?)?;
@@ -608,17 +655,27 @@ impl FileEffect {
     }
 }
 impl PreparedEffect for FileEffect {
+    fn read_path_unavailable(&self) -> &'static str {
+        if self.operation == Operation::List {
+            "directory_unavailable"
+        } else {
+            "file_unavailable"
+        }
+    }
+    fn requires_once_approval(&self) -> bool {
+        self.file_review.is_some()
+    }
     fn write_scope_facts(&self) -> Option<Value> {
+        if let Some(review) = &self.file_review {
+            return Some(json!({"path":self.path,"kind":"external_write","fileReview":review}));
+        }
         self.write_scope
             .as_ref()
             .map(|scope| scope.facts("provider_path_checks"))
     }
 
     fn read_scope(&self) -> Result<Option<&Path>, HostError> {
-        Ok(
-            (matches!(self.operation, Operation::Search | Operation::Image))
-                .then_some(self.path.as_path()),
-        )
+        Ok((!self.operation.write()).then_some(self.path.as_path()))
     }
 
     fn confined_read_scope(&self) -> Result<Option<&Path>, HostError> {
@@ -677,7 +734,8 @@ impl PreparedEffect for FileEffect {
                 let mut materialization = None;
                 let result = self
                     .perform(&run, &mut materialization, call.tool_call_id())
-                    .and_then(|v| {
+                    .and_then(|mut v| {
+                        run.port.scan.annotate(&mut v);
                         if !is_read {
                             scan::bounded(&v)?;
                         }
@@ -980,6 +1038,7 @@ mod tests {
             .unwrap()
             .join("created.txt");
         let effect = FileEffect {
+            file_review: None,
             args: json!({"path":"created.txt","content":"never written"}),
             path: target.clone(),
             workspace: home.path().into(),
@@ -1031,6 +1090,7 @@ mod tests {
         let snapshots: Snapshots = Default::default();
         let observed = snapshots.clone();
         let effect = FileEffect {
+            file_review: None,
             args: json!({"path":"oversized.txt"}),
             path,
             workspace: home.path().into(),

@@ -569,6 +569,10 @@ impl ClaudeStreamJsonDriver {
             driver.stop().await?;
             return Err(error);
         }
+        if let Err(error) = super::launch_resources::require_discovery().await {
+            driver.stop().await?;
+            return Err(error);
+        }
         Ok(driver)
     }
 
@@ -710,6 +714,7 @@ impl ClaudeStreamJsonDriver {
         request: hook::Request,
         cancel: &CancellationToken,
     ) -> Result<Option<ClaudeToolRequest>, &'static str> {
+        const CLAUDE_NATIVE_SHELL_VERIFIED: bool = false;
         let valid = request.session_id == self.session
             && Path::new(&request.cwd)
                 .canonicalize()
@@ -740,24 +745,8 @@ impl ClaudeStreamJsonDriver {
                 let summary = summarize_claude_input(tool, Some(&sanitized_input));
                 let command = request.tool_input["command"].as_str();
                 if tool == "Bash"
-                    && !cancel.is_cancelled()
-                    && command.is_some_and(|cmd| {
-                        self.permissions.allows_bash_command_with_attachments(
-                            cmd,
-                            self.attachment_root.as_deref(),
-                        )
-                    })
-                    && let Some(digest) = param_hash
-                {
-                    self.approved
-                        .insert(request.tool_use_id.clone(), (tool, digest));
-                    self.audit(&request.tool_use_id, tool, true, summary.as_deref())?;
-                    hook::reply(stream, true)
-                        .await
-                        .map_err(|_| "runtime_private_hook_unavailable")?;
-                    return Ok(None);
-                }
-                if tool == "Bash"
+                    // ADR 156 §5 requires an independently verified OS sandbox.
+                    && CLAUDE_NATIVE_SHELL_VERIFIED
                     && !cancel.is_cancelled()
                     && let Some(cmd) = command.filter(|cmd| {
                         self.permissions.admits_bash_for_approval_with_attachments(

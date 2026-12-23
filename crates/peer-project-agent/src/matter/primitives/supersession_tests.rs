@@ -1618,7 +1618,7 @@ fn idle_mixed_retries_escalate_once_and_owner_answer_resets() {
     assert_eq!(doc["status"], "waiting");
     assert_eq!(
         doc["needsYouDecision"]["options"].as_array().unwrap().len(),
-        3
+        2
     );
     assert_eq!(f.open().len(), 1);
     assert_eq!(f.open()[0]["kind"], "needs_you");
@@ -1653,7 +1653,29 @@ fn repeated_diff_is_idle_but_owner_revision_is_never_blocked() {
         let receipt = f.revise(&format!("revision-{i}"), "parent_bot");
         assert_eq!(receipt["circuitBreakerTripped"] == true, i == 4);
     }
+    let db =
+        rusqlite::Connection::open(f.home.path().join("project-runtime/matters.sqlite")).unwrap();
+    let seed = || {
+        db.execute(
+            "UPDATE matters SET retry_idle=3,retry_total=6 WHERE matter_id=?",
+            [&f.matter],
+        )
+        .unwrap()
+    };
+    let budget = || {
+        db.query_row(
+            "SELECT retry_idle,retry_total FROM matters WHERE matter_id=?",
+            [&f.matter],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(seed(), 1);
     assert!(f.revise("owner-revision", "owner")["circuitBreakerTripped"].is_null());
+    assert_eq!(budget(), (0, 0));
+    seed();
+    assert_eq!(f.revise("owner-revision", "owner")["deduped"], true);
+    assert_eq!(budget(), (3, 6));
     assert_eq!(f.document()["needsYou"], false);
     assert!(f.open().is_empty());
     assert!(f.revise("new-revision", "parent_bot")["circuitBreakerTripped"].is_null());
@@ -2855,4 +2877,21 @@ fn presentation_reflects_resuming_and_blocked_gate_continuation() {
     assert_eq!(blocked.badge_label.zh, "续跑受阻");
     assert!(blocked.actions.iter().any(|a| a.kind == Kind::RerunMatter));
     assert!(blocked.actions.iter().any(|a| a.kind == Kind::CloseMatter));
+}
+
+#[test]
+fn report_content_progress_still_stops_after_six() {
+    let f = Fixture::new();
+    for i in 1..=6 {
+        assert!(f.revise(&format!("report-{i}"), "parent_bot")["circuitBreakerTripped"].is_null());
+        let w = MatterFiles::new(f.home.path())
+            .write_run_report(&f.matter, &f.run, i, &format!("verified directory {i}"))
+            .unwrap();
+        f.service
+            .register(&f.scope, &f.matter, "report", &f.run, i as i64, &w)
+            .unwrap();
+    }
+    let end = f.revise("limit", "parent_bot");
+    assert_eq!(end["noProgressStreak"], 0);
+    assert_eq!(end["autonomousStreak"], 6);
 }

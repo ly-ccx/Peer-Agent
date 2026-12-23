@@ -416,6 +416,9 @@ pub(crate) fn execute(
     let ws = &state.workspace_id;
     tool.validate_orchestration(args)
         .map_err(|_| ProjectError::code("INVALID_INPUT"))?;
+    if tool.is_roster() {
+        return crate::subagent_roster::execute(home, supervisor, state, tool, args);
+    }
     let principal = format!("bot:{ws}");
     let result = match tool {
         ControlTool::MatterCreate => {
@@ -486,7 +489,7 @@ pub(crate) fn execute(
         ControlTool::MatterSpecWrite => {
             return super::workbench::execute(home, supervisor, state, tool, args);
         }
-        ControlTool::MatterAsk => {
+        ControlTool::MatterAsk | ControlTool::MatterCiteReply => {
             return super::gates::execute(home, supervisor, state, tool, args);
         }
         _ if tool.wire_name().starts_with("wait_") => {

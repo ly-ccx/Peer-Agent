@@ -893,6 +893,7 @@ impl PeerControlHost for ControlHost {
 
 fn scope(allowed: &[ControlTool]) -> McpScopeSpec {
     McpScopeSpec {
+        group_principal: None,
         bot_id: "bot".into(),
         workspace_id: "workspace".into(),
         run_id: "run".into(),

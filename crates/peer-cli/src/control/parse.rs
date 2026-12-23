@@ -221,6 +221,14 @@ pub(super) fn params(
     }
     if get("--input").is_some() {
         let b = body(d)?;
+        if method == "project.worker.start"
+            && ((p.get("profile").is_some() && b.get("profile").is_some())
+                || ((p.get("profile").is_some() || b.get("profile").is_some())
+                    && b.get("runtimeSpec").is_some()))
+        {
+            return Err(invalid());
+        }
+
         if method == "project.wait.create" {
             p["filterJson"] = b
         } else {

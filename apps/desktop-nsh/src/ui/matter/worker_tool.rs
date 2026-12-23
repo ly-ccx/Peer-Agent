@@ -1,9 +1,4 @@
-use super::*;
-use crate::ui::{
-    icons::{PeerIconName as Icon, peer_icon},
-    theme::FONT_STACK_MONO,
-};
-use nsh_core::{element::scroll, geometry::px};
+use crate::rpc::{QuietStepItem, QuietStepStatus};
 use serde_json::Value;
 
 fn summary(s: &Value) -> String {
@@ -17,8 +12,46 @@ fn summary(s: &Value) -> String {
         .iter()
         .find_map(|k| a[*k].as_str())
         .unwrap_or("");
-    let label = format!("{name}  {arg}");
-    safe(&label, 160)
+    let name = match tool {
+        "read_file" => "读取文件",
+        "bash" | "shell" => {
+            if s["readOnly"] == true {
+                "执行只读命令"
+            } else {
+                "执行命令"
+            }
+        }
+        "search_files" | "batch_search" | "grep" => "检索代码",
+        "edit_file" | "write_file" | "apply_patch" => "修改文件",
+        _ => name,
+    };
+    let target = if arg.contains("/project-runtime/matters/") && arg.ends_with("/spec.md") {
+        "任务规格 spec.md".into()
+    } else if a["command"].is_string() && (arg.chars().count() > 54 || arg.contains('\n')) {
+        let mut names = Vec::new();
+        for name in arg
+            .split([';', '|', '\n', '&'])
+            .filter_map(|v| v.split_whitespace().next())
+        {
+            if name != "echo"
+                && !names.contains(&name)
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                names.push(name)
+            }
+        }
+        names.truncate(4);
+        if names.is_empty() {
+            "命令详情".into()
+        } else {
+            names.join(" / ")
+        }
+    } else {
+        safe(arg, 60)
+    };
+    format!("{name}  {target}")
 }
 fn safe(s: &str, n: usize) -> String {
     let l = s.to_ascii_lowercase();
@@ -40,98 +73,152 @@ fn safe(s: &str, n: usize) -> String {
     }
     s.chars().take(n).collect()
 }
-pub(super) fn tool(theme: Signal<FrostTheme>, s: &Value, running: bool) -> View {
-    let p = theme.get().palette();
+fn step(s: &Value, i: usize, running: bool) -> QuietStepItem {
     let title = summary(s);
-    let output = s["result"]
+    let result = &s["result"];
+    let parsed = result
         .as_str()
-        .map(|v| safe(v, 16384))
-        .unwrap_or_default();
-    let failed = s["failed"] == true || s["result"]["failed"] == true;
-    let (icon, color) = if failed {
-        (Icon::Warning, p.state_danger)
-    } else if output.is_empty() && !running {
-        (Icon::Warning, p.state_warn)
-    } else if output.is_empty() {
-        (Icon::Loader, p.state_info)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let facts = parsed.as_ref().unwrap_or(result);
+    let denied = facts["code"] == "read_only_shell_denied"
+        || facts["error"] == "read_only_shell_denied"
+        || facts["status"] == "denied"
+        || s["status"] == "denied";
+    let failed = s["failed"] == true || facts["failed"] == true || facts["status"] == "failed";
+    let status = if denied
+        && (facts["dispatched"] == false
+            || facts["output"]["dispatched"] == false
+            || facts["evidence"]["dispatchOutcome"] == "not_dispatched")
+    {
+        "已拒绝 · 未启动进程"
+    } else if denied {
+        "已拒绝"
+    } else if failed {
+        "失败"
+    } else if s["retried"] == true {
+        "已重试"
     } else {
-        (Icon::FileText, p.graphite_soft)
+        ""
     };
-    let open = signal(s["captureOpen"] == true && crate::ui::surface_effects::capture());
-    let duration = s["durationMs"]
-        .as_u64()
-        .map(|ms| format!("{ms} ms"))
-        .unwrap_or_default();
-    view()
-        .flex_col()
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .px(px(8.))
-                .py(px(4.))
-                .rounded(px(10.))
-                .hover(move |v| v.bg(p.control_hover))
-                .cursor_pointer()
-                .label(title.clone())
-                .on_press(move || open.update(|v| *v = !*v))
-                .child(peer_icon(Icon::Terminal, 14., p.graphite_soft))
-                .child(
-                    view().flex_1().min_w_0().child(
-                        text(title)
-                            .truncate()
-                            .font_family(FONT_STACK_MONO)
-                            .text_size(px(12.))
-                            .text_color(p.graphite_base),
-                    ),
-                )
-                .child(
-                    text(duration)
-                        .text_size(px(11.))
-                        .text_color(p.graphite_mute),
-                )
-                .child(peer_icon(icon, 14., color))
-                .child(dynamic(move || {
-                    peer_icon(
-                        if open.get() {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        },
-                        12.,
-                        p.graphite_soft,
-                    )
-                })),
-        )
-        .child(dynamic(move || {
-            if open.get() {
-                view()
-                    .rounded(px(10.))
-                    .bg(p.paper_sunken)
-                    .max_h(px(200.))
-                    .child(
-                        scroll().max_h(px(200.)).child(
-                            view().px(px(12.)).py(px(8.)).child(
-                                text(if output.is_empty() {
-                                    "尚未收到结果".into()
-                                } else {
-                                    output.clone()
-                                })
-                                .font_family(FONT_STACK_MONO)
-                                .text_size(px(11.))
-                                .text_color(p.graphite_base),
-                            ),
-                        ),
-                    )
-            } else {
-                view()
+    let output = if denied
+        && (facts["code"] == "read_only_shell_denied"
+            || facts["output"]["code"] == "read_only_shell_denied")
+    {
+        match facts["output"]["reason"]
+            .as_str()
+            .or_else(|| facts["reason"].as_str())
+        {
+            Some("process_visibility_denied") => "只读模式不支持查看进程，占用情况未知。",
+            Some("path_denied" | "directory_unavailable") => {
+                "此目录不在允许范围内，或无法安全打开。"
             }
-        }))
+            _ => "只读模式不支持此操作。",
+        }
+        .to_owned()
+    } else if !facts["output"].is_null() {
+        let o = &facts["output"];
+        if let Some(out) = o["stdout"].as_str() {
+            safe(
+                &format!("{}\n{}", out, o["stderr"].as_str().unwrap_or_default()),
+                16384,
+            )
+        } else {
+            safe(&o.to_string(), 16384)
+        }
+    } else if let Some(raw) = result.as_str() {
+        safe(raw, 16384)
+    } else if result.is_null() {
+        String::new()
+    } else {
+        safe(&result.to_string(), 16384)
+    };
+    let input = ["command", "path", "pattern", "query"]
+        .iter()
+        .filter_map(|k| s["args"][*k].as_str())
+        .map(|v| safe(v, 16384))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut trace = s["trace"].clone();
+    if !trace.is_object() {
+        trace = serde_json::json!({});
+    }
+    if s["type"] == "thinking" {
+        trace["modelReasoning"] = true.into();
+    }
+    if denied || failed {
+        trace["errorSummary"] = status.into();
+    }
+    if s["readOnly"] == true {
+        trace["readOnly"] = true.into();
+    }
+    QuietStepItem {
+        trace,
+        id: s["toolCallId"]
+            .as_str()
+            .or_else(|| s["id"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("step-{i}")),
+        tool_name: s["tool"].as_str().unwrap_or("thinking").to_owned(),
+        args_summary: if s["type"] == "thinking" {
+            String::new()
+        } else if input.is_empty() {
+            title
+        } else {
+            input
+        },
+        result_summary: format!("{status} {output}").trim().to_owned(),
+        status: if denied {
+            QuietStepStatus::Warning
+        } else if failed {
+            QuietStepStatus::Failed
+        } else if running && result.is_null() {
+            QuietStepStatus::Running
+        } else if result.is_null() && s["type"] == "tool-call" {
+            QuietStepStatus::Idle
+        } else {
+            QuietStepStatus::Done
+        },
+        duration_ms: s["durationMs"].as_u64(),
+    }
+}
+
+pub(super) fn message(m: &Value) -> crate::rpc::ConversationMessage {
+    let mut msg = crate::rpc::ConversationMessage {
+        role: crate::rpc::ConversationRole::Assistant,
+        id: m["id"].as_str().unwrap_or_default().to_owned(),
+        turn_id: m["turnId"].as_str().map(str::to_owned),
+        streaming: m["live"] == true,
+        ..Default::default()
+    };
+    msg.details.timing = crate::rpc::conversation::trace_timing::TraceTiming::read(m);
+    msg.details.duration = m["durationMs"].as_u64();
+    msg.details.timing.total = msg.details.timing.total.or(msg.details.duration);
+    for (i, s) in m["segments"].as_array().into_iter().flatten().enumerate() {
+        if s["type"] == "text" {
+            if !msg.content.is_empty() {
+                msg.content.push_str("\n\n");
+            }
+            msg.content
+                .push_str(s["content"].as_str().unwrap_or_default());
+        } else if s["type"] == "tool-call" || s["type"] == "thinking" {
+            let mut item = step(s, i, msg.streaming);
+            if s["type"] == "thinking" {
+                if let Some(span) = msg.details.timing.tools.remove(&item.id)
+                    && m["modelSpans"].is_null()
+                    && m["traceModelSpans"].is_null()
+                {
+                    msg.details.timing.model.push(span);
+                }
+                item.result_summary = safe(s["content"].as_str().unwrap_or_default(), 16384);
+            }
+            msg.quiet_steps.push(item);
+        }
+    }
+    msg
 }
 #[test]
 fn tool_summary_never_dumps_all_arguments() {
     let s = serde_json::json!({"tool":"read_file","args":{"path":"src/main.rs","secret":"ignore"}});
-    assert_eq!(summary(&s), "read_file  src/main.rs");
+    assert_eq!(summary(&s), "读取文件  src/main.rs");
 }

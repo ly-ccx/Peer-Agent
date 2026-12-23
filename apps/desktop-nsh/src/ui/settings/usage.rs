@@ -396,40 +396,14 @@ pub(crate) fn quota_board(
         }))
 }
 
-#[cfg(test)]
-pub(crate) static USAGE_ANIMATIONS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-// NSH animation handles belong to the mounted loading branch. No global ticker.
-pub(crate) fn loading_motion(node: View, rotate: bool) -> View {
-    use nsh_core::element::{Animation, Easing, Timing, animated_value};
-    if nsh_core::element::reduce_motion() {
-        return node;
+fn readable_activity_time(date: &str) -> String {
+    if date.as_bytes().get(10) == Some(&b'T')
+        && let Some(short) = date.get(..16)
+    {
+        return short.replace('T', " ");
     }
-    let value = animated_value(if rotate { 0. } else { 1. });
-    let leg =
-        |to, easing| Animation::timing(&value, to, Timing::new(1000., easing).frame_rate(30.));
-    let anim = if rotate {
-        leg(360., Easing::Linear)
-    } else {
-        Animation::sequence([leg(0.48, Easing::EaseInOut), leg(1., Easing::EaseInOut)])
-    }
-    .looped(None);
-    drop(anim.start());
-    #[cfg(test)]
-    USAGE_ANIMATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    cleanup(move || {
-        anim.stop();
-        #[cfg(test)]
-        USAGE_ANIMATIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    });
-    if rotate {
-        node.bind_rotate(&value)
-    } else {
-        node.bind_opacity(&value)
-    }
+    date.to_owned()
 }
-
 /// Renders the shared Cost / Token daily activity bar chart with selectable day breakdown.
 pub fn daily_activity_chart_view(
     theme: Signal<FrostTheme>,
@@ -495,7 +469,7 @@ pub fn daily_activity_chart_view(
                 .text_color(p.graphite_soft)
                 .text_size(px(FONT_SIZE_META)),
             )
-            .child(loading_motion(bars, false));
+            .child(crate::ui::controls::loading_pulse(bars));
     }
     let selected_idx = signal(
         points
@@ -664,10 +638,14 @@ pub fn daily_activity_chart_view(
                     .items_center()
                     .justify_between()
                     .child(
-                        text(format!("{} · {} 次调用", pt.date, pt.calls))
-                            .text_size(px(FONT_SIZE_META))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.graphite_base),
+                        text(format!(
+                            "{} · {} 次调用",
+                            readable_activity_time(&pt.date),
+                            pt.calls
+                        ))
+                        .text_size(px(FONT_SIZE_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.graphite_base),
                     )
                     .child(
                         text(format!(

@@ -2,6 +2,9 @@ use super::*;
 
 #[derive(Clone)]
 pub struct GroupTurn {
+    pub initiator: Option<String>,
+    pub max_hops: usize,
+    registrations: Value,
     pub group_id: String,
     pub turn_id: String,
     pub generation: String,
@@ -92,6 +95,9 @@ impl GroupChatOrchestrator {
                 json!({"state":"running","generation":generation,"inputSeq":input_seq}),
             )?;
             Ok(Some(GroupTurn {
+                initiator: input.author_bot_id,
+                max_hops: input.payload["triggerRef"]["hops"].as_u64().unwrap_or(8) as usize,
+                registrations: input.payload["registrations"].clone(),
                 group_id: id.into(),
                 turn_id,
                 generation,
@@ -155,7 +161,15 @@ impl GroupChatOrchestrator {
             let mut messages = Vec::new();
             let mut bytes = 0;
             let mut seq = snapshot.latest_seq;
-            while seq > snapshot.boundary_seq && messages.len() < 40 {
+            let floor = projection::index(journal)?
+                .floor(
+                    &self
+                        .profile(speaker)
+                        .ok_or_else(|| ProjectError::code("NOT_FOUND"))?,
+                )?
+                .max(snapshot.boundary_seq);
+            self.verify_participants(turn, speaker)?;
+            while seq > floor && messages.len() < 40 {
                 let event = journal.event(seq)?.ok_or(StoreError::HistoryCorrupt)?;
                 seq -= 1;
                 if event.seq == turn.input_seq
@@ -269,6 +283,21 @@ impl GroupChatOrchestrator {
         })
     }
 
+    fn verify_participants(&self, turn: &GroupTurn, speaker: &str) -> Result<()> {
+        if let Some(from) = &turn.initiator {
+            for id in [from.as_str(), speaker] {
+                if self
+                    .profile(id)
+                    .and_then(|p| p.registration_id)
+                    .as_deref()
+                    .is_none_or(|r| Some(r) != turn.registrations[id].as_str())
+                {
+                    return Err(ProjectError::code("INVALID_GROUP_MEMBERS"));
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn append_turn_event(
         &self,
         turn: &GroupTurn,
@@ -278,6 +307,14 @@ impl GroupChatOrchestrator {
     ) -> Result<()> {
         self.store.transact(&turn.group_id, false, |journal| {
             verify_claim(journal, turn)?;
+            self.verify_participants(turn, speaker)?;
+            if turn.initiator.is_some()
+                && payload["text"]
+                    .as_str()
+                    .is_some_and(|s| !projection::public(s))
+            {
+                return Err(ProjectError::code("PERMISSION_DENIED"));
+            }
             let is_message = kind == GroupEventKind::BotMessage;
             if is_message {
                 let profile = self

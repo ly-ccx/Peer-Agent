@@ -34,6 +34,7 @@ impl EngineCli {
 pub(super) struct ResolvedLaunch {
     pub(super) program: PathBuf,
     pub(super) effective_path: OsString,
+    pub(super) pi_command: Option<PathBuf>,
     pub(super) config_override: Option<(String, PathBuf)>,
     #[cfg(windows)]
     pub(super) script: Option<PathBuf>,
@@ -250,7 +251,7 @@ impl SearchPath {
             }
         }
         Err(if inaccessible {
-            "runtime_spawn_failed"
+            "runtime_permission_denied"
         } else {
             "runtime_not_installed"
         })
@@ -262,6 +263,7 @@ impl SearchPath {
             program,
             effective_path: self.joined(),
             config_override: None,
+            pi_command: None,
             #[cfg(windows)]
             script: None,
         }
@@ -431,7 +433,13 @@ pub(super) fn validate_override(path: &Path) -> Result<PathBuf, &'static str> {
     if let Some(entry) = super::managed_entry::resolve(path) {
         return entry;
     }
-    checked_executable(path).map_err(|_| "runtime_invalid_binary_override")
+    checked_executable(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            "runtime_permission_denied"
+        } else {
+            "runtime_invalid_binary_override"
+        }
+    })
 }
 
 pub(super) async fn resolve_spec(
@@ -466,11 +474,20 @@ async fn resolve_in_spec(
                 {
                     return Ok(path.resolved(entry));
                 }
+                let interpreter = if super::dependencies::uses_bun(&entry) {
+                    "bun.exe"
+                } else {
+                    "node.exe"
+                };
                 let node = path
                     .dirs
                     .iter()
-                    .find_map(|dir| executable(&dir.join("node.exe")))
-                    .ok_or("runtime_not_installed")?;
+                    .find_map(|dir| executable(&dir.join(interpreter)))
+                    .ok_or(if interpreter == "bun.exe" {
+                        "runtime_missing_interpreter_bun"
+                    } else {
+                        "runtime_missing_interpreter_node"
+                    })?;
                 let mut launch = path.resolved(node);
                 launch.script = Some(entry);
                 Ok(launch)
@@ -997,11 +1014,11 @@ esac
         let dir = fixture.path();
         for (code, script) in [
             (
-                "runtime_spawn_failed",
+                "runtime_nonzero_exit",
                 "#!/bin/sh\nprintf 'codex-cli 0.174.0\\n'; exit 7",
             ),
             (
-                "runtime_spawn_failed",
+                "runtime_interpreter_or_command_missing",
                 "#!/usr/bin/env peer-188-missing-interpreter\n",
             ),
             (

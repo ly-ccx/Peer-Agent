@@ -170,6 +170,164 @@ fn write_daemon_descriptor_atomic(
     Ok(target)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn discover_signed(home: &Path) -> io::Result<Option<DaemonDescriptor>> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let bad = || io::Error::new(io::ErrorKind::PermissionDenied, "unsafe daemon artifacts");
+    let root = fs::metadata(home)?;
+    let safe = |path: &Path, socket: bool, mask: u32| -> io::Result<Option<fs::Metadata>> {
+        match fs::symlink_metadata(path) {
+            Ok(m)
+                if m.uid() == root.uid()
+                    && m.mode() & mask == 0
+                    && m.nlink() == 1
+                    && (if socket {
+                        m.file_type().is_socket()
+                    } else {
+                        m.is_file()
+                    }) =>
+            {
+                Ok(Some(m))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            _ => Err(bad()),
+        }
+    };
+    let file = daemon_descriptor_path(home);
+    let Some(original) = safe(&file, false, 0o077)? else {
+        return Ok(None);
+    };
+    let Some(d) = read_daemon_descriptor(home)? else {
+        return Ok(None);
+    };
+    let lock = home.join(".core-daemon.lock");
+    safe(&lock, false, 0o022)?;
+    let held = match lock_daemon_lifetime(home) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Ok(Some(d)),
+        Err(e) => return Err(e),
+    };
+    let expected = home.join("run/core.sock");
+    let expected = if expected.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_BYTES {
+        match fs::symlink_metadata(home.join("run")) {
+            Ok(m) if m.is_dir() && m.uid() == root.uid() && m.mode() & 0o022 == 0 => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err(bad()),
+        }
+        expected
+    } else {
+        let digest = sha256_json(&json!(home.canonicalize()?.to_string_lossy().as_ref()));
+        PathBuf::from(format!("/tmp/peer-core-{}.sock", &digest[..16]))
+    };
+    let same = || -> io::Result<bool> {
+        Ok(safe(&lock, false, 0o022)?.is_some_and(|m| {
+            held.metadata()
+                .is_ok_and(|h| h.ino() == m.ino() && h.dev() == m.dev())
+        }) && safe(&file, false, 0o077)?
+            .is_some_and(|m| m.dev() == original.dev() && m.ino() == original.ino())
+            && read_daemon_descriptor(home)?.as_ref() == Some(&d))
+    };
+    if !same()? {
+        return Err(bad());
+    }
+    if d.transport != "unix"
+        || d.endpoint != expected.to_string_lossy()
+        || d.pid == 0
+        || d.pid > i32::MAX as u32
+    {
+        return Err(bad());
+    }
+    if let Some(socket) = safe(&expected, true, 0o077)? {
+        let probe = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        probe.set_nonblocking(true)?;
+        match probe.connect(&socket2::SockAddr::unix(&expected)?) {
+            Ok(()) => return Ok(Some(d)),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => (),
+            Err(e) => return Err(e),
+        }
+        if !same()?
+            || !safe(&expected, true, 0o077)?
+                .is_some_and(|m| m.ino() == socket.ino() && m.dev() == socket.dev())
+        {
+            return Err(bad());
+        }
+    }
+    if !peer_store::pid_is_dead(d.pid as i32) || !same()? {
+        return Err(bad());
+    }
+    remove_inactive_socket(&expected)?;
+    if !same()? {
+        return Err(bad());
+    }
+    fs::remove_file(file)?;
+    Ok(None)
+}
+
+// Watch the original vnode, not the application directory. Moving an
+// intact bundle keeps its link count and never initiates retirement.
+#[cfg(target_os = "macos")]
+fn watch_loaded_image(engine: &Arc<CoreEngine>) {
+    use kqueue::{EventFilter, FilterFlag, Watcher};
+    use std::os::unix::fs::MetadataExt;
+    let Some(path) = std::env::current_exe()
+        .ok()
+        .filter(|p| p.ends_with("Contents/Resources/bin/peer-native"))
+    else {
+        return;
+    };
+    let Ok(original) = File::open(&path) else {
+        return;
+    };
+    let Ok(mut watcher) = Watcher::new() else {
+        return;
+    };
+    if watcher
+        .add_filename(
+            &path,
+            EventFilter::EVFILT_VNODE,
+            FilterFlag::NOTE_DELETE
+                | FilterFlag::NOTE_REVOKE
+                | FilterFlag::NOTE_WRITE
+                | FilterFlag::NOTE_LINK
+                | FilterFlag::NOTE_RENAME,
+        )
+        .is_err()
+        || watcher.watch().is_err()
+    {
+        return;
+    }
+    let Ok(queue) = tokio::io::unix::AsyncFd::with_interest(watcher, tokio::io::Interest::READABLE)
+    else {
+        return;
+    };
+    let Ok(start) = original.metadata() else {
+        return;
+    };
+    let core = engine.clone();
+    tokio::spawn(async move {
+        loop {
+            let mut guard = tokio::select! {
+                _=core.shutdown.cancelled()=>return,
+                result=queue.readable()=>match result{Ok(g)=>g,Err(_)=>return}
+            };
+            while queue.get_ref().poll(None).is_some() {}
+            guard.clear_ready();
+            if original.metadata().is_ok_and(|m| {
+                m.nlink() == 0
+                    || m.len() != start.len()
+                    || m.modified().ok() != start.modified().ok()
+            }) || fs::metadata(&path)
+                .is_ok_and(|m| m.ino() != start.ino() || m.dev() != start.dev())
+            {
+                if core.retire_if_idle(0).await {
+                    core.shutdown.cancel()
+                }
+                return;
+            }
+        }
+    });
+}
+
 pub fn cleanup_stale_descriptor(data_home: &Path, existing: &DaemonDescriptor) {
     if let Ok(_lock) = lock_daemon_lifetime(data_home) {
         let _ = remove_stale_artifacts(data_home, existing);
@@ -195,7 +353,7 @@ fn matches_descriptor(data_home: &Path, expected: &DaemonDescriptor) -> bool {
     read_daemon_descriptor(data_home)
         .ok()
         .flatten()
-        .is_some_and(|cur| cur.pid == expected.pid && cur.auth_token == expected.auth_token)
+        .is_some_and(|cur| &cur == expected)
 }
 
 #[cfg(unix)]
@@ -360,13 +518,9 @@ pub async fn serve_daemon(
         }),
     )?;
 
+    #[cfg(target_os = "macos")]
+    watch_loaded_image(&engine);
     let _remote_lifetime = shutdown.clone().drop_guard();
-    let remote_access = if let Some(access) = &engine.remote_access {
-        Some(access.start().await)
-    } else {
-        None
-    };
-
     if let Some(callback) = on_ready {
         callback(&descriptor);
     }
@@ -425,14 +579,6 @@ pub async fn serve_daemon(
     };
 
     shutdown.cancel();
-    if let Some(mut task) = remote_access
-        && tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut task)
-            .await
-            .is_err()
-    {
-        task.abort();
-        let _ = task.await;
-    }
     engine.shutdown_and_drain().await;
     if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
         while connections.join_next().await.is_some() {}
@@ -445,4 +591,44 @@ pub async fn serve_daemon(
     }
 
     accept_result
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod signed_discovery_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    #[test]
+    fn r40_stale_discovery_retains_lock_and_refuses_unrelated_listeners() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (transport, endpoint) = resolve_daemon_endpoint(root, None).unwrap();
+        let mut d = DaemonDescriptor {
+            version: DESCRIPTOR_VERSION,
+            pid: 2147483646,
+            server_version: "0.2.0-rc.1".into(),
+            transport,
+            endpoint,
+            auth_token: "synthetic".into(),
+            started_at: now_iso(),
+        };
+        write_daemon_descriptor_atomic(root, &d).unwrap();
+        let lock = lock_daemon_lifetime(root).unwrap();
+        assert_eq!(discover_signed(root).unwrap(), Some(d.clone()));
+        drop(lock);
+        let sock = std::os::unix::net::UnixListener::bind(&d.endpoint).unwrap();
+        fs::set_permissions(&d.endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(discover_signed(root).unwrap(), Some(d.clone()));
+        drop(sock);
+        assert_eq!(discover_signed(root).unwrap(), None);
+        assert!(root.join(".core-daemon.lock").is_file());
+        assert!(!Path::new(&d.endpoint).exists());
+        write_daemon_descriptor_atomic(root, &d).unwrap();
+        symlink(root.join("unrelated"), &d.endpoint).unwrap();
+        assert!(discover_signed(root).is_err());
+        assert!(fs::symlink_metadata(&d.endpoint).unwrap().is_symlink());
+        d.endpoint = root.join("unexpected").to_str().unwrap().into();
+        write_daemon_descriptor_atomic(root, &d).unwrap();
+        assert!(discover_signed(root).is_err());
+        assert_eq!(read_daemon_descriptor(root).unwrap(), Some(d));
+    }
 }

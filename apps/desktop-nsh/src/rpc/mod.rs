@@ -183,6 +183,9 @@ impl PeerRpcClient {
     /// Reads persisted settings (`settings.get`), preserving raw JSON for full Settings hydration.
     pub async fn get_settings(&self) -> Result<SettingsSnapshot, LocalCoreError> {
         let raw = self.read_domain("settings.get", json!({})).await?;
+        Self::decode_settings(raw)
+    }
+    fn decode_settings(raw: Value) -> Result<SettingsSnapshot, LocalCoreError> {
         let mut snap: SettingsSnapshot =
             serde_path_to_error::deserialize(raw.clone()).map_err(|err| {
                 tracing::warn!(method="settings.get",path=%err.path(),"invalid Core response");
@@ -499,6 +502,9 @@ impl PeerRpcClient {
     /// Lists registered workspaces (`workspace.list`).
     pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceSummary>, LocalCoreError> {
         let raw = self.inner.request("workspace.list", json!({})).await?;
+        Self::decode_workspaces(raw)
+    }
+    fn decode_workspaces(raw: Value) -> Result<Vec<WorkspaceSummary>, LocalCoreError> {
         let array = if let Some(arr) = raw.as_array() {
             arr.clone()
         } else if let Some(arr) = raw.get("items").and_then(Value::as_array) {
@@ -1110,6 +1116,12 @@ impl PeerRpcClient {
     /// Hydrates a complete idempotent bootstrap snapshot (used on initial connect,
     /// reconnect generation bump, and `ResyncRequired`).
     pub async fn bootstrap(&self) -> Result<BootstrapSnapshot, LocalCoreError> {
+        self.roster(false).await
+    }
+    pub(crate) async fn initial_roster(&self) -> Result<BootstrapSnapshot, LocalCoreError> {
+        self.roster(true).await
+    }
+    async fn roster(&self, defer_groups: bool) -> Result<BootstrapSnapshot, LocalCoreError> {
         let (server_version, daemon_pid, connection_generation) = match self.state() {
             ConnectionState::Connected {
                 generation,
@@ -1128,16 +1140,43 @@ impl PeerRpcClient {
             }
         };
 
-        let (settings_res, bots_res, groups_res, prefs_res, workspaces_res) = tokio::join!(
-            self.get_settings(),
-            self.list_bots(),
-            self.list_groups(),
-            self.get_global_preferences(),
-            self.list_workspaces(),
+        let (settings_res, bots_res, groups_res, prefs_res) = tokio::join!(
+            async {
+                if defer_groups {
+                    let mut raw = self
+                        .read_domain("settings.get", json!({"initialRoster":true}))
+                        .await?;
+                    if raw["configuredWorkspaces"].is_array() && raw["settings"].is_object() {
+                        return Ok::<_, LocalCoreError>((
+                            Self::decode_settings(raw["settings"].take())?,
+                            Self::decode_workspaces(raw["configuredWorkspaces"].take())?,
+                        ));
+                    }
+                    // A compatible earlier daemon may ignore the optional projection.
+                    return Ok((
+                        Self::decode_settings(raw)?,
+                        self.list_workspaces().await.unwrap_or_default(),
+                    ));
+                }
+                Ok((
+                    self.get_settings().await?,
+                    self.list_workspaces().await.unwrap_or_default(),
+                ))
+            },
+            self.call_typed::<BotListResponse>(
+                "project.bot.list",
+                json!({"initialRoster":defer_groups})
+            ),
+            async {
+                if defer_groups {
+                    None
+                } else {
+                    self.list_groups().await.ok()
+                }
+            },
+            self.get_global_preferences()
         );
-
-        let settings = settings_res?;
-        let workspaces = workspaces_res.unwrap_or_default();
+        let (settings, workspaces) = settings_res?;
         let bots = Self::resolve_roster(bots_res?, &workspaces)?;
         let groups = groups_res.map(|r| r.items).unwrap_or_default();
         let global_preferences = prefs_res.unwrap_or_default();
@@ -1164,6 +1203,18 @@ impl PeerRpcClient {
                 json!({ "workspaceId": workspace_id, "version": 1 }),
             )
             .await
+    }
+
+    /// A bounded snapshot for inline decisions, without the run archive or event stream.
+    pub(crate) async fn decision_detail(
+        &self,
+        req: &MatterGetRequest,
+    ) -> Result<Option<MatterDetailSnapshot>, LocalCoreError> {
+        let raw = self
+            .inner
+            .request("project.matter.get", req.to_params())
+            .await?;
+        Ok(decode_matter_detail(&req.workspace_id, &raw))
     }
 
     /// Reads complete Matter details (`project.matter.get`), including runs and paginated events.
@@ -1206,6 +1257,45 @@ impl PeerRpcClient {
                 .matter_events(&req.workspace_id, &req.matter_id, 0, 200)
                 .await?;
             matter::merge_matter_events(d, events);
+            // Only hydrate the latest result. Older sessions are verified on opening
+            // their workspace, avoiding an unbounded request per timeline entry.
+            if !d.is_terminal()
+                && !d.finalization_retryable
+                && let Some(r) = d
+                    .runs
+                    .iter()
+                    .filter(|r| !r.is_active() && !r.is_failed() && !r.session_id.is_empty())
+                    .max_by_key(|r| {
+                        d.run_times
+                            .get(&r.run_id)
+                            .and_then(|t| crate::local_time::instant(&t.1))
+                    })
+                && let Ok(report) = self
+                    .inner
+                    .request(
+                        "project.bot.getSession",
+                        json!({"sessionId":r.session_id,"detail":"report"}),
+                    )
+                    .await
+            {
+                let s = &report["session"];
+                if r.review_key(&d.workspace_id).verified(s).is_some()
+                    && s["matterId"].as_str().is_none_or(|id| id == d.matter_id)
+                {
+                    let mut binding = json!({});
+                    for field in [
+                        "workspaceId",
+                        "sessionId",
+                        "conversationId",
+                        "followUpEpoch",
+                        "reviewRevision",
+                        "resultId",
+                    ] {
+                        binding[field] = s[field].clone();
+                    }
+                    d.review_target = Some((r.route_key(&d.workspace_id), binding));
+                }
+            }
         }
         Ok(detail)
     }
@@ -1933,7 +2023,15 @@ impl PeerRpcClient {
 
     /// Reads four-layer unified usage snapshot (`usage.snapshot`).
     pub async fn usage_snapshot(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("usage.snapshot", json!({})).await
+        self.usage_snapshot_refresh(false).await
+    }
+
+    pub(crate) async fn usage_snapshot_refresh(
+        &self,
+        force: bool,
+    ) -> Result<Value, LocalCoreError> {
+        self.read_domain("usage.snapshot", json!({"forceRefresh":force}))
+            .await
     }
 
     pub async fn usage_activity(
@@ -1956,13 +2054,29 @@ impl PeerRpcClient {
 
     /// Reads classic usage summary stats (`classic.usage.stats`).
     pub async fn usage_stats(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("classic.usage.stats", json!({})).await
+        self.usage_stats_refresh(false).await
+    }
+
+    pub(crate) async fn usage_stats_refresh(&self, force: bool) -> Result<Value, LocalCoreError> {
+        self.read_domain("classic.usage.stats", json!({"forceRefresh":force}))
+            .await
     }
 
     /// Reads daily usage activity series (`classic.usage.daily`).
     pub async fn usage_daily(&self, range: &str) -> Result<Value, LocalCoreError> {
-        self.read_domain("classic.usage.daily", json!({ "range": range }))
-            .await
+        self.usage_daily_refresh(range, false).await
+    }
+
+    pub(crate) async fn usage_daily_refresh(
+        &self,
+        range: &str,
+        force: bool,
+    ) -> Result<Value, LocalCoreError> {
+        self.read_domain(
+            "classic.usage.daily",
+            json!({ "range": range,"forceRefresh":force }),
+        )
+        .await
     }
 
     /// Reads ADR 142 channel budget (`classic.usage.channelBudget`).
@@ -2583,6 +2697,9 @@ impl PeerRpcClient {
     }
 
     /// Gracefully shuts down the client (and isolated daemon if `shutdown_if_last`).
+    pub async fn shutdown_if_idle(&self) -> Result<(), LocalCoreError> {
+        self.inner.shutdown_if_idle().await
+    }
     pub async fn shutdown(&self, shutdown_if_last: bool) -> Result<(), LocalCoreError> {
         self.inner.shutdown(shutdown_if_last).await
     }

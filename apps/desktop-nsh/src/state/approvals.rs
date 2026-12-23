@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pending {
+    pub created_at: String,
     pub id: String,
     pub session: String,
     pub title: String,
@@ -63,10 +64,46 @@ fn decode(v: &Value, ws: &str, conversation: &str) -> Option<Pending> {
     } else {
         review.to_string()
     };
-    if actions.iter().any(|a| a == "allow_always") {
+    if matches!(title.as_str(), "local.group.create" | "local.group.send") {
+        let g = &review["groupReview"];
+        actions.retain(|a| {
+            a == "deny"
+                || a == "allow_once"
+                    && direct
+                    && g["version"] == 1
+                    && g["digest"].as_str().is_some_and(|s| s.len() == 64)
+                    && g["title"].is_string()
+                    && g["members"].as_array().is_some_and(|m| {
+                        (2..=6).contains(&m.len())
+                            && m.iter()
+                                .all(|i| i["botId"].is_string() && i["name"].is_string())
+                            && m.iter().any(|i| i["botId"] == g["actorBotId"])
+                            && (g["replyToBotId"].is_null()
+                                || m.iter().any(|i| i["botId"] == g["replyToBotId"]))
+                    })
+        });
+    }
+    if let Some(plan) = review.get("fileReview") {
+        if plan["version"] != 1
+            || !matches!(plan["method"].as_str(), Some("write" | "trash"))
+            || plan["digest"].as_str().is_none()
+            || plan["items"].as_array().is_none_or(|rows| {
+                rows.is_empty() || rows.iter().any(|i| i["path"].as_str().is_none())
+            })
+        {
+            actions.retain(|a| a == "deny");
+        }
+        if plan["method"] != "write"
+            || v["suggestedRuleScope"]["kind"] != "external_directory_v1"
+            || v["suggestedRuleScope"]["path"] != plan["directory"]
+        {
+            actions.retain(|a| a != "allow_always");
+        }
+    } else if actions.iter().any(|a| a == "allow_always") {
         summary.push_str(&format!("\n{}", v["suggestedRuleScope"]));
     }
     Some(Pending {
+        created_at: v["createdAt"].as_str().unwrap_or_default().into(),
         id,
         session,
         title,
@@ -127,6 +164,7 @@ pub(super) async fn refresh(rpc: &PeerRpcClient, b: &RuntimeBridge, ws: &str) {
             && let Some(id) = v["grantId"].as_str()
         {
             rows.push(Pending {
+                created_at: v["createdAt"].as_str().unwrap_or_default().into(),
                 id: id.into(),
                 session: String::new(),
                 title: v["title"].as_str().unwrap_or_default().into(),
@@ -168,6 +206,13 @@ pub(super) async fn decide(
     } else {
         json!({"workspaceId":ws,"approvalId":row.id,"decision":action,"expectedPolicyRevision":row.policy})
     };
+    if let Ok(review) = serde_json::from_str::<Value>(&row.review)
+        && let Some(plan) = review
+            .get("fileReview")
+            .or_else(|| review.get("groupReview"))
+    {
+        data["reviewDigest"] = plan["digest"].clone();
+    }
     if row.upload && action == "allow_once" {
         let Some(path) = path else {
             return;

@@ -339,6 +339,8 @@ pub(super) fn build_contract(
                 next.access_mode = Some(AccessMode::ReadOnly);
                 next.workspace_binding = Some(WorkspaceBinding::InPlace);
                 next.isolation = Isolation::None;
+                next.target_repo = None;
+                next.base_ref = None;
                 next.delivery_contract = Some(DeliveryContract::ResearchReport);
                 next.task_kind = Some(TaskKind::Research);
                 next.kind = "research".into();
@@ -424,4 +426,21 @@ fn delivery_admission_matrix() {
             "delivery_requires_authorized_worktree"
         ))
     ));
+}
+
+#[test]
+fn narrowing_clears_git_binding() {
+    let mut c = ExecutionContract::root(false, "worktree", "old").unwrap();
+    c.target_repo = Some("nested".into());
+    c.base_ref = Some("main".into());
+    let next = build_contract(
+        Some(&c),
+        ContractRequest::Narrow {
+            drop_capabilities: vec![],
+            force_read_only: true,
+        },
+        true,
+    )
+    .unwrap();
+    assert!(next.get().target_repo.is_none() && next.get().base_ref.is_none());
 }

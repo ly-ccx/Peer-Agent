@@ -222,6 +222,9 @@ pub enum CauseCode {
     FrameLimit,
     InvalidFrame,
     EngineError,
+    RuntimeControlHttpUnavailable,
+    RuntimeControlDiscoveryTimeout,
+    RuntimeControlUnavailable,
     ApprovalUnreconciled,
     StopUnconfirmed,
     LeaseExpired,
@@ -525,6 +528,18 @@ pub fn user_safe_message(_stage: FailureStage, cause: CauseCode, zh: bool) -> &'
         CauseCode::ProtocolTimeout => ("等待响应超时", "Response timed out"),
         CauseCode::FrameLimit => ("响应过大", "Response too large"),
         CauseCode::InvalidFrame => ("响应格式异常", "Invalid response"),
+        CauseCode::RuntimeControlHttpUnavailable => (
+            "引擎不支持本轮工具连接，消息尚未发送。请检查引擎设置。",
+            "The engine does not support this tool connection. Check its settings. Your message was not sent.",
+        ),
+        CauseCode::RuntimeControlDiscoveryTimeout => (
+            "等待引擎确认工具超时，消息尚未发送。请检查引擎连接。",
+            "The engine did not confirm its tools in time. Check the connection. Your message was not sent.",
+        ),
+        CauseCode::RuntimeControlUnavailable => (
+            "本轮授权工具不可用，消息尚未发送。请检查权限和引擎设置。",
+            "No authorized tools are available for this turn. Check permissions and engine settings. Your message was not sent.",
+        ),
         CauseCode::EngineError => ("引擎报告错误", "Engine reported an error"),
         CauseCode::ApprovalUnreconciled => ("操作结果未确认", "Operation result unconfirmed"),
         CauseCode::StopUnconfirmed => ("未能确认停止", "Stop unconfirmed"),

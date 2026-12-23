@@ -165,7 +165,7 @@ fn public_native_git_snapshot_keeps_the_real_child_artifact_and_evidence_chain()
 }
 
 #[test]
-fn public_native_git_model_can_read_both_saved_reference_and_legacy_artifact_path() {
+fn public_native_git_model_uses_saved_reference_and_cannot_bypass_it_with_a_private_path() {
     for (marker, tool) in [
         ("FIXTURE_GIT_READ_SAVED_REFERENCE", "read_tool_result"),
         ("FIXTURE_GIT_READ_LEGACY_PATH", "read_file"),
@@ -177,7 +177,23 @@ fn public_native_git_model_can_read_both_saved_reference_and_legacy_artifact_pat
         ]);
         let f = Fixture::new(&server);
         let head = repository(&f);
-        success(&f.run());
+        let output = f.run();
+        if tool == "read_file" {
+            // Reading raw artifacts inside the data home is no longer permitted.
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("protected_tool_target_denied")
+            );
+            assert_eq!(server.requests.lock().unwrap().len(), 2);
+            assert!(
+                !f.history()
+                    .iter()
+                    .any(|m| m["segments"][0]["tool"] == "read_file"
+                        && m["segments"][0]["result"]["status"] == "success")
+            );
+            continue;
+        }
+        success(&output);
         let history = f.history();
         let git = history
             .iter()

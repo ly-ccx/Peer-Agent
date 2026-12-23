@@ -882,6 +882,7 @@ impl CodexAppServerHarness {
         let model = wire_id(&reply["model"])?;
         self.model = Some(model.clone());
         self.thread = Some(id.clone());
+        super::launch_resources::require_discovery().await?;
         Ok(CodexObservation::Thread {
             id,
             model,

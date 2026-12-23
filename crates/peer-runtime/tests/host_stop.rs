@@ -358,6 +358,7 @@ fn call() -> peer_runtime::session_host::HostCallIdentity<'static> {
         permission: peer_runtime::session_host::ProviderPermission::FileWrite,
         role: peer_runtime::session_host::HostExecutionRole::Worker,
         shell_risk: None,
+        prepared_read: None,
     }
 }
 #[tokio::test(start_paused = true)]
@@ -1089,6 +1090,7 @@ async fn new_canonical_task_is_admitted_by_host_after_old_unknown_closure() {
                 permission: ProviderPermission::FileWrite,
                 role: peer_runtime::session_host::HostExecutionRole::Worker,
                 shell_risk: None,
+                prepared_read: None,
             },
             &args,
             NOW,

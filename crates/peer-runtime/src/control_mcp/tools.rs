@@ -33,6 +33,14 @@ pub enum ControlTool {
     MatterHandoffRun,
     MatterCreate,
     MatterAsk,
+    MatterCiteReply,
+    GroupList,
+    GroupRead,
+    GroupCreate,
+    GroupSend,
+    BotRosterList,
+    BotRosterUpsert,
+    BotRosterRemove,
     WorkerList,
     WorkerShow,
     WorkerRead,
@@ -65,6 +73,19 @@ pub enum ControlTool {
 }
 
 impl ControlTool {
+    pub fn is_group(self) -> bool {
+        matches!(
+            self,
+            Self::GroupList | Self::GroupRead | Self::GroupCreate | Self::GroupSend
+        )
+    }
+    pub fn is_roster(self) -> bool {
+        matches!(
+            self,
+            Self::BotRosterList | Self::BotRosterUpsert | Self::BotRosterRemove
+        )
+    }
+
     pub fn mounted(self) -> bool {
         use peer_protocol::orchestration::{Availability, CONTROL};
         CONTROL
@@ -73,7 +94,7 @@ impl ControlTool {
             .all(|d| d.availability == Availability::Available)
     }
 
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 57] = [
         Self::WorkspaceRead,
         Self::MemoryRead,
         Self::MemoryPropose,
@@ -94,6 +115,14 @@ impl ControlTool {
         Self::MatterHandoffRun,
         Self::MatterCreate,
         Self::MatterAsk,
+        Self::MatterCiteReply,
+        Self::GroupList,
+        Self::GroupRead,
+        Self::GroupCreate,
+        Self::GroupSend,
+        Self::BotRosterList,
+        Self::BotRosterUpsert,
+        Self::BotRosterRemove,
         Self::WorkerList,
         Self::WorkerShow,
         Self::WorkerRead,
@@ -129,6 +158,14 @@ impl ControlTool {
         match self {
             Self::MatterCreate => "matter_create",
             Self::MatterAsk => "matter_ask",
+            Self::MatterCiteReply => "matter_cite_reply",
+            Self::GroupList => "group_list",
+            Self::GroupRead => "group_read",
+            Self::GroupCreate => "group_create",
+            Self::GroupSend => "group_send",
+            Self::BotRosterList => "bot_roster_list",
+            Self::BotRosterUpsert => "bot_roster_upsert",
+            Self::BotRosterRemove => "bot_roster_remove",
             Self::WorkerList => "worker_list",
             Self::WorkerShow => "worker_show",
             Self::WorkerRead => "worker_read",
@@ -195,6 +232,9 @@ impl ControlTool {
                 | Self::ProjectSearch
                 | Self::WaitList
                 | Self::WaitShow
+                | Self::GroupList
+                | Self::GroupRead
+                | Self::BotRosterList
                 | Self::WorkerList
                 | Self::WorkerRead
                 | Self::WorkerShow
@@ -231,6 +271,13 @@ impl ControlTool {
                 | Self::WorkerList
                 | Self::WorkerShow
                 | Self::WorkerRead
+                | Self::BotRosterList
+                | Self::GroupList
+                | Self::GroupRead
+                | Self::GroupCreate
+                | Self::GroupSend
+                | Self::BotRosterUpsert
+                | Self::BotRosterRemove
                 | Self::WorkerStart
                 | Self::WorkerStop
                 | Self::WorkerAbandon
@@ -243,6 +290,7 @@ impl ControlTool {
                 | Self::WorktreeCleanupPreview
                 | Self::WorktreeCleanupRun
                 | Self::MatterAsk
+                | Self::MatterCiteReply
                 | Self::ProjectSearch
                 | Self::MatterDispatch
                 | Self::MatterCancel
@@ -276,6 +324,23 @@ impl ControlTool {
             }
             Self::MailInbox => "Read the current Bot's inbox without acknowledging deliveries.",
             Self::MailReply => "Acknowledge an open delivery using the recipient's authority.",
+            Self::GroupList => "List joined active groups.",
+            Self::GroupRead => "Read public group messages.",
+            Self::GroupCreate => {
+                "Create a group with peers. Optional public opening. Only reply_to_bot_id requests a response."
+            }
+            Self::GroupSend => {
+                "Post as yourself to a joined group. Only reply_to_bot_id requests a response."
+            }
+            Self::BotRosterList => {
+                "List available and inactive Worker profiles for this Bot. Descriptions only help match tasks."
+            }
+            Self::BotRosterUpsert => {
+                "Replace or add one profile for this Bot on explicit local user request."
+            }
+            Self::BotRosterRemove => {
+                "Remove one profile for this Bot on explicit local user request."
+            }
             Self::WorkerList => "List authorized worker attempts.",
             Self::WorkerShow => "Read a worker and its stop disposition.",
             Self::WorkerRead => "Read a page of worker events and report pointers.",
@@ -292,6 +357,9 @@ impl ControlTool {
             Self::WorktreeRefRm => "Detach a local reference without changing the remote.",
             Self::WorktreeCleanupPreview => "Preview cleanup of a managed worktree.",
             Self::WorktreeCleanupRun => "Run a previously authorized clean worktree removal.",
+            Self::MatterCiteReply => {
+                "Cite the current owner input for a unique, explicit, low-risk preference. Never use for approvals, credentials or external actions."
+            }
             Self::MatterAsk => "Ask the owner for a structured decision on the current Matter.",
             Self::WaitList => "List one-shot waits in this project.",
             Self::WaitShow => "Read a wait and its current version.",
@@ -340,7 +408,7 @@ impl ControlTool {
         }
     }
 
-    pub(super) fn definition(self, scope: &McpScopeSpec) -> Value {
+    pub(crate) fn definition(self, scope: &McpScopeSpec) -> Value {
         json!({
             "name": self,
             "description": self.description(),
@@ -360,9 +428,17 @@ impl ControlTool {
         let (properties, required) = match self {
             Self::MatterCreate
             | Self::MatterAsk
+            | Self::MatterCiteReply
             | Self::WorkerList
             | Self::WorkerShow
             | Self::WorkerRead
+            | Self::BotRosterList
+            | Self::GroupList
+            | Self::GroupRead
+            | Self::GroupCreate
+            | Self::GroupSend
+            | Self::BotRosterUpsert
+            | Self::BotRosterRemove
             | Self::WorkerStart
             | Self::WorkerStop
             | Self::WorkerAbandon
@@ -497,6 +573,7 @@ impl ControlTool {
                     "target_repo":{"type":"string","maxLength":512,"maxBytes":512,"description":"Authorized direct-child Git repository relative to the workspace. Required for git_worktree isolation when the workspace root is a multi-repository parent."},
                     "base_ref":{"type":"string","maxLength":256,"maxBytes":256},
                     "base_sha":{"type":"string","maxLength":64,"maxBytes":64},
+                    "profile":{"type":"string","pattern":"^[a-z][a-z0-9_]{0,47}$"},
                     "runtime_spec":runtime_spec_schema()
                 }),
                 json!(["operation_id", "title", "goal", "done_means", "spec_body"]),
@@ -692,6 +769,7 @@ pub enum ControlCall {
         target_repo: Option<String>,
         base_ref: Option<String>,
         base_sha: Option<String>,
+        profile: Option<String>,
         runtime_spec: Option<WorkerRuntimeSpec>,
     },
     MatterPost {
@@ -1069,9 +1147,17 @@ pub(super) fn call(
     Ok(match tool {
         ControlTool::MatterCreate
         | ControlTool::MatterAsk
+        | ControlTool::MatterCiteReply
         | ControlTool::WorkerList
         | ControlTool::WorkerShow
         | ControlTool::WorkerRead
+        | ControlTool::BotRosterList
+        | ControlTool::GroupList
+        | ControlTool::GroupRead
+        | ControlTool::GroupCreate
+        | ControlTool::GroupSend
+        | ControlTool::BotRosterUpsert
+        | ControlTool::BotRosterRemove
         | ControlTool::WorkerStart
         | ControlTool::WorkerStop
         | ControlTool::WorkerAbandon
@@ -1098,7 +1184,7 @@ pub(super) fn call(
         | ControlTool::HostLeaseStatus
         | ControlTool::BusBroadcast
         | ControlTool::ProjectSearch => {
-            if tool == ControlTool::MatterAsk
+            if matches!(tool, ControlTool::MatterAsk | ControlTool::MatterCiteReply)
                 && !matches!(scope.role, crate::harness::HarnessRole::Direct)
             {
                 return Err(ControlError::ToolNotAllowed);
@@ -1136,6 +1222,7 @@ pub(super) fn call(
             if matches!(
                 tool,
                 ControlTool::MatterAsk
+                    | ControlTool::MatterCiteReply
                     | ControlTool::MatterSpecWrite
                     | ControlTool::WorktreeHandoffResolve
             ) && scope
@@ -1360,6 +1447,7 @@ pub(super) fn call(
                     "target_repo",
                     "base_ref",
                     "base_sha",
+                    "profile",
                     "runtime_spec",
                 ],
             )?;
@@ -1430,6 +1518,13 @@ pub(super) fn call(
             let base_ref = optional_text(&input, "base_ref", 256)?;
             let base_sha = optional_text(&input, "base_sha", 64)?;
             let runtime_spec = decode_runtime_spec(&input, "runtime_spec")?;
+            let profile = optional_text(&input, "profile", 48)?;
+            if profile.as_deref().is_some_and(|s| {
+                runtime_spec.is_some() || !peer_protocol::subagent_roster::valid_id(s)
+            }) {
+                return Err(ControlError::InvalidArguments);
+            }
+
             ControlCall::MatterDispatch {
                 operation_id,
                 title,
@@ -1457,6 +1552,7 @@ pub(super) fn call(
                 target_repo,
                 base_ref,
                 base_sha,
+                profile,
                 runtime_spec,
             }
         }
@@ -1923,6 +2019,7 @@ mod host_binding {
 
     fn scope() -> McpScopeSpec {
         McpScopeSpec {
+            group_principal: None,
             bot_id: "bot".into(),
             workspace_id: "workspace".into(),
             run_id: "run-host".into(),

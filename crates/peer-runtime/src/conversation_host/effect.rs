@@ -138,7 +138,8 @@ impl Host<'_> {
         }
         let (mut port, mut requests) = EffectAdmission::channel(&effect_cancel);
         port.owner = Some(self.run.owner().clone());
-        port.confined_reads = self.worker.is_some();
+        port.confined_reads = true;
+        port.data_root = Some(self.home.clone());
         effect.admission(port);
         let primary = handle.clone();
         let mut provider_call =
@@ -351,11 +352,11 @@ impl Host<'_> {
                         },
                         Some(AdmissionRequest::ReadScope{path,reply})=>{
                             let result=match valid{Err(e)=>Err(e),Ok(())=>self.authorize_read(grant,&args,path,None).await};
-                            if let Err(e)=result{if stopped.is_none(){stopped=Some(e);}self.owned.cancel();}let _=reply.send(result);
+                            if let Err(e)=result && e.0 != crate::read_scope::unavailable(&grant.capability) {if stopped.is_none(){stopped=Some(e);}self.owned.cancel();}let _=reply.send(result);
                         },
                         Some(AdmissionRequest::GitConfigSource{path,repository,reply})=>{
                             let result=match valid{Err(e)=>Err(e),Ok(())=>self.authorize_read(grant,&args,path,Some(&repository)).await};
-                            if let Err(e)=result{if stopped.is_none(){stopped=Some(e);}self.owned.cancel();}let _=reply.send(result);
+                            if let Err(e)=result && e.0 != crate::read_scope::unavailable(&grant.capability) {if stopped.is_none(){stopped=Some(e);}self.owned.cancel();}let _=reply.send(result);
                         },
                         Some(AdmissionRequest::CommandStarting(reply))=>{
                             let result=if let Err(e)=valid{Err(e)}else if command{self.command_start(&grant.call).await}else{Err(HostError("native_process_owner_unknown"))};let _=reply.send(result);

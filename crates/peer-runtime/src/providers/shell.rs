@@ -25,6 +25,7 @@ fn shell_timeout(args: &Value) -> Result<Duration, InputDiagnostic> {
         .ok_or(INVALID_TIMEOUT)?;
     Ok(Duration::from_millis(millis as u64))
 }
+pub(crate) mod diagnostic;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod foreground;
 mod scoped;
@@ -40,7 +41,10 @@ impl ShellProvider {
     pub(super) fn new(mode: ShellHostMode) -> Self {
         Self {
             diagnostics_only: matches!(mode, ShellHostMode::ReadOnlyConversation),
-            background: !matches!(mode, ShellHostMode::OneShot),
+            background: !matches!(
+                mode,
+                ShellHostMode::OneShot | ShellHostMode::ReadOnlyConversation
+            ),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             foreground: (!matches!(mode, ShellHostMode::OneShot))
                 .then(foreground::ForegroundShell::new),
@@ -48,6 +52,8 @@ impl ShellProvider {
     }
 }
 struct ShellEffect {
+    diagnostic: Option<diagnostic::PreparedRead>,
+    diagnostic_facts: Option<Value>,
     args: Value,
     cwd: PathBuf,
     command: String,
@@ -64,7 +70,7 @@ struct ShellEffect {
 impl CapabilityProvider for ShellProvider {
     fn manifests(&self) -> Vec<(String, Value)> {
         let description = if self.diagnostics_only {
-            "Run local read-only diagnostics, including git status/log/diff, file searches, and sqlite3 -readonly SELECT. Use literal arguments and simple read-only pipelines. Writes and redirections are denied."
+            "Read files, inspect disk use and list open files using literal paths and read-only pipelines. Use git_query for Git. File writes, scripts and networking are denied."
         } else if self.background {
             "Run a bounded foreground or background shell command with governed approval. Use shell_stop with the returned task ID to stop a background command."
         } else {
@@ -138,14 +144,16 @@ impl CapabilityProvider for ShellProvider {
         let cwd_input = explicit_cwd
             .map(|value| value.as_str().ok_or(CWD_NOT_STRING))
             .transpose()?;
+        let builtin = diagnostic::needs_projection(&command);
+        let diagnostics_only = self.diagnostics_only || builtin;
         let scoped = scope
+            .filter(|_| !builtin)
             .map(|scope| scoped::ScopedCommand::prepare(scope, &command, cwd_input, background))
             .transpose()?;
-        let risk = shell_risk::classify(&command).map_err(HostError)?;
-        let command = if self.diagnostics_only && shell_risk::diagnostic(&command) {
-            shell_risk::diagnostic_script(&command)
+        let risk = if diagnostics_only {
+            HostShellRisk::LocalRead
         } else {
-            command
+            shell_risk::classify(&command).map_err(HostError)?
         };
         if scoped
             .as_ref()
@@ -154,7 +162,7 @@ impl CapabilityProvider for ShellProvider {
             return Err(crate::sandbox_runtime::SHELL_UNAVAILABLE.into());
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let foreground = if background || scoped.is_some() {
+        let foreground = if background || scoped.is_some() || diagnostics_only {
             None
         } else {
             self.foreground
@@ -201,7 +209,28 @@ impl CapabilityProvider for ShellProvider {
         let foreground = foreground
             .map(|actor| foreground::ShellScope::observe(&cwd).map(|scope| (actor, scope)))
             .transpose()?;
+        let (diagnostic, diagnostic_facts) = if !diagnostics_only {
+            (None, None)
+        } else {
+            let plan = if background || scoped.is_some() {
+                Err((1, "unsupported_scope"))
+            } else {
+                diagnostic::PreparedRead::parse(&command, &cwd, workspace, home)
+            };
+            match plan {
+                Ok(plan) => {
+                    let facts = plan.facts();
+                    (Some(plan), Some(facts))
+                }
+                Err((stage, reason)) => (
+                    None,
+                    Some(json!({"kind":"denied","stage":stage,"reason":reason,"dispatched":false})),
+                ),
+            }
+        };
         Ok(Box::new(ShellEffect {
+            diagnostic,
+            diagnostic_facts,
             args,
             cwd,
             command,
@@ -218,6 +247,20 @@ impl CapabilityProvider for ShellProvider {
     }
 }
 impl PreparedEffect for ShellEffect {
+    fn prepared_read(&self) -> Option<PreparedReadProof> {
+        self.diagnostic.as_ref().map(|_| {
+            PreparedReadProof(crate::sandbox_runtime::digest(
+                self.args.to_string().as_bytes(),
+            ))
+        })
+    }
+    fn discovers_read_scopes(&self) -> bool {
+        self.diagnostic.is_some()
+    }
+
+    fn read_only_diagnostic(&self) -> Option<Value> {
+        self.diagnostic_facts.clone()
+    }
     fn working_directory(&self) -> Option<&Path> {
         Some(&self.cwd)
     }
@@ -247,7 +290,12 @@ impl PreparedEffect for ShellEffect {
         self.owned_command().then_some(&self.handle)
     }
     fn owned_command(&self) -> bool {
-        self.scoped.is_none() && !self.foreground_shell()
+        self.diagnostic
+            .as_ref()
+            .is_some_and(diagnostic::PreparedRead::owned)
+            || (self.diagnostic_facts.is_none()
+                && self.scoped.is_none()
+                && !self.foreground_shell())
     }
     fn background_shell(&self) -> bool {
         self.background
@@ -268,6 +316,12 @@ impl PreparedEffect for ShellEffect {
             .take()
             .ok_or(HostError("execution_admission_closed"))?;
         let timeout = self.timeout;
+        if let Some(plan) = self.diagnostic.take() {
+            return Ok(Box::pin(plan.run(port, cancel, timeout)));
+        }
+        if self.diagnostic_facts.is_some() {
+            return Err(HostError("read_only_shell_denied"));
+        }
         if let Some(scoped) = self.scoped.take() {
             return Ok(Box::pin(async move {
                 if let Err(error) = port.check().await.and_then(|()| scoped.check_current()) {

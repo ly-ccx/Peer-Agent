@@ -286,7 +286,7 @@ impl NativeConversationRuntime {
             crate::providers::ShellHostMode::Conversation,
         )?;
         if self.access.follows_bot() {
-            providers.add_managed_browser();
+            providers.add_bot_providers();
         }
         let att_root =
             crate::providers::canonical_attachment_files_root(&self.home, options.workspace_id);
@@ -511,6 +511,7 @@ impl NativeConversationRuntime {
                 direct_reissue: recovery.take(),
                 direct_remote: false,
                 direct_global: false,
+                file_instruction: None,
                 direct_background: false,
             },
         })
@@ -540,6 +541,14 @@ impl DirectTurnToolExecutor<'_> {
 
     pub fn projection(&self) -> &RuntimeProjection {
         &self.host.projection
+    }
+
+    /// Bound by the local project runner from the current, single owner
+    /// input before the first model call. Never derived from tool arguments.
+    pub fn bind_file_instruction(&mut self, input_id: &str, text: &str) {
+        if self.host.file_instruction.is_none() && !input_id.is_empty() && text.len() <= 8192 {
+            self.host.file_instruction = Some((input_id.into(), text.trim().into()));
+        }
     }
 
     pub fn require_global_local_approval(&mut self) {

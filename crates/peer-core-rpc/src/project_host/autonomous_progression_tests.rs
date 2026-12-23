@@ -1303,11 +1303,13 @@ for raw in sys.stdin:
     frame = json.loads(raw)
     method, id_ = frame.get("method"), frame.get("id")
     if method == "initialize":
-        reply(id_, protocolVersion=1, agentCapabilities={"loadSession": True},
+        reply(id_, protocolVersion=1, agentCapabilities={"loadSession": True,"mcpCapabilities":{"http":True}},
               agentInfo={"name": "fixture", "version": "2.5.0"})
     elif method == "session/load":
+        discover_control(frame["params"]["mcpServers"])
         reply(id_, sessionId=session)
     elif method == "session/new":
+        discover_control(frame["params"]["mcpServers"])
         reply(id_, sessionId=session, models={"currentModelId": "fixture-model",
               "availableModels": [{"modelId": "fixture-model", "name": "Fixture"}]})
     elif method == "session/prompt":
@@ -1325,7 +1327,19 @@ for raw in sys.stdin:
     elif id_ is not None:
         reply(id_)
 "#;
-    fs::write(&binary, script).unwrap();
+    fs::write(
+        &binary,
+        script.replacen(
+            "\n",
+            concat!(
+                "\n",
+                include_str!("../../../peer-runtime/tests/fixtures/control-discovery.py"),
+                "\n"
+            ),
+            1,
+        ),
+    )
+    .unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
 
     let store = RuntimeInstanceStore::new(home.path());

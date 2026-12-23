@@ -254,7 +254,21 @@ pub(super) fn check_target(
         let managed_self = work.parent() == Some(&managed);
         let joined = work.join(raw);
         let real = super::write_scope::resolve_prefix(&joined, true);
+        let ordinary_read = super::local_access::ordinary_read(capability);
+        if ordinary_read
+            && let Some(path) = &real
+            && !path.starts_with(&work)
+            && super::local_access::private(path, &home)
+        {
+            return Err(denied);
+        }
         if managed_self
+            && !ordinary_read
+            && !(matches!(capability, "local.file.write" | "local.file.edit")
+                && raw.is_absolute()
+                && real
+                    .as_ref()
+                    .is_some_and(|p| !super::local_access::private(p, &home)))
             && (raw.components().any(|c| c == Component::ParentDir)
                 || real.as_ref().is_none_or(|path| !path.starts_with(&work)))
         {
@@ -387,17 +401,8 @@ fn denial_with_attachments(
         .then_some("protected_payload_denied")
 }
 
-pub(crate) fn target(args: &Value, workspace: &Path) -> String {
-    let protected = args["command"].as_str().and_then(|line| {
-        line.split_whitespace()
-            .map(|part| part.trim_matches(['\'', '"', ';']))
-            .find(|part| part.starts_with("~/") && protected_runtime_path(Path::new(part)))
-    });
-    let Some(raw) = args["path"]
-        .as_str()
-        .or(protected)
-        .or_else(|| args["cwd"].as_str())
-    else {
+fn target(args: &Value, workspace: &Path) -> String {
+    let Some(raw) = args["path"].as_str().or_else(|| args["cwd"].as_str()) else {
         return if args["command"].is_string() {
             "shell"
         } else {
@@ -424,11 +429,21 @@ pub(crate) fn target(args: &Value, workspace: &Path) -> String {
 }
 
 pub(crate) fn diagnose(result: &mut Value, name: &str, args: &Value, workspace: &Path) {
-    let target = args["target"]
-        .as_str()
-        .filter(|_| result["error"]["code"].as_str().is_some_and(hard_denial))
-        .map(str::to_owned)
-        .unwrap_or_else(|| target(args, workspace));
+    // A denial must not echo user-supplied targets, including the last
+    // component of an absolute path or a path embedded in a command.
+    let code = result["error"]["code"].as_str();
+    let protected = code.is_some_and(hard_denial);
+    let target = if protected {
+        "protected".to_owned()
+    } else {
+        target(args, workspace)
+    };
+    if matches!(
+        code,
+        Some("protected_tool_target_denied" | "protected_command_denied")
+    ) {
+        result["output"]["notice"] = json!("已自动跳过系统隐私目录");
+    }
     for key in ["error", "output"] {
         if let Some(fields) = result[key].as_object_mut() {
             fields.insert("deniedTool".into(), json!(name));

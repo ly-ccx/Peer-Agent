@@ -1753,7 +1753,8 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                assert_eq!(read.result["status"], "denied");
+                assert_eq!(read.result["status"], "success");
+                assert!(prompts.lock().unwrap().is_empty());
                 let list = native
                     .execute(ModelToolCall {
                         name: "list_project_bots".into(),
@@ -1784,7 +1785,7 @@ mod tests {
             native.finish().await.unwrap();
             ctx.close_fixture();
             let prompts = prompts.lock().unwrap();
-            assert_eq!(prompts.len(), if index == 0 { 2 } else { 1 });
+            assert_eq!(prompts.len(), 1);
             assert_eq!(prompts.last().unwrap()["approval"]["planId"], Value::Null);
             assert_eq!(
                 prompts.last().unwrap()["approval"]["sessionId"],

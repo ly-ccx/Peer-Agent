@@ -13,7 +13,7 @@ use crate::{
     rpc::{
         AutomationRoutineItem, BotAvatarModel, BotMemoryState, CapabilityWorkbenchTab,
         FullSettingsState, LlmProviderRecord, McpServerRecord, RuntimeBinding, SettingsSection,
-        UpdateChannelPreference, WorkspaceAccessLevel,
+        UpdateChannelPreference,
     },
     state::{AppCommand, RightPanelRoute, RuntimeBridge, RuntimeSnapshot, ShellViewMode},
     ui::{
@@ -109,7 +109,7 @@ pub(crate) fn feedback(theme: Signal<FrostTheme>, zh: bool) -> impl IntoElement 
     })
 }
 
-/// Builds the full typed callback bundle for the 11-section Settings Center.
+/// Builds the full typed callback bundle for the 10-section Settings Center.
 #[allow(clippy::too_many_arguments)]
 pub fn build_settings_center_callbacks(
     theme: Signal<FrostTheme>,
@@ -439,6 +439,7 @@ pub(super) fn bot_drawer_layer(
             };
             if let Some(ws) = ws {
                 memory_bridge.send_worker_command(AppCommand::ReadAccess(ws.clone()));
+                memory_bridge.send_worker_command(AppCommand::BotRoster(ws.clone(), None));
                 memory_bridge.send_worker_command(AppCommand::LoadBotMemory(ws));
             }
         }
@@ -483,11 +484,6 @@ pub(super) fn bot_drawer_layer(
             };
             let ws_id = bot.workspace_id.clone();
             let custom_url = snap.custom_avatars.get(&ws_id).cloned();
-            let access = snap
-                .access_policies
-                .get(&ws_id)
-                .copied()
-                .unwrap_or_default();
             let mem = snap
                 .bot_memories
                 .get(&ws_id)
@@ -503,9 +499,7 @@ pub(super) fn bot_drawer_layer(
             let ws_prof = ws_id.clone();
             let b_rt = b_drawer.clone();
             let ws_rt = ws_id.clone();
-            let b_acc = b_drawer.clone();
-            let ws_acc = ws_id.clone();
-
+            let conv_rt = snapshot.with_untracked(|s| s.main_runtime_conversation_id(&ws_rt));
             let b_mem = b_drawer.clone();
             let ws_mem = ws_id.clone();
             let b_cand = b_drawer.clone();
@@ -521,7 +515,6 @@ pub(super) fn bot_drawer_layer(
                 bot,
                 custom_url,
                 snap.runtime_catalog,
-                access,
                 mem,
                 snap.security_state.approval_rules,
                 proj,
@@ -561,22 +554,11 @@ pub(super) fn bot_drawer_layer(
                             signals.capabilities_open.set(true)
                         }
                     }),
-                    on_switch_runtime: Rc::new(move |binding: RuntimeBinding, edit| {
-                        b_rt.send_worker_command(AppCommand::UpdateBotProfile {
+                    on_switch_runtime: Rc::new(move |binding: RuntimeBinding| {
+                        b_rt.send_worker_command(AppCommand::SwitchConversationRuntime {
                             workspace_id: ws_rt.clone(),
-                            display_name: None,
-                            avatar: None,
-                            avatar_source_path: None,
-                            runtime_binding: Some(binding),
-                            edit,
-                        });
-                    }),
-                    on_set_access: Rc::new(move |level: WorkspaceAccessLevel| {
-                        b_acc.send_worker_command(AppCommand::SetAccessLevel {
-                            workspace_id: ws_acc.clone(),
-                            revision: snapshot
-                                .with_untracked(|s| s.access_revisions.get(&ws_acc).copied()),
-                            level,
+                            conversation_id: conv_rt.clone(),
+                            binding,
                         });
                     }),
                     on_set_memory_switches: Rc::new(

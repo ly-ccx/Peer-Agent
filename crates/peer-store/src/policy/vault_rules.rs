@@ -59,6 +59,81 @@ type Result<T> = std::result::Result<T, RuleError>;
 
 pub const TASK_COMMIT_CAPABILITY: &str = "local.git.commit_task";
 
+pub fn ordinary_write(capability: &str) -> bool {
+    matches!(capability, "local.file.write" | "local.file.edit")
+}
+
+fn rule_capability(capability: &str) -> &str {
+    if ordinary_write(capability) {
+        "local.file.write"
+    } else {
+        capability
+    }
+}
+
+/// Only the live approval path can create this constraint. Policy generations
+/// are never reused, including after a downgrade followed by a promotion.
+#[cfg(unix)]
+pub fn external_directory(
+    home: &Path,
+    workspace: &str,
+    root: &Path,
+    parent: &Path,
+) -> Option<VaultScopeConstraint> {
+    use std::os::unix::fs::MetadataExt;
+    let policy = PolicyStore::new(home).read_existing(workspace).ok()?;
+    if !matches!(
+        policy.access_level,
+        peer_protocol::LocalAccessLevel::AskBeforeLocal
+            | peer_protocol::LocalAccessLevel::SessionLocal
+    ) {
+        return None;
+    }
+    let path = fs::canonicalize(parent).ok()?;
+    let root = fs::canonicalize(root).ok()?;
+    let m = fs::symlink_metadata(&path).ok()?;
+    let work = fs::symlink_metadata(&root).ok()?;
+    let upper = path.parent()?;
+    if path != parent
+        || !m.is_dir()
+        || path.starts_with(&root)
+        || path.starts_with(home)
+        || sensitive_path(&path)
+        || path.components().count() < 3
+        || std::env::home_dir().as_deref() == Some(parent)
+        || m.dev() != fs::metadata(upper).ok()?.dev()
+        || m.mode() & 0o002 != 0
+        || [
+            "/tmp",
+            "/private/tmp",
+            "/var/tmp",
+            "/private/var/tmp",
+            "/Users/Shared",
+            "/Library",
+            "/System",
+            "/etc",
+            "/usr",
+            "/Applications",
+        ]
+        .iter()
+        .any(|p| path.starts_with(p))
+    {
+        return None;
+    }
+    Some(VaultScopeConstraint::ExternalDirectoryV1 {
+        path: path.to_str()?.into(),
+        volume: m.dev().to_string(),
+        directory_id: m.ino().to_string(),
+        parent_conversation_id: policy.conversation_id,
+        policy_revision: policy.revision,
+        workspace_identity: format!("{}:{}", work.dev(), work.ino()),
+    })
+}
+#[cfg(not(unix))]
+pub fn external_directory(_: &Path, _: &str, _: &Path, _: &Path) -> Option<VaultScopeConstraint> {
+    None
+}
+
 pub fn persistent_capability(capability: &str) -> bool {
     matches!(
         capability,
@@ -380,6 +455,7 @@ pub fn normalize_draft(
         return Err(RuleError::Scope);
     }
     match &mut draft.scope_constraint {
+        VaultScopeConstraint::ExternalDirectoryV1 { .. } => return Err(RuleError::NotPersistent),
         VaultScopeConstraint::BrowserOrigin(scope) => {
             let capability =
                 BrowserCapability::from_id(&draft.capability).ok_or(RuleError::Scope)?;
@@ -725,7 +801,7 @@ impl PolicyStore {
         Ok(pick(
             rows(
                 &self.connect(false)?,
-                Some(capability),
+                Some(rule_capability(capability)),
                 Some(workspace),
                 false,
             )?,
@@ -743,8 +819,16 @@ impl PolicyStore {
         at: &str,
     ) -> Result<()> {
         self.vault_write(|tx| {
-            let mut rule = pick(rows(tx, Some(capability), Some(workspace), false)?, target)
-                .ok_or(StoreError::VersionChanged)?;
+            let mut rule = pick(
+                rows(
+                    tx,
+                    Some(rule_capability(capability)),
+                    Some(workspace),
+                    false,
+                )?,
+                target,
+            )
+            .ok_or(StoreError::VersionChanged)?;
             if rule.id != selected.id || rule.revision != selected.revision {
                 return Err(StoreError::VersionChanged.into());
             }
@@ -883,7 +967,8 @@ impl PolicyStore {
         let capability = row["capabilityId"]
             .as_str()
             .ok_or(RuleError::ApprovalUnavailable)?;
-        if !persistent_capability(capability)
+        let external = ordinary_write(capability);
+        if (!persistent_capability(capability) && !external)
             || row["workspaceId"] != intent.workspace
             || row["approvalId"] != intent.approval_id
             || row["state"] != "open"
@@ -892,7 +977,7 @@ impl PolicyStore {
         }
         let mut draft = VaultRuleDraft {
             id: None,
-            capability: capability.to_owned(),
+            capability: rule_capability(capability).to_owned(),
             decision: VaultRuleDecision::AllowAlways,
             bot_scope: VaultBotScope::Bot {
                 bot_id: intent.workspace.clone(),
@@ -902,7 +987,25 @@ impl PolicyStore {
                 .clone()
                 .unwrap_or_else(|| intent.observed.clone()),
         };
-        normalize_draft(&self.home, Some(root), &mut draft)?;
+        if external {
+            let VaultScopeConstraint::ExternalDirectoryV1 { path, .. } = &intent.observed else {
+                return Err(RuleError::Scope);
+            };
+            let plan = &row["approvalScope"]["fileReview"];
+            if intent.override_scope.is_some()
+                || plan["version"] != 1
+                || plan["method"] != "write"
+                || plan["directory"] != *path
+                || request["reviewDigest"] != plan["digest"]
+                || plan["digest"].as_str().is_none()
+                || external_directory(&self.home, &intent.workspace, root, Path::new(path)).as_ref()
+                    != Some(&intent.observed)
+            {
+                return Err(RuleError::Scope);
+            }
+        } else {
+            normalize_draft(&self.home, Some(root), &mut draft)?;
+        }
         // Approval cards can narrow an observed call. They never expand the
         // scope from an exact approved target to an entire directory or repo.
         if draft.scope_constraint != intent.observed {

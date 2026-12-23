@@ -108,6 +108,7 @@ impl SessionSupervisor {
             None
         };
         let identity = RuntimeFrozenIdentity {
+            control_fingerprint: None,
             run_runtime_kind: instance.kind(),
             runtime_instance_id: instance.instance.settings.instance_id.clone(),
             manifest_id: Some(instance.manifest().id.clone()),

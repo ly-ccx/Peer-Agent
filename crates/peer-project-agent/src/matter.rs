@@ -1153,14 +1153,28 @@ impl MatterService {
         versions: impl Into<Option<MatterVersions>>,
         answer: Answer,
     ) -> Result<MatterCommit> {
-        let versions = versions.into();
+        self.answer_bound_decision(scope, operation_id, id, versions.into(), answer, None)
+    }
+    fn answer_bound_decision(
+        &self,
+        scope: &str,
+        operation_id: &str,
+        id: &str,
+        versions: Option<MatterVersions>,
+        answer: Answer,
+        owner: Option<&crate::vnext::context::OwnerReply>,
+    ) -> Result<MatterCommit> {
         let op = Operation {
             scope,
             id: operation_id,
             actor: Actor::User,
             memory_refs: &[],
         };
-        self.mutate(&op, &answer.fingerprint(id, versions)?, |tx| {
+        let mut fingerprint = answer.fingerprint(id, versions)?;
+        if let Some(o) = owner {
+            fingerprint = json!([fingerprint, o.logical, o.input, o.text])
+        }
+        self.mutate(&op, &fingerprint, |tx| {
             let mut doc = tx.get(id)?;
             let versions = versions.unwrap_or(MatterVersions {
                 revision: doc["revision"].as_u64().ok_or_else(invalid)?,
@@ -1176,11 +1190,19 @@ impl MatterService {
             {
                 return Err(MatterError::Rejected("DECISION_CLOSED"));
             }
+            if owner.is_some()
+                && (doc["otherHumanGate"] == true
+                    || !doc["needsYouDecision"]["approveDoneMeans"].is_null())
+            {
+                return Err(invalid());
+            }
             let decision = &mut doc["needsYouDecision"];
             if !decision["linkedCoordinationRequestId"].is_null() {
                 return Err(MatterError::Rejected("COORDINATION_RECEIPT_REQUIRED"));
             }
-            let body = match (&answer.option_id, &answer.text) {
+            let withdraw = owner.is_some() && answer.option_id.is_none() && answer.text.is_none();
+            let mut body = match (&answer.option_id, &answer.text) {
+                (None, None) if withdraw => "主人在对话中撤销了这个问题".to_owned(),
                 (Some(option), None) => decision["options"]
                     .as_array()
                     .into_iter()
@@ -1196,6 +1218,14 @@ impl MatterService {
                 _ => return Err(invalid()),
             };
             let answer_id = uuid::Uuid::new_v4().to_string();
+            if let Some(o) = owner {
+                if !withdraw {
+                    body = format!("主人在对话中回复：{}", o.text)
+                }
+                decision["ownerInputId"] = json!(o.input);
+                decision["ownerReplySummary"] = json!(body);
+                decision["withdrawn"] = json!(withdraw);
+            }
             decision["settledAt"] = json!(now());
             decision["answerOptionId"] = json!(answer.option_id);
             decision["answerText"] = json!(answer.text);
@@ -1211,7 +1241,12 @@ impl MatterService {
                     id,
                     peer_store::matter::MatterEventDraft {
                         event_id: answer_id.clone(),
-                        kind: "owner_reply".into(),
+                        kind: if withdraw {
+                            "resolution"
+                        } else {
+                            "owner_reply"
+                        }
+                        .into(),
                         author_role: "owner".into(),
                         author_id: "owner".into(),
                         run_id: doc["activeRunId"].as_str().map(str::to_owned),
@@ -1227,7 +1262,17 @@ impl MatterService {
                 doc["latestSeq"] = json!(event.seq);
             }
             tx.reset_retry_budget(id)?;
-            let activity = op.record(tx, &doc, "decision_answered", &body, payload)?;
+            let activity = op.record(
+                tx,
+                &doc,
+                if withdraw {
+                    "status_changed"
+                } else {
+                    "decision_answered"
+                },
+                &body,
+                payload,
+            )?;
             tx.notify_task(
                 id,
                 &activity.activity_id,

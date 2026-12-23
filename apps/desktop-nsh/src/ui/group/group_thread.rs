@@ -142,7 +142,12 @@ pub fn group_thread_view(
         thread
             .events
             .iter()
-            .filter(|ev| !ev.text.trim().is_empty() || ev.streaming || !ev.attachments.is_empty())
+            .filter(|ev| {
+                ev.creator.is_some()
+                    || !ev.text.trim().is_empty()
+                    || ev.streaming
+                    || !ev.attachments.is_empty()
+            })
             .cloned()
             .collect::<Vec<_>>(),
     );
@@ -632,9 +637,24 @@ fn group_event_row(
                     .rounded(px(RADIUS_PILL))
                     .bg(p.paper_sunken)
                     .child(
-                        text(sanitize_visible_prose(&ev.text))
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .text_color(p.graphite_mute),
+                        text(sanitize_visible_prose(
+                            &ev.creator
+                                .as_ref()
+                                .map(|name| {
+                                    if strings.locale.is_zh() {
+                                        format!("由{name}创建")
+                                    } else {
+                                        format!("Created by {name}")
+                                    }
+                                })
+                                .unwrap_or_else(|| ev.text.clone()),
+                        ))
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .text_color(if ev.creator.is_some() {
+                            p.graphite_soft
+                        } else {
+                            p.graphite_mute
+                        }),
                     ),
             )
         }
@@ -722,9 +742,31 @@ fn group_event_row(
         _ => {
             // Member Bot reply with original cat avatar + name + `fit-content; max-width: 100%` bubble
             let bot_opt = ev.author_bot_id.as_deref().and_then(|id| bot_map.get(id));
-            let sender_name = bot_opt
-                .map(|b| b.display_name().to_owned())
-                .unwrap_or_else(|| "Peer".to_owned());
+            let zh = strings.locale.is_zh();
+            let mut sender_name = ev
+                .author_bot_id
+                .as_ref()
+                .and(ev.author_name.as_deref())
+                .filter(|n| !n.trim().is_empty())
+                .or_else(|| bot_opt.map(|b| b.display_name()))
+                .unwrap_or(if zh { "历史成员" } else { "Former member" })
+                .to_owned();
+            if ev.departed {
+                sender_name.push_str(if zh {
+                    " · 已离群"
+                } else {
+                    " · Left the group"
+                });
+            }
+            if bot_map
+                .values()
+                .filter(|b| b.display_name() == sender_name)
+                .count()
+                > 1
+                && let Some(id) = &ev.author_bot_id
+            {
+                sender_name.push_str(&format!(" ({id})"));
+            }
             let is_coord = ev
                 .author_bot_id
                 .as_deref()

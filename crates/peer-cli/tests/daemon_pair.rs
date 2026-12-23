@@ -50,6 +50,23 @@ fn daemon_pair_commands_use_the_live_daemon_and_enable_only_on_request() {
     stdout.read_line(&mut ready).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&ready).unwrap()["ok"], true);
 
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // Wait for remote-domain recovery without enabling access. Transport
+    // startup can finish before the initial configuration has been persisted.
+    runtime.block_on(async {
+        let mut client = DaemonClient::connect_data_home(home.path(), "peer-cli", "test", vec![])
+            .await
+            .unwrap();
+        let status = client
+            .request_with_timeout("remoteAccess.status", json!({}), Duration::from_secs(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status["enabled"], false);
+    });
     let config_path = home.path().join("remote-access.json");
     let original = fs::read(&config_path).unwrap();
     let devices = run(home.path(), &["daemon", "devices", "--json"]);
@@ -62,10 +79,6 @@ fn daemon_pair_commands_use_the_live_daemon_and_enable_only_on_request() {
     assert_eq!(usage.status.code(), Some(2));
     assert_eq!(fs::read(&config_path).unwrap(), original);
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
     runtime.block_on(async {
         let mut client = DaemonClient::connect_data_home(home.path(), "peer-cli", "test", vec![])
             .await

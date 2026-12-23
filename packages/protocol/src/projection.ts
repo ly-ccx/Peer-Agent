@@ -24,7 +24,7 @@ export type DeliveryContract = Infer<typeof isDeliveryContract>;
 export const FAILURE_STAGES = ["profile", "frozen", "admission", "selection", "config", "oauth", "helper_lookup", "helper_spawn", "helper_get", "model_load", "codex_turn", "acp_turn", "claude_turn", "lease_recovery", "verification", "timeline"] as const;
 export const isFailureStage = oneOf(FAILURE_STAGES);
 export type FailureStage = Infer<typeof isFailureStage>;
-export const CAUSE_CODES = ["PROFILE_MISSING", "BINDING_INVALID", "ADMISSION_DENIED", "OAUTH_FAILED", "MODEL_LOAD_FAILED", "VERIFIER_UNAVAILABLE", "TIMELINE_FAILED", "HELPER_INVALID_REPLY", "HELPER_EXIT_FAILED", "CONFIG_READ_FAILED", "MODEL_MISMATCH", "HELPER_NOT_FOUND", "HELPER_DENIED", "HELPER_TIMEOUT", "CREDENTIAL_MISSING", "PREPARATION_TIMEOUT", "STREAM_DISCONNECTED", "PROCESS_EXITED", "PROTOCOL_TIMEOUT", "FRAME_LIMIT", "INVALID_FRAME", "ENGINE_ERROR", "APPROVAL_UNRECONCILED", "STOP_UNCONFIRMED", "LEASE_EXPIRED", "EXECUTION_INTERRUPTED",  "UNKNOWN"] as const;
+export const CAUSE_CODES = ["PROFILE_MISSING", "BINDING_INVALID", "ADMISSION_DENIED", "OAUTH_FAILED", "MODEL_LOAD_FAILED", "VERIFIER_UNAVAILABLE", "TIMELINE_FAILED", "HELPER_INVALID_REPLY", "HELPER_EXIT_FAILED", "CONFIG_READ_FAILED", "MODEL_MISMATCH", "HELPER_NOT_FOUND", "HELPER_DENIED", "HELPER_TIMEOUT", "CREDENTIAL_MISSING", "PREPARATION_TIMEOUT", "STREAM_DISCONNECTED", "PROCESS_EXITED", "PROTOCOL_TIMEOUT", "FRAME_LIMIT", "INVALID_FRAME", "ENGINE_ERROR", "RUNTIME_CONTROL_HTTP_UNAVAILABLE", "RUNTIME_CONTROL_DISCOVERY_TIMEOUT", "RUNTIME_CONTROL_UNAVAILABLE", "APPROVAL_UNRECONCILED", "STOP_UNCONFIRMED", "LEASE_EXPIRED", "EXECUTION_INTERRUPTED",  "UNKNOWN"] as const;
 export const isCauseCode = oneOf(CAUSE_CODES);
 export type CauseCode = Infer<typeof isCauseCode>;
 export const HELPER_LOOKUP_SOURCES = ["bundle_sibling", "verified_override", "native_sibling", "none"] as const;
@@ -129,6 +129,9 @@ const messages: Record<CauseCode, [string,string]> = {
   PROTOCOL_TIMEOUT: ["等待响应超时", "Response timed out"],
   FRAME_LIMIT: ["响应过大", "Response too large"],
   INVALID_FRAME: ["响应格式异常", "Invalid response"],
+  RUNTIME_CONTROL_HTTP_UNAVAILABLE: ["引擎不支持本轮工具连接，消息尚未发送。请检查引擎设置。", "The engine does not support this tool connection. Check its settings. Your message was not sent."],
+  RUNTIME_CONTROL_DISCOVERY_TIMEOUT: ["等待引擎确认工具超时，消息尚未发送。请检查引擎连接。", "The engine did not confirm its tools in time. Check the connection. Your message was not sent."],
+  RUNTIME_CONTROL_UNAVAILABLE: ["本轮授权工具不可用，消息尚未发送。请检查权限和引擎设置。", "No authorized tools are available for this turn. Check permissions and engine settings. Your message was not sent."],
   ENGINE_ERROR: ["引擎报告错误", "Engine reported an error"],
   APPROVAL_UNRECONCILED: ["操作结果未确认", "Operation result unconfirmed"],
   STOP_UNCONFIRMED: ["未能确认停止", "Stop unconfirmed"],

@@ -6,12 +6,6 @@ use std::collections::BTreeMap;
 
 const NATIVE_NPM: &[NativeNpm] = &[
     NativeNpm {
-        manifest_id: "omp",
-        package: "@oh-my-pi/pi-coding-agent",
-        bin: "omp",
-        manual: "bun install -g @oh-my-pi/pi-coding-agent",
-    },
-    NativeNpm {
         manifest_id: "codex",
         package: "@openai/codex",
         bin: "codex",
@@ -101,6 +95,9 @@ impl RuntimeInstallPlan {
 
     fn summary(&self, manifest: &RuntimeManifest) -> ManagedInstallSummary {
         let label = match &self.kind {
+            PlanKind::Npm { package, .. } if self.manifest_id == "pi" => {
+                Some(format!("{package} + {PI_CLI}"))
+            }
             PlanKind::Npm { package, .. } | PlanKind::Uvx { package, .. } => Some(package.clone()),
             PlanKind::Binary { .. } => None,
         };
@@ -143,7 +140,93 @@ pub(crate) fn summary_for(
     Some(plan_for(&manifest.id, platform)?.summary(manifest))
 }
 
+pub(crate) const PI_CLI: &str = "@earendil-works/pi-coding-agent@1.11.0";
+
+// Upstream release API asset digests. These are raw executables, not shell installers.
+fn omp(platform: &str) -> Option<RuntimeInstallPlan> {
+    let target = match platform {
+        "linux-aarch64" if cfg!(target_env = "musl") => "linux-musl-aarch64",
+        "linux-x86_64" if cfg!(target_env = "musl") => "linux-musl-x86_64",
+        other => other,
+    };
+    let (asset, hash) = match target {
+        "darwin-aarch64" => (
+            "omp-darwin-arm64",
+            "7b297508471e12078e72c4abd7acf020f106075f8f2d3b28504a3d95a6211678",
+        ),
+        "darwin-x86_64" => (
+            "omp-darwin-x64",
+            "1fb6a65f6988077e77ad6d1d5a7f8c305cfca765182427ab4423ae82d5f6cf32",
+        ),
+        "linux-aarch64" => (
+            "omp-linux-arm64",
+            "40f99ec25878ccbec94a0239f936a0150e2c608f3f57f81775a6554304769748",
+        ),
+        "linux-musl-aarch64" => (
+            "omp-linux-musl-arm64",
+            "5f932e1f86bcdc42945a37419fe5ad691d510bce813e909c6ff252a9145f63bc",
+        ),
+        "linux-musl-x86_64" => (
+            "omp-linux-musl-x64",
+            "fdec2830049043309c3d3a9ae7942f7e5bb404945834390c7bfc0ff5b4463703",
+        ),
+        "linux-x86_64" => (
+            "omp-linux-x64",
+            "9e7bc1217986edbf40c013fa89b41bced3b8befd427bace736d0aa74415108e9",
+        ),
+        "windows-aarch64" => (
+            "omp-windows-arm64.exe",
+            "ed57e40cd1192988d8a6b295d3929b23d5e6ad14485dd1a7a68329853f473db9",
+        ),
+        "windows-x86_64" => (
+            "omp-windows-x64.exe",
+            "e08192da61edf1681d4b552c3300dddd4b4681db5bf659376de1f8d5ab7b58a9",
+        ),
+        _ => return None,
+    };
+    Some(RuntimeInstallPlan {
+        manifest_id: "omp".into(),
+        version: "19.8.9".into(),
+        kind: PlanKind::Binary {
+            archive_url: format!(
+                "https://github.com/can1357/oh-my-pi/releases/download/v19.8.9/{asset}"
+            ),
+            cmd: if asset.ends_with(".exe") {
+                "./omp.exe"
+            } else {
+                "./omp"
+            }
+            .into(),
+            args: vec![],
+            sha256: Some(hash.into()),
+        },
+        website: Some("https://github.com/can1357/oh-my-pi/releases/tag/v19.8.9".into()),
+        manual_command: Some("brew install can1357/tap/omp".into()),
+    })
+}
+
+#[test]
+fn omp_release_is_pinned_on_all_hosts() {
+    for host in [
+        "darwin-aarch64",
+        "darwin-x86_64",
+        "linux-aarch64",
+        "linux-x86_64",
+        "windows-aarch64",
+        "windows-x86_64",
+    ] {
+        let plan = plan_for("omp", host).unwrap();
+        assert!(
+            matches!(plan.kind,PlanKind::Binary{archive_url,sha256:Some(digest),..} if archive_url.contains("/v19.8.9/omp-") && digest.len()==64 && digest.bytes().all(|b|b.is_ascii_hexdigit()))
+        );
+    }
+    assert!(plan_for("omp", "unsupported").is_none());
+}
+
 pub(crate) fn plan_for(manifest_id: &str, platform: &str) -> Option<RuntimeInstallPlan> {
+    if manifest_id == "omp" {
+        return omp(platform);
+    }
     if matches!(manifest_id, "peer" | "custom_acp") {
         return None;
     }
@@ -208,12 +291,16 @@ pub(crate) fn plan_for(manifest_id: &str, platform: &str) -> Option<RuntimeInsta
                 .unwrap_or_else(|| "latest".into()),
             kind: PlanKind::Npm {
                 bin: package_bin_guess(&spec),
-                package: spec,
+                package: spec.clone(),
                 args,
                 env,
             },
             website,
-            manual_command: Some(manual),
+            manual_command: Some(if manifest_id == "pi" {
+                format!("npm install -g {spec} {PI_CLI}")
+            } else {
+                manual
+            }),
         });
     }
     if let Some((spec, args, env)) = package_plan(&agent.distribution.uvx) {

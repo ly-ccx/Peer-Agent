@@ -15,12 +15,12 @@ const sha = s => createHash('sha256').update(s).digest('hex');
 const fragment = "中文规格\r\n```sh\r\necho '$a' | grep \"a\\b\"\r\n```\r\n";
 const spec = fragment.repeat(Math.floor(15360 / Buffer.byteLength(fragment))) + 'x'.repeat(15360 % Buffer.byteLength(fragment));
 const model = 'gate-acp-model';
-const denied = ['matter_ask','matter_dispatch','matter_submit','browser_use','computer_use'];
-const thin = ['global_bot_inspect','global_bots_list','matter_list','matter_read','memory_read','workspace_read'];
+const denied = ['group_create','group_send','matter_ask','matter_dispatch','matter_submit','browser_use','computer_use'];
+const thin = ['group_list','group_read','global_bot_inspect','global_bots_list','matter_list','matter_read','memory_read','workspace_read'];
 const path = '/usr/bin:/bin:/usr/sbin:/sbin';
 const emit = x => console.log(JSON.stringify(x));
 
-async function checkThin(port) {
+async function discover(port) {
   assert.match(port.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
   const headers = Object.fromEntries(port.headers.map(h => [h.name,h.value]));
   headers['Content-Type'] = 'application/json';
@@ -34,8 +34,20 @@ async function checkThin(port) {
   const {result} = await rpc('tools/list');
   const names = result.tools.map(t => t.name).sort();
   const bytes = Buffer.byteLength(JSON.stringify(result));
-  assert.ok(names.length && names.length<=6 && names.every(n=>thin.includes(n)), JSON.stringify(names));
-  assert.ok(bytes<=3355,String(bytes));
+  assert.ok(names.length);
+  return {names,bytes,rpc};
+}
+
+async function checkThin({names,bytes,rpc}) {
+  assert.ok(names.length && names.length<=8 && names.every(n=>thin.includes(n)), JSON.stringify(names));
+  const groups = names.includes('group_list');
+  assert.equal(groups,names.includes('group_read'));
+  assert.ok(bytes<=(groups ? 4096 : 3355),String(bytes));
+  if (groups) {
+    const {result}=await rpc('tools/call',{name:'group_list',arguments:{}});
+    assert.ok(result?.structuredContent?.evidenceRef && !result.isError,JSON.stringify(result?.structuredContent?.error));
+    assert.ok(Array.isArray(result.structuredContent.output.items));
+  }
   for(const name of denied) {
     const body = await rpc('tools/call',{name,arguments:{}});
     assert.ok(body.error || body.result?.isError,name);
@@ -47,17 +59,10 @@ async function fixture(trace, binary) {
   const record = row => appendFileSync(trace,JSON.stringify(row)+'\n');
   if(process.argv.includes('--version')) {
     assert.ok(!process.env.PEER_CONTROL_MCP_TOKEN && !process.env.PEER_CLI_BIN);
-    console.log('opencode v2.6.6');
+    console.log('opencode v2.6.7');
     return;
   }
-  const cli = (args,input,status=0) => {
-    const r = spawnSync('peer',[...args,'--json'],{input,encoding:'utf8',timeout:35000});
-    if (r.status!==status) throw Error(JSON.stringify([args.slice(0,2),r.status,r.stdout?.slice(0,500),r.error?.code]));
-    if (status) assert.equal(r.stderr,r.stdout);
-    const reply = JSON.parse(r.stdout);
-    return reply.data ?? reply;
-  };
-  let session,servers,level='low';
+  let session,servers,control,level='low';
   const catalog = () => ({sessionId:session,configOptions:[
     {id:'model',type:'select',category:'model',currentValue:model,options:[{value:model}]},
     {id:'effort',type:'select',category:'thought_level',currentValue:level,options:['high','low'].map(value=>({value}))},
@@ -67,10 +72,12 @@ async function fixture(trace, binary) {
       const {id,method,params:p} = JSON.parse(line);
       if(id==null)continue;
       const reply = result => emit({jsonrpc:'2.0',id,result});
-      if(method==='initialize') reply({protocolVersion:1,agentInfo:{name:'gate',version:'2.6.6'},agentCapabilities:{loadSession:true,mcpCapabilities:{http:true}}});
+      if(method==='initialize') reply({protocolVersion:1,agentInfo:{name:'gate',version:'2.6.7'},agentCapabilities:{loadSession:true,mcpCapabilities:{http:true}}});
       else if(['session/new','session/resume','session/load'].includes(method)){
         session=p.sessionId??randomUUID();
         servers=p.mcpServers;
+        assert.ok(!process.env.PEER_CLI_BIN);
+        control=servers?.length ? await discover(servers[0]) : null;
         record({method,servers:servers?.length,alias:!!process.env.PEER_CLI_BIN});
         reply(catalog());
       } else if(method==='session/set_config_option'){
@@ -79,60 +86,54 @@ async function fixture(trace, binary) {
       } else if(method==='session/prompt'){
         const text=p.prompt.map(part=>part.text).join('\n');
         let answer='Local fixture finished.';
-        if(servers?.length){
+        if(control && text.includes('[gate:thin]')){
           assert.equal(servers.length,1);
-          record({G04:await checkThin(servers[0])});
-        } else if(process.env.PEER_CLI_BIN) {
-          assert.deepEqual(servers,[]);
-          assert.equal(realpathSync(process.env.PEER_CLI_BIN),binary);
-          assert.equal(process.env.PATH.split(':')[0],dirname(process.env.PEER_CLI_BIN));
-          const policy=JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);
-          assert.equal(policy.permission.bash,'ask');
-          assert.equal(policy.permission.execute,undefined);
-          assert.ok(!JSON.stringify(policy).includes('peer_control'));
-          const {commands}=cli(['agent-context']);
-          const wires=commands.map(c=>c.tool);
+          record({G04:await checkThin(control)});
+        } else if(control) {
+          assert.equal(servers.length,1);
+          const {names:wires,rpc}=control;
+          const call=async (name,args={})=>{
+            const {result}=await rpc('tools/call',{name,arguments:args});
+            assert.ok(!result?.isError && result?.structuredContent?.evidenceRef,JSON.stringify([name,result?.structuredContent?.error]));
+            assert.deepEqual(JSON.parse(result.content[0].text),result.structuredContent);
+            return result.structuredContent.output;
+          };
           assert.ok(!wires.includes('browser_use')&&!wires.includes('computer_use'));
-          const prompt=text.match(/Use the managed peer CLI[^\n]+/)?.[0];
-          assert.ok(prompt && Buffer.byteLength(prompt)<2850);
-          assert.equal(prompt.includes('matter dispatch'),wires.includes('matter_dispatch'));
-          record({G02:true,G03:servers.length,G10:prompt,commands:wires.length,pid:process.pid});
-          cli(['matter','list']);
-          cli(['matter','answer'],undefined,4);
+          assert.ok(!text.includes('Use the managed peer CLI'));
+          assert.ok(wires.includes('matter_read'));
+          record({G02:true,G03:servers.length,G10:'FullMcp',commands:wires.length,pid:process.pid});
           if(wires.includes('matter_submit')){
             assert.ok(!wires.includes('matter_dispatch'));
-            const read=cli(['matter','read','--include-spec']);
+            const read=await call('matter_read',{include_spec:true});
             let content=read.specContent, page=read;
             while(page.specTruncated){
-              page=cli(['matter','read','--include-spec','--spec-offset',String(page.specNextOffset)]);
+              page=await call('matter_read',{include_spec:true,spec_offset:page.specNextOffset});
               content+=page.specContent;
             }
             record({length:Buffer.byteLength(content),prefix:content.slice(0,85),end:content.slice(-40),has:content.includes(spec),keys:Object.keys(read)});
             assert.ok(content.includes(spec));
             writeFileSync(join(process.cwd(),'report.md'),'Verified specification.');
             const report='完整交付\r\n'+fragment;
-            cli(['matter','submit','--short-summary','Fixture report','--report-file','-'],report);
+            await call('matter_submit',{operation_id:'gate-submit',short_summary:'Fixture report',report_body:report});
             record({submitted:read.matterId,specSha:sha(spec),reportSha:sha(report)});
             answer='Fixture report submitted.';
-          } else if(text.includes('[gate:dispatch]')){
+          } else if(text.lastIndexOf('[gate:dispatch]')>text.lastIndexOf('[gate:resolve]')){
             assert.ok(wires.includes('matter_dispatch'));
-            const help=cli(['matter','dispatch','--help']);
-            assert.equal(help.definition.name,'matter_dispatch');
-            const invalid=cli(['matter','dispatch','--json-stdin'],JSON.stringify({title:'Test',goal:'Verify',done_means:['Checked'],spec_body:'a'.repeat(32769)}),2);
-            for(const key of ['tool','stage','field','reason','expected','actual','hint','example','effect'])assert.ok(invalid.details[key],key);
-            record({invalid:invalid.details});
+            assert.ok(text.includes('matter_dispatch'));
+            const invalid=await rpc('tools/call',{name:'matter_dispatch',arguments:{operation_id:'gate-invalid',title:'Test',goal:'Verify',done_means:['Checked'],spec_body:'a'.repeat(32769)}});
+            assert.ok(invalid.error || invalid.result?.isError);
             const data={title:'Local control verification',goal:'Read and report',done_means:['Report submitted'],
               spec_body:spec,instruction:'Read the specification and submit a report.',access_mode:'workspace_write',
               workspace_binding:'git_worktree',
               runtime_spec:{instance_id:'gate-acp',model,effort:'high'}};
-            const dispatch=cli(['matter','dispatch','--json-stdin'],JSON.stringify(data));
+            const dispatch=await call('matter_dispatch',{...data,operation_id:'gate-dispatch'});
             assert.ok(dispatch.matterId,JSON.stringify(Object.keys(dispatch)));
             record({dispatch:dispatch.matterId});
           } else if(text.includes('[gate:resolve]')){
             const matter_id=text.match(/\[gate:resolve\] (\S+)/)[1];
-            const read=cli(['matter','read',matter_id,'--include-report']);
+            const read=await call('matter_read',{matter_id,include_report:true});
             assert.ok(read.reportContent?.includes('完整交付'));
-            cli(['matter','resolve','--json-stdin'],JSON.stringify({matter_id,expected_revision:read.revision,outcome:'done',summary:'Verified report'}));
+            await call('matter_resolve',{operation_id:'gate-resolve',matter_id,expected_revision:read.revision,outcome:'done',summary:'Verified report'});
             record({resolved:matter_id});
           }
         } else record({noControl:true});
@@ -182,7 +183,7 @@ async function integrated(binary,box,env){
     assert.ok(rows().some(r=>r.G04));
     const launches=rows().filter(r=>r.G02);
     assert.ok(launches.length>=3 && new Set(launches.map(r=>r.pid)).size===launches.length);
-    emit({G09: matterId, distinctProcesses:launches.length});
+    emit({G01:"authenticated OpenCode 2.6.7 FullMcp",G09: matterId, distinctProcesses:launches.length});
     await accessLevel(project,'full_local');
     mkdirSync(join(env.HOME,'.claude'),{recursive:true});
     for (const engine of ['claude','codex']){
@@ -200,8 +201,8 @@ async function integrated(binary,box,env){
       }
       const mount=rows().findLast(row=>row.native===engine&&row.turn);
       assert.ok(mount,engine);
-      assert.equal(mount.mcp,false);
-      assert.equal(mount.cli,engine==='claude');
+      assert.equal(mount.mcp,true);
+      assert.equal(mount.cli,false);
     }
   } finally {
     await core.shutdown();
@@ -211,7 +212,7 @@ async function integrated(binary,box,env){
 
 // Controlled transport faults and clocks are isolated from the live Broker above.
 async function transport(binary,box,env){
-  const token=randomUUID(), hits=[];
+  const token=randomUUID(), hits=[], groupCalls=[];
   let concurrent=0,peak=0;
   const server=createServer(async(req,res)=>{
     if (req.headers.authorization!=='Bearer '+token) return res.writeHead(403).end();
@@ -220,10 +221,20 @@ async function transport(binary,box,env){
     for await(const chunk of req)raw+=chunk;
     const {method,params,id}=JSON.parse(raw);
     const send=result=>res.end(JSON.stringify({jsonrpc:'2.0',id,result}));
+    if(method==='initialize' && params.peerHelp?.startsWith('group_')){
+      const name=params.peerHelp;
+      const properties=['group_create','group_send'].includes(name)?{operation_id:{type:'string'}}:{};
+      return send({protocolVersion:'2025-06-18',peerCommands:['group_list','group_read','group_create','group_send'],
+        peerInputRoot:box,peerHelp:{name,inputSchema:{properties}}});
+    }
     if(method==='initialize')return send({protocolVersion:'2025-06-18',peerCommands:['matter_dispatch'],
       peerInputRoot:box,peerHelp:{name:'matter_dispatch',inputSchema:{properties:{title:{type:'string'},spec_body:{type:'string'},operation_id:{type:'string'}}}}});
     if(!id)return res.writeHead(202).end();
     assert.equal(method,'tools/call');
+    if(params.name.startsWith('group_')){
+      groupCalls.push(params);
+      return send({structuredContent:{ok:true,tool:params.name}});
+    }
     const {title,spec_body,operation_id}=params.arguments;
     hits.push(operation_id);
     if(title==='slow'){
@@ -241,8 +252,8 @@ async function transport(binary,box,env){
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const exitCodes=new Set();
-  const run=(args,input,status=0,auth=token)=>new Promise((resolve,reject)=>{
-    const child=spawn(binary,['matter','dispatch',...args,'--json'],{cwd:box,env:{...env,
+  const run=(args,input,status=0,auth=token,command=['matter','dispatch'])=>new Promise((resolve,reject)=>{
+    const child=spawn(binary,[...command,...args,'--json'],{cwd:box,env:{...env,
       PEER_CONTROL_MCP_ENDPOINT:'http://127.0.0.1:'+server.address().port+'/mcp',PEER_CONTROL_MCP_TOKEN:auth}});
     let out='',err='';
     child.stdout.setEncoding('utf8').on('data',chunk=>out+=chunk);
@@ -267,6 +278,22 @@ async function transport(binary,box,env){
       assert.equal(receipt.digest,sha(spec));
       assert.equal(receipt.operationId,hits.shift());
     }
+    const group_id=randomUUID();
+    for (const [action,args] of [
+      ['list',{}], ['read',{group_id}],
+      ['create',{title:'Group gate',member_bot_ids:[randomUUID()],operation_id:'explicit-create'}],
+      ['send',{group_id,expected_revision:1,text:'A public note',operation_id:'explicit-post'}]
+    ]){
+      const invoke=(body,status)=>run(['--json-stdin'],JSON.stringify(body),status,token,['group',action]);
+      if(args.operation_id){
+        await invoke({...args,operation_id:undefined},2);
+        assert.equal(groupCalls.length,0);
+      }
+      const response=await invoke(args,0);
+      assert.equal(response.tool,'group_'+action);
+      assert.deepEqual(groupCalls.shift(),{name:'group_'+action,arguments:args});
+    }
+    emit({managedGroupRoutes:4,missingWriteKeyDispatched:0});
     const local=join(box,'spec.md');
     writeFileSync(local,spec);
     assert.equal((await run(['--spec-file',local])).digest,sha(spec));
@@ -359,6 +386,12 @@ else if(process.argv[2]==='--native'){
     const mcp=args.includes('--mcp-config')||args.some(a=>a.includes('mcp_servers.peer_control.'));
     const turn=engine==='claude'?args.includes('--settings'):args[0]==='app-server'&&!args.includes('generate-json-schema');
     appendFileSync(trace,JSON.stringify({native:engine,turn,flags:args.filter(a=>a.startsWith('--')).map(a=>a.split('=')[0]),cli:!!process.env.PEER_CLI_BIN,mcp})+'\n');
+    if (mcp) {
+      const url=engine==='claude'?JSON.parse(args[args.indexOf('--mcp-config')+1]).mcpServers.peer_control.url:
+        JSON.parse(args.find(a=>a.startsWith('mcp_servers.peer_control.url=')).split('=').slice(1).join('='));
+      const {names}=await discover({url,headers:[{name:'Authorization',value:'Bearer '+process.env.PEER_CONTROL_MCP_TOKEN}]});
+      assert.ok(names.includes('matter_read') && names.includes('matter_dispatch'));
+    }
     process.argv.splice(2,3,engine,trace);
     await import('./live-golden-path/fixture-engine.mjs');
   }

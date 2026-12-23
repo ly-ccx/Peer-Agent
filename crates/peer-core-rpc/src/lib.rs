@@ -44,6 +44,7 @@ mod project_io;
 mod project_matter;
 mod project_worktree;
 pub mod protocol;
+mod recovery;
 mod remote_access_rpc;
 mod resource_edit_rpc;
 mod routines;
@@ -55,6 +56,7 @@ mod settings_rpc;
 mod task_overview_rpc;
 mod transport;
 mod vault;
+mod verification;
 mod workspace;
 mod workspace_rpc;
 

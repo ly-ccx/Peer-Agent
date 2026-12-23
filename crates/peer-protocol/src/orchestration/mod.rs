@@ -1,5 +1,6 @@
 //! ADR 160. Only static descriptions may enter System Context.
 mod catalog;
+pub mod group;
 mod managed;
 pub use managed::*;
 mod schema;

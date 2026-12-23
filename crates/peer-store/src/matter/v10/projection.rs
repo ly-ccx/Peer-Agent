@@ -57,6 +57,7 @@ pub struct ProjectionSnapshotOptions {
     /// blobs across SQLite -> Rust for projection summaries that only need `title` and
     /// structured status columns.
     pub compact_payloads: bool,
+    pub owner_decisions: bool,
 }
 
 impl ProjectionSnapshotOptions {
@@ -68,6 +69,7 @@ impl ProjectionSnapshotOptions {
             mailbox_limit: n,
             activity_limit: n,
             acked_timeline_limit: n,
+            owner_decisions: false,
             compact_payloads: false,
         }
     }
@@ -79,6 +81,7 @@ impl ProjectionSnapshotOptions {
             mailbox_limit: 512,
             activity_limit: 0,
             acked_timeline_limit: 0,
+            owner_decisions: false,
             compact_payloads: true,
         }
     }
@@ -633,6 +636,7 @@ impl MatterKernelV10 {
             opts.mailbox_limit.min(512),
             opts.activity_limit.min(512),
             opts.compact_payloads,
+            opts.owner_decisions,
         )?;
         // SQL hydrates in Matter-number order, potentially across several batches.
         // Restore the active partition before the API applies the shared page cursor.
@@ -702,7 +706,7 @@ impl MatterKernelV10 {
         let active_ids = collect_active_matter_ids(&tx, w, b, l)?;
         let (closed_ids, has_more, next_cursor) =
             select_closed_matter_ids(&tx, w, b, &active_ids, after, page_limit)?;
-        let mut hydrated = hydrate_selected_matters(&tx, w, &closed_ids, 256, 0, true)?;
+        let mut hydrated = hydrate_selected_matters(&tx, w, &closed_ids, 256, 0, true, false)?;
         // Preserve deterministic descending archive order matching cursor progression.
         let order: BTreeMap<&str, usize> = closed_ids
             .iter()
@@ -1037,6 +1041,7 @@ fn hydrate_selected_matters(
     mailbox_limit: usize,
     activity_limit: usize,
     compact_payloads: bool,
+    owner_decisions: bool,
 ) -> Result<HydratedMatters> {
     if selected_ids.is_empty() {
         return Ok(HydratedMatters {
@@ -1057,7 +1062,7 @@ fn hydrate_selected_matters(
             tx,
             "SELECT m.matter_id, m.scope, m.owner_bot_id, m.logical_conversation_id, m.number,
                     m.brief_revision,
-                    CASE WHEN length(trim(coalesce(v.title, ''))) > 0 THEN '{}'
+                    CASE WHEN ?2 THEN json_object('needsYouDecision',json_extract(m.brief_json,'$.needsYouDecision'),'otherHumanGate',json_extract(m.brief_json,'$.otherHumanGate')) WHEN length(trim(coalesce(v.title, ''))) > 0 THEN '{}'
                          ELSE json_object('title', m.brief_json->>'title') END AS brief_json,
                     m.status, m.delivery_contract, m.retry_total, m.retry_idle, m.revision,
                     m.changed_at, m.created_at, m.activity_seq,
@@ -1067,7 +1072,7 @@ fn hydrate_selected_matters(
                LEFT JOIN matter_view_meta v ON v.matter_id=m.matter_id
               WHERE m.matter_id IN (SELECT value FROM json_each(?1))
               ORDER BY m.number",
-            [&ids_json],
+            rusqlite::params![ids_json,owner_decisions],
         )?
     } else {
         rows(
@@ -1327,6 +1332,23 @@ impl MatterKernelV10 {
             found
         })
     }
+    /// Current silent turns live in the private background journal. Imported
+    /// turns can still have a matching reply anywhere in the legacy horizon.
+    /// Keep the pairing window intact for those conversations.
+    pub fn quiet_timeline_page(
+        &self,
+        w: &str,
+        l: &str,
+        limit: usize,
+    ) -> Result<LogicalTimelinePage> {
+        let _tx = self.db.unchecked_transaction()?;
+        super::super::erasure::check_pending(&self.db).map_err(|_| Error::Fenced)?;
+        let legacy=self.db.prepare("SELECT 1 FROM (SELECT entity_kind FROM timeline_outbox INDEXED BY timeline_durable
+            WHERE target_logical_conversation_id=? AND state IN ('acked','committed') ORDER BY seq DESC LIMIT 512)
+            WHERE entity_kind='legacy' LIMIT 1")?.exists([l])?;
+        self.timeline_page_inner(w, l, None, if legacy { 512 } else { limit.clamp(20, 512) })
+    }
+
     pub fn read_logical_timeline_page(
         &self,
         w: &str,

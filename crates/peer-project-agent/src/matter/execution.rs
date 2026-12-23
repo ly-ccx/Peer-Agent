@@ -197,6 +197,7 @@ fn git_lineage(plan: &Value) -> Value {
 
 #[derive(Clone)]
 pub(crate) struct RunBinding {
+    pub(crate) roster: Option<(String, u64)>,
     pub(crate) requested_contract: Option<super::contract::ExecutionContract>,
     pub(crate) matter_id: String,
     pub(crate) operation_id: String,
@@ -209,6 +210,10 @@ pub(crate) struct RunBinding {
 
 impl RunBinding {
     pub(crate) fn apply(&self, origin: &mut Value) {
+        if let Some((id, rev)) = &self.roster {
+            origin["profileId"] = json!(id);
+            origin["rosterRevision"] = json!(rev);
+        }
         origin["matterId"] = json!(self.matter_id);
         origin["matterDispatchOperation"] = json!(self.operation_id);
         origin["matterBriefRevision"] = json!(self.brief_revision);
@@ -221,6 +226,10 @@ impl RunBinding {
     pub(crate) fn from_previous(origin: &Value, git: &Value) -> Option<Self> {
         let mode: ExecutionMode = parse(origin["matterExecutionMode"].clone()).ok()?;
         Some(Self {
+            roster: origin["profileId"]
+                .as_str()
+                .zip(origin["rosterRevision"].as_u64())
+                .map(|(id, r)| (id.to_owned(), r)),
             requested_contract: serde_json::from_value(origin["requestedContract"].clone()).ok(),
             matter_id: origin["matterId"].as_str()?.to_owned(),
             operation_id: origin["matterDispatchOperation"].as_str()?.to_owned(),
@@ -279,6 +288,10 @@ pub(super) struct Dispatch {
     target_repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    #[serde(skip)]
+    frozen_profile: Option<(String, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runtime_spec: Option<peer_protocol::runtime_harness::WorkerRuntimeSpec>,
     #[serde(skip)]
@@ -434,7 +447,10 @@ impl MatterService {
             .get("baseRef")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let runtime_spec = args.get("runtimeSpec").cloned().map(parse).transpose()?;
+        let mut runtime_spec = args.get("runtimeSpec").cloned().map(parse).transpose()?;
+        let frozen_profile =
+            crate::subagent_roster::select(&self.home, &scope, args, &mut runtime_spec)
+                .map_err(MatterError::RuntimeRejected)?;
         let admitted_repo = supervisor
             .admit_matter_dispatch(
                 (&scope, &state.workspace_path),
@@ -466,6 +482,8 @@ impl MatterService {
             isolation: Some(effective_isolation),
             target_repo: admitted_repo.or(target_repo),
             base_ref,
+            profile: frozen_profile.as_ref().map(|v| v.0.clone()),
+            frozen_profile,
             runtime_spec,
             handoff: None,
         };
@@ -581,6 +599,22 @@ impl MatterService {
             if delivery != frozen.delivery() {
                 return Err(MatterError::Rejected("delivery_contract_frozen"));
             }
+        }
+        let mut request = request;
+        let mut roster = request.frozen_profile.take();
+        if let Some(id) = &request.profile
+            && roster.is_none()
+        {
+            if request.session_id.is_some()
+                || request.expected_epoch.is_some()
+                || request.runtime_spec.is_some()
+            {
+                return Err(invalid());
+            }
+            let (spec, revision) = crate::subagent_roster::resolve(&self.home, op.scope, id)
+                .map_err(MatterError::RuntimeRejected)?;
+            request.runtime_spec = Some(spec);
+            roster = Some((id.clone(), revision));
         }
         if request.session_id.is_some() && request.runtime_spec.is_some() {
             return Err(MatterError::Rejected("USE_RUNTIME_HANDOFF"));
@@ -808,6 +842,7 @@ impl MatterService {
         let brief_revision = doc["briefRevision"].as_u64().ok_or_else(invalid)?;
         let activity_id = reserve.receipt["activityId"].as_str().ok_or_else(invalid)?;
         let binding = RunBinding {
+            roster,
             requested_contract: contract,
             matter_id: id.to_owned(),
             operation_id: op.id.to_owned(),
@@ -1709,6 +1744,8 @@ mod tests {
             isolation: None,
             target_repo: None,
             base_ref: None,
+            profile: None,
+            frozen_profile: None,
             runtime_spec: None,
             handoff: None,
         };
@@ -2190,6 +2227,8 @@ mod tests {
             isolation: None,
             target_repo: None,
             base_ref: None,
+            profile: None,
+            frozen_profile: None,
             runtime_spec: None,
             handoff: None,
         };

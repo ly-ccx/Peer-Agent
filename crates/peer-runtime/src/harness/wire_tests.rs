@@ -19,6 +19,7 @@ fn install(dir: &Path, name: &str, contents: &str) -> PathBuf {
 }
 fn identity(kind: RuntimeKind) -> RuntimeFrozenIdentity {
     RuntimeFrozenIdentity {
+        control_fingerprint: None,
         fast_mode: None,
         run_runtime_kind: kind,
         runtime_instance_id: "local:fixture".into(),
@@ -1036,7 +1037,7 @@ for raw in sys.stdin:
 
 #[cfg(unix)]
 #[tokio::test]
-async fn claude_hook_admits_workspace_discovery_tools_and_full_access_safe_bash() {
+async fn claude_hook_discovery_and_native_shell_isolation() {
     use super::RuntimePermissionTranslator;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1222,8 +1223,7 @@ for raw in sys.stdin:
     assert_eq!(ro_decisions["g_trav"], "deny", "{ro_decisions}");
     assert_eq!(ro_decisions["b_ro"], "deny", "{ro_decisions}");
 
-    // 2. Ask & AutoWorkspace (ADR 164 Wave C B1): safe Bash routes to forced live approval;
-    //    protected-path Bash (.env/.ssh) and PowerShell stay hard-denied without prompting.
+    // ADR 156 §5 requires verified isolation before prompting.
     for (tier, tag) in [
         (RuntimePermissionTranslator::Ask, "ask"),
         (RuntimePermissionTranslator::AutoWorkspace, "auto"),
@@ -1241,22 +1241,15 @@ for raw in sys.stdin:
             tag,
         )
         .await;
-        assert_eq!(
-            prompted,
-            vec![
-                ("b_allow".to_owned(), "Bash", true),
-                ("b_deny".to_owned(), "Bash", true),
-            ],
-            "{tag}: only safe Bash should route to forced approval: {prompted:?}"
-        );
-        assert_eq!(decisions["b_allow"], "allow", "{tag}: {decisions}");
+        assert!(prompted.is_empty(), "{tag}: {prompted:?}");
+        assert_eq!(decisions["b_allow"], "deny", "{tag}: {decisions}");
         assert_eq!(decisions["b_deny"], "deny", "{tag}: {decisions}");
         assert_eq!(decisions["b_env"], "deny", "{tag}: {decisions}");
         assert_eq!(decisions["b_ssh"], "deny", "{tag}: {decisions}");
         assert_eq!(decisions["ps1"], "deny", "{tag}: {decisions}");
     }
 
-    // 3. FullAccess: in-workspace Glob/Grep/LS & safe Bash allowed; .env/.ssh Bash & PowerShell denied
+    // 3. FullAccess: in-workspace Glob/Grep/LS allowed; .env/.ssh Bash & PowerShell denied
     let (full_decisions, full_prompted) = run_cases(
         RuntimePermissionTranslator::FullAccess,
         json!([
@@ -1279,7 +1272,7 @@ for raw in sys.stdin:
     assert_eq!(full_decisions["g2"], "allow", "{full_decisions}");
     assert_eq!(full_decisions["r2"], "allow", "{full_decisions}");
     assert_eq!(full_decisions["l2"], "allow", "{full_decisions}");
-    assert_eq!(full_decisions["b_ok"], "allow", "{full_decisions}");
+    assert_eq!(full_decisions["b_ok"], "deny", "{full_decisions}");
     assert_eq!(full_decisions["b_env"], "deny", "{full_decisions}");
     assert_eq!(full_decisions["b_ssh"], "deny", "{full_decisions}");
     assert_eq!(full_decisions["ps1"], "deny", "{full_decisions}");

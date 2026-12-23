@@ -217,13 +217,22 @@ impl NativeSessionHost {
             .ok_or(HostError("native_recorder_unavailable"))?;
         let native_recorder = json!({"schemaVersion":1,"runtime":"peer-native","execution":facts["execution"],"recorder":recorder});
         let protected = raw["deliveryBinding"]["executionIsolation"] == "worktree";
+        let worker_diagnostics = current.resource.read_only
+            && origin["agentKind"].as_str().is_none_or(|k| k == "worker")
+            && origin["remote"] != true
+            && origin["background"] != true
+            && !protected;
         let mut providers = ProviderRegistry::with_extensions(
             &mcp_inventory,
             &native_recorder,
             &self.home,
             mcp_credentials.clone(),
             skills.clone(),
-            crate::providers::ShellHostMode::Work,
+            if worker_diagnostics {
+                crate::providers::ShellHostMode::ReadOnlyConversation
+            } else {
+                crate::providers::ShellHostMode::Work
+            },
         )?;
         if protected {
             let bound = raw["deliveryBinding"]["worktreePath"]
@@ -239,7 +248,7 @@ impl NativeSessionHost {
             providers.confine_writes(scope);
         }
         let projection = if current.resource.read_only {
-            providers.project_read_only()?
+            providers.project_read_only(worker_diagnostics)?
         } else {
             providers.project_for_mode(crate::providers::RuntimeMode::Goal, None)?
         };

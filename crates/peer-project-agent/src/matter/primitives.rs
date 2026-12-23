@@ -137,6 +137,9 @@ impl MatterService {
     }
 
     pub fn matter_dispatch(&self, scope: &str, args: &Value) -> Result<Value> {
+        if args.get("profile").is_some() {
+            return Err(MatterError::Rejected("SUPERVISED_DISPATCH_REQUIRED"));
+        }
         let request = self.dispatch_request(args)?;
         if args["isolation"] == "worktree" {
             return Err(MatterError::Rejected("SUPERVISED_WORKTREE_REQUIRED"));
@@ -729,13 +732,15 @@ impl MatterService {
                     }
                 }
             }
-            if role == "owner"
-                && kind == "revision_request"
-                && !stale
-                && unresolved_decision(&doc)
-                && doc["needsYouDecision"]["retryLimit"] == true
-            {
-                successor::accept_owner_revision(tx, &mut doc, scope, operation, body)?;
+            if role == "owner" && is_run_message && !stale {
+                if kind == "revision_request"
+                    && unresolved_decision(&doc)
+                    && doc["needsYouDecision"]["retryLimit"] == true
+                {
+                    successor::accept_owner_revision(tx, &mut doc, scope, operation, body)?;
+                } else {
+                    tx.reset_retry_budget(id)?;
+                }
             }
             if autonomous && !stale {
                 payload["retryBaseline"] = self.retry_baseline(tx, id, run_id.as_deref())?;
@@ -2229,7 +2234,11 @@ impl MatterService {
                     || is_global_sandbox
                     || (matches!(
                         request.task_kind,
-                        Some(contract::TaskKind::General | contract::TaskKind::Ops)
+                        Some(
+                            contract::TaskKind::General
+                                | contract::TaskKind::Ops
+                                | contract::TaskKind::Research
+                        )
                     ) && request.target_repo.is_none()
                         && request.base_ref.is_none())
                 {
@@ -2239,7 +2248,7 @@ impl MatterService {
                 }
             }
         };
-        let runtime_spec = match args.get("runtimeSpec").filter(|value| !value.is_null()) {
+        let mut runtime_spec = match args.get("runtimeSpec").filter(|value| !value.is_null()) {
             Some(value) => Some(
                 serde_json::from_value::<peer_protocol::runtime_harness::WorkerRuntimeSpec>(
                     value.clone(),
@@ -2269,6 +2278,9 @@ impl MatterService {
             "isolation": args["isolation"].as_str().unwrap_or("auto"),
             "runtimeSpec": args.get("runtimeSpec").cloned().unwrap_or(Value::Null),
         });
+        if let Some(id) = args.get("profile") {
+            fingerprint["profile"] = id.clone();
+        }
         if let Some(value) = delivery {
             fingerprint["deliveryContract"] = json!(value);
         }
@@ -2308,6 +2320,9 @@ impl MatterService {
         supervisor
             .check_delegation_capabilities(read_only, &required)
             .map_err(MatterError::RuntimeRejected)?;
+        let roster =
+            crate::subagent_roster::select(&self.home, turn.scope, args, &mut runtime_spec)
+                .map_err(MatterError::RuntimeRejected)?;
         let worktree_target = supervisor
             .admit_matter_dispatch(
                 (turn.scope, turn.workspace),
@@ -2469,6 +2484,7 @@ impl MatterService {
                     worker_model_selection: Value::Null,
                 },
                 RunBinding {
+                    roster,
                     requested_contract: Some(contract.get().clone()),
                     matter_id: matter_id.clone(),
                     operation_id: request.operation_id.to_owned(),
@@ -3174,7 +3190,9 @@ impl MatterService {
             .unwrap_or("")
             .to_owned();
         let mut frozen = contract.get().clone();
-        if previous.is_none() {
+        if previous.is_none()
+            && (binding["executionIsolation"] == "worktree" || binding["repoKey"].is_string())
+        {
             frozen.target_repo = binding["repoKey"].as_str().map(str::to_owned);
             frozen.base_ref = base_sha.clone().or_else(|| {
                 let root = Path::new(binding["executionRoot"].as_str()?);
@@ -3411,6 +3429,7 @@ pub(crate) fn external_resume(
     scope: &str,
     matter_id: &str,
     run_id: &str,
+    control: Option<&str>,
 ) -> Result<ResumeChoice> {
     let service = MatterService::new(home);
     let meta = service.meta(matter_id, run_id);
@@ -3420,6 +3439,9 @@ pub(crate) fn external_resume(
     match meta["externalSessionRef"].as_str() {
         Some(session)
             if !session.is_empty()
+                && control.is_some_and(|digest| {
+                    !digest.is_empty() && meta["controlFingerprint"] == digest
+                })
                 && (meta["externalSessionResumable"] == true
                     || meta["externalSessionAlive"] != false) =>
         {
@@ -3585,6 +3607,7 @@ pub(crate) fn remember_external_session(
     matter_id: &str,
     run_id: &str,
     session_ref: &str,
+    control: Option<&str>,
 ) -> Result<()> {
     if session_ref.is_empty() || !valid_run_token(run_id) {
         return Ok(());
@@ -3592,6 +3615,7 @@ pub(crate) fn remember_external_session(
     let service = MatterService::new(home);
     let mut meta = service.meta(matter_id, run_id);
     meta["externalSessionRef"] = json!(session_ref);
+    meta["controlFingerprint"] = json!(control);
     meta["externalSessionEpoch"] = json!(meta["epoch"].as_u64().unwrap_or_default());
     meta["externalSessionAlive"] = json!(true);
     MatterFiles::new(home)
@@ -4599,9 +4623,15 @@ mod tests {
         assert!(events.iter().any(|event| {
             event["kind"] == "submission" && event["payload"]["autoSynthesized"] == true
         }));
-        remember_external_session(home.path(), matter, run, "thread-1").unwrap();
+        remember_external_session(home.path(), matter, run, "thread-1", Some("current")).unwrap();
+        for stale in [None, Some("previous")] {
+            assert!(matches!(
+                external_resume(home.path(), SCOPE, matter, run, stale).unwrap(),
+                ResumeChoice::Degrade { .. }
+            ));
+        }
         assert!(matches!(
-            external_resume(home.path(), SCOPE, matter, run).unwrap(),
+            external_resume(home.path(), SCOPE, matter, run,Some("current")).unwrap(),
             ResumeChoice::Continue(session) if session == "thread-1"
         ));
         let mut meta = service.meta(matter, run);
@@ -4610,7 +4640,7 @@ mod tests {
             .write_run_meta(matter, run, &meta.to_string())
             .unwrap();
         assert!(matches!(
-            external_resume(home.path(), SCOPE, matter, run).unwrap(),
+            external_resume(home.path(), SCOPE, matter, run, Some("current")).unwrap(),
             ResumeChoice::Degrade { .. }
         ));
         meta["unknownOutcome"] = json!(true);
@@ -4618,7 +4648,7 @@ mod tests {
             .write_run_meta(matter, run, &meta.to_string())
             .unwrap();
         assert!(matches!(
-            external_resume(home.path(), SCOPE, matter, run).unwrap(),
+            external_resume(home.path(), SCOPE, matter, run, Some("current")).unwrap(),
             ResumeChoice::RefuseUnknown
         ));
     }

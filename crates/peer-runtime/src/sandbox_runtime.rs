@@ -250,6 +250,20 @@ pub(crate) fn check_tool_inputs(
     let digest = digest(args.to_string().as_bytes());
     if permission == ProviderPermission::Shell {
         if let Some(command) = args["command"].as_str() {
+            if let Some(commands) = crate::providers::shell::diagnostic::commands(command) {
+                for stage in commands {
+                    let argv = stage[1..].iter().map(String::as_str).collect::<Vec<_>>();
+                    evaluate(
+                        digest,
+                        Action::Execute {
+                            program: &stage[0],
+                            argv: &argv,
+                            destructive_grant: false,
+                        },
+                    )?;
+                }
+                return Ok(());
+            }
             let mut words = command.split_ascii_whitespace();
             let program = words.next().unwrap_or_default();
             let argv: Vec<_> = words.take(257).collect();

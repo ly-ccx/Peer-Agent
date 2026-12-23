@@ -680,7 +680,7 @@ pub(crate) fn rim(theme: FrostTheme) -> [BoxShadow; 1] {
 }
 pub(crate) fn ink_base(theme: FrostTheme) -> Hsla {
     if theme.is_dark() {
-        c(0x12141a)
+        c(0x121419)
     } else {
         c(0xfafbfd)
     }

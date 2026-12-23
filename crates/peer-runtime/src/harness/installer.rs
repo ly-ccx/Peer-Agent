@@ -296,6 +296,9 @@ where
     emit(progress, request, InstallPhase::Preparing, None, None, None);
     if !request.force_reinstall
         && let Some(marker) = cached_marker(&dest, &request.manifest_id, &plan.version)
+        && verify_bundle(plan, &dest, Path::new(&marker.binary_path))
+            .await
+            .is_ok()
     {
         emit(
             progress,
@@ -379,6 +382,7 @@ where
         }
     };
     make_executable(&binary).map_err(|error| io_failure("无法标记受管可执行文件", error))?;
+    verify_bundle(plan, &staging.0, &binary).await?;
     let relative = binary.strip_prefix(&staging.0).map_err(|_| Failure {
         code: "RUNTIME_INSTALL_ENTRY_MISSING",
         message: "安装结果没有落在受管目录内。".into(),
@@ -799,17 +803,22 @@ where
     })?;
     fs::write(staging.join("package.json"), b"{\"private\":true}\n")
         .map_err(|error| io_failure("无法准备隔离 package.json", error))?;
+    let prefix = staging.to_string_lossy();
+    let mut args = vec![
+        "install",
+        "--prefix",
+        &prefix,
+        "--no-audit",
+        "--no-fund",
+        "--omit=dev",
+        package,
+    ];
+    if request.manifest_id == "pi" {
+        args.push(install_plan::PI_CLI);
+    }
     let detail = run_command(
         npm,
-        &[
-            "install",
-            "--prefix",
-            &staging.to_string_lossy(),
-            "--no-audit",
-            "--no-fund",
-            "--omit=dev",
-            package,
-        ],
+        &args,
         staging,
         &[("PATH", child_path(tools.node.as_deref()))],
         request,
@@ -1262,6 +1271,53 @@ fn symlink_file(target: &Path, link: &Path) -> Result<(), Failure> {
     }
 }
 
+async fn verify_bundle(
+    plan: &RuntimeInstallPlan,
+    root: &Path,
+    binary: &Path,
+) -> Result<(), Failure> {
+    let invalid = || Failure {
+        code: "RUNTIME_INSTALL_ENTRY_MISSING",
+        message: "受管程序或配套程序版本校验失败。".into(),
+        missing_tool: None,
+        detail: None,
+    };
+    match plan.manifest_id.as_str() {
+        "omp" => {
+            let PlanKind::Binary {
+                sha256: Some(expected),
+                ..
+            } = &plan.kind
+            else {
+                return Err(invalid());
+            };
+            let mut file = fs::File::open(binary).map_err(|_| invalid())?;
+            let mut digest = Sha256::new();
+            io::copy(&mut file, &mut digest).map_err(|_| invalid())?;
+            verify_sha(&Some(format!("{:x}", digest.finalize())), Some(expected))?;
+            super::managed_entry::checked(root, binary).ok_or_else(invalid)?;
+        }
+        "pi" => {
+            let adapter = super::managed_entry::npm(root, binary, "pi-acp").ok_or_else(invalid)?;
+            if super::dependencies::adapter_version(&adapter).as_deref() != Some("0.0.35") {
+                return Err(invalid());
+            }
+            let cli = super::dependencies::bundled_pi(root).ok_or_else(invalid)?;
+            let launch = super::dependencies::pi_launch(&cli)
+                .await
+                .map_err(|_| invalid())?;
+            let version = super::dependencies::verify_pi(&launch)
+                .await
+                .map_err(|_| invalid())?;
+            if !install_plan::PI_CLI.ends_with(&format!("@{version}")) {
+                return Err(invalid());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn cached_marker(dest: &Path, manifest_id: &str, version: &str) -> Option<InstallMarker> {
     let marker: InstallMarker =
         serde_json::from_slice(&fs::read(dest.join(".peer-installed.json")).ok()?).ok()?;
@@ -1505,6 +1561,7 @@ fn marker_env_allowed(key: &str, value: &str) -> bool {
                 | "PATHEXT"
                 | "HOME"
                 | "USERPROFILE"
+                | "PI_ACP_PI_COMMAND"
                 | "NODE_OPTIONS"
                 | "SHELL"
                 | "COMSPEC"

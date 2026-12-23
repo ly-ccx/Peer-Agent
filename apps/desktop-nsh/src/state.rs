@@ -63,16 +63,22 @@ use std::{
 };
 
 pub mod approvals;
-mod decisions;
+pub(crate) mod decisions;
 pub mod delivery;
 pub(crate) mod drafts;
+pub(crate) mod failure;
+mod groups;
 mod history;
+mod shard;
+use shard::Shard;
 pub(crate) mod layout;
 mod pages;
 mod receipts;
 pub use history::History;
+mod first_paint;
 mod runtime_picks;
 mod startup;
+pub mod subagent_roster;
 pub(crate) mod usage_refresh;
 mod workbench;
 mod worker_view;
@@ -88,7 +94,7 @@ pub enum ShellViewMode {
     Showcase,
     /// Standalone NativeResourceWindow full-bleed workbench & DiffView preview (Wave 3 L2 capture).
     ResourceWindowPreview,
-    /// Full-width 11-section Settings Center (224pt nav + 100% full-width paper card, Wave 4).
+    /// Full-width 10-section Settings Center (224pt nav + 100% full-width paper card, Wave 4).
     SettingsCenter,
 }
 
@@ -136,6 +142,9 @@ pub struct ConversationThreadState {
     pub messages: History<ConversationMessage>,
     pub live_turn: Option<LiveTurnStreamState>,
     pub active_runtime: Option<RuntimeBinding>,
+    pub decisions: Vec<DecisionGateCardModel>,
+    pub decision_stamp: Option<(u64, u64, u64)>,
+    pub settled: std::collections::BTreeMap<String, DecisionGateCardModel>,
     pub needs_you_banner: Option<NeedsYouBanner>,
     pub loaded: bool,
     /// Optional prefilled composer quote (used by Quote action and verification fixtures).
@@ -159,6 +168,7 @@ pub struct GroupThreadState {
 /// Snapshot rendered by the desktop shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeSnapshot {
+    pub revision: u64,
     pub draft_epoch: u64,
     pub connection_label: String,
     pub connected: bool,
@@ -184,17 +194,19 @@ pub struct RuntimeSnapshot {
     pub fenced_checkouts: HashMap<String, Vec<serde_json::Value>>,
     pub checkout_reply: Option<(String, serde_json::Value)>,
     pub model_feedback: HashMap<String, serde_json::Value>,
-    pub projections: HashMap<String, ProjectionSnapshot>,
-    pub conversations: HashMap<String, ConversationThreadState>,
-    pub group_threads: HashMap<String, GroupThreadState>,
+    pub projections: Shard<ProjectionSnapshot>,
+    pub conversations: Shard<ConversationThreadState>,
+    pub group_threads: Shard<GroupThreadState>,
     pub runtime_catalog: RuntimeCatalogState,
+    pub remembered_directories: HashMap<String, Vec<crate::rpc::VaultApprovalRuleItem>>,
+    pub submitting_approvals: std::collections::HashSet<(String, String)>,
     pub access_revisions: HashMap<String, u64>,
     pub access_policies: HashMap<String, WorkspaceAccessLevel>,
     pub git_overviews: HashMap<String, GitOverviewState>,
     pub input_predictions: HashMap<String, InputPredictionCandidate>,
-    pub custom_avatars: HashMap<String, String>,
-    pub matter_details: HashMap<String, MatterDetailSnapshot>,
-    pub workbench_workspaces: HashMap<String, WorkbenchWorkspaceState>,
+    pub custom_avatars: Shard<String>,
+    pub matter_details: Shard<MatterDetailSnapshot>,
+    pub workbench_workspaces: Shard<WorkbenchWorkspaceState>,
     pub resource_windows: ResourceWindowManager,
     // ── Wave 4 domain states ──
     pub settings_state: FullSettingsState,
@@ -213,6 +225,7 @@ pub struct RuntimeSnapshot {
     // ── Wave 5 native updater & OS integration states ──
     pub updater_state: UpdaterSnapshot,
     pub os_permissions: OsPermissionSnapshot,
+    pub subagent_rosters: HashMap<String, subagent_roster::RosterState>,
     pub bot_memories: HashMap<String, BotMemoryState>,
     pub automations: AutomationCenterState,
     pub capabilities: CapabilityWorkbenchState,
@@ -227,6 +240,71 @@ pub struct RuntimeSnapshot {
     pub settings_saved: Option<std::time::Instant>,
     pub last_error: Option<String>,
     pub ready: bool,
+}
+
+impl RuntimeSnapshot {
+    // A detached Matter panel shares the complete main-panel contract. Without
+    // one the menu, tray, Dock, hotkeys and file windows need only these domains.
+    fn window_projection(&self) -> Self {
+        if self
+            .resource_windows
+            .windows
+            .iter()
+            .any(|w| w.open && w.active_tab().is_some_and(|t| t.matter_id.is_some()))
+        {
+            return self.clone();
+        }
+        let mut out = Self {
+            locale: self.locale.clone(),
+            bots: self.bots.clone(),
+            custom_avatars: self.custom_avatars.clone(),
+            resource_windows: self.resource_windows.clone(),
+            os_permissions: self.os_permissions.clone(),
+            updater_state: self.updater_state.clone(),
+            ..Default::default()
+        };
+        out.settings_state
+            .shortcuts
+            .clone_from(&self.settings_state.shortcuts);
+        out.settings_state.diff_style = self.settings_state.diff_style;
+        out.security_state.computer_use_enabled = self.security_state.computer_use_enabled;
+        out.security_state
+            .emergency_stop_hotkey
+            .clone_from(&self.security_state.emergency_stop_hotkey);
+        out.automations
+            .routines
+            .clone_from(&self.automations.routines);
+        for bot in &out.bots {
+            if let Some(item) = self
+                .projections
+                .get(&bot.workspace_id)
+                .and_then(|p| p.items.first())
+            {
+                out.projections
+                    .entry(bot.workspace_id.clone())
+                    .or_default()
+                    .items
+                    .push(item.clone());
+            }
+        }
+        for w in out.resource_windows.windows.iter().filter(|w| w.open) {
+            if let Some(state) = self.workbench_workspaces.get(&w.workspace_id) {
+                out.workbench_workspaces
+                    .insert(w.workspace_id.clone(), state.clone());
+            }
+        }
+        out
+    }
+}
+#[test]
+fn window_subscription_excludes_chat_and_usage_but_observes_hotkeys() {
+    let mut s = RuntimeSnapshot::default();
+    let initial = s.window_projection();
+    s.conversations.insert("w".into(), Default::default());
+    s.usage_state.total_calls = 9;
+    assert_eq!(initial, s.window_projection());
+    s.security_state.computer_use_enabled = !s.security_state.computer_use_enabled;
+    assert_ne!(initial, s.window_projection());
 }
 
 impl Default for RuntimeSnapshot {
@@ -255,21 +333,24 @@ impl Default for RuntimeSnapshot {
             fenced_checkouts: Default::default(),
             checkout_reply: None,
             model_feedback: Default::default(),
-            projections: HashMap::new(),
-            conversations: HashMap::new(),
-            group_threads: HashMap::new(),
+            projections: Default::default(),
+            conversations: Default::default(),
+            group_threads: Default::default(),
             runtime_catalog: RuntimeCatalogState::default(),
+            remembered_directories: Default::default(),
+            submitting_approvals: Default::default(),
             access_revisions: HashMap::new(),
             access_policies: HashMap::new(),
             git_overviews: HashMap::new(),
             input_predictions: HashMap::new(),
-            custom_avatars: HashMap::new(),
-            matter_details: HashMap::new(),
-            workbench_workspaces: HashMap::new(),
+            custom_avatars: Default::default(),
+            matter_details: Default::default(),
+            workbench_workspaces: Default::default(),
             resource_windows: ResourceWindowManager::default(),
             settings_state: FullSettingsState::default(),
             appearance_seq: 0,
             runtime_directory: RuntimeDirectoryState::default(),
+            revision: 0,
             draft_epoch: 0,
             install_log: Default::default(),
             installation: None,
@@ -283,6 +364,7 @@ impl Default for RuntimeSnapshot {
             update_center: UpdateCenterState::default(),
             updater_state: UpdaterSnapshot::default(),
             os_permissions: OsPermissionSnapshot::default(),
+            subagent_rosters: HashMap::new(),
             bot_memories: HashMap::new(),
             automations: AutomationCenterState::default(),
             capabilities: CapabilityWorkbenchState::default(),
@@ -335,6 +417,7 @@ pub enum AppCommand {
     SelectBot(usize),
     SelectWorkspace(String),
     SelectGroup(String),
+    OpenGroupReceipt(String, String),
     ToggleSidebar,
     ToggleWorkPanel,
     SetWorkPanelOpen(bool),
@@ -375,7 +458,7 @@ pub enum AppCommand {
         question_id: String,
         option_id: Option<String>,
         text: Option<String>,
-        summary: String,
+        binding: String,
     },
     ResolveApproval {
         id: String,
@@ -475,6 +558,7 @@ pub enum AppCommand {
         matter_id: String,
         operation_id: String,
     },
+    RequestCheckouts(String),
     OwnerRemoveCheckout(String, String, CheckoutAction, String),
     ReviewWorkerExit(String, String, Vec<String>),
     ForceCloseMatter {
@@ -683,6 +767,7 @@ pub enum AppCommand {
         avatar_source_path: Option<String>,
         runtime_binding: Option<RuntimeBinding>,
     },
+    BotRoster(String, Option<serde_json::Value>),
     LoadBotMemory(String),
     SetBotMemorySwitches {
         workspace_id: String,
@@ -760,6 +845,8 @@ pub struct RuntimeBridge {
     pub(crate) drafts: Mutex<drafts::Book>,
     pub(crate) stream_updates: tokio::sync::broadcast::Sender<String>,
     read_client: OnceLock<(PeerRpcClient, tokio::runtime::Handle)>,
+    decision_requests: Mutex<std::collections::HashSet<(String, String)>>,
+    checkout_requests: Mutex<std::collections::HashSet<String>>,
     pending_picks: Mutex<std::collections::VecDeque<AppCommand>>,
     snapshot: Mutex<RuntimeSnapshot>,
     ui_tx: Sender<AppCommand>,
@@ -774,6 +861,7 @@ pub struct RuntimeBridge {
     embedded_capture: AtomicBool,
     #[cfg(target_os = "macos")]
     pub(crate) capture_scene: OnceLock<Box<RuntimeSnapshot>>,
+    pub(crate) last_probe: Mutex<Option<(u64, u64, std::time::Instant)>>,
     pub(crate) usage_generation: std::sync::atomic::AtomicU64,
     pub(crate) settings_loaded: Mutex<Option<std::time::Instant>>,
 }
@@ -790,6 +878,8 @@ impl RuntimeBridge {
         let (native_tx, native_rx) = unbounded();
         Arc::new(Self {
             snapshot: Mutex::new(RuntimeSnapshot::default()),
+            decision_requests: Default::default(),
+            checkout_requests: Default::default(),
             pending_picks: Default::default(),
             stream_updates: tokio::sync::broadcast::channel(64).0,
             read_client: OnceLock::new(),
@@ -807,6 +897,7 @@ impl RuntimeBridge {
             embedded_capture: AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             capture_scene: OnceLock::new(),
+            last_probe: Default::default(),
             usage_generation: Default::default(),
             settings_loaded: Mutex::new(None),
         })
@@ -830,14 +921,71 @@ impl RuntimeBridge {
         self.snapshot.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
+    pub(crate) fn window_snapshot(&self) -> RuntimeSnapshot {
+        self.snapshot
+            .lock()
+            .map(|s| s.window_projection())
+            .unwrap_or_default()
+    }
+
+    // Hot paths know exactly which shard changed. Do not copy or compare unrelated
+    // settings, catalog, roster and conversation data on every stream delta.
+    fn update_changed(&self, apply: impl FnOnce(&mut RuntimeSnapshot) -> bool) {
+        if let Ok(mut s) = self.snapshot.lock()
+            && apply(&mut s)
+        {
+            s.revision = s.revision.saturating_add(1);
+            drop(s);
+            self.ui_wake.notify_waiters();
+        }
+    }
+
+    fn activity(&self, activity: BotActivityNotification) {
+        self.update_changed(|s| {
+            if let Some(thread) = s.conversations.get(&activity.workspace_id) {
+                if let Some(live) = &thread.live_turn
+                    && live.turn_id == activity.turn_id
+                    && (live.finished
+                        || live.revision > activity.revision
+                        || (live.revision != 0
+                            && live.revision == activity.revision
+                            && !activity.finished
+                            && live.phase == activity.phase
+                            && live.reply_text == activity.reply_text
+                            && live.active_steps == activity.steps
+                            && live.telemetry == activity.telemetry
+                            && live.reply_to == activity.reply_to
+                            && activity.runtime.is_none()
+                            && activity.timing == Default::default()))
+                {
+                    return false;
+                }
+                if thread.messages.iter().any(|m| {
+                    m.role == ConversationRole::Assistant
+                        && !m.id.starts_with("live:")
+                        && m.turn_id.as_ref() == Some(&activity.turn_id)
+                }) {
+                    return false;
+                }
+            }
+            merge_bot_activity(s, activity);
+            true
+        });
+    }
+
     pub fn update_snapshot(&self, f: impl FnOnce(&mut RuntimeSnapshot)) {
         if let Ok(mut guard) = self.snapshot.lock() {
+            let before = guard.clone();
             f(&mut guard);
             // Hydration and unrelated preference saves can finish after a selection.
             if let Some((_, choice)) = guard.pending_locale.clone() {
                 guard.locale = choice.clone();
                 guard.settings_state.locale = choice;
             }
+            if *guard == before {
+                return;
+            }
+            guard.revision = before.revision.saturating_add(1);
         }
         self.ui_wake.notify_waiters();
     }
@@ -1124,6 +1272,46 @@ impl RuntimeBridge {
         if let Ok(guard) = self.worker_tx.lock()
             && let Some(tx) = guard.as_ref()
         {
+            if let AppCommand::ResolveApproval { id, row, .. } = &cmd {
+                let key = (id.clone(), row.id.clone());
+                let mut new = false;
+                self.update_snapshot(|s| new = s.submitting_approvals.insert(key.clone()));
+                if new && tx.send(cmd.clone()).is_err() {
+                    self.update_snapshot(|s| {
+                        s.submitting_approvals.remove(&key);
+                    });
+                }
+                return;
+            }
+            if let AppCommand::AnswerDecisionGate {
+                binding,
+                question_id,
+                ..
+            } = &cmd
+            {
+                let key = (binding.clone(), question_id.clone());
+                let mut queued = self
+                    .decision_requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !binding.is_empty()
+                    && queued.insert(key.clone())
+                    && tx.send(cmd.clone()).is_err()
+                {
+                    queued.remove(&key);
+                }
+                return;
+            }
+            if let AppCommand::RequestCheckouts(ws) = &cmd {
+                let mut requests = self
+                    .checkout_requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if requests.insert(ws.clone()) && tx.send(cmd.clone()).is_err() {
+                    requests.remove(ws);
+                }
+                return;
+            }
             if let AppCommand::SendBotMessage {
                 workspace_id,
                 input_id,
@@ -1326,10 +1514,9 @@ impl RuntimeBridge {
                         async move{Ok(match b {Some(b) if !b.is_embedded_capture()=>b.login.reverse(plan).await,_=>serde_json::json!({"opened":false})})}
                     });
                     let cfg = build_client_config(data_home, handler);
-                    let (rpc,mut events,snap)=match startup::connect(cfg,&bridge).await{
-                        Ok(connected)=>connected,
-                        Err(err)=>{bridge.boot_failed(err);return;}
-                    };
+                    let daemon=matches!(cfg.transport,peer_core_rpc::TransportMode::Daemon);
+                    let Some((rpc,mut events,snap))=first_paint::connect(cfg,&bridge).await else{return};
+                    let initial_generation=snap.connection_generation.max(1);
                     let raw=snap.settings.raw_json.clone();
                     let bots_snapshot=snap.bots.clone();
                     bridge.attach_reader(&rpc);
@@ -1349,12 +1536,30 @@ impl RuntimeBridge {
                     let rpc_bg = rpc.clone();
                     let bridge_bg = Arc::clone(&bridge);
                     tokio::spawn(async move {
-                        hydrate_sidecars(&rpc_bg, &bridge_bg, bots_snapshot,true).await;
+                        if daemon {
+                            let rpc=rpc_bg.clone();
+                            let b=bridge_bg.clone();
+                            let initial=bots_snapshot.clone();
+                            tokio::spawn(async move{
+                                if let Ok(items)=rpc.roster_with_paths(&initial,None).await{
+                                    b.update_snapshot(|s|if s.generation==initial_generation && s.bots==initial{s.bots=items});
+                                }
+                            });
+                            let rpc=rpc_bg.clone();
+                            let b=bridge_bg.clone();
+                            tokio::spawn(async move {
+                                if let Ok(groups)=rpc.list_groups().await && groups.ok {
+                                    b.update_snapshot(|s|if s.generation==initial_generation {groups::merge(s,groups.items)});
+                                }
+                            });
+                        }
+                        hydrate_sidecars(&rpc_bg, &bridge_bg, bots_snapshot,!daemon).await;
                     });
 
                     let mut leases = HashMap::<String, crate::rpc::editor::Lease>::new();
                     let failed=|cn:&str,en:&str|bridge.update_snapshot(|s|s.command_error=Some(if s.locale.starts_with("zh"){cn}else{en}.into()));
                     let mut echoes=runtime_picks::Echoes::default();
+                    let mut dirty=decisions::index::Dirty::default();
 
                     loop {
                         tokio::select! {
@@ -1498,6 +1703,7 @@ impl RuntimeBridge {
                                         workspace_id,
                                         turn_id,
                                     }) => {
+                                        if turn_id.trim().is_empty(){continue;}
                                         delivery::Scope::bot(&bridge.snapshot(),&workspace_id).check(&bridge,rpc.retry_turn(&workspace_id,&turn_id).await);
                                         hydrate_conversation_window(&rpc, &bridge, &workspace_id, None).await;
                                     }
@@ -1513,12 +1719,15 @@ impl RuntimeBridge {
                                         question_id,
                                         option_id,
                                         text,
-                                        summary: _,
+                                        binding,
                                     }) => {
-                                        decisions::submit(&rpc,&bridge,AnswerDecisionRequest {workspace_id,matter_id,gate_id,question_id,option_id,text}).await;
+                                        decisions::submit(&rpc,&bridge,AnswerDecisionRequest {binding:binding.clone(),workspace_id,matter_id,gate_id,question_id:question_id.clone(),option_id,text}).await;
+                                        bridge.decision_requests.lock().unwrap_or_else(|e|e.into_inner()).remove(&(binding,question_id));
                                     }
                                     Some(AppCommand::ResolveApproval{id,row,action,path})=>{
+                                        let key=(id.clone(),row.id.clone());
                                         approvals::decide(&rpc,&bridge,&id,row,action,path).await;
+                                        bridge.update_snapshot(|s|{s.submitting_approvals.remove(&key);});
                                     }
                                     Some(AppCommand::DecideToolApproval {
                                         workspace_id,
@@ -1597,6 +1806,7 @@ impl RuntimeBridge {
                                         }
                                         while tasks.join_next().await.is_some(){}
                                     }
+                                    Some(AppCommand::BotRoster(ws,patch))=>{subagent_roster::load(&rpc,&bridge,&ws,patch,None).await;}
                                     Some(AppCommand::ReadAccess(ws))=>{refresh_access(&rpc,&bridge,&ws).await;}
                                     Some(AppCommand::SetGitDefaultBase {
                                         workspace_id,
@@ -1622,6 +1832,13 @@ impl RuntimeBridge {
                                     }
                                     Some(AppCommand::CancelInputPrediction(composer_id)) => {
                                         let _ = rpc.cancel_input_prediction(&composer_id).await;
+                                    }
+                                    Some(AppCommand::OpenGroupReceipt(ws,id))=>{
+                                        if groups::refresh(&rpc,&bridge,&id,Some(&ws)).await{
+                                            bridge.visit(pages::Page::Group(id.clone()));
+                                            hydrate_group_window(&rpc,&bridge,&id,None).await;
+                                            bridge.send_ui_command(AppCommand::SelectGroup(id));
+                                        }else{failed("群聊已归档或当前不可访问，请刷新后重试。","Group archived or unavailable. Refresh and try again.");}
                                     }
                                     Some(AppCommand::RequestGroupWindow {
                                         group_chat_id,
@@ -1836,6 +2053,10 @@ impl RuntimeBridge {
                                         hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
                                         hydrate_single_projection(&rpc, &bridge, &workspace_id).await;
                                     }
+                                    Some(AppCommand::RequestCheckouts(ws))=>{
+                                        refresh_checkouts(&rpc,&bridge,&ws).await;
+                                        bridge.checkout_requests.lock().unwrap_or_else(|e|e.into_inner()).remove(&ws);
+                                    }
                                     Some(AppCommand::OwnerRemoveCheckout(ws,id,action,request))=>{
                                         remove_checkout(&rpc,&bridge,&ws,&id,action,request).await;
                                     }
@@ -1846,6 +2067,7 @@ impl RuntimeBridge {
                                                 _=>failed("尚未核实执行退出，目录继续隔离","Exit could not be verified. Isolation remains in place.")
                                             }
                                         }
+                                        if id.is_empty(){refresh_checkouts(&rpc,&bridge,&ws).await;}
                                         if !id.is_empty(){hydrate_matter_detail(&rpc,&bridge,&ws,&id).await;}
                                         hydrate_single_projection(&rpc,&bridge,&ws).await;
                                     }
@@ -2134,7 +2356,7 @@ impl RuntimeBridge {
                                         let _ = rpc.update_appearance_mode(api_mode).await;
                                     }
                                     Some(AppCommand::Shutdown { shutdown_if_last }) => {
-                                        let _ = rpc.shutdown(shutdown_if_last).await;
+                                        let _ = if shutdown_if_last {rpc.shutdown(true).await}else{rpc.shutdown_if_idle().await};
                                         bridge.shutdown_done.store(true, Ordering::SeqCst);
                                         return;
                                     }
@@ -2236,6 +2458,12 @@ impl RuntimeBridge {
                                         if method.starts_with("chat:stream:"){
                                             let _=bridge.stream_updates.send(params["conversationId"].as_str().unwrap_or_default().to_owned());
                                         }
+                                        if method=="project.bot.changed" && params["changeKind"]=="subagent_roster"{
+                                            if let Some(ws)=params["workspaceIds"][0].as_str(){
+                                              subagent_roster::load(&rpc,&bridge,ws,None,params.get("rosterReceipt")).await;
+                                            }
+                                            continue;
+                                        }
                                         if echoes.consume(&method,&params){continue;}
                                         if method=="settings.changed" && params["partial"].as_object().is_some_and(|m|m.len()==1 && (m.contains_key("desktopRosterPins")||m.contains_key("desktopColumnWidths"))){
                                             bridge.update_snapshot(|s|layout::apply(s,&params["partial"]));
@@ -2283,9 +2511,7 @@ impl RuntimeBridge {
                                             // Refresh on transitions, not every token.
                                             let refresh = finished || bridge.snapshot.lock().ok().is_none_or(|s|s.conversations.get(&ws_id)
                                                 .and_then(|c|c.live_turn.as_ref()).is_none_or(|t|t.turn_id!=activity.turn_id || t.phase!=activity.phase || (!activity.steps.is_empty() && t.active_steps!=activity.steps)));
-                                            bridge.update_snapshot(|s| {
-                                                merge_bot_activity(s, activity);
-                                            });
+                                            bridge.activity(activity);
                                             if refresh {hydrate_single_projection(&rpc,&bridge,&ws_id).await; if !finished {approvals::refresh(&rpc,&bridge,&ws_id).await;}}
                                             if finished {hydrate_conversation_window(&rpc, &bridge, &ws_id, None).await;}
                                         } else if method == crate::rpc::CONVERSATION_CHANGED {
@@ -2308,21 +2534,15 @@ impl RuntimeBridge {
                                                 .or_else(|| params.get("groupId"))
                                                 .and_then(serde_json::Value::as_str)
                                             {
-                                                hydrate_group_window(&rpc, &bridge, gid, None).await;
-                                            }
-                                            match rpc.bootstrap().await {
-                                                Ok(snap)=>hydrate_bootstrap_and_sidecars(&rpc,&bridge,snap).await,
-                                                Err(err)=>bridge.update_snapshot(|s|s.command_error=Some(startup::reason(&err,s.locale.starts_with("zh")).into()))
+                                                groups::refresh(&rpc,&bridge,gid,None).await;
                                             }
                                         } else if method == "project.matter.changed" {
                                             if let (Some(ws_id), Some(matter_id)) = (
                                                 params.get("workspaceId").and_then(serde_json::Value::as_str),
                                                 params.get("matterId").and_then(serde_json::Value::as_str),
                                             ) {
-                                                hydrate_single_projection(&rpc, &bridge, ws_id).await;
-                                                if bridge.snapshot().matter_details.contains_key(matter_id) {
-                                                    hydrate_matter_detail(&rpc, &bridge, ws_id, matter_id).await;
-                                                }
+                                                let target = params["revision"].as_u64().unwrap_or_default();
+                                                dirty.mark(&bridge.snapshot(),ws_id,matter_id,target);
                                             } else if let Ok(snap) = rpc.bootstrap().await {
                                                 hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
                                             }
@@ -2366,6 +2586,7 @@ impl RuntimeBridge {
                                     }
                                 }
                             }
+                            _ = tokio::task::yield_now(), if dirty.pending() => {dirty.drain_one(&rpc,&bridge).await;}
                         }
                     }
                 }));
@@ -2408,7 +2629,7 @@ async fn resync_open_conversations(
             hydrate_group_window(rpc, bridge, id, None).await;
         }
     }
-    for detail in current.matter_details.values() {
+    for detail in current.matter_details.values().filter(|d| !d.decision_only) {
         hydrate_matter_detail(rpc, bridge, &detail.workspace_id, &detail.matter_id).await;
     }
     hydrate_sidecars(rpc, bridge, bots, false).await;
@@ -2590,6 +2811,10 @@ impl GroupThreadState {
                 continue;
             };
             if e.kind == GroupEventKind::TurnState
+                || (e.kind == GroupEventKind::BotMessage
+                    && e.author_kind == GroupEventAuthorKind::Bot
+                    && e.author_bot_id.is_some()
+                    && e.turn_state.as_deref() == Some("accepted"))
                 || (e.kind == GroupEventKind::UserInput
                     && e.turn_state.as_deref() == Some("accepted"))
             {
@@ -2904,6 +3129,10 @@ pub fn merge_conversation_page(
             }
             conv.pending = Arc::default();
             conv.messages.clear();
+            conv.decisions.clear();
+            conv.needs_you_banner = None;
+            conv.decision_stamp = None;
+            conv.settled.clear();
             conv.live_turn = None;
         }
         conv.logical_conversation_id = cid;
@@ -2921,9 +3150,6 @@ pub fn merge_conversation_page(
     }
     if page.active_runtime.is_some() {
         conv.active_runtime = page.active_runtime;
-    }
-    if page.needs_you_banner.is_some() {
-        conv.needs_you_banner = page.needs_you_banner;
     }
 
     if prepend {
@@ -3235,6 +3461,9 @@ async fn refresh_checkouts(rpc: &PeerRpcClient, bridge: &RuntimeBridge, ws: &str
         && let Some(rows) = v["candidates"].as_array()
     {
         bridge.update_snapshot(|s| {
+            if s.fenced_checkouts.get(ws) == Some(rows) {
+                return;
+            }
             if rows.is_empty() {
                 s.fenced_checkouts.remove(ws);
             } else {
@@ -3263,6 +3492,7 @@ pub(crate) async fn remove_checkout(
         }
         s.checkout_reply = Some((request, v));
     });
+    refresh_checkouts(rpc, bridge, ws).await;
     hydrate_single_projection(rpc, bridge, ws).await;
 }
 
@@ -3284,13 +3514,14 @@ async fn hydrate_single_projection(
     };
     if let Ok(proj) = rpc.read_delivery_projection(&req).await {
         let key = workspace_id.to_owned();
-        bridge.update_snapshot(|s| {
-            if s.generation == snap.generation {
-                delivery::accept(s, key, proj);
+        bridge.update_changed(|s| {
+            if s.generation != snap.generation || s.projections.get(&key) == Some(&proj) {
+                return false;
             }
+            delivery::accept(s, key, proj)
         });
     }
-    refresh_checkouts(rpc, bridge, workspace_id).await;
+    decisions::index::reconcile(rpc, bridge, workspace_id, None).await;
     delivery::probe(rpc, bridge, workspace_id).await;
 }
 
@@ -3303,6 +3534,9 @@ fn apply_bootstrap(bridge: &RuntimeBridge, snap: BootstrapSnapshot) {
     bridge.update_snapshot(|s| {
         s.connected = true;
         s.reconnecting = false;
+        if snap.connection_generation.max(1) < s.generation {
+            return;
+        }
         s.generation = snap.connection_generation.max(1);
         s.server_version = snap.server_version;
         s.daemon_pid = snap.daemon_pid;
@@ -3318,7 +3552,7 @@ fn apply_bootstrap(bridge: &RuntimeBridge, snap: BootstrapSnapshot) {
         s.settings_state.locale = s.locale.clone();
         s.settings_state.appearance_mode = snap.settings.appearance.mode;
         s.bots = snap.bots;
-        s.groups = snap.groups;
+        groups::merge(s, snap.groups);
         s.workspace_count = snap.workspaces.len();
         s.workspaces = snap.workspaces;
         s.global_pinned = snap.global_preferences.pinned;
@@ -3611,7 +3845,10 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
 
     snapshot.groups = vec![
         GroupChatView {
+            bot_receipt: None,
             meta: GroupChatMeta {
+                created_by_name: None,
+                created_by_bot_id: None,
                 id: "grp-v020-train".to_owned(),
                 title: "v0.2.0-rc.1 纯 Rust 发版群".to_owned(),
                 description: Some("桌面端多端联调与视觉核验".to_owned()),
@@ -3631,7 +3868,10 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             unread: 0,
         },
         GroupChatView {
+            bot_receipt: None,
             meta: GroupChatMeta {
+                created_by_name: None,
+                created_by_bot_id: None,
                 id: "grp-design-qa".to_owned(),
                 title: "视觉走查小组".to_owned(),
                 description: Some("猫猫头像与精工 SVG 像素验收".to_owned()),
@@ -3660,6 +3900,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             has_more_archived: true,
             items: vec![
                 MatterProjectionItem {
+                    action_ids: vec![],
                     result_id: None,
                     matter_id: "matter-w1-01".to_owned(),
                     number: Some(166),
@@ -3683,6 +3924,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                     archived: false,
                 },
                 MatterProjectionItem {
+                    action_ids: vec![],
                     result_id: None,
                     matter_id: "matter-w1-02".to_owned(),
                     number: Some(167),
@@ -3706,6 +3948,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                     archived: false,
                 },
                 MatterProjectionItem {
+                    action_ids: vec![],
                     result_id: None,
                     matter_id: "matter-w1-03".to_owned(),
                     number: Some(168),
@@ -3745,6 +3988,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             has_more_archived: true,
             items: vec![
                 MatterProjectionItem {
+                    action_ids: vec![],
                     result_id: None,
                     matter_id: "matter-core-01".to_owned(),
                     number: Some(791),
@@ -3765,6 +4009,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                     archived: false,
                 },
                 MatterProjectionItem {
+                    action_ids: vec![],
                     result_id: None,
                     matter_id: "matter-core-02".to_owned(),
                     number: Some(792),
@@ -4057,6 +4302,9 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             effort: Some("high".to_owned()),
             acp_product_id: None,
         }),
+        decisions: vec![],
+        decision_stamp: None,
+        settled: Default::default(),
         needs_you_banner: Some(NeedsYouBanner {
             matter_id: "matter-w1-02".to_owned(),
             action_id: "gate-w2-01".to_owned(),
@@ -4192,6 +4440,10 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 ],
                 quiet_elapsed_label: Some("0.2s".to_owned()),
                 cards: vec![ConversationCard::DecisionGate(DecisionGateCardModel {
+                    binding: String::new(),
+                    created_at: String::new(),
+                    number: 0,
+                    source_turn: None,
                     gate_id: "gate-w2-01".to_owned(),
                     matter_id: "matter-w1-02".to_owned(),
                     question_id: "q-cache-mode".to_owned(),
@@ -4240,6 +4492,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             streaming_bot_ids: Vec::new(),
             events: vec![
                 GroupChatEventItem {
+                    author_name:None,departed:false,creator:None,
                     attachments:vec![],
                     turn_state: None,
                     question_id: None,
@@ -4269,6 +4522,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                     streaming: false,
                 },
                 GroupChatEventItem {
+                    author_name:None,departed:false,creator:None,
                     attachments:vec![],
                     turn_state: None,
                     question_id: None,
@@ -4287,6 +4541,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                     streaming: false,
                 },
                 GroupChatEventItem {
+                    author_name:None,departed:false,creator:None,
                     attachments:vec![],
                     turn_state: None,
                     question_id: None,
@@ -4305,6 +4560,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                     streaming: false,
                 },
                 GroupChatEventItem {
+                    author_name:None,departed:false,creator:None,
                     attachments:vec![],
                     turn_state: None,
                     question_id: None,
@@ -4333,6 +4589,7 @@ async fn hydrate_matter_detail(
     workspace_id: &str,
     matter_id: &str,
 ) {
+    let generation = bridge.snapshot().generation;
     refresh_checkouts(rpc, bridge, workspace_id).await;
     let req = MatterGetRequest {
         workspace_id: workspace_id.to_owned(),
@@ -4377,19 +4634,13 @@ async fn hydrate_matter_detail(
             detail.close_preview_verified = true;
             detail.closing_blockers = preview.closing_blockers;
         }
-        let key = detail.matter_id.clone();
         bridge.update_snapshot(|s| {
-            if let Some(old) = s.matter_details.get(&key)
-                && old.workspace_id == detail.workspace_id
-                && old.decision_source == detail.decision_source
-                && old.open_gate.is_some()
-            {
-                detail.decision_answers.clone_from(&old.decision_answers);
-                detail.open_gate.clone_from(&old.open_gate);
+            if s.generation != generation || detail.matter_id != matter_id {
+                return;
             }
             detail.finalization_retryable =
                 decisions::finalization(s, workspace_id, matter_id, "check").is_some();
-            s.matter_details.insert(key, detail);
+            decisions::index::accept(s, detail);
         });
         approvals::refresh(rpc, bridge, workspace_id).await;
     } else {
@@ -4562,6 +4813,9 @@ pub fn apply_local_force_close(
         let next_seq = detail.latest_seq + 1;
         detail.latest_seq = next_seq;
         detail.activities.push(MatterCollaborationEvent {
+            actor: String::new(),
+            facts: Default::default(),
+            raw_body: None,
             reply_to: None,
             run_id: None,
             blocking: false,
@@ -4668,6 +4922,7 @@ pub fn apply_wave3_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         proj.items.insert(
             0,
             MatterProjectionItem {
+                action_ids: vec![],
                 result_id: None,
                 matter_id: matter_id.clone(),
                 number: Some(593),
@@ -4694,9 +4949,14 @@ pub fn apply_wave3_verification_fixture(snapshot: &mut RuntimeSnapshot) {
     }
 
     let detail = MatterDetailSnapshot {
+        decision_only: false,
+        other_human_gate: false,
+        decision_syncing: false,
+        submission: Default::default(),
         created_at: Default::default(),
         criterion_status: Default::default(),
         activity_cursor: Default::default(),
+        review_target: None,
         run_times: Default::default(),
         decision_source: Default::default(),
         decision_answers: Default::default(),
@@ -4798,6 +5058,9 @@ pub fn apply_wave3_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 approval_id: None,
                 worker_conversation_id: None,
                 plan_id: None,
+                effort: None,
+                attempt_id: None,
+                result_id: None,
                 run_id: "run-593-write".to_owned(),
                 session_id: "sess-593-write".to_owned(),
                 follow_up_epoch: 1,
@@ -4851,6 +5114,9 @@ pub fn apply_wave3_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 approval_id: None,
                 worker_conversation_id: None,
                 plan_id: None,
+                effort: None,
+                attempt_id: None,
+                result_id: None,
                 run_id: "run-593-audit".to_owned(),
                 session_id: "sess-593-audit".to_owned(),
                 follow_up_epoch: 1,
@@ -4877,6 +5143,9 @@ pub fn apply_wave3_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         ],
         activities: vec![
             MatterCollaborationEvent {
+                actor: String::new(),
+                facts: Default::default(),
+                raw_body: None,
                 reply_to: None,
                 run_id: None,
                 blocking: false,
@@ -4892,6 +5161,9 @@ pub fn apply_wave3_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 closing_blockers: Vec::new(),
             },
             MatterCollaborationEvent {
+                actor: String::new(),
+                facts: Default::default(),
+                raw_body: None,
                 reply_to: None,
                 run_id: None,
                 blocking: false,

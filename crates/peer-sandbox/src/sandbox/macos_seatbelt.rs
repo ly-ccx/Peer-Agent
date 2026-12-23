@@ -72,9 +72,9 @@ impl Fixture {
         Ok(Self {
             control,
             spec: SandboxSpec {
-                workspace_root: workspace,
+                workspace_root: workspace.clone(),
                 private_tmp: scratch,
-                writable_subdirectories: Vec::new(),
+                writable_subdirectories: vec![workspace],
                 read_only: Vec::new(),
                 denied_paths: vec![ssh],
                 network: NetworkPolicy::NoNetwork,
@@ -317,11 +317,7 @@ fn make_profile(spec: &SandboxSpec, executable: &Path) -> io::Result<String> {
             path_literal(root)?
         ));
     }
-    let write_roots = if spec.writable_subdirectories.is_empty() {
-        std::slice::from_ref(&spec.workspace_root)
-    } else {
-        &spec.writable_subdirectories
-    };
+    let write_roots = &spec.writable_subdirectories;
     for root in write_roots.iter().chain(std::iter::once(&spec.private_tmp)) {
         profile.push_str(&format!(
             "(allow file-write* (subpath {}))\n",
@@ -347,6 +343,17 @@ fn make_profile(spec: &SandboxSpec, executable: &Path) -> io::Result<String> {
                 ".kube",
                 ".npmrc",
                 ".netrc",
+                ".env",
+                ".peer-agent",
+                ".config/gh",
+                ".azure",
+                ".docker",
+                ".password-store",
+                "Library/Application Support/Google/Chrome",
+                "Library/Application Support/Firefox",
+                "Library/Application Support/Microsoft Edge",
+                "Library/Safari",
+                "Library/Cookies",
                 "Library/Keychains",
             ]
             .map(|path| home.join(path)),

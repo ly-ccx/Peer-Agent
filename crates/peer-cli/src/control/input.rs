@@ -212,6 +212,9 @@ pub(super) async fn invoke(argv: &[String], op: &mut Option<String>) -> Reply<Va
     for key in ["operation_id", "idempotency_key"] {
         if schema["properties"].get(key).is_some() {
             if input.get(key).is_none() {
+                if wire.starts_with("group_") {
+                    return Err(invalid());
+                }
                 input[key] = uuid::Uuid::new_v4().to_string().into()
             }
             let id = input[key]

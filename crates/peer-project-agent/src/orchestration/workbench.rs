@@ -516,7 +516,7 @@ impl SessionSupervisor {
             ..Default::default()
         };
         if method == "project.worker.start" {
-            let op = text(p, "operationId").map_err(|e| failure(e.code))?;
+            let op = text(p, "operationId").map_err(workbench_failure)?;
             state.conversation_id = p["matterId"].as_str().unwrap_or_default().into();
             state.current_input_id = format!("worker-start-{op}");
             state.current_input_anchors = vec![state.current_input_id.clone()];
@@ -530,7 +530,7 @@ impl SessionSupervisor {
             params: p,
         }
         .respond(&mut state, d.mutating)
-        .map_err(|e| failure(e.code))
+        .map_err(workbench_failure)
     }
 }
 
@@ -620,5 +620,15 @@ pub(super) fn execute(
     };
     Ok(request
         .respond(state, d.mutating)
-        .unwrap_or_else(|e| failure(e.code)))
+        .unwrap_or_else(workbench_failure))
+}
+
+fn workbench_failure(e: ProjectError) -> Value {
+    let mut v = failure(e.code);
+    if e.code == "PROFILE_UNAVAILABLE"
+        && let Ok(details) = serde_json::from_str::<Value>(&e.detail)
+    {
+        v["details"] = details;
+    }
+    v
 }

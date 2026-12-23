@@ -19,6 +19,17 @@ pub fn handle_bot_list(ctx: &ServerContext, params: Value) -> Result<Value, RpcE
     let query = params.get("query").and_then(Value::as_str);
     let needs_you_only = params.get("needsYouOnly").and_then(Value::as_bool) == Some(true);
     let data_home = &ctx.config.data_home;
+    if params["initialRoster"] == true && query.is_none() && !needs_you_only {
+        let (items, isolated) = ctx
+            .project_host
+            .host()
+            .directory()
+            .initial_roster()
+            .map_err(|e| RpcError::internal_error(e.code))?;
+        return Ok(
+            json!({"ok":true,"items":items,"initialRoster":true,"isolatedProjects":isolated}),
+        );
+    }
     let sessions_by_ws = SessionSupervisor::new(data_home, None).list_all_bot_sessions();
     let mut items =
         ctx.project_host
@@ -1143,5 +1154,47 @@ mod quiet_tests {
         params["conversationId"] = Value::Null;
         params["matterId"] = json!("other");
         assert!(read(&params).get("quietFeedStatus").is_none());
+    }
+}
+
+pub fn roster_get(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let ws = params["workspaceId"].as_str().unwrap_or_default();
+    Ok(
+        peer_project_agent::subagent_roster::list(&ctx.config.data_home, ws)
+            .unwrap_or_else(|e| json!({"ok":false,"code":e.code})),
+    )
+}
+pub fn roster_patch(ctx: &ServerContext, mut params: Value) -> Result<Value, RpcError> {
+    let ws = params["workspaceId"]
+        .take()
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    if let Some(m) = params.as_object_mut() {
+        m.remove("workspaceId");
+    }
+    let Ok(patch) = serde_json::from_value(params) else {
+        return Ok(json!({"ok":false,"code":"INVALID_INPUT"}));
+    };
+    if let Err(f) = crate::project_bot_live::ensure_lease_for_mutation(ctx, &ws) {
+        return Ok(f);
+    }
+    let host = ctx.project_host.host();
+    let result = peer_project_agent::subagent_roster::owner_patch(
+        &ctx.config.data_home,
+        &ws,
+        &patch,
+        || {
+            host.holds_lease(&ws)
+                .then_some(())
+                .ok_or_else(|| peer_project_agent::ProjectError::code("LEASE_REQUIRED"))
+        },
+    );
+    match result {
+        Ok(receipt) => {
+            host.supervisor().notify_roster(&receipt);
+            Ok(receipt)
+        }
+        Err(e) => Ok(json!({"ok":false,"code":e.code,"message":e.detail})),
     }
 }

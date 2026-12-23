@@ -190,7 +190,18 @@ pub(crate) fn wake_event_ids(events: &[Value]) -> Option<Vec<String>> {
         .collect()
 }
 
+#[derive(Clone)]
+struct ConsumedPrefix {
+    revision: SourceRevision,
+    cursor: u64,
+    offset: u64,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    tail: Vec<u8>,
+}
+
 pub struct ProjectInbox {
+    prefixes: Mutex<HashMap<PathBuf, ConsumedPrefix>>,
     runtime_root: PathBuf,
     merge_window_ms: i64,
     max_bytes: u64,
@@ -206,6 +217,7 @@ impl ProjectInbox {
             max_bytes: DEFAULT_MAX_BYTES,
             archive_after_ms: DEFAULT_ARCHIVE_AFTER_MS,
             idle_inboxes: Mutex::default(),
+            prefixes: Mutex::default(),
         }
     }
 
@@ -221,6 +233,7 @@ impl ProjectInbox {
             max_bytes: max_bytes.max(1),
             archive_after_ms: archive_after_ms.max(0),
             idle_inboxes: Mutex::default(),
+            prefixes: Mutex::default(),
         }
     }
 
@@ -507,15 +520,98 @@ impl ProjectInbox {
         Ok(drop_events.len())
     }
 
+    // Only cache fully consumed, newline-terminated prefixes. Pending rows must
+    // be replayable until the durable cursor advances, including after a failed wake.
+    fn pending_events(&self, workspace: &str, cursor: u64) -> io::Result<Vec<Value>> {
+        use std::io::{Seek, SeekFrom};
+        let path = self.inbox_file(workspace);
+        let revision = SourceRevision::read(&path).ok();
+        let cached = self
+            .prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&path)
+            .filter(|p| p.cursor <= cursor)
+            .cloned();
+        if cached
+            .as_ref()
+            .is_some_and(|p| Some(&p.revision) == revision.as_ref())
+        {
+            return Ok(Vec::new());
+        }
+        let mut file = File::open(&path)?;
+        let meta = file.metadata()?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(unix)]
+        if let Some(prefix) = cached.filter(|p| p.identity == identity && p.offset < meta.len()) {
+            file.seek(SeekFrom::Start(prefix.offset - prefix.tail.len() as u64))?;
+            let mut tail = vec![0; prefix.tail.len()];
+            file.read_exact(&mut tail)?;
+            if tail != prefix.tail {
+                file.rewind()?;
+            }
+        }
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut pending = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            if let Ok(event) = serde_json::from_str::<Value>(&line)
+                && event_sequence(&event).is_some_and(|seq| seq > cursor)
+            {
+                pending.push(event);
+            }
+        }
+        pending.sort_by_key(|event| event["seq"].as_u64());
+        if pending.is_empty()
+            && let Some(revision) = revision
+        {
+            let offset = meta.len();
+            let mut tail = vec![0; offset.min(256) as usize];
+            reader.seek(SeekFrom::Start(offset - tail.len() as u64))?;
+            reader.read_exact(&mut tail)?;
+            if (offset == 0 || tail.last() == Some(&b'\n'))
+                && SourceRevision::read(&path).as_ref() == Ok(&revision)
+            {
+                let mut entries = self.prefixes.lock().unwrap_or_else(|e| e.into_inner());
+                if entries.len() >= MAX_IDLE_INBOXES {
+                    entries.clear();
+                }
+                entries.insert(
+                    path,
+                    ConsumedPrefix {
+                        revision,
+                        cursor,
+                        #[cfg(unix)]
+                        identity,
+                        offset,
+                        tail,
+                    },
+                );
+            }
+        }
+        Ok(pending)
+    }
+
     /// Take unconsumed events past cursor. If the latest unconsumed event is still inside
     /// `merge_window_ms` (unless `ignore_window` is true), returns `events = []` and `wait_ms > 0`.
     pub fn take_batch(&self, workspace_id: &str, now_ms: i64, ignore_window: bool) -> InboxBatch {
         let cursor = self.read_cursor(workspace_id).seq;
-        let pending: Vec<Value> = self
-            .read_events(workspace_id)
-            .into_iter()
-            .filter(|ev| ev["seq"].as_u64().unwrap_or(0) > cursor)
-            .collect();
+        let pending = self
+            .pending_events(workspace_id, cursor)
+            .unwrap_or_else(|_| {
+                self.read_events(workspace_id)
+                    .into_iter()
+                    .filter(|ev| ev["seq"].as_u64().unwrap_or(0) > cursor)
+                    .collect()
+            });
         if pending.is_empty() {
             return InboxBatch {
                 events: Vec::new(),
@@ -840,6 +936,36 @@ fn is_yyyy_mm_dd(s: &str) -> bool {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn batch_prefix_replays_uncommitted_and_recovers_rotation_and_rewind() {
+        let home = tempdir().unwrap();
+        let inbox = ProjectInbox::new(home.path());
+        let ws = "ws-batch";
+        let path = inbox.inbox_file(ws);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let row = |seq| format!("{}\n", json!({"seq":seq,"eventId":format!("e{seq}")}));
+        fs::write(&path, row(1)).unwrap();
+        fs::write(inbox.cursor_file(ws), r#"{"seq":1}"#).unwrap();
+        let batch = || inbox.take_batch(ws, 0, true).events;
+        assert!(batch().is_empty());
+        assert!(batch().is_empty());
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(row(2).as_bytes())
+            .unwrap();
+        assert_eq!(batch()[0]["seq"], 2);
+        assert_eq!(batch()[0]["seq"], 2);
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        fs::write(&path, row(3)).unwrap();
+        assert_eq!(batch()[0]["seq"], 3);
+        fs::write(&path, row(1)).unwrap();
+        assert!(batch().is_empty());
+        fs::write(inbox.cursor_file(ws), r#"{"seq":0}"#).unwrap();
+        assert_eq!(batch()[0]["seq"], 1);
+    }
 
     #[test]
     fn pending_scan_preserves_cursor_and_jsonl_rules_across_file_changes() {

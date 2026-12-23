@@ -160,6 +160,9 @@ fn root(host: &NativeProjectHost, request: &UpsertVaultRule) -> Result<Option<Pa
                 return Err(RuleError::NotPersistent);
             }
             let path = match &request.rule.scope_constraint {
+                VaultScopeConstraint::ExternalDirectoryV1 { .. } => {
+                    return Err(RuleError::NotPersistent);
+                }
                 VaultScopeConstraint::BrowserOrigin(_) => return Ok(None),
                 VaultScopeConstraint::ExactPath { path }
                 | VaultScopeConstraint::Subtree { path } => path,
@@ -245,6 +248,33 @@ pub(super) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
             Err(error) => return Ok(failure(error)),
         };
         rules.retain(|rule| {
+            if let VaultScopeConstraint::ExternalDirectoryV1 { path, .. } = &rule.scope_constraint {
+                let VaultBotScope::Bot { bot_id } = &rule.bot_scope else {
+                    return false;
+                };
+                if query.bot_scope.as_ref() != Some(&rule.bot_scope) {
+                    return false;
+                }
+                if !query.include_revoked
+                    && host
+                        .registry()
+                        .get(bot_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|p| {
+                            peer_store::vault_rules::external_directory(
+                                host.data_home(),
+                                bot_id,
+                                Path::new(&p.real_path),
+                                Path::new(path),
+                            )
+                        })
+                        .as_ref()
+                        != Some(&rule.scope_constraint)
+                {
+                    return false;
+                }
+            }
             query
                 .bot_scope
                 .as_ref()

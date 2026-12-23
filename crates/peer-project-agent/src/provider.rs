@@ -1059,7 +1059,50 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             } else {
                 None
             };
+        let group = if let Some(tool) =
+            crate::orchestration::services::tool_for(capability).filter(|t| t.is_group())
+        {
+            let access = {
+                let s = self
+                    .state
+                    .lock()
+                    .map_err(|_| HostError("PERMISSION_DENIED"))?;
+                let logical = s
+                    .logical
+                    .as_ref()
+                    .filter(|t| {
+                        t.task.is_none()
+                            && t.logical == s.conversation_id
+                            && s.holds_lease
+                            && !s.current_input_anchors.is_empty()
+                    })
+                    .ok_or(HostError("PERMISSION_DENIED"))?;
+                if self
+                    .lease_epoch
+                    .as_deref()
+                    .is_none_or(|e| !self.coordination.holds_generation(&s.workspace_id, e))
+                {
+                    return Err(HostError("LEASE_REQUIRED"));
+                }
+                logical
+                    .group_access
+                    .clone()
+                    .ok_or(HostError("PERMISSION_DENIED"))?
+            };
+            Some(
+                crate::group_chat::control::Request::new(
+                    &self.data_home,
+                    access,
+                    tool.wire_name(),
+                    args.clone(),
+                )
+                .map_err(|e| HostError(e.code))?,
+            )
+        } else {
+            None
+        };
         Ok(Box::new(PreparedProjectEffect {
+            group,
             search_root,
             capability: capability.to_owned(),
             args,
@@ -1077,6 +1120,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
 }
 
 struct PreparedProjectEffect {
+    group: Option<crate::group_chat::control::Request>,
     search_root: Option<PathBuf>,
     capability: String,
     args: Value,
@@ -1109,7 +1153,17 @@ impl PreparedEffect for PreparedProjectEffect {
         self.capability == crate::matter::tools::CANCEL_CAPABILITY
     }
 
+    fn write_scope_facts(&self) -> Option<Value> {
+        self.group
+            .as_ref()?
+            .review
+            .as_ref()
+            .map(|review| json!({"kind":"group","groupReview":review}))
+    }
     fn requires_once_approval(&self) -> bool {
+        if let Some(group) = &self.group {
+            return group.ask();
+        }
         self.capability == "local.bus.host_lease_request"
             && self.args["ttl_ms"].as_u64().is_some_and(|ms| ms > 900_000)
             || self.capability == "local.host.lease.request"
@@ -1117,6 +1171,9 @@ impl PreparedEffect for PreparedProjectEffect {
     }
 
     fn output_kind(&self) -> ToolOutputKind {
+        if self.group.is_some() && self.permission() == ProviderPermission::Read {
+            return ToolOutputKind::TurnObservation;
+        }
         if self.capability == "local.bus.list_bots"
             && self.state.lock().is_ok_and(|state| {
                 BotProfileStore::new(&self.data_home)
@@ -1135,8 +1192,9 @@ impl PreparedEffect for PreparedProjectEffect {
     }
 
     fn permission(&self) -> ProviderPermission {
-        if crate::orchestration::services::tool_for(&self.capability)
-            .is_some_and(|t| t.is_read_only())
+        if self.group.as_ref().is_some_and(|g| g.replay)
+            || crate::orchestration::services::tool_for(&self.capability)
+                .is_some_and(|t| t.is_read_only())
         {
             ProviderPermission::Read
         } else {
@@ -1161,7 +1219,8 @@ impl PreparedEffect for PreparedProjectEffect {
             {
                 return EffectOutcome::not_dispatched("foreground_attempt_fenced");
             }
-            if self.destructive_review().is_some()
+            if self.group.is_some()
+                || self.destructive_review().is_some()
                 || matches!(
                     self.capability.as_str(),
                     "local.worktree.worktree_handoff_resolve"
@@ -1214,7 +1273,8 @@ impl PreparedEffect for PreparedProjectEffect {
             } else {
                 Default::default()
             };
-            let lease_changed = self.capability.starts_with("local.matter.")
+            let lease_changed = (self.capability.starts_with("local.matter.")
+                || self.capability.starts_with("local.bot.roster_"))
                 && self.lease_epoch.as_deref().is_some_and(|epoch| {
                     self.state.lock().map_or(true, |state| {
                         !self
@@ -1224,6 +1284,53 @@ impl PreparedEffect for PreparedProjectEffect {
                 });
             let res = if lease_changed {
                 Err(ProjectError::code("LEASE_REQUIRED").into())
+            } else if let Some(group) = &self.group {
+                group
+                    .run(&self.data_home, |profiles| {
+                        let s = self
+                            .state
+                            .lock()
+                            .map_err(|_| ProjectError::code("TURN_UNAVAILABLE"))?;
+                        if cancel.is_cancelled()
+                            || s.conversation_id != call.conversation_id()
+                            || self.lease_epoch.as_deref().is_none_or(|e| {
+                                !self.coordination.holds_generation(&s.workspace_id, e)
+                            })
+                        {
+                            return Err(ProjectError::code("PERMISSION_DENIED"));
+                        }
+                        s.logical
+                            .as_ref()
+                            .ok_or_else(|| ProjectError::code("PERMISSION_DENIED"))?
+                            .check()?;
+                        if !profiles.is_empty() {
+                            let mutes = self
+                                .supervisor
+                                .scheduler()
+                                .bus()?
+                                .store
+                                .transaction(|tx| tx.mutes())?;
+                            if mutes.contains("*")
+                                || profiles.iter().any(|p| mutes.contains(&p.workspace_id))
+                            {
+                                return Err(ProjectError::code("BUS_MUTED"));
+                            }
+                        }
+                        Ok(())
+                    })
+                    .map_err(|err| {
+                        let extra = if matches!(
+                            err.code,
+                            "OUTCOME_UNKNOWN" | "GROUP_ALREADY_EXISTS" | "RATE_LIMITED"
+                        ) {
+                            serde_json::from_str::<Value>(&err.detail)
+                                .ok()
+                                .map(|details| json!({"details":details}))
+                        } else {
+                            None
+                        };
+                        CapFailure { err, extra }
+                    })
             } else if let Some(tool) = crate::orchestration::services::tool_for(&self.capability) {
                 (|| -> Result<_, ProjectError> {
                     let mut state = self
@@ -1330,6 +1437,17 @@ impl PreparedEffect for PreparedProjectEffect {
                         "error": failure.err.code,
                         "message": failure.err.detail,
                     });
+                    if failure.err.code == "PROFILE_UNAVAILABLE"
+                        && let Ok(details) = serde_json::from_str::<Value>(&failure.err.detail)
+                    {
+                        out["message"] = details["reason"].clone();
+                        out["details"] = details;
+                    }
+                    if failure.err.code == "PERMISSION_DENIED"
+                        && failure.err.detail == peer_protocol::subagent_roster::EDIT_DISABLED
+                    {
+                        out["details"] = json!({"causeCode":"ROSTER_EDIT_DISABLED"});
+                    }
                     if let (Some(dst), Some(Value::Object(src))) =
                         (out.as_object_mut(), failure.extra)
                     {

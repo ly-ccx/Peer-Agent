@@ -415,7 +415,7 @@ impl CodexLease {
         let lease = RuntimePool::global()
             .acquire(key, instance.revision, ttl, async move || {
                 let (admission, catalog_timeout) = super::process::observe_catalog_timeout(
-                    super::admit_codex_instance(instance, binding),
+                    Box::pin(super::admit_codex_instance(instance, binding)),
                 )
                 .await;
                 let admitted =

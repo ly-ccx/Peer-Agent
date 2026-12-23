@@ -73,6 +73,28 @@ impl Serialize for RuntimeDenied {
     }
 }
 
+fn staged_failure(
+    probe: &peer_protocol::runtime_manifest::RuntimeInstanceProbeResult,
+    failure: Option<RuntimeAdmissionDiagnostic>,
+) -> Option<RuntimeAdmissionDiagnostic> {
+    let Some(stage) = probe.failure_stage.as_deref() else {
+        return failure;
+    };
+    if failure
+        .as_ref()
+        .is_some_and(|f| f.code == "runtime_model_catalog_timeout")
+    {
+        return failure;
+    }
+    let code = failure
+        .map(|f| f.code)
+        .or_else(|| probe.admission_code.clone())?;
+    Some(RuntimeAdmissionDiagnostic {
+        code,
+        missing_capability: format!("probe_{stage}"),
+        reason: format!("Runtime probe failed during {stage}."),
+    })
+}
 fn probe_failure(
     code: Option<&str>,
     version_observed: bool,
@@ -85,9 +107,17 @@ fn probe_failure(
         Some("runtime_stop_unconfirmed") => ("version_cleanup", "runtime_stop_unconfirmed"),
         Some("runtime_invalid_version") => ("version", "runtime_version_unparseable"),
         Some(code @ "runtime_version_unsupported") => ("version", code),
-        Some(code @ ("runtime_spawn_failed" | "runtime_probe_timeout")) if !version_observed => {
-            ("version", code)
+        Some(
+            code @ ("runtime_interpreter_or_command_missing"
+            | "runtime_missing_interpreter_bun"
+            | "runtime_interpreter_too_old"),
+        ) => ("interpreter", code),
+        Some(code @ ("runtime_missing_companion_cli" | "runtime_companion_too_old")) => {
+            ("companion_cli", code)
         }
+        Some(
+            code @ ("runtime_spawn_failed" | "runtime_nonzero_exit" | "runtime_probe_timeout"),
+        ) if !version_observed => ("version", code),
         Some(
             code @ ("runtime_model_catalog_timeout"
             | "runtime_catalog_probe_timeout"
@@ -151,6 +181,7 @@ impl RuntimeCatalog {
             probe.observed.version.is_some(),
             false,
         );
+        let failure = staged_failure(&probe, failure);
         (probe, failure)
     }
 
@@ -171,6 +202,7 @@ impl RuntimeCatalog {
             probe.observed.version.is_some(),
             catalog_timeout,
         );
+        let failure = staged_failure(&probe, failure);
         (probe, failure)
     }
 

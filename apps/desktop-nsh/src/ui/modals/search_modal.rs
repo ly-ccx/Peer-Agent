@@ -2,7 +2,7 @@
 //! & Cross-Corpus Jump):
 //! - Borderless Frost v2 floating `popover_card` with concave search field;
 //! - Instant live filtering across Bots, Groups, Matters, Messages, Memories, Pages, and
-//!   all 11 Settings Center sections (including the 3 aliases `git`, `model`, `models`);
+//!   all 10 Settings Center sections (including the 3 aliases `git`, `model`, `models`);
 //! - Full keyboard navigation (`ArrowUp`, `ArrowDown`, `Enter`, `Escape`).
 
 #![forbid(unsafe_code)]
@@ -232,7 +232,7 @@ pub fn build_global_search_hits(
         }
     }
 
-    // All 11 Settings sections
+    // All 10 Settings sections
     for &sec in SettingsSection::ALL {
         let lbl = sec.label(zh);
         if needle.is_empty()

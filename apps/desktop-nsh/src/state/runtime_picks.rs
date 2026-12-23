@@ -4,11 +4,26 @@ use super::{AppCommand, RuntimeBinding, RuntimeSnapshot};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+impl RuntimeSnapshot {
+    /// Both direct-chat selectors address the stable logical thread. Never send a display placeholder.
+    pub(crate) fn main_runtime_conversation_id(&self, ws: &str) -> Option<String> {
+        let bot = self.bots.iter().find(|b| b.workspace_id == ws)?;
+        std::iter::once(bot.logical_conversation_id.as_str())
+            .chain(
+                self.conversations
+                    .get(ws)
+                    .map(|c| c.logical_conversation_id.as_str()),
+            )
+            .find(|id| !id.trim().is_empty() && !id.starts_with("bot:"))
+            .map(str::to_owned)
+    }
+}
+
 pub(super) fn bind(s: &mut RuntimeSnapshot, ws: &str, cid: Option<&str>, binding: &RuntimeBinding) {
+    if cid.is_some() && cid != s.main_runtime_conversation_id(ws).as_deref() {
+        return;
+    }
     if let Some(bot) = s.bots.iter_mut().find(|b| b.workspace_id == ws) {
-        if cid.is_some_and(|id| id != bot.effective_conversation_id()) {
-            return;
-        }
         bot.active_runtime_binding = Some(binding.clone());
     }
     if let Some(conv) = s.conversations.get_mut(ws)
@@ -216,6 +231,32 @@ mod tests {
     }
 
     #[test]
+    fn r30_group_selection_never_replaces_a_direct_bot_or_role() {
+        let mut s = RuntimeSnapshot::default();
+        s.bots.push(crate::rpc::BotListItem {
+            workspace_id: "ws".into(),
+            ..Default::default()
+        });
+        s.conversations
+            .entry("ws".into())
+            .or_default()
+            .logical_conversation_id = "logical".into();
+        let a = RuntimeBinding {
+            kind: "codex".into(),
+            instance_id: Some("codex-a".into()),
+            model: Some("A".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let before = s.model_routing.clone();
+        bind(&mut s, "ws", Some("logical"), &a);
+        bind(&mut s, "ws", Some("group"), &RuntimeBinding::default());
+        assert_eq!(s.bots[0].active_runtime_binding.as_ref(), Some(&a));
+        assert_eq!(s.conversations["ws"].active_runtime.as_ref(), Some(&a));
+        assert_eq!(s.model_routing, before);
+    }
+
+    #[test]
     fn runtime_pick_notifications_are_exact_and_single_use() {
         let mut echoes = Echoes::default();
         echoes.record("a");
@@ -265,7 +306,7 @@ mod tests {
             peer_shell_with_bridge(
                 ShellProps {
                     initial_view_mode: ShellViewMode::SettingsCenter,
-                    initial_settings_section: SettingsSection::Routing,
+                    initial_settings_section: SettingsSection::Runtimes,
                     ..Default::default()
                 },
                 B.get().unwrap().clone(),
@@ -280,7 +321,12 @@ mod tests {
             let mut app = nsh_testing::Headless::start(config).unwrap();
             app.first_render().unwrap();
             let anchor = if settings {
-                "全局默认主模型"
+                app.press("id:engine-defaults-trigger").unwrap();
+                app.wait_for("默认与限流备选").unwrap();
+                app.wait_for("改即自动保存").unwrap();
+                app.wait_for("不影响已有 Bot").unwrap();
+                app.wait_for("超额时自动兜底").unwrap();
+                "id:engine-defaults-trigger"
             } else {
                 "移除引用"
             };
@@ -330,7 +376,7 @@ mod tests {
             }
             while rx.try_recv().is_ok() {}
             app.press("Claude Sonnet 4.6 · 高").unwrap();
-            app.press("Codex").unwrap();
+            app.press("id:runtime-engine-local:codex").unwrap();
             let model_scrolls = scrolls(&app);
             app.press("GPT-5.3 Codex").unwrap();
             app.wait_for("GPT-5.3 Codex").unwrap();
@@ -338,16 +384,16 @@ mod tests {
             assert!(before.is_subset(&scrolls(&app)));
             assert_eq!(model_scrolls, scrolls(&app));
             app.wait_for("GPT-5.3 Codex · 高").unwrap();
-            let engine = app.screen().id("可用模型").unwrap();
+            let engine = app.screen().id("id:runtime-picker-models").unwrap();
             app.wait_for("id:fast-mode").unwrap();
             app.press("id:fast-mode").unwrap();
             app.wait_for("id:fast-indicator").unwrap();
             app.press("中").unwrap();
             app.wait_for("GPT-5.3 Codex · 中").unwrap();
-            assert_eq!(app.screen().id("可用模型").unwrap(), engine);
+            assert_eq!(app.screen().id("id:runtime-picker-models").unwrap(), engine);
             assert_eq!(app.screen().id(anchor).unwrap(), id);
             app.press_key("Escape").unwrap();
-            app.wait_for_gone("可用模型", Duration::from_millis(500))
+            app.wait_for_gone("id:runtime-picker-models", Duration::from_millis(500))
                 .unwrap();
             assert_eq!(before, scrolls(&app));
             for (effort, fast) in [("high", false), ("high", true), ("medium", true)] {
@@ -369,6 +415,12 @@ mod tests {
             assert!(rx.try_recv().is_err());
             app.wait_for("Claude Sonnet 4.6").unwrap();
             assert_eq!(app.screen().id(anchor).unwrap(), id);
+            if settings {
+                app.press_key("Escape").unwrap();
+                app.wait_for_gone("id:engine-defaults-panel", Duration::from_millis(500))
+                    .unwrap();
+                assert_eq!(app.screen().id(anchor).unwrap(), id);
+            }
         }
     }
 }

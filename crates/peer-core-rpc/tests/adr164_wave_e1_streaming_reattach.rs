@@ -211,7 +211,19 @@ async fn spawn_server(
 fn install_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     fs::create_dir_all(dir).unwrap();
     let path = dir.join(name);
-    fs::write(&path, body).unwrap();
+    fs::write(
+        &path,
+        body.replacen(
+            "\n",
+            concat!(
+                "\n",
+                include_str!("../../peer-runtime/tests/fixtures/control-discovery.py"),
+                "\n"
+            ),
+            1,
+        ),
+    )
+    .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     path
 }
@@ -453,13 +465,13 @@ for raw in sys.stdin:
     send({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 1, "delta": {{"type": "text_delta", "text": {TEXT_1_B:?}}}}}}})
     wait_gate("gate_1")
     # Phase 2: assistant message with tool_use (index 0/1 already streamed via partial_blocks, index 2 is tool_use)
-    tool_input = {{"command": "df -h"}}
+    tool_input = {{"file_path": str(Path.cwd() / "inventory.txt")}}
     send({{"type": "assistant", "message": {{"id": "msg_1", "content": [
         {{"type": "thinking", "thinking": {THINKING_1_A:?} + {THINKING_1_B:?}}},
         {{"type": "text", "text": {TEXT_1_A:?} + {TEXT_1_B:?}}},
-        {{"type": "tool_use", "id": "tool_e1_1", "name": "Bash", "input": tool_input}},
+        {{"type": "tool_use", "id": "tool_e1_1", "name": "Read", "input": tool_input}},
     ]}}}})
-    hook_res = call_hook("Bash", "tool_e1_1", tool_input)
+    hook_res = call_hook("Read", "tool_e1_1", tool_input)
     assert hook_res.get("hookSpecificOutput", {{}}).get("permissionDecision") == "allow", hook_res
     wait_gate("gate_2")
     # Phase 3: tool_result with both Bearer & sk credentials + second message thinking_delta + text_delta
@@ -517,9 +529,10 @@ for raw in sys.stdin:
         send({{"jsonrpc": "2.0", "id": rid, "result": {{
             "protocolVersion": 1,
             "agentInfo": {{"name": {agent_name:?}, "version": "3.0.0"}},
-            "agentCapabilities": {{"loadSession": False}},
+            "agentCapabilities": {{"loadSession": False,"mcpCapabilities":{{"http":True}}}},
         }}}})
     elif method == "session/new":
+        discover_control(req["params"]["mcpServers"])
         session_id = str(uuid.uuid4())
         send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": session_id}}}})
     elif method == "session/prompt":
@@ -577,6 +590,9 @@ async fn run_one_engine_streaming_reattach(
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&ws_dir).unwrap();
     fs::create_dir_all(&config_dir).unwrap();
+    // ADR 156 §5 closes unverified native Bash. Exercise the same streaming
+    // and redaction contract with a permitted, pre-existing Read target.
+    fs::write(ws_dir.join("inventory.txt"), "Filesystem usage").unwrap();
     seed_dummy_providers(&home);
     let binary = install_script(&bin_dir, &format!("fixture-{engine_label}"), &script);
 

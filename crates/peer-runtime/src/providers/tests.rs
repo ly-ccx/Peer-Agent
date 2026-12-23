@@ -102,7 +102,7 @@ async fn missing_nested_parent_read_list_search_and_edit_return_recoverable_tool
         (
             "list_files",
             json!({"path": "missing_dir/deep/shell-artifacts"}),
-            "file_unavailable",
+            "directory_unavailable",
         ),
         (
             "search_files",
@@ -117,7 +117,7 @@ async fn missing_nested_parent_read_list_search_and_edit_return_recoverable_tool
         (
             "list_files",
             json!({"path": "existing.txt/child"}),
-            "file_unavailable",
+            "directory_unavailable",
         ),
         (
             "edit_file",

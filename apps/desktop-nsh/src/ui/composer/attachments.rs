@@ -451,11 +451,14 @@ struct CachedImage {
 }
 impl ImageCache {
     fn lookup(&self, ws: &str, key: &str) -> Option<ImageSrc> {
-        self.0
-            .borrow()
+        let mut entries = self.0.borrow_mut();
+        let i = entries
             .iter()
-            .find(|e| e.ws == ws && (e.key == key || e.alias.as_deref() == Some(key)))
-            .map(|e| e.source.clone())
+            .position(|e| e.ws == ws && (e.key == key || e.alias.as_deref() == Some(key)))?;
+        let entry = entries.remove(i)?;
+        let src = entry.source.clone();
+        entries.push_front(entry);
+        Some(src)
     }
     fn insert(&self, ws: &str, key: String, url: String) -> ImageSrc {
         if let Some(hit) = self.lookup(ws, &key) {
@@ -519,10 +522,15 @@ pub(crate) fn thumbnail(
         }
         let bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
             .unwrap_or_else(crate::state::RuntimeBridge::global);
+        // A pending read must not retain a departed conversation's image cache.
+        let weak_cache = Rc::downgrade(&cache.0);
         let _load = spawn(async move {
             let data = bridge.input_image(ws.clone(), digest, path, mime).await;
             failed.try_set(data.is_none());
-            if let Some((digest, url)) = data {
+            if let Some((digest, url)) = data
+                && let Some(entries) = weak_cache.upgrade()
+            {
+                let cache = ImageCache(entries);
                 let source = cache.insert(&ws, digest.clone(), url);
                 if key.starts_with("draft:")
                     && let Some(item) = cache

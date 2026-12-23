@@ -83,7 +83,7 @@ pub(crate) fn stamp(ms: i64) -> Result<String, StoreError> {
     .map_err(|_| StoreError::InvalidInput)?;
     date.format(&format).map_err(|_| StoreError::InvalidInput)
 }
-fn millis(text: &str) -> Result<i64, StoreError> {
+pub(crate) fn millis(text: &str) -> Result<i64, StoreError> {
     let date = OffsetDateTime::parse(text, &Rfc3339).map_err(|_| StoreError::LeaseCorrupt)?;
     i64::try_from(date.unix_timestamp_nanos() / 1_000_000).map_err(|_| StoreError::LeaseCorrupt)
 }
@@ -173,7 +173,7 @@ fn sync_directory(directory: &Path) -> Result<(), StoreError> {
 fn fresh(record: &HostLeaseRecord, now: i64) -> Result<bool, StoreError> {
     Ok(now.saturating_sub(millis(&record.heartbeat_at)?) < HOST_LEASE_STALE_MS)
 }
-fn same_generation(a: &HostLeaseRecord, b: &HostLeaseRecord) -> bool {
+pub(crate) fn same_generation(a: &HostLeaseRecord, b: &HostLeaseRecord) -> bool {
     a.host_id == b.host_id && a.pid == b.pid && a.acquired_at == b.acquired_at
 }
 
@@ -305,6 +305,7 @@ impl HostLeaseStore {
         temporary(directory, &request)?
             .persist(directory.join("host.yield"))
             .map_err(|_| StoreError::ReadFailed)?;
+        crate::authority_events::invalidate(directory);
         sync_directory(directory)?;
         Ok(true)
     }
@@ -416,6 +417,7 @@ impl LeaseToken {
             return Err(StoreError::LeaseOwnershipLost);
         }
         fs::remove_file(&self.path).map_err(|_| StoreError::ReadFailed)?;
+        crate::authority_events::invalidate(self.directory()?);
         sync_directory(self.path.parent().ok_or(StoreError::InvalidInput)?)
     }
 }

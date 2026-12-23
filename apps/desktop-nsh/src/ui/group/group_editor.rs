@@ -39,7 +39,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupEditorMode {
     Create,
-    Edit(GroupChatView),
+    Edit(Box<GroupChatView>),
 }
 
 /// Submission bundle emitted by [`group_editor_modal`].

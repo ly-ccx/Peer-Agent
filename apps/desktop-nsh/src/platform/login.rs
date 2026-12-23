@@ -117,6 +117,31 @@ pub(crate) struct Login {
     pub(crate) reprobe: Mutex<Option<String>>,
 }
 impl Login {
+    pub(crate) async fn preview(
+        rpc: &crate::rpc::PeerRpcClient,
+        id: &str,
+        manifest: &str,
+        revision: u64,
+    ) -> Option<String> {
+        let p = Plan::parse(
+            rpc.inner()
+                .request(
+                    "runtime.loginPlan",
+                    json!({"instanceId":id,"expectedRevision":revision}),
+                )
+                .await
+                .ok()?,
+        )?;
+        (p.instance_id == id && p.manifest_id == manifest && p.revision == revision)
+            .then(|| p.command())
+    }
+    pub(crate) fn reviewed(&self, id: &str) {
+        if let Ok(mut slot) = self.reprobe.lock()
+            && slot.as_deref() == Some(id)
+        {
+            slot.take();
+        }
+    }
     fn consume(&self, input: Value) -> Option<Plan> {
         let candidate = Plan::parse(input)?;
         let mut pending = self.pending.lock().ok()?;
@@ -161,6 +186,9 @@ impl Login {
             return false;
         }
         if copy {
+            if let Ok(mut pending) = self.reprobe.lock() {
+                *pending = Some(id.into());
+            }
             b.send_ui_command(crate::state::AppCommand::CopyLogin(plan.command()));
             return true;
         }

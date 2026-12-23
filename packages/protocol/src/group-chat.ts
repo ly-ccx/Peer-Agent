@@ -1,4 +1,6 @@
 export interface GroupChatMeta {
+  readonly createdByBotId?: string | null;
+  readonly createdByName?: string | null;
   readonly id: string;
   readonly title: string;
   readonly description: string;

@@ -11,7 +11,7 @@ impl CapabilityError {
     pub fn failure_message_for(code: &str) -> Option<&'static str> {
         Some(match code {
             "read_only_shell_denied" => {
-                "Read-only workers may run only local diagnostic commands. Dispatch a writable worktree task for changes."
+                "本次只允许查看本地信息。命令包含无法安全执行的操作，整组均未执行。请移除写入、联网或脚本调用。"
             }
             "permission_denied" => "The local permission policy or user denied the tool call.",
             "hook_denied" => "A local tool hook denied the call.",

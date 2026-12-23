@@ -806,6 +806,23 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
                 .iter()
                 .any(|w| w.label.contains("$42") && w.remaining_pct == Some(100))
     }));
+    // A cold main conversation still hydrates the budget independently.
+    assert_eq!(snap.usage_state.total_tokens, 0);
+    assert!(snap.usage_state.daily_points.is_empty());
+    handle_wave4_worker_command(&rpc, &bridge, AppCommand::RefreshUsage { force: false }).await;
+    assert!(bridge.snapshot().usage_state.quota_loading);
+    let snap = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let current = bridge.snapshot();
+            if !current.usage_state.daily_points.is_empty() && current.usage_state.total_tokens > 0
+            {
+                break current;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("opening usage loads stats and daily");
     assert_eq!(snap.usage_state.total_tokens, 12801);
     assert_eq!(
         snap.usage_state
@@ -1077,8 +1094,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
             .expect("OpenCode Go 3 models rendered");
         app.wait_for("API 密钥 · 2 个模型")
             .expect("GLM/OpenAI 2 models rendered");
-        app.wait_for("引擎与模型分工")
-            .expect("v0.1.0 aligned nav label rendered");
+        assert!(!app.shows("引擎与模型分工"));
 
         // Forbidden leaks must NEVER appear on screen!
         for forbidden in [

@@ -83,7 +83,36 @@ pub fn access_scope_trigger(
             .into_iter()
             .map(|opt| {
                 let cb = on_select.clone();
-                let mut item = Item::new(access_label(opt, strings), move || cb(opt));
+                let hint = match (strings.locale.is_zh(), opt) {
+                    (true, WorkspaceAccessLevel::ReadOnly) => {
+                        "可查看非敏感文件和磁盘占用，不能更改文件。"
+                    }
+                    (true, WorkspaceAccessLevel::AskBeforeLocal) => {
+                        "查看无需确认，修改前询问，已记住的目录除外。"
+                    }
+                    (true, WorkspaceAccessLevel::SessionOnly) => {
+                        "可直接修改工作目录和已记住的目录，其他位置先询问。"
+                    }
+                    (true, WorkspaceAccessLevel::FullAccess) => {
+                        "可按你的指令跨目录操作，隐私目录和高危操作仍受保护。"
+                    }
+                    (false, WorkspaceAccessLevel::ReadOnly) => {
+                        "View ordinary files and disk usage without making changes."
+                    }
+                    (false, WorkspaceAccessLevel::AskBeforeLocal) => {
+                        "Ask before changes outside remembered folders."
+                    }
+                    (false, WorkspaceAccessLevel::SessionOnly) => {
+                        "Edit working and remembered folders. Ask elsewhere."
+                    }
+                    (false, WorkspaceAccessLevel::FullAccess) => {
+                        "Follow your instructions across folders. Privacy and safety limits apply."
+                    }
+                };
+                let mut item = Item::new(
+                    format!("{}    {hint}", access_label(opt, strings)),
+                    move || cb(opt),
+                );
                 item.checked = level == opt;
                 Some(item)
             })

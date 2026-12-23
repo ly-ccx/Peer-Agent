@@ -233,8 +233,8 @@ fn file_scan_limits_fail_explicitly_and_special_files_do_not_block_later_work() 
     let server = Server::new(vec![
         reply_tool("list_files", json!({"path":"many"})),
         reply_tool("search_files", json!({"path":"many","query":"needle"})),
-        reply_tool("read_file", json!({"path":"pipe"})),
         reply_tool("list_files", json!({"path":"."})),
+        reply_tool("read_file", json!({"path":"pipe"})),
         reply_text("Bounded scans complete."),
     ]);
     let f = Fixture::new(&server);
@@ -253,11 +253,10 @@ fn file_scan_limits_fail_explicitly_and_special_files_do_not_block_later_work() 
     );
     let at = Instant::now();
     let out = f.run();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    // A FIFO is blocked before dispatch, never opened as an ordinary file.
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("protected_tool_target_denied"));
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
     assert!(at.elapsed() < Duration::from_secs(15));
     let h = f.history();
     let results = h
@@ -267,10 +266,13 @@ fn file_scan_limits_fail_explicitly_and_special_files_do_not_block_later_work() 
         .collect::<Vec<_>>();
     assert_eq!(results[0]["error"]["code"], "file_collection_limit");
     assert_eq!(results[1]["error"]["code"], "file_collection_limit");
-    assert_eq!(results[2]["error"]["code"], "not_a_file");
-    assert_eq!(results[3]["status"], "success");
+    assert_eq!(results[2]["status"], "success");
+    f.seed("p2", "c2", "s2", "work2", "epoch2");
+    let later = f.command("exec", "p2").output().unwrap();
+    assert!(later.status.success());
+    assert_eq!(server.requests.lock().unwrap().len(), 5);
     assert!(
-        results[3]["output"]["entries"]
+        results[2]["output"]["entries"]
             .as_array()
             .unwrap()
             .iter()

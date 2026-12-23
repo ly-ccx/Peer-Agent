@@ -248,6 +248,13 @@ pub(crate) fn project(
         }
     } else if detail && let Some(last) = read.latest_gate_id(id)? {
         doc["lastGate"] = json!(read.gate(id, Some(&last))?);
+        if doc["lastGate"]["status"] == "answered" {
+            let activity =
+                crate::sha256_json(&json!([doc["workspaceId"], id, "decision_answered", last]));
+            if let Some(body) = read.cited_gate_reply(id, &last, &activity)? {
+                doc["lastGate"]["ownerReplySummary"] = body.into();
+            }
+        }
     }
     Ok(())
 }
@@ -292,6 +299,49 @@ impl MatterService {
         p: &Value,
         run: Option<&str>,
     ) -> std::result::Result<Value, Value> {
+        self.commit_gate(method, p, run, None)
+    }
+    pub(crate) fn cite_owner_gate(
+        &self,
+        p: &Value,
+        reply: &crate::vnext::context::OwnerReply,
+    ) -> std::result::Result<Value, Value> {
+        if reply.gates.iter().any(|g| {
+            g["gateId"] == p["gateId"] && g["legacy"] == true && g["matterId"] == p["matterId"]
+        }) {
+            let bad = || failure("PERMISSION_DENIED");
+            let answer = Answer {
+                request_id: p["gateId"].as_str().ok_or_else(bad)?.into(),
+                decision_revision: Some(p["expectedVersion"].as_u64().ok_or_else(bad)?),
+                option_id: p["answers"][0]["optionId"].as_str().map(str::to_owned),
+                text: p["answers"][0]["text"].as_str().map(str::to_owned),
+            };
+            let commit = self
+                .answer_bound_decision(
+                    &reply.workspace,
+                    p["operationId"].as_str().ok_or_else(bad)?,
+                    p["matterId"].as_str().ok_or_else(bad)?,
+                    Some(MatterVersions {
+                        revision: p["expectedMatterVersion"].as_u64().ok_or_else(bad)?,
+                        brief_revision: None,
+                    }),
+                    answer,
+                    Some(reply),
+                )
+                .map_err(|_| bad())?;
+            let mut result = commit.receipt;
+            result["replayed"] = commit.replay.into();
+            return Ok(result);
+        }
+        self.commit_gate("project.matter.answer_gate", p, None, Some(reply))
+    }
+    fn commit_gate(
+        &self,
+        method: &str,
+        p: &Value,
+        run: Option<&str>,
+        reply: Option<&crate::vnext::context::OwnerReply>,
+    ) -> std::result::Result<Value, Value> {
         let ask = match method {
             "project.matter.ask_gate" => true,
             "project.matter.answer_gate" if run.is_none() => false,
@@ -325,7 +375,11 @@ impl MatterService {
             return Err(bad());
         }
         let principal = if run.is_some() { "lead" } else { "owner" };
-        let fingerprint = json!([principal, method, p]);
+        let fingerprint = if let Some(r) = reply {
+            json!(["owner_chat", method, p, r.logical, r.input, r.text])
+        } else {
+            json!([principal, method, p])
+        };
         let key = if run.is_some() {
             format!("lead:{op}")
         } else {
@@ -334,7 +388,7 @@ impl MatterService {
         let commit = self
             .store
             .mutate(ws, &key, &fingerprint, |tx| {
-                apply_gate(tx, ws, id, op, p, ask, run)
+                apply_gate(tx, ws, id, op, p, ask, run, reply)
             })
             .map_err(|e| e.0)?;
         let mut result = commit.receipt;
@@ -343,6 +397,7 @@ impl MatterService {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_gate(
     tx: &MatterWrite<'_>,
     ws: &str,
@@ -351,6 +406,7 @@ fn apply_gate(
     p: &Value,
     ask: bool,
     run: Option<&str>,
+    reply: Option<&crate::vnext::context::OwnerReply>,
 ) -> std::result::Result<Value, Rejection> {
     let mut doc = tx.get(id)?;
     let versions = current_versions(&doc);
@@ -418,20 +474,57 @@ fn apply_gate(
         if g["status"] != "open" || g["expectedMatterVersion"] != r {
             return Err(conflict(&doc, &g));
         }
-        let body = answer_summary(&g, &p["answers"])?;
-        tx.answer_owner_gate(
-            gate,
-            g["version"].as_i64().ok_or(MatterStoreError::Invalid)?,
-            &p["answers"],
-        )?;
+        let withdraw = reply.is_some() && p["answers"].is_null();
+        let mut body = if withdraw {
+            String::new()
+        } else {
+            answer_summary(&g, &p["answers"])?
+        };
+        if let Some(r) = reply {
+            if g["linkedCoordinationRequestId"].is_string()
+                || doc["otherHumanGate"] == true
+                || doc["number"]
+                    != r.gates
+                        .iter()
+                        .find(|f| f["gateId"] == gate)
+                        .ok_or(MatterStoreError::Invalid)?["number"]
+            {
+                return Err(MatterStoreError::Invalid.into());
+            }
+            body = format!("主人在对话中回复：{}", r.text);
+        }
+        if withdraw {
+            tx.finish_gate(id, gate, "cancelled", None, &now())?;
+            body = "主人在对话中撤销了这个问题".into();
+        } else {
+            tx.answer_owner_gate(
+                gate,
+                g["version"].as_i64().ok_or(MatterStoreError::Invalid)?,
+                &p["answers"],
+            )?;
+        }
         clear_marker(&mut doc);
-        (gate.to_owned(), body, "decision_answered")
+        (
+            gate.to_owned(),
+            body,
+            if withdraw {
+                "status_changed"
+            } else {
+                "decision_answered"
+            },
+        )
     };
     doc["latestSeq"] = json!(fact(
         tx,
         id,
         &gate,
-        if ask { "needs_you" } else { "owner_reply" },
+        if ask {
+            "needs_you"
+        } else if kind == "status_changed" {
+            "resolution"
+        } else {
+            "owner_reply"
+        },
         &body,
         run
     )?);
@@ -451,6 +544,11 @@ fn apply_gate(
             "resultRevision": r["resultRevision"]
         })
     });
+    if let Some(r) = reply {
+        activity.payload["ownerInputId"] = r.input.clone().into();
+        activity.payload["withdrawn"] = p["answers"].is_null().into();
+        activity.payload["logicalConversationId"] = r.logical.clone().into();
+    }
     activity.payload["priorRun"] = json!(run_ref);
     tx.activity(id, &mut activity)?;
     if ask {
@@ -600,6 +698,75 @@ mod tests {
         assert!(answer_summary(&p, &json!([{"questionId":"q","text":"other"}])).is_err());
     }
 
+    #[test]
+    fn owner_withdrawal_closes_gate_without_recording_an_answer() {
+        let (home, s, id) = fixture();
+        let mut ask = ask(&id);
+        ask["questions"][0]["prompt"] = "报告使用哪种语言？".into();
+        ask["questions"][0]["options"][0]["label"] = "中文".into();
+        ask["questions"][0]["options"][1]["label"] = "英文".into();
+        let gate = s.owner_gate(ASK, &ask).unwrap()["gate"].clone();
+        let k = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+        let bot = crate::BotProfileStore::new(home.path())
+            .read("ws")
+            .unwrap()
+            .registration_id
+            .unwrap();
+        let logical = k.logical_for_bot("ws", &bot).unwrap().unwrap();
+        let input=serde_json::from_value(json!({"workspaceId":"ws","inputId":"i1","text":"撤销拍板","surface":"desktop","createdAt":"2099-01-01T00:00:00Z"})).unwrap();
+        let reply = crate::vnext::context::OwnerReply::read(&k, "ws", &bot, &logical, &input, None)
+            .unwrap();
+        assert_eq!(reply.gates[0]["gateId"], gate["gateId"]);
+        let mut p = answer(&id, &gate);
+        p["answers"] = Value::Null;
+        let result = s.cite_owner_gate(&p, &reply).unwrap();
+        assert_eq!(result["gate"]["status"], "cancelled");
+        assert!(result["gate"]["answers"].is_null());
+        assert_eq!(s.cite_owner_gate(&p, &reply).unwrap()["replayed"], true);
+        assert!(
+            crate::vnext::context::OwnerReply::read(&k, "ws", &bot, &logical, &input, None)
+                .is_none()
+        );
+    }
+    #[test]
+    fn cited_reply_uses_exact_gate_activity_and_replays_once() {
+        let (home, s, id) = fixture();
+        let mut ask = ask(&id);
+        ask["questions"][0]["prompt"] = "报告使用哪种语言？".into();
+        ask["questions"][0]["options"][0]["label"] = "中文".into();
+        ask["questions"][0]["options"][1]["label"] = "英文".into();
+        let gate = s.owner_gate(ASK, &ask).unwrap()["gate"].clone();
+        let k = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+        let bot = crate::BotProfileStore::new(home.path())
+            .read("ws")
+            .unwrap()
+            .registration_id
+            .unwrap();
+        let logical = k.logical_for_bot("ws", &bot).unwrap().unwrap();
+        let input=serde_json::from_value(json!({"workspaceId":"ws","inputId":"i1","text":"#1 选中文","surface":"desktop","createdAt":"2099-01-01T00:00:00Z"})).unwrap();
+        let reply = crate::vnext::context::OwnerReply::read(&k, "ws", &bot, &logical, &input, None)
+            .unwrap();
+        assert_eq!(reply.gates[0]["gateId"], gate["gateId"]);
+        let p = answer(&id, &gate);
+        let result = s.cite_owner_gate(&p, &reply).unwrap();
+        assert_eq!(result["replayed"], false);
+        assert_eq!(s.cite_owner_gate(&p, &reply).unwrap()["replayed"], true);
+        assert!(
+            crate::vnext::context::OwnerReply::read(&k, "ws", &bot, &logical, &input, None)
+                .is_none()
+        );
+        assert_eq!(
+            s.store
+                .read("ws", |tx| tx.unwrap().cited_gate_reply(
+                    &id,
+                    gate["gateId"].as_str().unwrap(),
+                    result["activityId"].as_str().unwrap()
+                ))
+                .unwrap()
+                .as_deref(),
+            Some("主人在对话中回复：#1 选中文")
+        );
+    }
     #[test]
     fn adr160_gate_atomic_answers_and_replay() {
         let (home, s, id) = fixture();

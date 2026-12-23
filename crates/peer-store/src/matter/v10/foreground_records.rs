@@ -436,7 +436,8 @@ impl MatterKernelV10 {
             >(m["runtimeIdentity"].clone()) else {
                 return Ok(None);
             };
-            if p["phase"] != phase
+            if id.control_fingerprint.as_deref().is_none_or(str::is_empty)
+                || p["phase"] != phase
                 || p["status"] != status
                 || m["turnId"] != turn
                 || id.turn_id != turn

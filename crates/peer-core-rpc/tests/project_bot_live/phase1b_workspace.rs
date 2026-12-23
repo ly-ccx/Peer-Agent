@@ -2067,3 +2067,207 @@ async fn adr152_g04_routine_timeout_settles_without_delivering_late_output() {
     held.notify_one();
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn r40_group_direct_approval_commits_bot_opening_and_wakes_once() {
+    check_pointed_group(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn r40_group_external_member_starts_a_fresh_read_only_episode() {
+    check_pointed_group(true).await;
+}
+
+async fn check_pointed_group(external: bool) {
+    let home = TempDir::new().unwrap();
+    let a = TempDir::new().unwrap();
+    let b = TempDir::new().unwrap();
+    init_committed_task_repo(a.path());
+    init_committed_task_repo(b.path());
+    let model = WorkspaceModel::start().await;
+    let mut d =
+        WorkspaceDaemon::start(home.path(), Some(make_test_loader(model.endpoint.clone()))).await;
+    let actor = d.create_bot(a.path(), "Alpha").await;
+    let peer = d.create_bot(b.path(), "Beta").await;
+    #[cfg(unix)]
+    if external {
+        use std::os::unix::fs::PermissionsExt;
+        let binary = home.path().join("fixture-codex");
+        let fixture = include_str!("../fixtures/codex-direct.py").replace(
+            "        prompt = user_prompt(params[\"input\"][0][\"text\"])",
+            r#"        prompt = user_prompt(params["input"][0]["text"])
+        assert "You are a group speaker" in prompt and "Review this" in prompt
+        assert sandbox == "read-only" and control_endpoint is None and saved_id is None
+        assert "PEER_CONTROL_MCP_TOKEN" not in os.environ
+        prompt = "isolated-codex-reply""#,
+        );
+        let fixture = fixture.replace(
+            r#"params["cwd"] == os.getcwd()"#,
+            r#"Path(params["cwd"]).samefile(Path.cwd())"#,
+        );
+        std::fs::write(&binary, fixture).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = home.path().join("fixture-codex-config");
+        std::fs::create_dir(&config).unwrap();
+        let saved=d.rpc("runtime.instances.upsert",json!({"instance":{"instanceId":"fixture-codex","manifestId":"codex","displayName":"Fixture","enabled":true,"authMode":"byos","binaryPath":binary,"configDir":config}})).await;
+        assert_eq!(saved["instance"]["instanceId"], "fixture-codex", "{saved}");
+        let binding = d.rpc("project.profile.update",json!({"workspaceId":peer,"runtimeBinding":{"kind":"codex","instanceId":"fixture-codex","model":"gpt-5.5","effort":"high"}})).await;
+        assert_eq!(binding["ok"], true, "{binding}");
+    }
+    d.start_host().await;
+    let mut observer = peer_core_rpc::DaemonClient::connect_data_home(
+        home.path(),
+        "other-desktop",
+        "0.1.0-test",
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    model.tool("group-action","group_create",json!({"operation_id":"group-demo","title":"Release","member_bot_ids":[peer],"text":"Review this","reply_to_bot_id":peer})).await;
+    model.responses.lock().await.extend([
+        sse_text_response("Response one"),
+        sse_text_response("Response two"),
+    ]);
+    d.submit(&actor, "start-review").await;
+    let card = wait_scoped_approval(&mut d, &actor, &main_id(home.path(), &actor)).await;
+    assert_eq!(card["allowedDecisions"], json!(["allow_once", "deny"]));
+    let review = card["approvalReview"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or_else(|| card["approvalReview"].clone());
+    assert_eq!(review["groupReview"]["text"], "Review this", "{card}");
+    let mut decision = json!({"workspaceId":actor,"approvalId":card["refs"]["approvalId"],"decision":"allow_once","operationId":"r40-first","expectedPolicyRevision":card["policyRevision"]});
+    assert_eq!(
+        d.rpc("project.bot.decideApproval", decision.clone()).await["code"],
+        "GROUP_REVIEW_REQUIRED"
+    );
+    decision["reviewDigest"] = review["groupReview"]["digest"].clone();
+    let r = d.rpc("project.bot.decideApproval", decision).await;
+    assert_eq!(r["ok"], true, "{r} {card}");
+    let first = d
+        .wait("group.chat.changed", |p| p["groupChatId"].is_string())
+        .await;
+    let notified = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let (event, value) = observer
+                .next_notification(Duration::from_secs(5))
+                .await
+                .unwrap()
+                .unwrap();
+            if event == "group.chat.changed" {
+                break value;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(first["groupChatId"], notified["groupChatId"]);
+    let row = observer
+        .request(
+            "group.chat.get",
+            json!({"groupChatId":notified["groupChatId"]}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["meta"]["createdByBotId"], actor, "{row}");
+    drop(observer);
+    let until = tokio::time::Instant::now() + Duration::from_secs(14);
+    loop {
+        let list = d.rpc("group.chat.list", json!({})).await;
+        if let Some(id) = list["items"][0]["meta"]["id"].as_str() {
+            let window = d.rpc("group.chat.window", json!({"groupChatId":id})).await;
+            let rows = window["events"].as_array().unwrap();
+            if rows.iter().any(|e| e["payload"]["state"] == "failed") {
+                panic!("speaker failure {:?}", rows.last());
+            }
+            if rows.iter().any(|e| e["payload"]["state"] == "completed") {
+                assert_eq!(rows[0]["payload"]["meta"]["createdByBotId"], actor);
+                let authors = rows
+                    .iter()
+                    .filter(|e| e["type"] == "bot_message")
+                    .map(|e| e["authorBotId"].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(authors, [actor.as_str(), peer.as_str()], "{window}");
+                assert!(!window.to_string().contains("triggerRef"));
+                if external {
+                    assert!(
+                        window.to_string().contains("isolated-codex-reply"),
+                        "{window}"
+                    );
+                    assert!(!b.path().join("fixture-thread-requests").exists());
+                }
+                break;
+            }
+            assert!(tokio::time::Instant::now() < until, "{window}");
+        }
+        assert!(tokio::time::Instant::now() < until, "{list}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    d.shutdown().await;
+}
+
+#[tokio::test]
+async fn r40_initial_roster_ignores_empty_directories_and_isolates_damaged_profiles() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let mut d = WorkspaceDaemon::start(root, None).await;
+    let global = d.rpc("project.bot.ensureGlobal", json!({})).await;
+    assert_eq!(global["ok"], true);
+    let other = d
+        .rpc(
+            "project.bot.create",
+            json!({"kind":"managed","displayName":"Healthy"}),
+        )
+        .await;
+    let bad = d
+        .rpc(
+            "project.bot.create",
+            json!({"kind":"managed","displayName":"Missing"}),
+        )
+        .await;
+    let projects = root.join("projects");
+    std::fs::create_dir_all(projects.join("orphan")).unwrap();
+    let path = projects
+        .join(bad["workspaceId"].as_str().unwrap())
+        .join("profile.json");
+    let saved = std::fs::read(&path).unwrap();
+    for fault in [None, Some(b"{broken".as_slice())] {
+        if let Some(bytes) = fault {
+            std::fs::write(&path, bytes).unwrap()
+        } else {
+            std::fs::remove_file(&path).unwrap()
+        }
+        for initial in [true, false] {
+            let out = d
+                .rpc("project.bot.list", json!({"initialRoster":initial}))
+                .await;
+            let items = out["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2, "{out}");
+            assert!(
+                items
+                    .iter()
+                    .any(|b| b["workspaceId"] == other["workspaceId"])
+            );
+            assert!(
+                items
+                    .iter()
+                    .any(|b| b["workspaceId"] == global["workspaceId"])
+            );
+            if initial {
+                assert_eq!(out["isolatedProjects"], 1)
+            }
+        }
+    }
+    std::fs::write(path, saved).unwrap();
+    assert_eq!(
+        d.rpc("project.bot.list", json!({"initialRoster":true}))
+            .await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    d.shutdown().await;
+}

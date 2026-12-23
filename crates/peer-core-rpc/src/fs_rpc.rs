@@ -536,7 +536,7 @@ pub(crate) async fn handle(
 
 fn handle_file_resolve_document(ctx: &ServerContext, params: &Value) -> Value {
     let reference = params.get("reference").unwrap_or(params);
-    match preview::resolve_bot_document_reference(ctx, reference) {
+    match preview::workspace_link::resolve(ctx, reference) {
         Ok(doc) => json!({
             "ok": true,
             "target": doc.target.to_string_lossy().to_string(),
@@ -818,7 +818,7 @@ pub(crate) fn handle_file_read(ctx: &ServerContext, params: &Value) -> Value {
                 .previews
                 .resolve(ctx, &sender_key, doc_ref, token)
         } else {
-            preview::resolve_bot_document_reference(ctx, doc_ref)
+            preview::workspace_link::resolve(ctx, doc_ref)
         };
         let resolved = match resolved {
             Ok(r) => r,
@@ -1108,7 +1108,7 @@ fn handle_file_read_image_data_url(ctx: &ServerContext, params: &Value) -> Value
                 .previews
                 .resolve(ctx, &sender_key, &ref_file, token)
         } else {
-            preview::resolve_bot_document_reference(ctx, &ref_file)
+            preview::workspace_link::resolve(ctx, &ref_file)
         };
         let resolved = match resolved {
             Ok(r) => r,

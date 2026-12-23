@@ -144,6 +144,13 @@ fn account_directory(
 pub(super) async fn resolve_instance(
     instance: &FrozenRuntimeInstance,
 ) -> Result<ResolvedLaunch, &'static str> {
+    let mut launch = resolve_entry(instance).await?;
+    let manifest = instance.manifest();
+    let entry = launch_executable(&launch).to_owned();
+    super::dependencies::bind(&manifest.id, &entry, &mut launch).await?;
+    Ok(launch)
+}
+async fn resolve_entry(instance: &FrozenRuntimeInstance) -> Result<ResolvedLaunch, &'static str> {
     let settings = &instance.instance.settings;
     let manifest = instance.manifest();
     crate::manifest::validate_settings(settings).map_err(|error| error.code)?;
@@ -223,6 +230,42 @@ async fn account_status(
         }
     }
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if manifest.id == "cursor_agent" {
+        let (success, bytes) = ManagedCli::collect_status(
+            launch,
+            &["status", "--format", "json"],
+            dir,
+            VERSION_PROBE_BUDGET,
+            8192,
+            "runtime_auth_invalid",
+            CliEnvironment::Account,
+        )
+        .await?;
+        let text = std::str::from_utf8(&bytes).unwrap_or("").trim();
+        if success && text.starts_with('{') {
+            return cursor_json(&bytes).ok_or("runtime_auth_status_unrecognized");
+        }
+        if success && !text.is_empty() {
+            let state = acp_status("cursor_agent", true, &bytes);
+            return (state != "unknown")
+                .then_some(state)
+                .ok_or("runtime_auth_status_unrecognized");
+        }
+        let lower = text.to_ascii_lowercase();
+        if !lower.contains("--format")
+            || ![
+                "unknown option",
+                "unexpected argument",
+                "unrecognized option",
+                "unknown flag",
+                "invalid option",
+            ]
+            .iter()
+            .any(|s| lower.contains(s))
+        {
+            return Err("runtime_auth_status_unrecognized");
+        }
+    }
     let (success, bytes) = ManagedCli::collect_status(
         launch,
         &args,
@@ -245,6 +288,29 @@ async fn account_status(
     }
 }
 
+fn cursor_json(bytes: &[u8]) -> Option<&'static str> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Status {
+        is_authenticated: Option<bool>,
+        status: Option<String>,
+    }
+    let v: Status = serde_json::from_slice(bytes).ok()?;
+    let state = match v.status.as_deref() {
+        Some("authenticated") => Some(true),
+        Some("unauthenticated" | "not_authenticated" | "logged_out" | "expired") => Some(false),
+        Some(_) => return None,
+        None => None,
+    };
+    if matches!((v.is_authenticated,state),(Some(a),Some(b)) if a!=b) {
+        return None;
+    }
+    Some(if v.is_authenticated.or(state)? {
+        "authenticated"
+    } else {
+        "auth_required"
+    })
+}
 fn acp_status(id: &str, success: bool, bytes: &[u8]) -> &'static str {
     let Ok(raw) = std::str::from_utf8(bytes) else {
         return "unknown";
@@ -252,17 +318,36 @@ fn acp_status(id: &str, success: bool, bytes: &[u8]) -> &'static str {
     let ansi = regex::Regex::new(r"\x1b\[[0-9;]*m").expect("static ANSI pattern");
     let cleaned = ansi.replace_all(raw, "");
     let text = cleaned.trim();
+    if id == "cursor_agent" && success {
+        let mut lines = text.lines().map(str::trim).filter(|s| !s.is_empty());
+        let first = lines
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches(['✓', '✔'])
+            .trim();
+        if first == "Not logged in" {
+            return "auth_required";
+        }
+        if first.strip_prefix("Logged in as ").is_some_and(|label| {
+            !label.is_empty()
+                && label.len() <= 256
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "@._+-:".contains(c))
+        }) && lines.all(|l| l.starts_with("Team:") || l.starts_with("Session key:"))
+        {
+            return "authenticated";
+        }
+        return "unknown";
+    }
     if text.chars().any(char::is_control) {
         return "unknown";
     }
     match (id, success, text) {
-        ("cursor_agent", true, "Not logged in")
-        | ("antigravity_acp", false, "Error: not signed in; run 'agy login' to sign in") => {
+        ("antigravity_acp", false, "Error: not signed in; run 'agy login' to sign in") => {
             "auth_required"
         }
-        ("cursor_agent", true, t) if t.strip_prefix("Logged in as ").is_some_and(account_label) => {
-            "authenticated"
-        }
+
         ("antigravity_acp", true, t)
             if t.strip_prefix("Signed in as ").is_some_and(account_label) =>
         {
@@ -333,8 +418,26 @@ pub async fn login_plan(
         .ok_or("runtime_login_unsupported")?;
     let launch = resolve_instance(instance).await?;
     let mut argv = Vec::new();
-    let program = if matches!(native.as_str(), "agy" | "pi") {
-        cli_resolve::locate_host_tool(native).ok_or("runtime_native_login_cli_missing")?
+    let program = if native == "pi" {
+        let cli = launch
+            .pi_command
+            .as_ref()
+            .ok_or("runtime_missing_companion_cli")?;
+        let main = super::dependencies::pi_launch(cli).await?;
+        #[cfg(windows)]
+        if let Some(script) = main.script {
+            argv.push(script.to_string_lossy().into_owned());
+        }
+        main.program
+    } else if native == "agy" {
+        if launch_executable(&launch)
+            .file_stem()
+            .is_some_and(|v| v == "agy")
+        {
+            launch.program
+        } else {
+            cli_resolve::locate_host_tool(native).ok_or("runtime_missing_companion_cli")?
+        }
     } else {
         #[cfg(windows)]
         if let Some(script) = launch.script {
@@ -521,6 +624,25 @@ async fn observe_instance(
     Result<(), RuntimeDenied>,
     Option<ResolvedLaunch>,
 ) {
+    // Keep the provider probe outside the nested task-local and worker
+    // futures. They may run on a 1 MiB desktop transport thread.
+    super::probe_trace::observe(Box::pin(observe_stages(
+        instance,
+        binding,
+        account_authorized,
+    )))
+    .await
+}
+async fn observe_stages(
+    instance: &FrozenRuntimeInstance,
+    binding: Option<&RuntimeBinding>,
+    account_authorized: bool,
+) -> (
+    RuntimeInstanceProbeResult,
+    Result<(), RuntimeDenied>,
+    Option<ResolvedLaunch>,
+) {
+    use super::probe_trace::{current, stage};
     let started = std::time::Instant::now();
     let manifest = instance.manifest();
     let kind = instance.kind();
@@ -556,8 +678,8 @@ async fn observe_instance(
             return Ok(None);
         }
         let dir = tempfile::tempdir().map_err(|_| "runtime_probe_directory")?;
-        let launch = if account_authorized {
-            resolve_instance(instance).await?
+        let mut launch = if account_authorized {
+            resolve_entry(instance).await?
         } else {
             // Silent discovery resolves only the manifest binary. Do not even
             // inspect the account directory before the user saves an instance.
@@ -572,10 +694,21 @@ async fn observe_instance(
             )
             .await?
         };
-        #[cfg(windows)]
-        let executable_path = launch.script.as_ref().unwrap_or(&launch.program);
-        #[cfg(unix)]
-        let executable_path = &launch.program;
+        let entry = launch_executable(&launch).to_owned();
+        if manifest.id == "pi" {
+            observed.version = super::dependencies::adapter_version(&entry);
+        }
+        if account_authorized || manifest.id == "omp" {
+            super::dependencies::bind(&manifest.id, &entry, &mut launch).await?;
+        }
+        if account_authorized
+            && manifest.id == "antigravity_acp"
+            && entry.file_stem().is_none_or(|v| v != "agy")
+            && cli_resolve::locate_host_tool("agy").is_none()
+        {
+            status_diagnostic = Some("runtime_missing_companion_cli".to_owned());
+        }
+        let executable_path = launch_executable(&launch);
         if let Some((key, path)) = &launch.config_override
             && let Some(dir) = path.to_str().filter(|dir| !contains_secret(dir))
         {
@@ -599,12 +732,14 @@ async fn observe_instance(
             && binding.is_none()
             && instance.instance.settings.auth_mode == RuntimeAuthMode::Byos
         {
+            stage("account_status");
             match account_status(instance, &launch, dir.path()).await {
                 Ok(state) => auth_state = state,
                 Err("runtime_stop_unconfirmed") => return Err("runtime_stop_unconfirmed"),
                 Err(code) => status_diagnostic = Some(code.to_owned()),
             }
         }
+        stage("version");
         let probed = probe_version(
             manifest,
             &launch,
@@ -636,6 +771,7 @@ async fn observe_instance(
         }
         if kind == RuntimeKind::Acp {
             let args = acp_args(instance, &launch);
+            stage("acp_initialize");
             let mut client = GenericAcpClientDriver::connect(
                 manifest,
                 &launch,
@@ -660,6 +796,7 @@ async fn observe_instance(
             let mut capabilities = client.capabilities(manifest, verified);
             if verified && manifest.capabilities.model_catalog {
                 let preferred = binding.and_then(|row| row.model.as_deref());
+                stage("acp_session_new");
                 match client.probe_catalog(preferred).await {
                     super::acp::AcpCatalogProbe::Ready(catalog) => {
                         raw_model_count = Some(catalog.raw_count);
@@ -694,21 +831,28 @@ async fn observe_instance(
                     // Sign-in and transport failures are not an empty catalog.
                     super::acp::AcpCatalogProbe::AuthRequired => {
                         observed.capabilities = Some(capabilities);
-                        let _ = client.stop().await;
+                        stage("cleanup");
+                        client.stop().await?;
+                        stage("acp_session_new");
                         return Err("runtime_acp_auth_required");
                     }
                     super::acp::AcpCatalogProbe::Failed(code) => {
                         observed.capabilities = Some(capabilities);
-                        let _ = client.stop().await;
+                        stage("cleanup");
+                        client.stop().await?;
+                        stage("acp_session_new");
                         return Err(code);
                     }
                 }
             }
             observed.capabilities = Some(capabilities);
+            stage("cleanup");
             client.stop().await?;
+            stage("admission");
             admission?;
             return Ok(None);
         }
+        stage("handshake");
         let version = probed?;
         match kind {
             RuntimeKind::ClaudeCode => {
@@ -753,6 +897,15 @@ async fn observe_instance(
         Ok(Some(launch))
     }
     .await;
+    let mut failure_stage = outcome.as_ref().err().map(|code| match *code {
+        "runtime_stop_unconfirmed" => "cleanup",
+        "runtime_missing_interpreter_bun" | "runtime_interpreter_or_command_missing" => {
+            "interpreter"
+        }
+        "runtime_account_unverified" => "account_status",
+        _ => current(),
+    });
+    stage("admission");
     observed.diagnostic = outcome.as_ref().err().map(|code| (*code).to_owned());
     let default_binding = RuntimeBinding {
         kind,
@@ -763,6 +916,7 @@ async fn observe_instance(
     };
     let denied = account_authorized && (auth_state == "auth_required" || rejected(instance));
     if denied && outcome.is_ok() {
+        failure_stage = Some("account_status");
         auth_state = "auth_required";
         observed.diagnostic = Some(
             if kind == RuntimeKind::Acp {
@@ -850,7 +1004,14 @@ async fn observe_instance(
         && auth_state == "unknown"
         && kind == RuntimeKind::Acp
         && instance.instance.settings.auth_mode == RuntimeAuthMode::Byos;
-    let result = RuntimeInstanceProbeResult {
+    if admission.is_err() && failure_stage.is_none() {
+        failure_stage = Some("admission");
+    }
+    let mut result = RuntimeInstanceProbeResult {
+        failure_stage: None,
+        stage_elapsed_ms: Default::default(),
+        stage_exit_codes: Default::default(),
+        companion_version: None,
         configured: account_authorized,
         status_diagnostic,
         raw_model_count,
@@ -893,7 +1054,10 @@ async fn observe_instance(
             "unconfigured"
         } else if connected {
             "connected"
-        } else if auth_state == "auth_required" {
+        } else if auth_state == "auth_required"
+            && (outcome.is_ok()
+                || observed.diagnostic.as_deref() == Some("runtime_acp_auth_required"))
+        {
             "auth_required"
         } else if ready {
             "ready"
@@ -910,6 +1074,7 @@ async fn observe_instance(
         admission_code: admission.as_ref().err().map(|denial| denial.code.into()),
         routing_models,
     };
+    super::probe_trace::finish(&mut result, failure_stage);
     (result, admission, outcome.ok().flatten())
 }
 
@@ -1220,6 +1385,11 @@ pub(super) async fn probe_version(
     dir: &Path,
     cli_args: &[String],
 ) -> Result<String, &'static str> {
+    if manifest.id == "pi"
+        && let Some(version) = super::dependencies::adapter_version(launch_executable(launch))
+    {
+        return Ok(version);
+    }
     let args = manifest
         .discovery
         .version_args
@@ -1280,6 +1450,7 @@ pub(super) fn launch_fingerprint(
         script,
         launch.effective_path.to_string_lossy(),
         launch.config_override,
+        launch.pi_command,
         variant,
     ]))
     .map_err(|_| "runtime_invalid_identity")
@@ -1335,33 +1506,6 @@ pub(super) fn version_from_output<'a>(
         .ok_or("runtime_invalid_version")
 }
 
-// Only verified driver releases may inherit the attempt endpoint. A manifest
-// ceiling alone cannot attest to native shell, command approval and loopback.
-pub(super) async fn verified_control_shell(instance: &FrozenRuntimeInstance) -> bool {
-    if !cfg!(target_os = "macos") {
-        return false;
-    }
-    let expected = match instance.manifest().id.as_str() {
-        "opencode" => "2.6.6",
-        "claude_code" => "2.1.354",
-        _ => return false,
-    };
-    let Ok(launch) = resolve_instance(instance).await else {
-        return false;
-    };
-    let Ok(dir) = tempfile::tempdir() else {
-        return false;
-    };
-    probe_version(
-        instance.manifest(),
-        &launch,
-        dir.path(),
-        &instance.instance.settings.launch_args,
-    )
-    .await
-    .is_ok_and(|s| s.trim_start_matches('v') == expected)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1388,6 +1532,7 @@ mod tests {
             program: std::path::PathBuf::from(program),
             effective_path: std::ffi::OsString::new(),
             config_override: None,
+            pi_command: None,
             #[cfg(windows)]
             script: None,
         }
@@ -1680,6 +1825,93 @@ for line in sys.stdin:
             revision: 1,
             instance,
         }
+    }
+
+    #[tokio::test]
+    async fn cursor_json_and_protocol_errors_are_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = install_acp(
+            dir.path(),
+            "cursor-agent",
+            "2026.12.15-99da7c2",
+            Some("1.0.0"),
+        );
+        let source = fs::read_to_string(&bin)
+            .unwrap()
+            .replace(
+                "for line in sys.stdin:",
+                r#"if sys.argv[1:] == ['status','--format','json']:
+    print(json.dumps({'status':'authenticated','isAuthenticated':True,'token':'synthetic-secret'}))
+    raise SystemExit(0)
+for line in sys.stdin:"#,
+            )
+            .replace(
+                "'result':{'sessionId':'ses-fixture'}",
+                "'error':{'code':-32603,'message':'synthetic-secret'}",
+            );
+        for (status, auth) in [("authenticated", "authenticated"), ("partial", "unknown")] {
+            fs::write(
+                &bin,
+                source.replace("'authenticated'", &format!("'{status}'")),
+            )
+            .unwrap();
+            let p = probe_instance(&frozen_binary("cursor_agent", &bin)).await;
+            assert_eq!(p.auth_state, auth);
+            assert_eq!(p.failure_stage.as_deref(), Some("acp_session_new"));
+            assert_eq!(
+                p.observed.diagnostic.as_deref(),
+                Some("runtime_acp_internal_error")
+            );
+            assert_eq!(p.status_diagnostic.is_some(), auth == "unknown");
+            assert!(
+                !serde_json::to_string(&p)
+                    .unwrap()
+                    .contains("synthetic-secret")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_binds_a_verified_companion_for_login_and_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("path with spaces/node_modules");
+        let pkg = root.join("pi-acp");
+        let main = root.join("@earendil-works/pi-coding-agent");
+        for d in [&pkg, &main, &root.join(".bin")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"pi-acp","version":"0.0.35"}"#,
+        )
+        .unwrap();
+        let bin = install_acp(&pkg, "pi-acp", "0.0.35", Some("0.0.35"));
+        let cli = main.join("pi");
+        fs::write(&cli, "#!/bin/sh\necho 1.11.0\n").unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&cli, root.join(".bin/pi")).unwrap();
+        let source = fs::read_to_string(&bin).unwrap().replace(
+            "import json, sys",
+            &format!(
+                "import json, sys, os\\nassert os.environ['PI_ACP_PI_COMMAND']=={:?}",
+                cli.canonicalize().unwrap()
+            )
+            .replace("\\n", "\n"),
+        );
+        fs::write(&bin, source).unwrap();
+        let f = frozen_binary("pi", &bin);
+        let p = probe_instance(&f).await;
+        assert_eq!(p.companion_version.as_deref(), Some("1.11.0"));
+        assert_eq!(p.protocol_state, "passed", "{p:?}");
+        assert_eq!(
+            login_plan(&f).await.unwrap()["program"],
+            serde_json::json!(cli.canonicalize().unwrap())
+        );
+        fs::write(&cli, "#!/bin/sh\necho 0.80.0\n").unwrap();
+        assert_eq!(
+            login_plan(&f).await.unwrap_err(),
+            "runtime_companion_too_old"
+        );
     }
 
     async fn acquire_binary(
@@ -2001,4 +2233,38 @@ fn session_auth_failure_is_scoped_to_frozen_account_and_explicit_recheck() {
     frozen.instance.settings.config_dir = None;
     recheck_account(&frozen);
     assert!(!rejected(&frozen));
+}
+
+#[test]
+fn cursor_status_only_accepts_explicit_success() {
+    for (text, ok) in [
+        (
+            "✓ Logged in as account-127\nTeam: Work\nSession key: hidden",
+            true,
+        ),
+        ("✔ Logged in as user", true),
+        ("Logged in as a@b\nError", false),
+        ("Not logged in\nLogged in as user", false),
+    ] {
+        assert_eq!(
+            acp_status("cursor_agent", true, text.as_bytes()) == "authenticated",
+            ok
+        );
+        assert_eq!(
+            acp_status("cursor_agent", false, text.as_bytes()),
+            "unknown"
+        );
+    }
+    assert_eq!(
+        cursor_json(br#"{"status":"authenticated","isAuthenticated":false}"#),
+        None
+    );
+    assert_eq!(
+        cursor_json(br#"{"isAuthenticated":false}"#),
+        Some("auth_required")
+    );
+    assert_eq!(
+        cursor_json(br#"{"status":"partial","isAuthenticated":true}"#),
+        None
+    );
 }

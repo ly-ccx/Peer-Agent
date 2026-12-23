@@ -2,6 +2,7 @@
 //! authenticated `retire_daemon` handoff, cross-platform transport connection,
 //! and `--stdio` child process lifecycle management.
 
+use super::start_phase::{StartPhase, enter};
 use super::{
     LocalCoreClientConfig, LocalCoreError,
     p01_bundle::{BundleIdentity, verify_loaded_process_cdhash},
@@ -584,6 +585,7 @@ pub(super) async fn handshake_initialize(
 
 async fn send_authenticated_shutdown(
     handshake: AuthenticatedHandshake,
+    idle_only: bool,
     timeout: Duration,
 ) -> Result<bool, LocalCoreError> {
     let AuthenticatedHandshake {
@@ -598,7 +600,7 @@ async fn send_authenticated_shutdown(
         "jsonrpc": "2.0",
         "id": req_id,
         "method": "core.shutdown",
-        "params": { "shutdownDaemon": true },
+        "params": if idle_only{json!({"shutdownIfIdle":true})}else{json!({"shutdownDaemon":true})},
     });
     writer
         .send_value(&payload)
@@ -738,6 +740,7 @@ async fn retire_daemon(
     authenticated: Option<AuthenticatedHandshake>,
     handoff_timeout: Duration,
 ) -> Result<(), LocalCoreError> {
+    enter(StartPhase::Handoff);
     if descriptor.pid != std::process::id() && is_process_gone(descriptor, data_home).await {
         return Ok(());
     }
@@ -752,7 +755,7 @@ async fn retire_daemon(
                 c.server_version == descriptor.server_version && c.endpoint == descriptor.endpoint
             })
         {
-            match send_authenticated_shutdown(handshake, handoff_timeout).await {
+            match send_authenticated_shutdown(handshake, false, handoff_timeout).await {
                 Ok(true) => {
                     if wait_for_daemon_exit(data_home, descriptor, handoff_timeout).await {
                         return Ok(());
@@ -838,6 +841,29 @@ async fn spawn_daemon_and_wait(
         ),
     })?;
 
+    enter(StartPhase::Launch);
+    if is_daemon_lock_held(&config.data_home) {
+        let wait = config.daemon_ready_timeout.min(Duration::from_secs(2));
+        let until = Instant::now() + wait;
+        loop {
+            if let Some(candidate) = read_daemon_descriptor(&config.data_home).ok().flatten()
+                && (previous_descriptor.is_none_or(|prev| !same_daemon(Some(&candidate), prev))
+                    || Instant::now() >= until)
+            {
+                return Ok(candidate);
+            }
+            if !is_daemon_lock_held(&config.data_home) {
+                break;
+            }
+            if Instant::now() >= until {
+                return Err(LocalCoreError::Timeout {
+                    method: "daemon.ready".into(),
+                    timeout: wait,
+                });
+            }
+            tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+        }
+    }
     let mut child = spawn_daemon_process(binary, config)?;
     let deadline = Instant::now() + config.daemon_ready_timeout;
     let mut child_exited_at: Option<Instant> = None;
@@ -914,7 +940,15 @@ async fn spawn_daemon_and_wait(
     }
 }
 
-fn verify_bundle_handshake(
+async fn verify_loaded(pid: u32, hash: &str) -> Result<(), LocalCoreError> {
+    let expected = hash.to_owned();
+    crate::verification::bounded(move || verify_loaded_process_cdhash(pid, &expected))
+        .await
+        .map_err(|_| LocalCoreError::BundleBindingInvalid {
+            message: "Process verification did not complete".into(),
+        })?
+}
+async fn verify_bundle_handshake(
     bundle: &BundleIdentity,
     descriptor: &DaemonDescriptor,
     init: &InitializeResult,
@@ -932,12 +966,13 @@ fn verify_bundle_handshake(
             message: "daemon did not echo verified boundCdhash matching P01 bundle".to_owned(),
         });
     }
-    verify_loaded_process_cdhash(descriptor.pid, &bundle.native_cdhash)?;
+    verify_loaded(descriptor.pid, &bundle.native_cdhash).await?;
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
 async fn retire_same_version(
+    copy: bool,
     d: &DaemonDescriptor,
     config: &LocalCoreClientConfig,
     bundle: &BundleIdentity,
@@ -945,18 +980,42 @@ async fn retire_same_version(
     let mismatch = || LocalCoreError::BundleBindingInvalid {
         message: "BundleIdentityMismatch: same-version handoff".into(),
     };
-    let verify = || {
-        super::p01_bundle::verify_retiring_image(
+    let verify = || async {
+        let (pid, team, hash) = (
             d.pid,
-            &config.macos_team_ou,
-            &bundle.native_cdhash,
-        )
+            config.macos_team_ou.clone(),
+            bundle.native_cdhash.clone(),
+        );
+        let current = bundle.clone();
+        let version = d.server_version.clone();
+        crate::verification::bounded(move || {
+            if copy {
+                if super::p01_bundle::other_copy(pid, &current, &team, &version)? {
+                    Ok(())
+                } else {
+                    Err(LocalCoreError::BundleBindingInvalid {
+                        message: "Copy changed".into(),
+                    })
+                }
+            } else {
+                super::p01_bundle::verify_retiring_image(pid, &team, &hash)
+            }
+        })
+        .await
+        .map_err(|_| mismatch())?
     };
-    verify()?;
+    verify().await?;
+    // A signed retiring image can own the socket but be unresponsive.
+    // Preserve that failure's phase without treating a failed authentication
+    // or an unverifiable image as a retryable timeout.
+    let transport_error = |err| match err {
+        LocalCoreError::Timeout { .. } => err,
+        _ => mismatch(),
+    };
     let timeout = config.daemon_ready_timeout.min(config.request_timeout);
     let (read, writer) = connect_raw_transport(&d.endpoint, &d.transport, Some(d.pid), timeout)
         .await
-        .map_err(|_| mismatch())?;
+        .map_err(transport_error)?;
     // No rebind or host capabilities on this channel. Never return it to the caller.
     let mut shutdown_config = LocalCoreClientConfig::new(&config.data_home);
     shutdown_config.client_name.clone_from(&config.client_name);
@@ -969,7 +1028,7 @@ async fn retire_same_version(
         timeout,
     )
     .await
-    .map_err(|_| mismatch())?;
+    .map_err(transport_error)?;
     let current = read_daemon_descriptor(&config.data_home).ok().flatten();
     if handshake.initialize_result.pid != d.pid
         || handshake.initialize_result.server.version != d.server_version
@@ -980,10 +1039,10 @@ async fn retire_same_version(
     {
         return Err(mismatch());
     }
-    verify()?;
-    if !send_authenticated_shutdown(handshake, config.handoff_timeout)
+    verify().await?;
+    if !send_authenticated_shutdown(handshake, copy, config.handoff_timeout)
         .await
-        .map_err(|_| mismatch())?
+        .map_err(transport_error)?
         || !wait_for_daemon_exit(&config.data_home, d, config.handoff_timeout).await
     {
         return Err(LocalCoreError::DaemonHandoffFailed {
@@ -1013,6 +1072,17 @@ async fn signed_same_version_handoff() {
         Err(LocalCoreError::BundleBindingInvalid { .. })
     ));
     config.macos_team_ou = super::p01_bundle::DEFAULT_MACOS_TEAM_OU.into();
+    let original_timeout = config.request_timeout;
+    config.request_timeout = Duration::ZERO;
+    assert!(matches!(
+        connect_and_validate_descriptor(&d, &config, Some(&bundle), true).await,
+        Err(LocalCoreError::Timeout { .. })
+    ));
+    assert!(same_daemon(
+        read_daemon_descriptor(home.path()).unwrap().as_ref(),
+        &d
+    ));
+    config.request_timeout = original_timeout;
     assert!(
         connect_and_validate_descriptor(&d, &config, Some(&bundle), true)
             .await
@@ -1040,22 +1110,61 @@ async fn connect_and_validate_descriptor(
                 });
             }
         }
-        if let Err(mismatch) =
-            verify_loaded_process_cdhash(descriptor.pid, &bundle_id.native_cdhash)
-        {
+        if let Err(mismatch) = verify_loaded(descriptor.pid, &bundle_id.native_cdhash).await {
             #[cfg(target_os = "macos")]
             if allow_retire
                 && config.allow_version_handoff
                 && !descriptor.auth_token.is_empty()
                 && config.expected_version.as_deref() == Some(descriptor.server_version.as_str())
             {
-                retire_same_version(descriptor, config, bundle_id).await?;
+                enter(StartPhase::Handoff);
+                retire_same_version(false, descriptor, config, bundle_id).await?;
                 return Ok(None);
             }
             return Err(mismatch);
         }
+        #[cfg(target_os = "macos")]
+        if config.expected_version.as_deref() == Some(descriptor.server_version.as_str()) {
+            let (pid, b, team, version) = (
+                descriptor.pid,
+                bundle_id.clone(),
+                config.macos_team_ou.clone(),
+                descriptor.server_version.clone(),
+            );
+            let copy = crate::verification::bounded(move || {
+                super::p01_bundle::other_copy(pid, &b, &team, &version)
+            })
+            .await
+            .map_err(|_| LocalCoreError::Timeout {
+                method: "bundle".into(),
+                timeout: Duration::from_secs(6),
+            })??;
+            if copy {
+                if !allow_retire
+                    || !config.allow_version_handoff
+                    || descriptor.auth_token.is_empty()
+                {
+                    return Err(LocalCoreError::DaemonHandoffFailed {
+                        message: "other_copy".into(),
+                    });
+                }
+                enter(StartPhase::Handoff);
+                retire_same_version(true, descriptor, config, bundle_id)
+                    .await
+                    .map_err(|err| match err {
+                        LocalCoreError::DaemonHandoffFailed { .. } => {
+                            LocalCoreError::DaemonHandoffFailed {
+                                message: "other_copy".into(),
+                            }
+                        }
+                        other => other,
+                    })?;
+                return Ok(None);
+            }
+        }
     }
 
+    enter(StartPhase::Handshake);
     let connect_timeout = config.daemon_ready_timeout.min(Duration::from_secs(3));
     let (read_half, writer_handle) = connect_raw_transport(
         &descriptor.endpoint,
@@ -1077,7 +1186,7 @@ async fn connect_and_validate_descriptor(
     .await?;
 
     if let Some(bundle_id) = bundle {
-        verify_bundle_handshake(bundle_id, descriptor, &handshake.initialize_result)?;
+        verify_bundle_handshake(bundle_id, descriptor, &handshake.initialize_result).await?;
     }
 
     let actual_version = handshake.initialize_result.server.version.clone();
@@ -1137,6 +1246,21 @@ pub(super) async fn connect_or_spawn_daemon(
 ) -> Result<EstablishedTransport, LocalCoreError> {
     check_offline_cutover_preflight(&config.data_home)?;
 
+    enter(StartPhase::Discovery);
+    #[cfg(target_os = "macos")]
+    let existing_descriptor = if bundle.is_some() {
+        let home = config.data_home.clone();
+        let denied = || LocalCoreError::BundleBindingInvalid {
+            message: "Daemon identity unavailable".into(),
+        };
+        tokio::task::spawn_blocking(move || crate::daemon::discover_signed(&home))
+            .await
+            .map_err(|_| denied())?
+            .map_err(|_| denied())?
+    } else {
+        read_daemon_descriptor(&config.data_home).ok().flatten()
+    };
+    #[cfg(not(target_os = "macos"))]
     let existing_descriptor = read_daemon_descriptor(&config.data_home).ok().flatten();
 
     if let Some(existing) = existing_descriptor.as_ref() {
@@ -1170,6 +1294,28 @@ pub(super) async fn connect_or_spawn_daemon(
                     retire_daemon(existing, &config.data_home, None, config.handoff_timeout)
                         .await?;
                 } else {
+                    // The writer still owns this generation. Never re-issue a full
+                    // handshake to the very descriptor that just timed out.
+                    if is_daemon_lock_held(&config.data_home) {
+                        enter(StartPhase::Handoff);
+                        let limit =
+                            Instant::now() + config.handoff_timeout.min(Duration::from_secs(2));
+                        while is_daemon_lock_held(&config.data_home) {
+                            if let Ok(Some(next)) = read_daemon_descriptor(&config.data_home)
+                                && !same_daemon(Some(&next), existing)
+                            {
+                                break;
+                            }
+                            if Instant::now() >= limit {
+                                return Err(err);
+                            }
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    if bundle.is_some() {
+                        return Err(err);
+                    }
                     cleanup_stale_descriptor(&config.data_home, existing);
                 }
             }
@@ -1203,15 +1349,22 @@ pub(super) async fn connect_or_spawn_daemon(
             }
         }
 
-        let descriptor =
-            match spawn_daemon_and_wait(&binary, config, existing_descriptor.as_ref()).await {
-                Ok(desc) => desc,
-                Err(err @ LocalCoreError::OfflineCutoverRequired { .. }) => return Err(err),
-                Err(err) => {
-                    last_err = Some(err);
-                    continue;
-                }
-            };
+        if attempt > 0 && is_daemon_lock_held(&config.data_home) {
+            break;
+        }
+        let descriptor = match spawn_daemon_and_wait(&binary, config, existing_descriptor.as_ref())
+            .await
+        {
+            Ok(desc) => desc,
+            Err(err @ LocalCoreError::Timeout { .. }) if is_daemon_lock_held(&config.data_home) => {
+                return Err(err);
+            }
+            Err(err @ LocalCoreError::OfflineCutoverRequired { .. }) => return Err(err),
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
 
         match connect_and_validate_descriptor(&descriptor, config, bundle, false).await {
             Ok(Some(established)) => return Ok(established),

@@ -201,6 +201,13 @@ impl CapabilityProvider for ExternalControlProvider {
                 let mut state = state
                     .lock()
                     .map_err(|_| CapabilityError("TURN_UNAVAILABLE"))?;
+                if tool.is_group() {
+                    state.logical = self.logical.clone();
+                }
+                if tool.is_roster() {
+                    state.logical = self.logical.clone();
+                    state.kind = "user".into();
+                }
                 state.holds_lease = host.holds_lease;
                 state.current_input_anchors = host.anchors.clone();
                 state.current_input_id = host.anchors.first().cloned().unwrap_or_default();
@@ -573,6 +580,13 @@ impl PreparedEffect for ControlEffect {
                     not_dispatched: false,
                 },
                 Err(error) => {
+                    if error.code == "PROFILE_UNAVAILABLE"
+                        && let Ok(details) = serde_json::from_str::<Value>(&error.detail)
+                    {
+                        let mut outcome = EffectOutcome::not_dispatched(error.code);
+                        outcome.output = json!({"details":details});
+                        return outcome;
+                    }
                     if matches!(self.kind, Effect::MatterDispatch)
                         && matches!(
                             error.code,
@@ -1681,6 +1695,7 @@ mod tests {
         ctx.close_fixture();
 
         let scope = McpScopeSpec {
+            group_principal: None,
             bot_id: workspace.clone(),
             workspace_id: workspace.clone(),
             run_id: "mcp-355".into(),
@@ -2790,6 +2805,7 @@ mod tests {
             )
             .unwrap();
         let spec = McpScopeSpec {
+            group_principal: None,
             bot_id: scope.clone(),
             workspace_id: scope.clone(),
             run_id: "run-dispatch-admission".into(),
@@ -3177,6 +3193,7 @@ mod tests {
         ]
         .into();
         let scope_spec = McpScopeSpec {
+            group_principal: None,
             bot_id: ws_a.workspace_id.clone(),
             workspace_id: ws_a.workspace_id.clone(),
             run_id: "run-direct-a".into(),
@@ -4077,6 +4094,7 @@ mod tests {
         let conv_a = host.logical_main(&profile_a).unwrap();
 
         let lead_scope = |matter: bool| McpScopeSpec {
+            group_principal: (!matter).then(|| ws_a.workspace_id.clone()),
             bot_id: ws_a.workspace_id.clone(),
             workspace_id: ws_a.workspace_id.clone(),
             run_id: "run-direct-a".into(),
@@ -4084,7 +4102,7 @@ mod tests {
             instance_id: "acp-antigravity".into(),
             role: HarnessRole::Direct,
             matter_id: matter.then(|| "matter".into()),
-            session_id: Some(conv_a.clone()),
+            session_id: matter.then(|| conv_a.clone()),
             spec_path: None,
             report_target_path: None,
             allowed_tools: peer_runtime::control_mcp::installed()
@@ -4135,7 +4153,7 @@ mod tests {
         let matter_tools: Value = serde_json::from_str(&listed).unwrap();
         assert_eq!(
             matter_tools["result"]["tools"].as_array().unwrap().len(),
-            30
+            31
         );
         let allowlist = project_control_capabilities(&scope_spec);
         let broker = std::sync::Arc::new(ControlBroker::new(project_control_output));
@@ -4412,17 +4430,23 @@ mod tests {
             assert_eq!(names,peer_runtime::control_mcp::installed().map(|t|t.wire_name()).collect());
             let native=crate::orchestration::services::manifests().collect::<std::collections::BTreeMap<_,_>>();
             let context=peer_protocol::orchestration::agent_context("test");
-            assert_eq!(native.len(),31); // 30 available in Matter turns, plus user-request-only matter_create.
+            assert_eq!(native.len(),39); // Matter turns also exclude the four owner-turn group tools.
             for tool in listed["result"]["tools"].as_array().unwrap().iter().chain(matter_tools["result"]["tools"].as_array().unwrap()){
                 let name=tool["name"].as_str().unwrap();
                 assert_eq!(tool["inputSchema"],native[name]["inputSchema"],"{name}");
+                if let Some(action)=name.strip_prefix("group_") {
+                    let route=peer_protocol::orchestration::MANAGED.iter().find(|r|r.wire==name).unwrap();
+                    assert_eq!(route.paths,vec![vec!["group",action]]);
+                    assert!(matter_tools["result"]["tools"].as_array().unwrap().iter().all(|t|t["name"]!=name));
+                    continue;
+                }
                 let commands=context["commands"].as_array().unwrap().iter().filter(|c|c["mcp"]==name).collect::<Vec<_>>();
                 assert!(!commands.is_empty(),"{name}");
                 for command in commands{assert_eq!(command["mcpInputSchema"],tool["inputSchema"],"{name}");}
             }
             let missing=mcp_rpc("tools/call",json!({"name":"worktree_cleanup_preview","arguments":{}})).await;
             assert_validation_error(&missing);
-            assert!(names.contains("matter_ask"));
+            assert!(names.contains("matter_ask")); assert!(names.contains("matter_cite_reply"));
             assert!(!names.contains("answer_gate") && !names.contains("matter_answer"));
             let forbidden=mcp_rpc("tools/call",json!({"name":"worktree_cleanup_run","arguments":{"worktree_id":"w","preview_id":"p","expected_version":1,"operation_id":"o","force":true}})).await;
             assert_validation_error(&forbidden);
@@ -4472,6 +4496,7 @@ mod tests {
         let service = MatterService::new(home.path());
 
         let scope = McpScopeSpec {
+            group_principal: None,
             bot_id: ws.workspace_id.clone(),
             workspace_id: ws.workspace_id.clone(),
             run_id: "run-lead-promo".into(),
@@ -4782,6 +4807,7 @@ mod tests {
             .scoped(|| host.runner().prepare_external_turn_input(&opts, None))
             .unwrap();
         let frozen = RuntimeFrozenIdentity {
+            control_fingerprint: None,
             fast_mode: None,
             run_runtime_kind: RuntimeKind::Acp,
             runtime_instance_id: "acp-lead".into(),
@@ -5034,6 +5060,7 @@ mod tests {
             .unwrap();
         let worker_cid = worker_conv["id"].as_str().unwrap().to_owned();
         let spec = McpScopeSpec {
+            group_principal: None,
             bot_id: scope_a.clone(),
             workspace_id: scope_a.clone(),
             run_id: worker_run_id.into(),

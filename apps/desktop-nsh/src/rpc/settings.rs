@@ -24,7 +24,6 @@ pub enum SettingsSection {
     Shortcuts,
     Runtimes,
     Providers,
-    Routing,
     Usage,
     Rules,
     Remote,
@@ -39,7 +38,6 @@ impl SettingsSection {
         Self::Shortcuts,
         Self::Runtimes,
         Self::Providers,
-        Self::Routing,
         Self::Usage,
         Self::Rules,
         Self::Remote,
@@ -54,7 +52,6 @@ impl SettingsSection {
             Self::Shortcuts => "shortcuts",
             Self::Runtimes => "runtimes",
             Self::Providers => "providers",
-            Self::Routing => "routing",
             Self::Usage => "usage",
             Self::Rules => "rules",
             Self::Remote => "remote",
@@ -65,7 +62,7 @@ impl SettingsSection {
     pub const fn group_index(self) -> usize {
         match self {
             Self::General | Self::Appearance | Self::Instructions | Self::Shortcuts => 0,
-            Self::Runtimes | Self::Providers | Self::Routing | Self::Usage => 1,
+            Self::Runtimes | Self::Providers | Self::Usage => 1,
             Self::Rules | Self::Remote => 2,
             Self::Updates => 3,
         }
@@ -85,8 +82,6 @@ impl SettingsSection {
             (Self::Runtimes, false) => "Execution Engines",
             (Self::Providers, true) => "模型提供商",
             (Self::Providers, false) => "Model Providers",
-            (Self::Routing, true) => "引擎与模型分工",
-            (Self::Routing, false) => "Engine & Model Routing",
             (Self::Usage, true) => "使用统计",
             (Self::Usage, false) => "Usage Stats",
             (Self::Rules, true) => "权限与安全",
@@ -110,7 +105,7 @@ pub fn resolve_settings_section(raw: &str) -> (SettingsSection, bool) {
         "instructions" | "personalization" | "memory" => (SettingsSection::Instructions, false),
         "shortcuts" => (SettingsSection::Shortcuts, false),
         "runtimes" | "engines" => (SettingsSection::Runtimes, false),
-        "routing" => (SettingsSection::Routing, false),
+        "routing" => (SettingsSection::Runtimes, false),
         "usage" => (SettingsSection::Usage, false),
         "rules" | "security" | "permissions" => (SettingsSection::Rules, false),
         "remote" => (SettingsSection::Remote, false),
@@ -289,6 +284,10 @@ impl Default for FullSettingsState {
 /// Rich runtime directory entry for Settings -> `runtimes` (`276pt` master + full-width detail).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeDirectoryEntry {
+    pub account_status: String,
+    pub status_diagnostic: Option<String>,
+    pub companion_version: Option<String>,
+    pub command_preview: Option<String>,
     pub probe_state: String,
     pub instance_id: String,
     pub kind: String,
@@ -704,7 +703,7 @@ impl Default for UpdateCenterState {
             channel: UpdateChannelPreference::Auto,
             phase: "idle".to_owned(),
             latest_version: None,
-            release_notes: "v0.2.0-rc.1 纯 Rust 原生桌面预览：11 分区全幅设置中心、实时猫猫工坊、四层统一用量与零信任移动端配对。".to_owned(),
+            release_notes: "v0.2.0-rc.1 纯 Rust 原生桌面预览：10 分区全幅设置中心、实时猫猫工坊、四层统一用量与零信任移动端配对。".to_owned(),
             last_checked_label: None,
             export_path:None,last_exported_diagnostics: None,
         }
@@ -1470,7 +1469,6 @@ pub fn decode_runtime_directory(
                 for v in [
                     &p["stage"],
                     &p["diagnosticCode"],
-                    &p["statusDiagnostic"],
                     &p["diagnostic"],
                     &p["admissionCode"],
                 ]
@@ -1517,6 +1515,12 @@ pub fn decode_runtime_directory(
                 .unwrap_or_default();
             let probe_state = if is_builtin && admitted {
                 "ready"
+            } else if !state
+                .configured
+                .iter()
+                .any(|r| r["instanceId"] == instance_id)
+            {
+                "unconfigured"
             } else {
                 facts["state"].as_str().unwrap_or("unprobed")
             };
@@ -1525,7 +1529,8 @@ pub fn decode_runtime_directory(
                 "connected" if admitted => "已连接",
                 "auth_required" => "需登录",
                 "uninstalled" => "未安装",
-                "unconfigured" => "保存后检测",
+                "unconfigured" => "待启用",
+                "unprobed" => "待检测",
                 "error" => "异常",
                 _ => "未就绪",
             };
@@ -1550,6 +1555,20 @@ pub fn decode_runtime_directory(
                 );
             }
             state.entries.push(RuntimeDirectoryEntry {
+                account_status: match facts["authState"].as_str() {
+                    Some("authenticated") => "authenticated",
+                    Some("auth_required") => "auth_required",
+                    _ => "unknown",
+                }
+                .into(),
+                status_diagnostic: facts["statusDiagnostic"]
+                    .as_str()
+                    .filter(|v| {
+                        v.len() <= 96 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    })
+                    .map(str::to_owned),
+                companion_version: facts["companionVersion"].as_str().map(str::to_owned),
+                command_preview: None,
                 instance_id,
                 kind: kind.to_owned(),
                 acp_product_id,
@@ -1707,32 +1726,18 @@ pub fn decode_model_routing(raw: &Value, existing: &ModelRoutingState) -> ModelR
         None
     };
 
-    if let Some(tiers) = config.get("tiers").and_then(Value::as_object) {
-        if let Some(strong) = tiers.get("strong").and_then(parse_target) {
-            out.primary = strong;
-        }
-        if let Some(fb) = tiers
-            .get("strong")
-            .and_then(|t| t.get("fallbacks"))
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            out.fallback = Some(RuntimeBinding {
-                fast_mode: None,
-                kind: "peer".to_owned(),
-                instance_id: None,
-                model: Some(fb.to_owned()),
-                effort: None,
-                acp_product_id: None,
-            });
-        }
-    }
-
-    if let Some(target) = config.pointer("/tiers/strong/fallbackTargets/0") {
-        out.fallback = parse_target(&serde_json::json!({"target":target}));
-    }
+    let defaults = config
+        .get("newBotDefaults")
+        .unwrap_or(&config["tiers"]["fast"]);
+    out.primary = parse_target(defaults).unwrap_or_default();
+    out.fallback = defaults
+        .pointer("/fallbackTargets/0")
+        .and_then(|t| parse_target(&serde_json::json!({"target":t})))
+        .or_else(|| {
+            defaults
+                .pointer("/fallbacks/0")
+                .and_then(|v| parse_target(&serde_json::json!({"primary":v})))
+        });
     if let Some(roles_obj) = config.get("roles").and_then(Value::as_object) {
         let tier_map = config.get("tiers").and_then(Value::as_object);
         if raw.get("routing").is_some() {
@@ -1844,6 +1849,7 @@ pub fn decode_security_center_extras(
                             .to_owned(),
                         workspace_id: r
                             .get("workspaceId")
+                            .or_else(|| r["botScope"].get("botId"))
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                         created_at: r

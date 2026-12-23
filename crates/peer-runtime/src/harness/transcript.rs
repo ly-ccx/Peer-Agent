@@ -7,6 +7,7 @@ use std::path::Path;
 
 type ForegroundReceipt = dyn Fn(&Value) -> Result<bool, &'static str> + Send + Sync;
 pub struct HarnessTranscript {
+    group_speaker: bool,
     foreground: Option<Box<ForegroundReceipt>>,
     store: ConversationStore,
     task: Option<(
@@ -19,6 +20,9 @@ pub struct HarnessTranscript {
     role: super::HarnessRole,
 }
 impl HarnessTranscript {
+    pub(super) fn workspace_id(&self) -> &str {
+        &self.bot
+    }
     pub fn new(
         home: &Path,
         conversation: &str,
@@ -29,6 +33,7 @@ impl HarnessTranscript {
         Self {
             store: ConversationStore::new(home),
             task: None,
+            group_speaker: false,
             foreground: None,
             conversation: conversation.into(),
             bot: bot.into(),
@@ -57,6 +62,37 @@ impl HarnessTranscript {
         );
         out.task = Some((peer_store::matter::MatterStore::new(home), t));
         out
+    }
+    pub(super) fn group_speaker(
+        home: &Path,
+        conversation: &str,
+        workspace: &str,
+    ) -> Result<Self, &'static str> {
+        let mut out = Self::new(
+            home,
+            conversation,
+            workspace,
+            None,
+            super::HarnessRole::Direct,
+        );
+        let meta = out
+            .store
+            .read_metadata(conversation)
+            .map_err(|_| "runtime_scope_unverified")?
+            .metadata
+            .ok_or("runtime_scope_unverified")?;
+        if meta["id"] != conversation
+            || meta["role"] != "group_speaker"
+            || meta["workspaceId"] != workspace
+            || !meta["parentConversationId"].is_string()
+        {
+            return Err("runtime_scope_unverified");
+        }
+        out.group_speaker = true;
+        Ok(out)
+    }
+    pub(super) fn tool_free(&self) -> bool {
+        self.group_speaker || self.is_task()
     }
     pub(super) fn is_task(&self) -> bool {
         self.task.is_some()

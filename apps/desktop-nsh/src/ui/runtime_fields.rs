@@ -11,6 +11,7 @@ use std::collections::HashMap;
 #[derive(Clone, Copy)]
 pub(super) struct RuntimeFields {
     pub live: Signal<RuntimeSnapshot>,
+    pub subagents: Signal<HashMap<String, crate::state::subagent_roster::RosterState>>,
     pub roster: Signal<RuntimeSnapshot>,
     bindings: Signal<HashMap<String, Option<RuntimeBinding>>>,
     pub routing: Signal<ModelRoutingState>,
@@ -48,27 +49,49 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
             // The directory is a session index. Even an empty Matter projection
             // supersedes it, just as it does in the work panel.
             let locale = super::i18n::Locale::from_code(&s.locale);
-            bot.active_sessions = projection
-                .active_items()
-                .into_iter()
-                .map(|item| {
-                    let tone = item.tone();
-                    crate::rpc::BotListSession {
-                        matter_id: Some(item.matter_id.clone()),
-                        title: item.display_title(locale).to_owned(),
-                        status: match tone {
-                            StatusTone::Running => "running",
-                            StatusTone::Warning => "needs_user",
-                            _ => "queued",
+            bot.active_sessions =
+                projection
+                    .active_items()
+                    .into_iter()
+                    .map(|item| {
+                        let mut tone = item.tone();
+                        let thread = s.conversations.get(&bot.workspace_id);
+                        if item.presentation.as_ref().is_some_and(|p| {
+                            p.phase == crate::rpc::MatterPresentationPhase::NeedsUser
+                        }) && let Some(d) = s.matter_details.get(&item.matter_id)
+                            && d.workspace_id == bot.workspace_id
+                            && d.decision_syncing
+                            && !d.other_human_gate
+                            && thread.is_some_and(|t| t.pending.is_empty())
+                            && let Some(g) = &d.last_answered_gate
+                            && (d.decision_source["requestId"] == g.gate_id
+                                && item.action_ids.is_empty()
+                                || item.action_ids.len() == 1
+                                    && projection.actions.iter().any(|a| {
+                                        a["kind"] == "decision_gate"
+                                            && a["actionId"] == item.action_ids[0]
+                                            && a["subject"]["gateId"] == g.gate_id
+                                            && a["version"] == d.decision_source["version"]
+                                    }))
+                        {
+                            tone = StatusTone::Idle;
                         }
-                        .into(),
-                        needs_you: u32::from(tone == StatusTone::Warning),
-                        updated_at: item.updated_at.clone(),
-                        elapsed_label: item.elapsed_label.clone(),
-                        ..Default::default()
-                    }
-                })
-                .collect();
+                        crate::rpc::BotListSession {
+                            matter_id: Some(item.matter_id.clone()),
+                            title: item.display_title(locale).to_owned(),
+                            status: match tone {
+                                StatusTone::Running => "running",
+                                StatusTone::Warning => "needs_user",
+                                _ => "queued",
+                            }
+                            .into(),
+                            needs_you: u32::from(tone == StatusTone::Warning),
+                            updated_at: item.updated_at.clone(),
+                            elapsed_label: item.elapsed_label.clone(),
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
             bot.state.running = bot
                 .active_sessions
                 .iter()
@@ -137,6 +160,7 @@ impl RuntimeFields {
     pub fn new(s: &RuntimeSnapshot) -> Self {
         Self {
             live: signal(s.clone()),
+            subagents: signal(s.subagent_rosters.clone()),
             roster: signal(roster_frame(s)),
             bindings: signal(bindings(s)),
             routing: signal(s.model_routing.clone()),
@@ -165,79 +189,16 @@ impl RuntimeFields {
     }
     pub fn publish(self, frame: Signal<RuntimeSnapshot>, latest: RuntimeSnapshot) {
         self.roster.set(roster_frame(&latest));
-        let mut next = latest.clone();
-        self.bindings.set(bindings(&next));
-        self.routing.set(next.model_routing.clone());
-        self.catalog.set(next.runtime_catalog.clone());
-        self.directory.set(next.runtime_directory.clone());
-        self.error.set(next.command_error.clone());
-        // Compare with the last layout using its choice values. Keep all other
-        // fields in the comparison so unrelated changes still propagate.
-        let unchanged = frame.with_untracked(|old| {
-            if old.bots.len() != next.bots.len()
-                || old.conversations.len() != next.conversations.len()
-                || !old.model_routing.roles.iter().map(|r| &r.role_id).eq(next
-                    .model_routing
-                    .roles
-                    .iter()
-                    .map(|r| &r.role_id))
-            {
-                return false;
-            }
-            // Conversation content, receipt probes and roster activity are not layout.
-            next.checkout_reply.clone_from(&old.checkout_reply);
-            next.fenced_checkouts.clone_from(&old.fenced_checkouts);
-            next.model_feedback.clone_from(&old.model_feedback);
-            next.installation.clone_from(&old.installation);
-            next.install_log.clone_from(&old.install_log);
-            next.host_status.clone_from(&old.host_status);
-            next.checked_turns.clone_from(&old.checked_turns);
-            next.recovering.clone_from(&old.recovering);
-            next.host_error.clone_from(&old.host_error);
-            next.resync_count = old.resync_count;
-            next.projections.clone_from(&old.projections);
-            next.last_notification.clone_from(&old.last_notification);
-            for (bot, previous) in next.bots.iter_mut().zip(&old.bots) {
-                if bot.workspace_id == previous.workspace_id {
-                    bot.state.clone_from(&previous.state);
-                    bot.preview.clone_from(&previous.preview);
-                    bot.last_preview_card
-                        .clone_from(&previous.last_preview_card);
-                    bot.last_active_at.clone_from(&previous.last_active_at);
-                    bot.active_sessions.clone_from(&previous.active_sessions);
-                    bot.active_session_total = previous.active_session_total;
-                    bot.history_session_total = previous.history_session_total;
-                }
-                bot.active_runtime_binding
-                    .clone_from(&previous.active_runtime_binding);
-            }
-            for (id, c) in &mut next.conversations {
-                if let Some(previous) = old.conversations.get(id) {
-                    if c.messages.is_empty() != previous.messages.is_empty() {
-                        return false;
-                    }
-                    c.messages.clone_from(&previous.messages);
-                    c.live_turn.clone_from(&previous.live_turn);
-                    c.delivery_blocker.clone_from(&previous.delivery_blocker);
-                    c.delivery.clone_from(&previous.delivery);
-                    c.source_version.clone_from(&previous.source_version);
-                    c.delta_cursor.clone_from(&previous.delta_cursor);
-                    c.next_before.clone_from(&previous.next_before);
-                    c.has_older = previous.has_older;
-                    c.active_runtime.clone_from(&previous.active_runtime);
-                }
-            }
-            next.model_routing.clone_from(&old.model_routing);
-            next.command_error.clone_from(&old.command_error);
-            // Quota consumers subscribe to live data; no shell layout or scroll reset.
-            next.usage_state.clone_from(&old.usage_state);
-            next.runtime_catalog.clone_from(&old.runtime_catalog);
-            next.runtime_directory.clone_from(&old.runtime_directory);
-            old == &next
-        });
+        self.bindings.set(bindings(&latest));
+        self.routing.set(latest.model_routing.clone());
+        self.catalog.set(latest.runtime_catalog.clone());
+        self.directory.set(latest.runtime_directory.clone());
+        self.error.set(latest.command_error.clone());
+        let unchanged = frame.with_untracked(|old| same_layout(old, &latest));
         if !unchanged {
             frame.set(latest.clone());
         }
+        self.subagents.set(latest.subagent_rosters.clone());
         self.live.set(latest);
     }
 }
@@ -330,4 +291,90 @@ fn r21_roster_and_work_panel_share_active_membership() {
             assert_eq!(row.active_sessions[0].matter_id.as_deref(), Some("fresh"));
         }
     }
+}
+
+// Compare borrowed layout inputs. Live transcript, status and choice fields
+// have separate signals and never need to be copied into a comparison frame.
+fn same_layout(a: &RuntimeSnapshot, b: &RuntimeSnapshot) -> bool {
+    a.bots.len() == b.bots.len()
+        && a.bots.iter().zip(&b.bots).all(|(x, y)| {
+            x.workspace_id == y.workspace_id
+                && x.bot_id == y.bot_id
+                && x.logical_conversation_id == y.logical_conversation_id
+                && x.path == y.path
+                && x.name == y.name
+                && x.profile == y.profile
+        })
+        && a.conversations.len() == b.conversations.len()
+        && a.conversations.iter().all(|(id, x)| {
+            b.conversations.get(id).is_some_and(|y| {
+                x.messages.is_empty() == y.messages.is_empty()
+                    && x.pending == y.pending
+                    && x.logical_conversation_id == y.logical_conversation_id
+                    && x.needs_you_banner == y.needs_you_banner
+                    && x.decisions == y.decisions
+                    && x.loaded == y.loaded
+                    && x.draft_quote == y.draft_quote
+                    && x.draft_attachments == y.draft_attachments
+            })
+        })
+        && a.model_routing.roles.iter().map(|r| &r.role_id).eq(b
+            .model_routing
+            .roles
+            .iter()
+            .map(|r| &r.role_id))
+        && a.draft_epoch == b.draft_epoch
+        && a.connection_label == b.connection_label
+        && a.connected == b.connected
+        && a.reconnecting == b.reconnecting
+        && a.generation == b.generation
+        && a.server_version == b.server_version
+        && a.daemon_pid == b.daemon_pid
+        && a.locale == b.locale
+        && a.locale_revision == b.locale_revision
+        && a.pending_locale == b.pending_locale
+        && a.groups == b.groups
+        && a.workspaces == b.workspaces
+        && a.workspace_count == b.workspace_count
+        && a.global_pinned == b.global_pinned
+        && a.pin_order == b.pin_order
+        && a.column_widths == b.column_widths
+        && a.group_threads == b.group_threads
+        && a.access_revisions == b.access_revisions
+        && a.access_policies == b.access_policies
+        && a.git_overviews == b.git_overviews
+        && a.input_predictions == b.input_predictions
+        && a.custom_avatars == b.custom_avatars
+        && a.matter_details == b.matter_details
+        && a.workbench_workspaces == b.workbench_workspaces
+        && a.resource_windows == b.resource_windows
+        && a.settings_state == b.settings_state
+        && a.appearance_seq == b.appearance_seq
+        && a.probing_instance == b.probing_instance
+        && a.providers == b.providers
+        && a.oauth_session == b.oauth_session
+        && a.security_state == b.security_state
+        && a.remote_access == b.remote_access
+        && a.update_center == b.update_center
+        && a.updater_state == b.updater_state
+        && a.os_permissions == b.os_permissions
+        && a.bot_memories == b.bot_memories
+        && a.automations == b.automations
+        && a.capabilities == b.capabilities
+        && a.chat_error == b.chat_error
+        && a.profile_results == b.profile_results
+        && a.automation_created == b.automation_created
+        && a.automation_accepted == b.automation_accepted
+        && a.settings_saved == b.settings_saved
+        && a.last_error == b.last_error
+        && a.ready == b.ready
+}
+#[test]
+fn layout_separates_live_usage_from_connection_recovery() {
+    let a = RuntimeSnapshot::default();
+    let mut b = a.clone();
+    b.usage_state.total_calls += 1;
+    assert!(same_layout(&a, &b));
+    b.generation += 1;
+    assert!(!same_layout(&a, &b));
 }

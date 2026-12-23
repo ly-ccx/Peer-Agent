@@ -180,7 +180,13 @@ pub fn unified_runtime_capsule_trigger(
                 } else {
                     RADIUS_PILL
                 }))
-                .bg(p.control_fill)
+                .bg(
+                    if !dark && use_context::<crate::ui::controls::RosterForm>().is_some() {
+                        p.control_composer
+                    } else {
+                        p.control_fill
+                    },
+                )
                 .hover(move |s| s.bg(hover_bg))
                 .focus_visible(move |s| {
                     s.outline(px(2.0))
@@ -403,6 +409,7 @@ pub fn unified_runtime_popover_overlay(
                                     }
                                     browsing_engine_id.set(eid.clone());
                                 })
+                                .test_id(&format!("runtime-engine-{}",eng.id))
                                 .label(eng.display_name.clone())
                                 .child(executor_brand_icon(
                                     &eng.kind,
@@ -657,7 +664,7 @@ pub fn unified_runtime_popover_overlay(
                                     .child(scroll().w_full().max_h(px(237.)).child(left_col)))
                                 .child(view().w(px(1.)).flex_shrink_0().bg(p.hairline))
                                 .child(view().flex_1().min_w_0().flex_col()
-                                    .child(heading(strings.runtime_models_heading))
+                                    .child(heading(strings.runtime_models_heading).test_id("runtime-picker-models"))
                                     .child(scroll().w_full().max_h(px(237.)).child(right_col))),
                         )
                         .child(effort_bar)

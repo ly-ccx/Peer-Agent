@@ -818,3 +818,5 @@ mod atomic_write_tests {
         assert_eq!(fs::read(&target).unwrap(), b"new");
     }
 }
+
+pub mod subagent_roster;

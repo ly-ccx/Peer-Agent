@@ -8,6 +8,7 @@
 pub mod host_handler;
 pub mod lifecycle;
 pub mod p01_bundle;
+pub mod start_phase;
 
 #[cfg(test)]
 mod tests;
@@ -604,6 +605,13 @@ impl fmt::Debug for LocalCoreClient {
     }
 }
 
+#[derive(Copy, Clone)]
+enum ShutdownScope {
+    Disconnect { if_last: bool },
+    IfIdle,
+    Daemon,
+}
+
 impl LocalCoreClient {
     /// Connects to Peer Core according to `config`:
     /// - In [`TransportMode::Daemon`], discovers `<data_home>/core-daemon.json`,
@@ -613,7 +621,8 @@ impl LocalCoreClient {
     /// - In [`TransportMode::Stdio`], spawns `peer-native core --stdio` and completes
     ///   `core.initialize`.
     pub async fn connect(config: LocalCoreClientConfig) -> Result<Self, LocalCoreError> {
-        let (bundle, verified_bundle) = resolve_effective_bundle_record(&config)?;
+        start_phase::enter(start_phase::StartPhase::Signature);
+        let (bundle, verified_bundle) = resolve_bundle_async(&config).await?;
         let established = match config.transport {
             TransportMode::Daemon => {
                 lifecycle::connect_or_spawn_daemon(&config, bundle.as_ref()).await?
@@ -1111,20 +1120,23 @@ impl LocalCoreClient {
     /// - In [`TransportMode::Stdio`], sends `core.shutdown({})`, closes stdin, and reaps
     ///   the child process so no zombie remains.
     pub async fn shutdown(&self, shutdown_if_last: bool) -> Result<(), LocalCoreError> {
-        self.shutdown_internal(false, shutdown_if_last).await
+        self.shutdown_internal(ShutdownScope::Disconnect {
+            if_last: shutdown_if_last,
+        })
+        .await
+    }
+    /// Earlier servers ignore this flag and disconnect only.
+    pub async fn shutdown_if_idle(&self) -> Result<(), LocalCoreError> {
+        self.shutdown_internal(ShutdownScope::IfIdle).await
     }
 
     /// Gracefully shuts down the entire shared daemon via
     /// `core.shutdown({ "shutdownDaemon": true })` and waits for process exit.
     pub async fn shutdown_daemon(&self) -> Result<(), LocalCoreError> {
-        self.shutdown_internal(true, false).await
+        self.shutdown_internal(ShutdownScope::Daemon).await
     }
 
-    async fn shutdown_internal(
-        &self,
-        force_daemon: bool,
-        shutdown_if_last: bool,
-    ) -> Result<(), LocalCoreError> {
+    async fn shutdown_internal(&self, scope: ShutdownScope) -> Result<(), LocalCoreError> {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
 
         let (active_conn, descriptor, stdio_child) = match self.inner.session.lock() {
@@ -1136,16 +1148,14 @@ impl LocalCoreClient {
             Err(_) => (None, None, None),
         };
 
-        let mut daemon_will_stop = force_daemon;
+        let mut daemon_will_stop = matches!(scope, ShutdownScope::Daemon);
         if let Some(conn) = active_conn {
             let params = match self.inner.config.transport {
-                TransportMode::Daemon => {
-                    if force_daemon {
-                        json!({ "shutdownDaemon": true })
-                    } else {
-                        json!({ "shutdownIfLast": shutdown_if_last })
-                    }
-                }
+                TransportMode::Daemon => match scope {
+                    ShutdownScope::IfIdle => json!({"shutdownIfIdle":true}),
+                    ShutdownScope::Daemon => json!({"shutdownDaemon":true}),
+                    ShutdownScope::Disconnect { if_last } => json!({"shutdownIfLast":if_last}),
+                },
                 TransportMode::Stdio => json!({}),
             };
             let reply = send_request_on_connection(
@@ -1204,6 +1214,16 @@ impl LocalCoreClient {
     }
 }
 
+async fn resolve_bundle_async(
+    config: &LocalCoreClientConfig,
+) -> Result<(Option<BundleIdentity>, Option<VerifiedBundleRecord>), LocalCoreError> {
+    let config = config.clone();
+    crate::verification::bounded(move || resolve_effective_bundle_record(&config))
+        .await
+        .map_err(|_| LocalCoreError::BundleBindingInvalid {
+            message: "Bundle verification timed out or failed".into(),
+        })?
+}
 fn resolve_effective_bundle_record(
     config: &LocalCoreClientConfig,
 ) -> Result<(Option<BundleIdentity>, Option<VerifiedBundleRecord>), LocalCoreError> {
@@ -1769,7 +1789,7 @@ async fn run_reconnect_loop(inner: Arc<ClientInner>, initial_reason: String) {
             return;
         }
 
-        let (bundle, verified_bundle) = match resolve_effective_bundle_record(&inner.config) {
+        let (bundle, verified_bundle) = match resolve_bundle_async(&inner.config).await {
             Ok(pair) => pair,
             Err(err) => {
                 last_reason = err.to_string();

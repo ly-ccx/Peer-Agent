@@ -168,6 +168,7 @@ impl ProjectAgentRunner {
             return Ok(outcome);
         }
         let mut frozen = previous.clone().unwrap_or_else(|| RuntimeFrozenIdentity {
+            control_fingerprint: None,
             fast_mode: None,
             run_runtime_kind: RuntimeKind::ClaudeCode,
             runtime_instance_id: runtime_id.into(),
@@ -255,8 +256,15 @@ impl ProjectAgentRunner {
             control,
             context_note,
         } = launched;
+        frozen.control_fingerprint = control.as_ref().and_then(|c| c.fingerprint.clone());
         let gateway_model = launch.model().map(str::to_owned);
         content.gateway = gateway_model.is_some();
+        let mut authority = peer_runtime::harness::AuthorityGuard::subscribe(
+            &self.data_home,
+            opts.workspace_id,
+            &still_admitted,
+        )
+        .map_err(ProjectError::code)?;
         let turn = launch.run(async {
             if let Some(previous) = &previous
                 && transcript()
@@ -292,7 +300,7 @@ impl ProjectAgentRunner {
                 opts.conversation_id,
                 input,
                 &selection.instance.manifest().id,
-                same_instance,
+                |id| same_instance(id) && crate::runtime_binding::same_control(id,&frozen),
                 crate::runtime_binding::ExternalResumeMode::CompletedUuidSession,
             )?;
             let mut prompt = crate::attachments::append_external_text_attachments(
@@ -481,6 +489,7 @@ impl ProjectAgentRunner {
                                 return Err(classify_claude_failure(driver.last_error_detail()));
                             }
                             ClaudeObservation::Approval(request) => {
+                                if !still_admitted() { return Err(ProjectError::code("runtime_authority_changed")); }
                                 self.project_external_approval(opts.workspace_id, &mut content, true);
                                 let mut observe = |event| {
                                     self.project_claude_observation(
@@ -523,30 +532,25 @@ impl ProjectAgentRunner {
                 };
                 let monitor = async {
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(6 * 60 * 60);
-                    let mut interval = tokio::time::interval(Duration::from_millis(100));
-                    loop {
                         tokio::select! {
                             biased;
-                            _ = done.cancelled() => return None,
+                            _ = done.cancelled() => None,
                             _ = cancel.cancelled() => {
                                 peer_runtime::harness::revoke_managed_launch();
                                 approval_cancel.cancel();
-                                return Some("CANCELLED");
+                                Some("CANCELLED")
                             }
                             _ = tokio::time::sleep_until(deadline) => {
                                 peer_runtime::harness::revoke_managed_launch();
                                 approval_cancel.cancel();
-                                return Some("runtime_turn_timeout");
+                                Some("runtime_turn_timeout")
                             }
-                            _ = interval.tick() => {
-                                if !still_admitted() {
-                                    peer_runtime::harness::revoke_managed_launch();
-                                    approval_cancel.cancel();
-                                    return Some("runtime_authority_changed");
-                                }
+                            _ = authority.revoked(&still_admitted) => {
+                                peer_runtime::harness::revoke_managed_launch();
+                                approval_cancel.cancel();
+                                Some("runtime_authority_changed")
                             }
                         }
-                    }
                 };
                 let (result, interrupted) = tokio::join!(
                     async {
@@ -589,6 +593,14 @@ impl ProjectAgentRunner {
         })
         .await;
 
+        let turn = turn.and_then(|()| {
+            if cancel.is_cancelled() {
+                return Err(ProjectError::code("CANCELLED"));
+            }
+            authority
+                .revalidate(&still_admitted)
+                .map_err(ProjectError::code)
+        });
         if let Some(code) = interruption_code
             .or_else(|| turn.as_ref().err().map(|err| err.code))
             .or_else(|| {
@@ -893,7 +905,19 @@ for raw in sys.stdin:
         sys.exit(0)
 "#,
         );
-        std::fs::write(&bin_path, script).unwrap();
+        std::fs::write(
+            &bin_path,
+            script.replacen(
+                "\n",
+                concat!(
+                    "\n",
+                    include_str!("../../../peer-runtime/tests/fixtures/control-discovery.py"),
+                    "\n"
+                ),
+                1,
+            ),
+        )
+        .unwrap();
         let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&bin_path, perms).unwrap();
@@ -1024,9 +1048,24 @@ for raw in sys.stdin:
             .unwrap();
         let stop_cancel = CancellationToken::new();
         let trigger = stop_cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+        // Only a dispatched input has an unknown effect. Wait for the fake
+        // engine to record receipt, even on slow or loaded build hosts.
+        let dispatch = tokio::spawn(async move {
+            let observed = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if std::fs::read_to_string(&log_path).is_ok_and(|lines| {
+                        lines
+                            .lines()
+                            .any(|line| line.starts_with("USER:") && line.contains("HANG_FOR_STOP"))
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
             trigger.cancel();
+            observed.expect("fake Claude did not receive the stop input");
         });
         let stopped = host
             .tick_foreground(&workspace_id, &model, json!({}), &stop_cancel)
@@ -1034,6 +1073,7 @@ for raw in sys.stdin:
             .unwrap()
             .last_turn
             .unwrap();
+        dispatch.await.unwrap();
         assert!(!host.retry_stopped_input(&workspace_id, "stop-1").unwrap());
         let db = rusqlite::Connection::open_with_flags(
             home.path().join(peer_store::matter::MATTER_DATABASE),

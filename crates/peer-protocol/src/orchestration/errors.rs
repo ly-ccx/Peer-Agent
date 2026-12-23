@@ -46,6 +46,11 @@ impl ControlExit {
 }
 pub fn normalize(cause: &str) -> &str {
     match cause {
+        "PROFILE_UNAVAILABLE" | "PROFILE_NOT_READY" => "SOURCE_UNAVAILABLE",
+        "PROFILE_NOT_FOUND" => "NOT_FOUND",
+        "ROSTER_REVISION_CONFLICT" | "REGISTRATION_CONFLICT" => "VERSION_CONFLICT",
+        "ROSTER_EDIT_DISABLED" | "ROSTER_RESTRICTED" => "PERMISSION_DENIED",
+        "ROSTER_MODEL_INVALID" | "ROSTER_INVALID" => "INVALID_INPUT",
         "NO_ACTIVE_EXECUTION"
         | "MATTER_CLOSED"
         | "MATTER_NOT_DELIVERED"
@@ -69,7 +74,8 @@ pub fn normalize(cause: &str) -> &str {
         | "MATTER_CLOSING_BLOCKED" => "VERSION_CONFLICT",
         "DISPATCH_OUTCOME_UNKNOWN" | "execution_outcome_unknown" => "OUTCOME_UNKNOWN",
         "HANDOFF_SOURCE_UNAVAILABLE" | "HANDOFF_INSTRUCTION_UNAVAILABLE" => "SOURCE_UNAVAILABLE",
-        "OPERATION_CONFLICT" => "IDEMPOTENCY_CONFLICT",
+        "GROUP_TURN_IN_FLIGHT" | "GROUP_ALREADY_EXISTS" | "STALE_CURSOR" => "VERSION_CONFLICT",
+        "OPERATION_ID_CONFLICT" | "OPERATION_CONFLICT" => "IDEMPOTENCY_CONFLICT",
         "RUN_CLOSED" | "BUS_REPLY_CLOSED" | "BUS_ALREADY_REPLIED" => "ALREADY_TERMINAL",
         "UNSUPPORTED_SCHEMA" | "MATTER_SCHEMA_UNSUPPORTED" => "UNSUPPORTED_VERSION",
         "WORKSPACE_AMBIGUOUS" => "AMBIGUOUS_SELECTOR",
@@ -115,6 +121,9 @@ pub fn normalize(cause: &str) -> &str {
 pub fn failure(cause: &str) -> Value {
     let code = normalize(cause);
     let message = match code {
+        _ if cause == "PROFILE_NOT_READY" => "指定档位的引擎或模型未就绪，请检查登录和配置。",
+        _ if cause == "PROFILE_NOT_FOUND" => "此 Bot 的点名册中没有该档位。",
+        _ if cause == "ROSTER_EDIT_DISABLED" => crate::subagent_roster::EDIT_DISABLED,
         _ if cause == "MATTER_CLOSED" => "This matter is closed and cannot be updated.",
         _ if cause == "NO_ACTIVE_EXECUTION" => "No active execution exists for this matter.",
         _ if cause == "runtime_worker_permission_unverified" => {
@@ -149,13 +158,19 @@ pub fn envelope(result: Result<Value, Value>, operation: Option<&str>) -> (Value
                 .filter(|original| {
                     matches!(
                         *original,
-                        "NO_ACTIVE_EXECUTION"
+                        "GROUP_ALREADY_EXISTS"
+                            | "GROUP_TURN_IN_FLIGHT"
+                            | "STALE_CURSOR"
+                            | "OPERATION_ID_CONFLICT"
+                            | "REVISION_CONFLICT"
+                            | "NO_ACTIVE_EXECUTION"
                             | "MATTER_CLOSED"
                             | "runtime_worker_permission_unverified"
                     ) && normalize(original) == cause
                 })
                 .unwrap_or(cause);
             let mut v = failure(original);
+            super::group::copy_details(original, &raw["details"], &mut v["details"]);
             v.as_object_mut().unwrap().remove("version");
             v["schemaVersion"] = 1.into();
             for k in [
@@ -175,6 +190,9 @@ pub fn envelope(result: Result<Value, Value>, operation: Option<&str>) -> (Value
                 "retryAfterMs",
                 "operationId",
                 "causeCode",
+                "profileId",
+                "availableProfileIds",
+                "retryable",
                 "status",
                 "queued",
             ] {
@@ -182,13 +200,23 @@ pub fn envelope(result: Result<Value, Value>, operation: Option<&str>) -> (Value
                     v["details"][k] = value.clone();
                 }
             }
+            if let Some(
+                code @ ("PROFILE_NOT_FOUND" | "PROFILE_NOT_READY" | "ROSTER_EDIT_DISABLED"),
+            ) = v["details"]["causeCode"].as_str()
+            {
+                let base = failure(code);
+                v["code"] = base["code"].clone();
+                v["message"] = base["message"].clone();
+                v["retryable"] = json!(v["details"]["retryable"] == true);
+            }
             if let Some(r) = raw["revision"].as_u64() {
                 v["details"]["currentVersion"] = r.into();
             }
             if let Some(op) = operation {
                 v["details"]["operationId"] = op.into();
             }
-            (v, ControlExit::for_code(normalize(cause)))
+            let exit = ControlExit::for_code(v["code"].as_str().unwrap_or("INTERNAL"));
+            (v, exit)
         }
     }
 }

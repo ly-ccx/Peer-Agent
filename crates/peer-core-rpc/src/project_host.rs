@@ -301,16 +301,25 @@ impl ProjectHostRuntime {
             .then(|| peer_runtime::credentials::webhook_sources(&data_home))
             .flatten()
             .unwrap_or_default();
-        let host = Arc::new(NativeProjectHost::new_for_surface(
-            &data_home,
-            HostSurface::Desktop,
-            app_version,
-            None,
-        )?);
+        let host = Arc::new(if daemon {
+            NativeProjectHost::open_recovering_daemon(&data_home, app_version)?
+        } else {
+            NativeProjectHost::new_for_surface(&data_home, HostSurface::Desktop, app_version, None)?
+        });
         host.set_interactive_bridge(Some(Arc::new(
             crate::interactive_rpc::openui::NativeInteractiveContentBridge,
         )));
         let live_approvals = Arc::new(Mutex::new(HashMap::new()));
+        host.supervisor().set_roster_listener(Arc::new({
+            let peer = peer.clone();
+            let spawner = spawner.clone();
+            move |event| {
+                let peer = peer.clone();
+                spawner.spawn_send(async move {
+                    let _ = peer.notify("project.bot.changed", event).await;
+                });
+            }
+        }));
         host.runner().set_page_changed_listener(Arc::new({
             let peer = peer.clone();
             let spawner = spawner.clone();
@@ -1074,6 +1083,14 @@ impl ProjectHostRuntime {
         })
     }
 
+    pub(crate) fn install_group_listener(self: &Arc<Self>) {
+        let owner = Arc::downgrade(self);
+        self.host.set_group_listener(Some(Arc::new(move |id, wake| {
+            if let Some(runtime) = owner.upgrade() {
+                runtime.group_committed(id, wake)
+            }
+        })));
+    }
     fn install_matter_listener(self: &Arc<Self>) {
         let rt_matter = Arc::downgrade(self);
         self.host.set_matter_changed_listener(Some(Arc::new(
@@ -2581,7 +2598,32 @@ impl ProjectHostRuntime {
         }
         let policy = profile.as_ref().and_then(|p| p.model_policy.as_ref());
         let requested = binding.filter(|b| b.model.is_some() || b.effort.is_some());
+        let followed = if matches!(
+            role,
+            "memory_curator" | "objective_probe" | "compactor" | "visual_verifier"
+        ) {
+            profile.as_ref().and_then(|p| {
+                let current = self.host.logical_main(p).ok().and_then(|id| {
+                    self.host
+                        .resolve_conversation_runtime_selection(workspace_id, &id)
+                        .ok()
+                });
+                let binding = current
+                    .as_ref()
+                    .map(|v| &v.binding)
+                    .or(p.runtime_binding.as_ref())?;
+                peer_runtime::model_catalog::background_candidate(
+                    &self.data_home,
+                    role,
+                    policy,
+                    binding,
+                )
+            })
+        } else {
+            None
+        };
         let resolved_role = match requested {
+            None if followed.is_some() => Ok(followed.expect("checked")),
             Some(binding) => peer_runtime::model_catalog::resolve_harness_model(
                 &self.data_home,
                 role,
@@ -2841,6 +2883,51 @@ impl ProjectHostRuntime {
         self.release_all_leases();
     }
 
+    pub(crate) fn idle_for_exit(&self) -> bool {
+        self.groups.idle()
+            && self.active_routines.lock().is_ok_and(|v| v.is_empty())
+            && self.active_turns.lock().is_ok_and(|v| v.is_empty())
+            && self.active_workers.lock().is_ok_and(|v| v.is_empty())
+            && self.active_maintenance.lock().is_ok_and(|v| v.is_empty())
+            && self.live_approvals.lock().is_ok_and(|v| v.is_empty())
+            && self.in_flight_retries.lock().is_ok_and(|v| v.is_empty())
+            && self.host.active_candidate_review_workspaces().is_empty()
+    }
+    pub(crate) fn durable_idle(&self) -> bool {
+        let home = &self.data_home;
+        let approvals = peer_store::ApprovalStore::new(home);
+        let clear = |ws: Option<&str>| {
+            approvals.list(ws, None).is_ok_and(|rows| {
+                rows.iter().all(|r| {
+                    matches!(
+                        r["state"].as_str(),
+                        Some("approved" | "denied" | "cancelled" | "expired" | "stale")
+                    )
+                })
+            })
+        };
+        clear(None)
+            && self.active_profiles().iter().all(|p| {
+                let w = &p.workspace_id;
+                !self.parked_turns.contains(w)
+                    && !needs_recovery_attention(home, w)
+                    && !self.host.has_pending_work(w)
+                    && clear(Some(w))
+            })
+            && peer_store::matter::v10::MatterKernelV10::open_live(home)
+                .and_then(|k| k.has_unsettled_execution())
+                .is_ok_and(|active| !active)
+            && peer_store::routine::RoutineStore::new(home)
+                .read::<_, peer_store::StoreError>(|tx| {
+                    Ok(tx.active_runs()?.is_empty()
+                        && tx
+                            .list()?
+                            .iter()
+                            .all(|r| r.routine.archived || !r.routine.definition.enabled))
+                })
+                .is_ok_and(|v| v.unwrap_or(true))
+    }
+
     pub fn begin_shutdown(&self) {
         self.parked_turns.cancel_workspace(None);
         self.host.cancel_candidate_reviews(None);
@@ -2859,6 +2946,7 @@ impl ProjectHostRuntime {
         }
         self.host.runner().set_activity_listener(None);
         self.host.set_inputs_consumed_listener(None);
+        self.host.set_group_listener(None);
         self.host.set_matter_changed_listener(None);
         *self
             .interaction_models

@@ -172,7 +172,7 @@ impl WorkerTransport<'_> {
         bridge: &WorkerBridge,
         episode: WorkerEpisode<'_, '_>,
     ) -> Result<WorkerCompletion, &'static str> {
-        if episode.transcript.is_task() != episode.tools.is_none()
+        if episode.transcript.tool_free() != episode.tools.is_none()
             || (episode.tools.is_none()
                 && (self.resume.is_some()
                     || self.permissions != RuntimePermissionTranslator::ReadOnly
@@ -182,16 +182,11 @@ impl WorkerTransport<'_> {
             return Err("runtime_authority_changed");
         }
         let (authority, cancel) = (episode.authority, episode.cancel);
-        let mut pending = Box::pin(async {
-            let mut clock = tokio::time::interval(std::time::Duration::from_millis(100));
-            loop {
-                clock.tick().await;
-                if !authority() {
-                    cancel.cancel();
-                    break;
-                }
-            }
-        });
+        if cancel.is_cancelled() {
+            return Ok(WorkerCompletion::Cancelled);
+        }
+        let mut guard =
+            AuthorityGuard::subscribe(self.home, episode.transcript.workspace_id(), authority)?;
         let run = async {
             match bridge {
                 WorkerBridge::Codex(bridge) => Box::pin(self.codex(bridge, episode)).await,
@@ -201,8 +196,21 @@ impl WorkerTransport<'_> {
         };
         tokio::pin!(run);
         tokio::select! {
-            result = &mut run => result,
-            _ = &mut pending => run.await,
+            biased;
+            _ = guard.revoked(authority) => {
+                cancel.cancel();
+                // Drain the bridge before returning. A cancel signal is no stop receipt.
+                match run.await {
+                    Ok(WorkerCompletion::Completed) => Err("runtime_authority_changed"),
+                    other => other,
+                }
+            }
+            result = &mut run => {
+                if matches!(result,Ok(WorkerCompletion::Completed)) {
+                    guard.revalidate(authority)?;
+                }
+                result
+            },
         }
     }
 
@@ -213,12 +221,15 @@ impl WorkerTransport<'_> {
     ) -> Result<WorkerCompletion, &'static str> {
         let mut lease = tokio::select! {
             _ = episode.cancel.cancelled() => return Ok(WorkerCompletion::Cancelled),
-            result = CodexLease::acquire(self.home, self.cwd, self.instance, self.binding,
-                self.permissions.peer_native()) => result.map_err(|error| error.code)?,
+            result = Box::pin(CodexLease::acquire(self.home, self.cwd, self.instance, self.binding,
+                self.permissions.peer_native())) => result.map_err(|error| error.code)?,
         };
         let driver = lease.driver();
         let run = async {
             let resume = codex_open_resume(self.resume.as_deref(), self.unknown_outcome, false)?;
+            if !(episode.authority)() {
+                return Err("runtime_authority_changed");
+            }
             let opened = match driver
                 .drive(CodexOperation::Open {
                     model: self.binding.model.clone(),
@@ -227,6 +238,9 @@ impl WorkerTransport<'_> {
                 .await
             {
                 Err(_) if resume.is_some() => {
+                    if !(episode.authority)() {
+                        return Err("runtime_authority_changed");
+                    }
                     driver
                         .drive(CodexOperation::Open {
                             model: self.binding.model.clone(),
@@ -246,7 +260,7 @@ impl WorkerTransport<'_> {
             });
             let identity=episode.identity.clone();
             (episode.freeze)(&episode.identity, &id)?;
-            if episode.cancel.is_cancelled() {
+            if episode.cancel.is_cancelled() || !(episode.authority)() {
                 return Ok(WorkerCompletion::Cancelled);
             }
             driver
@@ -281,6 +295,9 @@ impl WorkerTransport<'_> {
                         (episode.observe)(WorkerObservation::Thinking(delta));
                     }
                     CodexObservation::Approval { ticket, item, .. } => {
+                        if !(episode.authority)() {
+                            return Err("runtime_authority_changed");
+                        }
                         let tools = episode.tools.as_deref_mut().ok_or("task_turn_tools_denied")?;
                         let mut on_nested = |nested| collector.observe(nested, episode.observe);
                         if let Some(event) = bridge
@@ -346,11 +363,11 @@ impl WorkerTransport<'_> {
             driver.set_attachment_read_root(att_root);
         }
         apply_claude_binding(&mut episode.identity, self.binding);
-        let task = episode.transcript.is_task();
+        let task = episode.transcript.tool_free();
         let mut collector = ClaudeWorkerCollector::new(task);
         let run = async {
             (episode.freeze)(&episode.identity, driver.session_id())?;
-            if episode.cancel.is_cancelled() {
+            if episode.cancel.is_cancelled() || !(episode.authority)() {
                 return Ok(WorkerCompletion::Cancelled);
             }
             driver
@@ -375,6 +392,9 @@ impl WorkerTransport<'_> {
                         );
                     }
                     ClaudeObservation::Approval(request) => {
+                        if !(episode.authority)() {
+                            return Err("runtime_authority_changed");
+                        }
                         let mut observe = |event| collector.observe(event, None, episode.observe);
                         bridge
                             .review(
@@ -407,12 +427,17 @@ impl WorkerTransport<'_> {
     ) -> Result<WorkerCompletion, &'static str> {
         let mut lease = tokio::select! {
             _ = episode.cancel.cancelled() => return Ok(WorkerCompletion::Cancelled),
-            result = AcpLease::acquire(self.home, self.cwd, self.instance, self.binding) => result?,
+            result = Box::pin(AcpLease::acquire(self.home, self.cwd, self.instance, self.binding)) => result?,
         };
         let driver = lease.driver();
         let run = async {
             if self.unknown_outcome {
                 return Err("unknown_outcome");
+            }
+            if super::launch_resources::control_endpoint().is_some()
+                && !driver.has_managed_control()
+            {
+                return Err("runtime_control_http_unavailable");
             }
             let prompt = if driver.has_managed_control() {
                 episode.prompt
@@ -421,6 +446,9 @@ impl WorkerTransport<'_> {
                     .prompt_without_control
                     .unwrap_or(Ok(episode.prompt))?
             };
+            if !(episode.authority)() {
+                return Err("runtime_authority_changed");
+            }
             let opened = driver
                 .open(
                     self.resume.as_deref(),
@@ -442,7 +470,7 @@ impl WorkerTransport<'_> {
                 &episode.identity,
                 driver.session_id().ok_or("runtime_invalid_frame")?,
             )?;
-            if episode.cancel.is_cancelled() {
+            if episode.cancel.is_cancelled() || !(episode.authority)() {
                 return Ok(WorkerCompletion::Cancelled);
             }
             driver
@@ -464,6 +492,9 @@ impl WorkerTransport<'_> {
                         return Ok(completion);
                     }
                     AcpEvent::Permission(request) => {
+                        if !(episode.authority)() {
+                            return Err("runtime_authority_changed");
+                        }
                         let tools = episode
                             .tools
                             .as_deref_mut()
@@ -1611,6 +1642,7 @@ mod resume_tests {
     #[test]
     fn claude_worker_binding_propagates_model_and_effort() {
         let mut identity = RuntimeFrozenIdentity {
+            control_fingerprint: None,
             fast_mode: None,
             run_runtime_kind: RuntimeKind::ClaudeCode,
             runtime_instance_id: "local:claude_code".into(),

@@ -550,6 +550,9 @@ pub(crate) fn resolve_stored_model_routing(stored: Option<&Value>, providers: &[
     let Some(source) = stored.and_then(Value::as_object) else {
         return defaults;
     };
+    if let Some(seed) = source.get("newBotDefaults") {
+        defaults["newBotDefaults"] = seed.clone();
+    }
     if let Some(src_tiers) = source.get("tiers").and_then(Value::as_object)
         && let Some(dst_tiers) = defaults.get_mut("tiers").and_then(Value::as_object_mut)
     {
@@ -1552,6 +1555,19 @@ pub(crate) async fn handle_update(ctx: &ServerContext, params: Value) -> Result<
         .unwrap_or_default();
     let mut next = current.clone();
 
+    if let Some(raw) = partial.get("newBotDefaults") {
+        let seed: peer_protocol::model_routing::NewBotDefaults =
+            serde_json::from_value(raw.clone())
+                .map_err(|_| RpcError::invalid_params("INVALID_MODEL_ROUTING"))?;
+        for target in seed.primary_target.iter().chain(&seed.fallback_targets) {
+            let value = json!(target);
+            if normalize_routing_target(&value).is_none() {
+                return Err(RpcError::invalid_params("INVALID_MODEL_ROUTING"));
+            }
+            validate_target(&value, &providers, &runtimes, false)?;
+        }
+        next.insert("newBotDefaults".into(), json!(seed));
+    }
     if let Some(p_tiers) = partial.get("tiers").and_then(Value::as_object) {
         let mut tiers = current
             .get("tiers")

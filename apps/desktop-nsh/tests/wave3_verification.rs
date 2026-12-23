@@ -112,7 +112,7 @@ fn build_large_unified_diff(total_body_lines: usize) -> String {
 fn noop_focus_callbacks() -> FocusCardCallbacks {
     FocusCardCallbacks {
         on_answer_decision: Rc::new(|_, _, _, _, _| {}),
-        on_retry_run: Rc::new(|_| {}),
+        on_draft_rerun: Rc::new(|| {}),
         on_accept_delivery: Rc::new(|| {}),
         on_merge_worktree: Rc::new(|| {}),
         on_resolve_conflicts: Rc::new(|| {}),
@@ -127,6 +127,8 @@ fn noop_focus_callbacks() -> FocusCardCallbacks {
 
 fn noop_matter_callbacks(focus: FocusCardCallbacks) -> MatterDetailCallbacks {
     MatterDetailCallbacks {
+        selected_run: None,
+        on_selected_trace: None,
         on_back_to_overview: Rc::new(|| {}),
         on_close_panel: Rc::new(|| {}),
         on_open_in_window: Rc::new(|_| {}),
@@ -188,7 +190,7 @@ fn focus_slot_five_tier_priority_matrix_renders_strictly_one_hero_card() {
         }),
         failure_card: Some(FailureCardModel {
             turn_id: "t-fail".to_owned(),
-            friendly_message: "子执行失败脱敏摘要".to_owned(),
+            friendly_message: "这次子任务没能顺利完成。".to_owned(),
             stage_label: "verify".to_owned(),
             cause_code: "TEST_FAILURE".to_owned(),
             diagnostic_id: "diag-prio-1".to_owned(),
@@ -240,6 +242,14 @@ fn focus_slot_five_tier_priority_matrix_renders_strictly_one_hero_card() {
 
     // Priority 2: Removing DecisionGate -> FailureReceipt wins over Delivery, ActiveRun, Finalization.
     detail.open_gate = None;
+    for state in ["running", "completed"] {
+        detail.runs[0].state = state.into();
+        assert!(!matches!(
+            select_matter_focus_slot(&detail, Locale::ZhCn),
+            MatterFocusSlot::FailureReceipt { .. }
+        ));
+    }
+    detail.runs[0].state = "failed".into();
     assert!(matches!(
         select_matter_focus_slot(&detail, Locale::ZhCn),
         MatterFocusSlot::FailureReceipt { .. }
@@ -247,6 +257,7 @@ fn focus_slot_five_tier_priority_matrix_renders_strictly_one_hero_card() {
 
     // Priority 3: Removing FailureReceipt -> DeliveryReview (Conflicts) wins over ActiveRun & Finalization.
     detail.failure_card = None;
+    detail.runs[0].state = "running".into();
     assert!(matches!(
         select_matter_focus_slot(&detail, Locale::ZhCn),
         MatterFocusSlot::DeliveryReview {
@@ -337,7 +348,9 @@ fn focus_slot_five_tier_priority_matrix_renders_strictly_one_hero_card() {
     app.wait_for("拍板独享卡槽文案")
         .expect("Priority 1 DecisionGate rendered");
     assert!(
-        !app.shows("不应同时堆叠的失败卡文案"),
+        !app.shows("不应同时堆叠的失败卡文案")
+            && !app.shows("diag-lower")
+            && !app.shows("起草重跑"),
         "Priority 2 FailureReceipt MUST NOT stack alongside Priority 1 DecisionGate"
     );
     assert!(
@@ -1334,4 +1347,53 @@ fn active_run_shortcut_selects_the_exact_run() {
     app.first_render().unwrap();
     app.press("查看执行现场").unwrap();
     app.wait_for(r#"["ws","session",0,"running-run"]"#).unwrap();
+}
+
+#[test]
+fn matter_failure_copy_and_rerun_never_retry_bot_turn() {
+    static DRAFTS: AtomicUsize = AtomicUsize::new(0);
+    #[component]
+    fn FailedRunRoot() -> impl IntoElement {
+        let theme = signal(FrostTheme::Paper);
+        let mut c = noop_focus_callbacks();
+        c.on_draft_rerun = Rc::new(|| {
+            DRAFTS.fetch_add(1, Ordering::SeqCst);
+        });
+        let slot = MatterFocusSlot::FailureReceipt {
+            failure: FailureCardModel {
+                cause_code: "git_path_not_found".into(),
+                friendly_message: "diag-fake /private/path".into(),
+                ..Default::default()
+            },
+        };
+        peer_desktop_nsh::ui::matter::cards::matter_focus_slot_view(
+            theme,
+            Locale::ZhCn,
+            UiStrings::for_locale(Locale::ZhCn),
+            &slot,
+            &c,
+        )
+    }
+    let root = nsh_testing::windowed_root::<FailedRunRoot>();
+    let mut app = nsh_testing::Headless::start(desktop_config(root, Os::MacOs)).unwrap();
+    app.first_render().unwrap();
+    app.press("查看详情").unwrap();
+    app.wait_for("复制诊断信息").unwrap();
+    assert!(!app.shows("重试"));
+    for word in [
+        "git_path_not_found",
+        "diag-",
+        "/private/path",
+        "原因码",
+        "诊断编号",
+    ] {
+        assert!(!app.screen().texts().iter().any(|s| s.contains(word)));
+    }
+    app.press("复制诊断信息").unwrap();
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("causeCode=git_path_not_found")
+    );
+    app.press("起草重跑").unwrap();
+    assert_eq!(DRAFTS.load(Ordering::SeqCst), 1);
 }

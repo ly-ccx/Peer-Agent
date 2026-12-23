@@ -35,6 +35,8 @@ struct Entry {
 #[derive(Default)]
 struct Queue {
     dirty: HashSet<String>,
+    deferred: HashMap<String, Instant>,
+    matters: HashMap<String, HashSet<String>>,
     entries: HashMap<String, Entry>,
     next_revision: u64,
 }
@@ -42,23 +44,81 @@ struct Queue {
 pub(super) struct Presence {
     generation: String,
     queue: Mutex<Queue>,
+    turns: Mutex<HashMap<String, peer_store::matter::v10::TurnPresenceMemo>>,
     wake: Notify,
 }
 
+type DueWork = (HashSet<String>, Vec<(String, HashSet<String>)>);
 impl Presence {
+    fn take_due(&self) -> Option<DueWork> {
+        match self.queue.lock() {
+            Ok(mut queue) => {
+                let at = Instant::now();
+                let due: Vec<_> = queue
+                    .entries
+                    .iter_mut()
+                    .filter_map(|(ws, entry)| {
+                        entry
+                            .projection
+                            .expires_at
+                            .filter(|deadline| *deadline <= at)?;
+                        entry.projection.expires_at = None;
+                        Some(ws.clone())
+                    })
+                    .collect();
+                queue.dirty.extend(due);
+                let q = &mut *queue;
+                q.deferred.retain(|ws, deadline| {
+                    if *deadline > at {
+                        return true;
+                    }
+                    q.dirty.insert(ws.clone());
+                    false
+                });
+                let dirty = std::mem::take(&mut queue.dirty);
+                let matters = dirty
+                    .iter()
+                    .filter_map(|ws| queue.matters.remove(ws).map(|ids| (ws.clone(), ids)))
+                    .collect::<Vec<_>>();
+                Some((dirty, matters))
+            }
+            Err(_) => None,
+        }
+    }
+
     pub(super) fn new() -> Self {
         Self {
             generation: uuid::Uuid::new_v4().to_string(),
             queue: Mutex::new(Queue::default()),
+            turns: Default::default(),
             wake: Notify::new(),
         }
     }
 
     pub(crate) fn invalidate(&self, workspaces: impl IntoIterator<Item = String>) {
         if let Ok(mut queue) = self.queue.lock() {
-            queue.dirty.extend(workspaces);
+            for id in workspaces {
+                queue.deferred.remove(&id);
+                queue.dirty.insert(id);
+            }
         }
         self.wake.notify_one();
+    }
+
+    fn defer(&self, workspaces: impl IntoIterator<Item = String>) {
+        if let Ok(mut q) = self.queue.lock() {
+            let was_empty = q.deferred.is_empty();
+            for id in workspaces {
+                if !q.dirty.contains(&id) {
+                    q.deferred
+                        .entry(id)
+                        .or_insert_with(|| Instant::now() + PUBLISH_INTERVAL);
+                }
+            }
+            if was_empty && !q.deferred.is_empty() {
+                self.wake.notify_one();
+            }
+        }
     }
 
     fn apply(&self, workspace: &str, projected: Option<Projection>, mark_observed_if_unsent: bool) {
@@ -107,7 +167,7 @@ impl Presence {
             return (Vec::new(), None);
         };
         let mut changes = Vec::new();
-        let mut deadline = None;
+        let mut deadline = queue.deferred.values().copied().min();
         let update = |snapshot: &PresenceSnapshot, revision, state| PresenceChanged {
             server_generation: self.generation.clone(),
             entity_id: snapshot.entity_id.clone(),
@@ -149,7 +209,9 @@ impl Presence {
                 let urgent = matches!(
                     snapshot.state,
                     PresenceState::NeedsYou | PresenceState::Blocked
-                ) && previous.state != snapshot.state;
+                ) && previous.state != snapshot.state
+                    || (snapshot.completion_id.is_some()
+                        && snapshot.completion_id != previous.completion_id);
                 let earliest = *published + PUBLISH_INTERVAL;
                 if !urgent && now < earliest {
                     deadline = Some(deadline.map_or(earliest, |current| current.min(earliest)));
@@ -185,7 +247,7 @@ struct BatchPresenceContext<'a> {
 }
 
 impl<'a> BatchPresenceContext<'a> {
-    fn new(runtime: &'a ProjectHostRuntime) -> Self {
+    fn new(runtime: &'a ProjectHostRuntime, ids: &HashSet<String>) -> Self {
         let at = now_iso();
         let now = parse_iso_ms(&at).unwrap_or_default();
         let global_visible = peer_project_agent::global_bot_preferences(&runtime.data_home)
@@ -207,16 +269,11 @@ impl<'a> BatchPresenceContext<'a> {
             String,
             Vec<peer_project_agent::WorkSessionSummary>,
         > = HashMap::new();
-        for session in runtime
-            .host
-            .supervisor()
-            .projected_delegated_summaries()
-            .iter()
-        {
-            sessions_by_workspace
-                .entry(session.workspace_id.clone())
-                .or_default()
-                .push(session.clone());
+        for id in ids.iter().filter(|id| profiles.contains_key(*id)) {
+            sessions_by_workspace.insert(
+                id.clone(),
+                runtime.host.supervisor().workspace_presence_sessions(id),
+            );
         }
         let mut matter_store = MatterStore::new(&runtime.data_home);
         let _ = matter_store.begin_read_request();
@@ -251,22 +308,22 @@ impl ProjectHostRuntime {
         self.spawner.spawn_send(async move {
             let shutdown = runtime.peer.shutdown_child_token();
             loop {
-                let dirty = match runtime.presence.queue.lock() {
-                    Ok(mut queue) => {
-                        let at = Instant::now();
-                        let due: Vec<_> = queue.entries.iter_mut().filter_map(|(ws, entry)| {
-                            entry.projection.expires_at.filter(|deadline| *deadline <= at)?;
-                            entry.projection.expires_at = None;
-                            Some(ws.clone())
-                        }).collect();
-                        queue.dirty.extend(due);
-                        std::mem::take(&mut queue.dirty)
-                    }
-                    Err(_) => break,
-                };
+                let Some((mut dirty,matters))=runtime.presence.take_due() else {break};
                 if !dirty.is_empty() {
                     let reader = Arc::clone(&runtime);
                     let _ = tokio::task::spawn_blocking(move || {
+                        for (ws,ids) in matters{
+                            let _=MatterStore::new(&reader.data_home).read::<_,MatterStoreError>(&ws,|read|{
+                                if let Some(read)=read{
+                                    for id in ids{
+                                        if let Ok(doc)=read.get(&id) && let Some(group)=doc["originGroupChatId"].as_str(){
+                                            dirty.insert(group.to_owned());
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            });
+                        }
                         if dirty.len() > 1 {
                             reader.sync_presence_batch(dirty, false);
                         } else if let Some(workspace) = dirty.into_iter().next() {
@@ -304,29 +361,58 @@ impl ProjectHostRuntime {
                     .filter_map(Value::as_str)
                     .chain(params["workspaceId"].as_str())
                     .map(str::to_owned);
-                self.presence.invalidate(ids);
+                if params["finished"] == true
+                    || params["completed"] == true
+                    || params["revoked"] == true
+                    || params["needsApproval"] == true
+                {
+                    self.presence.invalidate(ids);
+                } else {
+                    self.presence.defer(ids);
+                }
             }
             "project.bot.activity" => {
-                self.presence
-                    .invalidate(params["workspaceId"].as_str().map(str::to_owned));
+                let id = params["workspaceId"].as_str().map(str::to_owned);
+                if params["activity"]["finishedAt"].is_string()
+                    || matches!(
+                        params["activity"]["phase"].as_str(),
+                        Some(
+                            "done"
+                                | "error"
+                                | "stopped"
+                                | "disposed"
+                                | "cancelled"
+                                | "canceled"
+                                | "awaiting_permission"
+                                | "idle"
+                        )
+                    )
+                {
+                    self.presence.invalidate(id);
+                } else {
+                    self.presence.defer(id);
+                }
             }
             "project.matter.changed" => {
                 if let Some(workspace) = params["workspaceId"].as_str() {
-                    let mut ids = vec![workspace.to_owned()];
-                    if let Some(matter) = params["matterId"].as_str()
-                        && let Ok(Some(group)) = MatterStore::new(&self.data_home)
-                            .read::<_, MatterStoreError>(workspace, |read| {
-                                Ok(read
-                                    .map(|row| row.get(matter))
-                                    .transpose()?
-                                    .and_then(|doc| {
-                                        doc["originGroupChatId"].as_str().map(str::to_owned)
-                                    }))
-                            })
+                    if let Some(id) = params["matterId"].as_str()
+                        && let Ok(mut queue) = self.presence.queue.lock()
                     {
-                        ids.push(group);
+                        queue
+                            .matters
+                            .entry(workspace.to_owned())
+                            .or_default()
+                            .insert(id.to_owned());
                     }
-                    self.presence.invalidate(ids);
+                    let ids = [workspace.to_owned()];
+                    if params["completed"] == true
+                        || params["needsApproval"] == true
+                        || params["revoked"] == true
+                    {
+                        self.presence.invalidate(ids);
+                    } else {
+                        self.presence.defer(ids);
+                    }
                 }
             }
             "project.bot.globalPreferences.changed" => self.presence.invalidate(
@@ -376,7 +462,8 @@ impl ProjectHostRuntime {
         let Ok(_read) = self.presence_observation.lock() else {
             return;
         };
-        let batch = BatchPresenceContext::new(self);
+        let ids = ids.into_iter().collect::<HashSet<_>>();
+        let batch = BatchPresenceContext::new(self, &ids);
         for workspace in ids {
             let projection = batch
                 .visible_bot(&workspace)
@@ -473,7 +560,10 @@ impl ProjectHostRuntime {
     fn project_presence(&self, profile: BotProfile) -> Projection {
         let at = now_iso();
         let now = parse_iso_ms(&at).unwrap_or_default();
-        let catalog = self.host.supervisor().projected_delegated_summaries();
+        let catalog = self
+            .host
+            .supervisor()
+            .workspace_presence_sessions(&profile.workspace_id);
         let sessions: Vec<_> = catalog
             .iter()
             .filter(|session| session.workspace_id == profile.workspace_id)
@@ -565,19 +655,19 @@ impl ProjectHostRuntime {
                 })
                 .unwrap_or_default(),
         );
+        let mut turns = self
+            .presence
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if turns.len() >= 512 && !turns.contains_key(&workspace) {
+            turns.clear()
+        }
+        let memo = turns.entry(workspace.clone()).or_default();
         let (matters, (running, failed, turn_completion)) = matter_store
-            .read::<_, MatterStoreError>(&workspace, |read| {
-                let Some(read) = read else {
-                    return Ok(Default::default());
-                };
-                let turn = profile
-                    .registration_id
-                    .as_deref()
-                    .and_then(|b| read.bot_turn_presence(b).ok())
-                    .unwrap_or_default();
-                Ok((read.presence_facts()?, turn))
-            })
+            .bot_presence_facts(&workspace, profile.registration_id.as_deref(), memo)
             .unwrap_or_default();
+        drop(turns);
         let active_turn = active_turn || running;
         blocked |= failed;
         pending.extend(matters.decisions);
@@ -766,13 +856,21 @@ mod tests {
         let w = &entry.workspace_id;
         let bot = p.registration_id.as_deref().unwrap();
         let l = host.logical_main(&p).unwrap();
-        let read = || {
-            MatterStore::new(home.path())
+        let mut memo = peer_store::matter::v10::TurnPresenceMemo::default();
+        let mut read = || {
+            let cached = MatterStore::new(home.path())
+                .bot_presence_facts(w, Some(bot), &mut memo)
+                .unwrap()
+                .1
+                .2;
+            let direct = MatterStore::new(home.path())
                 .read::<_, MatterStoreError>(w, |r| {
                     Ok(r.and_then(|r| r.bot_turn_presence(bot).ok())
                         .and_then(|v| v.2))
                 })
-                .unwrap()
+                .unwrap();
+            assert_eq!(cached, direct);
+            cached
         };
         assert_eq!(read(), None);
         seed_reply(
@@ -788,6 +886,7 @@ mod tests {
             read().unwrap().0,
             format!("turn:{}", turn["turnId"].as_str().unwrap())
         );
+        assert!(read().is_some());
         rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
             .unwrap()
             .execute(
@@ -796,6 +895,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(read(), None);
+    }
+
+    #[test]
+    fn burst_coalesces_before_read_and_terminal_bypasses_window() {
+        let p = Presence::new();
+        for _ in 0..1000 {
+            p.defer(["a".to_owned()]);
+        }
+        assert_eq!(p.queue.lock().unwrap().deferred.len(), 1);
+        assert!(p.queue.lock().unwrap().dirty.is_empty());
+        p.invalidate(["a".to_owned()]);
+        assert!(p.queue.lock().unwrap().deferred.is_empty());
+        assert_eq!(p.queue.lock().unwrap().dirty.len(), 1);
+        assert_eq!(p.take_due().unwrap().0.len(), 1);
+        assert!(p.take_due().unwrap().0.is_empty());
+        for _ in 0..1000 {
+            p.defer(["a".to_owned()]);
+        }
+        assert!(p.take_due().unwrap().0.is_empty());
+        *p.queue.lock().unwrap().deferred.get_mut("a").unwrap() = Instant::now();
+        assert_eq!(p.take_due().unwrap().0.len(), 1);
+        assert!(p.take_due().unwrap().0.is_empty());
     }
 
     fn observation(state: PresenceState, count: u64) -> Projection {

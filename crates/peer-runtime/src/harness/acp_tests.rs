@@ -51,6 +51,7 @@ fn conversation(home: &Path) -> String {
 
 fn identity(attempt: &str) -> RuntimeFrozenIdentity {
     RuntimeFrozenIdentity {
+        control_fingerprint: None,
         fast_mode: None,
         run_runtime_kind: RuntimeKind::Acp,
         runtime_instance_id: "opencode-default".into(),

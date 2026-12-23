@@ -9,7 +9,9 @@ pub use acp::{
 };
 pub use pool::{CodexLease, RuntimePool};
 mod approval;
+mod authority;
 pub use approval::HarnessApproval;
+pub use authority::AuthorityGuard;
 mod admission;
 pub use admission::{HarnessRole, RuntimeDenied};
 mod claude;
@@ -20,8 +22,10 @@ pub use claude::{
 mod checkout;
 pub use checkout::WorkerCheckout;
 pub(crate) mod cli_resolve;
+mod dependencies;
 pub(crate) mod installer;
 mod managed_entry;
+mod probe_trace;
 pub use installer::{
     ArchiveOverride, HostTools, InstallProgress, InstallReceipt, ManagedInstallRequest,
     install_managed_runtime,

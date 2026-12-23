@@ -20,6 +20,8 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 /// Callbacks wired from `MatterDetailView` to the parent shell & Core RPC bridge.
 #[derive(Clone)]
 pub struct MatterDetailCallbacks {
+    pub selected_run: Option<String>,
+    pub on_selected_trace: Option<Rc<dyn Fn()>>,
     pub on_back_to_overview: Rc<dyn Fn()>,
     pub on_close_panel: Rc<dyn Fn()>,
     pub on_open_in_window: Rc<dyn Fn(String)>,
@@ -48,6 +50,69 @@ fn dual(expanded: bool, space: f32) -> bool {
 }
 fn gate_required(d: &Detail) -> bool {
     !d.is_terminal() && !d.closing_blockers.is_empty()
+}
+fn metadata(
+    theme: Signal<FrostTheme>,
+    d: &Detail,
+    host: &timeline::Host,
+    c: &MatterDetailCallbacks,
+) -> View {
+    let p = theme.get().palette();
+    let row = |name: &'static str, content: View| {
+        view()
+            .flex_row()
+            .gap(px(10.))
+            .child(
+                view()
+                    .w(px(62.))
+                    .child(text(name).text_size(px(12.)).text_color(p.graphite_soft)),
+            )
+            .child(view().flex_1().min_w_0().child(content))
+    };
+    let owner = || {
+        text(host.name.clone())
+            .text_size(px(12.))
+            .text_color(p.graphite_base)
+    };
+    let close = c.on_close_panel.clone();
+    let mut meta = view()
+        .flex_col()
+        .gap(px(7.))
+        .py(px(9.))
+        .border_t_1()
+        .border_b_1()
+        .border_color(p.hairline)
+        .child(row(
+            "负责人",
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .child(super::worker_transcript::avatar(theme, host, 17.))
+                .child(owner()),
+        ))
+        .child(row(
+            "所属对话",
+            view()
+                .flex_row()
+                .gap(px(6.))
+                .cursor_pointer()
+                .on_press(move || close())
+                .child(owner())
+                .child(peer_icon(Icon::ChevronRight, 12., p.graphite_soft)),
+        ));
+    if !d.done_means.is_empty() {
+        meta = meta.child(row(
+            "完成标准",
+            view().max_h(px(54.)).overflow_hidden().child(
+                text(d.done_means.join(" · "))
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(p.graphite_base),
+            ),
+        ));
+    }
+    meta
 }
 pub fn matter_detail_card(
     theme: Signal<FrostTheme>,
@@ -186,35 +251,38 @@ pub fn matter_detail_card(
             26.,
             menu,
         ));
-    let (badge, tone) = d
-        .presentation
-        .as_ref()
-        .map(|pr| {
-            (
-                pr.badge_label.pick(locale).to_owned(),
-                StatusTone::from(pr.tone),
-            )
-        })
-        .unwrap_or_else(|| {
-            let tone = if d.open_gate.is_some() {
-                StatusTone::Warning
-            } else if terminal {
-                StatusTone::Success
-            } else if d.status == "waiting" {
-                StatusTone::Idle
-            } else {
-                StatusTone::from_status(&d.status)
-            };
-            let name = match tone {
-                StatusTone::Success => "已完成",
-                StatusTone::Running => "进行中",
-                StatusTone::Warning => "需要你",
-                StatusTone::Error => "异常",
-                StatusTone::Idle if d.status == "waiting" => "等待中",
-                _ => "未启动",
-            };
-            (name.into(), tone)
-        });
+    let (badge, tone) = if d.decision_syncing {
+        ("同步中".to_owned(), StatusTone::Idle)
+    } else {
+        d.presentation
+            .as_ref()
+            .map(|pr| {
+                (
+                    pr.badge_label.pick(locale).to_owned(),
+                    StatusTone::from(pr.tone),
+                )
+            })
+            .unwrap_or_else(|| {
+                let tone = if d.open_gate.is_some() {
+                    StatusTone::Warning
+                } else if terminal {
+                    StatusTone::Success
+                } else if d.status == "waiting" {
+                    StatusTone::Idle
+                } else {
+                    StatusTone::from_status(&d.status)
+                };
+                let name = match tone {
+                    StatusTone::Success => "已完成",
+                    StatusTone::Running => "进行中",
+                    StatusTone::Warning => "需要你",
+                    StatusTone::Error => "异常",
+                    StatusTone::Idle if d.status == "waiting" => "等待中",
+                    _ => "未启动",
+                };
+                (name.into(), tone)
+            })
+    };
     let date = crate::local_time::instant(&d.created_at)
         .map(|t| {
             t.with_timezone(&chrono::Local)
@@ -290,7 +358,7 @@ pub fn matter_detail_card(
         .pb(px(6.))
         .flex_col()
         .flex_shrink_0()
-        .gap(px(3.))
+        .gap(px(2.))
         .child(bar)
         .child(
             text(d.display_heading())
@@ -302,7 +370,8 @@ pub fn matter_detail_card(
                 .text_color(p.graphite_base),
         )
         .child(meta)
-        .child(strip(theme, detail, airspace, &callbacks));
+        .child(strip(theme, detail, airspace, &callbacks))
+        .child(metadata(theme, detail, &host, &callbacks));
     right = right.child(header);
     if split {
         panel = panel.child(

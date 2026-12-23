@@ -26,6 +26,9 @@ pub struct ControlHttpMount {
 }
 
 impl ControlHttpMount {
+    pub(crate) fn discovery(&self) -> crate::CancellationToken {
+        self.control.scope.discovered.clone()
+    }
     pub fn local_addr(&self) -> SocketAddr {
         self.server.address
     }
@@ -295,7 +298,15 @@ impl PeerControlMcpServer {
             "tools/list" | "tools/call" if !matches!(handshake, Handshake::Ready(_)) => {
                 return Some(error(id.clone(), -32002, "INITIALIZATION_REQUIRED"));
             }
-            "tools/list" => self.list(),
+            "tools/list" => {
+                let result = self.list();
+                if !self.scope.is_revoked()
+                    && result["tools"].as_array().is_some_and(|t| !t.is_empty())
+                {
+                    self.scope.discovered.cancel();
+                }
+                result
+            }
             "tools/call" => {
                 let Call {
                     name,
@@ -377,6 +388,7 @@ mod tests {
         session_id: Option<&str>,
     ) -> McpScopeSpec {
         McpScopeSpec {
+            group_principal: None,
             bot_id: "bot".into(),
             workspace_id: "workspace".into(),
             run_id: "run".into(),

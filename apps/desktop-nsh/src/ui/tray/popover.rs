@@ -22,7 +22,7 @@ use nsh_core::{
 
 use crate::ui::{
     cat_avatar::{AvatarCornerMarker, BotAvatarSpec, CatMood, bot_avatar_view},
-    controls::{neutral_badge, primary_button, secondary_button, status_dot},
+    controls::{neutral_badge, primary_button, secondary_button},
     icons::{PeerIconName, peer_icon},
     theme::{
         FONT_SIZE_BODY, FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostTheme, RADIUS_CHIP, RADIUS_ROW,
@@ -288,6 +288,33 @@ impl TrayPopoverLifecycle {
     }
 }
 
+/// Reserve header, automation strip, footer and padding before allowing rows to scroll.
+pub fn tray_height(snapshot: &TraySnapshot) -> f32 {
+    let sections = [
+        snapshot.needs_you.len(),
+        snapshot.working.len(),
+        snapshot.idle.len(),
+    ];
+    let count = sections.iter().sum::<usize>();
+    let labels = sections.into_iter().filter(|n| *n > 0).count();
+    let update = if snapshot.updater_status_label.is_some() {
+        52.
+    } else {
+        0.
+    };
+    (174. + labels as f32 * 26. + count as f32 * 58. + update)
+        .clamp(TRAY_POPOVER_MIN_HEIGHT, TRAY_POPOVER_MAX_HEIGHT)
+}
+
+#[test]
+fn transparent_popup_owns_only_shadow() {
+    let attrs = tray_popover_window_attributes();
+    assert_eq!(attrs.transparent, Some(true));
+    assert_eq!(attrs.shadow, Some(true));
+    assert_eq!(attrs.backdrop, Some(nsh_core::desktop::Backdrop::None));
+    assert_eq!(attrs.activate, Some(false));
+}
+
 /// Builds the Window Model v2 `WindowAttributes` for the non-activating `WindowKind::Popup`
 /// tray status popover (floats across macOS full-screen Spaces, closes on Esc or blur,
 /// never steals active app focus or appears in taskbar).
@@ -298,7 +325,11 @@ pub fn tray_popover_window_attributes() -> WindowAttributes {
     attrs.close_on_blur = Some(true);
     attrs.taskbar = Some(false);
     attrs.workspaces = Some(Workspaces::All);
-    attrs.backdrop = Some(crate::ui::surface_effects::backdrop(true));
+    // The continuous card owns the glass/material. A window-wide effect
+    // would fill the four transparent cutouts behind it.
+    attrs.transparent = Some(true);
+    attrs.shadow = Some(true);
+    attrs.backdrop = Some(nsh_core::desktop::Backdrop::None);
     attrs.resizable = Some(false);
     attrs
 }
@@ -329,11 +360,12 @@ pub fn tray_popover_window(
             let on_change = Rc::clone(&dismiss_on_change);
             let on_act = Rc::clone(&action_in_content);
 
+            let height = tray_height(&tray_snapshot.get_untracked());
             window()
                 .id("tray-popover")
                 .kind(WindowKind::Popup)
                 .title("Peer Agent")
-                .default_size(Size::new(px(TRAY_POPOVER_WIDTH), px(384.0)))
+                .default_size(Size::new(px(TRAY_POPOVER_WIDTH), px(height)))
                 .default_position(pos)
                 .attributes(tray_popover_window_attributes)
                 .open(move || visible.get())
@@ -348,6 +380,7 @@ pub fn tray_popover_window(
                         let snap = tray_snapshot.get();
                         let mode = tray_mode.get();
                         tray_popover_card(theme, &snap, mode, Rc::clone(&on_act_inner))
+                            .h(px(height))
                     })
                 })
         },
@@ -490,7 +523,6 @@ fn tray_bot_row(
         .when(bot.needs_you_count > 0, |r| {
             r.child(neutral_badge(theme, bot.needs_you_count.to_string()))
         })
-        .child(status_dot(tone, 7.0, None, p))
 }
 
 /// Renders the complete Frost v2 Tray Status Popover surface (used inside both the real
@@ -662,12 +694,14 @@ pub fn tray_popover_card(
 
     crate::ui::surface_effects::popover(theme, crate::ui::surface_effects::Panel::Tray)
         .w(px(TRAY_POPOVER_WIDTH))
+        .h(px(tray_height(snap)))
         .p(px(14.0))
         .flex_col()
         .gap(px(12.0))
         .child(
             // Header
             view()
+                .flex_shrink_0()
                 .w_full()
                 .flex_row()
                 .items_center()
@@ -719,10 +753,11 @@ pub fn tray_popover_card(
                     move || open_main_cb(TrayAction::OpenMain),
                 )),
         )
-        .child(scroll().max_h(px(396.0)).w_full().child(body))
+        .child(scroll().flex_1().min_h_0().w_full().child(body.pb(px(8.))))
         .child(
             // Footer quick actions (borderless Frost v2 controls)
             view()
+                .flex_shrink_0()
                 .w_full()
                 .flex_row()
                 .items_center()

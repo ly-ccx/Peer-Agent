@@ -27,6 +27,16 @@ pub struct HostCallIdentity<'a> {
     pub role: HostExecutionRole,
     /// Derived by the actual Shell Provider, never a model-declared risk label.
     pub shell_risk: Option<HostShellRisk>,
+    pub prepared_read: Option<crate::providers::PreparedReadProof>,
+}
+impl HostCallIdentity<'_> {
+    pub(super) fn diagnostic(&self) -> bool {
+        self.prepared_read.is_some()
+            && self.permission == ProviderPermission::Shell
+            && self.role == HostExecutionRole::Worker
+            && self.capability_id == "local.shell.exec"
+            && self.shell_risk == Some(HostShellRisk::LocalRead)
+    }
 }
 #[derive(Clone, PartialEq, Eq)]
 struct Authority {
@@ -39,6 +49,7 @@ struct Authority {
     permission: ProviderPermission,
     role: HostExecutionRole,
     shell_risk: Option<HostShellRisk>,
+    prepared_read: Option<crate::providers::PreparedReadProof>,
     digest: String,
     policy: BotAccessPolicy,
     ownership_digest: String,
@@ -59,6 +70,7 @@ impl Authority {
             permission: self.permission,
             role: self.role,
             shell_risk: self.shell_risk,
+            prepared_read: self.prepared_read,
         }
     }
 }
@@ -251,7 +263,14 @@ impl NativeSessionHost {
                 return Err(HostError("execution_revision_stale"));
             }
         }
+        if call
+            .prepared_read
+            .is_some_and(|proof| !proof.matches(args) || !call.diagnostic())
+        {
+            return Err(HostError("read_only_shell_denied"));
+        }
         if current.resource.read_only
+            && !call.diagnostic()
             && (call.permission != ProviderPermission::Read || !read_capability(call.capability_id))
         {
             return Err(HostError("read_only"));
@@ -364,6 +383,7 @@ impl NativeSessionHost {
             permission: call.permission,
             role: call.role,
             shell_risk: call.shell_risk,
+            prepared_read: call.prepared_read,
             digest: approval_args_digest(args)
                 .map_err(|_| HostError("permission_arguments_invalid"))?,
             policy,
@@ -660,7 +680,9 @@ impl NativeSessionHost {
             return Err(HostError("read_scope_invalid"));
         }
         let prompt = json!({"confirmation":{"kind":"capability-approval","approvalKind":match call.permission{ProviderPermission::Read|ProviderPermission::ConversationGoal|ProviderPermission::ProjectControl|ProviderPermission::WorkingPlan|ProviderPermission::UserInput|ProviderPermission::Mcp|ProviderPermission::ShellStop|ProviderPermission::External=>"other",ProviderPermission::FileWrite|ProviderPermission::ProjectWrite=>"file-write",ProviderPermission::Shell=>"shell-exec"}},"riskLevel":call.shell_risk.map(HostShellRisk::as_str)});
-        let Some(decision) = (if admitted {
+        let Some(decision) = (if call.diagnostic() && scope.is_none() {
+            Some(json!({"reason":"prepared_local_read"}))
+        } else if admitted {
             Some(json!({"reason":"admitted_read_root"}))
         } else if call.permission == ProviderPermission::ShellStop {
             Some(json!({"reason":"shell_task_stop_same_scope"}))
@@ -692,8 +714,9 @@ fn validate_scope(
     call: &HostCallIdentity<'_>,
 ) -> Result<(), HostError> {
     if let Some(scope) = scope {
-        if call.permission != ProviderPermission::Read
-            || !read_capability(call.capability_id)
+        if (!call.diagnostic()
+            && (call.permission != ProviderPermission::Read
+                || !read_capability(call.capability_id)))
             || scope.facts.capability_id != call.capability_id
         {
             return Err(HostError("read_scope_capability_denied"));

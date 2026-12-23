@@ -394,7 +394,7 @@ fn child_checkouts(root: &Path) -> Vec<(String, PathBuf)> {
 async fn canonical(path: PathBuf) -> Result<PathBuf, GitReadError> {
     tokio::task::spawn_blocking(move || std::fs::canonicalize(path))
         .await
-        .map_err(|_| GitReadError::new("git_path_not_found"))?
+        .map_err(|_| GitReadError::new("read_scope_unavailable"))?
         .map_err(|_| GitReadError::new("git_path_not_found"))
 }
 fn line(value: &str) -> &str {

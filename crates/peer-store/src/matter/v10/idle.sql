@@ -1,4 +1,3 @@
-NOT EXISTS (SELECT 1 FROM matters WHERE scope=?1 AND (status NOT IN ('delivered','cancelled') OR coalesce(cancel_json->>'settling',0)!=0))
 AND NOT EXISTS (SELECT 1 FROM matter_runs WHERE scope=?1 AND state!='settled')
 AND NOT EXISTS (SELECT 1 FROM worker_mailbox b JOIN matter_runs r USING(run_id) WHERE r.scope=?1 AND b.state!='acked')
 AND NOT EXISTS (SELECT 1 FROM gate_continuation g JOIN matters m USING(matter_id) WHERE m.scope=?1 AND g.state!='committed')

@@ -12,6 +12,8 @@ mod claude;
 mod codex;
 mod direct_projection;
 mod direct_recovery;
+#[cfg(test)]
+mod guard_tests;
 pub(crate) fn non_chat_delivery(id: &str) -> bool {
     matches!(id, "suppressed" | "silent") || id.starts_with("digest:")
 }
@@ -3143,15 +3145,14 @@ impl ProjectAgentRunner {
                 .scope(opts.conversation_id.to_owned(), async {
                     match selection.binding.kind {
                         RuntimeKind::Codex => {
-                            self.run_codex_turn(opts, selection, &admission, cancel)
-                                .await
+                            Box::pin(self.run_codex_turn(opts, selection, &admission, cancel)).await
                         }
                         RuntimeKind::ClaudeCode => {
-                            self.run_claude_turn(opts, selection, &admission, cancel)
+                            Box::pin(self.run_claude_turn(opts, selection, &admission, cancel))
                                 .await
                         }
                         RuntimeKind::Acp => {
-                            self.run_acp_turn(opts, selection, &admission, cancel).await
+                            Box::pin(self.run_acp_turn(opts, selection, &admission, cancel)).await
                         }
                         RuntimeKind::Peer => unreachable!(),
                     }
@@ -3192,15 +3193,16 @@ impl ProjectAgentRunner {
                     TURN_CONVERSATION.scope(opts.conversation_id.to_owned(), async {
                         match selection.binding.kind {
                             RuntimeKind::Codex => {
-                                self.run_codex_turn(opts, selection, &admission, &token)
+                                Box::pin(self.run_codex_turn(opts, selection, &admission, &token))
                                     .await
                             }
                             RuntimeKind::ClaudeCode => {
-                                self.run_claude_turn(opts, selection, &admission, &token)
+                                Box::pin(self.run_claude_turn(opts, selection, &admission, &token))
                                     .await
                             }
                             RuntimeKind::Acp => {
-                                self.run_acp_turn(opts, selection, &admission, &token).await
+                                Box::pin(self.run_acp_turn(opts, selection, &admission, &token))
+                                    .await
                             }
                             RuntimeKind::Peer => unreachable!(),
                         }
@@ -4337,6 +4339,12 @@ impl ProjectAgentRunner {
             committed_message_ids.push(None);
         }
 
+        let roster_data = (logical
+            .as_ref()
+            .is_some_and(|t| t.roster_user || t.task.is_some())
+            && isolated.is_none()
+            && !group_context)
+            .then(|| crate::subagent_roster::facts(&self.data_home, opts.workspace_id));
         let host_surface = self.supervisor.surface_str();
         let interactive_publishing_available =
             self.supervisor.is_interactive_publishing_available();
@@ -4377,6 +4385,11 @@ impl ProjectAgentRunner {
             let prior = self.context_tracker.prior(&context_id, epoch);
             crate::system_context::assemble_thread_context(
                 &ProjectAgentContextInput {
+                    pending_decisions: logical
+                        .as_ref()
+                        .and_then(|t| t.owner_reply.as_ref())
+                        .map(|r| r.context.as_str()),
+                    subagent_roster: roster_data.as_deref(),
                     workspace_id: opts.workspace_id,
                     workspace_path: &opts.workspace_path.to_string_lossy(),
                     bot_name,
@@ -4724,6 +4737,39 @@ impl ProjectAgentRunner {
             {
                 capabilities.retain(|id| id != "local.matter.matter_create");
             }
+            if !logical.as_ref().is_some_and(|t| {
+                t.owner_reply.is_some() && t.task.as_ref().map(|(id, _)| id) == thread.as_ref()
+            }) || isolated.is_some()
+                || remote
+            {
+                capabilities.retain(|id| id != "local.matter.matter_cite_reply");
+            }
+            capabilities.retain(|id| {
+                !id.starts_with("local.group.")
+                    || (!remote
+                        && isolated.is_none()
+                        && thread.is_none()
+                        && opts.holds_lease
+                        && opts.kind == "user"
+                        && !current_input_anchors.is_empty()
+                        && logical
+                            .as_ref()
+                            .and_then(|t| t.group_access.as_ref())
+                            .is_some_and(|a| {
+                                a.writes()
+                                    || matches!(
+                                        id.as_str(),
+                                        "local.group.read" | "local.group.list"
+                                    )
+                            }))
+            });
+            if !logical.as_ref().is_some_and(|t| t.roster_user)
+                || isolated.is_some()
+                || thread.is_some()
+                || current_input_anchors.is_empty()
+            {
+                capabilities.retain(|id| !id.starts_with("local.bot.roster_"));
+            }
             if non_git_global {
                 capabilities.retain(|id| id != "local.git.query");
             }
@@ -4759,7 +4805,7 @@ impl ProjectAgentRunner {
             {
                 capabilities.retain(|id| ceiling.contains(id));
             }
-            if group_context {
+            if group_context && isolated.is_none_or(|ctx| ctx.capability_ceiling.is_none()) {
                 capabilities.push("local.interaction.request_user_input".into());
             }
             if thread.is_some() {
@@ -4820,6 +4866,18 @@ impl ProjectAgentRunner {
             Err(error) => return Err(error.into()),
         };
         if let Some(executor) = &mut direct {
+            if !remote
+                && isolated.is_none()
+                && recovered_approval.is_none()
+                && opts.kind == "user"
+                && current_input_anchors.len() == 1
+                && opts.user_inputs.len() == 1
+            {
+                let owner = &opts.user_inputs[0];
+                if matches!(owner.surface.as_str(), "desktop" | "quick_chat" | "tui") {
+                    executor.bind_file_instruction(&owner.input_id, &owner.text);
+                }
+            }
             if global {
                 executor.require_global_local_approval();
             }
@@ -5628,7 +5686,10 @@ impl ProjectAgentRunner {
                     && direct_result.admitted_at.is_some()
                     && (matches!(
                         cap_id.as_str(),
-                        "local.file.write" | "local.file.edit" | "local.shell.exec"
+                        "local.file.write"
+                            | "local.file.edit"
+                            | "local.file.trash"
+                            | "local.shell.exec"
                     ) || cap_id.starts_with("local.mcp."))
                 {
                     let refreshed = crate::matter::memory::budgeted_prompt_indexes(
@@ -5808,7 +5869,10 @@ impl ProjectAgentRunner {
                 let native_args = if result["status"] == "denied"
                     && (matches!(
                         cap_id.as_str(),
-                        "local.file.write" | "local.file.edit" | "local.shell.exec"
+                        "local.file.write"
+                            | "local.file.edit"
+                            | "local.file.trash"
+                            | "local.shell.exec"
                     ) || memory_secret_reason(&native_args).is_some()
                         || peer_store::memory_markdown::redact_credential_text(&native_args)
                             != native_args

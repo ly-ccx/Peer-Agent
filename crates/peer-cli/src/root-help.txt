@@ -1,6 +1,7 @@
 Usage:
   peer                      Open this project bot or the built-in global Peer bot
   peer --global             Open the global Peer bot, even when hidden
+  peer bot roster <list|upsert|remove>  Manage worker profiles in a managed lead turn
   peer bots [--json]        Browse your bots (or list as JSON; `--standalone` skips daemon)
   peer bots session <show|decide> <id>
   peer bots matter <list|show|comment>

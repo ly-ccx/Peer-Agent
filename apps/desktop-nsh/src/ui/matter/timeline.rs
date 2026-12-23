@@ -19,6 +19,7 @@ use nsh_core::{
     element::{element_ref, scroll, timer},
     geometry::px,
 };
+#[cfg(test)]
 use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
@@ -28,7 +29,7 @@ use std::{
 };
 pub(super) struct Host {
     pub name: String,
-    avatar: BotAvatarSpec,
+    pub(super) avatar: BotAvatarSpec,
     approvals: Vec<Pending>,
 }
 impl Host {
@@ -62,6 +63,112 @@ impl Host {
         host
     }
 }
+fn covered(e: &Event, d: &Detail) -> bool {
+    if !matches!(e.actor.as_str(), "host" | "system")
+        || e.blocking
+        || !e.evidence_refs.is_empty()
+        || !e.closing_blockers.is_empty()
+        || !e.must_fix.is_empty()
+        || e.reply_to.is_some()
+    {
+        return false;
+    }
+    // Settlements may carry only a result receipt. Never infer a match by
+    // proximity, text, or session alone across follow-up epochs.
+    let Some(r) = d.runs.iter().find(|r| match &e.run_id {
+        Some(id) => !id.is_empty() && *id == r.run_id,
+        None => {
+            e.kind == "run_settled"
+                && r.result_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty() && e.facts["ref"] == id)
+        }
+    }) else {
+        return false;
+    };
+    let known = |keys: &[&str]| {
+        e.facts.as_object().is_none_or(|o| {
+            o.iter()
+                .all(|(k, v)| v.is_null() || keys.contains(&k.as_str()))
+        })
+    };
+    match e.kind.as_str() {
+        "run_started" => {
+            matches!(
+                e.raw_body.as_deref(),
+                None | Some("Run started." | "Run recorded." | "开始执行" | "开始执行。")
+            ) && e
+                .artifact_path
+                .as_ref()
+                .is_none_or(|p| p.rsplit(['/', '\\']).next() == Some("spec.md"))
+                && e.facts["sessionId"]
+                    .as_str()
+                    .is_none_or(|s| s == r.session_id)
+                && known(&[
+                    "runId",
+                    "sessionId",
+                    "executionContract",
+                    "contractDigest",
+                    "parentContractDigest",
+                    "previousRunId",
+                ])
+        }
+        "run_settled" => {
+            matches!(
+                e.raw_body.as_deref(),
+                None | Some("执行结束" | "执行结束。" | "Run finished.")
+            ) && e.artifact_path.is_none()
+                && !r.is_active()
+                && !r.is_failed()
+                && (matches!(
+                    r.state.as_str(),
+                    "done" | "completed" | "success" | "succeeded" | "delivered"
+                ) || matches!(
+                    r.host_status.as_deref(),
+                    Some("result_ready" | "accepted" | "completed")
+                ))
+                && known(&["runId", "ref"])
+        }
+        "status_changed" => {
+            let phases = [
+                "previousState",
+                "previousHostStatus",
+                "from",
+                "to",
+                "hostStatus",
+                "state",
+                "status",
+                "toStatus",
+            ];
+            let progress = matches!(e.body.as_str(), "进行中" | "进行中。")
+                && phases.iter().all(|k| {
+                    e.facts[*k].is_null()
+                        || matches!(
+                            e.facts[*k].as_str(),
+                            Some("queued" | "running" | "verifying" | "in_progress")
+                        )
+                });
+            e.artifact_path.is_none()
+                && (progress
+                    || (e.raw_body.is_none()
+                        && e.facts["from"] == e.facts["to"]
+                        && e.facts["to"] == r.state
+                        && matches!(r.state.as_str(), "running" | "completed")))
+                && known(&[
+                    "runId",
+                    "previousState",
+                    "previousHostStatus",
+                    "from",
+                    "to",
+                    "hostStatus",
+                    "state",
+                    "status",
+                    "toStatus",
+                ])
+        }
+        _ => false,
+    }
+}
 fn substantive(e: &Event) -> bool {
     !e.evidence_refs.is_empty()
         || !e.closing_blockers.is_empty()
@@ -92,7 +199,7 @@ fn substantive(e: &Event) -> bool {
 enum Kind<'a> {
     Event(&'a Event),
     Run(&'a MatterRunItem, bool),
-    Decision(DecisionGateCardModel),
+    Decision(Box<DecisionGateCardModel>),
     Approval(&'a Pending),
     Report,
 }
@@ -104,23 +211,34 @@ struct Row<'a> {
 }
 fn rows<'a>(d: &'a Detail, host: &'a Host) -> Vec<Row<'a>> {
     let mut out = vec![];
+    let resolved = d
+        .activities
+        .iter()
+        .filter(|e| e.kind == "decision_answered")
+        .filter_map(|e| e.reply_to.as_deref())
+        .collect::<std::collections::HashSet<_>>();
     for ev in &d.activities {
-        if ev.kind == "matter_created" || ev.kind == "created" {
+        if covered(ev, d) {
             continue;
         }
-        if matches!(ev.kind.as_str(), "run_started" | "run_settled")
-            && d.runs.iter().any(|r| Some(&r.run_id) == ev.run_id.as_ref())
-            && !substantive(ev)
+        if ev.kind == "decision_answered"
+            && d.last_answered_gate
+                .as_ref()
+                .is_some_and(|g| ev.reply_to.as_ref() == Some(&g.gate_id))
+            && ev.artifact_path.is_none()
+            && ev.evidence_refs.is_empty()
+            && !ev.blocking
+            && ev.closing_blockers.is_empty()
         {
             continue;
         }
         if matches!(
             ev.kind.as_str(),
             "needs_you" | "decision_asked" | "decision_requested"
-        ) && d
-            .open_gate
-            .as_ref()
-            .is_some_and(|g| g.gate_id == ev.activity_id)
+        ) && (resolved.contains(ev.activity_id.as_str())
+            || d.open_gate
+                .as_ref()
+                .is_some_and(|g| g.gate_id == ev.activity_id))
         {
             continue;
         }
@@ -152,7 +270,7 @@ fn rows<'a>(d: &'a Detail, host: &'a Host) -> Vec<Row<'a>> {
                 .cloned()
                 .or_else(|| event.map(|e| e.created_at.clone()))
                 .unwrap_or_default();
-            if !finished && !r.is_active() && stamp.is_empty() {
+            if !finished && !r.is_active() && stamp.is_empty() && event.is_none() {
                 continue;
             }
             out.push(Row {
@@ -175,41 +293,20 @@ fn rows<'a>(d: &'a Detail, host: &'a Host) -> Vec<Row<'a>> {
             kind: Kind::Report,
         });
     }
-    if let Some(g) = &d.open_gate
-        && !d.is_terminal()
+    for (i, card) in crate::state::decisions::index::cards(d)
+        .into_iter()
+        .enumerate()
     {
-        let mut gates = vec![];
-        if d.decision_source["gateId"] == g.gate_id {
-            for q in d.decision_source["questions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                let mut src = d.decision_source.clone();
-                src["questions"] = json!([q]);
-                if let Some(card) = crate::rpc::matter::decode_gate(&src, &d.matter_id) {
-                    gates.push(card);
-                }
-            }
-        }
-        if gates.is_empty() {
-            gates.push(g.clone())
-        }
-        for (i, card) in gates.into_iter().enumerate() {
-            out.push(Row {
-                stamp: d.decision_source["createdAt"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .into(),
-                seq: i as i64,
-                id: format!("decision:{}:{}", card.gate_id, card.question_id),
-                kind: Kind::Decision(card),
-            });
-        }
+        out.push(Row {
+            stamp: card.created_at.clone(),
+            seq: i as i64,
+            id: card.row_id(),
+            kind: Kind::Decision(Box::new(card)),
+        });
     }
     for a in &host.approvals {
         out.push(Row {
-            stamp: String::new(),
+            stamp: a.created_at.clone(),
             seq: i64::MAX,
             id: format!("approval:{}", a.id),
             kind: Kind::Approval(a),
@@ -223,6 +320,9 @@ fn rows<'a>(d: &'a Detail, host: &'a Host) -> Vec<Row<'a>> {
         )
     });
     out
+}
+fn jump_visible(content: f32, viewport: f32, offset: f32) -> bool {
+    viewport > 0. && content > viewport && (content - viewport - offset).max(0.) > 80.
 }
 fn next(index: usize, len: usize, forward: bool) -> usize {
     (index + if forward { 1 } else { len - 1 }) % len
@@ -240,7 +340,18 @@ pub(super) fn feed(
     let strings = UiStrings::for_locale(locale);
     let p = theme.get().palette();
     let handle = element_ref();
-    let away = signal(anchor.is_some());
+    let away = signal(false);
+    let content = signal(0f32);
+    let viewport = signal(0f32);
+    let offset = signal(0f32);
+    let capture = super::fixture::suite("r35-right-timeline-scrolled-jump-btn");
+    effect(move || {
+        let (h, v, y) = (content.get(), viewport.get(), offset.get());
+        let show = jump_visible(h, v, y);
+        if away.get_untracked() != show {
+            away.set(show)
+        }
+    });
     let selected = signal(0usize);
     let highlight = signal(None::<usize>);
     let mut entries = Vec::new();
@@ -270,32 +381,62 @@ pub(super) fn feed(
             Kind::Run(r, false) => {
                 let select = c.on_select_run.clone();
                 let key = r.route_key(&d.workspace_id);
-                process(
+                let start = process(
                     theme,
                     Icon::AgentOrbit,
                     format!("{} 启动了子 Agent · {}", host.name, r.role_label),
                     time,
                 )
                 .cursor_pointer()
-                .on_press(move || select(key.clone()))
+                .on_press(move || select(key.clone()));
+                let line = view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(start.flex_1().min_w_0());
+                let mut attachments = view().flex_col().gap(px(4.)).flex_shrink_0();
+                let mut linked = std::collections::HashSet::new();
+                for file in d
+                    .activities
+                    .iter()
+                    .filter(|e| {
+                        e.kind == "run_started"
+                            && e.run_id.as_ref() == Some(&r.run_id)
+                            && covered(e, d)
+                            && e.artifact_path.is_some()
+                    })
+                    .filter_map(|e| e.artifact_path.clone())
+                    .filter(|file| linked.insert(file.clone()))
+                {
+                    let open = c.on_open_evidence_file.clone();
+                    let (_, hint) = associations::file_label(d, &file);
+                    // The adjacent run already identifies the round.
+                    attachments = attachments.child(
+                        associations::action(theme, "任务约定 spec.md", move || {
+                            open(file.clone())
+                        })
+                        .tooltip(associations::tooltip(theme, hint.clone()))
+                        .label(hint),
+                    );
+                }
+                line.when(!linked.is_empty(), |row| row.child(attachments))
             }
             Kind::Run(r, true) => {
-                let select = c.on_select_run.clone();
-                let key = r.route_key(&d.workspace_id);
                 let (icon, color, label) = if r.is_failed() {
                     (Icon::Warning, p.state_danger, "执行异常")
                 } else if matches!(
                     r.state.as_str(),
                     "done" | "completed" | "succeeded" | "success" | "delivered"
+                ) || matches!(
+                    r.host_status.as_deref(),
+                    Some("result_ready" | "completed" | "delivered")
                 ) {
                     (Icon::Check, p.state_success, "已完成")
                 } else {
                     (Icon::Clock, p.graphite_mute, "已结束")
                 };
                 let mut card = paper(theme)
-                    .cursor_pointer()
-                    .label(format!("查看执行现场 · {}", r.role_label))
-                    .on_press(move || select(key.clone()))
                     .child(author(theme, host, None, time, None))
                     .child(
                         view()
@@ -311,23 +452,100 @@ pub(super) fn feed(
                                 ),
                             ),
                     );
-                if !r.summary.is_empty() {
+                if r.is_failed() || !r.summary.is_empty() {
+                    let summary = if r.is_failed() {
+                        crate::state::failure::present(
+                            r.failure_code.as_deref().unwrap_or_default(),
+                            "",
+                            true,
+                            strings.locale.is_zh(),
+                        )
+                        .title
+                        .to_owned()
+                    } else {
+                        r.summary.clone()
+                    };
                     card = card.child(
                         view().pl(px(21.)).child(
-                            text(r.summary.clone())
+                            text(summary)
                                 .line_height(px(17.))
                                 .text_color(p.graphite_soft)
                                 .text_size(px(11.5)),
                         ),
                     );
                 }
+                let mut actions = view().w_full().flex_row().items_center().gap(px(6.));
                 if let Some(path) = r.report_path.clone() {
                     let open = c.on_open_evidence_file.clone();
-                    card = card.child(associations::action(theme, "查看报告", move || {
-                        open(path.clone())
-                    }));
+                    actions =
+                        actions.child(associations::action(theme, "查看报告", move || {
+                            open(path.clone())
+                        }));
                 }
+                let select = c.on_select_run.clone();
+                let key = r.route_key(&d.workspace_id);
+                if c.selected_run.as_ref() == Some(&r.run_id)
+                    && let Some(show) = c.on_selected_trace.clone()
+                {
+                    actions =
+                        actions.child(associations::action(theme, "过程记录", move || show()));
+                } else {
+                    actions =
+                        actions.child(associations::action(theme, "执行现场", move || {
+                            select(key.clone())
+                        }));
+                }
+                if let Some((route, session)) = &d.review_target
+                    && route == &r.route_key(&d.workspace_id)
+                    && let Some(params) = r
+                        .review_key(&d.workspace_id)
+                        .review(session, &crate::ui::shell::next_op_id("verify"))
+                {
+                    let b =
+                        use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
+                    let ws = d.workspace_id.clone();
+                    let mid = d.matter_id.clone();
+                    let locked = Cell::new(false);
+                    let verify = move || {
+                        if locked.replace(true) {
+                            return;
+                        }
+                        b.send_worker_command(crate::state::AppCommand::ReverifyMatterSession {
+                            workspace_id: ws.clone(),
+                            matter_id: mid.clone(),
+                            params: params.clone(),
+                        });
+                    };
+                    if crate::ui::columns::current().right() < 300.
+                        && let Some(air) =
+                            use_context::<crate::ui::airspace::OverlayAirspaceCoordinator>()
+                    {
+                        actions = actions.child(
+                            associations::menu_button(
+                                air,
+                                "更多",
+                                vec![crate::ui::native_menu::Item::new("重新核验", verify)],
+                            )
+                            .h(px(26.))
+                            .px(px(7.))
+                            .rounded(px(7.))
+                            .bg(p.control_fill)
+                            .child(peer_icon(
+                                Icon::Ellipsis,
+                                14.,
+                                p.graphite_base,
+                            )),
+                        );
+                    } else {
+                        actions = actions.child(associations::action(theme, "重新核验", verify));
+                    }
+                }
+                card = card.child(actions);
                 card
+            }
+            Kind::Event(e) if matches!(e.kind.as_str(), "matter_created" | "created") => {
+                let label = format!("{} 创建了此任务", host.name);
+                paper(theme).child(author(theme, host, Some(&label), time, None))
             }
             Kind::Event(e) if !substantive(e) => {
                 let icon = match e.kind.as_str() {
@@ -354,9 +572,10 @@ pub(super) fn feed(
                     host,
                     identity,
                     time,
-                    Some((matter_composer::key(d, None), content.clone())),
+                    (e.actor_label != "系统" && e.raw_body.is_some())
+                        .then(|| (matter_composer::key(d, None), content.clone())),
                 ));
-                if matches!(e.kind.as_str(), "decision_answered" | "owner_reply") {
+                if e.kind == "decision_answered" {
                     card = card.child(
                         text("已拍板")
                             .text_size(px(11.))
@@ -377,55 +596,61 @@ pub(super) fn feed(
                 for file in e.evidence_refs.iter().chain(e.artifact_path.iter()) {
                     let open = c.on_open_evidence_file.clone();
                     let file = file.clone();
-                    card = card.child(associations::action(theme, file.clone(), move || {
-                        open(file.clone())
-                    }));
+                    let (label, hint) = associations::file_label(d, &file);
+                    card = card.child(
+                        associations::action(theme, label, move || open(file.clone()))
+                            .tooltip(associations::tooltip(theme, hint.clone()))
+                            .label(hint),
+                    );
                 }
                 card
             }
             Kind::Decision(g) => {
-                let saved = d.decision_answers.get(&g.question_id);
-                pending = saved.is_none()
-                    || d.decision_answers.len()
-                        == d.decision_source["questions"]
-                            .as_array()
-                            .map_or(0, Vec::len);
-                let mut card = paper(theme)
-                    .border_l(px(3.))
-                    .border_color(p.state_warn)
-                    .child(author(theme, host, None, time, None))
-                    .child(
-                        text(if saved.is_some() {
-                            "已选择 · 待整组提交"
-                        } else {
-                            "需要你拍板"
-                        })
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.state_warn)
-                        .text_size(px(11.5)),
-                    );
-                if let Some(v) = saved {
-                    let label = g
-                        .options
-                        .iter()
-                        .find(|o| v["optionId"] == o.id)
-                        .map(|o| o.label.as_str())
-                        .or(v["text"].as_str())
-                        .unwrap_or_default();
-                    card = card.child(
-                        text(label.to_owned())
-                            .text_size(px(12.))
-                            .text_color(p.graphite_soft),
-                    );
+                use crate::rpc::DecisionGateStatus as Status;
+                pending = matches!(g.status, Status::Open | Status::Staged);
+                let card = paper(theme);
+                if g.status == Status::UnknownPending {
+                    let b =
+                        use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
+                    let ws = d.workspace_id.clone();
+                    let mid = d.matter_id.clone();
+                    card.child(secondary_button(
+                        theme,
+                        "重新同步",
+                        Some(Icon::Refresh),
+                        move || {
+                            b.send_worker_command(crate::state::AppCommand::LoadMatterDetail {
+                                workspace_id: ws.clone(),
+                                matter_id: mid.clone(),
+                            })
+                        },
+                    ))
+                } else if pending {
+                    card.child(author(theme, host, None, time, None))
+                        .child(decision_badge(theme, false))
+                        .child(cards::decision_gate_focus_card(
+                            theme, strings, &g, &c.focus,
+                        ))
+                } else {
+                    let prefix = match g.status {
+                        Status::Answered => "已拍板",
+                        Status::Staged => "已选，等待其他问题",
+                        _ => "正在同步决定",
+                    };
+                    card.child(
+                        text(format!(
+                            "{prefix} · {}",
+                            g.answered_summary.unwrap_or_default()
+                        ))
+                        .text_size(px(12.))
+                        .text_color(p.graphite_base),
+                    )
                 }
-                card.child(cards::decision_gate_focus_card(
-                    theme, strings, &g, &c.focus,
-                ))
             }
             Kind::Approval(a) => {
                 pending = true;
                 let b = use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
-                view().border_l(px(3.)).border_color(p.state_warn).child(
+                paper(theme).child(decision_badge(theme, false)).child(
                     crate::ui::conversation::approvals::approval_card(
                         theme,
                         strings,
@@ -477,6 +702,8 @@ pub(super) fn feed(
                         handle.scroll_to_offset(px((y + delta).max(0.)), false);
                     }
                 })
+                .w_full()
+                .min_w_0()
                 .child(node),
         );
     }
@@ -513,11 +740,14 @@ pub(super) fn feed(
         .flex_1()
         .min_h_0()
         .element_ref(&handle)
+        .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| viewport.set(b.size.height.0))
         .on_scroll(move |e: &ScrollEvent| {
             let up = e.content_size.height.0 - e.size.height.0 - e.offset.y.0 > 40.;
-            if away.get_untracked() != up {
-                away.set(up);
-            }
+            batch(|| {
+                content.set(e.content_size.height.0);
+                viewport.set(e.size.height.0);
+                offset.set(e.offset.y.0);
+            });
             let pos = positions
                 .borrow()
                 .iter()
@@ -527,37 +757,41 @@ pub(super) fn feed(
             remember(if up { pos } else { None });
         })
         .child(
-            body.on_layout(move |_: &nsh_core::Bounds<nsh_core::Points>| {
-                if anchor.is_none() && restore.replace(false) {
+            body.on_layout(move |bounds: &nsh_core::Bounds<nsh_core::Points>| {
+                content.set(bounds.size.height.0);
+                if !capture && anchor.is_none() && restore.replace(false) {
                     handle.scroll_to_end(false);
                 }
             }),
         );
-    let frame = view()
-        .relative()
-        .flex_1()
-        .min_h_0()
-        .child(feed)
-        .child(dynamic(move || {
-            away.get().then(|| {
-                view()
-                    .absolute()
-                    .right(px(16.))
-                    .bottom(px(5.))
-                    .rounded(px(9.))
-                    .bg(p.paper_raised)
-                    .shadow(card_shadow(theme.get()))
-                    .child(icon_button(
-                        theme,
-                        Icon::ArrowDown,
-                        14.,
-                        28.,
-                        "回到最新",
-                        || false,
-                        move || handle.scroll_to_end(!crate::ui::motion::reduced()),
-                    ))
-            })
-        }));
+    let frame = view().flex_col().flex_1().min_h_0().child(feed).child(
+        view()
+            .w_full()
+            .flex_shrink_0()
+            .flex_row()
+            .justify_end()
+            .items_center()
+            .pr(px(16.))
+            .h(px(36.))
+            .child(dynamic(move || {
+                away.get().then(|| {
+                    view()
+                        .test_id("matter-jump-bottom")
+                        .rounded(px(14.))
+                        .bg(p.paper_raised)
+                        .shadow(card_shadow(theme.get()))
+                        .child(icon_button(
+                            theme,
+                            Icon::ArrowDown,
+                            14.,
+                            28.,
+                            "回到最新",
+                            || false,
+                            move || handle.scroll_to_end(!crate::ui::motion::reduced()),
+                        ))
+                })
+            })),
+    );
     let mut nav = view().flex_row().items_center();
     let count = jumps.len();
     if count > 0 {
@@ -600,6 +834,25 @@ pub(super) fn feed(
         }
     }
     (frame, nav)
+}
+fn decision_badge(theme: Signal<FrostTheme>, selected: bool) -> View {
+    let p = theme.get().palette();
+    view()
+        .self_start()
+        .px(px(9.))
+        .py(px(4.))
+        .rounded(px(20.))
+        .bg(p.state_warn_soft)
+        .child(
+            text(if selected {
+                "已选择 · 待整组提交"
+            } else {
+                "需要你拍板"
+            })
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.state_warn)
+            .text_size(px(11.5)),
+        )
 }
 fn paper(theme: Signal<FrostTheme>) -> View {
     let t = theme.get();
@@ -672,8 +925,8 @@ fn process(theme: Signal<FrostTheme>, icon: Icon, label: String, time: String) -
     view()
         .flex_row()
         .gap(px(7.))
-        .px(px(3.))
         .py(px(2.))
+        .label(label.clone())
         .child(peer_icon(icon, 16., p.graphite_mute))
         .child(
             view()
@@ -700,10 +953,10 @@ fn collapsible(theme: Signal<FrostTheme>, strings: UiStrings, body: String) -> V
         .child(
             view()
                 .overflow_hidden()
-                .style_with(move |s| if open.get() { s } else { s.max_h(px(86.)) })
+                .style_with(move |s| if open.get() { s } else { s.max_h(px(102.)) })
                 .child(super::prose(theme, strings, &body).on_layout(
                     move |b: &nsh_core::Bounds<nsh_core::Points>| {
-                        let v = b.size.height.0 > 86.;
+                        let v = b.size.height.0 > 102.;
                         if long.get_untracked() != v {
                             long.set(v);
                         }
@@ -760,4 +1013,202 @@ fn chronological_and_pending_navigation() {
     assert!(substantive(&d.activities[2]));
     assert_eq!(next(0, 2, false), 1);
     assert_eq!(next(1, 2, true), 0);
+}
+
+#[test]
+fn one_question_and_receipt_across_independent_ledgers() {
+    use crate::rpc::matter::{decode_matter_events, merge_matter_events};
+    let host = Host {
+        name: "Bot".into(),
+        avatar: BotAvatarSpec::global_peer(),
+        approvals: vec![],
+    };
+    let mut d = Detail {
+        decision_source: json!({"gateId":"g","status":"open","questions":[{"questionId":"q","prompt":"Choose"}]}),
+        ..Default::default()
+    };
+    d.open_gate = crate::rpc::matter::decode_gate(&d.decision_source, "m");
+    merge_matter_events(
+        &mut d,
+        decode_matter_events(&json!({"activityPage":{"items":[
+        {"activityId":"ask-hash","kind":"decision_asked","payload":{"gateId":"g"}}]}})),
+    );
+    merge_matter_events(
+        &mut d,
+        decode_matter_events(&json!({"events":[
+        {"eventId":"g","kind":"needs_you","blocking":true,"payload":{"gateId":"g"}}]})),
+    );
+    assert!(matches!(
+        rows(&d, &host).as_slice(),
+        [Row {
+            kind: Kind::Decision(_),
+            ..
+        }]
+    ));
+    d.open_gate = None;
+    merge_matter_events(
+        &mut d,
+        decode_matter_events(&json!({"events":[
+        {"eventId":"r","kind":"owner_reply","replyTo":"g","body":"Choice","payload":{"gateId":"g"}}]})),
+    );
+    merge_matter_events(
+        &mut d,
+        decode_matter_events(&json!({"activityPage":{"items":[
+        {"activityId":"reply-hash","kind":"decision_answered","body":"Choice","payload":{"gateId":"g"}}]}})),
+    );
+    assert!(
+        matches!(rows(&d,&host).as_slice(), [Row{kind:Kind::Event(e),..}] if e.kind=="decision_answered" && e.body=="Choice" && !e.blocking)
+    );
+}
+
+#[test]
+fn jump_threshold_is_strict_and_overscroll_is_clamped() {
+    for gap in [0., 40., 80., 81.] {
+        assert_eq!(jump_visible(500., 300., 200. - gap), gap > 80.);
+    }
+    assert!(!jump_visible(100., 300., -300.));
+    assert!(!jump_visible(400., 300., 120.));
+}
+
+#[test]
+fn exact_success_only_and_no_collapsing_owner_notes_or_blockers() {
+    let d = Detail {
+        runs: vec![MatterRunItem {
+            run_id: "a".into(),
+            state: "completed".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for (kind, actor, body, facts, hide) in [
+        (
+            "run_started",
+            "host",
+            "Run started.",
+            json!({"runId":"a"}),
+            true,
+        ),
+        (
+            "run_started",
+            "owner",
+            "Run started.",
+            json!({"runId":"a"}),
+            false,
+        ),
+        ("run_started", "host", "Extra", json!({"runId":"a"}), false),
+        ("run_started", "host", "", json!({"runId":"b"}), false),
+        (
+            "run_settled",
+            "host",
+            "",
+            json!({"runId":"a","ref":"result"}),
+            true,
+        ),
+        ("run_settled", "host", "", json!({"ref":"unknown"}), false),
+        (
+            "run_settled",
+            "host",
+            "",
+            json!({"runId":"a","state":"cancelled"}),
+            false,
+        ),
+        (
+            "run_settled",
+            "host",
+            "",
+            json!({"runId":"a","reason":"failed"}),
+            false,
+        ),
+        (
+            "status_changed",
+            "host",
+            "",
+            json!({"runId":"a","from":"completed","to":"completed"}),
+            true,
+        ),
+        (
+            "status_changed",
+            "host",
+            "",
+            json!({"runId":"a","state":"blocked"}),
+            false,
+        ),
+        (
+            "status_changed",
+            "host",
+            "",
+            json!({"runId":"a","state":"effect_unknown"}),
+            false,
+        ),
+    ] {
+        let ev = crate::rpc::decode_matter_events(
+            &json!({"events":[{"kind":kind,"authorRole":actor,"body":body,"payload":facts}]}),
+        )
+        .remove(0);
+        assert_eq!(covered(&ev, &d), hide, "{ev:?}");
+        if facts["state"] == "blocked" {
+            assert_eq!(ev.body, "执行受阻");
+        }
+        if actor == "owner" {
+            assert_eq!(ev.body, body);
+        }
+    }
+}
+
+#[test]
+fn legacy_host_transitions_fold_only_with_their_run_and_keep_the_spec() {
+    let d = Detail {
+        runs: vec![MatterRunItem {
+            run_id: "r".into(),
+            session_id: "s".into(),
+            result_id: Some("result".into()),
+            state: "settled".into(),
+            host_status: Some("result_ready".into()),
+            ..Default::default()
+        }],
+        activities: crate::rpc::decode_matter_events(&json!({"events":[
+            {"seq":1,"kind":"run_started","authorRole":"host","body":"开始执行","artifactPath":"runs/r/spec.md","payload":{"runId":"r","sessionId":"s","executionContract":{},"contractDigest":"hash"}},
+            {"seq":2,"kind":"status_changed","actorKind":"host","payload":{"runId":"r","previousState":"queued","previousHostStatus":"queued","from":"queued","to":"running","hostStatus":"running","state":"running"}},
+            {"seq":3,"kind":"status_changed","actorKind":"host","runId":"r","body":"进行中"},
+            {"seq":4,"kind":"run_settled","actorKind":"host","body":"执行结束","payload":{"ref":"result"}},
+            {"seq":5,"kind":"reply","authorRole":"owner","runId":"r","body":"进行中"},
+            {"seq":6,"kind":"run_started","authorRole":"host","body":"开始执行","artifactPath":"other.md","runId":"r"},
+            {"seq":7,"kind":"status_changed","actorKind":"host","runId":"r","body":"进行中","payload":{"reason":"approval"}},
+            {"seq":8,"kind":"decision_answered","authorRole":"owner","body":"继续"},
+            {"seq":9,"kind":"status_changed","actorKind":"host","runId":"r","body":"进行中","blocking":true},
+            {"seq":10,"kind":"run_settled","actorKind":"host","body":"执行结束","payload":{"ref":"other"}}
+        ]})),
+        ..Default::default()
+    };
+    let host = Host {
+        name: String::new(),
+        avatar: BotAvatarSpec::global_peer(),
+        approvals: vec![],
+    };
+    assert_eq!(d.activities.len(), 10);
+    assert_eq!(
+        d.activities
+            .iter()
+            .filter(|e| covered(e, &d))
+            .map(|e| e.seq)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        d.activities[0].artifact_path.as_deref(),
+        Some("runs/r/spec.md")
+    );
+    let visible = rows(&d, &host);
+    assert!(
+        visible
+            .iter()
+            .any(|row| matches!(row.kind, Kind::Run(_, false)))
+    );
+    assert_eq!(
+        visible
+            .iter()
+            .filter(|r| matches!(r.kind, Kind::Event(_)))
+            .count(),
+        6
+    );
 }

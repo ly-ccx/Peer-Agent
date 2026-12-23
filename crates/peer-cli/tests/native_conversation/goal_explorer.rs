@@ -186,7 +186,23 @@ fn public_goal_explorer_denies_outside_git_and_file_reads_even_under_full_access
         .flat_map(|message| message["permissionGrants"].as_array().into_iter().flatten())
         .filter(|grant| grant["reason"] == "explorer_scope_denied" && grant["granted"] == false)
         .count();
-    assert_eq!(denied, 4);
+    // Three concrete external targets fail the Explorer scope check. A
+    // symlink is not a resolvable target and cannot yield an execution grant.
+    assert_eq!(denied, 3);
+    let invalid = history
+        .history
+        .messages
+        .iter()
+        .flat_map(|message| message["segments"].as_array().into_iter().flatten())
+        .filter(|segment| segment["tool"] == "search_files")
+        .map(|segment| &segment["result"])
+        .collect::<Vec<_>>();
+    assert_eq!(invalid.len(), 1, "{:?}", history.history.messages);
+    assert_eq!(
+        invalid[0]["error"]["code"], "protected_tool_target_denied",
+        "{invalid:?}"
+    );
+    assert_eq!(invalid[0]["evidence"]["dispatchOutcome"], "not_dispatched");
     assert!(!model.requests.lock().unwrap().iter().any(|request| {
         request
             .to_string()

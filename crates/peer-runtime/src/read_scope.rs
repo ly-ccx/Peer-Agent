@@ -7,6 +7,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) fn unavailable(capability: &str) -> &'static str {
+    match capability {
+        "local.git.query" => "git_path_not_found",
+        "local.shell.exec" | "local.file.list" => "directory_unavailable",
+        "local.search.aggregate" | "local.file.read" | "local.file.search" | "local.image.read" => {
+            "file_unavailable"
+        }
+        _ => "path_unavailable",
+    }
+}
+pub(crate) fn denial(capability: &str) -> HostError {
+    HostError(match capability {
+        "local.git.query" => "git_read_permission_denied",
+        "local.shell.exec" => "read_only_shell_denied",
+        _ => "file_read_permission_denied",
+    })
+}
+
 pub(crate) enum ReadScopeObservation {
     Resolved {
         scope: ResolvedReadScope,
@@ -18,6 +36,8 @@ pub(crate) enum ReadScopeObservation {
 struct ObservedPath {
     path: String,
     directory: bool,
+    #[cfg(unix)]
+    identity: (u64, u64),
 }
 
 enum PathError {
@@ -44,7 +64,28 @@ impl ObservedPath {
         Ok(Self {
             path,
             directory: meta.is_dir(),
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            },
         })
+    }
+
+    fn matches_workspace(&self, workspace: &Path) -> bool {
+        let actual = Path::new(&self.path);
+        if actual == workspace {
+            return true;
+        }
+        // macOS exposes temporary workspaces under /var and /tmp. Only
+        // normalize those system prefixes, never an alias within the suffix.
+        #[cfg(target_os = "macos")]
+        if (workspace.starts_with("/var") || workspace.starts_with("/tmp"))
+            && let Ok(relative) = workspace.strip_prefix("/")
+        {
+            return actual == Path::new("/private").join(relative);
+        }
+        false
     }
 
     fn workspace(path: &Path) -> Result<Self, HostError> {
@@ -59,6 +100,8 @@ impl ObservedPath {
 pub(crate) struct ResolvedReadScope {
     pub(crate) facts: LocalReadPermissionScope,
     directory: bool,
+    #[cfg(unix)]
+    identity: (u64, u64),
 }
 impl ResolvedReadScope {
     pub(crate) async fn observe(
@@ -76,12 +119,25 @@ impl ResolvedReadScope {
         capability: String,
         workspace: PathBuf,
     ) -> Result<Self, HostError> {
-        let target = ObservedPath::inspect(&path).map_err(|error| match error {
+        let root = ObservedPath::workspace(&workspace)?;
+        if !root.matches_workspace(&workspace) {
+            return Err(HostError("read_scope_changed"));
+        }
+        let observed = ObservedPath::inspect(&path);
+        let scope = Self::from_observation(
+            root,
+            capability.clone(),
+            workspace.to_string_lossy().into_owned(),
+        );
+        scope.validate()?;
+        let target = observed.map_err(|error| match error {
             PathError::Invalid => HostError("read_scope_invalid"),
-            PathError::Io(_) => HostError("git_path_not_found"),
+            PathError::Io(
+                ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::PermissionDenied,
+            ) => HostError(unavailable(&capability)),
+            PathError::Io(_) => HostError("read_scope_unavailable"),
         })?;
-        let workspace = ObservedPath::workspace(&workspace)?;
-        Ok(Self::from_observation(target, capability, workspace.path))
+        Ok(Self::from_observation(target, capability, scope.facts.path))
     }
 
     /// Only a failure to resolve the tool's own target can be settled as a
@@ -96,7 +152,7 @@ impl ResolvedReadScope {
             let workspace_root = || {
                 let root = ObservedPath::workspace(&workspace)
                     .map_err(|_| HostError("invalid_workspace"))?;
-                if Path::new(&root.path) != workspace {
+                if !root.matches_workspace(&workspace) {
                     return Err(HostError("read_scope_changed"));
                 }
                 Ok(root)
@@ -124,7 +180,8 @@ impl ResolvedReadScope {
                 Err(PathError::Io(_)) => return Err(HostError("read_scope_unavailable")),
             };
             // A root removed or redirected during observation is a host fault.
-            workspace_root()?;
+            Self::from_observation(root, capability, workspace.to_string_lossy().into_owned())
+                .validate()?;
             Ok(ReadScopeObservation::InvalidTarget(error))
         })
         .await
@@ -140,12 +197,21 @@ impl ResolvedReadScope {
                 workspace_path: Some(workspace),
             },
             directory: target.directory,
+            #[cfg(unix)]
+            identity: target.identity,
         }
     }
     pub(crate) fn validate(&self) -> Result<(), HostError> {
         let path = Path::new(&self.facts.path);
         let current = std::fs::canonicalize(path).map_err(|_| HostError("read_scope_changed"))?;
         let meta = std::fs::metadata(&current).map_err(|_| HostError("read_scope_changed"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) != self.identity {
+                return Err(HostError("read_scope_changed"));
+            }
+        }
         if current != path
             || meta.is_dir() != self.directory
             || (!self.directory && !meta.is_file())
@@ -172,6 +238,29 @@ impl ResolvedReadScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_temp_prefix_preserves_artifacts_but_replaced_roots_fail_closed() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let workspace = temp.path().join("Wendy Marvell");
+        std::fs::create_dir(&workspace).unwrap();
+        let observe = || {
+            ResolvedReadScope::observe_sync(
+                workspace.clone(),
+                "local.delegation.get_session".into(),
+                workspace.clone(),
+            )
+        };
+        let original = observe().unwrap();
+        let moved = temp.path().join("previous");
+        std::fs::rename(&workspace, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &workspace).unwrap();
+        assert_eq!(observe().err().unwrap().0, "read_scope_changed");
+        std::fs::remove_file(&workspace).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        assert_eq!(original.validate().unwrap_err().0, "read_scope_changed");
+    }
 
     #[tokio::test]
     async fn scoped_file_read_reports_unresolvable_targets_with_the_file_error() {

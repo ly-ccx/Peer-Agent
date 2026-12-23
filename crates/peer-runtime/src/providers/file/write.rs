@@ -25,6 +25,11 @@ impl FileEffect {
         materialization: &mut Option<peer_store::ResourceIdentity>,
         changed: &mut bool,
     ) -> Result<Value, HostError> {
+        if let Some(plan) = &self.file_review
+            && &review::freeze(&self.path, &self.args)? != plan
+        {
+            return Err(HostError("file_changed"));
+        }
         let previous = if self.path.exists() {
             Some(read(&self.path)?)
         } else {
@@ -78,7 +83,27 @@ impl FileEffect {
             }
         }
         run.check()?;
+        if let Some(plan) = &self.file_review
+            && (plan["items"][0]["prior"].is_null() != previous.is_none()
+                || &review::freeze(&self.path, &self.args)? != plan)
+        {
+            return Err(HostError("file_changed"));
+        }
         let mut file = parent.open_leaf(previous.is_none())?;
+        #[cfg(unix)]
+        if let Some(plan) = &self.file_review
+            && previous.is_some()
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata().map_err(|_| HostError("file_changed"))?;
+            let prior = &plan["items"][0]["prior"];
+            if prior["id"].as_str().and_then(|s| s.parse().ok()) != Some(meta.ino())
+                || prior["device"].as_str().and_then(|s| s.parse().ok()) != Some(meta.dev())
+                || prior["sha256"] != previous.as_ref().unwrap().1
+            {
+                return Err(HostError("file_changed"));
+            }
+        }
         if previous.is_none() {
             *changed = true;
         }

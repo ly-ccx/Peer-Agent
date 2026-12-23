@@ -33,7 +33,7 @@ pub type AnswerDecisionCallback =
 #[derive(Clone)]
 pub struct FocusCardCallbacks {
     pub on_answer_decision: AnswerDecisionCallback,
-    pub on_retry_run: Rc<dyn Fn(String)>,
+    pub on_draft_rerun: Rc<dyn Fn()>,
     pub on_accept_delivery: Rc<dyn Fn()>,
     pub on_merge_worktree: Rc<dyn Fn()>,
     pub on_resolve_conflicts: Rc<dyn Fn()>,
@@ -92,7 +92,7 @@ pub(super) fn decision_gate_focus_card(
     callbacks: &FocusCardCallbacks,
 ) -> View {
     let p = theme.get().palette();
-    let free_text = signal(String::new());
+    let (free_text, edit) = crate::ui::conversation::cards::draft(gate);
 
     let mut card = view().flex_col().gap(px(8.)).child(
         text(gate.prompt.clone())
@@ -113,6 +113,7 @@ pub(super) fn decision_gate_focus_card(
         let qid = gate.question_id.clone();
         let oid = opt.id.clone();
         let label = opt.label.clone();
+        let binding = gate.binding.clone();
         let btn = view()
             .w_full()
             .flex_row()
@@ -138,7 +139,7 @@ pub(super) fn decision_gate_focus_card(
                     qid.clone(),
                     Some(oid.clone()),
                     None,
-                    label.clone(),
+                    binding.clone(),
                 )
             });
         opts_col = opts_col.child(btn);
@@ -146,9 +147,24 @@ pub(super) fn decision_gate_focus_card(
     card = card.child(opts_col);
 
     if gate.allow_free_text {
+        let binding = gate.binding.clone();
         let cb = Rc::clone(&callbacks.on_answer_decision);
         let gid = gate.gate_id.clone();
         let qid = gate.question_id.clone();
+        let composing = signal(false);
+        let submit = move |val: &str| {
+            let txt = val.trim();
+            if !composing.get_untracked() && !txt.is_empty() {
+                cb(
+                    gid.clone(),
+                    qid.clone(),
+                    None,
+                    Some(txt.to_owned()),
+                    binding.clone(),
+                );
+            }
+        };
+        let enter = submit.clone();
         card = card.child(
             view()
                 .flex_row()
@@ -165,19 +181,18 @@ pub(super) fn decision_gate_focus_card(
                         .text_color(p.graphite_base)
                         .placeholder(strings.free_text_placeholder)
                         .value(move || free_text.get())
-                        .on_change(move |v: &str| free_text.set(v.to_owned())),
+                        .on_change(edit)
+                        .on_composition_change(move |event: &Composition| {
+                            composing.set(event.composing)
+                        })
+                        .on_submit(enter),
                 )
-                .child(secondary_button(
-                    theme,
-                    strings.submit_decision,
-                    None,
-                    move || {
-                        let txt = free_text.get_untracked().trim().to_owned();
-                        if !txt.is_empty() {
-                            cb(gid.clone(), qid.clone(), None, Some(txt.clone()), txt);
-                        }
-                    },
-                )),
+                .child(
+                    secondary_button(theme, strings.submit_decision, None, move || {
+                        submit(&free_text.get_untracked());
+                    })
+                    .test_id("matter-decision-submit"),
+                ),
         );
     }
 
@@ -191,80 +206,61 @@ fn failure_receipt_focus_card(
     callbacks: &FocusCardCallbacks,
 ) -> View {
     let p = theme.get().palette();
-    let expanded = signal(false);
-    let cb = Rc::clone(&callbacks.on_retry_run);
-    let run_id = failure.turn_id.clone();
-    let stage = failure.stage_label.clone();
-    let cause = failure.cause_code.clone();
-    let diag = failure.diagnostic_id.clone();
-
+    let expanded = signal(super::fixture::suite("r38-failure-card-human-clean"));
+    let draft = callbacks.on_draft_rerun.clone();
+    let zh = strings.locale.is_zh();
+    let explanation =
+        crate::state::failure::present(&failure.cause_code, &failure.diagnostic_id, true, zh);
     raised_section_card(theme)
-        .p(px(12.0))
+        .w_full()
+        .min_w_0()
+        .p(px(12.))
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(8.))
         .child(
-            view().flex_row().items_center().justify_between().child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(status_dot(StatusTone::Error, 7.0, None, p))
-                    .child(
-                        text(failure.friendly_message.clone())
+            view()
+                .flex_row()
+                .gap(px(7.))
+                .items_center()
+                .child(status_dot(StatusTone::Error, 7., None, p))
+                .child(
+                    view().flex_1().min_w_0().child(
+                        text(explanation.title)
                             .text_size(px(FONT_SIZE_META))
-                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.graphite_base),
                     ),
-            ),
+                ),
         )
         .child(
             view()
                 .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .when(failure.retryable, |row| {
-                    row.child(primary_button(
+                .flex_wrap()
+                .gap(px(6.))
+                .when(!explanation.unknown, |row| {
+                    row.child(secondary_button(
                         theme,
-                        strings.action_retry,
-                        Some(PeerIconName::Refresh),
-                        move || cb(run_id.clone()),
+                        if zh { "起草重跑" } else { "Draft rerun" },
+                        Some(PeerIconName::Repeat),
+                        move || draft(),
                     ))
                 })
-                .child(secondary_button(
-                    theme,
-                    strings.failure_view_reason,
-                    Some(PeerIconName::Info),
-                    move || expanded.update(|v| *v = !*v),
-                )),
+                .child(dynamic(move || {
+                    secondary_button(
+                        theme,
+                        if expanded.get() {
+                            strings.failure_hide_reason
+                        } else {
+                            strings.failure_view_reason
+                        },
+                        Some(PeerIconName::Info),
+                        move || expanded.update(|v| *v = !*v),
+                    )
+                })),
         )
         .child(when(
             move || expanded.get(),
             move || {
-                let pal = theme.get().palette();
-                view()
-                    .p(px(9.0))
-                    .rounded(px(RADIUS_ROW))
-                    .bg(pal.paper_sunken)
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        text(format!("{}: {}", strings.failure_stage_label, stage))
-                            .font_family(FONT_STACK_MONO)
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .text_color(pal.graphite_soft),
-                    )
-                    .child(
-                        text(format!("{}: {}", strings.failure_cause_label, cause))
-                            .font_family(FONT_STACK_MONO)
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .text_color(pal.graphite_soft),
-                    )
-                    .child(
-                        text(format!("{}: {}", strings.failure_diag_label, diag))
-                            .font_family(FONT_STACK_MONO)
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .text_color(pal.graphite_soft),
-                    )
+                crate::ui::conversation::cards::failure_details(theme, strings, &explanation)
                     .into_element()
             },
         ))

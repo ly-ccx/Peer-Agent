@@ -191,13 +191,23 @@ impl ExternalLaunchResources {
     }
 
     #[cfg(test)]
-    async fn mount_control(
+    pub(super) fn test_control() -> Self {
+        Self {
+            lifetime: CancellationToken::new(),
+            gateway: None,
+            control: None,
+            open_code: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn mount_control(
         &mut self,
         instance: &FrozenRuntimeInstance,
         scope: McpScopeSpec,
         broker: Arc<ControlBroker>,
     ) -> Result<(), &'static str> {
-        let plan = ControlPlan::resolve(instance.manifest(), &scope, Path::new("."), false);
+        let plan = ControlPlan::resolve(instance.manifest(), &scope, Path::new("."), false)?;
         let mut scope = scope;
         scope.allowed_tools = plan.tools().clone();
         self.mount_plan(instance, scope, broker, plan).await
@@ -243,7 +253,12 @@ impl ExternalLaunchResources {
             return false;
         };
         self.control.as_ref().is_some_and(|mount| {
-            mount.plan.mode() == ControlSurfaceMode::ThinReadOnlyMcp && mount.tools.contains(&tool)
+            matches!(
+                mount.plan.mode(),
+                ControlSurfaceMode::FullMcp | ControlSurfaceMode::ThinReadOnlyMcp
+            ) && !self.lifetime.is_cancelled()
+                && mount.tools.contains(&tool)
+                && (mount.plan.mode() != ControlSurfaceMode::ThinReadOnlyMcp || tool.thin_read())
         })
     }
 
@@ -350,13 +365,39 @@ pub(super) fn cli_environment(
         })
         .unwrap_or_else(|_| Ok(vec![]))
 }
+/// Require an authenticated initialize/initialized/list exchange on this
+/// exact mount after the product-specific adapter has opened its session.
+pub(super) async fn require_discovery() -> Result<(), &'static str> {
+    let Some((ready, lifetime)) = LAUNCH_RESOURCES
+        .try_with(|r| {
+            let m = r.control.as_ref()?;
+            (m.plan.mode() != ControlSurfaceMode::CliFirst)
+                .then(|| (m.http.discovery(), r.lifetime.clone()))
+        })
+        .ok()
+        .flatten()
+    else {
+        return Ok(());
+    };
+    tokio::select! {
+        biased;
+        ()=lifetime.cancelled()=>Err("CANCELLED"),
+        ()=ready.cancelled()=>Ok(()),
+        ()=tokio::time::sleep(Duration::from_secs(4))=>Err("runtime_control_discovery_timeout"),
+    }
+}
 pub(super) fn control_endpoint() -> Option<String> {
     LAUNCH_RESOURCES
         .try_with(|resources| {
             resources
                 .control
                 .as_ref()
-                .filter(|m| m.plan.mode() == ControlSurfaceMode::ThinReadOnlyMcp)
+                .filter(|m| {
+                    matches!(
+                        m.plan.mode(),
+                        ControlSurfaceMode::FullMcp | ControlSurfaceMode::ThinReadOnlyMcp
+                    )
+                })
                 .map(|mount| mount.http.endpoint())
         })
         .ok()
@@ -369,7 +410,12 @@ pub(super) fn control_bearer() -> Option<String> {
             resources
                 .control
                 .as_ref()
-                .filter(|m| m.plan.mode() == ControlSurfaceMode::ThinReadOnlyMcp)
+                .filter(|m| {
+                    matches!(
+                        m.plan.mode(),
+                        ControlSurfaceMode::FullMcp | ControlSurfaceMode::ThinReadOnlyMcp
+                    )
+                })
                 .map(|mount| mount.http.bearer_token().to_owned())
         })
         .ok()

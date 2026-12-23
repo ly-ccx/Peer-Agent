@@ -1749,9 +1749,18 @@ pub(crate) fn contains_document_worktree(
     workspace_id: &str,
     target: &Path,
 ) -> bool {
+    !document_worktrees(ctx, workspace_id, target, false).is_empty()
+}
+pub(super) fn document_worktrees(
+    ctx: &ServerContext,
+    workspace_id: &str,
+    target: &Path,
+    links: bool,
+) -> Vec<PathBuf> {
     let Ok(root) = resolve_project_workspace_root(ctx, workspace_id) else {
-        return false;
+        return vec![];
     };
+    let mut roots = Vec::new();
     let repos = discover_repos(&root);
     for repo in repos {
         let Ok((code, raw, _)) = run_project_git_raw_stdout(
@@ -1779,13 +1788,18 @@ pub(crate) fn contains_document_worktree(
             let Ok(candidate) = fs::canonicalize(wt_path) else {
                 continue;
             };
-            if candidate == repo.directory || !inside_path(&candidate, target) {
+            if candidate == repo.directory
+                || (target.is_absolute() && !inside_path(&candidate, target))
+                || (!target.is_absolute() && !candidate.join(target).is_file())
+                || (links && candidate.starts_with(&ctx.config.data_home))
+            {
                 continue;
             }
             let Ok(marker) = fs::symlink_metadata(candidate.join(".git")) else {
                 continue;
             };
-            if !marker.is_file() || marker.file_type().is_symlink() {
+            if (!marker.is_file() && !(links && marker.is_dir())) || marker.file_type().is_symlink()
+            {
                 continue;
             }
             let Ok(out) = run_project_git(
@@ -1811,15 +1825,16 @@ pub(crate) fn contains_document_worktree(
             if lines.len() >= 3
                 && fs::canonicalize(lines[0]).ok().as_deref() == Some(candidate.as_path())
                 && fs::canonicalize(lines[2]).ok().as_deref() == Some(repo.common_dir.as_path())
-                && fs::canonicalize(lines[1])
-                    .ok()
-                    .is_some_and(|gd| inside_path(&repo.common_dir.join("worktrees"), &gd))
+                && fs::canonicalize(lines[1]).ok().is_some_and(|gd| {
+                    inside_path(&repo.common_dir.join("worktrees"), &gd)
+                        || (links && gd == repo.common_dir)
+                })
             {
-                return true;
+                roots.push(candidate);
             }
         }
     }
-    false
+    roots
 }
 
 pub(crate) fn handle_project_git_status(ctx: &ServerContext, params: &Value) -> Value {

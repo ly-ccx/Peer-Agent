@@ -873,7 +873,7 @@ impl NativeConversationRuntime {
             crate::providers::ShellHostMode::Conversation,
         )?;
         if self.access.follows_bot() {
-            providers.add_managed_browser();
+            providers.add_bot_providers();
         }
         let projection = providers.project_for_mode(mode, None)?;
         let pipeline = if meta["modelProviderId"].is_string() && meta["model"].is_string() {
@@ -998,6 +998,7 @@ impl NativeConversationRuntime {
             direct_reissue: None,
             direct_remote: false,
             direct_global: false,
+            file_instruction: None,
             direct_background: false,
         };
         let result = async {
@@ -1440,7 +1441,7 @@ impl NativeConversationRuntime {
             },
         )?;
         if self.access.follows_bot() {
-            providers.add_managed_browser();
+            providers.add_bot_providers();
         }
         let att_root = self
             .access
@@ -1676,6 +1677,7 @@ impl NativeConversationRuntime {
             direct_reissue: None,
             direct_remote: false,
             direct_global: false,
+            file_instruction: None,
             direct_background: false,
         };
         let mut runner_stop = None;
@@ -1958,7 +1960,7 @@ impl NativeConversationRuntime {
             crate::providers::ShellHostMode::Conversation,
         )?;
         if self.access.follows_bot() {
-            providers.add_managed_browser();
+            providers.add_bot_providers();
         }
         providers.add_ordinary_tools(options.mode, true);
         if matches!(options.mode, RuntimeMode::Chat | RuntimeMode::Goal) {
@@ -2172,6 +2174,7 @@ impl NativeConversationRuntime {
             direct_reissue: None,
             direct_remote: false,
             direct_global: false,
+            file_instruction: None,
             direct_background: false,
         };
 
@@ -2377,7 +2380,7 @@ impl NativeConversationRuntime {
             crate::providers::ShellHostMode::Conversation,
         )?;
         if self.access.follows_bot() {
-            providers.add_managed_browser();
+            providers.add_bot_providers();
         }
         providers.add_ordinary_tools(RuntimeMode::Goal, true);
         for extra in options.extra_providers.drain(..) {
@@ -2498,6 +2501,7 @@ impl NativeConversationRuntime {
             direct_reissue: None,
             direct_remote: false,
             direct_global: false,
+            file_instruction: None,
             direct_background: false,
         };
 
@@ -2753,6 +2757,7 @@ struct Host<'a> {
     direct_reissue: Option<DirectTurnRecovery>,
     direct_remote: bool,
     direct_global: bool,
+    file_instruction: Option<(String, String)>,
     direct_background: bool,
 }
 struct PreparedAssistant {

@@ -47,6 +47,14 @@ nsh-testing = { version = "=0.10.1", default-features = false }
 
 # Match workspace release optimization for compact pure-Rust desktop binary size
 # while preserving parallel thin-LTO build speed (ADR 166 §8.3).
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
 [profile.release]
 opt-level = "s"
 lto = "thin"

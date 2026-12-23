@@ -102,7 +102,7 @@ fn normalize_linked_folders(raw: Option<&Value>, primary_path: &str) -> Vec<Valu
     out
 }
 
-fn project_workspace_entry(raw: &Value, workspace_id: String) -> Option<Value> {
+pub(crate) fn project_workspace_entry(raw: &Value, workspace_id: String) -> Option<Value> {
     let ws_path = normalize_non_empty(raw.get("path"))?;
     let name = normalize_non_empty(raw.get("name")).unwrap_or_else(|| path_basename(&ws_path));
     let added_at = raw
@@ -120,7 +120,10 @@ fn project_workspace_entry(raw: &Value, workspace_id: String) -> Option<Value> {
     }))
 }
 
-fn configured_workspaces(data_home: &Path, settings: &Value) -> Result<Vec<Value>, RpcError> {
+pub(crate) fn configured_workspaces(
+    data_home: &Path,
+    settings: &Value,
+) -> Result<Vec<Value>, RpcError> {
     let raw_list = settings
         .get("workspaces")
         .and_then(Value::as_array)

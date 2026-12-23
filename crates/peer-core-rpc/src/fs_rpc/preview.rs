@@ -1,3 +1,4 @@
+pub(super) mod workspace_link;
 use crate::{
     fs_rpc::{
         DEFAULT_MAX_IMAGE_FILE_BYTES, DEFAULT_MAX_TEXT_FILE_BYTES, PACKAGED_DOCUMENT_EXTENSIONS,

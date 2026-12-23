@@ -340,6 +340,23 @@ impl NativeProjectHost {
         if let Some(binding) = requested {
             return DirectRuntimeSelection::resolve_or_discovered(&self.data_home, binding);
         }
+        if let Some(defaults) = &profile.new_bot_defaults
+            && profile
+                .model_policy
+                .as_ref()
+                .and_then(|v| v.pointer("/overrides/project_agent"))
+                .is_none()
+            && defaults.primary_target.is_some()
+        {
+            let binding = peer_runtime::model_catalog::new_bot_binding(
+                &self.data_home,
+                defaults,
+                profile.model_policy.as_ref(),
+                allow_external,
+            )
+            .ok_or_else(|| ProjectError::code("runtime_selection_unavailable"))?;
+            return DirectRuntimeSelection::resolve_or_discovered(&self.data_home, &binding);
+        }
         if allow_external {
             match resolve_role_target(
                 &self.data_home,
@@ -1786,10 +1803,45 @@ mod tests {
         let matter = created.receipt["matterId"].as_str().unwrap();
         host.assert_no_physical_task(&workspace, matter).unwrap();
         let fg = Foreground::open(&host, &profile).unwrap();
+        let db =
+            rusqlite::Connection::open(data.path().join("project-runtime/matters.sqlite")).unwrap();
+        let seed = || {
+            db.execute(
+                "UPDATE matters SET retry_idle=3,retry_total=6 WHERE matter_id=?",
+                [matter],
+            )
+            .unwrap()
+        };
+        let budget = || {
+            db.query_row(
+                "SELECT retry_idle,retry_total FROM matters WHERE matter_id=?",
+                [matter],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        };
+        seed();
+        assert!(
+            host.submit_bound_input(
+                &input(&workspace, "stale", "Continue"),
+                matter,
+                None,
+                Some(99)
+            )
+            .is_err()
+        );
+        assert_eq!(budget(), (3, 6));
         let command = host
             .submit_matter_input(&input(&workspace, "bound", "Continue"), matter)
             .unwrap();
         assert_eq!(command.logical_conversation_id, fg.logical);
+        assert_eq!(budget(), (0, 0));
+        seed();
+        let replay = host
+            .submit_matter_input(&input(&workspace, "bound", "Continue"), matter)
+            .unwrap();
+        assert_eq!(replay.attempt_id, command.attempt_id);
+        assert_eq!(budget(), (3, 6));
         assert!(host.direct_scope(&workspace, Some("conv-3")).is_err());
         let stored = host.profiles().read(&workspace).unwrap();
         assert_eq!(stored.agent_conversation_id.as_deref(), Some(root.as_str()));
@@ -2048,6 +2100,17 @@ mod tests {
                 .iter()
                 .any(|row| row.settings.instance_id == "codex-default")
         );
+        // ADR 150: deleting the preset also suppresses automatic rediscovery.
+        // A thread switch alone must not undo the user's removal.
+        assert_eq!(store.list().unwrap().dismissed_manifests, ["codex"]);
+        assert_eq!(
+            host.set_direct_thread_runtime(&workspace, None, &binding)
+                .unwrap_err()
+                .code,
+            "RUNTIME_INSTANCE_NOT_FOUND"
+        );
+        let binding = install(data.path(), None);
+        assert!(store.list().unwrap().dismissed_manifests.is_empty());
         host.set_direct_thread_runtime(&workspace, None, &binding)
             .unwrap();
         host.submit_user_input_with_runtime(
@@ -2820,7 +2883,7 @@ mod tests {
                 lease_generation: claim.lease_generation,
             };
             for (phase, status) in [("dispatch", "dispatched"), ("terminal", "completed")] {
-                fg.kernel.record_foreground_transport(c,&json!({"kind":"direct_tool_step","turnId":turn,"id":phase,"runtimeIdentity":{"runRuntimeKind":lock.kind,"runtimeInstanceId":lock.instance_id,"manifestId":lock.manifest_id,"instanceConfigFingerprint":lock.account_scope_fingerprint,"runId":turn,"turnId":turn,"attemptId":turn},"runtimeProtocol":{"phase":phase,"sessionId":session,"status":status}})).unwrap();
+                fg.kernel.record_foreground_transport(c,&json!({"kind":"direct_tool_step","turnId":turn,"id":phase,"runtimeIdentity":{"controlFingerprint":"current","runRuntimeKind":lock.kind,"runtimeInstanceId":lock.instance_id,"manifestId":lock.manifest_id,"instanceConfigFingerprint":lock.account_scope_fingerprint,"runId":turn,"turnId":turn,"attemptId":turn},"runtimeProtocol":{"phase":phase,"sessionId":session,"status":status}})).unwrap();
             }
             fg.kernel
                 .commit_turn_answer(op(2), &fg.bot, &logical, &claim, "Review complete.")

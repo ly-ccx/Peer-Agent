@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(super) struct Flight {
     requested: AtomicU64,
+    quiet: std::sync::Mutex<Option<(String, Instant, Duration)>>,
     state: Arc<tokio::sync::Mutex<Progress>>,
 }
 #[derive(Default)]
@@ -70,6 +71,7 @@ impl NativeProjectHost {
             .entry(workspace.to_owned())
             .or_default()
             .clone();
+        let throttle = flight.clone();
         let home = self.data_home.clone();
         let supervisor = self.supervisor.clone();
         let hub = self.coordination.clone();
@@ -83,7 +85,30 @@ impl NativeProjectHost {
                 if !valid() {
                     return None;
                 }
+                let db = peer_store::matter::MatterStore::new(&home);
+                let stamp = || db.observation_stamp().map(|s| format!("{epoch}:{s}"));
+                let before = stamp();
+                let mut quiet = throttle.quiet.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((key, until, _)) = quiet.as_ref()
+                    && Some(key) == before.as_ref()
+                    && Instant::now() < *until
+                {
+                    return Some(Ok(()));
+                }
                 let result = MatterService::new(&home).reconcile_controls(&supervisor, &workspace);
+                let last = quiet.take();
+                if (result.as_ref().is_ok_and(Vec::is_empty) || result.is_err())
+                    && valid()
+                    && let Some(key) = before.filter(|s| stamp().as_ref() == Some(s))
+                {
+                    let delay = last
+                        .filter(|v| v.0 == key)
+                        .map_or(Duration::from_millis(100), |v| {
+                            (v.2 * 2).min(Duration::from_secs(2))
+                        });
+                    *quiet = Some((key, Instant::now() + delay, delay));
+                }
+                drop(quiet);
                 if !valid() {
                     return None;
                 }

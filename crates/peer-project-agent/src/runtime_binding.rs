@@ -141,6 +141,7 @@ pub(crate) fn freeze_direct(
 ) -> Result<RuntimeFrozenIdentity, ProjectError> {
     let account = read_account_generation(home, model.provider_id())?;
     Ok(RuntimeFrozenIdentity {
+        control_fingerprint: None,
         run_runtime_kind: RuntimeKind::Peer,
         runtime_instance_id: "local:peer".into(),
         manifest_id: Some("peer".into()),
@@ -675,8 +676,45 @@ pub(crate) struct ExternalDirectTurnContext {
     pub fallback_bridge_prompt: Option<String>,
 }
 
-fn sanitize_bridge_field(text: &str) -> String {
-    text.replace("[/Previous conversation context]", "[/Previous context]")
+pub(crate) fn same_control(
+    previous: &RuntimeFrozenIdentity,
+    current: &RuntimeFrozenIdentity,
+) -> bool {
+    previous
+        .control_fingerprint
+        .as_deref()
+        .is_some_and(|v| !v.is_empty())
+        && previous.control_fingerprint == current.control_fingerprint
+}
+pub(crate) fn sanitize_bridge_field(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            let s = line.to_ascii_lowercase();
+            ![
+                "peer ",
+                "peer_",
+                "peer.exe",
+                "/peer",
+                "mcp",
+                "agent-context",
+                "l4_capabilities",
+                "bearer ",
+                "127.0.0.1",
+                "localhost",
+                "authorization:",
+                "tool_call",
+                "tool_result",
+                "--json",
+            ]
+            .iter()
+            .any(|p| s.contains(p))
+                && !peer_protocol::orchestration::MANAGED
+                    .iter()
+                    .any(|item| s.contains(item.wire))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("[/Previous conversation context]", "[/Previous context]")
 }
 
 pub(crate) fn format_silent_context_bridge(
@@ -1025,6 +1063,7 @@ mod tests {
             )
             .unwrap();
         let identity = RuntimeFrozenIdentity {
+            control_fingerprint: None,
             fast_mode: None,
             run_runtime_kind: RuntimeKind::ClaudeCode,
             runtime_instance_id: "local:claude".into(),

@@ -230,8 +230,9 @@ pub async fn snapshot(
     let f = &query.filters;
     let explicit_scope = f.account_scope.is_some() || f.account_usage_revision.is_some();
     let channel = f.group_id.clone();
-    let mut cache_key = channel.is_none().then(|| {
+    let mut cache_key = Some({
         json!([
+            channel,
             query.window,
             query.timezone,
             query.local_logs,
@@ -280,7 +281,11 @@ pub async fn snapshot(
                 .as_ref()
                 .is_none_or(|s| s == &g.account_usage_revision)
     });
+    if let Some(key) = &mut cache_key {
+        *key = json!([key, first]).to_string();
+    }
     let classic = query.classic.take();
+    let classic_scope = json!([cache_key, classic]).to_string();
     let budget_at = query.budget_at.take();
     let admit = scoped || !explicit_scope;
     let refresh_subscription = query.refresh_subscription;
@@ -288,7 +293,15 @@ pub async fn snapshot(
     let refresh_runtime = query.refresh_runtime;
     let force = query.force_refresh;
     let runtime_cancel = cancel.clone();
-    let (local, official, other, (runtime, runtime_pending)) = tokio::join!(
+    let (classic, local, official, other, (runtime, runtime_pending)) = tokio::join!(
+        async {
+            match classic {
+                Some(view) => classic::read(home, view, force, classic_scope)
+                    .await
+                    .map(Some),
+                None => Ok(None),
+            }
+        },
         local(home.to_owned(), query, cache_key),
         async {
             if let (Some(channel), Some(identity)) = (&channel, &identity)
@@ -323,7 +336,7 @@ pub async fn snapshot(
                     channel.as_deref().filter(|_| admit),
                     budget_at.as_deref(),
                 );
-                let classic = classic.map(|view| view.collect(&home));
+
                 let interruptions =
                     match (channel.as_deref(), generation.as_ref().filter(|_| scoped)) {
                         (Some(channel), Some(generation)) => UsageAccounts::open(&home)
@@ -331,7 +344,7 @@ pub async fn snapshot(
                             .map_err(|_| "account_state_unavailable")?,
                         _ => vec![],
                     };
-                Ok::<_, &'static str>((budget, classic, interruptions))
+                Ok::<_, &'static str>((budget, interruptions))
             })
         },
         async move {
@@ -341,7 +354,8 @@ pub async fn snapshot(
             runtime_quotas::collect(force, &runtime_cancel).await
         }
     );
-    let (mut l4, classic, interruptions) = other.map_err(|_| "usage_index_unavailable")??;
+    let classic = classic?;
+    let (mut l4, interruptions) = other.map_err(|_| "usage_index_unavailable")??;
     let (official, refresh_in_progress) = official?;
     let quota_channels = {
         let account = channel

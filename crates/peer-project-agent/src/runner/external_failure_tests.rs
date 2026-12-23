@@ -37,6 +37,7 @@ fn persisted_acp_failure_without_a_reply_is_replayed_idempotently() {
             .unwrap();
         let turn = &prepared.turn_id;
         let identity = RuntimeFrozenIdentity {
+            control_fingerprint: None,
             fast_mode: None,
             run_runtime_kind: RuntimeKind::Acp,
             runtime_instance_id: "fixture-engine".into(),

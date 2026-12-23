@@ -66,6 +66,26 @@ impl Host<'_> {
             }
             return Some(target);
         }
+        if vault_rules::ordinary_write(capability) {
+            let raw = args["path"].as_str()?;
+            let path = crate::providers::local_access::literal(&self.workspace, raw).ok()?;
+            if !Path::new(raw).is_absolute()
+                || path.starts_with(&self.workspace)
+                || crate::providers::local_access::private(&path, &self.home)
+            {
+                return None;
+            }
+            let scope = vault_rules::external_directory(
+                &self.home,
+                workspace,
+                &self.workspace,
+                path.parent()?,
+            )?;
+            return Some(vault_rules::ObservedRuleTarget {
+                scope,
+                persistent_eligible: true,
+            });
+        }
         let root = if capability == vault_rules::TASK_COMMIT_CAPABILITY {
             self.providers.write_scope()?.task_repository.as_deref()?
         } else {
@@ -82,6 +102,7 @@ impl Host<'_> {
     ) -> Result<Option<VaultBinding>, HostError> {
         if capability != vault_rules::TASK_COMMIT_CAPABILITY
             && !vault_rules::persistent_capability(capability)
+            && !vault_rules::ordinary_write(capability)
             && peer_protocol::browser::BrowserCapability::from_id(capability).is_none()
         {
             return Ok(None);

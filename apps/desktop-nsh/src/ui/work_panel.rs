@@ -57,6 +57,28 @@ pub fn work_panel_card(
             .or_else(|| projection.clone())
     });
 
+    if let Some(send) = use_context::<super::shell_wave4::SettingsDispatch>()
+        && !checkout_ws.is_empty()
+    {
+        let ws = checkout_ws.clone();
+        let version = computed(move || {
+            projection.with(|p| {
+                p.as_ref().map(|p| {
+                    (
+                        p.generation,
+                        p.items
+                            .iter()
+                            .map(|m| (m.matter_id.clone(), m.updated_at.clone()))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+            })
+        });
+        effect(move || {
+            let _ = version.get();
+            (send.0)(crate::state::AppCommand::RequestCheckouts(ws.clone()));
+        });
+    }
     let list = element_ref();
 
     let wide = width();

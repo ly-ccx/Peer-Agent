@@ -306,3 +306,111 @@ pub fn foreground(
         })
         .collect()
 }
+
+/// Immutable snapshot captured after checking the foreground claim. Never accept
+/// owner text, identity, or the pending list from a tool payload.
+#[derive(Debug)]
+pub(crate) struct OwnerReply {
+    pub context: String,
+    pub input: String,
+    pub text: String,
+    pub workspace: String,
+    pub logical: String,
+    pub gates: Vec<Value>,
+}
+impl OwnerReply {
+    pub(crate) fn read(
+        k: &db::MatterKernelV10,
+        w: &str,
+        bot: &str,
+        logical: &str,
+        row: &crate::input_queue::ProjectInput,
+        bound: Option<&str>,
+    ) -> Option<Self> {
+        let snap = k
+            .read_bot_projection_snapshot_with_options(
+                w,
+                bot,
+                logical,
+                None,
+                db::ProjectionSnapshotOptions {
+                    owner_decisions: true,
+                    ..db::ProjectionSnapshotOptions::for_read_projection_v1()
+                },
+            )
+            .ok()?;
+        if snap.writer_mode == db::WorkspaceMode::Paused || !snap.quarantine_reasons.is_empty() {
+            return None;
+        }
+        if row.workspace_id != w || row.text.len() > 2048 || row.input_id.is_empty() {
+            return None;
+        }
+        let received = chrono::DateTime::parse_from_rfc3339(&row.created_at).ok()?;
+        let mut pending = snap
+            .gates
+            .iter()
+            .filter(|g| g.status == "open" && g.scope == w)
+            .count();
+        let mut gates = vec![];
+        for m in &snap.matters {
+            if m.owner_bot_id != bot || m.logical_conversation_id != logical {
+                continue;
+            }
+            let doc: Value = serde_json::from_str(&m.brief_json).ok()?;
+            let d = &doc["needsYouDecision"];
+            if !d["requestId"].is_string() || !d["settledAt"].is_null() {
+                continue;
+            }
+            pending += 1;
+            if bound.is_some_and(|id| id != m.matter_id)
+                || !d["approveDoneMeans"].is_null()
+                || !d["linkedCoordinationRequestId"].is_null()
+                || doc["otherHumanGate"] == 1
+                || d.to_string().len() > 4096
+                || chrono::DateTime::parse_from_rfc3339(d["createdAt"].as_str()?).ok()? > received
+            {
+                continue;
+            }
+            gates.push(json!({"matterId":m.matter_id,"number":m.number,"gateId":d["requestId"],"legacy":true,"expectedVersion":d["revision"].as_u64().unwrap_or(1),"expectedMatterVersion":m.revision,"questions":[{"questionId":"legacy","prompt":d["question"],"options":d["options"],"allowFreeText":d["allowFreeText"]}],"context":d["context"],"worker":false}));
+            if gates.len() > 12 {
+                return None;
+            }
+        }
+        for g in snap.gates.iter().filter(|g| {
+            g.status == "open" && g.scope == w && bound.is_none_or(|id| id == g.matter_id)
+        }) {
+            let Some(m) = snap.matters.iter().find(|m| {
+                m.matter_id == g.matter_id
+                    && m.owner_bot_id == bot
+                    && m.logical_conversation_id == logical
+                    && m.revision == g.expected_matter_version
+            }) else {
+                continue;
+            };
+            if chrono::DateTime::parse_from_rfc3339(&g.updated_at).ok()? > received {
+                continue;
+            }
+            let questions: Value = serde_json::from_str(&g.questions_json).ok()?;
+            let gate = json!({"matterId":m.matter_id,"number":m.number,"gateId":g.gate_id,"expectedVersion":g.version,"expectedMatterVersion":m.revision,"questions":questions,"blockingType":"decision","context":g.context_md,"createdAt":g.created_at,"worker":g.created_by_run_id.is_some()});
+            if gates.len() >= 12 || gate.to_string().len() > 4096 {
+                continue;
+            }
+            gates.push(gate);
+        }
+        if pending != 1 && !row.text.trim().starts_with('#') {
+            return None;
+        }
+        if gates.is_empty() {
+            return None;
+        }
+        let context = json!({"inputId":row.input_id,"pendingDecisions":gates}).to_string();
+        Some(Self {
+            context,
+            input: row.input_id.clone(),
+            text: row.text.clone(),
+            workspace: w.into(),
+            logical: logical.into(),
+            gates,
+        })
+    }
+}

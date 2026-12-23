@@ -99,6 +99,7 @@ pub fn arguments(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<Valu
                 ("accessMode", "access_mode"),
                 ("workspaceBinding", "workspace_binding"),
                 ("deliveryContract", "delivery_contract"),
+                ("profile", "profile"),
                 ("runtimeSpec", "runtime_spec"),
                 ("url", "url"),
                 ("kind", "kind"),
@@ -109,6 +110,12 @@ pub fn arguments(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<Valu
                 if let Some(v) = p.get(key) {
                     args[field] = v.clone()
                 }
+            }
+        }
+        "matter_cite_reply" => {
+            args.as_object_mut().unwrap().remove("operation_id");
+            for k in ["gate_id", "input_id", "expected_version", "revision"] {
+                args[k] = p[k].take();
             }
         }
         "matter_ask" => {

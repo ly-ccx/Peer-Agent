@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(
     tag = "view",
     rename_all = "snake_case",
@@ -68,4 +68,53 @@ impl ClassicProjection {
             Self::CacheHitRate => usage_queries::collect_cache_hit_rate(home),
         }
     }
+}
+
+// Only compact responses are retained here. The Store owns the shared
+// unfiltered tail, so two distinct projections do not parse the same ledger.
+pub(super) async fn read(
+    home: &Path,
+    view: ClassicProjection,
+    force: bool,
+    scope: String,
+) -> Result<Value, &'static str> {
+    use std::{path::PathBuf, sync::LazyLock, time::Duration};
+    static CACHE: LazyLock<super::cache::Cache<(PathBuf, String), Value>> =
+        LazyLock::new(super::cache::Cache::new);
+    let root = home.to_owned();
+    let key = tokio::task::spawn_blocking(move || {
+        let version = peer_store::usage_index::ledger_version(&root);
+        let config = root
+            .join("llm-providers.json")
+            .symlink_metadata()
+            .ok()
+            .map(|m| peer_store::file_stat_token(&m));
+        serde_json::json!([scope, version, config]).to_string()
+    })
+    .await
+    .map_err(|_| "usage_projection_unavailable")?;
+    let home = home.to_owned();
+    let (v, _) = CACHE
+        .read(
+            (home.clone(), key),
+            force,
+            false,
+            None,
+            move |_| async move {
+                let result = tokio::task::spawn_blocking(move || view.collect(&home))
+                    .await
+                    .unwrap_or_default();
+                let ttl = if result.is_null() {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(1)
+                };
+                (result, ttl)
+            },
+        )
+        .await?;
+    if v.is_null() {
+        return Err("usage_projection_unavailable");
+    }
+    Ok((*v).clone())
 }

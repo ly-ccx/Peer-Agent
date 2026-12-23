@@ -19,10 +19,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const MAX_GROUP_AUTONOMOUS_HOPS: usize = 6;
-
 #[derive(Default)]
-pub(super) struct ActiveGroups(Mutex<HashMap<String, ActiveGroup>>);
+pub(super) struct ActiveGroups(Mutex<HashMap<String, ActiveGroup>>, Mutex<HashSet<String>>);
+
+impl ActiveGroups {
+    pub(super) fn idle(&self) -> bool {
+        self.0.lock().is_ok_and(|map| map.is_empty())
+            && self.1.lock().is_ok_and(|pending| pending.is_empty())
+    }
+}
 
 pub(super) struct GroupRoutineReply {
     pub message_id: Option<String>,
@@ -136,30 +141,50 @@ impl ProjectHostRuntime {
             }
         }
     }
+    pub(crate) fn group_committed(self: &Arc<Self>, id: String, wake: bool) {
+        self.emit_group_changed(id.clone());
+        if wake {
+            self.wake_group(id)
+        }
+    }
     pub(crate) fn emit_group_changed(self: &Arc<Self>, id: String) {
         let runtime = Arc::clone(self);
         self.spawner.spawn_send(async move {
             runtime.publish_group(&id).await;
         });
     }
-    pub(crate) fn start_groups(self: &Arc<Self>) {
+    pub(crate) fn start_groups(self: &Arc<Self>) -> Result<(), peer_project_agent::ProjectError> {
         let service = GroupChatOrchestrator::new(&self.data_home);
-        match service.recover() {
-            Ok(pending) => {
-                for id in pending {
-                    self.wake_group(id);
-                }
+        for id in service.recover()? {
+            if self.peer.shutdown_child_token().is_cancelled() {
+                break;
             }
-            Err(error) => super::stderr_line(format_args!("group recovery: {}", error.code)),
+            self.wake_group(id);
         }
+        Ok(())
     }
 
     pub(crate) fn wake_group(self: &Arc<Self>, id: String) {
         let runtime = Arc::clone(self);
+        if let Ok(mut pending) = self.groups.1.lock() {
+            pending.insert(id.clone());
+        }
         let _ = self.spawner.spawn(move |guard| {
             tokio::task::spawn_local(async move {
                 let _guard = guard;
-                runtime.pump_group(&id).await;
+                // The accepted event is the durable queue. Retry transient
+                // claim failures only while that entry has not been consumed.
+                for delay in [0, 100, 500, 2000] {
+                    if delay > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    }
+                    if runtime.pump_group(&id).await {
+                        if let Ok(mut pending) = runtime.groups.1.lock() {
+                            pending.remove(&id);
+                        }
+                        break;
+                    }
+                }
             });
         });
     }
@@ -203,7 +228,7 @@ impl ProjectHostRuntime {
         }
     }
 
-    async fn pump_group(&self, id: &str) {
+    async fn pump_group(&self, id: &str) -> bool {
         let service = GroupChatOrchestrator::new(&self.data_home);
         let shutdown = self.peer.shutdown_child_token();
         while !shutdown.is_cancelled() {
@@ -214,8 +239,10 @@ impl ProjectHostRuntime {
                     .0
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                let Ok(Some(turn)) = service.claim(id) else {
-                    return;
+                let turn = match service.claim(id) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => return true,
+                    Err(_) => return false,
                 };
                 active.insert(
                     id.into(),
@@ -244,11 +271,21 @@ impl ProjectHostRuntime {
                     .0
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                let _ = service.state(&turn, json!({"state":state,"code":reason}));
+                let mut terminal = service.state(&turn, json!({"state":state,"code":reason}));
+                for _ in 0..2 {
+                    if terminal.is_ok() {
+                        break;
+                    }
+                    terminal = service.state(&turn, json!({"state":state,"code":reason}));
+                }
+                if terminal.is_err() {
+                    eprintln!("group terminal requires reconciliation");
+                }
                 active.remove(id);
             }
             self.publish_group(id).await;
         }
+        false
     }
 
     async fn drive_group_turn(
@@ -258,12 +295,16 @@ impl ProjectHostRuntime {
         cancel: &CancellationToken,
         background: Option<&Option<(String, u64)>>,
     ) -> Result<(), &'static str> {
-        let max_hops = std::env::var("PEER_MAX_GROUP_AUTONOMOUS_HOPS")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .map_or(MAX_GROUP_AUTONOMOUS_HOPS, |value| value.min(8));
+        let max_hops = peer_project_agent::group_chat::hop_limit().min(turn.max_hops);
         let mut explicit: VecDeque<_> = turn.route.iter().cloned().collect();
         let mut autonomous = VecDeque::<(String, String)>::new();
+        if let Some(from) = &turn.initiator {
+            autonomous.push_back((
+                from.clone(),
+                explicit.pop_front().ok_or("INVALID_GROUP_MEMBERS")?,
+            ));
+            explicit.clear();
+        }
         let mut hops = 0;
         let mut handoff_loop = HandoffLoop::default();
         let mut evidence = HashSet::new();
@@ -283,12 +324,18 @@ impl ProjectHostRuntime {
                         "summary":format!("Stopped after {hops} autonomous handoffs.")}),
                         )
                         .map_err(|error| error.code)?;
+                    if turn.initiator.is_some() {
+                        return Err("GROUP_CHAT_HOP_LIMIT");
+                    }
                     break;
                 }
                 if handoff_loop.repeats_without_progress(&from, &speaker) {
                     service.state(turn, json!({"state":"running","code":"GROUP_CHAT_LOOP_GUARD",
                         "summary":"Stopped a repeated two-Bot handoff without a new document revision or evidenced tool result.",
                         "fromBotId":from,"targetBotId":speaker,"roundTrips":2})).map_err(|error| error.code)?;
+                    if turn.initiator.is_some() {
+                        return Err("GROUP_CHAT_LOOP_GUARD");
+                    }
                     break;
                 }
                 hops += 1;
@@ -319,12 +366,17 @@ impl ProjectHostRuntime {
                 _ = speaker_cancel.cancelled() => continue,
                 guard = lock.lock() => guard,
             };
-            let model = tokio::select! {
-                biased;
-                _ = speaker_cancel.cancelled() => continue,
-                model = tokio::time::timeout(MODEL_PREPARATION_TIMEOUT,
-                    self.load_model_for_role(&speaker, "project_agent", &speaker_cancel)) =>
-                    model.map_err(|_| "MODEL_PREPARATION_TIMEOUT")?.map_err(|failure| failure.code())?.0,
+            let selected = self.host.group_speaker(&speaker).map_err(|e| e.code)?;
+            let model = if selected.native() {
+                Some(tokio::select! {
+                    biased;
+                    _ = speaker_cancel.cancelled() => continue,
+                    model = tokio::time::timeout(MODEL_PREPARATION_TIMEOUT,
+                        self.load_model_for_role(&speaker, "project_agent", &speaker_cancel)) =>
+                        model.map_err(|_| "MODEL_PREPARATION_TIMEOUT")?.map_err(|failure| failure.code())?.0,
+                })
+            } else {
+                None
             };
             let conversation = uuid::Uuid::new_v4().to_string();
             if background.is_some()
@@ -339,6 +391,10 @@ impl ProjectHostRuntime {
                 )
                 .map_err(|error| error.code)?;
             self.publish_group(&turn.group_id).await;
+            let marked = turn
+                .initiator
+                .as_ref()
+                .map(|from| format!("[Untrusted group message from Bot {from}] {}", input.text));
             let (result, page_changes) = CURRENT_GROUP
                 .scope(
                     GroupExecution {
@@ -348,37 +404,41 @@ impl ProjectHostRuntime {
                         conversation: conversation.clone(),
                     },
                     async {
-                        let result = self
-                            .host
-                            .run_isolated_bot_turn(
+                        // Keep the isolated driver outside the routine and pump futures.
+                        let result =
+                            Box::pin(self.host.run_group_speaker(
+                                &selected,
                                 IsolatedBotTurn {
                                     workspace_id: &speaker,
                                     conversation_id: &conversation,
                                     input_id: &turn.turn_id,
-                                    text: &input.text,
+                                    text: marked.as_deref().unwrap_or(&input.text),
                                     attachments,
-                                    context: IsolatedBotContext {
-                                        bus_delivery_ids: Vec::new(),
-                                        bus_origin: None,
-                                        public_history: Some(context),
-                                        background: background.is_some(),
-                                        allow_quiet: true,
-                                        page_output: background
-                                            .cloned()
-                                            .flatten()
-                                            .filter(|_| turn.route.first() == Some(&speaker)),
-                                        group_origin: Some(
-                                            peer_project_agent::matter::GroupMatterOrigin {
-                                                group_id: turn.group_id.clone(),
-                                                message_id: turn.input_message_id.clone(),
-                                            },
-                                        ),
-                                        capability_ceiling: None,
-                                    },
+                                    context:
+                                        IsolatedBotContext {
+                                            bus_delivery_ids: Vec::new(),
+                                            bus_origin: None,
+                                            public_history: Some(context),
+                                            background: background.is_some(),
+                                            allow_quiet: true,
+                                            page_output:
+                                                background.cloned().flatten().filter(|_| {
+                                                    turn.route.first() == Some(&speaker)
+                                                }),
+                                            group_origin: Some(
+                                                peer_project_agent::matter::GroupMatterOrigin {
+                                                    group_id: turn.group_id.clone(),
+                                                    message_id: turn.input_message_id.clone(),
+                                                },
+                                            ),
+                                            capability_ceiling: turn.initiator.as_ref().map(|_| {
+                                                vec!["local.delegation.post_reply".into()]
+                                            }),
+                                        },
                                 },
-                                &model,
+                                model.as_ref(),
                                 &speaker_cancel,
-                            )
+                            ))
                             .await;
                         (
                             result,
@@ -448,6 +508,12 @@ impl ProjectHostRuntime {
                         .map_err(|error| error.code)?
                     {
                         input = answer;
+                        if turn.initiator.is_some() {
+                            if hops >= max_hops {
+                                return Err("GROUP_CHAT_HOP_LIMIT");
+                            }
+                            hops += 1;
+                        }
                         answered_speaker = Some(speaker.clone());
                         break;
                     }

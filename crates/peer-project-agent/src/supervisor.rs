@@ -572,7 +572,7 @@ pub struct SpawnSessionRequest {
 /// and final reporting without tripping premature `agent_loop_exhausted` failures.
 pub const DEFAULT_WORKER_MAX_TURNS: Option<usize> = None;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkSessionSummary {
     pub session_id: String,
@@ -691,7 +691,9 @@ fn supervisor_completion_refs(rows: Vec<Value>) -> HashSet<String> {
         .collect()
 }
 
+type RosterListener = std::sync::Arc<dyn Fn(Value) + Send + Sync>;
 pub struct SessionSupervisor {
+    roster_listener: std::sync::OnceLock<RosterListener>,
     data_home: PathBuf,
     surface: HostSurface,
     goal_plans_dir: PathBuf,
@@ -703,6 +705,7 @@ pub struct SessionSupervisor {
     worktrees: GoalWorktreeAdapter,
     path_leases: Arc<crate::matter::path_lease::PathLeaseManager>,
     plan_cache: Mutex<PlanIndexCache>,
+    empty_queues: Mutex<HashMap<String, (String, std::time::Instant)>>,
     transitions: Arc<Mutex<()>>,
     worker_episodes: Mutex<HashMap<String, worker_fence::Episode>>,
     cleanup_previews: Mutex<worktree::workbench::Previews>,
@@ -1184,6 +1187,20 @@ struct WorkerFailure<'a> {
 }
 
 impl SessionSupervisor {
+    pub fn set_roster_listener(&self, f: RosterListener) {
+        let _ = self.roster_listener.set(f);
+    }
+    pub fn notify_roster(&self, receipt: &Value) {
+        if receipt["changed"] == true
+            && receipt["replayed"] == false
+            && let Some(f) = self.roster_listener.get()
+        {
+            f(
+                json!({"workspaceIds":[receipt["workspaceId"]],"changeKind":"subagent_roster","registrationId":receipt["registrationId"],"rosterRevision":receipt["rosterRevision"],"operationId":receipt["operationId"],"rosterReceipt":receipt}),
+            )
+        }
+    }
+
     fn objective_acceptance_policy(&self, workspace_id: &str, objective_id: &str) -> &'static str {
         let Ok(Some(item)) = ObjectiveStore::new(&self.data_home).get(workspace_id, objective_id)
         else {
@@ -1648,6 +1665,7 @@ impl SessionSupervisor {
         let home = data_home.as_ref().to_path_buf();
         Self {
             surface,
+            roster_listener: Default::default(),
             goal_plans_dir: home.join("goal-plans"),
             conversations: ConversationStore::new(&home),
             approvals: ApprovalStore::new(&home),
@@ -1658,6 +1676,7 @@ impl SessionSupervisor {
             path_leases: crate::matter::path_lease::PathLeaseManager::for_home(&home),
             data_home: home,
             plan_cache: Mutex::new(PlanIndexCache::default()),
+            empty_queues: Mutex::default(),
             transitions: Arc::new(Mutex::new(())),
             worker_episodes: Mutex::default(),
             cleanup_previews: Mutex::default(),
@@ -1768,7 +1787,8 @@ impl SessionSupervisor {
             }
             if read_only
                 && crate::verifier::expand_requested_capabilities(&cap)
-                    .contains(&"local.file.write")
+                    .iter()
+                    .any(|id| matches!(*id, "local.file.write" | "local.file.trash"))
             {
                 return Err(ProjectError::new(
                     "capability_not_available",
@@ -2081,6 +2101,116 @@ impl SessionSupervisor {
         }
         all
     }
+    pub(crate) fn has_queued_worker(&self, workspace: &str) -> bool {
+        if self
+            .projected_classic_summaries()
+            .iter()
+            .any(|s| s.workspace_id == workspace && (s.status == "queued" || s.phase == "queued"))
+        {
+            return true;
+        }
+        let store = checkpoint::worker_store(&self.data_home);
+        // Coalesce the pump and promotion probes, never a grant or a positive
+        // scheduling decision. Any database, WAL or registration change invalidates it.
+        let stamp = || {
+            let profile = fs::symlink_metadata(self.profiles.profile_file(workspace)).ok()?;
+            Some(format!(
+                "{}:{}",
+                store.observation_stamp()?,
+                peer_store::file_stat_token(&profile)
+            ))
+        };
+        let before = stamp();
+        if let Some(key) = before.as_ref()
+            && self.empty_queues.lock().is_ok_and(|entries| {
+                entries.get(workspace).is_some_and(|(stamp, at)| {
+                    stamp == key && at.elapsed() < std::time::Duration::from_millis(500)
+                })
+            })
+        {
+            return false;
+        }
+        if store.has_queued_worker(workspace).unwrap_or(true) {
+            return true;
+        }
+        if let Some(key) = before
+            && stamp().as_ref() == Some(&key)
+            && let Ok(mut entries) = self.empty_queues.lock()
+        {
+            if entries.len() >= 512 {
+                entries.clear()
+            }
+            entries.insert(workspace.into(), (key, std::time::Instant::now()));
+        }
+        false
+    }
+
+    pub fn workspace_presence_sessions(&self, workspace: &str) -> Vec<WorkSessionSummary> {
+        let mut rows: Vec<_> = self
+            .projected_classic_summaries()
+            .iter()
+            .filter(|s| s.workspace_id == workspace && s.matter_id.is_none())
+            .cloned()
+            .collect();
+        rows.extend(
+            checkpoint::worker_store(&self.data_home)
+                .worker_presence(workspace)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| {
+                    let phase = match row.state.as_deref() {
+                        Some("settled") if row.outcome.as_deref() == Some("completed") => {
+                            "completed"
+                        }
+                        Some("settled") => row.outcome.as_deref().unwrap_or("cancelled"),
+                        Some("effect_unknown") => "awaiting_outcome",
+                        Some(_) => row.phase.as_deref().unwrap_or("queued"),
+                        None => &row.preparation,
+                    };
+                    let plan_status = match phase {
+                        "blocked" | "awaiting_outcome" => "paused",
+                        "approved" | "queued" => "accepted",
+                        "running" => "executing",
+                        "result_ready" | "accepted" => "completed",
+                        p => p,
+                    };
+                    let runner =
+                        if matches!(row.state.as_deref(), Some("settled" | "effect_unknown")) {
+                            Some(plan_status)
+                        } else {
+                            row.runner.as_deref()
+                        };
+                    let accepted = row.accepted_at.is_some();
+                    let phase = if accepted { "accepted" } else { phase };
+                    let status = derive_status_fields(
+                        plan_status,
+                        accepted,
+                        row.superseded,
+                        Some(phase),
+                        row.agent_wait,
+                        None,
+                        None,
+                        runner,
+                        row.reason.as_deref(),
+                        row.waiting,
+                    );
+                    WorkSessionSummary {
+                        phase: normalize_summary_phase(&status, Some(phase)),
+                        status,
+                        accepted,
+                        result_accepted_at: row.accepted_at,
+                        workspace_id: workspace.into(),
+                        plan_id: row.plan,
+                        session_id: row.session,
+                        follow_up_epoch: Some(row.epoch),
+                        matter_id: Some(row.matter),
+                        ..Default::default()
+                    }
+                }),
+        );
+        rows
+    }
+
     fn projected_classic_summaries(&self) -> Arc<Vec<WorkSessionSummary>> {
         type CatalogEntry = (
             PathBuf,
@@ -2227,12 +2357,17 @@ impl SessionSupervisor {
             .collect()
     }
 
-    pub(super) fn workspace_plans_matching(
+    pub(super) fn classic_workspace_plans_matching(
         &self,
         workspace_id: &str,
         matches: impl Fn(&Value) -> bool,
     ) -> Vec<Value> {
-        self.list_sessions(workspace_id)
+        // Parent coordination has its own classic journal. Matter-bound
+        // checkpoints are recovered by the kernel, never by this protocol.
+        let mut summaries = self.classic_summaries();
+        summaries.retain(|s| s.workspace_id == workspace_id && s.matter_id.is_none());
+        summaries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        summaries
             .into_iter()
             .filter(|summary| {
                 self.read_settled_plan_projection(summary)
@@ -2426,11 +2561,17 @@ impl SessionSupervisor {
     }
 
     pub fn list_sessions(&self, workspace_id: &str) -> Vec<WorkSessionSummary> {
-        let mut items: Vec<WorkSessionSummary> = self
-            .all_delegated_summaries()
-            .into_iter()
-            .filter(|s| s.workspace_id == workspace_id)
-            .collect();
+        // Recovery runs once per workspace. Projecting all workspaces here
+        // would decode every historical checkpoint once per registered bot.
+        let mut items = self.classic_summaries();
+        items.retain(|s| s.workspace_id == workspace_id && s.matter_id.is_none());
+        items.extend(
+            checkpoint::worker_store(&self.data_home)
+                .workspace_workers(workspace_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| self.summarize(&checkpoint::project(row))),
+        );
         items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         items
     }
@@ -3395,17 +3536,51 @@ impl SessionSupervisor {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
-        if !self.list_sessions(workspace_id).iter().any(|session| {
-            matches!(session.phase.as_str(), "queued" | "running")
-                && !matches!(
-                    session.status.as_str(),
-                    "accepted" | "failed" | "cancelled" | "result_ready"
-                )
-        }) {
-            return self.scheduler.select(workspace_id, &[]);
+        if !self.has_queued_worker(workspace_id) {
+            // A running worker can still lose its reservation. Selecting from
+            // an empty set would erase its original place in the durable queue.
+            return Ok(SelectionOutcome {
+                start: vec![],
+                blocked: vec![],
+            });
         }
         let matter = crate::matter::MatterService::new(&self.data_home);
-        let mut all_plans = self.list_workspace_plans(workspace_id);
+        let mut sessions = self.workspace_presence_sessions(workspace_id);
+        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let mut all_plans: Vec<_> = sessions
+            .iter()
+            .filter(|s| matches!(s.phase.as_str(), "queued" | "running"))
+            .map(|s| self.read_plan(&s.plan_id))
+            .collect::<Result<_, _>>()?;
+        // Dependencies, including superseded retries, are resolved against
+        // the same workspace. Load terminal rows only for explicit references.
+        let mut required: HashSet<String> = all_plans
+            .iter()
+            .flat_map(|p| {
+                p["delegationOrigin"]["dependsOn"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+            })
+            .filter_map(|id| id.as_str().map(str::to_owned))
+            .collect();
+        let mut loaded: HashSet<String> = all_plans
+            .iter()
+            .filter_map(|p| p["planId"].as_str().map(str::to_owned))
+            .collect();
+        while !required.is_empty() {
+            let mut next = HashSet::new();
+            for s in sessions.iter().filter(|s| required.contains(&s.session_id)) {
+                if loaded.insert(s.plan_id.clone()) {
+                    let plan = self.read_plan(&s.plan_id)?;
+                    if let Some(id) = plan["delegationOrigin"]["supersededBy"].as_str() {
+                        next.insert(id.to_owned());
+                    }
+                    all_plans.push(plan);
+                }
+            }
+            required = next;
+        }
         all_plans.retain(|plan| {
             !matches!(
                 plan["delegationOrigin"]["phase"].as_str(),
@@ -3429,7 +3604,21 @@ impl SessionSupervisor {
         let outcome = self.scheduler.select(workspace_id, &all_plans)?;
         let at = now_iso();
         for sid in &outcome.start {
-            if let Some(mut plan) = self.find_plan_by_session(workspace_id, sid) {
+            if let Some(candidate) = all_plans.iter().find(|plan| {
+                plan["delegationOrigin"]["sessionId"] == *sid
+                    && plan["delegationOrigin"]["phase"] == "queued"
+            }) {
+                let mut plan = self.read_plan(
+                    candidate["planId"]
+                        .as_str()
+                        .ok_or_else(|| ProjectError::code("GOAL_SOURCE_INVALID"))?,
+                )?;
+                if plan["delegationOrigin"]["sessionId"] != *sid
+                    || plan["delegationOrigin"]["phase"] != "queued"
+                    || plan["delegationOrigin"]["workspaceId"] != workspace_id
+                {
+                    return Err(ProjectError::code("coordination_request_stale"));
+                }
                 self.authorize_plan(&plan)?;
                 plan["delegationOrigin"]["phase"] = json!("running");
                 plan["status"] = json!("executing");

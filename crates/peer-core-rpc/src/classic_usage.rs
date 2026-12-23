@@ -8,6 +8,8 @@ use serde_json::Value;
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StatsParams {
+    #[serde(default)]
+    force_refresh: bool,
     runtime_kind: Option<String>,
     #[serde(default)]
     generated_at: Option<String>,
@@ -16,6 +18,8 @@ struct StatsParams {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DailyParams {
+    #[serde(default)]
+    force_refresh: bool,
     runtime_kind: Option<String>,
     #[serde(default)]
     range: Option<String>,
@@ -36,9 +40,15 @@ struct DayParams {
     local_offset_minutes: i32,
 }
 
-async fn project(ctx: &ServerContext, projection: ClassicProjection) -> Result<Value, RpcError> {
+async fn project(
+    ctx: &ServerContext,
+    projection: ClassicProjection,
+    force_refresh: bool,
+) -> Result<Value, RpcError> {
     let query = Query {
+        include_local_ledger: Some(false),
         classic: Some(projection),
+        force_refresh,
         ..Query::default()
     };
     snapshot(
@@ -65,6 +75,7 @@ pub async fn handle_stats(ctx: &ServerContext, params_val: Value) -> Result<Valu
             runtime_kind: params.runtime_kind,
             generated_at: params.generated_at,
         },
+        params.force_refresh,
     )
     .await
 }
@@ -84,6 +95,7 @@ pub async fn handle_daily(ctx: &ServerContext, params_val: Value) -> Result<Valu
             now: params.now,
             local_offset_minutes: params.local_offset_minutes,
         },
+        params.force_refresh,
     )
     .await
 }
@@ -102,12 +114,13 @@ pub async fn handle_day(ctx: &ServerContext, params_val: Value) -> Result<Value,
             now: params.now,
             local_offset_minutes: params.local_offset_minutes,
         },
+        false,
     )
     .await
 }
 
 pub async fn handle_cache_hit_rate(ctx: &ServerContext) -> Result<Value, RpcError> {
-    project(ctx, ClassicProjection::CacheHitRate).await
+    project(ctx, ClassicProjection::CacheHitRate, false).await
 }
 
 #[derive(Deserialize)]
@@ -132,6 +145,7 @@ pub async fn handle_channel_budget(ctx: &ServerContext, params: Value) -> Result
         &ctx.config.data_home,
         Query {
             budget_at: query.now_utc,
+            include_local_ledger: Some(false),
             filters: peer_store::usage_index::Filter {
                 group_id: Some(query.group_id),
                 ..Default::default()

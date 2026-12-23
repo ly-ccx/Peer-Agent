@@ -534,6 +534,13 @@ fn unknown_has_one_versioned_action_then_separate_confirmation() {
             "{expected}"
         );
     }
+    // The first projection loads the work panel exactly once. Changing the
+    // recovery details above must not refetch unrelated checkout candidates.
+    assert!(matches!(
+        worker.try_recv(),
+        Ok(crate::state::AppCommand::RequestCheckouts(id)) if id == ws
+    ));
+    assert!(worker.try_recv().is_err());
     // A stale confirmation must not claim the in-flight slot, even if the
     // server projects its action before the client has checked this version.
     let projection = b.snapshot().projections[&ws].clone();
@@ -716,6 +723,19 @@ fn engines_add_panel_marks_existing_and_dispatches_real_install() {
         matches!(worker.try_recv(),Ok(AppCommand::InstallManagedRuntime{manifest_id,instance_id:None,revision:1}) if manifest_id=="claude_code")
     );
     assert!(app.shows("安装中…"));
+    let layout = app.screen().layout_nodes();
+    let bounds = |id| {
+        layout
+            .iter()
+            .find(|n| n.test_id.as_deref() == Some(id))
+            .unwrap()
+            .bounds
+    };
+    let busy = bounds("installing-claude_code");
+    let config = bounds("configure-claude_code");
+    assert_eq!(busy.size.height.0, 32.);
+    assert_eq!(busy.size.height, config.size.height);
+    assert_eq!(busy.origin.y, config.origin.y);
     assert!(app.press("id:install-claude_code").is_err());
     assert!(worker.try_recv().is_err());
     use crate::state_wave4::Installation;
@@ -1176,11 +1196,16 @@ fn bot_drawer_keeps_brain_during_refresh_and_applies_runtime_before_save() {
             .iter_mut()
             .find(|bot| bot.workspace_id == ws)
             .unwrap();
-        bot.profile.runtime_binding = Some(RuntimeBinding {
+        bot.active_runtime_binding = Some(RuntimeBinding {
             kind: "codex".into(),
             instance_id: Some("codex-test".into()),
             model: Some("First".into()),
             effort: Some("low".into()),
+            ..Default::default()
+        });
+        bot.profile.runtime_binding = Some(RuntimeBinding {
+            kind: "peer".into(),
+            model: Some("Legacy".into()),
             ..Default::default()
         });
     });
@@ -1190,7 +1215,7 @@ fn bot_drawer_keeps_brain_during_refresh_and_applies_runtime_before_save() {
     assert!(!app.shows("角标对照 · Peer Core 留白") && !app.shows("保存"));
     app.press("大脑").unwrap();
     app.wait(Duration::from_millis(50)).unwrap();
-    assert!(app.shows("默认执行引擎与思考力度"));
+    assert!(app.shows("执行引擎与思考力度"));
     app.press("id:bot-drawer >> First · 低").unwrap();
     app.wait_for("Second").unwrap();
     app.press("Second").unwrap();
@@ -1210,40 +1235,130 @@ fn bot_drawer_keeps_brain_during_refresh_and_applies_runtime_before_save() {
             .texts()
             .windows(2)
             .any(|w| w[0] == "Second" && w[1] == "· 高")
-            && app.shows("默认执行引擎与思考力度")
+            && app.shows("执行引擎与思考力度")
     );
     let mut revisions = vec![];
     while let Ok(cmd) = worker.try_recv() {
-        if let AppCommand::UpdateBotProfile {
-            edit,
-            runtime_binding: Some(binding),
+        if let AppCommand::SwitchConversationRuntime {
+            workspace_id,
+            binding,
             ..
         } = cmd
         {
-            revisions.push((edit, binding));
+            assert_eq!(workspace_id, ws);
+            revisions.push(binding);
         }
     }
     assert_eq!(revisions.len(), 2);
-    for (edit, binding) in revisions {
-        b.update_snapshot(|s| {
-            s.bots
-                .iter_mut()
-                .find(|bot| bot.workspace_id == ws)
-                .unwrap()
-                .profile
-                .runtime_binding = Some(binding);
-            s.profile_results.insert((ws.clone(), true), (edit, true));
+    let saved = b.presentation_snapshot();
+    let bot = saved.bots.iter().find(|b| b.workspace_id == ws).unwrap();
+    assert_eq!(bot.active_runtime_binding.as_ref(), revisions.last());
+    assert_eq!(
+        saved.conversations[&ws].active_runtime.as_ref(),
+        revisions.last()
+    );
+    assert_eq!(
+        bot.profile
+            .runtime_binding
+            .as_ref()
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("Legacy")
+    );
+    b.send_worker_command(AppCommand::SwitchConversationRuntime {
+        workspace_id: ws.clone(),
+        conversation_id: None,
+        binding: RuntimeBinding {
+            model: Some("First".into()),
+            ..revisions[0].clone()
+        },
+    });
+    app.wait_for("id:bot-drawer >> First · 低").unwrap();
+    assert!(!app.shows("随机搭配"));
+}
+
+#[test]
+fn roster_drawer_keeps_drafts_and_scopes_edits_to_the_displayed_revision() {
+    use crate::state::AppCommand;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, bridge, ws) = mount(
+        json!({"messages":[{"id":"msg","kind":"agent_reply","content":"hello"}]}),
+        980.,
+    );
+    let mut worker = bridge.test_worker();
+    let update = |rev: u64, id: &str, saved: Option<String>| {
+        bridge.update_snapshot(|s| {
+            let state = s.subagent_rosters.entry(ws.clone()).or_default();
+            state.data = json!({"registrationId":"primary","revision":rev,"allowChatRosterEdit":true,
+                "items":[{"id":"photo","name":id,"runtimeInstanceId":"test","modelId":"auto",
+                          "description":"校对画面","available":true,"state":"ready"}]});
+            state.saved = saved;
+            s.subagent_rosters.entry("other".into()).or_default().data =
+                json!({"registrationId":"other","revision":99,"items":[{"id":"alien","name":"其他专属"}]});
         });
-        app.wait(Duration::from_millis(60)).unwrap();
-        assert!(
-            app.screen()
-                .texts()
-                .windows(2)
-                .any(|w| w[0] == "Second" && w[1] == "· 高")
-                && app.shows("默认执行引擎与思考力度")
-                && !app.shows("随机搭配")
-        );
-    }
+    };
+    update(1, "画面核对", None);
+    bridge.send_ui_command(AppCommand::SetBotDrawerOpen(true));
+    app.wait_for("随机搭配").unwrap();
+    app.press("大脑").unwrap();
+    app.wait_for("画面核对").unwrap();
+    assert!(!app.shows("其他专属"));
+    app.press("id:bot-drawer >> 添加").unwrap();
+    app.wait_for("保存").unwrap();
+    app.press("id:bot-drawer >> 保存").unwrap();
+    app.wait_for("请填写完整信息并选择执行引擎和模型。")
+        .unwrap();
+    app.press("id:bot-drawer >> 取消").unwrap();
+    app.press("id:bot-drawer >> 编辑 >> nth=0").unwrap();
+    app.wait_for("保存").unwrap();
+    update(2, "更新画面", None);
+    app.wait_for("更新画面").unwrap();
+    assert!(app.shows("保存") && !app.shows("其他专属"));
+    app.press("id:bot-drawer >> 保存").unwrap();
+    let mut next = || loop {
+        match worker.try_recv().unwrap() {
+            AppCommand::BotRoster(target, Some(body)) => {
+                assert_eq!(target, ws);
+                assert_eq!(body["registrationId"], "primary");
+                break body;
+            }
+            AppCommand::SwitchConversationRuntime { .. } => panic!("draft switched main chat"),
+            _ => {}
+        }
+    };
+    let edit = next();
+    assert_eq!(edit["expectedRevision"], 1);
+    assert_eq!(edit["edit"]["item"]["name"], "画面核对");
+    assert_eq!(edit["edit"]["item"]["modelId"], "auto");
+    bridge.update_snapshot(|s| {
+        s.subagent_rosters.get_mut(&ws).unwrap().error = Some("配置已更新".into());
+    });
+    app.wait_for("配置已更新").unwrap();
+    assert!(app.shows("保存"));
+    app.press("id:bot-drawer >> 取消").unwrap();
+    app.press("id:bot-drawer >> 移除").unwrap();
+    app.wait_for("确认移除").unwrap();
+    app.press("确认移除").unwrap();
+    let remove = next();
+    assert_eq!(remove["expectedRevision"], 2);
+    assert_eq!(remove["edit"], json!({"action":"remove","id":"photo"}));
+    bridge.update_snapshot(|s| {
+        let state = s.subagent_rosters.get_mut(&ws).unwrap();
+        state.saved = remove["operationId"].as_str().map(str::to_owned);
+        state.error = None;
+        state.data["items"] = json!([]);
+        state.data["revision"] = json!(3);
+    });
+    app.wait_for("暂无专属子 Agent，可点击「添加」或在对话中配置。")
+        .unwrap();
+    app.press("允许对话修改点名册").unwrap();
+    let toggle = next();
+    assert_eq!(toggle["expectedRevision"], 3);
+    assert_eq!(
+        toggle["edit"],
+        json!({"action":"setEditAllowed","allowed":false})
+    );
 }
 
 #[test]
@@ -1600,8 +1715,24 @@ fn r19_real_model_actions() {
     ] {
         if key == "grp-test" {
             // The completed probe replaces the busy row and its native menu anchor.
-            app.wait_for("连接失败，请检查密钥和地址 · minimax-m4 · 深度推理")
-                .unwrap();
+            // Model metadata can finish loading before the probe result is painted.
+            let probe_rows = [
+                "连接失败，请检查密钥和地址 · minimax-m4 · 深度推理",
+                "连接失败，请检查密钥和地址 · minimax-m4 · 1M 上下文 · 深度推理 · 视觉理解",
+            ];
+            for _ in 0..300 {
+                if probe_rows.iter().any(|row| app.shows(row)) {
+                    break;
+                }
+                app.wait(Duration::from_millis(16)).unwrap();
+            }
+            assert!(
+                probe_rows.iter().any(|row| app.shows(row)),
+                "{:?}",
+                app.screen().texts()
+            );
+            // The preceding save toast temporarily overlaps the menu in Headless.
+            app.wait_for_gone("已保存", Duration::from_secs(3)).unwrap();
             app.settle();
             app.press("更多操作").unwrap();
             for _ in 0..100 {
@@ -1780,11 +1911,11 @@ fn r20_restores_failure_without_sending_or_overwriting() {
     // A logical conversation switch remounts the editor. Let that switch
     // complete before pressing any controls on the new conversation.
     app.wait(Duration::from_millis(100)).unwrap();
-    app.wait_for("核对模型与绑定").unwrap();
+    app.wait_for("当前模型已变化，请核对模型设置。").unwrap();
     assert!(!app.shows("已回复"));
     assert!(app.shows("检查引擎设置"));
     app.press("检查引擎设置").unwrap();
-    app.wait_for("默认执行引擎与思考力度").unwrap();
+    app.wait_for("执行引擎与思考力度").unwrap();
     app.press("关闭抽屉").unwrap();
     app.wait_for_gone("id:bot-drawer", Duration::from_secs(1))
         .unwrap();
@@ -1897,7 +2028,7 @@ fn r21_full_width_process_and_overview_restore_the_split() {
 
 #[test]
 fn r21_usage_cold_cache_and_cleanup() {
-    use super::settings::usage::USAGE_ANIMATIONS;
+    use super::controls::LOADING_ANIMATIONS;
     use crate::state::AppCommand;
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (mut app, b, _) = mount_motion(
@@ -1924,7 +2055,7 @@ fn r21_usage_cold_cache_and_cleanup() {
     assert!(!app.shows("$0.00") && !app.shows("暂无官方额度或月度预算"));
     assert!(has_node(&app, "usage-skeleton") && has_node(&app, "usage-refreshing"));
     assert_eq!(
-        USAGE_ANIMATIONS.load(std::sync::atomic::Ordering::SeqCst),
+        LOADING_ANIMATIONS.load(std::sync::atomic::Ordering::SeqCst),
         2
     );
     b.update_snapshot(|s| {
@@ -1941,21 +2072,21 @@ fn r21_usage_cold_cache_and_cleanup() {
     app.wait_for("暂无官方额度或月度预算").unwrap();
     app.wait_for("$3.22").unwrap();
     assert_eq!(
-        USAGE_ANIMATIONS.load(std::sync::atomic::Ordering::SeqCst),
+        LOADING_ANIMATIONS.load(std::sync::atomic::Ordering::SeqCst),
         0
     );
     b.update_snapshot(|s| s.usage_state.quota_loading = true);
     app.wait_for("id:usage-refreshing").unwrap();
     assert!(app.shows("$3.22") && !has_node(&app, "usage-skeleton"));
     assert_eq!(
-        USAGE_ANIMATIONS.load(std::sync::atomic::Ordering::SeqCst),
+        LOADING_ANIMATIONS.load(std::sync::atomic::Ordering::SeqCst),
         1
     );
     b.send_ui_command(AppCommand::SetUsageModalOpen(false));
     app.wait_for_gone("id:usage-refreshing", Duration::from_secs(1))
         .unwrap();
     assert_eq!(
-        USAGE_ANIMATIONS.load(std::sync::atomic::Ordering::SeqCst),
+        LOADING_ANIMATIONS.load(std::sync::atomic::Ordering::SeqCst),
         0
     );
 }
@@ -2354,8 +2485,8 @@ fn bottom_clearance_stays_fixed_when_switching_bots_and_picker() {
             .clone();
         bot.workspace_id = other.into();
         s.bots.push(bot);
-        s.conversations
-            .insert(other.into(), s.conversations[&ws].clone());
+        let thread = s.conversations[&ws].clone();
+        s.conversations.insert(other.into(), thread);
     });
     let gap = |app: &Headless| {
         let screen = app.screen();
@@ -2407,4 +2538,133 @@ fn finder_paste_keeps_draft_and_inserts_only_new_prose() {
         app.screen().input_text("id:message-editor").unwrap(),
         Some("说明正文")
     );
+}
+
+#[test]
+fn r30_engine_onboarding_actions_are_bound_to_the_displayed_instance() {
+    use crate::{rpc::SettingsSection, state::AppCommand, state_wave4::onboarding};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (suite, title, button) in [
+        (
+            "-omp-",
+            "OMP 已安装，请在终端输入 /login 绑定模型账号",
+            "id:setup-open",
+        ),
+        (
+            "-pi-",
+            "Pi 适配器已安装，还缺少 Pi 主程序",
+            "id:repair-engine",
+        ),
+        (
+            "-opencode-",
+            "已在本机发现此引擎，保存后即可检测账号和模型",
+            "id:enable-discovered",
+        ),
+        ("-cursor-", "引擎内部服务或依赖发生异常", "id:setup-copy"),
+        ("-cold-", "正在检测", ""),
+    ] {
+        let (mut app, b, _) = mount(
+            json!({"messages":[{"id":"m","role":"user","content":"核对"}]}),
+            960.,
+        );
+        b.update_snapshot(|s| onboarding::prepare(s, suite));
+        b.send_ui_command(AppCommand::OpenSettingsSection(SettingsSection::Runtimes));
+        app.wait_for("id:engine-tabs").unwrap();
+        app.wait_for(title).unwrap();
+        assert!(!app.screen().texts().iter().any(|v| v.contains("0 模型")));
+        if button.is_empty() {
+            assert!(app.shows("已就绪"));
+            continue;
+        }
+        let mut worker = b.test_worker();
+        app.press(button).unwrap();
+        match worker.try_recv().unwrap() {
+            AppCommand::LoginRuntime {
+                id,
+                copy,
+                revision: 37,
+                ..
+            } => assert_eq!(
+                (id.as_str(), copy),
+                if suite == "-omp-" {
+                    ("local:omp", false)
+                } else {
+                    ("local:cursor_agent", true)
+                }
+            ),
+            AppCommand::InstallManagedRuntime {
+                instance_id,
+                revision: 37,
+                ..
+            } => assert_eq!(instance_id.as_deref(), Some("local:pi")),
+            AppCommand::SaveRuntime {
+                instance,
+                revision: 37,
+            } => {
+                assert_eq!(instance["instanceId"], "local:opencode");
+                assert_eq!(instance["enabled"], true);
+            }
+            _ => panic!("unexpected action for {suite}"),
+        }
+        assert!(worker.try_recv().is_err());
+    }
+    for source in [
+        include_str!("settings/runtimes/recovery.rs"),
+        include_str!("matter/timeline.rs"),
+    ] {
+        assert!(!source.contains(".border_l("));
+    }
+}
+
+#[test]
+fn r35_inline_reminder_locates_and_dispatches_one_versioned_answer() {
+    use crate::state::{AppCommand, decisions};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"m","role":"user","content":"开始核查"}]}),
+        860.,
+    );
+    let mut worker = b.test_worker();
+    b.update_snapshot(|s|{
+        let d=crate::rpc::matter::decode_matter_detail(&ws,&json!({"matter":{"matterId":"inline","number":7,"revision":9,"needsYouDecision":{"requestId":"r","revision":3,"question":"接着核查吗？","options":[{"id":"keep","label":"继续只读核查"}]}}})).unwrap();
+        decisions::index::accept(s,d);
+    });
+    app.wait_for("去拍板").unwrap();
+    app.press("去拍板").unwrap();
+    app.wait_for("继续只读核查").unwrap();
+    app.press("继续只读核查").unwrap();
+    let cmd = std::iter::from_fn(|| worker.try_recv().ok())
+        .find(|c| matches!(c, AppCommand::AnswerDecisionGate { .. }))
+        .unwrap();
+    let AppCommand::AnswerDecisionGate {
+        binding,
+        workspace_id,
+        matter_id,
+        gate_id,
+        question_id,
+        option_id,
+        text,
+    } = cmd
+    else {
+        unreachable!()
+    };
+    let req = crate::rpc::AnswerDecisionRequest {
+        binding,
+        workspace_id,
+        matter_id,
+        gate_id,
+        question_id,
+        option_id,
+        text,
+    };
+    b.update_snapshot(|s| {
+        let (method, data) = decisions::request(s, &req).unwrap();
+        assert_eq!(method, decisions::LEGACY_ANSWER_METHOD);
+        assert_eq!(data["answer"]["decisionRevision"], 3);
+        assert_eq!(data["answer"]["optionId"], "keep");
+        decisions::committed(s, &req);
+    });
+    app.wait_for("已拍板 · 继续只读核查").unwrap();
+    app.wait_for_gone("去拍板", Duration::from_secs(2)).unwrap();
+    assert_eq!(b.snapshot().conversations[&ws].messages.len(), 1);
 }

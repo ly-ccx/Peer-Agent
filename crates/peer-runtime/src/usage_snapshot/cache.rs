@@ -17,6 +17,7 @@ struct Entry<V> {
     expires: Instant,
     used: Instant,
     flight: Option<Flight<V>>,
+    forced: bool,
 }
 
 impl<K, V> Cache<K, V>
@@ -64,6 +65,7 @@ where
                 expires: now,
                 used: now,
                 flight: None,
+                forced: false,
             });
             entry.used = now;
             if entry
@@ -79,6 +81,14 @@ where
             {
                 return Ok((result.clone(), entry.flight.is_some()));
             }
+            // A forced refresh supersedes a normal in-flight read. Old waiters
+            // still receive their result, but cannot republish it over this flight.
+            if force && !entry.forced && entry.flight.is_some() {
+                entry.flight = None;
+            }
+            if entry.flight.is_none() {
+                entry.forced = force;
+            }
             let stale = entry.value.clone().filter(|_| allow_stale && !force);
             let flight = entry.flight.get_or_insert_with(|| {
                 let (sender, receiver) = watch::channel(None);
@@ -87,7 +97,12 @@ where
                     let (value, ttl) = refresh(previous).await;
                     let value = Arc::new(value);
                     let mut entries = self.0.lock().unwrap();
-                    if let Some(entry) = entries.get_mut(&key) {
+                    if let Some(entry) = entries.get_mut(&key)
+                        && entry
+                            .flight
+                            .as_ref()
+                            .is_some_and(|rx| rx.same_channel(&sender.subscribe()))
+                    {
                         entry.expires = Instant::now() + ttl;
                         entry.value = Some(value.clone());
                         entry.flight = None;
@@ -148,6 +163,43 @@ mod tests {
         assert_eq!(*TEST.read(1, true, true, None, fetch).await.unwrap().0, 2);
         let (saved, updating) = TEST.read(2, false, true, Some(40), fetch).await.unwrap();
         assert_eq!((*saved, updating), (40, true));
-        assert_eq!(*TEST.read(2, true, false, None, fetch).await.unwrap().0, 3);
+        // A blocking ordinary reader joins the background refresh. A force
+        // must start its own generation even if an ordinary value is fresh.
+        assert_eq!(*TEST.read(2, false, false, None, fetch).await.unwrap().0, 3);
+        assert_eq!(*TEST.read(2, true, false, None, fetch).await.unwrap().0, 4);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 4);
     }
+}
+
+#[tokio::test]
+async fn forced_read_fences_a_late_nonforced_result() {
+    static C: std::sync::LazyLock<Cache<(), u8>> = std::sync::LazyLock::new(Cache::new);
+    let (ready, start) = tokio::sync::oneshot::channel();
+    let (finish, hold) = tokio::sync::oneshot::channel();
+    let old = tokio::spawn(C.read((), false, false, None, move |_| async move {
+        ready.send(()).unwrap();
+        hold.await.unwrap();
+        (1, Duration::from_secs(10))
+    }));
+    start.await.unwrap();
+    assert_eq!(
+        *C.read((), true, false, None, |_| async {
+            (2, Duration::from_secs(10))
+        })
+        .await
+        .unwrap()
+        .0,
+        2
+    );
+    finish.send(()).unwrap();
+    assert_eq!(*old.await.unwrap().unwrap().0, 1);
+    assert_eq!(
+        *C.read((), false, false, None, |_| async {
+            panic!("lost newer result")
+        })
+        .await
+        .unwrap()
+        .0,
+        2
+    );
 }

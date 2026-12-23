@@ -43,7 +43,16 @@ fn actual_ts_recursive_write_vectors_match_native_content_and_governed_results()
         "../../../../packages/protocol/contracts/native-cli/file-parents.json"
     ))
     .unwrap();
-    for c in data["cases"].as_array().unwrap() {
+    for case in data["cases"].as_array().unwrap() {
+        let mut c = case.clone();
+        // An external destination must not live within the protected data home.
+        let outside = tempfile::tempdir().unwrap();
+        if c["args"]["path"] == "../outside/deep/file.txt" {
+            let name = outside.path().file_name().unwrap().to_str().unwrap();
+            let path = format!("../../{name}/deep/file.txt");
+            c["args"]["path"] = json!(path);
+            c["expected"]["output"]["path"] = json!(path);
+        }
         let server = Server::new(vec![
             reply_tool("write_file", c["args"].clone()),
             reply_text("Write observation complete."),
@@ -71,6 +80,26 @@ fn actual_ts_recursive_write_vectors_match_native_content_and_governed_results()
             .unwrap();
         }
         let out = f.run();
+        if c["args"]["path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("../../"))
+        {
+            // Full access does not extend this worker's claimed write root.
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("write_scope_denied"));
+            assert!(!outside.path().join("deep").exists());
+            assert_eq!(server.requests.lock().unwrap().len(), 1);
+            continue;
+        }
+        if c["alias"].is_object() {
+            // This alias resolves into the private fixture data directory.
+            assert!(!out.status.success());
+            let reason = String::from_utf8_lossy(&out.stderr);
+            assert!(reason.contains("write_scope_denied"), "{reason}");
+            assert!(!f.root.path().join("elsewhere/new").exists());
+            assert_eq!(server.requests.lock().unwrap().len(), 1);
+            continue;
+        }
         assert!(
             out.status.success(),
             "{}: {}",

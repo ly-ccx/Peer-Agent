@@ -370,23 +370,8 @@ impl EngineEditor {
                         );
                     if busy {
                         row = row.child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(super::super::usage::loading_motion(
-                                    view().child(crate::ui::icons::peer_icon(
-                                        PeerIconName::Refresh,
-                                        14.,
-                                        p.graphite_soft,
-                                    )),
-                                    true,
-                                ))
-                                .child(
-                                    text(tr("安装中…", "Installing…"))
-                                        .text_size(px(FONT_SIZE_META))
-                                        .text_color(p.graphite_base),
-                                ),
+                            crate::ui::controls::busy_button(theme, tr("安装中…", "Installing…"))
+                                .test_id(&format!("installing-{id}")),
                         );
                     } else if let Some(e) = entry {
                         let key = e.instance_id.clone();
@@ -423,6 +408,7 @@ impl EngineEditor {
                                     install(key.clone(), None, revision)
                                 }
                             })
+                            .self_center()
                             .test_id(&format!("install-{id}")),
                         );
                     }
@@ -446,6 +432,7 @@ impl EngineEditor {
                     };
                     row = row.child(
                         secondary_button(theme, action, None, configure)
+                            .self_center()
                             .test_id(&format!("configure-{id}")),
                     );
                     let probe = on_probe.clone();

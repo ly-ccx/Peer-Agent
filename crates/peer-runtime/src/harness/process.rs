@@ -368,6 +368,9 @@ impl ManagedCli {
                 c.envs(&policy.environment);
             }
             if matches!(environment, CliEnvironment::Acp(_)) {
+                if let Some(pi) = &launch.pi_command {
+                    c.env("PI_ACP_PI_COMMAND", pi);
+                }
                 for (key, value) in super::installer::managed_marker_env(&launch.program) {
                     c.env(key, value);
                 }
@@ -648,7 +651,11 @@ impl ManagedCli {
         let (success, output) =
             Self::collect_status(launch, args, dir, budget, limit, output_error, environment)
                 .await?;
-        success.then_some(output).ok_or("runtime_spawn_failed")
+        if success {
+            Ok(output)
+        } else {
+            Err("runtime_nonzero_exit")
+        }
     }
 
     pub(super) async fn collect_status(
@@ -670,7 +677,13 @@ impl ManagedCli {
             environment,
         )
         .await
-        .map_err(|_| "runtime_spawn_failed")?;
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                "runtime_permission_denied"
+            } else {
+                "runtime_spawn_failed"
+            }
+        })?;
         let outcome = tokio::time::timeout(budget, async {
             let mut output = Vec::new();
             (&mut cli.output)
@@ -682,22 +695,32 @@ impl ManagedCli {
                 return Err(output_error);
             }
             #[cfg(unix)]
-            let success = {
+            let code = {
                 let mut status = [0; 3];
                 cli.input
                     .read_exact(&mut status)
                     .await
                     .map_err(|_| "runtime_spawn_failed")?;
-                &status == b"000"
+                std::str::from_utf8(&status)
+                    .ok()
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .ok_or("runtime_spawn_failed")?
             };
             #[cfg(windows)]
-            let success = cli
+            let code = cli
                 .child
                 .wait()
                 .await
                 .map_err(|_| "runtime_spawn_failed")?
-                .success();
-            Ok((success, output))
+                .code()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or("runtime_nonzero_exit")?;
+            super::probe_trace::exit(code);
+            match code {
+                127 => Err("runtime_interpreter_or_command_missing"),
+                126 => Err("runtime_permission_denied"),
+                _ => Ok((code == 0, output)),
+            }
         })
         .await;
         cli.stop_with_budget(PROBE_CLEANUP_BUDGET)
@@ -1061,6 +1084,7 @@ impl WorkerProcesses {
             program: "/bin/sleep".into(),
             effective_path: "/usr/bin:/bin".into(),
             config_override: None,
+            pi_command: None,
         };
         let mut child = self
             .observe(ManagedCli::spawn(&launch, &["30"], root, root))
@@ -1089,5 +1113,5 @@ async fn successful_looking_stdout_cannot_override_nonzero_exit() {
         CliEnvironment::Native,
     )
     .await;
-    assert_eq!(r.unwrap_err(), "runtime_spawn_failed");
+    assert_eq!(r.unwrap_err(), "runtime_nonzero_exit");
 }

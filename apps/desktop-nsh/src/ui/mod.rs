@@ -320,8 +320,12 @@ pub fn multi_window_app_view(
                 }
                 let fallback_area =
                     Bounds::new(point(px(0.0), px(28.0)), size(px(1440.0), px(872.0)));
-                let placed =
-                    resolve_tray_popover_bounds(bounds, fallback_area, TRAY_POPOVER_WIDTH, 384.0);
+                let placed = resolve_tray_popover_bounds(
+                    bounds,
+                    fallback_area,
+                    TRAY_POPOVER_WIDTH,
+                    tray::popover::tray_height(&tray_snapshot_sig.get_untracked()),
+                );
                 tray_anchor.set(Some(placed.origin));
                 lc.open(bounds);
                 tray_mounted.set(true);
@@ -510,7 +514,7 @@ pub fn multi_window_app_view(
                 .map(|b| b.state.needs_you)
                 .sum();
             let mut dock = dock_ref.borrow_mut();
-            dock.sync_dark_mode(is_dark, false);
+            dock.sync_after_settings(is_dark, snap.ready, false);
             dock.sync_badge(needs_you, false);
         });
 
@@ -912,7 +916,7 @@ pub fn PeerApp() -> impl IntoElement {
 
     let main_open = signal(true);
     let shared_theme = signal(FrostTheme::Paper);
-    let snapshot_sig = signal(bridge.snapshot());
+    let snapshot_sig = signal(bridge.window_snapshot());
 
     // Event-driven listener keeping open NativeResourceWindows & Tray/Dock/Hotkey state in sync
     // with RuntimeBridge without any polling timers.
@@ -933,8 +937,8 @@ pub fn PeerApp() -> impl IntoElement {
             if !alive.load(Ordering::SeqCst) {
                 return;
             }
-            let latest = sub_bridge.snapshot();
-            if snapshot_sig.get_untracked() != latest && !snapshot_sig.try_set(latest) {
+            let latest = sub_bridge.window_snapshot();
+            if snapshot_sig.with_untracked(|s| s != &latest) && !snapshot_sig.try_set(latest) {
                 return;
             }
             notified.await;

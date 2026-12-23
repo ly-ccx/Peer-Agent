@@ -127,6 +127,30 @@ fn pump_run_loop(app: &NSApplication, duration: Duration) {
     }
 }
 
+// The shell draws SDR content. Leave system glass, opacity and vibrancy alone.
+fn use_standard_color_space(window: &NSWindow) {
+    window.setColorSpace(Some(
+        &platform::objc2_app_kit::NSColorSpace::sRGBColorSpace(),
+    ));
+}
+
+/// NSH owns native window creation. Resolve only our titled main shell after
+/// its initial layout, without changing the key window or activating the app.
+pub(crate) fn configure_main_color_space() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let windows = NSApplication::sharedApplication(mtm).windows();
+    for i in 0..windows.count() {
+        let window = windows.objectAtIndex(i);
+        if window.styleMask().contains(NSWindowStyleMask::Titled)
+            && window.title().to_string() == "Peer Agent"
+        {
+            use_standard_color_space(&window);
+        }
+    }
+}
+
 fn create_hidden_offscreen_window(
     mtm: MainThreadMarker,
     size: NSSize,
@@ -148,6 +172,9 @@ fn create_hidden_offscreen_window(
     };
     // SAFETY: Rust `Retained<NSWindow>` owns the window lifetime cleanly.
     unsafe { window.setReleasedWhenClosed(false) };
+    if env::var_os("PEER_NSH_PROBE_NATIVE_GAMUT").is_none() {
+        use_standard_color_space(&window);
+    }
     window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     window.setTitlebarAppearsTransparent(true);
     window.setOpaque(false);
@@ -359,7 +386,11 @@ fn run_silent_perf_probe() -> ExitCode {
     }
 
     surface.stop();
-    bridge.shutdown_blocking(true, Duration::from_secs(5));
+    // Exercise the same last-client idle admission as application termination.
+    bridge.shutdown_blocking(
+        env::var_os("PEER_NSH_PERF_PROBE").as_deref() != Some(std::ffi::OsStr::new("quit")),
+        Duration::from_secs(5),
+    );
     if env::var_os("PEER_NSH_MOTION_PROBE").is_some() {
         eprintln!("motion after stop active={}", ui::motion::counters().1);
     }
@@ -892,30 +923,6 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 popover: CapturePopoverMode::None,
                 right_route: None,
                 settings_section: Some(SettingsSection::Runtimes),
-                bot_drawer_open: false,
-            },
-            ShotSpec {
-                key: "routingPaper",
-                file: "real-parity-routing-paper-2x.png",
-                mode: ShellViewMode::SettingsCenter,
-                theme: FrostTheme::Paper,
-                select_group: None,
-                select_bot_idx: Some(0),
-                popover: CapturePopoverMode::None,
-                right_route: None,
-                settings_section: Some(SettingsSection::Routing),
-                bot_drawer_open: false,
-            },
-            ShotSpec {
-                key: "routingObsidian",
-                file: "real-parity-routing-obsidian-2x.png",
-                mode: ShellViewMode::SettingsCenter,
-                theme: FrostTheme::Obsidian,
-                select_group: None,
-                select_bot_idx: Some(0),
-                popover: CapturePopoverMode::None,
-                right_route: None,
-                settings_section: Some(SettingsSection::Routing),
                 bot_drawer_open: false,
             },
             ShotSpec {
@@ -1656,7 +1663,9 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                     assert!(composer_capture::operate(&view, &window, "read 1"));
                 }
             }
-            if capture_suite == "r25-usage" && spec.key == "paper" {
+            if capture_suite == "r25-usage" && spec.key == "paper"
+                || capture_suite.starts_with("r32-usage")
+            {
                 assert!(composer_capture::operate(&view, &window, "近 5 小时"));
             }
             if capture_suite == "r25-timeline" && spec.key == "paper" {
@@ -1702,6 +1711,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 capture_suite.as_str(),
                 "r23-chat"
                     | "r25-omp"
+                    | "r29-engine-install-spinner"
                     | "r26-engine-install-live"
                     | "engines-add"
                     | "composer-telemetry"
@@ -1709,7 +1719,10 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
             ) {
                 let label = if matches!(
                     capture_suite.as_str(),
-                    "engines-add" | "r25-omp" | "r26-engine-install-live"
+                    "engines-add"
+                        | "r25-omp"
+                        | "r29-engine-install-spinner"
+                        | "r26-engine-install-live"
                 ) {
                     "添加"
                 } else {
@@ -1756,7 +1769,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         }
 
         let out_path = capture_dir.join(spec.file);
-        let (w, h) = match capture_retina_png(&view, &out_path) {
+        let (w, h) = match autoreleasepool(|_| capture_retina_png(&view, &out_path)) {
             Ok(dims) => dims,
             Err(err) => {
                 eprintln!("{} capture failed: {err}", spec.key);
@@ -1793,7 +1806,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         }
         if matches!(
             capture_suite.as_str(),
-            "engines-add" | "r25-omp" | "r26-engine-install-live"
+            "engines-add" | "r25-omp" | "r29-engine-install-spinner" | "r26-engine-install-live"
         ) {
             composer_capture::operate(&view, &window, "取消");
             pump_run_loop(&app, Duration::from_millis(150));

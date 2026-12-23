@@ -4,6 +4,10 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_name: Option<String>,
     pub id: String,
     pub title: String,
     pub description: String,

@@ -375,6 +375,14 @@ pub enum RuntimeInstancesProbeInput {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeInstanceProbeResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stage: Option<String>,
+    #[serde(default)]
+    pub stage_elapsed_ms: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub stage_exit_codes: std::collections::BTreeMap<String, u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_version: Option<String>,
     #[serde(default)]
     pub configured: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

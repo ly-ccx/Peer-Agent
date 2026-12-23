@@ -506,6 +506,62 @@ pub fn verify_loaded_process_cdhash(pid: u32, expected_cdhash: &str) -> Result<(
     Ok(())
 }
 
+/// Authenticate a second complete copy before using the retirement-only channel.
+#[cfg(target_os = "macos")]
+pub(super) fn other_copy(
+    pid: u32,
+    bundle: &BundleIdentity,
+    team: &str,
+    version: &str,
+) -> Result<bool, LocalCoreError> {
+    let bad = || binding_invalid("BundleIdentityMismatch");
+    if pid == 0
+        || pid == std::process::id()
+        || !is_valid_team_ou(team)
+        || !is_valid_cdhash(&bundle.native_cdhash)
+    {
+        return Err(bad());
+    }
+    let raw = mac::run_tool(
+        "/usr/sbin/lsof",
+        &["-nP", "-a", "-p", &pid.to_string(), "-d", "txt", "-Fn"],
+    )?;
+    let mut paths = raw
+        .lines()
+        .filter_map(|l| l.strip_prefix('n'))
+        .filter(|s| s.starts_with('/') && s.ends_with("/Contents/Resources/bin/peer-native"));
+    let native = Path::new(paths.next().ok_or_else(bad)?);
+    if paths.next().is_some() || native.canonicalize().map_err(|_| bad())? != native {
+        return Err(bad());
+    }
+    if native == bundle.resources.join("bin/peer-native") {
+        return Ok(false);
+    }
+    let executable = native
+        .ancestors()
+        .nth(3)
+        .ok_or_else(bad)?
+        .join("MacOS/Peer Agent");
+    let (old, _, _) =
+        mac::verify_bundle_at_executable(&executable, team, Some(version))?.ok_or_else(bad)?;
+    if old.resources == bundle.resources
+        || old.resources.join("bin/peer-native") != native
+        || old.native_cdhash != bundle.native_cdhash
+    {
+        return Err(bad());
+    }
+    let hash = &bundle.native_cdhash;
+    let requirement = format!(
+        r#"=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{team}" and identifier "{NATIVE_BINARY_IDENTIFIER}" and cdhash H"{hash}""#
+    );
+    mac::run_tool(
+        "/usr/bin/codesign",
+        &["-v", "-R", &requirement, &pid.to_string()],
+    )
+    .map_err(|_| bad())?;
+    Ok(true)
+}
+
 /// An older build may *only* receive shutdown. Validate the loaded image
 /// against the Developer ID Application certificate, never its replaced path.
 #[cfg(target_os = "macos")]
@@ -541,12 +597,56 @@ fn binding_invalid(message: impl Into<String>) -> LocalCoreError {
 #[cfg(target_os = "macos")]
 mod mac {
     use super::*;
-    use std::process::Command;
+    use std::{
+        process::{Command, Output, Stdio},
+        time::{Duration, Instant},
+    };
+    fn checked_output(command: &mut Command) -> std::io::Result<Output> {
+        use std::io::{Error, ErrorKind, Read};
+        let start = Instant::now();
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        fn drain(stream: impl Read) -> std::io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            stream.take(1_048_577).read_to_end(&mut bytes)?;
+            if bytes.len() > 1_048_576 {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            Ok(bytes)
+        }
+        std::thread::scope(|scope| {
+            let stdout = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+            let stderr = child.stderr.take().ok_or(ErrorKind::BrokenPipe)?;
+            let stdout = scope.spawn(move || drain(stdout));
+            let stderr = scope.spawn(move || drain(stderr));
+            let status = loop {
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+                if start.elapsed() > Duration::from_secs(3) {
+                    let _ = child.kill();
+                    child.wait()?;
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            Ok(Output {
+                status,
+                stdout: stdout
+                    .join()
+                    .map_err(|_| Error::other("verifier stdout"))??,
+                stderr: stderr
+                    .join()
+                    .map_err(|_| Error::other("verifier stderr"))??,
+            })
+        })
+    }
 
     pub(super) fn run_tool(tool: &str, args: &[&str]) -> Result<String, LocalCoreError> {
-        let output = Command::new(tool)
-            .args(args)
-            .output()
+        let output = checked_output(Command::new(tool).args(args))
             .map_err(|err| binding_invalid(format!("failed to execute {tool}: {err}")))?;
         if !output.status.success() {
             let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -569,10 +669,7 @@ mod mac {
         args: &[&str],
         path: &Path,
     ) -> Result<String, LocalCoreError> {
-        let output = Command::new(tool)
-            .args(args)
-            .arg(path)
-            .output()
+        let output = checked_output(Command::new(tool).args(args).arg(path))
             .map_err(|err| binding_invalid(format!("failed to execute {tool}: {err}")))?;
         if !output.status.success() {
             let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -693,13 +790,24 @@ mod mac {
             )));
         }
 
-        let host_cdhash =
-            inspect_signed_binary(&paths.executable, expected_team_ou, HOST_BUNDLE_IDENTIFIER)?;
-        let native_cdhash =
-            inspect_signed_binary(&paths.native, expected_team_ou, NATIVE_BINARY_IDENTIFIER)?;
-        let helper_cdhash =
-            inspect_signed_binary(&paths.helper, expected_team_ou, HELPER_BINARY_IDENTIFIER)?;
-
+        let (host_cdhash, native_cdhash, helper_cdhash) = std::thread::scope(|s| {
+            let host = s.spawn(|| {
+                inspect_signed_binary(&paths.executable, expected_team_ou, HOST_BUNDLE_IDENTIFIER)
+            });
+            let native = s.spawn(|| {
+                inspect_signed_binary(&paths.native, expected_team_ou, NATIVE_BINARY_IDENTIFIER)
+            });
+            let helper =
+                inspect_signed_binary(&paths.helper, expected_team_ou, HELPER_BINARY_IDENTIFIER)?;
+            Ok::<_, LocalCoreError>((
+                host.join()
+                    .map_err(|_| binding_invalid("host check failed"))??,
+                native
+                    .join()
+                    .map_err(|_| binding_invalid("native check failed"))??,
+                helper,
+            ))
+        })?;
         let helper_bytes = fs::read(&paths.helper).map_err(|err| {
             binding_invalid(format!(
                 "failed to read peer-credential-helper for version verification: {err}"

@@ -1808,3 +1808,35 @@ async fn w0_all_six_reverse_host_categories_and_external_capabilities_builder() 
     assert_eq!(cfg.external_capabilities.len(), 1);
     assert_eq!(cfg.external_capabilities[0].alias, "canvas_snapshot");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn silent_same_generation_writer_gets_one_handshake_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let _writer = crate::daemon::lock_daemon_lifetime(root.path()).unwrap();
+    let path = root.path().join("core.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(crate::daemon::daemon_descriptor_path(root.path()),serde_json::to_vec(&json!({
+        "version":1,"pid":std::process::id(),"serverVersion":env!("CARGO_PKG_VERSION"),
+        "transport":"unix","endpoint":path,"authToken":"silent-test","startedAt":"2026-12-23T00:00:00Z"
+    })).unwrap()).unwrap();
+    let mut config = LocalCoreClientConfig::new(root.path());
+    config.auto_collect_macos_bundle = false;
+    config.daemon_ready_timeout = Duration::from_millis(200);
+    config.handoff_timeout = Duration::from_millis(100);
+    let begin = std::time::Instant::now();
+    let result = lifecycle::connect_or_spawn_daemon(&config, None).await;
+    assert!(matches!(result, Err(LocalCoreError::Timeout { .. })));
+    assert!(begin.elapsed() < Duration::from_secs(1));
+    let _first = tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}

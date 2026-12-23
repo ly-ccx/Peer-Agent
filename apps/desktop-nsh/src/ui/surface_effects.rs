@@ -445,6 +445,17 @@ fn backing(theme: FrostTheme, radius: f32, kind: Material) -> View {
     )
 }
 
+pub(crate) fn header_island(theme: FrostTheme, right: bool) -> View {
+    island(theme, 18.)
+        .h(px(36.))
+        .px(px(if right { 4. } else { 8. }))
+        .flex_row()
+        .items_center()
+        .gap(px(if right { 4. } else { 6. }))
+        .when(right, |v| v.flex_shrink_0())
+        .when(!right, |v| v.min_w_0())
+}
+
 pub(crate) fn island(theme: FrostTheme, radius: f32) -> View {
     let kind = computed(move || material(theme));
     view()

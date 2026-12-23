@@ -133,7 +133,7 @@ impl Inspector {
             follow: signal(false),
         }
     }
-    fn select(self, id: String, turn: Option<String>, follow: bool) {
+    pub(crate) fn select(self, id: String, turn: Option<String>, follow: bool) {
         if self.selected.with_untracked(|s| {
             s.as_ref()
                 .is_some_and(|(key, t)| *key == id || (turn.is_some() && *t == turn))
@@ -245,16 +245,6 @@ pub(crate) fn panel(
     ws: String,
     live: Signal<crate::state::RuntimeSnapshot>,
 ) -> View {
-    use crate::ui::{columns, controls::icon_button, theme::CARD_HEADER_HEIGHT};
-
-    let zh = strings.locale.is_zh();
-    let cols = columns::current();
-    let wide = crate::ui::work_panel::width();
-    let anchor = element_ref();
-    let close = move || {
-        wide.set(false);
-        anchor.focus();
-    };
     let details = signal(
         None::<(
             String,
@@ -400,6 +390,51 @@ pub(crate) fn panel(
             })
         })
     });
+    render_panel(theme, strings, inspector, data)
+}
+
+pub(crate) fn worker_panel(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    inspector: Inspector,
+    messages: Signal<Vec<crate::rpc::ConversationMessage>>,
+) -> View {
+    let data = computed(move || {
+        let (id, turn) = inspector.selected.get()?;
+        messages.with(|rows| {
+            let msg = rows
+                .iter()
+                .find(|m| m.id == id || (turn.is_some() && m.turn_id == turn))?;
+            Some(PanelData {
+                tone: message_tone(msg),
+                timing: msg.details.timing.clone(),
+                steps: msg.quiet_steps.clone(),
+                running: msg.streaming,
+                elapsed: msg.quiet_elapsed_label.clone(),
+                bot: "子 Agent".into(),
+                context: None,
+            })
+        })
+    });
+    render_panel(theme, strings, inspector, data)
+}
+
+fn render_panel(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    inspector: Inspector,
+    data: Memo<Option<PanelData>>,
+) -> View {
+    use crate::ui::{columns, controls::icon_button, theme::CARD_HEADER_HEIGHT};
+
+    let zh = strings.locale.is_zh();
+    let cols = columns::current();
+    let wide = crate::ui::work_panel::width();
+    let anchor = element_ref();
+    let close = move || {
+        wide.set(false);
+        anchor.focus();
+    };
     crate::ui::surface_effects::inspector(theme)
         .style_with(move |s| {
             if wide.get() {

@@ -76,6 +76,14 @@ pub struct VaultRepoIdentity {
     deny_unknown_fields
 )]
 pub enum VaultScopeConstraint {
+    ExternalDirectoryV1 {
+        path: String,
+        volume: String,
+        directory_id: String,
+        parent_conversation_id: String,
+        policy_revision: u64,
+        workspace_identity: String,
+    },
     BrowserOrigin(crate::browser::BrowserOriginScope),
     ExactPath {
         path: String,

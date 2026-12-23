@@ -48,9 +48,12 @@ pub(super) fn action(
     let p = theme.get().palette();
     view()
         .px(px(7.))
-        .py(px(4.))
+        .h(px(26.))
+        .items_center()
+        .justify_center()
         .rounded(px(7.))
-        .bg(p.paper_raised)
+        .bg(p.control_fill)
+        .focus_visible(move |s| s.outline(px(1.)).outline_color(p.focus_ring))
         .hover(move |s| s.bg(p.control_hover))
         .cursor_pointer()
         .label(name.clone())
@@ -71,7 +74,73 @@ pub(super) fn summary_label(d: &Detail) -> String {
         )
     }
 }
-fn linked(d: &Detail, c: &MatterDetailCallbacks) -> Vec<(Icon, Item)> {
+fn uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+pub(super) fn file_label(d: &Detail, path: &str) -> (String, String) {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let run = d.runs.iter().find(|r| {
+        r.report_path.as_deref() == Some(path) || path.split('/').any(|part| part == r.run_id)
+    });
+    let round = run.and_then(|r| {
+        let start = &d.run_times.get(&r.run_id)?.0;
+        let at = crate::local_time::instant(start)?;
+        Some(
+            1 + d
+                .run_times
+                .values()
+                .filter(|(t, _)| crate::local_time::instant(t).is_some_and(|v| v < at))
+                .count(),
+        )
+    });
+    let label = match base {
+        "report.md" if run.is_some_and(|r| r.role_label.contains("调研")) => "调研报告 report.md",
+        "report.md" => "执行报告 report.md",
+        "spec.md" => "任务约定 spec.md",
+        "" | "." | ".." => "任务附件",
+        other if other.split('.').any(uuid) || other.chars().any(char::is_control) => "任务附件",
+        other => other,
+    };
+    let display = if let Some(n) = round
+        && d.runs.len() > 1
+    {
+        format!("第 {n} 轮 · {label}")
+    } else {
+        label.to_owned()
+    };
+    let safe = path
+        .split('/')
+        .filter(|s| !s.is_empty() && !uuid(s) && *s != "." && *s != "..")
+        .collect::<Vec<_>>()
+        .join("/");
+    let hint = if path.starts_with('/')
+        || path.contains("..")
+        || path.contains('\\')
+        || label == "任务附件"
+    {
+        display.clone()
+    } else {
+        format!("{display} · {safe}")
+    };
+    (display, hint)
+}
+pub(super) fn tooltip(theme: Signal<FrostTheme>, hint: String) -> View {
+    let p = theme.get().palette();
+    view()
+        .px(px(8.))
+        .py(px(5.))
+        .rounded(px(7.))
+        .bg(p.paper_raised)
+        .child(text(hint).text_color(p.graphite_base).text_size(px(11.)))
+}
+fn linked(d: &Detail, c: &MatterDetailCallbacks) -> Vec<(Icon, Item, String)> {
     let mut links = Vec::new();
     if let Some(w) = &d.worktree_facts {
         let branch = w.branch.as_deref().unwrap_or("工作树");
@@ -86,7 +155,11 @@ fn linked(d: &Detail, c: &MatterDetailCallbacks) -> Vec<(Icon, Item)> {
             branch.to_owned()
         };
         let open = c.focus.on_open_diff.clone();
-        links.push((Icon::GitBranch, Item::new(name, move || open(None))));
+        links.push((
+            Icon::GitBranch,
+            Item::new(name.clone(), move || open(None)),
+            name,
+        ));
     }
     for run in &d.runs {
         if let Some(path) = &run.worktree_path
@@ -95,10 +168,10 @@ fn linked(d: &Detail, c: &MatterDetailCallbacks) -> Vec<(Icon, Item)> {
                 .and_then(|w| w.worktree_path.as_ref())
                 != Some(path)
         {
-            let name = path.rsplit('/').next().unwrap_or(path).to_owned();
-            if !links.iter().any(|(_, i)| i.label == name) {
+            let (name, hint) = file_label(d, path);
+            if !links.iter().any(|(_, i, _)| i.label == name) {
                 let open = c.focus.on_open_diff.clone();
-                links.push((Icon::GitBranch, Item::new(name, move || open(None))));
+                links.push((Icon::GitBranch, Item::new(name, move || open(None)), hint));
             }
         }
     }
@@ -121,9 +194,11 @@ fn linked(d: &Detail, c: &MatterDetailCallbacks) -> Vec<(Icon, Item)> {
         if !path.is_empty() && files.insert(path) {
             let open = c.on_open_evidence_file.clone();
             let path = path.clone();
+            let (display, hint) = file_label(d, &path);
             links.push((
                 Icon::FileText,
-                Item::new(path.clone(), move || open(path.clone())),
+                Item::new(display, move || open(path.clone())),
+                hint,
             ));
         }
     }
@@ -144,7 +219,8 @@ fn linked(d: &Detail, c: &MatterDetailCallbacks) -> Vec<(Icon, Item)> {
             },
         );
         item.disabled = disabled;
-        links.push((Icon::Globe, item));
+        let hint = item.label.clone();
+        links.push((Icon::Globe, item, hint));
     }
     links
 }
@@ -165,13 +241,15 @@ pub(super) fn strip(
         .into_iter()
         .find(|r| r.state != "stopping")
         .or_else(|| d.active_runs().first().copied());
-    let primary = links.iter().position(|(_, item)| !item.disabled);
-    let hidden = hidden_count(d.runs.len(), live.is_some(), links.len(), primary.is_some());
-    if live.is_none() && primary.is_none() && hidden == 0 {
+    let primary = links.iter().position(|(_, item, _)| !item.disabled);
+    let hidden = hidden_count(d.runs.len(), live.is_some(), links.len(), primary.is_some())
+        .saturating_sub(d.runs.len().min(2) - usize::from(live.is_some()));
+    if d.runs.is_empty() && primary.is_none() && hidden == 0 {
         return view();
     }
-    let chip = || {
-        view()
+    let chip = |run: Option<&str>| {
+        let selected = run.is_some() && run == c.selected_run.as_deref();
+        let node = view()
             .flex_row()
             .items_center()
             .h(px(25.))
@@ -180,7 +258,12 @@ pub(super) fn strip(
             .gap(px(4.))
             .rounded(px(8.))
             .bg(p.paper_raised)
-            .shadow(card_shadow(t))
+            .shadow(card_shadow(t));
+        if selected {
+            node.border_1().border_color(p.graphite_mute)
+        } else {
+            node
+        }
     };
     let name = |v: String| {
         view().flex_1().min_w_0().child(
@@ -196,7 +279,7 @@ pub(super) fn strip(
         let route = r.route_key(&d.workspace_id);
         let stop = c.focus.on_stop_run.clone();
         let sid = r.session_id.clone();
-        let mut node = chip().flex_1().child(
+        let mut node = chip(Some(&r.run_id)).flex_1().child(
             view()
                 .flex_1()
                 .min_w_0()
@@ -206,10 +289,7 @@ pub(super) fn strip(
                 .cursor_pointer()
                 .label("查看执行现场")
                 .on_press(move || select(route.clone()))
-                .child(crate::ui::settings::usage::loading_motion(
-                    peer_icon(Icon::Loader, 13., p.state_info),
-                    true,
-                ))
+                .child(crate::ui::controls::spinner(13., p.state_info))
                 .child(name(r.role_label.clone())),
         );
         if !sid.is_empty() && r.state != "stopping" {
@@ -228,14 +308,42 @@ pub(super) fn strip(
         }
         strip = strip.child(node);
     }
-    if let Some(i) = primary {
-        let (icon, item) = &links[i];
-        let open = item.action.clone();
+    for r in d
+        .runs
+        .iter()
+        .filter(|r| live.is_none_or(|active| active.run_id != r.run_id))
+        .take(2 - usize::from(live.is_some()))
+    {
+        let select = c.on_select_run.clone();
+        let key = r.route_key(&d.workspace_id);
+        let (icon, color) = if r.is_failed() {
+            (Icon::Warning, p.state_danger)
+        } else if matches!(
+            r.state.as_str(),
+            "completed" | "done" | "succeeded" | "delivered"
+        ) {
+            (Icon::Check, p.state_success)
+        } else {
+            (Icon::Clock, p.graphite_mute)
+        };
         strip = strip.child(
-            chip()
+            chip(Some(&r.run_id))
                 .flex_1()
                 .cursor_pointer()
-                .label(item.label.clone())
+                .on_press(move || select(key.clone()))
+                .child(peer_icon(icon, 13., color))
+                .child(name(r.role_label.clone())),
+        );
+    }
+    if let Some(i) = primary {
+        let (icon, item, hint) = &links[i];
+        let open = item.action.clone();
+        strip = strip.child(
+            chip(None)
+                .flex_1()
+                .cursor_pointer()
+                .label(hint.clone())
+                .tooltip(tooltip(theme, hint.clone()))
                 .on_press(move || open())
                 .child(peer_icon(*icon, 13., p.graphite_soft))
                 .child(name(item.label.clone())),
@@ -259,7 +367,7 @@ pub(super) fn strip(
                 move || select(route.clone()),
             ));
         }
-        items.extend(links.drain(..).map(|(_, i)| i));
+        items.extend(links.drain(..).map(|(_, i, _)| i));
         strip = strip.child(
             menu_button(air, "全部关联", items)
                 .px(px(8.))
@@ -373,8 +481,10 @@ pub(super) fn spec(
         if !links.is_empty() {
             col = col.child(heading("关联产物与工作树"));
         }
-        for (icon, item) in links {
+        for (icon, item, hint) in links {
             let row = view()
+                .label(hint.clone())
+                .tooltip(tooltip(theme, hint))
                 .flex_row()
                 .gap(px(6.))
                 .items_center()
@@ -409,4 +519,29 @@ fn count_only_collapsed_associations() {
     d.done_means = vec!["a".into(), "b".into()];
     d.criterion_status = vec!["met".into(), "open".into()];
     assert_eq!(summary_label(&d), "任务说明与验收 1/2");
+}
+
+#[test]
+fn report_round_is_factual_and_uuid_does_not_leak() {
+    let mut d = Detail::default();
+    for i in 1..=2 {
+        let id = format!("5b39a5e7-f182-4210-8ddc-0ad0231717a{i}");
+        d.runs.push(crate::rpc::MatterRunItem {
+            run_id: id.clone(),
+            report_path: Some(format!("runs/{id}/report.md")),
+            ..Default::default()
+        });
+        d.run_times
+            .insert(id, (format!("2026-12-22T15:0{i}:00Z"), String::new()));
+    }
+    for (i, r) in d.runs.iter().enumerate() {
+        let (name, hint) = file_label(&d, r.report_path.as_ref().unwrap());
+        assert!(name.contains(&format!("第 {} 轮", i + 1)));
+        assert!(!hint.contains(&r.run_id));
+        assert_eq!(
+            file_label(&d, &r.run_id).0,
+            format!("第 {} 轮 · 任务附件", i + 1)
+        );
+    }
+    assert_eq!(file_label(&d, "spec.md").0, "任务约定 spec.md");
 }

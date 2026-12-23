@@ -28,6 +28,25 @@ impl MatterRead<'_> {
         Ok(())
     }
 
+    pub fn cited_gate_reply(
+        &self,
+        id: &str,
+        gate: &str,
+        activity: &str,
+    ) -> MatterStoreResult<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT a.body FROM matter_activities a JOIN matters m USING(matter_id)
+            WHERE m.scope=?1 AND a.matter_id=?2 AND a.activity_id=?3 AND a.actor_kind='user'
+            AND a.payload_json->>'$.gateId'=?4 AND json_type(a.payload_json,'$.ownerInputId')='text'
+            AND a.payload_json->>'$.logicalConversationId'=m.logical_conversation_id",
+                params![self.scope, id, activity, gate],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn open_gate(&self, id: &str) -> MatterStoreResult<Option<Value>> {
         self.gate(id, None)
     }

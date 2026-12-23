@@ -2035,17 +2035,23 @@ async fn adr147_migrates_a_real_accepted_run_without_replacing_acceptance() {
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
-    verify_worker_matter_delivery(true).await;
+    verify_worker_matter_delivery(true, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn non_git_native_write_matter_closes_with_verified_report() {
-    verify_worker_matter_delivery(false).await;
+    verify_worker_matter_delivery(false, false).await;
 }
 
 #[cfg(unix)]
-async fn verify_worker_matter_delivery(git_workspace: bool) {
+#[tokio::test]
+async fn r32_bound_matter_first_worker_uses_bot_roster() {
+    verify_worker_matter_delivery(false, true).await;
+}
+
+#[cfg(unix)]
+async fn verify_worker_matter_delivery(git_workspace: bool, use_roster: bool) {
     use std::os::unix::fs::PermissionsExt;
     let home = TempDir::new().unwrap();
     let workspace = TempDir::new().unwrap();
@@ -2126,7 +2132,7 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
                 && history.contains(&format!("Start the {scenario} source Run."))
                 && tool_output(body, "item-381-start").is_none()
             {
-                return call("item-381-start", "matter_start_run", json!({
+                let mut first=json!({
                     "matterId":id,"operationId":format!("start-{}",id.as_str().unwrap()),"expectedRevision":matter["revision"],"run":{
                         "deliveryContract":if scenario == "non-Git" {"conditional_fix"} else {"code_patch"},
                         "executionMode":"write","instruction":if scenario == "non-Git" {"Write the non-Git canary in place."} else {"Fail the source Run without reporting."},
@@ -2135,7 +2141,12 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
                             json!({"instanceId":"peer-builtin","model":"mock-gpt"})
                         } else {json!({"instanceId":"fixture-matter-acp"})},
                     },
-                }));
+                });
+                if use_roster {
+                    first["run"].as_object_mut().unwrap().remove("runtimeSpec");
+                    first["run"]["profile"]=json!("reviewer");
+                }
+                return call("item-381-start","matter_start_run",first);
             }
             if history.contains(&format!("Handoff {scenario} now."))
                 && matter["runs"].as_array().is_some_and(|runs| runs.len() == 1)
@@ -2616,6 +2627,17 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
                 .await["ok"],
             true
         );
+        if use_roster {
+            let roster = client
+                .call("project.bot.roster.get", json!({"workspaceId":scope}))
+                .await;
+            let added=client.call("project.bot.roster.patch",json!({
+                "workspaceId":scope, "registrationId":roster["registrationId"],
+                "expectedRevision":0,"operationId":"add-reviewer",
+                "edit":{"action":"upsert","item":{"id":"reviewer","name":"Reviewer","description":"Review local changes","runtimeInstanceId":"peer-builtin","modelId":"mock-gpt"}}
+            })).await;
+            assert_eq!(added["rosterRevision"], 1, "{added}");
+        }
         let plain_matter = client
             .call(
                 "project.matter.create",
@@ -2639,6 +2661,13 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
         .await;
         let session = ready["runs"][0]["sessionId"].as_str().unwrap();
         let store = MatterStore::new(home.path());
+        if use_roster {
+            let plan = ready["runs"][0]["planId"].as_str().unwrap();
+            let rows = store.worker_inventory(Some(plan)).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["resume"]["profileId"], "reviewer");
+            assert_eq!(rows[0]["resume"]["rosterRevision"], 1);
+        }
         let report = store
             .latest_matter_artifacts(scope, plain_id)
             .unwrap()
