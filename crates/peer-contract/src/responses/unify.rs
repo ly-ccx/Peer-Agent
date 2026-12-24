@@ -38,21 +38,22 @@ records! {
     WorkerRetainedUnknown {} [closure_id:String,proof:String,at:String,unknown_calls:Vec<String>]
     WorkerCoordinationInfo {} [operation_id:String,action:String,phase:String,reason:String,goal_revision:u64]
     WorkerVerificationProgress {} [continuation_id:String,started_at:String,last_progress_at:String,observation_count:u64,phase:String]
-    WorkerDeliveryBinding {} [worktree_path:String,baseline_commit:String,base_commit:String,target_branch:String,task_branch:String,target_workspace_path:String,requested_isolation:String,effective_isolation:String,repo_key:String,repo_common_dir:String,repo_root:String,base_ref:String,base_sha:String,execution_root:String,expected_target_tip:String,main_tree_dirty:bool]
-    WorkerSessionView {session_id:String,workspace_id:String} [conversation_id:String,follow_up_epoch:u64,code:String,result_id:String,review_revision:i64,status:String,phase:String,worker_phase:String,title:String,summary:String,matter_id:String,runtime_identity:crate::events::ActivityRuntimeIdentity,origin:WorkerSessionOrigin,working_plan:WorkerWorkingPlan,execution_claim_closure:WorkerClaimClosure,retained_unknowns:Vec<WorkerRetainedUnknown>,delivery_binding:WorkerDeliveryBinding,coordination:WorkerCoordinationInfo,verification_progress:WorkerVerificationProgress]
-    BotSessionDetailResult {ok:bool} [code:String,session:WorkerSessionView]
+    WorkerDeliveryBinding {} [worktree_path:String,baseline_commit:String,base_commit:String,target_branch:TargetBranchOrFlag,task_branch:String,target_workspace_path:String,requested_isolation:String,effective_isolation:String,repo_key:String,repo_common_dir:String,repo_root:String,base_ref:String,base_sha:String,execution_root:String,expected_target_tip:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] main_tree_dirty:bool]
+    #[derive(PartialEq, Eq)] WorkerPhaseDetail {#[serde(default, deserialize_with = "crate::lenient::null_string")] phase:String} [#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] attempt:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] delay_ms:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] timeout:bool,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] chars:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] elapsed_ms:u64]
+    WorkerSessionView {#[serde(default, deserialize_with = "crate::lenient::null_string")] session_id:String,#[serde(default, deserialize_with = "crate::lenient::null_string")] workspace_id:String} [conversation_id:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] follow_up_epoch:u64,code:String,result_id:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_i64")] review_revision:i64,status:String,phase:String,worker_phase:WorkerPhaseOrText,title:String,summary:String,matter_id:String,runtime_identity:crate::events::ActivityRuntimeIdentity,origin:WorkerSessionOrigin,working_plan:WorkerWorkingPlan,execution_claim_closure:WorkerClaimClosure,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] retained_unknowns:Vec<WorkerRetainedUnknown>,delivery_binding:WorkerDeliveryBinding,coordination:WorkerCoordinationInfo,verification_progress:WorkerVerificationProgress]
+    BotSessionDetailResult {#[serde(default, deserialize_with = "crate::lenient::lenient_bool")] ok:bool} [code:String,session:WorkerSessionView]
     WorkerStreamFailure {} [cause_code:String,code:String,diagnostic_id:String,message:String]
-    WorkerSegmentError {} [code:String,message:String,recoverable:bool,detail:String,reason:String]
-    WorkerSegmentOutput {} [dispatched:bool,code:String,reason:String,stdout:String,stderr:String]
+    WorkerSegmentError {} [code:String,message:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] recoverable:bool,detail:String,reason:String]
+    WorkerSegmentOutput {} [#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] dispatched:bool,code:String,reason:String,stdout:String,stderr:String]
     WorkerSegmentEvidence {} [dispatch_outcome:String]
-    WorkerSegmentResult {} [code:String,error:WorkerSegmentErrorOrText,status:String,reason:String,summary:String,tool:String,exit_code:i64,output_preview:String,touched_paths:Vec<String>,failed:bool,dispatched:bool,output:WorkerSegmentOutputOrText,evidence:WorkerSegmentEvidence]
-    WorkerSegment {} [r#type:String,id:String,tool_call_id:String,tool:String,display_name:String,content:String,status:String,read_only:bool,failed:bool,retried:bool,duration_ms:u64,offset_ms:u64,args:BTreeMap<String,WorkerSegmentArg>,result:WorkerSegmentResultOrText,trace:crate::reply_trace::ReplyTraceTool]
+    WorkerSegmentResult {} [code:String,error:WorkerSegmentErrorOrText,status:String,reason:String,summary:String,tool:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_i64")] exit_code:i64,output_preview:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec_string")] touched_paths:Vec<String>,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] failed:bool,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] dispatched:bool,output:WorkerSegmentOutputOrText,evidence:WorkerSegmentEvidence]
+    WorkerSegment {} [r#type:String,id:String,tool_call_id:String,tool:String,display_name:String,content:String,status:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] read_only:bool,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] failed:bool,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] retried:bool,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] duration_ms:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] offset_ms:u64,#[serde(deserialize_with = "crate::lenient::opt_null_map")] args:BTreeMap<String,WorkerSegmentArg>,result:WorkerSegmentResultOrText,trace:crate::reply_trace::ReplyTraceTool]
     ClassicConversationGetParams {id:String} [limit:u64,before:String,full:bool]
     ClassicConversationWindowMeta {id:String} [title:String,status:String,workspace_path:String]
-    ClassicConversationMessage {id:String,role:String} [turn_id:String,content:String,created_at:crate::events::TimeStamp,at:crate::events::TimeStamp,duration_ms:u64,status:String,live:bool,sender_role:String,sender_kind:String,interrupted:bool,stream_failure:WorkerStreamFailure,segments:Vec<WorkerSegment>,model_spans:Vec<crate::wire::SpanWire>,trace_model_spans:Vec<crate::wire::SpanWire>]
-    ClassicConversationWindow {} [meta:ClassicConversationWindowMeta,window:Vec<ClassicConversationMessage>,has_more:bool,cursor:String]
+    ClassicConversationMessage {#[serde(default, deserialize_with = "crate::lenient::null_string")] id:String,#[serde(default, deserialize_with = "crate::lenient::null_string")] role:String} [turn_id:String,content:String,created_at:crate::events::TimeStamp,at:crate::events::TimeStamp,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] duration_ms:u64,status:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] live:bool,sender_role:String,sender_kind:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] interrupted:bool,stream_failure:WorkerStreamFailure,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] segments:Vec<WorkerSegment>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] model_spans:Vec<crate::wire::SpanWire>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] trace_model_spans:Vec<crate::wire::SpanWire>]
+    ClassicConversationWindow {} [meta:ClassicConversationWindowMeta,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] window:Vec<ClassicConversationMessage>,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] has_more:bool,cursor:String]
     ClassicChatReattachParams {} [conversation_id:String,stream_id:String]
-    ClassicChatReattachResult {} [conversation_id:String,stream_id:String,is_streaming:bool,assistant_message_id:String,turn_id:String,started_at:i64,created_at:i64,stream_revision:u64,accumulated_text:String,accumulated_thinking:String,segments:Vec<WorkerSegment>,terminal_status:String,interrupted:bool,stream_failure:WorkerStreamFailure,usage:crate::events::UsageTelemetryWire,lifetime_usage:crate::events::UsageTelemetryWire,error:String]
+    ClassicChatReattachResult {} [conversation_id:String,stream_id:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] is_streaming:bool,assistant_message_id:String,turn_id:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_i64")] started_at:i64,#[serde(deserialize_with = "crate::lenient::opt_lenient_i64")] created_at:i64,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] stream_revision:u64,accumulated_text:String,accumulated_thinking:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] segments:Vec<WorkerSegment>,terminal_status:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] interrupted:bool,stream_failure:WorkerStreamFailure,usage:crate::events::UsageTelemetryWire,lifetime_usage:crate::events::UsageTelemetryWire,error:String]
     LoginPlanParams {instance_id:String,expected_revision:u64} []
     LoginPlanResult {instance_id:String,manifest_id:String,revision:u64,program:String} [args:Vec<String>,env:BTreeMap<String,String>]
     OpenLoginTerminalResult {opened:bool,revision:u64,requires_reprobe:bool} []
@@ -99,13 +100,28 @@ records! {
     ReadImageDataUrlResult {ok:bool} [status:String,data_url:String,code:String]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WorkerPhaseOrText {
+    Text(String),
+    Object(WorkerPhaseDetail),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TargetBranchOrFlag {
+    Text(String),
+    Flag(bool),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum WorkerSegmentArg {
     Text(String),
-    List(Vec<String>),
     Number(serde_json::Number),
     Flag(bool),
+    List(Vec<WorkerSegmentArg>),
+    Object(BTreeMap<String, WorkerSegmentArg>),
     Null,
 }
 
@@ -113,7 +129,7 @@ pub enum WorkerSegmentArg {
 #[serde(untagged)]
 pub enum WorkerSegmentOutputOrText {
     Text(String),
-    List(Vec<String>),
+    List(Vec<WorkerSegmentArg>),
     Object(WorkerSegmentOutput),
 }
 

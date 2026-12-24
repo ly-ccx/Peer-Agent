@@ -1,18 +1,19 @@
 #![forbid(unsafe_code)]
 // Required fields precede optional extensions. An absent extension stays absent.
 macro_rules! records {
-    ($($(#[$attr:meta])* $name:ident { $($key:ident:$ty:ty),* $(,)? } [ $($opt:ident:$maybe:ty),* $(,)? ])*) => {$(
+    ($($(#[$attr:meta])* $name:ident { $($(#[$fattr:meta])* $key:ident:$ty:ty),* $(,)? } [ $($(#[$oattr:meta])* $opt:ident:$maybe:ty),* $(,)? ])*) => {$(
         $(#[$attr])*
         #[derive(Debug, Clone, Serialize, Deserialize)]
         #[serde(rename_all="camelCase")]
         pub struct $name {
-            $(pub $key:$ty,)*
-            $(#[serde(skip_serializing_if="Option::is_none")] pub $opt:Option<$maybe>,)*
+            $($(#[$fattr])* pub $key:$ty,)*
+            $(#[serde(default, skip_serializing_if="Option::is_none")] $(#[$oattr])* pub $opt:Option<$maybe>,)*
         }
     )*};
 }
 pub mod common;
 pub mod conversation;
+pub mod lenient;
 pub mod matter;
 pub mod projection;
 mod vocabulary;

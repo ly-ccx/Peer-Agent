@@ -1155,6 +1155,45 @@ mod quiet_tests {
         params["matterId"] = json!("other");
         assert!(read(&params).get("quietFeedStatus").is_none());
     }
+
+    #[test]
+    fn live_request_phase_variants_decode_into_bot_session_detail_contract() {
+        use peer_runtime::model::RequestPhase;
+        for phase in [
+            RequestPhase::WaitingHeaders,
+            RequestPhase::RetryingBackoff {
+                attempt: 2,
+                delay_ms: 1500,
+                timeout: true,
+            },
+            RequestPhase::Streaming {
+                chars: 1024,
+                elapsed_ms: 2300,
+            },
+            RequestPhase::ExecutingTool,
+            RequestPhase::Settling,
+        ] {
+            let payload = json!({
+                "ok": true,
+                "session": {
+                    "sessionId": "sess-live",
+                    "workspaceId": "ws-live",
+                    "conversationId": "conv-live",
+                    "followUpEpoch": 0,
+                    "status": "running",
+                    "workerPhase": phase,
+                }
+            });
+            let decoded: peer_contract::responses::BotSessionDetailResult =
+                serde_json::from_value(payload)
+                    .unwrap_or_else(|err| panic!("failed decoding {phase:?}: {err}"));
+            assert!(decoded.ok);
+            assert!(matches!(
+                decoded.session.and_then(|s| s.worker_phase),
+                Some(peer_contract::responses::WorkerPhaseOrText::Object(_))
+            ));
+        }
+    }
 }
 
 pub fn roster_get(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {

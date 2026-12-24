@@ -20,19 +20,19 @@ records! {
     HardBlacklist {bundle_prefixes:Vec<String>,protected_surfaces:Vec<String>} []
     HelperStatus {ready:bool,preflight:BTreeMap<String,String>} []
     EmergencyStopped {ok:bool,stop_generation:u64,quiesced:bool,elapsed_ms:f64,budget_met:bool} []
-    VaultRules {ok:bool} [items:Vec<crate::vault::VaultApprovalRuleView>,snapshot_revision:String,next_cursor:String,code:String]
+    VaultRules {ok:bool} [#[serde(deserialize_with = "crate::lenient::opt_null_vec")] items:Vec<crate::vault::VaultApprovalRuleView>,snapshot_revision:String,next_cursor:String,code:String]
     RuleRevocation {ok:bool} [rule:crate::vault::VaultApprovalRule,revision:WireRevision,code:String]
     GlobalRulesSaved {ok:bool} [revision:String,content:String,code:String]
     VaultOverview {ok:bool} [global_rules:RulesRevision,templates:Vec<crate::vault::VaultTemplateSummary>,memory_indexes:Vec<MemoryIndex>,approval_rules:ApprovalCounts,code:String]
     RulesRevision {} [revision:String,ok:bool,code:String]
     ApprovalCounts {active:u64,revoked:u64} []
     MemoryIndex {} [workspace_id:String,bot_id:String,display_name:String,revision:WireRevision,active_count:u64,count:u64,updated_at:String]
-    RemoteStatus {enabled:bool} [ok:bool,revision:u64,host_id:String,lan_discovery_enabled:bool,lan_advertising:bool,relay_url:String,relay_routes_ready:u64,relay_cleanup_pending:u64,direct_endpoints:Vec<String>,direct_bind_address:String,lan_listener:String,direct_listener:String,candidate_endpoints:Vec<HostRoute>,host_display_name:String,host_ed25519_pub_key:String,device_count:u64,active_connections:Vec<Connection>,pending_confirmations:Vec<Confirmation>]
+    RemoteStatus {enabled:bool} [ok:bool,revision:u64,host_id:String,lan_discovery_enabled:bool,lan_advertising:bool,relay_url:String,relay_routes_ready:u64,relay_cleanup_pending:u64,#[serde(deserialize_with = "crate::lenient::opt_null_vec_string")] direct_endpoints:Vec<String>,direct_bind_address:String,lan_listener:String,direct_listener:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] candidate_endpoints:Vec<HostRoute>,host_display_name:String,host_ed25519_pub_key:String,device_count:u64,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] active_connections:Vec<Connection>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] pending_confirmations:Vec<Confirmation>]
     HostRoute {kind:String} [uri:String,service:String]
     Confirmation {confirmation_id:String,pairing_id:String,fingerprint:String,channel:String} []
     Connection {device_id:String,channel:String,connected_at_ms:u64} []
     PairedDevice {device_id:String,device_name:String,paired_at_ms:u64,active_connections:u64} [last_active_at_ms:u64,channel:String]
-    DeviceList {devices:Vec<PairedDevice>} [ok:bool,revision:u64,host_id:String]
+    DeviceList {#[serde(default, deserialize_with = "crate::lenient::null_vec")] devices:Vec<PairedDevice>} [ok:bool,revision:u64,host_id:String]
     PairingOffer {ok:bool,pairing_id:String,expires_at_ms:u64,ttl_ms:u64,candidate_endpoints:Vec<HostRoute>,uri:String,qr:String} []
     DeviceRevoked {ok:bool,device_id:String,revoked:bool,relay_cleanup_pending:bool} []
 }
@@ -92,8 +92,14 @@ impl From<crate::runtime_manifest::RuntimeInstanceProbeResult> for ProbeResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxProbe {
     pub availability: Availability,
+    #[serde(default, deserialize_with = "crate::lenient::opt_null_vec_string")]
     pub passed: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_null_vec_string")]
     pub failed: Option<Vec<String>>,
-    #[serde(alias = "cancelStopMicros")]
+    #[serde(
+        default,
+        alias = "cancelStopMicros",
+        deserialize_with = "crate::lenient::opt_lenient_u64"
+    )]
     pub cancel_stop_micros: Option<u64>,
 }

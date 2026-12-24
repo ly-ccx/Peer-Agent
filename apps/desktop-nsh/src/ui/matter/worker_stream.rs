@@ -175,6 +175,7 @@ pub(super) fn live(
         }
     });
     let show_reason = signal(false);
+    let copy_bridge = use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
     view()
         .flex_1()
         .min_h_0()
@@ -295,24 +296,58 @@ pub(super) fn live(
                                         )),
                                     ),
                             )
-                            .child(when(
-                                move || show_reason.get(),
+                            .child(when(move || show_reason.get(), {
+                                let copy_bridge = copy_bridge.clone();
                                 move || {
                                     let reason_copy = safe_reason.clone();
+                                    let copy_payload = safe_reason.clone();
+                                    let copy_b = copy_bridge.clone();
+                                    let copied = signal(false);
                                     view()
-                                        .test_id("worker-history-reason-detail")
-                                        .px(px(10.))
-                                        .py(px(6.))
-                                        .rounded(px(crate::ui::theme::RADIUS_CHIP))
-                                        .bg(p.paper_sunken)
-                                        .child(
-                                            text(reason_copy)
-                                                .text_size(px(11.5))
-                                                .text_color(p.graphite_soft),
-                                        )
-                                        .into_element()
-                                },
-                            )),
+                                    .test_id("worker-history-reason-detail")
+                                    .w_full()
+                                    .max_w(px(640.))
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
+                                    .bg(p.paper_sunken)
+                                    .child(
+                                        text(reason_copy)
+                                            .text_size(px(11.5))
+                                            .text_color(p.graphite_soft),
+                                    )
+                                    .child(
+                                        view().flex_row().justify_end().child(
+                                            crate::ui::controls::ghost_button(
+                                                theme,
+                                                if copied.get() {
+                                                    if zh { "已复制" } else { "Copied" }
+                                                } else if zh {
+                                                    "复制诊断"
+                                                } else {
+                                                    "Copy diagnostic"
+                                                },
+                                                Some(if copied.get() {
+                                                    Icon::Check
+                                                } else {
+                                                    Icon::Copy
+                                                }),
+                                                move || {
+                                                    crate::ui::action_feedback::copy_with_feedback(
+                                                        copy_b.clone(),
+                                                        copy_payload.clone(),
+                                                        Some(copied),
+                                                    );
+                                                },
+                                            )
+                                            .test_id("worker-history-reason-copy"),
+                                        ),
+                                    )
+                                    .into_element()
+                                }
+                            })),
                     )
             } else if away.get() {
                 view()
@@ -339,7 +374,7 @@ pub(super) fn sanitize_error_reason(raw: &str) -> String {
     if trimmed.is_empty() {
         return "未知原因".into();
     }
-    let clipped: String = trimmed.chars().take(80).collect();
+    let clipped: String = trimmed.chars().take(320).collect();
     if clipped.contains('/') || clipped.contains('\\') || clipped.contains("Bearer ") {
         return "会话读取失败（已脱敏）".into();
     }
@@ -432,6 +467,8 @@ fn r44_error_layout_is_centered_and_reason_toggle_works() {
         sanitize_error_reason("实时会话身份不匹配（streamId）"),
         "实时会话身份不匹配（streamId）"
     );
+    let long_decode = "无法读取执行信息 getSession（Peer Core protocol error: failed decoding 'project.bot.getSession' response: invalid type: map, expected a string at line 1 column 142）";
+    assert_eq!(sanitize_error_reason(long_decode), long_decode);
     assert_eq!(
         sanitize_error_reason("failed reading /Users/secret/file.db"),
         "会话读取失败（已脱敏）"

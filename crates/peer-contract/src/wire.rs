@@ -127,6 +127,7 @@ pub struct CreateBot {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Instance {
+    #[serde(default, deserialize_with = "crate::lenient::opt_null_vec_string")]
     pub launch_args: Option<Vec<String>>,
     pub auth_mode: Option<String>,
     pub created_at: Option<String>,
@@ -138,9 +139,15 @@ pub struct Instance {
     pub acp_product_id: Option<String>,
     pub display_name: Option<String>,
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_lenient_bool")]
     pub enabled: Option<bool>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_lenient_bool")]
     pub admitted: Option<bool>,
-    #[serde(alias = "builtIn")]
+    #[serde(
+        default,
+        alias = "builtIn",
+        deserialize_with = "crate::lenient::opt_lenient_bool"
+    )]
     pub builtin: Option<bool>,
     pub version: Option<String>,
     pub binary_path: Option<String>,
@@ -148,6 +155,7 @@ pub struct Instance {
     pub config_dir: Option<String>,
     pub idle_release_minutes: Option<u32>,
     pub protocol: Option<String>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_lenient_bool")]
     pub default: Option<bool>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,7 +164,9 @@ pub struct Instances {
     pub schema_version: Option<u32>,
     pub revision: Option<u64>,
     pub default_instance_id: Option<String>,
+    #[serde(default, deserialize_with = "crate::lenient::null_vec")]
     pub instances: Vec<Instance>,
+    #[serde(default, deserialize_with = "crate::lenient::null_vec")]
     pub discovered_instances: Vec<Instance>,
 }
 use crate::runtime_manifest::{
@@ -164,8 +174,8 @@ use crate::runtime_manifest::{
     RuntimePermissionProjection, RuntimeSettingFieldSpec,
 };
 records! {
-    ManifestCatalog {manifests:Vec<Manifest>} [schema_version:u32]
-    MatterList {ok:bool} [code:String,version:u64,workspace_id:String,active_count:u64,cancelled_count:u64,needs_you:Vec<MatterSummary>,active:Vec<MatterSummary>,delivered:Vec<MatterSummary>,cancelled:Vec<MatterSummary>,needs_you_cursor:String,active_cursor:String,delivered_cursor:String,cancelled_cursor:String,items:Vec<MatterRef>]
+    ManifestCatalog {#[serde(default, deserialize_with = "crate::lenient::null_vec")] manifests:Vec<Manifest>} [schema_version:u32]
+    MatterList {#[serde(default, deserialize_with = "crate::lenient::lenient_bool")] ok:bool} [code:String,version:u64,workspace_id:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] active_count:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] cancelled_count:u64,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] needs_you:Vec<MatterSummary>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] active:Vec<MatterSummary>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] delivered:Vec<MatterSummary>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] cancelled:Vec<MatterSummary>,needs_you_cursor:String,active_cursor:String,delivered_cursor:String,cancelled_cursor:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] items:Vec<MatterRef>]
     MatterSummary {matter_id:String} [number:u64,title:String,revision:u64,brief_revision:u64,presentation:crate::projection::MatterPresentationV1,status:String,needs_you:bool,wait_reason:String,cancel_reason:String,cancel_settling:bool,last_effective_change_at:String,updated_at:String,active_run_id:String,delivered_at:String,pending_decision:bool,decision_question:String,open_gate:crate::responses::GateView,run_count:u64,latest_run_host_status:String,lifecycle_state:String]
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -180,7 +190,11 @@ pub struct Manifest {
     pub permission_mapping: Option<RuntimePermissionProjection>,
     pub capabilities: Option<RuntimeDeclaredCapabilities>,
     pub settings_schema: Option<Vec<RuntimeSettingFieldSpec>>,
-    #[serde(alias = "manifestId")]
+    #[serde(
+        default,
+        alias = "manifestId",
+        deserialize_with = "crate::lenient::null_string"
+    )]
     pub id: String,
     pub display_name: Option<String>,
     pub name: Option<String>,
@@ -239,7 +253,7 @@ wire! {
 use std::collections::BTreeMap;
 records! {
     #[derive(Default)] UsageSnapshot {} [schema_version:u64,observed_at:String,catalog_version:String,account:AccountGeneration,quota_channels:Vec<Channel>,l1:UsageLayer,l2:LocalUsage,l3:UsageLayer,l4:UsageLayer,quota:Channels,refresh_in_progress:bool,interruptions:Vec<UsageInterruption>,classic:UsageStats,activity:UsageActivity]
-    UsageActivity {} [interval:String,totals:LedgerTotals,by_runtime:Vec<UsageRow>,by_channel:Vec<UsageRow>,by_role:Vec<UsageRow>,by_model:Vec<UsageRow>,trend:Vec<UsageRow>]
+    UsageActivity {} [interval:String,totals:LedgerTotals,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] by_runtime:Vec<UsageRow>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] by_channel:Vec<UsageRow>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] by_role:Vec<UsageRow>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] by_model:Vec<UsageRow>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] trend:Vec<UsageRow>]
     AccountGeneration {} [group_id:String,provider_id:String,channel_id:String,revision:String,account_usage_revision:String]
     UsageLayer {} [source:String,status:String,missing_reason:String,freshness:String,observed_at:String,coverage:LedgerCoverage,page:LedgerPage,unit:String,pending_settlement:PendingSettlement,channel_id:String,plan_tier:String,windows:Vec<QuotaWindow>,effective_availability_percent:Number,channels:Vec<Channel>]
     LedgerCoverage {} [files:u64,scanned_bytes:u64,damaged_lines:u64,oversized_non_usage_lines:u64,gaps:u64,partial:bool]

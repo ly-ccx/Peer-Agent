@@ -61,7 +61,7 @@ impl RunKey {
         String,
     > {
         let format_err = |stage: &str, err: &super::LocalCoreError| -> String {
-            let trimmed: String = err.to_string().chars().take(120).collect();
+            let trimmed: String = err.to_string().chars().take(360).collect();
             format!("{stage}（{trimmed}）")
         };
         let session_resp = rpc

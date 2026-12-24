@@ -1012,7 +1012,7 @@ pub fn to_view(home: &Path, item: &Value) -> Value {
         "isDefault",
         "createdAt",
     ] {
-        if let Some(v) = item.get(key) {
+        if let Some(v) = item.get(key).filter(|v| !v.is_null()) {
             out.insert(key.into(), v.clone());
         }
     }

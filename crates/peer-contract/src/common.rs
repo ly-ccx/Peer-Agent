@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CorePingResult {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::lenient_bool")]
     pub ok: bool,
     #[serde(default)]
     pub host_probe: Option<HostProbeResult>,
@@ -13,7 +13,7 @@ pub struct CorePingResult {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostProbeResult {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::lenient_bool")]
     pub ok: bool,
     #[serde(default)]
     pub surface: Option<String>,
@@ -142,21 +142,21 @@ pub struct GroupChatMeta {
     pub created_by_bot_id: Option<String>,
     #[serde(default)]
     pub created_by_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub title: String,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_vec_string")]
     pub member_bot_ids: Vec<String>,
     #[serde(default)]
     pub coordinator_bot_id: Option<String>,
     #[serde(default)]
     pub updated_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::lenient_bool")]
     pub archived: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::lenient_u64")]
     pub revision: u64,
 }
 
@@ -233,13 +233,13 @@ pub struct GroupAnswer {
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupBotReceipt {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub actor_bot_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub group_chat_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::lenient_u64")]
     pub seq: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub status: String,
     #[serde(default)]
     pub message_id: Option<String>,
@@ -413,8 +413,11 @@ pub struct BotProfileSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ActiveWorkerRow {
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub run_id: String,
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub session_id: String,
+    #[serde(default, deserialize_with = "crate::lenient::lenient_u64")]
     pub follow_up_epoch: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_conversation_id: Option<String>,
@@ -424,16 +427,21 @@ pub struct ActiveWorkerRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matter_seq: Option<u32>,
     /// Cleaned, 10–28 display-width human-readable action title.
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub title: String,
     /// Only live statuses: queued | running | verifying | stopping | awaiting_approval | waiting_agent.
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub status: String,
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub runtime_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
     /// Snapshot elapsed seconds at projection time (UI ticks locally on a leaf clock signal).
+    #[serde(default, deserialize_with = "crate::lenient::lenient_u64")]
     pub elapsed_sec: u64,
+    #[serde(default, deserialize_with = "crate::lenient::lenient_bool")]
     pub is_standalone: bool,
 }
 
@@ -441,11 +449,15 @@ pub struct ActiveWorkerRow {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotListSession {
-    #[serde(default, alias = "id")]
+    #[serde(
+        default,
+        alias = "id",
+        deserialize_with = "crate::lenient::null_string"
+    )]
     pub session_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub status: String,
     #[serde(default)]
     pub updated_at: Option<String>,
@@ -605,9 +617,9 @@ impl BotListItem {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotListResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::lenient_bool")]
     pub ok: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_vec")]
     pub items: Vec<BotListItem>,
 }
 
@@ -694,9 +706,9 @@ pub struct GroupChatListResponse {
     pub next_cursor: Option<String>,
     #[serde(default)]
     pub code: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::lenient_bool")]
     pub ok: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_vec")]
     pub items: Vec<GroupChatView>,
 }
 

@@ -89,8 +89,8 @@ pub(crate) fn redact_settings_error_detail(raw: &str) -> String {
         }
     }
     let s = out.trim();
-    if s.chars().count() > 88 {
-        let trunc: String = s.chars().take(87).collect();
+    if s.chars().count() > 320 {
+        let trunc: String = s.chars().take(319).collect();
         format!("{trunc}…")
     } else {
         s.to_owned()

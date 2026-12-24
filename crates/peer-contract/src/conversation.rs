@@ -27,9 +27,11 @@ pub struct ReadConversationRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComposerAttachmentPayload {
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub id: String,
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub mime_type: String,
     #[serde(default)]
     #[serde(
@@ -95,17 +97,17 @@ pub enum DeliveryReceiptState {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuietStepItem {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub tool_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub args_summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub result_summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_default")]
     pub status: QuietStepStatus,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::opt_lenient_u64")]
     pub duration_ms: Option<u64>,
 }
 
@@ -158,18 +160,21 @@ pub struct DecisionGateCardModel {
     pub created_at: String,
     #[serde(skip)]
     pub source_turn: Option<String>,
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub gate_id: String,
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub matter_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub question_id: String,
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub prompt: String,
     #[serde(default)]
     pub context_md: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_vec")]
     pub options: Vec<DecisionGateOption>,
     #[serde(default = "default_true")]
     pub allow_free_text: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_default")]
     pub status: DecisionGateStatus,
     #[serde(default)]
     pub answered_summary: Option<String>,

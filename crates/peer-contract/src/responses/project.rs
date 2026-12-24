@@ -82,7 +82,9 @@ pub enum Confidence {
 pub struct MatterArtifactMeta {
     pub kind: Option<String>,
     pub run_id: Option<String>,
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub relative_path: String,
+    #[serde(default, deserialize_with = "crate::lenient::lenient_u64")]
     pub bytes: u64,
     #[serde(default)]
     pub sha256: Option<String>,
@@ -94,9 +96,13 @@ pub struct MatterArtifactMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MatterDiffSummary {
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub diff_status: String,
+    #[serde(default, deserialize_with = "crate::lenient::null_default")]
     pub files_changed: usize,
+    #[serde(default, deserialize_with = "crate::lenient::null_default")]
     pub insertions: usize,
+    #[serde(default, deserialize_with = "crate::lenient::null_default")]
     pub deletions: usize,
     #[serde(default)]
     pub base_ref: Option<String>,
@@ -106,7 +112,7 @@ pub struct MatterDiffSummary {
 
 /// Isolated worktree facts backing a Matter delivery & integration review.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct MatterWorktreeFacts {
     #[serde(default)]
     pub worktree_id: Option<String>,
@@ -120,15 +126,15 @@ pub struct MatterWorktreeFacts {
     pub base_sha: Option<String>,
     #[serde(default)]
     pub head_sha: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_default")]
     pub dirty_count: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_default")]
     pub untracked_count: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_default")]
     pub ahead_commits: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::null_vec_string")]
     pub conflict_files: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::lenient::lenient_bool")]
     pub has_conflicts: bool,
 }
 
@@ -150,20 +156,26 @@ impl MatterWorktreeFacts {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WorkerThreadSummary {
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub run_id: String,
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub session_id: String,
+    #[serde(default, deserialize_with = "crate::lenient::lenient_u64")]
     pub follow_up_epoch: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_conversation_id: Option<String>,
     /// Cleaned, 10–28 display-width human-readable action title (never UUID / "执行现场").
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub title: String,
     /// Canonical lifecycle string: queued | running | waiting | awaiting_approval |
     /// waiting_agent | verifying | stopping | completed | result_ready | failed |
     /// cancelled | blocked | unknown.
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_status: Option<String>,
     /// Canonical runtime/manifest id (e.g. "peer", "codex", "claude_code", "custom_acp").
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
     pub runtime_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
@@ -173,19 +185,25 @@ pub struct WorkerThreadSummary {
     pub started_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::lenient::opt_lenient_u64"
+    )]
     pub duration_ms: Option<u64>,
+    #[serde(default, deserialize_with = "crate::lenient::lenient_bool")]
     pub is_active: bool,
+    #[serde(default, deserialize_with = "crate::lenient::lenient_bool")]
     pub is_read_only: bool,
 }
 
 records! {
-    MatterView {ok:bool} [code:String,version:u64,matter:MatterDocument,active_run:RunView,runs:Vec<RunView>,worker_runs:Vec<WorkerThreadSummary>,next_run_offset:u64,activities:Vec<MatterEvent>,events:Vec<MatterEvent>,next_activity_seq:i64,last_activity_seq:i64,activity_page:ActivityPage,wait_links:Vec<WaitLink>,closing_blockers:Vec<Blocker>,presentation:crate::projection::MatterPresentationV1,current_failure:CurrentFailure]
+    MatterView {ok:bool} [code:String,version:u64,matter:MatterDocument,active_run:RunView,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] runs:Vec<RunView>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] worker_runs:Vec<WorkerThreadSummary>,next_run_offset:u64,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] activities:Vec<MatterEvent>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] events:Vec<MatterEvent>,next_activity_seq:i64,last_activity_seq:i64,activity_page:ActivityPage,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] wait_links:Vec<WaitLink>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] closing_blockers:Vec<Blocker>,presentation:crate::projection::MatterPresentationV1,current_failure:CurrentFailure]
     CurrentFailure {} [run_id:String,session_id:String,follow_up_epoch:u64,code:String,diagnostic_id:String]
     ActivityPage {} [items:Vec<MatterEvent>,snapshot_seq:i64,through_seq:i64,next_cursor:String,has_more:bool,watermarks:Watermarks]
     #[derive(Default, PartialEq, Eq)] ActivityCursorWire {} [seq:i64,id:String,cursor:String,thread:i64,coordination:i64,before:String]
     Watermarks {} [thread:i64,coordination:i64]
-    MatterDocument {matter_id:String} [origin:MatterOrigin,origin_chat_id:String,origin_message_id:String,last_effective_change_at:String,delivery_contract:String,delivery_history:Vec<Delivery>,delivery:Delivery,attention_flags:Vec<crate::projection::AttentionFlag>,legacy_compat:bool,workspace_id:String,number:u64,title:String,goal:String,done_means:AcceptanceCriteria,constraints:AcceptanceCriteria,status:String,brief:Brief,revision:u64,brief_revision:u64,latest_seq:i64,created_at:String,updated_at:String,active_run_id:String,needs_you:bool,other_human_gate:bool,lifecycle_state:String,presentation:crate::projection::MatterPresentationV1,open_gate:GateView,needs_you_decision:GateView,last_gate:GateView,last_decision_receipt:GateView,spec_artifact:MatterArtifactMeta,latest_report_artifact:MatterArtifactMeta,spec_body:String,diff_summary:MatterDiffSummary,worktree_facts:MatterWorktreeFacts,runs:Vec<RunView>,worker_runs:Vec<WorkerThreadSummary>,wait_links:Vec<WaitLink>,closing_blockers:Vec<Blocker>,evidence_refs:Vec<String>,cancel_reason:String,cancel_settling:bool,fenced_sessions:Vec<String>,workspace_binding:String,deliverables:Vec<Deliverable>,actions:MatterActions,history_withheld:bool]
+    MatterDocument {matter_id:String} [origin:MatterOrigin,origin_chat_id:String,origin_message_id:String,last_effective_change_at:String,delivery_contract:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] delivery_history:Vec<Delivery>,delivery:Delivery,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] attention_flags:Vec<crate::projection::AttentionFlag>,legacy_compat:bool,workspace_id:String,number:u64,title:String,goal:String,done_means:AcceptanceCriteria,constraints:AcceptanceCriteria,status:String,brief:Brief,revision:u64,brief_revision:u64,latest_seq:i64,created_at:String,updated_at:String,active_run_id:String,needs_you:bool,other_human_gate:bool,lifecycle_state:String,presentation:crate::projection::MatterPresentationV1,open_gate:GateView,needs_you_decision:GateView,last_gate:GateView,last_decision_receipt:GateView,spec_artifact:MatterArtifactMeta,latest_report_artifact:MatterArtifactMeta,spec_body:String,diff_summary:MatterDiffSummary,worktree_facts:MatterWorktreeFacts,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] runs:Vec<RunView>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] worker_runs:Vec<WorkerThreadSummary>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] wait_links:Vec<WaitLink>,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] closing_blockers:Vec<Blocker>,#[serde(deserialize_with = "crate::lenient::opt_null_vec_string")] evidence_refs:Vec<String>,cancel_reason:String,cancel_settling:bool,#[serde(deserialize_with = "crate::lenient::opt_null_vec_string")] fenced_sessions:Vec<String>,workspace_binding:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] deliverables:Vec<Deliverable>,actions:MatterActions,history_withheld:bool]
     #[derive(Default, PartialEq, Eq)] Delivery {} [summary:String,review_id:String,delivered_at:String,run_id:String,evidence_refs:Vec<String>,follow_up_epoch:u64,status:String,verified_count:u32,total_checks:u32,waived_count:u32,accepted:bool,integrated:bool,report_path:String]
     Criterion {id:String,text:String} [status:String,waiver_receipt_ref:String]
     Brief {} [goal:String,done_means:AcceptanceCriteria,constraints:AcceptanceCriteria]
@@ -196,7 +214,7 @@ records! {
     #[derive(Default, PartialEq, Eq)] GateAnswer {} [question_id:String,option_id:String,text:String]
     #[derive(Default, PartialEq, Eq)] GateChoice {id:String} [label:String,title:String,recommended:bool]
     DeliveryBindingWire {} [worktree_path:String,baseline_commit:String,base_commit:String]
-    RunView {} [execution_mode:String,execution_contract:ExecutionContract,matter_id:String,attempt_no:u64,brief_revision:u64,delivery_contract:String,worker_events:Vec<MatterEvent>,live_isolation_lost:bool,run_id:String,id:String,session_id:String,approval_id:String,worker_conversation_id:String,plan_id:String,attempt_id:String,result_id:String,epoch:u64,reasoning_effort:String,runtime_identity:crate::events::ActivityRuntimeIdentity,delivery_binding:DeliveryBindingWire,role_label:String,role:String,title:String,executor_kind:String,runtime_kind:String,runtime:Executor,engine:String,steps:Vec<RunStep>,follow_up_epoch:u64,manifest_id:String,model:String,state:String,host_status:String,read_only:bool,is_read_only:bool,worktree_path:String,git:RunGit,base_sha:String,summary:String,report_path:String,changed_files:Vec<String>,finalization_state:Finalization,failure_code:String,failure_message:String,diagnostic_id:String,elapsed_label:String,phase:String,effort:String,branch:String,isolation:String,started_at:String,created_at:String,settled_at:String,completed_at:String,ended_at:String,updated_at:String,failure_stage:String,failure_reason_code:String,delivery_reason_code:String,delivery_report_bytes:u64,failure_summary:String,block_reason:String,stop_reason:String,verification_status:String]
+    RunView {} [execution_mode:String,execution_contract:ExecutionContract,matter_id:String,attempt_no:u64,brief_revision:u64,delivery_contract:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] worker_events:Vec<MatterEvent>,live_isolation_lost:bool,run_id:String,id:String,session_id:String,approval_id:String,worker_conversation_id:String,plan_id:String,attempt_id:String,result_id:String,epoch:u64,reasoning_effort:String,runtime_identity:crate::events::ActivityRuntimeIdentity,delivery_binding:DeliveryBindingWire,role_label:String,role:String,title:String,executor_kind:String,runtime_kind:String,runtime:Executor,engine:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] steps:Vec<RunStep>,follow_up_epoch:u64,manifest_id:String,model:String,state:String,host_status:String,read_only:bool,is_read_only:bool,worktree_path:String,git:RunGit,base_sha:String,summary:String,report_path:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec_string")] changed_files:Vec<String>,finalization_state:Finalization,failure_code:String,failure_message:String,diagnostic_id:String,elapsed_label:String,phase:String,effort:String,branch:String,isolation:String,started_at:String,created_at:String,settled_at:String,completed_at:String,ended_at:String,updated_at:String,failure_stage:String,failure_reason_code:String,delivery_reason_code:String,delivery_report_bytes:u64,failure_summary:String,block_reason:String,stop_reason:String,verification_status:String]
     Executor {} [kind:String,model:String,instance_id:String,manifest_id:String,effort:String]
     RunStep {} [id:String,tool_name:String,title:String,kind:String,args_summary:String,result_summary:String,summary:String,text:String,status:String,duration_ms:u64]
     RunGit {} [worktree_path:String,base_commit:String,base_sha:String,task_branch:String,isolation:String]

@@ -429,6 +429,10 @@ pub fn providers_settings_view(
                         }
                     }
                 };
+                let copy_reason = providers_load_error
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| detail_msg.clone());
                 let mut card = settings_section_card(
                     theme,
                     if zh {
@@ -439,20 +443,48 @@ pub fn providers_settings_view(
                     Some(detail_msg),
                 )
                 .test_id("providers-load-error-card");
+                let copy_bridge =
+                    use_context::<std::sync::Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
+                let copied = signal(false);
+                let mut actions = view().flex_row().items_center().gap(px(8.0)).pt(px(8.0));
                 if let Some(ref d) = detail_dispatch {
                     let retry_d = d.clone();
-                    card = card.child(
-                        view().pt(px(8.0)).child(
-                            secondary_button(
-                                theme,
-                                if zh { "重试" } else { "Retry" },
-                                Some(PeerIconName::Refresh),
-                                move || (retry_d.0)(crate::state::AppCommand::RefreshSettings),
-                            )
-                            .test_id("providers-load-retry-btn"),
-                        ),
+                    actions = actions.child(
+                        secondary_button(
+                            theme,
+                            if zh { "重试" } else { "Retry" },
+                            Some(PeerIconName::Refresh),
+                            move || (retry_d.0)(crate::state::AppCommand::RefreshSettings),
+                        )
+                        .test_id("providers-load-retry-btn"),
                     );
                 }
+                actions = actions.child(
+                    crate::ui::controls::ghost_button(
+                        theme,
+                        if copied.get() {
+                            if zh { "已复制" } else { "Copied" }
+                        } else if zh {
+                            "复制诊断"
+                        } else {
+                            "Copy diagnostic"
+                        },
+                        Some(if copied.get() {
+                            PeerIconName::Check
+                        } else {
+                            PeerIconName::Copy
+                        }),
+                        move || {
+                            crate::ui::action_feedback::copy_with_feedback(
+                                copy_bridge.clone(),
+                                copy_reason.clone(),
+                                Some(copied),
+                            );
+                        },
+                    )
+                    .test_id("providers-load-copy-diagnostic-btn"),
+                );
+                card = card.child(actions);
                 return card;
             }
             return settings_section_card(

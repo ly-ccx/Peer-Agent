@@ -573,6 +573,8 @@ pub fn settings_center_view(
                 let cb_retry = retry.clone();
                 let dispatch_dismiss = use_context::<super::shell_wave4::SettingsDispatch>();
                 let dispatch_retry = dispatch_dismiss.clone();
+                let copy_bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>();
+                let copy_msg = msg.clone();
                 let has_pending = outstanding.get().is_some();
                 feedback = feedback
                     .test_id("settings-error-banner")
@@ -589,6 +591,34 @@ pub fn settings_center_view(
                             .min_w_0()
                             .child(text(msg).text_color(pal.state_danger).text_size(px(12.))),
                     )
+                    .when_some(copy_bridge, |v, cb| {
+                        let copied = signal(false);
+                        v.child(
+                            crate::ui::controls::ghost_button(
+                                theme,
+                                if copied.get() {
+                                    if zh_init { "已复制" } else { "Copied" }
+                                } else if zh_init {
+                                    "复制诊断"
+                                } else {
+                                    "Copy"
+                                },
+                                Some(if copied.get() {
+                                    crate::ui::icons::PeerIconName::Check
+                                } else {
+                                    crate::ui::icons::PeerIconName::Copy
+                                }),
+                                move || {
+                                    crate::ui::action_feedback::copy_with_feedback(
+                                        cb.clone(),
+                                        copy_msg.clone(),
+                                        Some(copied),
+                                    );
+                                },
+                            )
+                            .test_id("settings-error-copy-btn"),
+                        )
+                    })
                     .child(secondary_button(
                         theme,
                         if zh_init { "重试" } else { "Retry" },
@@ -615,16 +645,52 @@ pub fn settings_center_view(
             } else if let Some((dom_key, dom_msg)) = domain_err {
                 let dispatch_retry = use_context::<super::shell_wave4::SettingsDispatch>();
                 let dispatch_dismiss = dispatch_retry.clone();
+                let copy_bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>();
+                let copy_msg = dom_msg.clone();
                 let dk_dismiss = dom_key.clone();
                 feedback = feedback
                     .test_id("settings-domain-error-banner")
+                    .max_w(px(560.))
                     .flex_row()
                     .items_center()
                     .gap(px(6.))
                     .px(px(12.))
                     .py(px(6.))
                     .bg(pal.paper_raised)
-                    .child(text(dom_msg).text_color(pal.state_warn).text_size(px(12.)))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w_0()
+                            .child(text(dom_msg).text_color(pal.state_warn).text_size(px(12.))),
+                    )
+                    .when_some(copy_bridge, |v, cb| {
+                        let copied = signal(false);
+                        v.child(
+                            crate::ui::controls::ghost_button(
+                                theme,
+                                if copied.get() {
+                                    if zh_init { "已复制" } else { "Copied" }
+                                } else if zh_init {
+                                    "复制诊断"
+                                } else {
+                                    "Copy"
+                                },
+                                Some(if copied.get() {
+                                    crate::ui::icons::PeerIconName::Check
+                                } else {
+                                    crate::ui::icons::PeerIconName::Copy
+                                }),
+                                move || {
+                                    crate::ui::action_feedback::copy_with_feedback(
+                                        cb.clone(),
+                                        copy_msg.clone(),
+                                        Some(copied),
+                                    );
+                                },
+                            )
+                            .test_id("settings-domain-error-copy-btn"),
+                        )
+                    })
                     .when_some(dispatch_retry, |v, d| {
                         v.child(secondary_button(
                             theme,

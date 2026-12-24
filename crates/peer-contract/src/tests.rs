@@ -920,7 +920,95 @@ fn r45_all_four_engines_worker_segments_and_session_view_round_trip() {
     assert!(parsed_sess.retained_unknowns.is_some());
     assert!(parsed_sess.coordination.is_some());
     assert!(parsed_sess.verification_progress.is_some());
-    assert_eq!(parsed_sess.worker_phase.as_deref(), Some("verifying"));
+    assert!(matches!(
+        parsed_sess.worker_phase,
+        Some(responses::WorkerPhaseOrText::Text(ref s)) if s == "verifying"
+    ));
+
+    // Regression: running sub-workers emit tagged peer_runtime::model::RequestPhase objects in workerPhase.
+    for (phase_json, expected_phase) in [
+        (json!({"phase": "waiting_headers"}), "waiting_headers"),
+        (
+            json!({"phase": "retrying_backoff", "attempt": 2, "delayMs": 1000, "timeout": true}),
+            "retrying_backoff",
+        ),
+        (
+            json!({"phase": "streaming", "chars": 512, "elapsedMs": 1200}),
+            "streaming",
+        ),
+        (json!({"phase": "executing_tool"}), "executing_tool"),
+        (json!({"phase": "settling"}), "settling"),
+    ] {
+        let running = json!({
+            "ok": true,
+            "session": {
+                "sessionId": "sess-run",
+                "workspaceId": "ws-1",
+                "conversationId": "c-1",
+                "followUpEpoch": 0,
+                "status": "running",
+                "workerPhase": phase_json,
+            }
+        });
+        let decoded: responses::BotSessionDetailResult = serde_json::from_value(running).unwrap();
+        assert!(decoded.ok);
+        let sess = decoded.session.unwrap();
+        assert!(matches!(
+            sess.worker_phase,
+            Some(responses::WorkerPhaseOrText::Object(ref detail)) if detail.phase == expected_phase
+        ));
+    }
+
+    // Regression: nested tool args, array-of-object outputs, legacy null provider fields & collections.
+    let nested_seg_page = json!({
+        "meta": {"id": "c-nested"},
+        "window": [{
+            "id": "n-1",
+            "role": "assistant",
+            "durationMs": 1234.0,
+            "segments": [{
+                "type": "tool-call",
+                "args": {
+                    "edits": [{"target": "old", "replacement": "new"}],
+                    "meta": {"dryRun": true, "line": 42}
+                },
+                "result": {
+                    "status": "success",
+                    "touchedPaths": ["a.rs", null],
+                    "output": [{"path": "a.rs", "bytes": 12}]
+                }
+            }]
+        }]
+    });
+    let _: responses::ClassicConversationWindow = serde_json::from_value(nested_seg_page).unwrap();
+
+    let dirty_providers: Vec<responses::Provider> = serde_json::from_value(json!([{
+        "id": null,
+        "name": null,
+        "baseUrl": null,
+        "contextWindow": 128000.0,
+        "supportsVision": "true",
+        "reasoningEffortLevels": ["low", null, 1024],
+        "reasoningEffortMap": {"low": 1024, "none": null},
+        "customHeaders": {"X-A": 1, "X-B": null},
+        "spendBudget": {"enabled": "true", "warnThresholds": [0.5, null, "0.9"], "anchor": {"periodKey": "2026-12", "amountUsd": 12.5, "capturedAtUtc": "2026-12-01T00:00:00Z", "source": "manual"}},
+        "oauthStatus": {"status": null}
+    }])).unwrap();
+    assert_eq!(dirty_providers.len(), 1);
+    assert_eq!(dirty_providers[0].context_window, Some(128000));
+    assert_eq!(dirty_providers[0].supports_vision, Some(true));
+
+    let _: common::BotListResponse =
+        serde_json::from_value(json!({"ok": "true", "items": null})).unwrap();
+    let _: wire::MatterList =
+        serde_json::from_value(json!({"ok": true, "active": [null], "needsYou": null})).unwrap();
+    let _: wire::Instances =
+        serde_json::from_value(json!({"instances": null, "discoveredInstances": [null]})).unwrap();
+    let _: responses::DeviceList = serde_json::from_value(json!({"devices": null})).unwrap();
+    let _: responses::BranchList = serde_json::from_value(
+        json!({"ok": true, "localBranches": null, "remoteBranches": [null]}),
+    )
+    .unwrap();
 }
 
 #[test]
