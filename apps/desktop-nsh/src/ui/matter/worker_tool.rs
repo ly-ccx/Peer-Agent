@@ -14,7 +14,7 @@ fn summary(s: &Value) -> String {
         .unwrap_or("");
     let name = match tool {
         "read_file" => "读取文件",
-        "bash" | "shell" => {
+        "bash" | "shell" | "exec_command" | "codex.commandExecution" => {
             if s["readOnly"] == true {
                 "执行只读命令"
             } else {
@@ -22,7 +22,7 @@ fn summary(s: &Value) -> String {
             }
         }
         "search_files" | "batch_search" | "grep" => "检索代码",
-        "edit_file" | "write_file" | "apply_patch" => "修改文件",
+        "edit_file" | "write_file" | "apply_patch" | "codex.fileChange" => "修改文件",
         _ => name,
     };
     let target = if arg.contains("/project-runtime/matters/") && arg.ends_with("/spec.md") {
@@ -127,6 +127,14 @@ fn step(s: &Value, i: usize, running: bool) -> QuietStepItem {
         }
     } else if let Some(raw) = result.as_str() {
         safe(raw, 16384)
+    } else if let Some(rows) = result.as_array() {
+        let preview = rows
+            .iter()
+            .take(3)
+            .map(|v| safe(&v.to_string(), 120))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("共 {} 项\n{preview}", rows.len())
     } else if result.is_null() {
         String::new()
     } else {

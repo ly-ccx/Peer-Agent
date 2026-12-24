@@ -853,6 +853,7 @@ pub struct RuntimeBridge {
     page_order: Mutex<std::collections::VecDeque<pages::Page>>,
     pub(crate) drafts: Mutex<drafts::Book>,
     pub(crate) stream_updates: tokio::sync::broadcast::Sender<String>,
+    owner: std::sync::Weak<RuntimeBridge>,
     read_client: OnceLock<(PeerRpcClient, tokio::runtime::Handle)>,
     decision_requests: Mutex<std::collections::HashSet<(String, String)>>,
     checkout_requests: Mutex<std::collections::HashSet<String>>,
@@ -889,7 +890,8 @@ impl RuntimeBridge {
     pub(crate) fn new_isolated() -> Arc<Self> {
         let (ui_tx, ui_rx) = unbounded();
         let (native_tx, native_rx) = unbounded();
-        Arc::new(Self {
+        Arc::new_cyclic(|owner| Self {
+            owner: owner.clone(),
             snapshot: Mutex::new(RuntimeSnapshot::default()),
             decision_requests: Default::default(),
             checkout_requests: Default::default(),
@@ -1313,6 +1315,35 @@ impl RuntimeBridge {
             }
             return;
         }
+        if let AppCommand::SendBotMessage {
+            workspace_id,
+            input_id,
+            ..
+        } = &cmd
+            && let Some((_, worker)) = self.read_client.get()
+        {
+            let (weak, ws, input) = (self.owner.clone(), workspace_id.clone(), input_id.clone());
+            worker.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                if let Some(b) = weak.upgrade() {
+                    b.update_snapshot(|s| {
+                        if let Some(c) = s.conversations.get_mut(&ws)
+                            && let Some(m) = c.messages.find_mut(|m| m.id == input)
+                            && m.delivery_state == DeliveryReceiptState::Sending
+                        {
+                            m.delivery_state = DeliveryReceiptState::NeedsRecovery;
+                            m.cards =
+                                vec![ConversationCard::Failure(crate::rpc::FailureCardModel {
+                                    cause_code: "SUBMIT_TIMEOUT".into(),
+                                    stage_label: "project.bot.submitInput".into(),
+                                    retryable: false,
+                                    ..Default::default()
+                                })];
+                        }
+                    });
+                }
+            });
+        }
         let pick = runtime_picks::previews(&cmd);
         if let Ok(guard) = self.worker_tx.lock()
             && let Some(tx) = guard.as_ref()
@@ -1432,7 +1463,14 @@ impl RuntimeBridge {
                     if !delivery::begin_recovery(&mut s, ws, action) {
                         return;
                     }
-                    if tx.send(cmd.clone()).is_err() {
+                    if let Some((rpc, worker)) = self.read_client.get()
+                        && let Some(bridge) = self.owner.upgrade()
+                    {
+                        let (rpc, ws, action) = (rpc.clone(), ws.clone(), action.clone());
+                        worker.spawn(async move {
+                            delivery::bounded(&rpc, &bridge, &ws, action).await;
+                        });
+                    } else if tx.send(cmd.clone()).is_err() {
                         s.recovering.remove(ws);
                     }
                 }
@@ -1616,7 +1654,7 @@ impl RuntimeBridge {
                         tokio::select! {
                             biased;
                             cmd = rx.recv() => {
-                                let pick=cmd.as_ref().is_some_and(runtime_picks::previews);
+                                let mut pick=cmd.as_ref().is_some_and(runtime_picks::previews);
                                 if pick {
                                     bridge.update_snapshot(|s| s.command_error = None);
                                 }
@@ -1652,12 +1690,13 @@ impl RuntimeBridge {
                                         attachments,
                                         runtime_override,
                                     }) => {
+                                        if bridge.snapshot().conversations.get(&workspace_id).and_then(|c|c.messages.iter().find(|m|m.id==input_id)).is_some_and(|m|m.delivery_state==DeliveryReceiptState::NeedsRecovery) { continue; }
                                         let quote_refs = quote
                                             .as_ref()
                                             .map(|q| vec![q.message_id.clone(), q.excerpt.clone()])
                                             .unwrap_or_default();
 
-                                        let host_active=host.ensure(&rpc,&bridge,&workspace_id).await;
+                                        let host_active=tokio::time::timeout(std::time::Duration::from_secs(3),host.ensure(&rpc,&bridge,&workspace_id)).await.unwrap_or(false);
                                         let attachments = attachments
                                             .into_iter()
                                             .map(|mut att| {
@@ -1684,7 +1723,9 @@ impl RuntimeBridge {
                                             runtime_override: runtime_override.map(|b| b.sanitized_for_rpc()),
                                             answer_to: None,
                                         };
-                                        let response=rpc.submit_input(&req).await;
+                                        let deadline=std::time::Duration::from_secs(7);
+                                        let response=tokio::time::timeout(deadline,rpc.submit_input(&req)).await
+                                            .unwrap_or_else(|_|Err(peer_core_rpc::LocalCoreError::Timeout{method:"project.bot.submitInput".into(),timeout:deadline}));
                                         bridge.settle_draft(&input_id,response.as_ref().is_ok_and(|v|v.ok));
                                         match response {
                                             Ok(resp) if resp.ok => {
@@ -1700,19 +1741,21 @@ impl RuntimeBridge {
                                             }
                                             other => {
                                                 bridge.update_snapshot(|s| {
-                                                    let reason=match other {
-                                                        Err(peer_core_rpc::LocalCoreError::Rpc(r))=>format!("{} {}",r.code,r.message),
-                                                        Err(peer_core_rpc::LocalCoreError::Timeout{..})=>"TIMEOUT".into(),
-                                                        Err(_)=>"NETWORK_ERROR".into(),
-                                                        Ok(v)=>serde_json::json!([v.code,v.message,v.status]).to_string(),
+                                                    use peer_core_rpc::LocalCoreError as E;
+                                                    let code=match &other{
+                                                        Err(E::Rpc(r))=>format!("SUBMIT_RPC_{}",r.code),
+                                                        Err(E::Timeout{..})=>"SUBMIT_TIMEOUT".into(),
+                                                        Err(E::Protocol{..})=>"SUBMIT_PROTOCOL_ERROR".into(),
+                                                        Err(E::Backpressure{..})=>"SUBMIT_BACKPRESSURE".into(),
+                                                        Err(_)=>"SUBMIT_DISCONNECTED".into(),
+                                                        Ok(v)=>v.code.as_deref().filter(|c|c.len()<=64 && c.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_')).unwrap_or("SUBMIT_FAILED").to_owned()
                                                     };
                                                     if let Some(conv) = s.conversations.get_mut(&workspace_id)
                                                         && let Some(msg) = conv.messages.find_mut(|m| m.id == input_id)
                                                     {
                                                         msg.delivery_state = DeliveryReceiptState::NeedsRecovery;
 
-                                                        let code=reason.split(|c:char| !c.is_ascii_alphanumeric() && c!='_').find(|word|word.contains('_')).unwrap_or("SUBMIT_FAILED");
-                                                        msg.cards=vec![ConversationCard::Failure(crate::rpc::FailureCardModel{cause_code:code.into(),stage_label:"submit".into(),retryable:false,..Default::default()})];
+                                                        msg.cards=vec![ConversationCard::Failure(crate::rpc::FailureCardModel{cause_code:code,stage_label:"project.bot.submitInput".into(),retryable:false,..Default::default()})];
                                                     }
                                                 });
                                             }
@@ -1742,13 +1785,7 @@ impl RuntimeBridge {
                                         let _ = delivery::recover(&rpc,&bridge,&ws,delivery::Recovery::Retry).await;
                                     }
                                     Some(AppCommand::Recover(ws,action))=>{
-                                        let pending = delivery::recover(&rpc,&bridge,&ws,action).await;
-                                        bridge.update_snapshot(|s| {
-                                            s.recovering.remove(&ws);
-                                            if let Some(check) = pending {
-                                                s.checked_turns.insert(ws, check);
-                                            }
-                                        });
+                                        delivery::bounded(&rpc,&bridge,&ws,action).await;
                                     }
                                     Some(AppCommand::RetryBotTurn {
                                         workspace_id,
@@ -1822,11 +1859,12 @@ impl RuntimeBridge {
                                         binding,
                                     }) => {
                                         let scope=delivery::Scope::bot(&bridge.snapshot(),&workspace_id);let clean_binding = binding.sanitized_for_rpc();
-                                        let reply=rpc.set_conversation_runtime(&SetConversationRuntimeRequest{
+                                        let deadline=std::time::Duration::from_secs(10);
+                                        let reply=tokio::time::timeout(deadline,rpc.set_conversation_runtime(&SetConversationRuntimeRequest{
                                             workspace_id:workspace_id.clone(),
                                             conversation_id:conversation_id.clone(),
                                             runtime_binding:clean_binding.clone(),
-                                        }).await;
+                                        })).await.unwrap_or_else(|_|Err(peer_core_rpc::LocalCoreError::Timeout{method:"project.conversation.setRuntime".into(),timeout:deadline}));
                                         match reply {
                                             Ok(v) if v.ok => {
                                                 let actual = v
@@ -1835,7 +1873,7 @@ impl RuntimeBridge {
                                                     .or_else(|| {
                                                         v.thread_runtime.and_then(|t| {
                                                             t.runtime_binding
-                                                                .or(t.runtime_candidate)
+                                                                .or(t.runtime_candidate).or(t.locked_runtime)
                                                         })
                                                     })
                                                     .unwrap_or(clean_binding);
@@ -1843,13 +1881,15 @@ impl RuntimeBridge {
                                                 bridge.update_snapshot(|s|runtime_picks::bind(s,&workspace_id,conversation_id.as_deref(),&actual));
                                             }
                                             other=>{
-                                                let code=match &other {
-                                                    Ok(v)=>v.code.as_deref().unwrap_or("unknown"),
-                                                    Err(peer_core_rpc::LocalCoreError::Timeout{..})=>"timeout",
-                                                    Err(_)=>"transport",
-                                                };
-                                                tracing::warn!(code,"Model switch rejected");
-                                                bridge.update_snapshot(|s|s.chat_error=Some((scope,runtime_picks::rejection(code,s.locale.starts_with("zh")))));
+                                                bridge.settle_pick();
+                                                pick=false;
+                                                bridge.update_snapshot(|s|{
+                                                    let reason=match &other{
+                                                        Ok(v)=>runtime_picks::rejection(v.code.as_deref().unwrap_or("SWITCH_REJECTED"),s.locale.starts_with("zh")),
+                                                        Err(e)=>crate::rpc::diagnostic("project.conversation.setRuntime",e),
+                                                    };
+                                                    s.chat_error=Some((scope,reason));
+                                                });
                                                 if other.is_err(){hydrate_conversation_window(&rpc,&bridge,&workspace_id,None).await;}
                                             }
                                         }

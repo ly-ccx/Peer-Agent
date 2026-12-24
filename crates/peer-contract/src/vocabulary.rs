@@ -116,6 +116,8 @@ pub enum ExpectedRevision {
     Omitted,
     Null,
     Revision(u64),
+    #[serde(skip_serializing, deserialize_with = "crate::lenient::ignore")]
+    Invalid,
 }
 impl ExpectedRevision {
     pub fn omitted(&self) -> bool {
@@ -159,4 +161,20 @@ pub struct DeltaPositions {
 pub enum ProjectionRead {
     Replay(ProjectionDeltaNotification),
     Snapshot(crate::projection::ReadProjectionV1Response),
+    #[serde(skip_serializing, deserialize_with = "crate::lenient::ignore")]
+    Invalid,
+}
+
+#[test]
+fn polymorphic_shapes() {
+    for raw in crate::lenient::SHAPES {
+        assert!(
+            serde_json::from_str::<ExpectedRevision>(raw).is_ok(),
+            "ExpectedRevision {raw}"
+        );
+        assert!(
+            serde_json::from_str::<ProjectionRead>(raw).is_ok(),
+            "ProjectionRead {raw}"
+        );
+    }
 }

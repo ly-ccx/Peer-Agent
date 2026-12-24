@@ -253,6 +253,23 @@ pub(super) fn read(ctx: &ServerContext, mut q: Query) -> Result<Value, RpcError>
     );
     Ok(json!(page))
 }
+// Action receipts must use the same sequence space as this connection's
+// subscription. A raw database sequence can predate message-only deltas.
+pub(super) fn recovery_snapshot(ctx: &ServerContext, query: &Query) -> Result<Page, RpcError> {
+    let mut streams = ctx.journals.0.lock().map_err(|_| unavailable())?;
+    let Some(stream) = streams.get_mut(&query.workspace_id).filter(|s| {
+        s.subscribed
+            && s.query.bot_id == query.bot_id
+            && s.query.logical_conversation_id == query.logical_conversation_id
+    }) else {
+        drop(streams);
+        return baseline(ctx, query);
+    };
+    let page = baseline(ctx, &stream.query)?;
+    refresh_stream(ctx, stream, page)?;
+    Ok(stream.current().clone())
+}
+
 fn refresh(ctx: &ServerContext, workspace: &str) -> Result<Option<Delta>, RpcError> {
     let mut streams = ctx.journals.0.lock().map_err(|_| unavailable())?;
     let Some(stream) = streams.get_mut(workspace).filter(|s| s.subscribed) else {

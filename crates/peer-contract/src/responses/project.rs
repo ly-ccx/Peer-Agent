@@ -62,18 +62,21 @@ pub enum Blocker {
         kind: Option<String>,
         message: Option<String>,
     },
+    Other(crate::responses::WorkerSegmentArg),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ManagedTopicsOrFlag {
     Flag(bool),
     Topics(Vec<MemoryTopic>),
+    Other(crate::responses::WorkerSegmentArg),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Confidence {
     Score(Number),
     Level(String),
+    Other(crate::responses::WorkerSegmentArg),
 }
 
 /// Artifact metadata pointer (`spec.md`, `report.md`, `diff.json`) attached to a Matter.
@@ -228,6 +231,7 @@ pub enum AcceptanceCriteria {
     Text(String),
     Items(Vec<String>),
     Criteria(Vec<Criterion>),
+    Other(crate::responses::WorkerSegmentArg),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,4 +353,26 @@ pub struct ExecutionContract {
     pub capability_ceiling: Vec<String>,
     #[serde(rename = "grant_origin")]
     pub grant_origin: String,
+}
+
+#[test]
+fn polymorphic_shapes() {
+    for raw in crate::lenient::SHAPES {
+        assert!(
+            serde_json::from_str::<Blocker>(raw).is_ok(),
+            "Blocker {raw}"
+        );
+        assert!(
+            serde_json::from_str::<ManagedTopicsOrFlag>(raw).is_ok(),
+            "ManagedTopicsOrFlag {raw}"
+        );
+        assert!(
+            serde_json::from_str::<Confidence>(raw).is_ok(),
+            "Confidence {raw}"
+        );
+        assert!(
+            serde_json::from_str::<AcceptanceCriteria>(raw).is_ok(),
+            "AcceptanceCriteria {raw}"
+        );
+    }
 }

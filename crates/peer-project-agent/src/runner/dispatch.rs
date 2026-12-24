@@ -218,7 +218,10 @@ impl ProjectAgentRunner {
             turn_id: turn_id.clone(),
             attempt_id: turn_id.clone(),
         });
-        let mut content = TurnContent::default();
+        let mut content = TurnContent {
+            journal: logical.clone().filter(|t| !t.input_ref.is_empty()),
+            ..Default::default()
+        };
         let mut last_observation = None;
         let mut observation_age = None;
         let mut interruption_code = None;
@@ -869,6 +872,11 @@ impl ProjectAgentRunner {
             };
             launch.run(dispatch).await
         }.await;
+        if content.journal_failed
+            && let Some(t) = &content.journal
+        {
+            t.private(&json!({"id":format!("effect:{}:gap",t.turn),"kind":"execution_progress","turnId":t.turn,"observationGap":true}))?;
+        }
         if kind == RuntimeKind::Acp {
             content.acp_setup_timing = Some((started_ms, started.elapsed().as_millis() as i64));
         }

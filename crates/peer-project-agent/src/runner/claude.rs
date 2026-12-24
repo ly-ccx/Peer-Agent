@@ -415,9 +415,13 @@ for raw in sys.stdin:
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .unwrap();
-        assert!(db.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND input_id='heal-1' AND retryable=0 AND state='effect_unknown'").unwrap().exists([&conversation_id]).unwrap());
+        assert!(db.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND input_id='heal-1' AND retryable=1 AND state='failed'").unwrap().exists([&conversation_id]).unwrap());
 
-        // An unknown attempt fences this L. Exercise stop on a clean registration.
+        // A lost response is never replayed automatically, but a fresh input is admitted.
+        host.submit_user_input(&workspace_id, "after-heal", "A new question", None)
+            .unwrap();
+        assert!(db.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND input_id='after-heal' AND state='queued'").unwrap().exists([&conversation_id]).unwrap());
+        // Exercise cancellation separately so the new question is not consumed.
         let stop_ws = tempfile::tempdir().unwrap();
         let (entry, profile) = host
             .bind_workspace(stop_ws.path(), Some("Stop Bot"))
@@ -441,14 +445,14 @@ for raw in sys.stdin:
             .unwrap()
             .last_turn
             .unwrap();
-        assert!(!host.retry_stopped_input(&workspace_id, "stop-1").unwrap());
+
         let db = rusqlite::Connection::open_with_flags(
             home.path().join(peer_store::matter::MATTER_DATABASE),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .unwrap();
-        let state:String=db.query_row("SELECT state FROM turn_attempts WHERE logical_conversation_id=? AND input_id='stop-1' AND retryable=0 AND NOT EXISTS(SELECT 1 FROM foreground_user_stops)",[&conversation_id],|r|r.get(0)).unwrap();
-        assert_eq!(state, "effect_unknown");
+        let state:String=db.query_row("SELECT state FROM turn_attempts WHERE logical_conversation_id=? AND input_id='stop-1' AND retryable=1 AND NOT EXISTS(SELECT 1 FROM foreground_user_stops)",[&conversation_id],|r|r.get(0)).unwrap();
+        assert_eq!(state, "failed");
         assert!(
             matches!(stopped.end, TurnEndKind::UserStopped),
             "expected UserStopped, got {:?}",

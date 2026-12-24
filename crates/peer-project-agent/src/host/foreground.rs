@@ -326,7 +326,7 @@ impl NativeProjectHost {
                                 op,
                                 &attempt,
                                 claim.version,
-                                db::Transition::EffectUnknown,
+                                db::Transition::LostExecution,
                             )
                             .map_err(error)?;
                     }
@@ -410,7 +410,7 @@ impl NativeProjectHost {
                                 op,
                                 &attempt,
                                 claim.version,
-                                db::Transition::EffectUnknown,
+                                db::Transition::LostExecution,
                             )
                             .map_err(error)?;
                     }

@@ -148,11 +148,17 @@ impl RuntimeBridge {
     pub(super) fn subscribed(&self, ws: &str) -> bool {
         self.ordered.lock().is_ok_and(|s| s.contains_key(ws))
     }
-    fn baseline(&self, ws: &str, p: ProjectionSnapshot) {
+    pub(super) fn baseline(&self, ws: &str, p: ProjectionSnapshot) {
         let mut store = OrderedProjectionStore::default();
         store.update(&p.wire);
         if let Ok(mut stores) = self.ordered.lock() {
             self.update_snapshot(|s| {
+                if s.projections.get(ws).is_some_and(|prior| {
+                    prior.logical_conversation_id == p.logical_conversation_id
+                        && (prior.generation, prior.snapshot_seq) > (p.generation, p.snapshot_seq)
+                }) {
+                    return;
+                }
                 if let Some(thread) = s.conversations.get_mut(ws) {
                     if thread.logical_conversation_id.is_empty() {
                         thread
@@ -168,9 +174,26 @@ impl RuntimeBridge {
                     );
                 }
                 stores.insert(ws.to_owned(), store);
+                let unresolved = |page: &ProjectionSnapshot| {
+                    page.attempts
+                        .iter()
+                        .filter(|a| {
+                            a.state == peer_contract::projection::AttemptState::EffectUnknown
+                                && a.superseded_by_attempt_id.is_none()
+                        })
+                        .count()
+                };
+                if let Some(prior) = s.projections.get(ws)
+                    && prior.logical_conversation_id == p.logical_conversation_id
+                    && let Some(bot) = s.bots.iter_mut().find(|b| b.workspace_id == ws)
+                {
+                    let resolved = unresolved(prior).saturating_sub(unresolved(&p));
+                    bot.state.needs_you = bot.state.needs_you.saturating_sub(resolved as u32);
+                }
                 s.projections.insert(ws.to_owned(), p);
             });
         }
+        super::delivery::auto_check(self, ws);
     }
     fn accept(&self, delta: Delta, replay: bool) -> Step {
         let Ok(mut stores) = self.ordered.lock() else {
@@ -233,13 +256,30 @@ pub(super) async fn load(
     mut req: ReadProjectionRequest,
 ) {
     let ws = req.workspace_id.clone();
+    // Legacy roster placeholders are not authorized V1 logical identities.
+    if req.logical_conversation_id.is_empty() || req.logical_conversation_id == format!("bot:{ws}")
+    {
+        return;
+    }
     req.cursor = Some("ordered:v1".into());
     match rpc.read_projection_v1(&req).await {
-        Ok(page) => bridge.baseline(&ws, page),
+        Ok(page) => {
+            bridge.baseline(&ws, page);
+            bridge.update_snapshot(|s| {
+                if s.command_error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("暂时无法同步工作进度"))
+                {
+                    s.command_error = None;
+                }
+            });
+        }
         Err(err) => {
             bridge.invalidate(&ws);
-            eprintln!("Projection baseline failed: {err}");
-            bridge.update_snapshot(|s| s.command_error = Some("暂时无法同步工作进度".into()));
+            let reason = crate::rpc::diagnostic("project.bot.readProjectionV1", &err);
+            bridge.update_snapshot(|s| {
+                s.command_error = Some(format!("暂时无法同步工作进度（{reason}）"))
+            });
         }
     }
 }

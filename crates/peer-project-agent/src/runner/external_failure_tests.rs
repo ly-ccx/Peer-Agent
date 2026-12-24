@@ -148,16 +148,27 @@ fn persisted_acp_failure_without_a_reply_is_replayed_idempotently() {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .unwrap();
-        let state:String=db.query_row("SELECT state FROM turn_attempts WHERE model_turn_id=? AND retryable=0 AND timeline_message_id IS NULL",[turn],|r|r.get(0)).unwrap();
+        let (state,retryable):(String,bool)=db.query_row("SELECT state,retryable FROM turn_attempts WHERE model_turn_id=? AND timeline_message_id IS NULL",[turn],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
         assert_eq!(
             state,
-            match case {
-                "rejected" => "failed",
-                "stopped" => "cancelled",
-                _ => "effect_unknown",
+            if case == "stopped" {
+                "cancelled"
+            } else {
+                "failed"
             }
         );
-        assert!(!host.retry_stopped_input(workspace, case).unwrap());
+        assert_eq!(retryable, matches!(case, "timeout" | "denied"));
+        assert_eq!(
+            k.foreground_retry_target(
+                workspace,
+                profile.registration_id.as_deref().unwrap(),
+                &conversation,
+                case
+            )
+            .unwrap()
+            .is_some(),
+            retryable
+        );
         let read = || {
             host.directory()
                 .read_interactions(workspace, 50, None)

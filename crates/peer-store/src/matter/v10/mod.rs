@@ -28,6 +28,7 @@ mod slices;
 pub use foreground_state::{ForegroundSession, SettledForegroundProcess, TurnPresenceMemo};
 mod direct_evidence;
 mod external_exit;
+mod foreground_effects;
 mod foreground_records;
 pub use external_exit::ExternalExit;
 pub use foreground_records::*;

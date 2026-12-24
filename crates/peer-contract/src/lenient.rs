@@ -8,13 +8,45 @@
 use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MaybeValid<T> {
+    Valid(T),
+    Invalid(serde::de::IgnoredAny),
+}
+
+impl<T> MaybeValid<T> {
+    fn value(self) -> Option<T> {
+        match self {
+            Self::Valid(value) => Some(value),
+            Self::Invalid(_) => {
+                #[cfg(debug_assertions)]
+                if std::env::var_os("PEER_CONTRACT_TRACE").is_some() {
+                    eprintln!(
+                        "ignored malformed field of type {}",
+                        std::any::type_name::<T>()
+                    );
+                }
+                None
+            }
+        }
+    }
+}
+
+pub(crate) fn ignore<'de, D: Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(d).map(drop)
+}
+
 /// Converts explicit JSON `null` (or omitted field via `#[serde(default)]`) to `T::default()`.
 pub fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
     D: Deserializer<'de>,
 {
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+    Ok(MaybeValid::<Option<T>>::deserialize(deserializer)?
+        .value()
+        .flatten()
+        .unwrap_or_default())
 }
 
 fn format_finite_f64(f: f64) -> String {
@@ -33,11 +65,13 @@ enum Stringish {
     Int(i64),
     Uint(u64),
     Float(f64),
+    Ignored(serde::de::IgnoredAny),
 }
 
 impl Stringish {
     fn into_string(self) -> Option<String> {
         match self {
+            Self::Ignored(_) => None,
             Self::Text(s) => Some(s),
             Self::Bool(b) => Some(b.to_string()),
             Self::Int(i) => Some(i.to_string()),
@@ -86,8 +120,17 @@ where
     T: Deserialize<'de>,
     D: Deserializer<'de>,
 {
-    Ok(Option::<Vec<Option<T>>>::deserialize(deserializer)?
-        .map(|items| items.into_iter().flatten().collect()))
+    Ok(
+        MaybeValid::<Vec<MaybeValid<Option<T>>>>::deserialize(deserializer)?
+            .value()
+            .map(|items| {
+                items
+                    .into_iter()
+                    .filter_map(MaybeValid::value)
+                    .flatten()
+                    .collect()
+            }),
+    )
 }
 
 /// Accepts `null` (`Vec::new()`) or an array of string/number/bool/null, dropping nulls.
@@ -104,13 +147,15 @@ where
     D: Deserializer<'de>,
 {
     Ok(
-        Option::<Vec<Option<Stringish>>>::deserialize(deserializer)?.map(|items| {
-            items
-                .into_iter()
-                .flatten()
-                .filter_map(Stringish::into_string)
-                .collect()
-        }),
+        MaybeValid::<Vec<Option<Stringish>>>::deserialize(deserializer)?
+            .value()
+            .map(|items| {
+                items
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Stringish::into_string)
+                    .collect()
+            }),
     )
 }
 
@@ -130,12 +175,14 @@ where
     D: Deserializer<'de>,
 {
     Ok(
-        Option::<BTreeMap<String, Option<V>>>::deserialize(deserializer)?.map(|entries| {
-            entries
-                .into_iter()
-                .filter_map(|(k, v)| v.map(|item| (k, item)))
-                .collect()
-        }),
+        MaybeValid::<BTreeMap<String, MaybeValid<Option<V>>>>::deserialize(deserializer)?
+            .value()
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .filter_map(|(k, v)| v.value().flatten().map(|item| (k, item)))
+                    .collect()
+            }),
     )
 }
 
@@ -147,6 +194,7 @@ enum Boolish {
     Uint(u64),
     Float(f64),
     Text(String),
+    Ignored(serde::de::IgnoredAny),
 }
 
 /// Accepts `null` (`false`), booleans, numbers (`!= 0`), and `"true"/"1"/"yes"/"false"/"0"/"no"`.
@@ -163,7 +211,7 @@ where
     D: Deserializer<'de>,
 {
     match Option::<Boolish>::deserialize(deserializer)? {
-        None => Ok(None),
+        None | Some(Boolish::Ignored(_)) => Ok(None),
         Some(Boolish::Bool(b)) => Ok(Some(b)),
         Some(Boolish::Int(i)) => Ok(Some(i != 0)),
         Some(Boolish::Uint(u)) => Ok(Some(u != 0)),
@@ -171,9 +219,7 @@ where
         Some(Boolish::Text(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Ok(Some(true)),
             "false" | "0" | "no" | "off" | "" => Ok(Some(false)),
-            other => Err(serde::de::Error::custom(format!(
-                "invalid boolean string: {other}"
-            ))),
+            _ => Ok(None),
         },
     }
 }
@@ -185,6 +231,7 @@ enum Numberish {
     Int(i64),
     Float(f64),
     Text(String),
+    Ignored(serde::de::IgnoredAny),
 }
 
 /// Accepts `null` (`0`), integer, non-negative finite float, or numeric string as `u64`.
@@ -201,11 +248,11 @@ where
     D: Deserializer<'de>,
 {
     match Option::<Numberish>::deserialize(deserializer)? {
-        None => Ok(None),
+        None | Some(Numberish::Ignored(_)) => Ok(None),
         Some(Numberish::Uint(u)) => Ok(Some(u)),
         Some(Numberish::Int(i)) => Ok(u64::try_from(i).ok()),
         Some(Numberish::Float(f)) => {
-            Ok((f.is_finite() && f >= 0.0 && f <= u64::MAX as f64).then_some(f.round() as u64))
+            Ok((f.is_finite() && f >= 0.0 && f < u64::MAX as f64).then_some(f.round() as u64))
         }
         Some(Numberish::Text(s)) => {
             let trimmed = s.trim();
@@ -218,13 +265,11 @@ where
             if let Ok(f) = trimmed.parse::<f64>()
                 && f.is_finite()
                 && f >= 0.0
-                && f <= u64::MAX as f64
+                && f < u64::MAX as f64
             {
                 return Ok(Some(f.round() as u64));
             }
-            Err(serde::de::Error::custom(format!(
-                "invalid u64 string: {trimmed}"
-            )))
+            Ok(None)
         }
     }
 }
@@ -243,12 +288,12 @@ where
     D: Deserializer<'de>,
 {
     match Option::<Numberish>::deserialize(deserializer)? {
-        None => Ok(None),
+        None | Some(Numberish::Ignored(_)) => Ok(None),
         Some(Numberish::Int(i)) => Ok(Some(i)),
         Some(Numberish::Uint(u)) => Ok(i64::try_from(u).ok()),
         Some(Numberish::Float(f)) => Ok((f.is_finite()
             && f >= i64::MIN as f64
-            && f <= i64::MAX as f64)
+            && f < i64::MAX as f64)
             .then_some(f.round() as i64)),
         Some(Numberish::Text(s)) => {
             let trimmed = s.trim();
@@ -261,13 +306,11 @@ where
             if let Ok(f) = trimmed.parse::<f64>()
                 && f.is_finite()
                 && f >= i64::MIN as f64
-                && f <= i64::MAX as f64
+                && f < i64::MAX as f64
             {
                 return Ok(Some(f.round() as i64));
             }
-            Err(serde::de::Error::custom(format!(
-                "invalid i64 string: {trimmed}"
-            )))
+            Ok(None)
         }
     }
 }
@@ -282,6 +325,7 @@ where
 
 fn parse_f64_item<E: serde::de::Error>(item: Numberish) -> Result<Option<f64>, E> {
     match item {
+        Numberish::Ignored(_) => Ok(None),
         Numberish::Float(f) => Ok(f.is_finite().then_some(f)),
         Numberish::Int(i) => Ok(Some(i as f64)),
         Numberish::Uint(u) => Ok(Some(u as f64)),
@@ -292,7 +336,7 @@ fn parse_f64_item<E: serde::de::Error>(item: Numberish) -> Result<Option<f64>, E
             }
             match trimmed.parse::<f64>() {
                 Ok(f) if f.is_finite() => Ok(Some(f)),
-                _ => Err(E::custom(format!("invalid f64 string: {trimmed}"))),
+                _ => Ok(None),
             }
         }
     }
@@ -314,7 +358,8 @@ pub fn opt_lenient_vec_f64<'de, D>(deserializer: D) -> Result<Option<Vec<f64>>, 
 where
     D: Deserializer<'de>,
 {
-    let Some(items) = Option::<Vec<Option<Numberish>>>::deserialize(deserializer)? else {
+    let Some(items) = MaybeValid::<Vec<Option<Numberish>>>::deserialize(deserializer)?.value()
+    else {
         return Ok(None);
     };
     let mut out = Vec::with_capacity(items.len());
@@ -376,4 +421,59 @@ mod tests {
         assert_eq!(parsed.f, Some(0.85));
         assert_eq!(parsed.ts.as_deref(), Some("1798102800000"));
     }
+}
+
+#[cfg(test)]
+pub(crate) const SHAPES: &[&str] = &[
+    "null",
+    "true",
+    "false",
+    "-42",
+    "42",
+    "3.14",
+    r#""abc""#,
+    r#"[1,"x",null,{"k":2}]"#,
+    r#"{"nested":[1,true,null]}"#,
+    "18446744073709551615",
+    "1e100",
+];
+
+#[test]
+fn tolerant_fields_are_total_and_isolate_bad_entries() {
+    for raw in SHAPES {
+        macro_rules! check { ($($f:ident),* $(,)?) => { $(assert!($f(&mut serde_json::Deserializer::from_str(raw)).is_ok(), "{} {}",stringify!($f),raw);)* } }
+        check!(
+            null_string,
+            opt_lenient_string,
+            lenient_timestamp_str,
+            null_vec_string,
+            opt_null_vec_string,
+            lenient_bool,
+            opt_lenient_bool,
+            lenient_u64,
+            opt_lenient_u64,
+            lenient_i64,
+            opt_lenient_i64,
+            lenient_f64,
+            opt_lenient_f64,
+            opt_lenient_vec_f64,
+        );
+        macro_rules! generic { ($($f:ident),* $(,)?) => { $(assert!($f::<_,String>(&mut serde_json::Deserializer::from_str(raw)).is_ok());)* } }
+        generic!(null_default, null_vec, opt_null_vec, null_map, opt_null_map);
+    }
+    assert_eq!(
+        null_vec::<_, String>(&mut serde_json::Deserializer::from_str(
+            r#"["a",{},12,"b"]"#
+        ))
+        .unwrap(),
+        ["a", "b"]
+    );
+    assert_eq!(
+        null_map::<_, String>(&mut serde_json::Deserializer::from_str(
+            r#"{"a":"good","b":123,"c":[]}"#
+        ))
+        .unwrap()
+        .len(),
+        1
+    );
 }

@@ -1490,6 +1490,7 @@ async fn clean_settings_and_drawer_use_real_core_contracts() {
     assert!(match rpc.usage_daily("1m").await.unwrap() {
         peer_contract::wire::DailyUsage::Window(w) => w.days.is_some(),
         peer_contract::wire::DailyUsage::Rows(_) => true,
+        peer_contract::wire::DailyUsage::Other(_) => false,
     });
     assert!(
         rpc.computer_use_policy_get()

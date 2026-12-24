@@ -1,10 +1,10 @@
 use crate::common::*;
 use serde::{Deserialize, Serialize};
 macro_rules! wire {
-    ($($name:ident { $($field:ident:$ty:ty),* $(,)? })*) => {$(
+    ($($name:ident { $( $(#[$attr:meta])* $field:ident:$ty:ty),* $(,)? })*) => {$(
         #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
         #[serde(rename_all="camelCase")]
-        pub struct $name {$(pub $field:$ty,)*}
+        pub struct $name {$( $(#[$attr])* pub $field:$ty,)*}
     )*};
 }
 wire! {
@@ -16,7 +16,7 @@ wire! {
     GroupWindow{ok:bool,events:Vec<GroupEvent>,snapshot_seq:u64,next_before_cursor:Option<String>,latest_seq:u64}
     EventPayload{author_name:Option<String>,author_status:Option<String>,meta:Option<GroupChatMeta>,attachments:Option<Vec<GroupImage>>,state:Option<String>,question:Option<GroupQuestion>,approval_id:Option<String>,text:Option<String>,summary:Option<String>,mentions:Option<Vec<GroupMentionSpan>>,streaming:Option<bool>}
     GroupQuestion{question_id:Option<String>,text:Option<String>}
-    ConversationPage{ok:bool,code:Option<String>,active_reply_question_id:Option<String>,logical_conversation_id:Option<String>,conversation_id:Option<String>,source_version:Option<String>,delta_cursor:Option<String>,next_cursor:Option<String>,next_before:Option<String>,before:Option<String>,has_more:Option<bool>,has_older:Option<bool>,thread_runtime:Option<ThreadRuntime>,messages:Option<Vec<Interaction>>,items:Option<Vec<Interaction>>,delivery_blocker:Option<crate::events::DeliveryBlockerWire>,pending_inputs:Option<Vec<crate::events::PendingInputWire>>}
+    ConversationPage{ok:bool,code:Option<String>,active_reply_question_id:Option<String>,logical_conversation_id:Option<String>,conversation_id:Option<String>,source_version:Option<String>,delta_cursor:Option<String>,next_cursor:Option<String>,next_before:Option<String>,before:Option<String>,has_more:Option<bool>,has_older:Option<bool>,thread_runtime:Option<ThreadRuntime>,#[serde(default,deserialize_with="crate::lenient::opt_null_vec")] messages:Option<Vec<Interaction>>,#[serde(default,deserialize_with="crate::lenient::opt_null_vec")] items:Option<Vec<Interaction>>,delivery_blocker:Option<crate::events::DeliveryBlockerWire>,pending_inputs:Option<Vec<crate::events::PendingInputWire>>}
     ThreadRuntime{runtime_candidate:Option<RuntimeBinding>,runtime_binding:Option<RuntimeBinding>,locked_runtime:Option<RuntimeBinding>,kind:Option<String>,model:Option<String>,effort:Option<String>,instance_id:Option<String>,acp_product_id:Option<String>}
     Update{text:Option<String>,summary:Option<String>}
     InteractionMeta{model_label:Option<String>,model_id:Option<String>,effort:Option<String>,runtime_kind:Option<String>,duration_ms:Option<u64>,error_code:Option<String>,usage:Option<crate::events::UsageTelemetryWire>,runtime_context_usage:Option<crate::events::ContextUsageWire>,diagnostic_timing:Option<DiagnosticTimingWire>,trace_summary:Option<TraceSummaryWire>,diagnostic:Option<InteractionDiagnosticWire>,model_rounds:Option<Vec<SpanWire>>}
@@ -37,6 +37,7 @@ wire! {
 pub enum Quote {
     Id(String),
     Object(QuoteObject),
+    Other(crate::responses::WorkerSegmentArg),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -237,6 +238,7 @@ wire! {
 pub enum DailyUsage {
     Rows(Vec<UsageRow>),
     Window(Box<UsageDays>),
+    Other(crate::responses::WorkerSegmentArg),
 }
 
 wire! {
@@ -268,11 +270,13 @@ records! {
 pub enum LenientBool {
     Flag(bool),
     Text(String),
+    Other(crate::responses::WorkerSegmentArg),
 }
 impl LenientBool {
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Flag(b) => Some(*b),
+            Self::Other(_) => None,
             Self::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
                 "true" | "yes" | "1" | "on" => Some(true),
                 "false" | "no" | "0" | "off" => Some(false),
@@ -292,10 +296,32 @@ impl From<bool> for LenientBool {
 pub enum LocalUsage {
     Layers(Vec<LocalLayer>),
     Legacy(Channels),
+    Other(crate::responses::WorkerSegmentArg),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Money {
     Decimal(String),
     Numeric(Number),
+    Other(crate::responses::WorkerSegmentArg),
+}
+
+#[test]
+fn polymorphic_shapes() {
+    for raw in crate::lenient::SHAPES {
+        assert!(serde_json::from_str::<Quote>(raw).is_ok(), "Quote {raw}");
+        assert!(
+            serde_json::from_str::<DailyUsage>(raw).is_ok(),
+            "DailyUsage {raw}"
+        );
+        assert!(
+            serde_json::from_str::<LenientBool>(raw).is_ok(),
+            "LenientBool {raw}"
+        );
+        assert!(
+            serde_json::from_str::<LocalUsage>(raw).is_ok(),
+            "LocalUsage {raw}"
+        );
+        assert!(serde_json::from_str::<Money>(raw).is_ok(), "Money {raw}");
+    }
 }

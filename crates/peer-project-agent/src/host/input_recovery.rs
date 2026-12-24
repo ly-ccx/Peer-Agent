@@ -311,6 +311,7 @@ impl NativeProjectHost {
             answers: None,
             attempt_id: None,
             confirmed: None,
+            retry_input: None,
         };
         let reply = actions::execute(
             self,

@@ -1349,7 +1349,7 @@ fn active_run_shortcut_selects_the_exact_run() {
     let root = nsh_testing::windowed_root::<ActiveRunRoot>();
     let mut app = nsh_testing::Headless::start(desktop_config(root, Os::MacOs)).unwrap();
     app.first_render().unwrap();
-    app.press("查看执行现场").unwrap();
+    app.press("id:active-run-workspace-chip").unwrap();
     app.wait_for(r#"["ws","session",0,"running-run"]"#).unwrap();
 }
 

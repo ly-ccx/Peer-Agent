@@ -2,8 +2,8 @@
 // Required fields precede optional extensions. An absent extension stays absent.
 macro_rules! records {
     ($($(#[$attr:meta])* $name:ident { $($(#[$fattr:meta])* $key:ident:$ty:ty),* $(,)? } [ $($(#[$oattr:meta])* $opt:ident:$maybe:ty),* $(,)? ])*) => {$(
-        $(#[$attr])*
         #[derive(Debug, Clone, Serialize, Deserialize)]
+        $(#[$attr])*
         #[serde(rename_all="camelCase")]
         pub struct $name {
             $($(#[$fattr])* pub $key:$ty,)*

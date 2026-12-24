@@ -120,6 +120,7 @@ pub fn decode_mcp_servers(
     caps: Option<&[McpCapability]>,
 ) -> Vec<McpServerRecord> {
     let rows = match installed {
+        InstalledServers::Other(_) => return Vec::new(),
         InstalledServers::Current(rows) | InstalledServers::Legacy { servers: rows } => rows,
     };
     rows.iter()

@@ -226,7 +226,14 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
             }
             if !matches!(
                 row.delivery_state,
-                Sending | Received | Queued | WaitingForTurn | Responding | NeedsRecovery | Blocked
+                Sending
+                    | Received
+                    | Queued
+                    | WaitingForTurn
+                    | Responding
+                    | NeedsRecovery
+                    | Blocked
+                    | Uncertain
             ) {
                 continue;
             }
@@ -389,6 +396,7 @@ pub(super) async fn retry_input(
         expected_version: action.version,
         attempt_id: None,
         confirmed: None,
+        retry_input: None,
         answers: None,
     };
     rpc.call::<peer_contract::registry::ProjectBotRetryAttempt>(&req)

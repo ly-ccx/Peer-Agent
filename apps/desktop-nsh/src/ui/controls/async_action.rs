@@ -84,6 +84,7 @@ pub struct PeerAsyncAction {
     pub state: Signal<AsyncActionState>,
     timer_slot: Rc<std::cell::RefCell<Option<Spawned<()>>>>,
     delay_ms: u64,
+    timeout: Option<Duration>,
     active_op: Rc<Cell<u64>>,
 }
 
@@ -105,8 +106,16 @@ impl PeerAsyncAction {
             state: signal(AsyncActionState::Idle),
             timer_slot,
             delay_ms,
+            timeout: None,
             active_op: Rc::new(Cell::new(0)),
         }
+    }
+
+    /// Limit the local press lock even if a fast rollback was coalesced
+    /// before the next render. The RPC owner still settles the real operation.
+    pub(crate) fn with_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
     }
 
     /// Attempts to enter `OptimisticInFlight` with a fresh idempotent `op_id`.
@@ -208,6 +217,7 @@ impl PeerAsyncAction {
     fn schedule_spinner(&self, op_id: u64, label_override: Option<String>) {
         self.cancel_timer();
         let delay = Duration::from_millis(self.delay_ms);
+        let timeout = self.timeout;
         let state = self.state;
         let active_op = Rc::clone(&self.active_op);
         let slot = Rc::clone(&self.timer_slot);
@@ -223,6 +233,15 @@ impl PeerAsyncAction {
                     spinner_visible: true,
                     label_override,
                 });
+            }
+            if let Some(timeout) = timeout {
+                timer(timeout.saturating_sub(delay)).await;
+                if active_op.get() == op_id
+                    && state.try_get().is_some_and(|s| s.op_id() == Some(op_id))
+                {
+                    active_op.set(0);
+                    let _ = state.try_set(AsyncActionState::Idle);
+                }
             }
             let _ = slot.borrow_mut().take();
         });

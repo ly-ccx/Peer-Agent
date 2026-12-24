@@ -343,9 +343,16 @@ impl PeerRpcClient {
     ) -> Result<ProjectionSnapshot, LocalCoreError> {
         self.call::<peer_contract::registry::ProjectBotReadProjectionV1>(req)
             .await
-            .map(|read| match read {
-                peer_contract::ProjectionRead::Snapshot(page) => page.into(),
-                peer_contract::ProjectionRead::Replay(delta) => delta.projection.into(),
+            .and_then(|read| {
+                Ok(match read {
+                    peer_contract::ProjectionRead::Invalid => {
+                        return Err(LocalCoreError::Protocol {
+                            message: "invalid projection".into(),
+                        });
+                    }
+                    peer_contract::ProjectionRead::Snapshot(page) => page.into(),
+                    peer_contract::ProjectionRead::Replay(delta) => delta.projection.into(),
+                })
             })
     }
 
@@ -358,6 +365,11 @@ impl PeerRpcClient {
         let entries = match raw {
             WorkspaceDirectory::Current(index) => index.workspaces,
             WorkspaceDirectory::Legacy(rows) => rows,
+            WorkspaceDirectory::Other(_) => {
+                return Err(LocalCoreError::Protocol {
+                    message: "invalid workspace index".into(),
+                });
+            }
         };
         Ok(entries
             .into_iter()
@@ -2879,6 +2891,36 @@ pub fn build_client_config(
     }
 
     cfg
+}
+
+/// Only return fixed labels, numeric RPC codes and schema identifiers.
+/// LocalCoreError::Display can include request values and local paths.
+pub(crate) fn diagnostic(method: &str, error: &LocalCoreError) -> String {
+    let reason = match error {
+        LocalCoreError::Rpc(e) => format!("RPC {}", e.code),
+        LocalCoreError::Timeout { .. } => "TIMEOUT 等待本机服务超时".into(),
+        LocalCoreError::Disconnected { .. } | LocalCoreError::Shutdown => {
+            "DISCONNECTED 本机服务连接已断开".into()
+        }
+        LocalCoreError::Backpressure { .. } => "BACKPRESSURE 本机服务繁忙".into(),
+        LocalCoreError::Cancelled => "CANCELLED 请求已取消".into(),
+        LocalCoreError::Protocol { message } => {
+            let field = ["untagged enum ", "missing field `", "unknown field `"]
+                .iter()
+                .find_map(|prefix| {
+                    message.split_once(prefix).map(|(_, tail)| {
+                        tail.chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .take(64)
+                            .collect::<String>()
+                    })
+                })
+                .unwrap_or_default();
+            format!("PROTOCOL_ERROR 响应结构不匹配 {field}")
+        }
+        _ => "LOCAL_CORE_ERROR 本机服务不可用".into(),
+    };
+    format!("{method} · {reason}")
 }
 
 #[cfg(test)]

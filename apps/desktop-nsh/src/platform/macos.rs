@@ -1480,10 +1480,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
             );
         }
         if unlock {
-            // Exercise the real verify button. Capture mode never confirms a skip.
-            if spec.key == "unlock" {
-                assert!(composer_capture::operate(&view, &window, "核对前序回合"));
-            }
+            // Verification runs automatically. Capture must never authorize a retry.
             let until = Instant::now() + Duration::from_secs(10);
             loop {
                 pump_run_loop(&app, Duration::from_millis(150));
@@ -1494,7 +1491,8 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                     matches!(
                         n.action,
                         Some(crate::state::delivery::Recovery::Reconcile { .. })
-                    ) && n.confirmation.is_some() == (spec.key != "blocked")
+                    ) && n.confirmation.is_some()
+                        && !n.busy
                 }) {
                     eprintln!("{} {:?}", spec.key, notice);
                     pump_run_loop(&app, Duration::from_millis(350));

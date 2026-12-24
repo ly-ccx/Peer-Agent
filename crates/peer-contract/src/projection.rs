@@ -405,9 +405,17 @@ pub enum FailureSubjectV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum ActionSubject {
-    Gate { gate_id: String },
-    Attempt { attempt_id: String },
-    Result { result_id: String },
+    Gate {
+        gate_id: String,
+    },
+    Attempt {
+        attempt_id: String,
+    },
+    Result {
+        result_id: String,
+    },
+    #[serde(skip_serializing, deserialize_with = "crate::lenient::ignore")]
+    Invalid,
 }
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u8", into = "u8")]
@@ -925,4 +933,14 @@ pub struct ReadProjectionV1Response {
         deserialize_with = "present"
     )]
     pub next_archived_cursor: Option<String>,
+}
+
+#[test]
+fn polymorphic_shapes() {
+    for raw in crate::lenient::SHAPES {
+        assert!(
+            serde_json::from_str::<ActionSubject>(raw).is_ok(),
+            "ActionSubject {raw}"
+        );
+    }
 }

@@ -230,6 +230,8 @@ pub struct ComputerUsePolicyGetParams {
 pub enum FileReadParams {
     File(FileLookup),
     Document(DocumentLookup),
+    #[serde(skip_serializing, deserialize_with = "crate::lenient::ignore")]
+    Invalid,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1163,6 +1165,8 @@ pub struct EditWriter {
 pub enum WriterGeneration {
     Number(u64),
     Token(String),
+    #[serde(skip_serializing, deserialize_with = "crate::lenient::ignore")]
+    Invalid,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
@@ -1171,6 +1175,7 @@ pub enum AppearanceScalar {
     Text(String),
     Number(serde_json::Number),
     Reset,
+    Other(crate::responses::WorkerSegmentArg),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1178,6 +1183,7 @@ pub enum AppearanceScalar {
 pub enum AppearanceSwatch {
     Scalar(AppearanceScalar),
     Group(std::collections::BTreeMap<String, AppearanceScalar>),
+    Other(crate::responses::WorkerSegmentArg),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1196,6 +1202,7 @@ pub enum AppearancePreference {
     ),
     FlatMap(std::collections::BTreeMap<String, AppearanceScalar>),
     Reset,
+    Other(crate::responses::WorkerSegmentArg),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1247,4 +1254,30 @@ pub struct EditDiscardRequest {
     pub handle: EditHandle,
     pub writer: EditWriter,
     pub revision: u64,
+}
+
+#[test]
+fn polymorphic_shapes() {
+    for raw in crate::lenient::SHAPES {
+        assert!(
+            serde_json::from_str::<FileReadParams>(raw).is_ok(),
+            "FileReadParams {raw}"
+        );
+        assert!(
+            serde_json::from_str::<WriterGeneration>(raw).is_ok(),
+            "WriterGeneration {raw}"
+        );
+        assert!(
+            serde_json::from_str::<AppearanceScalar>(raw).is_ok(),
+            "AppearanceScalar {raw}"
+        );
+        assert!(
+            serde_json::from_str::<AppearanceSwatch>(raw).is_ok(),
+            "AppearanceSwatch {raw}"
+        );
+        assert!(
+            serde_json::from_str::<AppearancePreference>(raw).is_ok(),
+            "AppearancePreference {raw}"
+        );
+    }
 }

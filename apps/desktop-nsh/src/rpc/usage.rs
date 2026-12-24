@@ -146,6 +146,7 @@ pub struct NativeCosts(pub BTreeMap<String, u64>);
 
 pub(super) fn money_f64(m: &Money) -> Option<f64> {
     match m {
+        Money::Other(_) => None,
         Money::Decimal(s) => s.parse::<f64>().ok(),
         Money::Numeric(n) => n.as_f64(),
     }
@@ -154,6 +155,7 @@ pub(super) fn money_f64(m: &Money) -> Option<f64> {
 
 fn money_text(m: &Money) -> String {
     match m {
+        Money::Other(_) => String::new(),
         Money::Decimal(s) => s.clone(),
         Money::Numeric(n) => n.to_string(),
     }
@@ -386,6 +388,7 @@ pub fn merge_usage_snapshot(
             snap.l2
                 .as_ref()
                 .and_then(|l| match l {
+                    peer_contract::wire::LocalUsage::Other(_) => None,
                     peer_contract::wire::LocalUsage::Legacy(q) => q.channels.as_ref(),
                     peer_contract::wire::LocalUsage::Layers(_) => None,
                 })
@@ -492,6 +495,7 @@ pub fn merge_usage_snapshot(
 
     if let Some(daily) = daily_val
         && let Some(arr) = match daily {
+            DailyUsage::Other(_) => None,
             DailyUsage::Rows(rows) => Some(rows.as_slice()),
             DailyUsage::Window(win) => win.days.as_deref().or(win.items.as_deref()),
         }

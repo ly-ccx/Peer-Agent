@@ -100,6 +100,22 @@ impl ProjectAgentRunner {
     ) {
         content.engine_progress = true;
         let now_ms = content.model_trace.now_ms();
+        let terminal = denial.is_some()
+            || update["status"]
+                .as_str()
+                .and_then(acp_tool_terminal)
+                .is_some();
+        if terminal || !seen.contains(id) {
+            let kind = update["kind"]
+                .as_str()
+                .or_else(|| update["toolCall"]["kind"].as_str());
+            let capability = match kind {
+                Some("read") => "acp.read",
+                Some("search") => "acp.search",
+                _ => "external",
+            };
+            content.observe_tool(id, capability, terminal);
+        }
         if seen.len() >= MAX_ACP_TOOL_STEPS && !seen.contains(id) {
             // The detail view is bounded, but unlisted tools still block model timing.
             if update["status"]

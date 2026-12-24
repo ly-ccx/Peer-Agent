@@ -419,6 +419,7 @@ fn declared_acp_and_restart() {
         ctx.external_launch().unwrap();
         let (kernel, events) = stream(&acme, turn, &root);
         let mut content = TurnContent {
+            journal: Some(ctx.clone()),
             kernel: Some(kernel),
             ..Default::default()
         };
@@ -490,9 +491,9 @@ fn declared_acp_and_restart() {
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
             )
             .unwrap();
-            let count:i64=db.query_row("SELECT count(*) FROM turn_attempts WHERE model_turn_id=? AND state='effect_unknown' AND retryable=0 AND timeline_message_id IS NULL",[turn],|r|r.get(0)).unwrap();
+            let count:i64=db.query_row("SELECT count(*) FROM turn_attempts WHERE model_turn_id=? AND state='failed' AND retryable=1 AND timeline_message_id IS NULL",[turn],|r|r.get(0)).unwrap();
             assert_eq!(count, 1);
-            assert!(!host.retry_stopped_input(workspace, "input").unwrap());
+            assert!(host.retry_stopped_input(workspace, "input").unwrap());
         }
     }
 }

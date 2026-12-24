@@ -11,6 +11,8 @@ pub(super) const MAX_REPLY_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
 pub(super) struct TurnContent {
+    pub(super) journal: Option<super::logical::LogicalTurn>,
+    pub(super) journal_failed: bool,
     pub(super) kernel: Option<super::driver_kernel::DriverTurnKernel>,
     pub(super) reply: String,
     pub(super) streamed: String,
@@ -36,6 +38,20 @@ pub(super) struct TurnContent {
 }
 
 impl TurnContent {
+    /// Persist only the identity and lifecycle, never tool arguments or output.
+    pub(super) fn observe_tool(&mut self, id: &str, name: &str, terminal: bool) {
+        let Some(t) = &self.journal else { return };
+        let key = crate::sha256_json(&json!([t.turn, id]));
+        let kind = if terminal { "end" } else { "start" };
+        let cap = match name {
+            "claude.Read" | "claude.Grep" | "claude.Glob" | "codex.webSearch" | "acp.read"
+            | "acp.search" | "acp.read_file" => name,
+            _ => "external",
+        };
+        self.journal_failed |= t.transport(&json!({"kind":"execution_progress","turnId":t.turn,
+            "id":format!("effect:{key}:{kind}"),"externalToolKey":key,"capabilityId":if terminal {""}else{cap},"terminal":terminal})).is_err();
+    }
+
     pub(super) fn record_interruption(
         &mut self,
         id: &str,
@@ -468,6 +484,7 @@ impl ProjectAgentRunner {
             k.request(id, name, None);
         }
         let started_ms = content.model_trace.now_ms();
+        content.observe_tool(id, name, false);
         content.model_trace.tool_started(id, started_ms);
         content.visible_count += 1;
         content.tools.insert(
@@ -512,6 +529,7 @@ impl ProjectAgentRunner {
         content.engine_progress = true;
         let ended_ms = content.model_trace.now_ms();
         content.model_trace.tool_finished(id, ended_ms);
+        content.observe_tool(id, fallback_name, true);
         let record = content.tools.remove(id);
         let name = record
             .as_ref()

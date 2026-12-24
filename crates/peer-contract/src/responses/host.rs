@@ -42,6 +42,7 @@ pub enum Availability {
     State(String),
     Partial { partial_or_unavailable: Unavailable },
     Unavailable { unavailable: Unavailable },
+    Other(crate::responses::WorkerSegmentArg),
 }
 
 impl From<crate::runtime_manifest::RuntimeInstanceProbeResult> for ProbeResult {
@@ -102,4 +103,14 @@ pub struct SandboxProbe {
         deserialize_with = "crate::lenient::opt_lenient_u64"
     )]
     pub cancel_stop_micros: Option<u64>,
+}
+
+#[test]
+fn polymorphic_shapes() {
+    for raw in crate::lenient::SHAPES {
+        assert!(
+            serde_json::from_str::<Availability>(raw).is_ok(),
+            "Availability {raw}"
+        );
+    }
 }

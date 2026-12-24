@@ -114,7 +114,7 @@ fn dispatch(
                         operation_id: req.operation_id,
                     })
                 }
-                ExpectedRevision::Null => return Err(invalid()),
+                ExpectedRevision::Null | ExpectedRevision::Invalid => return Err(invalid()),
                 ExpectedRevision::Revision(expected_revision) => {
                     groups.new_conversation(peer_protocol::group_chat::ReviseGroupChat {
                         group_chat_id: req.group_chat_id,

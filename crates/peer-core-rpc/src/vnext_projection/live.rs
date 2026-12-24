@@ -263,7 +263,7 @@ pub(crate) fn action(ctx: &ServerContext, p: Value, kind: &str) -> Result<Value,
     use peer_project_agent::vnext::actions;
     let q: actions::Command = serde_json::from_value(p)
         .map_err(|_| RpcError::invalid_params("Invalid projection action"))?;
-    let result = authorized(
+    let mut result = authorized(
         ctx,
         &q.workspace_id,
         &q.bot_id,
@@ -365,6 +365,20 @@ pub(crate) fn action(ctx: &ServerContext, p: Value, kind: &str) -> Result<Value,
         },
     )?;
     if result["status"] == "committed" {
+        if matches!(kind, "confirm_skip_unknown" | "reconcile") {
+            let req = ReadProjectionV1Request {
+                workspace_id: q.workspace_id.clone(),
+                bot_id: q.bot_id.clone(),
+                logical_conversation_id: q.logical_conversation_id.clone(),
+                after_seq: None,
+                cursor: None,
+                limit: 50,
+                locale: "zh".into(),
+            };
+            if let Ok(updated) = super::ordered::recovery_snapshot(ctx, &req) {
+                result["projection"] = json!(updated);
+            }
+        }
         if kind == "decision_gate"
             && let Some(gate_id) = result["receipt"].as_str()
         {

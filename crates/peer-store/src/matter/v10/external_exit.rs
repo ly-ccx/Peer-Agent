@@ -1,5 +1,4 @@
-//! An external runner may have tools outside the host's observation. Its event
-//! count and even a protocol terminal frame cannot certify the absence of writes.
+//! External foreground settlement distinguishes engine transport from tool dispatch.
 use super::*;
 use peer_protocol::projection::{CauseCode, FailureFacts, FailureStage, FailureSubjectV1};
 
@@ -71,8 +70,9 @@ pub(super) fn diagnose_unknown(db: &Connection, id: &str, cause: CauseCode) -> R
             true,
         )
         .map_err(|_| Error::Invalid)?;
-    let d = json!(f);
-    db.execute("UPDATE turn_attempts SET failure_stage=?,failure_cause_code=?,diagnostic_json=?,user_safe_message=?,retryable=0 WHERE attempt_id=? AND state='effect_unknown' AND diagnostic_json IS NULL",params![d["failureStage"].as_str(),d["causeCode"].as_str(),d.to_string(),d["userSafeMessage"].as_str(),id])?;
+    let mut d = json!(f);
+    let state = foreground_effects::interrupted_state(db, id, &mut d)?;
+    db.execute("UPDATE turn_attempts SET state=?,retryable=?,failure_stage=?,failure_cause_code=?,diagnostic_json=?,user_safe_message=? WHERE attempt_id=? AND state='effect_unknown' AND diagnostic_json IS NULL",params![state,state=="failed",d["failureStage"].as_str(),d["causeCode"].as_str(),d.to_string(),d["userSafeMessage"].as_str(),id])?;
     Ok(())
 }
 
@@ -135,7 +135,7 @@ impl MatterKernelV10 {
             )?
             .exists([c.attempt])?;
         let mut diagnostic = Value::Null;
-        let state = match end {
+        let mut state = match end {
             ExternalExit::RejectedBeforeLaunch if pristine => {
                 let failure =
                     FailureFacts::new(FailureStage::Admission, CauseCode::AdmissionDenied)
@@ -174,6 +174,9 @@ impl MatterKernelV10 {
                 },
             )?;
         }
+        if state == "effect_unknown" {
+            state = foreground_effects::interrupted_state(&tx, c.attempt, &mut diagnostic)?;
+        }
         if pristine && state != "effect_unknown" {
             let record=json!({"id":c.turn,"kind":"agent_turn","turnKind":"user","turnId":c.turn,
                 "meta":{"externalPreflight":state,"dispatched":false,"userStopped":state=="cancelled"}}).to_string();
@@ -190,9 +193,9 @@ impl MatterKernelV10 {
                 ],
             )?)?;
         }
-        one(tx.execute("UPDATE turn_attempts SET state=?,retryable=0,version=version+1,updated_at=?,lease_owner=NULL,lease_until=NULL,
+        one(tx.execute("UPDATE turn_attempts SET state=?,retryable=?,version=version+1,updated_at=?,lease_owner=NULL,lease_until=NULL,
             failure_stage=?,failure_cause_code=?,user_safe_message=?,diagnostic_json=? WHERE state='running' AND attempt_id=? AND timeline_message_id IS NULL",
-            params![state,c.fence.now,diagnostic["failureStage"].as_str(),diagnostic["causeCode"].as_str(),diagnostic["userSafeMessage"].as_str(),(!diagnostic.is_null()).then(||diagnostic.to_string()),c.attempt])?)?;
+            params![state,diagnostic["retryable"].as_bool().unwrap_or(false),c.fence.now,diagnostic["failureStage"].as_str(),diagnostic["causeCode"].as_str(),diagnostic["userSafeMessage"].as_str(),(!diagnostic.is_null()).then(||diagnostic.to_string()),c.attempt])?)?;
         if state == "effect_unknown" {
             tx.execute("UPDATE foreground_execution_state SET phase='unknown',revision=revision+1 WHERE attempt_id=? AND phase='running'",[c.attempt])?;
         }

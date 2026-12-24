@@ -131,6 +131,7 @@ fn seed_dirty_legacy_configs(home: &std::path::Path) {
                         }
                     },
                     "customHeaders": {"X-Retry": 3, "X-Flag": true, "X-Empty": null},
+                    "lastDiagnostic":{"trigger":"user","result":"failed","sanitizedDetail":"connection timeout","stages":[{"ok":false}]},
                     "lastCheckedAt": 1798102800000.0
                 },
                 {
@@ -228,13 +229,15 @@ async fn real_handlers_roundtrip_into_peer_contract_across_all_settings_and_runn
         })
         .unwrap();
 
+    let isolated = tmp.path().join("isolated");
+    fs::create_dir_all(&isolated).unwrap();
     let worker_conv = conv_store
         .create_project_conversation(
             &NewProjectConversation {
                 id: Some("worker-conv-rt"),
                 title: "排查分支菜单",
                 workspace_id: &ws,
-                workspace_path: repo.to_str(),
+                workspace_path: isolated.to_str(),
                 role: "work_session",
                 parent_conversation_id: Some(&root_conv),
                 mode: "project_agent",
@@ -267,8 +270,8 @@ async fn real_handlers_roundtrip_into_peer_contract_across_all_settings_and_runn
         },
         "deliveryBinding": {
             "targetBranch": null,
-            "requestedIsolation": "none",
-            "effectiveIsolation": "none",
+            "requestedIsolation": "worktree",
+            "effectiveIsolation": "worktree",
             "mainTreeDirty": false
         },
         "delegationOrigin": {
@@ -336,6 +339,38 @@ async fn real_handlers_roundtrip_into_peer_contract_across_all_settings_and_runn
         .await;
     assert!(init.get("error").is_none(), "initialize failed: {init}");
 
+    let empty = client
+        .call_typed::<ClassicConversationsGet>(json!({"id":worker_conv,"limit":48}))
+        .await;
+    assert!(
+        empty
+            .and_then(|v| v.window)
+            .is_none_or(|rows| rows.is_empty())
+    );
+    let stream = "worker-external-worker-live";
+    engine
+        .streams
+        .register_stream(
+            stream,
+            &worker_conv,
+            "external-worker-live",
+            CancellationToken::new(),
+        )
+        .unwrap();
+    engine
+        .streams
+        .append_text_delta(stream, "checking workspace")
+        .unwrap();
+    engine.streams.record_tool_prepared(
+        stream,
+        "exec-1",
+        "exec_command",
+        "Shell",
+        &json!({"command":["git","status"]}),
+    );
+    engine
+        .streams
+        .record_tool_settled(stream, "exec-1", r#"{"exitCode":0}"#);
     // 1. project.bot.getSession while running with ALL 5 live RequestPhase variants!
     let live_phase = WorkerPhase::new(&ws, session_id, &plan);
     for (phase, expected_tag) in [
@@ -456,14 +491,43 @@ async fn real_handlers_roundtrip_into_peer_contract_across_all_settings_and_runn
             }),
         )
         .unwrap();
+    for (i, result) in [
+        Value::Null,
+        json!(true),
+        json!(false),
+        json!(-42),
+        json!(42),
+        json!(314_f64 / 100.),
+        json!("abc"),
+        json!([1,"x",null,{"k":2}]),
+        json!({"output":{"error":[null,true]},"exitCode":[4]}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        conv_store.append_classic_message(&worker_conv,&json!({"id":format!("msg-poly-{i}"),"role":"assistant","content":"tool",
+            "segments":[{"type":"tool-call","tool":(["exec_command","apply_patch","mcp_call","reasoning","file_change"][i%5]),"toolCallId":format!("tc-{i}"),"result":result}]})).unwrap();
+    }
     let hist = client
         .call_typed::<ClassicConversationsGet>(json!({ "id": worker_conv, "limit": 48 }))
         .await;
-    assert!(hist.is_some(), "expected persisted worker window");
-    let _ = client
+    let rows = hist.unwrap().window.unwrap();
+    assert_eq!(rows.len(), 10);
+    assert!(
+        rows.iter()
+            .all(|row| row.segments.as_ref().is_some_and(|v| !v.is_empty()))
+    );
+    let attached = client
         .call_typed::<ClassicChatReattach>(json!({ "conversationId": worker_conv }))
         .await;
 
+    let attached = attached.expect("running stream");
+    assert_eq!(attached.is_streaming, Some(true));
+    assert_eq!(attached.stream_id.as_deref(), Some(stream));
+    assert_eq!(
+        attached.accumulated_text.as_deref(),
+        Some("checking workspace")
+    );
     // 3. classic.llm.providers.groups & classic.llm.providers.list (dirty legacy JSON!)
     let groups = client
         .call_typed::<ClassicLlmProvidersGroups>(json!({}))
@@ -472,6 +536,10 @@ async fn real_handlers_roundtrip_into_peer_contract_across_all_settings_and_runn
         !groups.is_empty(),
         "expected legacy groups to decode non-empty"
     );
+    assert!(groups.iter().any(|g| matches!(
+        g.last_diagnostic,
+        Some(peer_contract::responses::WorkerSegmentArg::Object(_))
+    )));
     let providers = client
         .call_typed::<ClassicLlmProvidersList>(json!({}))
         .await;
@@ -540,6 +608,91 @@ async fn real_handlers_roundtrip_into_peer_contract_across_all_settings_and_runn
             serde_json::from_value(cu["result"].clone()).unwrap();
     }
 
+    use peer_contract::registry::{
+        ProjectBotConfirmSkipUnknown, ProjectBotReadProjectionV1, ProjectBotReconcileEffectUnknown,
+        ProjectBotSubmitInput, ProjectConversationSetRuntime,
+    };
+    use peer_store::matter::v10::{Fence, MatterKernelV10, Operation, Transition};
+    let main_dir = tmp.path().join("main");
+    fs::create_dir_all(&main_dir).unwrap();
+    let host = engine.project_host.host();
+    let (entry, _) = host.bind_workspace(&main_dir, None).unwrap();
+    let w = &entry.workspace_id;
+    host.ensure_lease(w).unwrap();
+    let policies = peer_store::PolicyStore::new(&home);
+    let now = chrono::Utc::now().to_rfc3339();
+    policies
+        .initialize(peer_protocol::LocalAccessLevel::AskBeforeLocal, &now, None)
+        .unwrap();
+    policies.read_or_register(w, &now).unwrap();
+    let bot = host.profiles().read(w).unwrap().registration_id.unwrap();
+    let mut kernel = MatterKernelV10::open_live(&home).unwrap();
+    let l = kernel.logical_for_bot(w, &bot).unwrap().unwrap();
+    let switched=client.call_typed::<ProjectConversationSetRuntime>(json!({"workspaceId":w,"conversationId":l,"runtimeBinding":{"kind":"peer","instanceId":"peer-builtin"}})).await;
+    assert!(switched.ok, "{switched:?}");
+    assert!(switched.runtime_binding.is_some());
+    let rejected=client.call_typed::<ProjectConversationSetRuntime>(json!({"workspaceId":w,"conversationId":l,"runtimeBinding":{"kind":"peer","model":"missing-model"}})).await;
+    assert!(!rejected.ok && rejected.code.is_some());
+    let submitted = client
+        .call_typed::<ProjectBotSubmitInput>(
+            json!({"workspaceId":w,"inputId":"gate-input","surface":"desktop","text":"check"}),
+        )
+        .await;
+    assert!(submitted.ok, "{submitted:?}");
+    let row = kernel
+        .read_bot_projection_snapshot(w, &bot, &l, None, 32)
+        .unwrap()
+        .attempts
+        .remove(0);
+    let generation = kernel
+        .workspace_writer_state(w)
+        .unwrap()
+        .unwrap()
+        .generation;
+    kernel
+        .transition_attempt(
+            Operation {
+                key: "gate-interrupt",
+                fence: Fence {
+                    workspace: w,
+                    owner: host.host_id(),
+                    generation,
+                    now: chrono::Utc::now().timestamp_millis(),
+                },
+            },
+            &row.attempt_id,
+            row.version,
+            Transition::EffectUnknown,
+        )
+        .unwrap();
+    let read=client.call_typed::<ProjectBotReadProjectionV1>(json!({"workspaceId":w,"botId":bot,"logicalConversationId":l,"cursor":"ordered:v1","limit":50,"locale":"zh"})).await;
+    assert!(matches!(read, peer_contract::ProjectionRead::Snapshot(_)));
+    let id = row.attempt_id;
+    let mut command = json!({"workspaceId":w,"botId":bot,"logicalConversationId":l,"actionId":format!("reconcile-{id}"),"operationId":"gate-check","expectedVersion":row.version+1});
+    let checked = client
+        .call_typed::<ProjectBotReconcileEffectUnknown>(command.clone())
+        .await;
+    assert_eq!(checked.status.as_deref(), Some("pending_reconciliation"));
+    command["actionId"] = json!(format!("confirm_skip_unknown-{id}"));
+    command["attemptId"] = json!(id);
+    command["confirmed"] = json!(true);
+    for op in ["gate-confirm", "gate-confirm", "gate-after-reconnect"] {
+        command["operationId"] = json!(op);
+        let start = std::time::Instant::now();
+        let reply = client
+            .call_typed::<ProjectBotConfirmSkipUnknown>(command.clone())
+            .await;
+        eprintln!("confirm latency {:?}", start.elapsed());
+        assert_eq!(reply.status.as_deref(), Some("committed"));
+        assert!(
+            reply
+                .projection
+                .unwrap()
+                .attempts
+                .iter()
+                .all(|a| a.state != peer_contract::projection::AttemptState::EffectUnknown)
+        );
+    }
     shutdown.cancel();
     let _ = server_task.await;
 }

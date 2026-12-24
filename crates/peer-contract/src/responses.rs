@@ -72,10 +72,12 @@ impl<'de> Deserialize<'de> for DesktopColumnWidths {
         enum WidthItem {
             Int(u16),
             Float(f64),
+            Other(serde::de::IgnoredAny),
         }
         let [a, b]: [WidthItem; 2] = Deserialize::deserialize(deserializer)?;
         let conv = |item: WidthItem| -> Result<u16, D::Error> {
             match item {
+                WidthItem::Other(_) => Ok(0),
                 WidthItem::Int(v) => Ok(v),
                 WidthItem::Float(f) if f.is_finite() => {
                     Ok(f.round().clamp(0.0, f64::from(u16::MAX)) as u16)
@@ -104,6 +106,7 @@ records! {
 pub enum AppearanceSetting {
     Mode(String),
     Options(BTreeMap<String, crate::params::AppearancePreference>),
+    Other(crate::responses::WorkerSegmentArg),
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
@@ -113,6 +116,7 @@ pub enum Shortcut {
     Disabled(bool),
     Object(ShortcutObject),
     Reset,
+    Other(crate::responses::WorkerSegmentArg),
 }
 
 // Legacy array forms still occur in older local hosts.
@@ -121,43 +125,55 @@ pub enum Shortcut {
 pub enum WorkspaceDirectory {
     Current(WorkspaceListResult),
     Legacy(Vec<WorkspaceInfo>),
+    Other(crate::responses::WorkerSegmentArg),
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum InstalledServers {
     Current(Vec<McpServer>),
     Legacy { servers: Vec<McpServer> },
+    Other(crate::responses::WorkerSegmentArg),
 }
 
-// Dispatch directly on array/object. Untagged deserialization buffers the
-// entire input and would lose the raw MCP schema token stream.
+// Reparse through a JSON deserializer so MCP schema tokens are available
+// to the vendor schema adapter even for a legacy envelope.
 impl<'de> Deserialize<'de> for InstalledServers {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::{self, value::*};
-        struct Servers;
-        impl<'de> de::Visitor<'de> for Servers {
-            type Value = InstalledServers;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("MCP server list or legacy envelope")
-            }
-            fn visit_seq<A: de::SeqAccess<'de>>(
-                self,
-                seq: A,
-            ) -> Result<InstalledServers, A::Error> {
-                Vec::deserialize(SeqAccessDeserializer::new(seq)).map(InstalledServers::Current)
-            }
-            fn visit_map<A: de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> Result<InstalledServers, A::Error> {
-                #[derive(Deserialize)]
-                struct Legacy {
-                    servers: Vec<McpServer>,
-                }
-                let Legacy { servers } = Legacy::deserialize(MapAccessDeserializer::new(map))?;
-                Ok(InstalledServers::Legacy { servers })
-            }
+        let tree = WorkerSegmentArg::deserialize(deserializer)?;
+        let encoded = serde_json::to_string(&tree).map_err(serde::de::Error::custom)?;
+        let text = encoded.as_str();
+        #[derive(Deserialize)]
+        struct Legacy {
+            servers: Vec<McpServer>,
         }
-        deserializer.deserialize_any(Servers)
+        if let Ok(rows) = serde_json::from_str(text) {
+            return Ok(Self::Current(rows));
+        }
+        if let Ok(Legacy { servers }) = serde_json::from_str(text) {
+            return Ok(Self::Legacy { servers });
+        }
+        Ok(Self::Other(tree))
+    }
+}
+
+#[test]
+fn polymorphic_shapes() {
+    for raw in crate::lenient::SHAPES {
+        assert!(
+            serde_json::from_str::<AppearanceSetting>(raw).is_ok(),
+            "AppearanceSetting {raw}"
+        );
+        assert!(
+            serde_json::from_str::<Shortcut>(raw).is_ok(),
+            "Shortcut {raw}"
+        );
+        assert!(
+            serde_json::from_str::<WorkspaceDirectory>(raw).is_ok(),
+            "WorkspaceDirectory {raw}"
+        );
+        assert!(
+            serde_json::from_str::<InstalledServers>(raw).is_ok(),
+            "InstalledServers {raw}"
+        );
     }
 }

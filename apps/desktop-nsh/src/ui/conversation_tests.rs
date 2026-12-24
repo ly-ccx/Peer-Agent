@@ -490,7 +490,7 @@ fn send_message_never_flashes_above_composer() {
 }
 
 #[test]
-fn unknown_has_one_versioned_action_then_separate_confirmation() {
+fn unknown_has_immediate_versioned_continue_and_retry() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let b = RuntimeBridge::new_isolated();
     let mut worker = b.test_worker();
@@ -507,7 +507,8 @@ fn unknown_has_one_versioned_action_then_separate_confirmation() {
         p.wire.attempts=vec![serde_json::from_value(json!({"inputId":"input","state":"effect_unknown","attemptId":"turn","version":4,"retryable":false,"actionIds":["reconcile","confirm_skip_unknown"]})).unwrap()];
         p.wire.actions=["reconcile","confirm_skip_unknown"].map(|kind|serde_json::from_value(json!({"actionId":kind,"kind":kind,"subject":{"attemptId":"turn"},"enabled":true,"version":4,"display":{"zh":"","en":""},"target":"","priority":0})).unwrap()).to_vec();
     });
-    app.wait_for("核对前序回合").unwrap();
+    app.wait_for("继续对话").unwrap();
+    app.wait_for("重试本句").unwrap();
     assert!(!app.shows("检查状态"));
     assert!(
         app.screen()
@@ -558,34 +559,35 @@ fn unknown_has_one_versioned_action_then_separate_confirmation() {
         Ok(crate::state::AppCommand::RequestCheckouts(id)) if id == ws
     ));
     assert!(worker.try_recv().is_err());
-    // A stale confirmation must not claim the in-flight slot, even if the
-    // server projects its action before the client has checked this version.
-    let projection = b.snapshot().projections[&ws].clone();
-    let premature = crate::state::delivery::Recovery::ConfirmSkip {
-        logical: projection.logical_conversation_id.clone(),
-        generation: projection.generation,
-        attempt: "turn".into(),
-        action: "confirm_skip_unknown".into(),
-        version: 4,
-    };
-    b.send_worker_command(crate::state::AppCommand::Recover(ws.clone(), premature));
-    assert!(worker.try_recv().is_err());
-    assert!(!b.snapshot().recovering.contains(&ws));
-    app.press("核对前序回合").unwrap();
+    app.press("继续对话").unwrap();
     let first = worker.try_recv().unwrap();
-    b.send_worker_command(first.clone());
+    assert!(matches!(
+        &first,
+        crate::state::AppCommand::Recover(
+            _,
+            crate::state::delivery::Recovery::ConfirmSkip { retry: false, .. }
+        )
+    ));
+    b.send_worker_command(first);
     assert!(worker.try_recv().is_err());
-    app.wait_for("正在核对…").unwrap();
-    let crate::state::AppCommand::Recover(_, action) = first else {
-        panic!()
-    };
     b.update_snapshot(|s| {
         s.recovering.clear();
-        s.checked_turns.insert(ws.clone(), action);
     });
-    app.wait_for("确认忽略旧回合，继续后续消息").unwrap();
-    assert!(!app.shows("核对前序回合"));
-    assert!(worker.try_recv().is_err());
+    app.wait(Duration::from_millis(100)).unwrap();
+    app.press("重试本句").unwrap();
+    assert!(matches!(
+        worker.try_recv(),
+        Ok(crate::state::AppCommand::Recover(
+            _,
+            crate::state::delivery::Recovery::ConfirmSkip { retry: true, .. }
+        ))
+    ));
+    b.update_snapshot(|s| {
+        s.recovering.clear();
+        s.projections.get_mut(&ws).unwrap().wire.attempts.clear();
+    });
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert!(!app.shows("继续对话"));
 }
 
 #[test]

@@ -18,6 +18,7 @@ pub struct Command {
     pub answers: Option<Value>,
     pub attempt_id: Option<String>,
     pub confirmed: Option<bool>,
+    pub retry_input: Option<bool>,
 }
 
 fn pending(reason: &str) -> Value {
@@ -48,17 +49,19 @@ pub fn execute(
         if q.confirmed != Some(true) || q.action_id != format!("confirm_skip_unknown-{id}") {
             return Err(Error::Incompatible);
         }
-        if k.has_skip_receipt(
-            main.workspace,
-            main.bot,
-            main.logical,
-            id,
-            q.expected_version,
-            &q.operation_id,
-        )? {
+        if k.foreground_closed(main.workspace, main.bot, main.logical, id)?
+            || k.has_skip_receipt(
+                main.workspace,
+                main.bot,
+                main.logical,
+                id,
+                q.expected_version,
+                &q.operation_id,
+            )?
+        {
             return Ok(json!({"status":"committed","receipt":id}));
         }
-    } else if q.confirmed.is_some() || q.attempt_id.is_some() {
+    } else if q.retry_input.is_some() || q.confirmed.is_some() || q.attempt_id.is_some() {
         return Err(Error::Incompatible);
     }
     let view = projection::read(
@@ -110,7 +113,9 @@ pub fn execute(
         None,
         db::ProjectionSnapshotOptions::for_read_projection_v1(),
     )?;
-    if snap.generation as u64 != view.generation || snap.snapshot_seq as u64 != view.snapshot_seq {
+    if snap.generation as u64 != view.generation
+        || (!skip && snap.snapshot_seq as u64 != view.snapshot_seq)
+    {
         return Err(Error::Conflict);
     }
     if snap.writer_mode == db::WorkspaceMode::Paused || !snap.quarantine_reasons.is_empty() {
@@ -256,7 +261,9 @@ pub fn execute(
                         main.bot,
                         main.logical,
                         a,
-                        snap.snapshot_seq,
+                        (q.retry_input == Some(true)).then_some(|input: &db::InputAdmission| {
+                            host.revalidate_input(main.workspace, input).is_ok()
+                        }),
                         reason,
                     )?
                 }

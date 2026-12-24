@@ -3,10 +3,7 @@ use super::*;
 use crate::{
     rpc::{MatterRunItem, worker_conversation::RunKey},
     state::{RuntimeBridge, worker_transcript::Transcript},
-    ui::{
-        controls::icon_button,
-        icons::{PeerIconName as Icon, peer_icon},
-    },
+    ui::{controls::icon_button, icons::PeerIconName as Icon},
 };
 use nsh_core::{
     element::{element_ref, list},
@@ -71,7 +68,8 @@ pub(super) fn live(
                             return;
                         }
                         let finished = only_tail && warn.is_none() && tail["isStreaming"] != true;
-                        next.apply(page, tail, before.is_some());
+                        let preserve = tail.is_null() && warn.is_some() && next.live.is_some();
+                        next.apply(page, tail, before.is_some() || preserve);
                         let _ = live_warning.try_set(warn);
                         if finished {
                             if !transcript.try_set(next) {
@@ -100,6 +98,7 @@ pub(super) fn live(
                     tokio::select! {
                     _=&mut stopped=>return,
                     cmd=rx.recv()=>match cmd{Some(older)=>{only_tail=false;if older{before=transcript.try_get().and_then(|v|v.cursor);if before.is_none(){continue}}break},None=>return},
+                    _=nsh_core::element::timer(std::time::Duration::from_secs(3)), if session.with(|s|matches!(s["status"].as_str(),Some("running"|"executing"|"starting"|"queued")))=>{only_tail=false;break},
                     event=events.recv()=>match event{
                     Ok(id) if !id.is_empty()&&Some(&id)!=cid.as_ref()=>continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed)=>return,
@@ -113,7 +112,24 @@ pub(super) fn live(
     let label = use_context::<WorkerLabel>().expect("worker label").0;
     let brand = (run.executor_kind.clone(), run.manifest_id.clone());
     let host = std::rc::Rc::new(super::timeline::Host::new(detail));
-    let turns = computed(move || transcript.with(Transcript::turns));
+    let title = detail.title.clone();
+    let turns = computed(move || {
+        let mut turns = transcript.with(Transcript::turns);
+        if transcript.with(|t| t.rows.is_empty()) && session.with(|s| !s.is_null()) {
+            let brief = session.with(|s| {
+                s["title"]
+                    .as_str()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(&title)
+                    .to_owned()
+            });
+            turns.insert(
+                0,
+                Arc::new(serde_json::json!({"role":"user","id":"dispatch","content":brief})),
+            );
+        }
+        turns
+    });
     let quote = super::matter_composer::key(detail, Some(run));
     effect(move || {
         messages.set(turns.with(|rows| {
@@ -174,7 +190,7 @@ pub(super) fn live(
             away.set(up);
         }
     });
-    let show_reason = signal(false);
+
     let copy_bridge = use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
     view()
         .flex_1()
@@ -201,9 +217,9 @@ pub(super) fn live(
                             .bg(p.state_warn_soft)
                             .child(
                                 text(if zh {
-                                    format!("实时连接暂不可用，已展示历史记录：{safe}")
+                                    format!("正在补读任务记录（{safe}）")
                                 } else {
-                                    format!("Live stream unavailable; showing history: {safe}")
+                                    format!("Refreshing task history ({safe})")
                                 })
                                 .text_size(px(11.5))
                                 .text_color(p.graphite_base),
@@ -257,46 +273,9 @@ pub(super) fn live(
                                             )
                                             .test_id("worker-history-retry"),
                                         ),
-                                    )
-                                    .child(
-                                        crate::ui::controls::peer_pressable(
-                                            theme,
-                                            if zh { "查看原因" } else { "View reason" },
-                                            move || show_reason.update(|v| *v = !*v),
-                                        )
-                                        .test_id("worker-history-reason-toggle")
-                                        .h(px(28.))
-                                        .px(px(8.))
-                                        .rounded(px(crate::ui::theme::RADIUS_CHIP))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .child(
-                                            text(move || match (zh, show_reason.get()) {
-                                                (true, true) => "收起原因",
-                                                (true, false) => "查看原因",
-                                                (false, true) => "Hide reason",
-                                                (false, false) => "View reason",
-                                            })
-                                            .text_size(px(12.))
-                                            .text_color(p.graphite_soft),
-                                        )
-                                        .child(dynamic(
-                                            move || {
-                                                peer_icon(
-                                                    if show_reason.get() {
-                                                        Icon::ChevronUp
-                                                    } else {
-                                                        Icon::ChevronDown
-                                                    },
-                                                    11.,
-                                                    p.graphite_soft,
-                                                )
-                                            },
-                                        )),
                                     ),
                             )
-                            .child(when(move || show_reason.get(), {
+                            .child(when(|| true, {
                                 let copy_bridge = copy_bridge.clone();
                                 move || {
                                     let reason_copy = safe_reason.clone();
@@ -462,7 +441,7 @@ fn verified_identity_ignores_other_epochs() {
 }
 
 #[test]
-fn r44_error_layout_is_centered_and_reason_toggle_works() {
+fn history_error_exposes_reason_on_first_render() {
     assert_eq!(
         sanitize_error_reason("实时会话身份不匹配（streamId）"),
         "实时会话身份不匹配（streamId）"
@@ -528,13 +507,5 @@ fn r44_error_layout_is_centered_and_reason_toggle_works() {
         retry_node.bounds.origin.x.0,
         retry_node.bounds.size.width.0
     );
-    assert!(
-        app.screen()
-            .layout_nodes()
-            .iter()
-            .all(|n| n.test_id.as_deref() != Some("worker-history-reason-detail")),
-        "reason detail must be collapsed by default"
-    );
-    app.press("id:worker-history-reason-toggle").unwrap();
     app.wait_for("id:worker-history-reason-detail").unwrap();
 }

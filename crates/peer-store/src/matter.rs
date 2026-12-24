@@ -1263,7 +1263,8 @@ impl MatterRead<'_> {
                     "SELECT matter_id, json_object('workspaceId',scope,'matterId',matter_id,'gateId',gate_id,
                       'expectedMatterVersion',expected_matter_version,'version',version,'status',status,
                       'contextMd',context_md,'questions',json(questions_json),'answers',json(answers_json),
-                      'createdByRunId',created_by_run_id,'createdAt',created_at,'updatedAt',updated_at)
+                      'createdByRunId',created_by_run_id,'createdAt',created_at,'updatedAt',updated_at,
+                      'answeredAt',NULL,'sourceTurnId',NULLIF(created_by_run_id,''))
                      FROM decision_gates WHERE scope=? AND status='open' AND matter_id IN ({ph})"
                 );
                 let mut stmt = self.db.prepare(&sql)?;

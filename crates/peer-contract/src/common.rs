@@ -295,11 +295,12 @@ where
     enum U32OrBool {
         Num(u32),
         Bool(bool),
+        Other(serde::de::IgnoredAny),
     }
     match Option::<U32OrBool>::deserialize(deserializer)? {
         Some(U32OrBool::Num(n)) => Ok(n),
         Some(U32OrBool::Bool(true)) => Ok(1),
-        Some(U32OrBool::Bool(false)) | None => Ok(0),
+        Some(U32OrBool::Other(_)) | Some(U32OrBool::Bool(false)) | None => Ok(0),
     }
 }
 

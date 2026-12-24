@@ -268,7 +268,7 @@ impl Turn {
                     op,
                     &self.a.attempt_id,
                     self.a.version,
-                    db::Transition::EffectUnknown,
+                    db::Transition::LostExecution,
                 )?;
             }
         }

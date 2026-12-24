@@ -552,6 +552,7 @@ async fn verify_unlock(
                     version,
                 },
                 Recovery::ConfirmSkip {
+                    retry: false,
                     action: format!("confirm_skip_unknown-{attempt}"),
                     attempt,
                     logical,
@@ -561,8 +562,14 @@ async fn verify_unlock(
             );
         };
         let dispatch = |a| bridge.send_worker_command(AppCommand::Recover(ws.into(), a));
-        dispatch(confirm.clone()); // No pending receipt yet. This must be ignored.
-        dispatch(check.clone());
+        // A stale version cannot take the slot. The verified current version can
+        // be confirmed immediately even if the automatic lookup has not returned.
+        let mut stale = confirm.clone();
+        if let Recovery::ConfirmSkip { version, .. } = &mut stale {
+            *version += 1;
+        }
+        dispatch(stale);
+        assert!(!bridge.snapshot().recovering.contains(ws));
         loop {
             sleep(Duration::from_millis(25)).await;
             let s = bridge.snapshot();

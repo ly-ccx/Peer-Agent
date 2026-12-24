@@ -837,6 +837,7 @@ pub fn decode_providers_list(rows: &[Provider]) -> Vec<LlmProviderRecord> {
                 supports_oauth.then(|| "pkce".into())
             };
             let oauth_status = rows.iter().find_map(|p| match p.oauth_status.as_ref()? {
+                LoginStatus::Other(_) => None,
                 LoginStatus::Name(v) | LoginStatus::Info { status: v, .. } => Some(v.clone()),
             });
             let api_key_configured = rows.iter().any(|p| p.api_key_configured == Some(true));
@@ -880,7 +881,7 @@ pub fn decode_providers_list(rows: &[Provider]) -> Vec<LlmProviderRecord> {
                             .or_else(|| p.reasoning_effort_values.clone())
                             .unwrap_or_default(),
                         connection_state: p.connection_state.clone(),
-                        last_diagnostic: p.last_diagnostic.clone(),
+                        last_diagnostic: p.last_diagnostic.as_ref().and_then(connection_summary),
                     });
                 } else {
                     for m in p.models.iter().flatten() {
@@ -941,7 +942,9 @@ pub fn decode_providers_list(rows: &[Provider]) -> Vec<LlmProviderRecord> {
                 supports_oauth,
                 oauth_flow,
                 oauth_status,
-                last_test_summary: rows.iter().find_map(|p| p.last_diagnostic.clone()),
+                last_test_summary: rows
+                    .iter()
+                    .find_map(|p| p.last_diagnostic.as_ref().and_then(connection_summary)),
                 monthly_budget_limit: head
                     .spend_budget
                     .as_ref()
@@ -966,6 +969,7 @@ pub fn decode_providers_list(rows: &[Provider]) -> Vec<LlmProviderRecord> {
 
 fn money_to_string(m: &peer_contract::wire::Money) -> String {
     match m {
+        peer_contract::wire::Money::Other(_) => String::new(),
         peer_contract::wire::Money::Decimal(s) => s.clone(),
         peer_contract::wire::Money::Numeric(n) => n.to_string(),
     }
@@ -1002,6 +1006,15 @@ pub fn apply_settings_json(
         }
         if let Some(app) = raw.appearance {
             let app = match app {
+                AppearanceSetting::Other(_) => peer_contract::wire::Appearance {
+                    mode: None,
+                    glass_opacity: None,
+                    body_font_size: None,
+                    code_font_size: None,
+                    diff_style: None,
+                    chat_ambient_style: None,
+                    chat_ambient_flow: None,
+                },
                 AppearanceSetting::Mode(mode) => peer_contract::wire::Appearance {
                     mode: Some(mode),
                     glass_opacity: None,
@@ -1647,11 +1660,23 @@ pub fn decode_sandbox_status(raw: &SandboxReport, target: &mut SecurityCenterSta
     }
     if let Some(probe) = &raw.probe {
         target.sandbox_summary = match &probe.availability {
+            Availability::Other(_) => "unavailable".into(),
             Availability::State(state) => state.clone(),
             Availability::Partial {
                 partial_or_unavailable: v,
             } => v.reason.clone(),
             Availability::Unavailable { unavailable: v } => v.reason.clone(),
         };
+    }
+}
+
+fn connection_summary(value: &peer_contract::responses::WorkerSegmentArg) -> Option<String> {
+    use peer_contract::responses::WorkerSegmentArg as Json;
+    match value {
+        Json::Text(text) => Some(text.chars().take(320).collect()),
+        Json::Object(fields) => ["sanitizedDetail", "errorCategory", "status", "result"]
+            .iter()
+            .find_map(|key| fields.get(*key).and_then(connection_summary)),
+        _ => None,
     }
 }

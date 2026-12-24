@@ -616,6 +616,7 @@ fn blockers(values: Option<Vec<Blocker>>) -> Vec<MatterClosingBlocker> {
         .into_iter()
         .flatten()
         .filter_map(|v| match v {
+            Blocker::Other(_) => Some("unknown".into()),
             Blocker::Code(s) => Some(s),
             Blocker::Detail { kind, code, .. } => code.or(kind),
         })
@@ -777,7 +778,7 @@ pub fn decode_matter_detail(workspace_id: &str, raw: MatterView) -> Option<Matte
             .into_iter()
             .map(|c| (c.text, c.status.unwrap_or_else(|| "open".into())))
             .unzip(),
-        None => (vec![], vec![]),
+        Some(peer_contract::responses::AcceptanceCriteria::Other(_)) | None => (vec![], vec![]),
     };
     let status = m.status.unwrap_or_else(|| "unknown".into());
     let lifecycle_state = m.lifecycle_state.unwrap_or_else(|| status.clone());

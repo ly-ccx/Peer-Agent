@@ -201,6 +201,7 @@ pub enum RuntimeSettingDefault {
     StringArray(Vec<String>),
     Number(serde_json::Number),
     Boolean(bool),
+    Other(crate::responses::WorkerSegmentArg),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -520,5 +521,15 @@ impl RuntimeManifest {
             RuntimeTransport::ClaudeStreamJson => RuntimeKind::ClaudeCode,
             RuntimeTransport::AcpStdio => RuntimeKind::Acp,
         }
+    }
+}
+
+#[test]
+fn polymorphic_shapes() {
+    for raw in crate::lenient::SHAPES {
+        assert!(
+            serde_json::from_str::<RuntimeSettingDefault>(raw).is_ok(),
+            "RuntimeSettingDefault {raw}"
+        );
     }
 }

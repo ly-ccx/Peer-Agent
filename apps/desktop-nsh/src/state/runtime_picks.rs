@@ -169,6 +169,21 @@ pub(super) fn rejection(code: &str, zh: bool) -> String {
             "此引擎不支持直接对话。",
             "This engine does not support direct chat.",
         ),
+        "model_selection_ambiguous" => (
+            "多个渠道提供同名模型，请指定渠道。",
+            "Select the provider for this model.",
+        ),
+        "model_not_configured"
+        | "model_selection_unavailable"
+        | "runtime_model_outside_scope"
+        | "runtime_selection_unavailable" => (
+            "当前渠道没有可用的这个模型，请检查渠道和模型。",
+            "This model is unavailable on the selected provider.",
+        ),
+        "runtime_effort_unavailable" | "model_effort_unsupported" => (
+            "该模型不支持所选思考力度。",
+            "Unsupported reasoning effort.",
+        ),
         "timeout" => (
             "切换等待超时，正在重新读取当前模型。",
             "Switch timed out. Checking the current model.",
@@ -178,11 +193,19 @@ pub(super) fn rejection(code: &str, zh: bool) -> String {
             "Check the engine account and configuration folder in Settings.",
         ),
         _ => (
-            "未能切换模型，请检查引擎配置。",
+            "模型切换未生效，已恢复上次选择。",
             "Could not switch models. Check the engine configuration.",
         ),
     };
-    if zh { cn } else { en }.into()
+    let reason = if zh { cn } else { en };
+    if code.len() <= 64
+        && code.contains('_')
+        && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        format!("{reason}（{code}）")
+    } else {
+        reason.into()
+    }
 }
 
 #[cfg(test)]

@@ -60,17 +60,17 @@ impl RunKey {
         ),
         String,
     > {
-        let format_err = |stage: &str, err: &super::LocalCoreError| -> String {
-            let trimmed: String = err.to_string().chars().take(360).collect();
-            format!("{stage}（{trimmed}）")
-        };
-        let session_resp = rpc
-            .call::<ProjectBotGetSession>(&GetSessionParams {
+        let deadline = std::time::Duration::from_secs(3);
+        let session_resp = tokio::time::timeout(
+            deadline,
+            rpc.call::<ProjectBotGetSession>(&GetSessionParams {
                 session_id: self.session.clone(),
                 detail: Some("report".into()),
-            })
-            .await
-            .map_err(|e| format_err("无法读取执行信息 getSession", &e))?;
+            }),
+        )
+        .await
+        .map_err(|_| "project.bot.getSession · TIMEOUT")?
+        .map_err(|e| super::diagnostic("project.bot.getSession", &e))?;
         let s = session_resp
             .session
             .ok_or_else(|| "无法读取执行信息（getSession 返回为空）".to_owned())?;
@@ -89,7 +89,7 @@ impl RunKey {
                     full: None,
                 })
                 .await
-                .map_err(|e| format_err("未能读取会话历史 conversations.get", &e))?
+                .map_err(|e| super::diagnostic("classic.conversations.get", &e))?
             else {
                 return Err("会话历史结构不可用（conversations.get 返回为空）".to_owned());
             };
@@ -117,7 +117,7 @@ impl RunKey {
                     stream_id: None,
                 })
                 .await
-                .map_err(|e| format_err("实时会话连接中断 reattach", &e))?
+                .map_err(|e| super::diagnostic("classic.chat.reattach", &e))?
             else {
                 return Ok(None);
             };
@@ -128,15 +128,17 @@ impl RunKey {
             }
             Ok(Some(tail))
         };
-        let (page, live_res) = tokio::join!(history, live);
-        let page = page?;
-        // Decouple live reattach from persisted history: if `conversations.get`
-        // succeeded, render the full history even when `reattach` fails (r45 Chain A).
-        let (mut tail, live_warning) = match live_res {
-            Ok(t) => (t, None),
-            Err(err) if page.is_some() => (None, Some(err)),
-            Err(err) => return Err(err),
-        };
+        let (history, live) = tokio::join!(
+            tokio::time::timeout(deadline, history),
+            tokio::time::timeout(deadline, live)
+        );
+        let page = history.unwrap_or_else(|_| Err("classic.conversations.get · TIMEOUT".into()));
+        let live = live.unwrap_or_else(|_| Err("classic.chat.reattach · TIMEOUT".into()));
+        let active = !matches!(
+            s.status.as_deref(),
+            Some("completed" | "failed" | "cancelled" | "stopped" | "succeeded")
+        );
+        let (page, mut tail, live_warning) = combine(page, live, active && before.is_none())?;
         if let Some(t) = &tail
             && t.is_streaming != Some(true)
             && let Some(rows) = page.as_ref().and_then(|p| p.window.as_deref())
@@ -156,6 +158,28 @@ impl RunKey {
     }
 }
 
+type Window = Option<ClassicConversationWindow>;
+type Tail = Option<ClassicChatReattachResult>;
+fn combine(
+    page: Result<Window, String>,
+    live: Result<Tail, String>,
+    active: bool,
+) -> Result<(Window, Tail, Option<String>), String> {
+    match (page, live) {
+        (Ok(page), Ok(tail)) => Ok((page, tail, None)),
+        (Ok(page), Err(e)) if active || page.is_some() => Ok((page, None, Some(e))),
+        (Err(e), Ok(tail)) if active || tail.is_some() => Ok((None, tail, Some(e))),
+        (Err(e), Err(l)) if active => Ok((None, None, Some(format!("{e} · {l}")))),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    }
+}
+#[test]
+fn running_worker_can_wait_for_both_sources() {
+    for page in [Ok(None), Err("not_found".into())] {
+        assert!(combine(page, Err("no stream yet".into()), true).is_ok());
+    }
+    assert!(combine(Err("not_found".into()), Ok(None), false).is_err());
+}
 #[cfg(test)]
 mod tests {
     use super::*;

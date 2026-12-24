@@ -52,6 +52,7 @@ pub enum Transition<'a> {
     Stopped(usize),
     Interrupted(&'a FailureV1, usize),
     Cancelled,
+    LostExecution,
     EffectUnknown,
 }
 #[derive(Serialize)]
@@ -289,23 +290,42 @@ impl MatterKernelV10 {
             ])?)
     }
 
-    /// Cancel further handling only. Neither a negative effect proof nor a stop/retry grant.
+    /// A stale confirmation may observe an already closed turn, never a different owner.
+    pub fn foreground_closed(
+        &self,
+        workspace: &str,
+        bot: &str,
+        logical: &str,
+        attempt: &str,
+    ) -> Result<bool> {
+        let row=self.db.query_row("SELECT c.workspace_id,c.bot_id,c.logical_conversation_id,
+          a.attempt_kind='foreground' AND (a.state IN ('answered','cancelled','failed') OR a.superseded_by_attempt_id IS NOT NULL)
+          FROM turn_attempts a JOIN logical_conversations c USING(logical_conversation_id) WHERE attempt_id=?",[attempt],
+          |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?))).optional()?;
+        Ok(
+            row.is_none_or(|(w, b, l, closed)| {
+                w == workspace && b == bot && l == logical && closed
+            }),
+        )
+    }
+
+    /// Preserve the unknown outcome. Only an explicit retry can enqueue a new attempt.
     pub fn skip_unknown_foreground(
         &mut self,
         op: Operation,
         bot: &str,
         logical: &str,
         attempt: &AttemptRecord,
-        snapshot_seq: i64,
+        retry: Option<impl FnOnce(&InputAdmission) -> bool>,
         reason: &str,
     ) -> Result<String> {
         let id = &attempt.attempt_id;
         let version = attempt.version;
         let f = op.fence;
-        self.write_tx(op, "skip_unknown", None, (bot, logical, id, version), |db| {
+        self.write_tx(op, "skip_unknown", None, (bot, logical, id, version,retry.is_some()), |db| {
             let audit = json!({"decision":"skip_unknown","actor":"user_panel","confirmed":true,
                 "operationId":op.key,"attemptId":id,"expectedVersion":version,"confirmedAtMs":f.now,
-                "previousState":"effect_unknown","effect":"unknown","reason":reason});
+                "retryRequested":retry.is_some(),"previousState":"effect_unknown","effect":"unknown","reason":reason});
             one(db.execute("UPDATE turn_attempts SET state='cancelled',retryable=0,
                 diagnostic_json=json_object('previousDiagnostic',json(diagnostic_json),'manualResolution',json(?)),
                 lease_owner=NULL,lease_until=NULL,updated_at=?,version=version+1
@@ -313,8 +333,18 @@ impl MatterKernelV10 {
                 AND state='effect_unknown' AND superseded_by_attempt_id IS NULL
                 AND EXISTS(SELECT 1 FROM logical_conversations c JOIN workspace_writer w USING(workspace_id)
                     WHERE c.logical_conversation_id=turn_attempts.logical_conversation_id
-                    AND c.workspace_id=? AND c.bot_id=? AND w.projection_seq=?)",
-                params![audit.to_string(), f.now, id, version, logical, f.workspace, bot, snapshot_seq])?)?;
+                    AND c.workspace_id=? AND c.bot_id=?)",
+                params![audit.to_string(), f.now, id, version, logical, f.workspace, bot])?)?;
+            if let Some(authorize)=retry {
+                let binding:Option<String>=db.query_row("SELECT i.binding_json FROM input_admissions i
+                    JOIN turn_attempts a USING(logical_conversation_id,input_id) WHERE a.attempt_id=?",[id],|r|r.get(0)).optional()?.flatten();
+                if binding.as_deref().is_none_or(|raw|serde_json::from_str(raw).map_or(true, |a| !authorize(&a))) {
+                    return Err(Error::Invalid);
+                }
+                one(db.execute("INSERT INTO turn_attempts(attempt_id,logical_conversation_id,input_id,input_ref,idempotency_key,fingerprint,state,created_at,updated_at,parent_attempt_id)
+                    SELECT ?,logical_conversation_id,input_id,input_ref,?,fingerprint,'queued',?,?,attempt_id FROM turn_attempts WHERE attempt_id=?",
+                    params![super::id(),op.scoped(),f.now,f.now,id])?)?;
+            }
             Ok(id.clone())
         })
     }
@@ -394,7 +424,7 @@ impl MatterKernelV10 {
                 }
                 let mut diagnostic = Value::Null;
                 let mut model = None;
-                let to = match next {
+                let mut to = match next {
                     Transition::Preparing if state == "queued" => "preparing",
                     Transition::Running(turn) if state == "preparing" && !turn.is_empty() => {
                         if db.prepare("SELECT 1 FROM foreground_slices WHERE attempt_id=? AND turn_id=?")?.exists(params![attempt,turn])? {"effect_unknown"} else if let Some(lease)=db.query_row("SELECT lease_generation FROM turn_attempts WHERE attempt_id=? AND model_turn_id IS NOT NULL AND model_turn_id<>?",params![attempt,turn],|r|r.get::<_,i64>(0)).optional()? {
@@ -422,11 +452,14 @@ impl MatterKernelV10 {
                         "failed"
                     }
                     Transition::Cancelled => "cancelled",
-                    Transition::EffectUnknown => "effect_unknown",
+                    Transition::EffectUnknown | Transition::LostExecution => "effect_unknown",
                     _ => return Err(Error::Conflict),
                 };
                 if to=="effect_unknown" {
                     diagnostic=external_exit::unknown_diagnostic(db,attempt,if let Transition::Interrupted(f,..)=next{Some(f)}else{None})?;
+                    if !matches!(next,Transition::EffectUnknown){
+                        to=foreground_effects::interrupted_state(db,attempt,&mut diagnostic)?;
+                    }
                 }
                 one(db.execute(
                     "UPDATE turn_attempts SET

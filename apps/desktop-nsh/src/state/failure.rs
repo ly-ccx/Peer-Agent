@@ -16,6 +16,31 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
     );
     let mut known = true;
     let (cn, en) = match key.as_str() {
+        "lease_expired" => (
+            "本机服务未能继续跟踪这次回复，可以重试。",
+            "The local service lost track of this reply. Retry the message.",
+        ),
+        "execution_interrupted" => (
+            "生成回复时连接中断，可以重试。",
+            "The reply was interrupted. Retry the message.",
+        ),
+        "submit_timeout" => (
+            "未按时收到本机服务的发送回执，请先核对消息状态。",
+            "Timed out waiting for a local delivery receipt.",
+        ),
+        "submit_protocol_error" => (
+            "本机服务的发送回执格式异常，请先核对消息状态。",
+            "The local delivery receipt could not be decoded.",
+        ),
+        "submit_disconnected" => (
+            "与本机服务的连接断开，请先核对消息状态。",
+            "Disconnected from the local service.",
+        ),
+        "submit_backpressure" => ("本机服务繁忙，请稍后重试。", "The local service is busy."),
+        value if value.starts_with("submit_rpc_") => (
+            "本机服务拒绝了发送请求，请查看错误码。",
+            "The local service rejected the request.",
+        ),
         "git_path_not_found"
         | "directory_unavailable"
         | "file_unavailable"

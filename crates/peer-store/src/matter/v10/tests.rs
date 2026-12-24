@@ -2750,8 +2750,8 @@ fn native_closure_rejects_second_dispatch_and_missing_stop_proof() -> Result<()>
 }
 
 #[test]
-fn interrupted_write_or_missing_evidence_keeps_effect_unknown() -> Result<()> {
-    for case in ["write", "missing_evidence", "readonly"] {
+fn interrupted_only_unreceipted_write_keeps_effect_unknown() -> Result<()> {
+    for case in ["write", "missing_evidence", "readonly", "pending_write"] {
         exercise_native_closure(case)?;
     }
     Ok(())
@@ -2848,7 +2848,12 @@ fn exercise_native_closure(case: &str) -> Result<()> {
                 None,
             )
             .map_err(|_| Error::Fenced)?;
-        if case.starts_with("slice_") || matches!(case, "write" | "missing_evidence" | "readonly") {
+        if case.starts_with("slice_")
+            || matches!(
+                case,
+                "write" | "missing_evidence" | "readonly" | "pending_write"
+            )
+        {
             if case != "slice_open" {
                 store.stop_conversation_admission(&mut token, at).unwrap();
                 store
@@ -2873,13 +2878,13 @@ fn exercise_native_closure(case: &str) -> Result<()> {
                 assert_eq!(
                     count(
                         &k.db,
-                        "SELECT count(*) FROM turn_attempts WHERE state='effect_unknown'"
+                        "SELECT count(*) FROM turn_attempts WHERE state='failed' AND retryable=1"
                     ),
                     1
                 );
                 assert_eq!(count(&k.db, "SELECT count(*) FROM foreground_children"), 0);
-                assert!(!k.handoff_queue("w", "bot", &l)?.blockers.is_empty());
-                assert!(k.erase_workspace(f, false).is_err());
+                assert!(k.handoff_queue("w", "bot", &l)?.blockers.is_empty());
+                assert!(k.foreground_retry_target("w", "bot", &l, "in")?.is_some());
                 return Ok(());
             }
             if case.starts_with("slice_stop_") {
@@ -2904,14 +2909,13 @@ fn exercise_native_closure(case: &str) -> Result<()> {
                 assert_eq!(
                     count(
                         &k.db,
-                        "SELECT count(*) FROM turn_attempts WHERE state='effect_unknown'"
+                        "SELECT count(*) FROM turn_attempts WHERE state='failed' AND retryable=1"
                     ),
                     i64::from(!ok)
                 );
-                assert_eq!(
+                assert!(
                     k.retry_attempt(op("explicit"), &id, claim.version + 2)
-                        .is_ok(),
-                    ok
+                        .is_ok()
                 );
                 return Ok(());
             }
@@ -2926,7 +2930,7 @@ fn exercise_native_closure(case: &str) -> Result<()> {
                     assert_eq!(
                         count(
                             &k.db,
-                            "SELECT count(*) FROM turn_attempts WHERE state='effect_unknown'"
+                            "SELECT count(*) FROM turn_attempts WHERE state='failed' AND retryable=1"
                         ),
                         1,
                         "{case}"
@@ -2973,7 +2977,11 @@ fn exercise_native_closure(case: &str) -> Result<()> {
                 assert_eq!(
                     count(
                         &k.db,
-                        "SELECT count(*) FROM turn_attempts WHERE state='effect_unknown'"
+                        if case == "slice_same_turn" {
+                            "SELECT count(*) FROM turn_attempts WHERE state='failed' AND retryable=1"
+                        } else {
+                            "SELECT count(*) FROM turn_attempts WHERE state='effect_unknown' AND retryable=0"
+                        }
                     ),
                     1,
                     "{case}"
@@ -2981,8 +2989,8 @@ fn exercise_native_closure(case: &str) -> Result<()> {
                 return Ok(());
             }
             let row = json!({"kind":"agent_turn","id":"turn","turnId":"turn","turnKind":"user","meta":{"streamInterrupted":true,"diagnosticTiming":{"outcome":"error"}},"rounds":[{"toolCalls":[{
-              "toolCallId":"tool","capabilityId":if case=="write"{"local.file.write"}else{"local.file.read"},
-              "effectStatus":"success","evidenceRef":if case=="missing_evidence"{""}else{"evidence"}
+              "toolCallId":"tool","capabilityId":if matches!(case,"write"|"pending_write"){"local.file.write"}else{"local.file.read"},
+              "effectStatus":if case=="pending_write"{"unknown"}else{"success"},"evidenceRef":if case=="missing_evidence"{""}else{"evidence"}
             }]}]});
             k.record_foreground_execution(c, &row, &[])?;
             let fail = FailureFacts::new(FailureStage::ModelLoad, CauseCode::Unknown)
@@ -3008,13 +3016,13 @@ fn exercise_native_closure(case: &str) -> Result<()> {
             )?;
             assert_eq!(
                 state,
-                if case == "readonly" {
+                if case != "pending_write" {
                     "failed"
                 } else {
                     "effect_unknown"
                 }
             );
-            assert_eq!(retry, case == "readonly");
+            assert_eq!(retry, case != "pending_write");
             return Ok(());
         }
         let tool = ConversationPendingTool {
@@ -3809,8 +3817,8 @@ fn deferred_only_after_proven_readonly_background_yield() -> Result<()> {
         }
         let row = json!({"kind":"agent_turn","id":turn,"turnId":turn,"turnKind":"wake",
             "meta":{"yieldCount":1,"diagnosticTiming":{"outcome":if case=="wrong_end"{"done"}else{"yielded"}}},
-            "rounds":[{"toolCalls":[{"toolCallId":"tool","capabilityId":if case=="write"{"local.file.write"}else{"local.file.read"},
-            "effectStatus":"success","evidenceRef":if case=="missing_evidence"{""}else{"evidence"}}]}]});
+            "rounds":[{"toolCalls":[{"toolCallId":"tool","capabilityId":if matches!(case,"write"|"pending_write"){"local.file.write"}else{"local.file.read"},
+            "effectStatus":if case=="pending_write"{"unknown"}else{"success"},"evidenceRef":if case=="missing_evidence"{""}else{"evidence"}}]}]});
         k.record_foreground_execution(c, &row, &[])?;
         let result = k.end_background(c, BackgroundEnd::Deferred { tool_count: 1 });
         if case != "readonly" {
@@ -3862,94 +3870,100 @@ fn deferred_only_after_proven_readonly_background_yield() -> Result<()> {
 }
 
 #[test]
-fn external_exit_requires_prelaunch_proof_even_without_visible_tools() -> Result<()> {
+fn external_model_dispatch_without_a_pending_write_does_not_pause_input() -> Result<()> {
     use peer_protocol::runtime_harness::RuntimeKind;
-    for (launched, end, expected) in [
-        (true, ExternalExit::Unconfirmed(None), "effect_unknown"),
-        (true, ExternalExit::RejectedBeforeLaunch, "effect_unknown"),
-        (true, ExternalExit::Stopped, "effect_unknown"),
-        (false, ExternalExit::RejectedBeforeLaunch, "failed"),
-        (false, ExternalExit::Stopped, "cancelled"),
+    for kind in [
+        RuntimeKind::Acp,
+        RuntimeKind::Codex,
+        RuntimeKind::ClaudeCode,
     ] {
-        let home = tempfile::tempdir()?;
-        let mut k = MatterKernelV10::open_live(home.path())?;
-        let l = k.initialize_workspace(F, 10000, "bot")?;
-        let mut a = test_admission();
-        a.binding.kind = RuntimeKind::Acp;
-        a.locked.kind = RuntimeKind::Acp;
-        let id = k.admit_foreground(ForegroundSubmission {
-            workspace: "w",
-            bot: "bot",
-            logical: &l,
-            generation: 0,
-            input: "in",
-            text: "hello",
-            question: None,
-            admission: Some(&a),
-            now: F.now,
-        })?;
-        let claim = k.claim_next_due_input(op("claim"), &l, 1000)?.unwrap();
-        k.transition_attempt(op("start"), &id, claim.version, Transition::Running("acp"))?;
-        let c = ForegroundExecution {
-            fence: F,
-            bot: "bot",
-            logical: &l,
-            generation: 0,
-            attempt: &id,
-            turn: "acp",
-            lease_generation: claim.lease_generation,
-        };
-        if launched {
-            k.authorize_external_launch(c)?;
-            assert!(k.authorize_external_launch(c).is_err());
-            k.record_foreground_transport(c,&json!({"id":"dispatch","turnId":"acp","kind":"direct_tool_step","runtimeProtocol":{"phase":"dispatch","status":"dispatched"}}))?;
-            k.record_foreground_execution(c,&json!({"id":"acp","turnId":"acp","kind":"agent_turn","rounds":[{"toolCalls":[]}],"meta":{"diagnostic":{"timeout":"private-timeout-detail"}}}),&[])?;
-        }
-        k.end_external_foreground(c, end)?;
-        assert!(k.authorize_external_launch(c).is_err());
-        assert_eq!(k.db.query_row("SELECT state FROM turn_attempts WHERE attempt_id=? AND retryable=0 AND lease_owner IS NULL AND lease_until IS NULL",[&id],|r|r.get::<_,String>(0))?,expected);
-        assert_eq!(
-            count(&k.db, "SELECT count(*) FROM foreground_user_stops"),
-            0
-        );
-        assert_eq!(
-            count(
-                &k.db,
-                "SELECT count(*) FROM timeline_outbox WHERE purpose='failure'"
-            ),
-            i64::from(expected == "failed")
-        );
-        assert_eq!(
-            count(
-                &k.db,
-                "SELECT count(*) FROM timeline_outbox WHERE payload_json LIKE '%private-timeout-detail%'"
-            ),
-            0
-        );
-        assert!(
-            k.retry_attempt(op("retry"), &id, claim.version + 2)
-                .is_err()
-        );
-        if expected == "failed" {
-            let next = k.admit_foreground(ForegroundSubmission {
+        for (launched, end, expected) in [
+            (true, ExternalExit::Unconfirmed(None), "failed"),
+            (true, ExternalExit::RejectedBeforeLaunch, "failed"),
+            (true, ExternalExit::Stopped, "failed"),
+            (false, ExternalExit::RejectedBeforeLaunch, "failed"),
+            (false, ExternalExit::Stopped, "cancelled"),
+        ] {
+            let home = tempfile::tempdir()?;
+            let mut k = MatterKernelV10::open_live(home.path())?;
+            let l = k.initialize_workspace(F, 10000, "bot")?;
+            let mut a = test_admission();
+            a.binding.kind = kind;
+            a.locked.kind = kind;
+            let id = k.admit_foreground(ForegroundSubmission {
                 workspace: "w",
                 bot: "bot",
                 logical: &l,
                 generation: 0,
-                input: "after-login",
-                text: "next message",
+                input: "in",
+                text: "hello",
                 question: None,
                 admission: Some(&a),
                 now: F.now,
             })?;
-            assert_ne!(next, id);
-            assert!(
-                k.claim_next_due_input(op("claim-after-login"), &l, 1000)?
-                    .is_some()
+            let claim = k.claim_next_due_input(op("claim"), &l, 1000)?.unwrap();
+            k.transition_attempt(op("start"), &id, claim.version, Transition::Running("acp"))?;
+            let c = ForegroundExecution {
+                fence: F,
+                bot: "bot",
+                logical: &l,
+                generation: 0,
+                attempt: &id,
+                turn: "acp",
+                lease_generation: claim.lease_generation,
+            };
+            if launched {
+                k.authorize_external_launch(c)?;
+                assert!(k.authorize_external_launch(c).is_err());
+                k.record_foreground_transport(c,&json!({"id":"dispatch","turnId":"acp","kind":"direct_tool_step","runtimeProtocol":{"phase":"dispatch","status":"dispatched"}}))?;
+                k.record_foreground_execution(c,&json!({"id":"acp","turnId":"acp","kind":"agent_turn","rounds":[{"toolCalls":[]}],"meta":{"diagnostic":{"timeout":"private-timeout-detail"}}}),&[])?;
+            }
+            k.end_external_foreground(c, end)?;
+            assert!(k.authorize_external_launch(c).is_err());
+            assert_eq!(k.db.query_row("SELECT state FROM turn_attempts WHERE attempt_id=? AND retryable=? AND lease_owner IS NULL AND lease_until IS NULL",params![id,launched],|r|r.get::<_,String>(0))?,expected);
+            assert_eq!(
+                count(&k.db, "SELECT count(*) FROM foreground_user_stops"),
+                0
             );
-        }
-        if expected == "effect_unknown" {
-            assert!(k.erase_workspace(F, false).is_err())
+            assert_eq!(
+                count(
+                    &k.db,
+                    "SELECT count(*) FROM timeline_outbox WHERE purpose='failure'"
+                ),
+                i64::from(!launched && expected == "failed")
+            );
+            assert_eq!(
+                count(
+                    &k.db,
+                    "SELECT count(*) FROM timeline_outbox WHERE payload_json LIKE '%private-timeout-detail%'"
+                ),
+                0
+            );
+            assert_eq!(
+                k.retry_attempt(op("retry"), &id, claim.version + 2).is_ok(),
+                launched
+            );
+            if expected == "failed" {
+                let next = k.admit_foreground(ForegroundSubmission {
+                    workspace: "w",
+                    bot: "bot",
+                    logical: &l,
+                    generation: 0,
+                    input: "after-login",
+                    text: "next message",
+                    question: None,
+                    admission: Some(&a),
+                    now: F.now,
+                })?;
+                assert_ne!(next, id);
+                assert!(
+                    k.claim_next_due_input(op("claim-after-login"), &l, 1000)?
+                        .is_some()
+                );
+            }
+            if expected == "effect_unknown" {
+                assert!(k.erase_workspace(F, false).is_err())
+            }
         }
     }
     Ok(())
@@ -6119,5 +6133,107 @@ fn item735_worker_title_persists_without_ddl_or_touching_frozen_contract() -> Re
     )?;
     assert_eq!(wt_old, None);
     assert_eq!(raw_old.as_deref(), Some("Objective: 旧任务首句说明"));
+    Ok(())
+}
+
+#[test]
+fn foreground_crash_fences_only_unreceipted_writes() -> Result<()> {
+    for (capability, terminal, expected) in [
+        ("", false, false),
+        ("codex.webSearch", false, false),
+        ("claude.Read", false, false),
+        ("acp.read", false, false),
+        ("local.file.read", false, false),
+        ("external", false, true),
+        ("external", true, false),
+        ("local.file.write", false, true),
+    ] {
+        let home = tempfile::tempdir()?;
+        let mut k = MatterKernelV10::open_live(home.path())?;
+        let l = k.initialize_workspace(F, 10000, "bot")?;
+        let attempt = k.admit_foreground(ForegroundSubmission {
+            workspace: "w",
+            bot: "bot",
+            logical: &l,
+            generation: 0,
+            input: "in",
+            text: "hello",
+            question: None,
+            admission: Some(&test_admission()),
+            now: F.now,
+        })?;
+        assert!(k.commit_next_timeline_item(F, &l)?.is_some());
+        let mut a = k.claim_next_due_input(op("claim"), &l, 200)?.unwrap();
+        k.transition_attempt(op("running"), &attempt, a.version, Transition::Running("t"))?;
+        a.version += 1;
+        let c = ForegroundExecution {
+            fence: F,
+            bot: "bot",
+            logical: &l,
+            generation: 0,
+            attempt: &attempt,
+            turn: "t",
+            lease_generation: a.lease_generation,
+        };
+        k.check_foreground_tool(c)?;
+
+        if !capability.is_empty() {
+            for done in [false, true].into_iter().take(if terminal { 2 } else { 1 }) {
+                k.record_foreground_transport(c,&json!({"kind":"execution_progress","turnId":"t",
+                    "id":format!("effect:case:{done}"),"externalToolKey":"case","capabilityId":capability,"terminal":done}))?;
+            }
+        }
+        let later = Fence { now: 400, ..F };
+        let op = |key| Operation { fence: later, key };
+        assert_eq!(k.reclaim_expired_leases_batch(op("recover"), 10)?.inputs, 1);
+        let snap = k.read_bot_projection_snapshot("w", "bot", &l, None, 32)?;
+        let row = &snap.attempts[0];
+        assert_eq!(
+            row.state,
+            if expected { "effect_unknown" } else { "failed" },
+            "{capability}"
+        );
+        if expected {
+            let authorize = |_: &InputAdmission| true;
+            k.skip_unknown_foreground(
+                op("confirm"),
+                "bot",
+                &l,
+                row,
+                Some(authorize),
+                "execution_not_proven",
+            )?;
+            k.skip_unknown_foreground(
+                op("confirm"),
+                "bot",
+                &l,
+                row,
+                Some(authorize),
+                "execution_not_proven",
+            )?;
+            assert!(k.foreground_closed("w", "bot", &l, &attempt)?);
+            assert_eq!(
+                count(
+                    &k.db,
+                    "SELECT count(*) FROM turn_attempts WHERE state='queued'"
+                ),
+                1
+            );
+        } else {
+            k.admit_foreground(ForegroundSubmission {
+                workspace: "w",
+                bot: "bot",
+                logical: &l,
+                generation: 0,
+                input: "next",
+                text: "next",
+                question: None,
+                admission: Some(&test_admission()),
+                now: later.now,
+            })?;
+            while k.commit_next_timeline_item(later, &l)?.is_some() {}
+        }
+        assert!(k.claim_next_due_input(op("next-claim"), &l, 800)?.is_some());
+    }
     Ok(())
 }

@@ -337,7 +337,7 @@ pub fn bot_conversation_view(
                     let p = theme.get().palette();
                     let unknown = n.unknown;
                     let mut row = view().flex_row().items_center().gap(px(8.));
-                    if n.busy {
+                    if n.busy && !unknown {
                         row = row.child(
                             text(if zh { "正在核对…" } else { "Checking…" })
                                 .text_color(p.graphite_soft),
@@ -356,7 +356,7 @@ pub fn bot_conversation_view(
                             move || check(),
                         ));
                     }
-                    if !n.busy
+                    if (!n.busy || unknown)
                         && let (Some(action), Some(dispatch)) = (
                             n.action.clone(),
                             use_context::<crate::ui::shell_wave4::SettingsDispatch>(),
@@ -386,30 +386,47 @@ pub fn bot_conversation_view(
                                 }
                             }
                         };
-                        // Keep verification on the right. A double click must never confirm.
                         if let Some(confirm) = n.confirmation.clone() {
-                            let send = dispatch.clone();
-                            let id = ws.clone();
+                            use crate::ui::controls::{
+                                PeerAsyncAction, PeerButtonVariant, async_button,
+                            };
+                            let lock = PeerAsyncAction::with_spinner_delay(180)
+                                .with_lock_timeout(std::time::Duration::from_secs(10));
+                            lock.sync_external_busy(n.busy, None);
+                            let button = |retry: bool, label: &str, variant| {
+                                let mut intent = confirm.clone();
+                                if let Recovery::ConfirmSkip { retry: flag, .. } = &mut intent {
+                                    *flag = retry;
+                                }
+                                let (id, send) = (ws.clone(), dispatch.clone());
+                                async_button(
+                                    theme,
+                                    variant,
+                                    lock.clone(),
+                                    label.to_owned(),
+                                    None,
+                                    move |_| {
+                                        (send.0)(crate::state::AppCommand::Recover(
+                                            id.clone(),
+                                            intent.clone(),
+                                        ))
+                                    },
+                                )
+                            };
                             row = view()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(crate::ui::controls::primary_button(
-                                    theme,
-                                    if zh {
-                                        "确认忽略旧回合，继续后续消息"
-                                    } else {
-                                        "Skip this turn and continue"
-                                    },
-                                    None,
-                                    move || {
-                                        (send.0)(crate::state::AppCommand::Recover(
-                                            id.clone(),
-                                            confirm.clone(),
-                                        ))
-                                    },
+                                .child(button(
+                                    true,
+                                    if zh { "重试本句" } else { "Retry message" },
+                                    PeerButtonVariant::Secondary,
                                 ))
-                                .child(row);
+                                .child(button(
+                                    false,
+                                    if zh { "继续对话" } else { "Continue" },
+                                    PeerButtonVariant::Primary,
+                                ));
                         } else {
                             let button = move || {
                                 (dispatch.0)(crate::state::AppCommand::Recover(

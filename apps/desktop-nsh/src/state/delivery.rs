@@ -22,6 +22,7 @@ pub enum Recovery {
         version: u64,
     },
     ConfirmSkip {
+        retry: bool,
         logical: String,
         attempt: String,
         generation: u64,
@@ -408,7 +409,7 @@ fn interruption(
                 "no recent status updates, outcome unconfirmed",
             )),
             ExecutionInterrupted => Some((
-                "执行中断，结果未确认",
+                "写入操作发出后，未收到完成回执",
                 "execution interrupted, outcome unconfirmed",
             )),
             StreamDisconnected => Some(("连接意外断开", "connection lost")),
@@ -447,7 +448,7 @@ fn interruption(
         }
     };
     lead + if zh {
-        "为避免重复执行，已暂停处理后续消息。"
+        "继续对话会跳过这句，重试可能重复执行。"
     } else {
         "Later messages are paused to avoid repeating work."
     }
@@ -507,6 +508,7 @@ fn notice(s: &RuntimeSnapshot, ws: &str, c: &ConversationThreadState) -> Option<
                         }
                     } else {
                         Recovery::ConfirmSkip {
+                            retry:false,
                             logical,
                             generation,
                             attempt,
@@ -517,31 +519,12 @@ fn notice(s: &RuntimeSnapshot, ws: &str, c: &ConversationThreadState) -> Option<
                 })
             };
             let action = projected("reconcile");
-            let confirmation = action
-                .as_ref()
-                .filter(|r| s.checked_turns.get(ws) == Some(*r))
-                .and_then(|_| projected("confirm_skip_unknown"));
+            let confirmation = projected("confirm_skip_unknown");
             let when = a
                 .created_at_ms
                 .map(|t| crate::local_time::display(&t.to_string()))
                 .unwrap_or_else(|| tr("较早", "Earlier").to_owned());
-            let count = live
-                .filter(|a| a.state == peer_contract::projection::AttemptState::Queued)
-                .count();
-            let reason = match (confirmation.is_some(), zh) {
-                (false, _) => interruption(a, &when, zh),
-                (true, true) => {
-                    let next = if count > 0 {
-                        format!("继续处理排队的 {count} 条消息")
-                    } else {
-                        "恢复后续消息处理".into()
-                    };
-                    format!("{when} 的回合仍无法核实，可能已执行。确认后不会重发旧消息，将{next}。")
-                }
-                (true, false) => format!(
-                    "{when} · This turn may have run. Skipping it resumes delivery without resending it. Queued messages: {count}."
-                ),
-            };
+            let reason = interruption(a, &when, zh);
             return Some(Notice {
                 busy: s.recovering.contains(ws),
                 unknown: true,
@@ -636,8 +619,14 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
         }
     }
 }
-// Reject an early or stale confirmation before it can block the actual check.
-// The worker revalidates the projection, and Core still enforces its CAS.
+// Only the currently projected attempt may be acknowledged or explicitly retried.
+fn offered(n: &Notice, action: &Recovery) -> bool {
+    let mut canonical = action.clone();
+    if let Recovery::ConfirmSkip { retry, .. } = &mut canonical {
+        *retry = false;
+    }
+    n.confirmation.as_ref() == Some(&canonical) || n.action.as_ref() == Some(&canonical)
+}
 pub(super) fn begin_recovery(s: &mut RuntimeSnapshot, ws: &str, action: &Recovery) -> bool {
     if matches!(
         action,
@@ -647,12 +636,79 @@ pub(super) fn begin_recovery(s: &mut RuntimeSnapshot, ws: &str, action: &Recover
             .conversations
             .get(ws)
             .and_then(|c| notice(s, ws, c))
-            .and_then(|n| n.confirmation.or(n.action));
-        if offered.as_ref() != Some(action) {
+            .is_some_and(|n| offered(&n, action));
+        if !offered {
             return false;
         }
     }
     s.recovering.insert(ws.to_owned())
+}
+
+pub(super) async fn bounded(rpc: &PeerRpcClient, b: &RuntimeBridge, ws: &str, action: Recovery) {
+    let seconds = if matches!(action, Recovery::Reconcile { .. }) {
+        3
+    } else {
+        10
+    };
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(seconds),
+        recover(rpc, b, ws, action),
+    )
+    .await;
+    settle_recovery(b, ws, outcome);
+    hydrate_single_projection(rpc, b, ws).await;
+    hydrate_conversation_window(rpc, b, ws, None).await;
+}
+
+fn settle_recovery(
+    b: &RuntimeBridge,
+    ws: &str,
+    outcome: Result<Option<String>, tokio::time::error::Elapsed>,
+) {
+    b.update_snapshot(|s| {
+        s.recovering.remove(ws);
+    });
+    let failure =
+        outcome.unwrap_or_else(|_| Some("等待本机服务超时，可重新核对或继续对话。".to_owned()));
+    if let Some(message) = failure {
+        b.push_notice(crate::ui::controls::feedback::NoticeEvent::error(
+            message, None,
+        ));
+    }
+}
+
+// At most one background evidence lookup per projected version. Manual controls
+// stay available, including when the host cannot prove a final answer.
+pub(super) fn auto_check(b: &RuntimeBridge, ws: &str) {
+    let Some((rpc, worker)) = b.read_client.get() else {
+        return;
+    };
+    let Some(bridge) = b.owner.upgrade() else {
+        return;
+    };
+    let s = b.presentation_snapshot();
+    let Some(action @ Recovery::Reconcile { .. }) = s
+        .conversations
+        .get(ws)
+        .and_then(|c| c.delivery.as_ref()?.action.clone())
+    else {
+        return;
+    };
+    if s.checked_turns.get(ws) == Some(&action) || s.recovering.contains(ws) {
+        return;
+    }
+    b.update_snapshot(|s| {
+        s.checked_turns.insert(ws.to_owned(), action.clone());
+    });
+    let ws = ws.to_owned();
+    let rpc = rpc.clone();
+    worker.spawn(async move {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            recover(&rpc, &bridge, &ws, action),
+        )
+        .await;
+    });
 }
 
 pub(super) async fn recover(
@@ -660,10 +716,10 @@ pub(super) async fn recover(
     b: &RuntimeBridge,
     ws: &str,
     action: Recovery,
-) -> Option<Recovery> {
+) -> Option<String> {
     let s = b.presentation_snapshot();
     let notice = s.conversations.get(ws)?.delivery.as_ref()?;
-    if notice.action.as_ref() != Some(&action) && notice.confirmation.as_ref() != Some(&action) {
+    if !offered(notice, &action) {
         return None;
     }
     let requested = action.clone();
@@ -704,6 +760,8 @@ pub(super) async fn recover(
                 expected_version: version,
                 attempt_id: matches!(requested, Recovery::ConfirmSkip { .. }).then_some(attempt),
                 confirmed: matches!(requested, Recovery::ConfirmSkip { .. }).then_some(true),
+                retry_input: matches!(requested, Recovery::ConfirmSkip { retry: true, .. })
+                    .then_some(true),
                 answers: None,
             };
             let res = if matches!(requested, Recovery::ConfirmSkip { .. }) {
@@ -713,14 +771,26 @@ pub(super) async fn recover(
                 rpc.call::<peer_contract::registry::ProjectBotReconcileEffectUnknown>(&req)
                     .await
             };
-            res.map(|v| serde_json::to_value(v).unwrap_or_default())
+            res.map(|mut v| {
+                if let Some(projection) = v.projection.take() {
+                    b.baseline(ws, projection.into());
+                }
+                serde_json::to_value(v).unwrap_or_default()
+            })
         }
     };
     let scope = Scope::bot(&s, ws);
-    let mut pending = None;
+    let mut failure = None;
     b.update_snapshot(|s| {
         let error = match result {
-            Err(e) => Some(error(&e, zh)),
+            Err(e) => Some(crate::rpc::diagnostic(
+                match requested {
+                    Recovery::ConfirmSkip { .. } => "project.bot.confirmSkipUnknown",
+                    Recovery::Reconcile { .. } => "project.bot.reconcileEffectUnknown",
+                    _ => "project.bot.retryDelivery",
+                },
+                &e,
+            )),
             Ok(v)
                 if v["status"] == "pending_reconciliation"
                     && matches!(
@@ -728,7 +798,7 @@ pub(super) async fn recover(
                         Some("execution_not_proven" | "segment_integrity_unverified")
                     ) =>
             {
-                pending = Some(requested);
+                // Manual recovery is already available.
                 None
             }
             Ok(v) if v["status"] == "pending_reconciliation" => Some(
@@ -746,13 +816,12 @@ pub(super) async fn recover(
             Ok(v) if v["ok"] == true => None,
             Ok(v) => Some(rejection(&v, zh)),
         };
+        failure.clone_from(&error);
         if error.is_some() || scope.visible(s).is_some() {
             s.chat_error = error.map(|e| (scope, e))
         }
     });
-    hydrate_conversation_window(rpc, b, ws, None).await;
-    hydrate_single_projection(rpc, b, ws).await;
-    pending
+    failure
 }
 
 pub(crate) fn check<T: serde::Serialize>(
@@ -906,4 +975,24 @@ mod tests {
         assert!(notice_for(&s).reason.contains("其他设备"));
         assert_eq!(notice_for(&s).action, None);
     }
+}
+
+#[tokio::test]
+async fn recovery_timeout_and_rejection_reset_pending_and_post_notices() {
+    let b = RuntimeBridge::new_isolated();
+    for timeout in [false, true] {
+        b.update_snapshot(|s| {
+            s.recovering.insert("w".into());
+        });
+        let outcome = if timeout {
+            tokio::time::timeout(Duration::ZERO, std::future::pending()).await
+        } else {
+            Ok(Some("project.bot.confirmSkipUnknown · RPC -32009".into()))
+        };
+        settle_recovery(&b, "w", outcome);
+        assert!(!b.snapshot().recovering.contains("w"));
+        assert_eq!(b.drain_notices().len(), 1);
+    }
+    settle_recovery(&b, "w", Ok(None));
+    assert!(b.drain_notices().is_empty());
 }

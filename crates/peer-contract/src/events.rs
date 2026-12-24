@@ -58,6 +58,7 @@ records! {
 pub enum Sender {
     Name(String),
     Id(u64),
+    Other(crate::responses::WorkerSegmentArg),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,12 +67,14 @@ pub enum TimeStamp {
     Iso(String),
     Epoch(u64),
     Numeric(serde_json::Number),
+    Other(crate::responses::WorkerSegmentArg),
 }
 
 impl TimeStamp {
     pub fn as_display_string(&self) -> String {
         match self {
             Self::Iso(s) => s.clone(),
+            Self::Other(_) => String::new(),
             Self::Epoch(n) => n.to_string(),
             Self::Numeric(n) => n.as_i64().map_or_else(
                 || {
@@ -90,6 +93,7 @@ impl TimeStamp {
 pub enum WireRevision {
     Digest(String),
     Counter(u64),
+    Other(crate::responses::WorkerSegmentArg),
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -122,4 +126,19 @@ pub struct GoalChanged {
 }
 records! {
     #[derive(Default)] GoalReport {} [verifier_run_id:String,runner_status:String,plan_status:String,exit_reason:String,blocked_reason:String,waiting_question:String,pending_manual_do_d:Vec<String>,progress:GoalProgress]
+}
+
+#[test]
+fn polymorphic_shapes() {
+    for raw in crate::lenient::SHAPES {
+        assert!(serde_json::from_str::<Sender>(raw).is_ok(), "Sender {raw}");
+        assert!(
+            serde_json::from_str::<TimeStamp>(raw).is_ok(),
+            "TimeStamp {raw}"
+        );
+        assert!(
+            serde_json::from_str::<WireRevision>(raw).is_ok(),
+            "WireRevision {raw}"
+        );
+    }
 }

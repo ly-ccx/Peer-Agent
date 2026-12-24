@@ -692,6 +692,7 @@ pub(crate) fn message(
                     }),
                     _ => None,
                 },
+                Quote::Other(_) => None,
                 Quote::Object(o) => Some(QuoteReference {
                     message_id: o.message_id.clone().or_else(|| o.id.clone())?,
                     excerpt: o.excerpt.clone().or_else(|| o.text.clone())?,

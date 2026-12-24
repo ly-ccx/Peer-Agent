@@ -191,5 +191,5 @@ fn cross_ttl_blocked_preparation_then_abandoned_claim_is_recovered_once() {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
-    assert!(db.prepare("SELECT 1 FROM turn_attempts WHERE attempt_id=? AND state='effect_unknown' AND retryable=0 AND failure_stage='lease_recovery' AND failure_cause_code='LEASE_EXPIRED' AND user_safe_message IS NOT NULL AND diagnostic_json IS NOT NULL").unwrap().exists([&a.attempt_id]).unwrap());
+    assert!(db.prepare("SELECT 1 FROM turn_attempts WHERE attempt_id=? AND state='failed' AND retryable=1 AND failure_stage='lease_recovery' AND failure_cause_code='LEASE_EXPIRED' AND user_safe_message IS NOT NULL AND diagnostic_json IS NOT NULL").unwrap().exists([&a.attempt_id]).unwrap());
 }

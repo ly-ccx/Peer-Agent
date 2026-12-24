@@ -183,9 +183,10 @@ impl NativeProjectHost {
             let key = format!("runtime:{digest}");
             fg.rotate(self, workspace, &key, &digest, Some(&frozen))?;
         }
-        Ok(
-            json!({"ok":true,"conversationId":fg.logical,"threadRuntime":self.direct_thread_projection(workspace,Some(&id))?}),
-        )
+        Ok({
+            let view = self.direct_thread_projection(workspace, Some(&id))?;
+            json!({"ok":true,"conversationId":fg.logical,"runtimeBinding":view["runtimeCandidate"],"threadRuntime":view})
+        })
     }
 
     pub(super) fn submit_locked_conversation_input(

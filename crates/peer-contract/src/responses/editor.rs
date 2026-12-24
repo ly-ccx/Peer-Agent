@@ -41,4 +41,15 @@ pub enum InputField {
     Number(Number),
     Flag(bool),
     Selection(Vec<String>),
+    Other(crate::responses::WorkerSegmentArg),
+}
+
+#[test]
+fn polymorphic_shapes() {
+    for raw in crate::lenient::SHAPES {
+        assert!(
+            serde_json::from_str::<InputField>(raw).is_ok(),
+            "InputField {raw}"
+        );
+    }
 }
