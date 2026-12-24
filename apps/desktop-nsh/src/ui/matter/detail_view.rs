@@ -78,6 +78,7 @@ fn metadata(
     let mut meta = inspector_pill_surface(
         theme,
         view()
+            .flex_shrink_0()
             .flex_col()
             .gap(px(7.))
             .px(px(10.))
@@ -113,7 +114,7 @@ fn metadata(
     if !d.done_means.is_empty() {
         meta = meta.child(row(
             "完成标准",
-            view().max_h(px(54.)).overflow_hidden().child(
+            view().child(
                 text(d.done_means.join(" · "))
                     .text_size(px(12.))
                     .line_height(px(18.))

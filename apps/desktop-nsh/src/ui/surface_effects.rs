@@ -235,10 +235,11 @@ pub fn floating(card: View, theme: FrostTheme) -> View {
 /// feedback toasts) on an explicit layer above the full-strength native glass surface so
 /// macOS 26 Tahoe never strips the caller's background fill.
 /// Append foreground children *after* calling this helper so the veil stays behind content.
+/// Callers must already be a positioned container (`.relative()` for flow bars, or wrapped
+/// in an outer `.absolute()` box); this helper must never overwrite `.absolute()`.
 pub fn floating_tinted(card: View, theme: FrostTheme, tint: Hsla) -> View {
     if SurfaceEffectPolicy::current(theme).glass() {
-        card.relative()
-            .overflow_hidden()
+        card.overflow_hidden()
             .bg(white().opacity(0.))
             .border_curve(super::theme::CURVE)
             .glass_effect(GlassEffect::Regular.interactive())

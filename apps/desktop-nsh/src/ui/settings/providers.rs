@@ -193,13 +193,11 @@ pub fn providers_settings_view(
 
     let fields_ctx = use_context::<crate::ui::runtime_fields::RuntimeFields>();
     let dispatch_ctx = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
-    let providers_load_failed = fields_ctx
-        .map(|f| {
-            f.live
-                .with(|s| s.settings_domain_errors.contains_key("providers"))
-        })
-        .unwrap_or(false)
-        && providers.is_empty();
+    let providers_load_error = fields_ctx.and_then(|f| {
+        f.live
+            .with(|s| s.settings_domain_errors.get("providers").cloned())
+    });
+    let providers_load_failed = providers_load_error.is_some() && providers.is_empty();
     let total_channels = providers.len();
 
     // Left 276pt master column (grouped by channel, 1:1 with v0.1.0 ProviderDirectory)
@@ -412,6 +410,25 @@ pub fn providers_settings_view(
             .or_else(|| detail_providers.first())
         else {
             if providers_load_failed {
+                let detail_msg = match providers_load_error.as_deref() {
+                    Some(reason) if !reason.trim().is_empty() => {
+                        if zh {
+                            format!("本地配置与密钥未被删除，请点击重试重新拉取。\n诊断：{reason}")
+                        } else {
+                            format!(
+                                "Local configs and API keys were not deleted. Retry to reload.\nDetail: {reason}"
+                            )
+                        }
+                    }
+                    _ => {
+                        if zh {
+                            "本地配置与密钥未被删除，请点击重试重新拉取。".to_owned()
+                        } else {
+                            "Local configs and API keys were not deleted. Retry to reload."
+                                .to_owned()
+                        }
+                    }
+                };
                 let mut card = settings_section_card(
                     theme,
                     if zh {
@@ -419,14 +436,7 @@ pub fn providers_settings_view(
                     } else {
                         "Model providers failed to load"
                     },
-                    Some(
-                        if zh {
-                            "本地配置与密钥未被删除，请点击重试重新拉取。"
-                        } else {
-                            "Local configs and API keys were not deleted. Retry to reload."
-                        }
-                        .to_owned(),
-                    ),
+                    Some(detail_msg),
                 )
                 .test_id("providers-load-error-card");
                 if let Some(ref d) = detail_dispatch {

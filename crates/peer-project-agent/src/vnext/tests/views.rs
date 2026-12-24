@@ -1256,6 +1256,31 @@ fn adr164_wave_b_presentation_all_key_states_and_duration_invariants() {
             .contains(&AttentionFlag::ZeroToolExecution)
     );
 
+    // 4b. r45: Cancelled Matter with historical effect_unknown run archives cleanly while preserving evidence.
+    let cancelled_unknown = build_matter_presentation(&MatterPresentationInput {
+        matter_id: "m-76".into(),
+        number: 76,
+        matter_status: "cancelled".into(),
+        run_state: Some("effect_unknown".into()),
+        execution_outcome: Some(O::Unknown),
+        finalization_status: FinalizationState::Unknown,
+        timeline_status: T::Unknown,
+        mailbox_unknown: true,
+        evidence_facts: Some(ExecutionEvidenceFact {
+            evidence_captured: true,
+            tool_call_count: 126,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert_eq!(cancelled_unknown.phase, Phase::Cancelled);
+    assert_eq!(cancelled_unknown.tone, Tone::Neutral);
+    assert_eq!(cancelled_unknown.badge_label.zh, "已取消");
+    assert_eq!(
+        cancelled_unknown.detail_line.as_ref().unwrap().zh,
+        "已保留崩溃前 126 条历史记录"
+    );
+
     // 5. Effect unknown with pre-crash tool records -> EffectUnknown, Warn, "待对账", reconcile action.
     let unknown = build_matter_presentation(&MatterPresentationInput {
         matter_id: "m-59".into(),

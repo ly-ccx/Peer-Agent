@@ -264,6 +264,7 @@ pub fn peer_feedback_toast(
                 };
 
                 let shell = view()
+                    .relative()
                     .test_id("peer-feedback-toast")
                     .px(px(12.0))
                     .py(px(7.0))

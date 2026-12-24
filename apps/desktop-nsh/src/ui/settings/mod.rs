@@ -576,13 +576,19 @@ pub fn settings_center_view(
                 let has_pending = outstanding.get().is_some();
                 feedback = feedback
                     .test_id("settings-error-banner")
+                    .max_w(px(560.))
                     .flex_row()
                     .items_center()
                     .gap(px(6.))
                     .px(px(12.))
                     .py(px(6.))
                     .bg(pal.paper_raised)
-                    .child(text(msg).text_color(pal.state_danger).text_size(px(12.)))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w_0()
+                            .child(text(msg).text_color(pal.state_danger).text_size(px(12.))),
+                    )
                     .child(secondary_button(
                         theme,
                         if zh_init { "重试" } else { "Retry" },

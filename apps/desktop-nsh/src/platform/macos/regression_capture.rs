@@ -2,6 +2,10 @@
 use super::*;
 pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
     let (paper, dark) = match suite {
+        "r45-native-back-to-bottom" => (
+            "r45-native-back-to-bottom-paper-2x.png",
+            "r45-native-back-to-bottom-obsidian-2x.png",
+        ),
         "r45-native-matter-wide-expanded" => (
             "r45-native-matter-wide-expanded-paper-2x.png",
             "r45-native-matter-wide-expanded-obsidian-2x.png",
@@ -575,6 +579,7 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                         | "r44-native-scrubber-and-chat-scroll"
                         | "r44-native-matter-threads-and-sidebar"
                         | "r44-native-work-panel-interrupted"
+                        | "r45-native-back-to-bottom"
                         | "r45-native-matter-wide-expanded"
                         | "r45-native-settled-decision-chronological"
                         | "r45-native-matter-threads-and-sidebar"
@@ -672,6 +677,7 @@ fn scene(suite: &str) -> &str {
         "r44-native-scrubber-and-chat-scroll" => "r41-scrubber-search-active",
         "r44-native-work-panel-interrupted" => "r43-work-panel-single-status-and-interrupted",
         "r44-native-settings-engines-borderless" => "r30-engine-opencode-discovered",
+        "r45-native-back-to-bottom" => "r41-scrubber-search-active",
         "r45-native-main-decision-bar" => "r42-needs-you-breaker-visible-all-surfaces",
         "r45-native-matter-threads-and-sidebar" => "r44-native-matter-threads-and-sidebar",
         "r45-native-task-workspace-siblings" => "r44-native-task-workspace-siblings",

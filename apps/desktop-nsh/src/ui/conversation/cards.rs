@@ -1250,6 +1250,7 @@ pub fn needs_you_bottom_bar(
     let mid = banner.action_id.clone();
 
     let bar = view()
+        .relative()
         .w_full()
         .px(px(12.0))
         .py(px(7.0))

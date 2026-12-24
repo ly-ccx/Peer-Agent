@@ -520,16 +520,21 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
             .any(|c| is_restricted_local_code(c));
 
     // 1. EffectUnknown (crash / stop unconfirmed / mailbox unknown)
-    // Historical frozen `execution_outcome = 'unknown'` does not re-open an already
-    // reconciled/cancelled Matter once its run, finalization, timeline and mailbox settled.
-    let active_unknown = matches!(
+    // Terminal Matters (`cancelled`, `delivered`, `completed`, `archived`, `closed`) must never
+    // stay stuck in active `待对账` or emit phantom `⚠ 1` badges solely because a detached
+    // historical run preserves `effect_unknown` evidence (evidence itself is NEVER erased).
+    let matter_terminal = matches!(
+        input.matter_status.as_str(),
+        "cancelled" | "delivered" | "completed" | "archived" | "closed"
+    );
+    let has_historical_unknown = matches!(
         input.run_state.as_deref(),
         Some("effect_unknown" | "unknown")
-    ) || (input.matter_status != "cancelled"
-        && input.execution_outcome == Some(O::Unknown))
+    ) || input.execution_outcome == Some(O::Unknown)
         || input.finalization_status == F::Unknown
         || input.timeline_status == T::Unknown
         || input.mailbox_unknown;
+    let active_unknown = !matter_terminal && has_historical_unknown;
     if active_unknown {
         let tool_calls = input
             .evidence_facts
@@ -603,11 +608,27 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
                 actions: vec![rerun_matter(), open_detail(), close_matter()],
             };
         }
+        let cancelled_detail = if has_historical_unknown {
+            let tool_calls = input
+                .evidence_facts
+                .as_ref()
+                .map_or(0, |ev| ev.tool_call_count);
+            Some(if tool_calls > 0 {
+                loc(
+                    format!("已保留崩溃前 {tool_calls} 条历史记录"),
+                    format!("{tool_calls} pre-crash records preserved"),
+                )
+            } else {
+                loc("保留历史未确认记录", "Unconfirmed historical run preserved")
+            })
+        } else {
+            None
+        };
         return MatterPresentationV1 {
             phase: Phase::Cancelled,
             tone: Tone::Neutral,
             badge_label: loc("已取消", "Cancelled"),
-            detail_line: None,
+            detail_line: cancelled_detail,
             attention_flags: flags,
             duration_ms,
             actions: vec![open_detail(), rerun_matter()],

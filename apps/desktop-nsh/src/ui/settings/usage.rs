@@ -1156,36 +1156,36 @@ fn activity_heatmap_view(
                 )
                 .child(
                     view()
-                        .w(px(10.0))
-                        .h(px(10.0))
+                        .w(px(13.0))
+                        .h(px(13.0))
                         .rounded(px(RADIUS_DETAIL))
                         .bg(p.heat_0),
                 )
                 .child(
                     view()
-                        .w(px(10.0))
-                        .h(px(10.0))
+                        .w(px(13.0))
+                        .h(px(13.0))
                         .rounded(px(RADIUS_DETAIL))
                         .bg(p.heat_1),
                 )
                 .child(
                     view()
-                        .w(px(10.0))
-                        .h(px(10.0))
+                        .w(px(13.0))
+                        .h(px(13.0))
                         .rounded(px(RADIUS_DETAIL))
                         .bg(p.heat_2),
                 )
                 .child(
                     view()
-                        .w(px(10.0))
-                        .h(px(10.0))
+                        .w(px(13.0))
+                        .h(px(13.0))
                         .rounded(px(RADIUS_DETAIL))
                         .bg(p.heat_3),
                 )
                 .child(
                     view()
-                        .w(px(10.0))
-                        .h(px(10.0))
+                        .w(px(13.0))
+                        .h(px(13.0))
                         .rounded(px(RADIUS_DETAIL))
                         .bg(p.heat_4),
                 )

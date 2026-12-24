@@ -55,30 +55,43 @@ pub fn virtualized_message_list(
     const BOTTOM_MARGIN: f32 = 14.;
     let dock = use_context::<DockHeight>();
     let scrubber_visible = use_context::<super::scrubber::ScrubberVisible>();
+    let is_back_to_bottom_capture = crate::ui::surface_effects::capture()
+        && std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref() == Ok("r45-native-back-to-bottom");
     // Exercise both scroll edges in the offscreen fixture, with real rows and list geometry.
     if crate::ui::surface_effects::capture()
         && matches!(
             std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref(),
-            Ok("tahoe-chat" | "r24-scroll")
+            Ok("tahoe-chat" | "r24-scroll" | "r45-native-back-to-bottom")
         )
     {
-        let fixture = std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref() == Ok("r24-scroll");
+        let fixture = std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref() == Ok("r24-scroll")
+            || is_back_to_bottom_capture;
         if fixture {
             // Let the virtual list measure these same rows before moving upward.
             let settle = set_timeout(std::time::Duration::from_millis(200), move || {
-                list_ref.scroll_to_index(5, percentage(0.2), px(0.), false);
+                list_ref.scroll_to_index(
+                    if is_back_to_bottom_capture { 2 } else { 5 },
+                    percentage(0.2),
+                    px(0.),
+                    false,
+                );
             });
             cleanup(move || settle.cancel());
         }
         let scroll = set_timeout(
             std::time::Duration::from_millis(if fixture { 480 } else { 220 }),
             move || {
-                list_ref.scroll_to_index(5, percentage(0.4), px(0.), false);
+                list_ref.scroll_to_index(
+                    if is_back_to_bottom_capture { 2 } else { 5 },
+                    percentage(0.4),
+                    px(0.),
+                    false,
+                );
             },
         );
         cleanup(move || scroll.cancel());
     }
-    let scrolled_away = signal(false);
+    let scrolled_away = signal(is_back_to_bottom_capture);
     let last_scroll = std::cell::Cell::new(None::<(f32, f32, f32)>);
     let load_older_scroll = Rc::clone(&on_load_older);
     let load_older_btn = Rc::clone(&on_load_older);
@@ -389,15 +402,14 @@ pub fn virtualized_message_list(
     .min_h_0()
     .w_full();
 
-    // Floating 「回到底部」 capsule when scrolled away from bottom
+    // Floating 「回到底部」 capsule when scrolled away from bottom.
+    // Keep `.absolute()` on an outer wrapper so `floating_tinted` can never overwrite positioning
+    // or stretch the pill across the flex_col chat column (r45 Owner Screenshot #3).
     let back_to_bottom = when(
         move || scrolled_away.get(),
         move || {
             let t = theme.get();
             let p = t.palette();
-            let hover_bg = p.control_hover;
-            let ring = p.focus_ring;
-            let _ = (hover_bg, ring);
             let tint = p
                 .paper_raised
                 .opacity(if t.is_dark() { 0.45 } else { 0.65 });
@@ -406,6 +418,27 @@ pub fn virtualized_message_list(
                     list_ref.scroll_to_end(true);
                     scrolled_away.set(false);
                 })
+                .relative()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(RADIUS_PILL))
+                .style_with(move |s| s.shadow(popover_shadow(t)))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .test_id("back-to-bottom");
+            let pill = crate::ui::surface_effects::floating_tinted(btn, t, tint)
+                .child(peer_icon(PeerIconName::ArrowDown, 13.0, p.graphite_base))
+                .child(
+                    text(strings.back_to_bottom)
+                        .text_size(px(FONT_SIZE_META))
+                        .whitespace_nowrap()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.graphite_base),
+                );
+            view()
+                .test_id("back-to-bottom-anchor")
                 .absolute()
                 .bottom(move || px(dock.map_or(14., |h| h.0.get() + BOTTOM_MARGIN + 10.)))
                 .style_with(move |s| {
@@ -416,22 +449,8 @@ pub fn virtualized_message_list(
                     };
                     s.right(px(right))
                 })
-                .px(px(12.0))
-                .py(px(6.0))
-                .rounded(px(RADIUS_PILL))
-                .style_with(move |s| s.shadow(popover_shadow(t)))
                 .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .test_id("back-to-bottom");
-            crate::ui::surface_effects::floating_tinted(btn, t, tint)
-                .child(peer_icon(PeerIconName::ArrowDown, 13.0, p.graphite_base))
-                .child(
-                    text(strings.back_to_bottom)
-                        .text_size(px(FONT_SIZE_META))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.graphite_base),
-                )
+                .child(pill)
                 .into_element()
         },
     );
@@ -453,4 +472,93 @@ pub fn virtualized_message_list(
         .child(virtual_feed)
         .child(calm_scrollbar)
         .child(back_to_bottom)
+}
+
+#[cfg(test)]
+mod r45_back_to_bottom_tests {
+    use super::*;
+
+    #[test]
+    fn back_to_bottom_capsule_stays_compact_and_inside_chat_column() {
+        #[component]
+        fn Harness() -> impl IntoElement {
+            let theme = signal(FrostTheme::Obsidian);
+            let scrolled = signal(true);
+            view()
+                .test_id("chat-column")
+                .relative()
+                .w(px(600.0))
+                .h(px(400.0))
+                .flex_col()
+                .child(view().flex_1().w_full())
+                .child(when(
+                    move || scrolled.get(),
+                    move || {
+                        let t = theme.get();
+                        let p = t.palette();
+                        let tint = p.paper_raised.opacity(0.45);
+                        let btn = crate::ui::controls::peer_pressable(theme, "回到底部", || {})
+                            .relative()
+                            .flex_shrink_0()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(RADIUS_PILL))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .test_id("back-to-bottom");
+                        let pill = crate::ui::surface_effects::floating_tinted(btn, t, tint)
+                            .child(peer_icon(PeerIconName::ArrowDown, 13.0, p.graphite_base))
+                            .child(
+                                text("回到底部")
+                                    .text_size(px(FONT_SIZE_META))
+                                    .whitespace_nowrap()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.graphite_base),
+                            );
+                        view()
+                            .test_id("back-to-bottom-anchor")
+                            .absolute()
+                            .bottom(px(80.0))
+                            .right(px(super::super::scrubber::SCRUBBER_CONTENT_RIGHT_INSET))
+                            .flex_row()
+                            .child(pill)
+                            .into_element()
+                    },
+                ))
+        }
+        let root = nsh_testing::windowed_root::<Harness>();
+        let mut cfg = nsh_engine::EngineConfig::new(root);
+        cfg.viewport = nsh_core::geometry::size(px(600.0), px(400.0));
+        let mut app = nsh_testing::Headless::start(cfg).unwrap();
+        app.wait(std::time::Duration::from_millis(40)).unwrap();
+        let nodes = app.screen().layout_nodes();
+        let find = |tid: &str| {
+            nodes
+                .iter()
+                .find(|n| n.test_id.as_deref() == Some(tid))
+                .unwrap_or_else(|| panic!("missing layout node: {tid}"))
+                .bounds
+        };
+        let col = find("chat-column");
+        let pill = find("back-to-bottom");
+        let anchor = find("back-to-bottom-anchor");
+        assert!(
+            pill.size.width.0 > 40.0 && pill.size.width.0 < 140.0,
+            "back-to-bottom pill must stay compact (was {:.1}pt)",
+            pill.size.width.0
+        );
+        assert!(
+            pill.origin.x.0 >= col.origin.x.0
+                && (pill.origin.x.0 + pill.size.width.0) <= (col.origin.x.0 + col.size.width.0),
+            "pill {pill:?} escaped chat column {col:?}"
+        );
+        let right_gap =
+            (col.origin.x.0 + col.size.width.0) - (anchor.origin.x.0 + anchor.size.width.0);
+        assert!(
+            (right_gap - super::super::scrubber::SCRUBBER_CONTENT_RIGHT_INSET).abs() <= 2.0,
+            "expected right inset ~{}, got {right_gap}",
+            super::super::scrubber::SCRUBBER_CONTENT_RIGHT_INSET
+        );
+    }
 }

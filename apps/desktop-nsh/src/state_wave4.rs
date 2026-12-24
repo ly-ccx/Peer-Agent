@@ -55,6 +55,48 @@ pub fn derive_pairing_fingerprint(seed: &str) -> String {
     format!("{:06}", hash % 1_000_000)
 }
 
+/// Strips paths, URLs, bearer/API tokens and long raw values from RPC/serde errors
+/// so Settings error banners stay diagnostic without leaking secrets (r45 Screenshot #1).
+pub(crate) fn redact_settings_error_detail(raw: &str) -> String {
+    let mut cleaned = raw.trim().replace('\n', " ");
+    for secret_prefix in ["sk-", "Bearer ", "eyJ", "http://", "https://", "file://"] {
+        while let Some(pos) = cleaned.find(secret_prefix) {
+            let end = cleaned[pos..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']'))
+                .map(|off| pos + off)
+                .unwrap_or(cleaned.len());
+            cleaned.replace_range(pos..end, "[redacted]");
+        }
+    }
+    // Strip Unix absolute paths (`/Users/...` etc.)
+    let mut out = String::with_capacity(cleaned.len());
+    let mut chars = cleaned.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '/'
+            && chars
+                .peek()
+                .is_some_and(|n| n.is_ascii_alphanumeric() || *n == '.')
+        {
+            while let Some(&n) = chars.peek() {
+                if n.is_whitespace() || matches!(n, '"' | '\'' | ',' | ')' | ':' | ';') {
+                    break;
+                }
+                chars.next();
+            }
+            out.push_str("[path]");
+        } else {
+            out.push(ch);
+        }
+    }
+    let s = out.trim();
+    if s.chars().count() > 88 {
+        let trunc: String = s.chars().take(87).collect();
+        format!("{trunc}…")
+    } else {
+        s.to_owned()
+    }
+}
+
 pub async fn refresh_providers_and_catalog(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
     let (groups_res, list_fallback, catalog_res) = tokio::join!(
         rpc.llm_providers_groups(),
@@ -288,7 +330,13 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
                           err: &peer_core_rpc::LocalCoreError| {
         let detail = err.to_string();
         tracing::warn!(domain, rpc = rpc_name, error = %detail, "settings domain hydration failed");
-        domain_errors.insert(domain.to_owned(), format!("{label_zh}未能加载，可重试"));
+        let redacted = redact_settings_error_detail(&detail);
+        let msg = if redacted.is_empty() {
+            format!("{label_zh}未能加载，可重试")
+        } else {
+            format!("{label_zh}未能加载（{redacted}）")
+        };
+        domain_errors.insert(domain.to_owned(), msg);
     };
     if let (Err(eg), Err(el)) = (&providers_groups_res, &providers_list_res) {
         record_err("providers", "classic.llm.providers", "模型提供商", eg);
@@ -316,7 +364,13 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         record_err("vault_rules", "vault.rules.list", "授权规则列表", e);
     }
     if let Err(e) = &computer_use_res {
-        record_err("computer_use", "computerUse.policy.get", "桌面控制策略", e);
+        let text = e.to_string();
+        // Capability unavailability in non-desktop/unbound hosts is not corrupt settings.
+        if !text.contains("Local Desktop host required") && !text.contains("-32005") {
+            record_err("computer_use", "computerUse.policy.get", "桌面控制策略", e);
+        } else {
+            tracing::debug!(domain = "computer_use", error = %text, "computerUse unavailable in current host");
+        }
     }
     let core_settings_failed = settings_raw_res.is_err();
     let raw_providers = providers_groups_res
@@ -3186,4 +3240,15 @@ fn directory_probe_dedup_resets_on_reconnect_or_revision() {
     assert!(!recent_probe(last, 2, 3));
     assert!(!recent_probe(last, 1, 4));
     assert!(!recent_probe(None, 1, 3));
+}
+
+#[test]
+fn r45_redact_settings_error_detail_strips_paths_and_secrets() {
+    let raw = "invalid type at /Users/alice/.peer-agent/llm-providers.json: sk-secret12345 https://api.example.com/v1 Bearer eyJhbGciOiJIUzI1NiJ9";
+    let cleaned = redact_settings_error_detail(raw);
+    assert!(!cleaned.contains("/Users/alice"));
+    assert!(!cleaned.contains("sk-secret"));
+    assert!(!cleaned.contains("eyJhbG"));
+    assert!(!cleaned.contains("https://"));
+    assert!(cleaned.contains("invalid type"));
 }
