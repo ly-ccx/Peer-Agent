@@ -3642,6 +3642,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 matter_id: Some("matter-w1-02".to_owned()),
             },
         ],
+        active_workers: vec![],
         active_session_total: 2,
         history_session_total: 6,
     };
@@ -3708,6 +3709,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 matter_id: Some("matter-core-02".to_owned()),
             },
         ],
+        active_workers: vec![],
         active_session_total: 2,
         history_session_total: 9,
     };
@@ -3755,6 +3757,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         last_preview_card: None,
         last_active_at: Some("2026-12-14T07:06:41.384Z".to_owned()),
         active_sessions: vec![],
+        active_workers: vec![],
         active_session_total: 0,
         history_session_total: 4,
     };
@@ -3802,6 +3805,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         last_preview_card: None,
         last_active_at: Some("2026-11-11T16:53:29.739Z".to_owned()),
         active_sessions: vec![],
+        active_workers: vec![],
         active_session_total: 0,
         history_session_total: 11,
     };
@@ -3849,6 +3853,7 @@ pub fn apply_wave1_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         last_preview_card: None,
         last_active_at: Some("2026-11-10T16:53:29.739Z".to_owned()),
         active_sessions: vec![],
+        active_workers: vec![],
         active_session_total: 0,
         history_session_total: 3,
     };
@@ -4613,7 +4618,7 @@ async fn hydrate_matter_detail(
         matter_id: matter_id.to_owned(),
         after_seq: None,
         activity_limit: 50,
-        run_limit: 20,
+        run_limit: 100,
     };
     if let Ok(Some(mut detail)) = rpc.matter_get(&req).await {
         if let Some(ref spec_art) = detail.spec_artifact
@@ -4993,6 +4998,7 @@ pub fn apply_wave3_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         activity_cursor: Default::default(),
         review_target: None,
         run_times: Default::default(),
+        worker_runs: Vec::new(),
         decision_source: Default::default(),
         decision_answers: Default::default(),
         fenced_sessions: vec![],

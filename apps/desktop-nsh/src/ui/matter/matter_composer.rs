@@ -27,7 +27,7 @@ pub(super) fn key(d: &MatterDetailSnapshot, run: Option<&MatterRunItem>) -> Stri
     json!([
         d.workspace_id,
         d.matter_id,
-        run.map(|r| (&r.session_id, r.follow_up_epoch))
+        run.map(|r| (&r.session_id, r.follow_up_epoch, &r.run_id))
     ])
     .to_string()
 }

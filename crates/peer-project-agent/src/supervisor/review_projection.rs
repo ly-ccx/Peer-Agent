@@ -413,10 +413,62 @@ impl SessionSupervisor {
             result_confirmation_required = Some(!matter_owned);
         }
 
+        let run_id = plan
+            .as_deref()
+            .and_then(|p| p["checkpointRun"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| (!summary.session_id.is_empty()).then(|| summary.session_id.clone()));
+        let host_status = plan
+            .as_deref()
+            .and_then(|p| p["delegationOrigin"]["phase"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let runtime_id = plan
+            .as_deref()
+            .and_then(|p| {
+                p["delegationOrigin"]["workerRuntimeSelection"]["manifestId"]
+                    .as_str()
+                    .or_else(|| {
+                        p["delegationOrigin"]["workerRuntimeSelection"]["binding"]["kind"].as_str()
+                    })
+                    .or_else(|| p["delegationOrigin"]["runtimeSpec"]["instanceId"].as_str())
+            })
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let model_id = plan
+            .as_deref()
+            .and_then(|p| {
+                p["delegationOrigin"]["workerRuntimeSelection"]["binding"]["model"]
+                    .as_str()
+                    .or_else(|| p["delegationOrigin"]["modelSelection"]["model"].as_str())
+            })
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let worker_conversation_id = plan
+            .as_deref()
+            .and_then(|p| p["delegationOrigin"]["workerConversationId"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                (!summary.conversation_id.is_empty()).then(|| summary.conversation_id.clone())
+            });
+        let display_title =
+            peer_state_kernel::derive_worker_title(&peer_state_kernel::WorkerTitleInput {
+                explicit_worker_title: plan
+                    .as_deref()
+                    .and_then(|p| p["delegationOrigin"]["workerTitle"].as_str()),
+                plan_title: (!summary.title.is_empty()).then_some(summary.title.as_str()),
+                instruction: plan.as_deref().and_then(|p| p["goal"].as_str()),
+                engine_label: runtime_id.as_deref(),
+                sibling_run_count: 1,
+                ..Default::default()
+            });
+
         BotListSession {
             matter_owner,
             session_id: summary.session_id,
-            title: summary.title,
+            title: display_title,
             status: resolved_status,
             updated_at: Some(summary.updated_at),
             started_at,
@@ -430,6 +482,12 @@ impl SessionSupervisor {
             phase_label,
             anchor_message_id,
             plan_id,
+            run_id,
+            host_status,
+            runtime_id,
+            model_id,
+            follow_up_epoch: summary.follow_up_epoch,
+            worker_conversation_id,
         }
     }
 

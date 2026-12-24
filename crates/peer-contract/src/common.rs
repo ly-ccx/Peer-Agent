@@ -408,6 +408,35 @@ pub struct BotProfileSummary {
     pub status: Option<String>,
 }
 
+/// Live sub-worker row rendered beneath a Bot avatar in the left sidebar roster (Item #735).
+/// Strictly excludes resting, completed, failed, cancelled, or owner-decision-waiting Matters.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ActiveWorkerRow {
+    pub run_id: String,
+    pub session_id: String,
+    pub follow_up_epoch: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_conversation_id: Option<String>,
+    /// `None` for standalone direct workers spawned without a Matter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matter_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matter_seq: Option<u32>,
+    /// Cleaned, 10–28 display-width human-readable action title.
+    pub title: String,
+    /// Only live statuses: queued | running | verifying | stopping | awaiting_approval | waiting_agent.
+    pub status: String,
+    pub runtime_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// Snapshot elapsed seconds at projection time (UI ticks locally on a leaf clock signal).
+    pub elapsed_sec: u64,
+    pub is_standalone: bool,
+}
+
 /// Active delegated child work session displayed beneath a Bot in `WorkspaceRoster`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -485,6 +514,8 @@ pub struct BotListItem {
     pub last_active_at: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub active_sessions: Vec<BotListSession>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub active_workers: Vec<ActiveWorkerRow>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub active_session_total: u32,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -667,4 +698,71 @@ pub struct GroupChatListResponse {
     pub ok: bool,
     #[serde(default)]
     pub items: Vec<GroupChatView>,
+}
+
+#[cfg(test)]
+mod item735_tests {
+    use super::*;
+    use crate::responses::{MatterView, WorkerThreadSummary};
+
+    #[test]
+    fn active_worker_row_and_worker_thread_summary_roundtrip() {
+        let row = ActiveWorkerRow {
+            run_id: "run-735".into(),
+            session_id: "sess-735".into(),
+            follow_up_epoch: 2,
+            worker_conversation_id: Some("worker-735".into()),
+            matter_id: Some("m-71".into()),
+            matter_seq: Some(71),
+            title: "对比 r41 源码核实 diff 索引逻辑".into(),
+            status: "awaiting_approval".into(),
+            runtime_id: "codex".into(),
+            model_id: Some("gpt-6.3-astra".into()),
+            started_at: Some("2026-12-24T01:00:00Z".into()),
+            elapsed_sec: 78,
+            is_standalone: false,
+        };
+        let encoded = serde_json::to_string(&row).unwrap();
+        let decoded: ActiveWorkerRow = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, row);
+
+        let bot: BotListItem = serde_json::from_value(serde_json::json!({
+            "workspaceId": "ws-a",
+            "activeWorkers": [serde_json::to_value(&row).unwrap()],
+        }))
+        .unwrap();
+        assert_eq!(bot.active_workers.len(), 1);
+        assert_eq!(bot.active_workers[0].status, "awaiting_approval");
+
+        let summary = WorkerThreadSummary {
+            run_id: "run-735".into(),
+            session_id: "sess-735".into(),
+            follow_up_epoch: 1,
+            worker_conversation_id: Some("worker-735".into()),
+            title: "核查四引擎只读 Git 工具平权门禁".into(),
+            status: "running".into(),
+            host_status: Some("running".into()),
+            runtime_id: "claude_code".into(),
+            model_id: Some("sonnet-4-6".into()),
+            reasoning_effort: Some("medium".into()),
+            started_at: Some("2026-12-24T01:05:00Z".into()),
+            ended_at: None,
+            duration_ms: None,
+            is_active: true,
+            is_read_only: true,
+        };
+        let view: MatterView = serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "workerRuns": [serde_json::to_value(&summary).unwrap()],
+            "matter": {
+                "matterId": "m-71",
+                "workerRuns": [serde_json::to_value(&summary).unwrap()],
+            },
+        }))
+        .unwrap();
+        let round: MatterView =
+            serde_json::from_value(serde_json::to_value(&view).unwrap()).unwrap();
+        assert_eq!(round.worker_runs.unwrap()[0], summary);
+        assert_eq!(round.matter.unwrap().worker_runs.unwrap()[0], summary);
+    }
 }

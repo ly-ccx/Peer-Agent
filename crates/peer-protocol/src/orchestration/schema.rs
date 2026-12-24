@@ -31,7 +31,17 @@ pub const STRICT: &str = "strict_no_ignored";
 pub const CLEANUP_POLICIES: &[&str] = &[SAFE, STRICT];
 
 pub const CREATE_DESCRIPTION: &str = "Create a Matter and register spec.md from spec_body or brief. Returns specRef and revision. Optionally revise with matter_spec_write, then pass the latest specRef as spec_ref to worker_start.";
-pub const START_DESCRIPTION: &str = "Start a supervised Worker with the latest revision and spec_ref (specRef returned by matter_create or matter_spec_write).";
+pub const START_DESCRIPTION: &str = "Start a supervised Worker with the latest revision and spec_ref (specRef returned by matter_create or matter_spec_write). Supply a concise worker_title (10-28 chars) stating what this worker run will actually do.";
+pub const WORKER_TITLE_DESCRIPTION: &str = "Concise 10-28 char action title describing what THIS specific worker run will do (e.g. '排查登录态失效与竞态', '补充 Windows 打包单测'). Plain text, no UUIDs or status suffixes. Do not repeat a generic label like '执行现场'.";
+
+pub fn worker_title_schema() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 2,
+        "maxLength": 120,
+        "description": WORKER_TITLE_DESCRIPTION
+    })
+}
 pub const HANDOFF_ACTIONS: &[&str] = &[
     "recheck",
     "merge_to_base_branch",
@@ -75,7 +85,7 @@ pub fn tool_schema(name: &str) -> Value {
         }
         "bot_roster_remove" => "!id !expected_revision !operation_id",
         "worker_start" => {
-            "!matter_id !revision !spec_ref profile runtime_spec access_mode workspace_binding delivery_contract !operation_id"
+            "!matter_id !revision !spec_ref worker_title profile runtime_spec access_mode workspace_binding delivery_contract !operation_id"
         }
         "worker_stop" | "worker_abandon" => "!run_id !expected_version !reason !operation_id",
         "worktree_list" | "worktree_ps" => "cursor limit",
@@ -119,6 +129,7 @@ pub fn tool_schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":0,"maximum":super::MAX_SAFE})
             }
             "id" | "profile" => json!({"type":"string","pattern":"^[a-z][a-z0-9_]{0,47}$"}),
+            "worker_title" => worker_title_schema(),
             "access_mode" => json!({"type":"string","enum":["read_only","workspace_write"]}),
             "workspace_binding" => {
                 json!({"type":"string","enum":["in_place","git_worktree","auto"]})

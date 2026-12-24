@@ -95,6 +95,7 @@ async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
             review_commit,
             context_handoff: None,
             handoff_commit: None,
+            worker_title: None,
         };
         use peer_store::matter::v10 as db;
         let c = rusqlite::Connection::open_with_flags(

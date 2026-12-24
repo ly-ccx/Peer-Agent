@@ -126,7 +126,7 @@ pub const SKILL_PACKS: [SkillPackSpec; 10] = [
         ],
         guide: "# Session Operations Guide\n\
                 - New verified work uses `matter_dispatch`, not `spawn_session`.\n\
-                - Use `spawn_session` only when the user explicitly said to work without a Matter, or to supersede an existing unbound session.\n\
+                - Use `spawn_session` only when the user explicitly said to work without a Matter, or to supersede an existing unbound session. Supply a concise `title` (10-28 chars) stating what this worker run will actually do (never UUIDs or '执行现场').\n\
                 - Use `list_sessions`, `get_session`, and `wait_for_sessions` to inspect that unbound session.\n\
                 - Use `get_verification_detail` to inspect verdict checks, evidence refs, and changed files before claiming verification passed.\n\
                 - Use `verify_session` on completed, unaccepted work after verifier failure. It runs a bounded independent read-only check. Supply focus only for a relevant review question.\n\
@@ -232,7 +232,7 @@ pub const SKILL_PACKS: [SkillPackSpec; 10] = [
             "local.matter.cancel_empty_draft_matter",
         ],
         guide: "# Legacy Matter Guide\n\
-                - Prefer `matter_dispatch`, `matter_read`, `matter_post`, `matter_resolve`, and `matter_handoff_run` for new work.\n\
+                - Prefer `matter_dispatch`, `matter_read`, `matter_post`, `matter_resolve`, and `matter_handoff_run` for new work, supplying a concise `workerTitle` (10-28 chars) describing what each worker run will actually do.\n\
                 - Use this pack only to continue a dossier that already speaks `create_matter`, `dispatch_matter_run`, `update_matter`, or `read_matter`.\n\
                 - `cancel_empty_draft_matter` cancels only a pending Matter that has never had a Run, a decision, or an external claim.",
     },

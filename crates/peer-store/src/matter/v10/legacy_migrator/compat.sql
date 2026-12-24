@@ -31,6 +31,8 @@ SELECT r.*,r.rowid AS rowid,r.epoch AS follow_up_epoch,
    '$.engine',coalesce(c.resume_json->>'$.workerRuntimeSelection.manifestId',x.resource_json->>'engine'),
    '$.model',coalesce(c.resume_json->>'$.workerRuntimeSelection.binding.model',x.resource_json->>'model'),
    '$.effort',coalesce(c.resume_json->>'$.workerRuntimeSelection.binding.effort',x.resource_json->>'effort'),
+   '$.workerTitle',coalesce(nullif(trim(x.resource_json->>'workerTitle'),''),nullif(trim(c.resume_json->>'workerTitle'),''),nullif(trim(x.resource_json->>'title'),'')),
+   '$.rawInstruction',coalesce(nullif(trim(c.resume_json->>'instruction'),''),nullif(trim(x.resource_json->>'instruction'),'')),
    '$.startedAt',CASE WHEN r.started_at>0 THEN strftime('%Y-%m-%dT%H:%M:%fZ',r.started_at/1000.0,'unixepoch') END,
    '$.endedAt',CASE WHEN r.ended_at>0 THEN strftime('%Y-%m-%dT%H:%M:%fZ',r.ended_at/1000.0,'unixepoch') END,
    '$.acceptance',json((SELECT receipt_json FROM control_operations WHERE scope=r.scope AND principal='worker-accept'

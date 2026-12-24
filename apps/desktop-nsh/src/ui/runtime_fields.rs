@@ -1,7 +1,8 @@
 //! The editor, transcript and routing scroll owner have a longer lifetime than
 //! the current choice. Publish the changing fields independently of their layout.
 #![forbid(unsafe_code)]
-use crate::rpc::types::{BotPresentation, SessionPresentation};
+#[cfg(test)]
+use crate::rpc::types::BotPresentation;
 use crate::{
     rpc::{
         BotListItem, ConversationCard, ConversationMessage, DecisionGateCardModel,
@@ -45,6 +46,9 @@ pub(super) struct RuntimeFields {
     pub column_widths: Signal<Option<[u16; 2]>>,
     matter_details: Stored<HashMap<String, Signal<Option<MatterDetailSnapshot>>>>,
     matter_elapsed: Stored<HashMap<String, Signal<String>>>,
+    bot_active_workers:
+        Stored<HashMap<String, Signal<Vec<peer_contract::common::ActiveWorkerRow>>>>,
+    worker_elapsed: Stored<HashMap<String, Signal<String>>>,
     matter_by_id: Stored<HashMap<String, Signal<Option<MatterProjectionItem>>>>,
     bot_rows_by_ws: Stored<HashMap<String, Signal<Option<BotListItem>>>>,
     decision_by_gate: Stored<HashMap<String, Signal<Option<DecisionGateCardModel>>>>,
@@ -105,7 +109,31 @@ fn bindings(s: &RuntimeSnapshot) -> HashMap<String, Option<RuntimeBinding>> {
         })
         .collect()
 }
-// Keep transcript data and ticking elapsed labels out of the sidebar dependency graph.
+// Keep transcript data, live sub-worker lists, and ticking elapsed labels out of
+// the sidebar layout dependency graph (Item #735).
+pub(super) fn format_elapsed_sec(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let m = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{m}m")
+        } else {
+            format!("{m}m{rem:02}s")
+        }
+    } else {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+pub(super) fn active_worker_route_key(
+    ws_id: &str,
+    w: &peer_contract::common::ActiveWorkerRow,
+) -> String {
+    crate::rpc::matter::worker_route_key(ws_id, &w.session_id, w.follow_up_epoch, &w.run_id)
+}
+
 pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
     let mut bots = s.bots.clone();
     for bot in &mut bots {
@@ -116,60 +144,43 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
                     m.streaming || m.delivery_state == crate::rpc::DeliveryReceiptState::Responding
                 })
         });
+        let live_worker_count = bot.active_workers.len() as u32;
         if let Some(projection) = s.projections.get(&bot.workspace_id) {
-            // The directory is a session index. Even an empty Matter projection
-            // supersedes it, just as it does in the work panel.
-            let locale = super::i18n::Locale::from_code(&s.locale);
-            bot.active_sessions =
-                projection
-                    .active_items()
-                    .into_iter()
-                    .map(|item| {
-                        let mut tone = item.tone();
-                        let thread = s.conversations.get(&bot.workspace_id);
-                        if item.presentation.as_ref().is_some_and(|p| {
-                            p.phase == crate::rpc::MatterPresentationPhase::NeedsUser
-                        }) && let Some(d) = s.matter_details.get(&item.matter_id)
-                            && d.workspace_id == bot.workspace_id
-                            && d.decision_syncing
-                            && !d.other_human_gate
-                            && thread.is_some_and(|t| t.pending.is_empty())
-                            && let Some(g) = &d.last_answered_gate
-                            && (d.decision_source.request_id.as_deref() == Some(g.gate_id.as_str())
-                                && item.action_ids.is_empty()
-                                || item.action_ids.len() == 1
-                                    && projection.actions.iter().any(|a| {
-                                        a.kind == "decision_gate"
-                                            && a.action_id == item.action_ids[0]
-                                            && matches!(&a.subject, peer_contract::projection::ActionSubject::Gate { gate_id } if gate_id == &g.gate_id)
-                                            && d.decision_source.version == Some(a.version)
-                                    }))
-                        {
-                            tone = StatusTone::Idle;
-                        }
-                        crate::rpc::BotListSession {
-                            matter_id: Some(item.matter_id.clone()),
-                            title: item.pure_title(locale),
-                            status: match tone {
-                                StatusTone::Running => "running",
-                                StatusTone::Warning => "needs_user",
-                                _ => "queued",
-                            }
-                            .into(),
-                            needs_you: u32::from(tone == StatusTone::Warning),
-                            // Elapsed ticks and timestamps live on leaf `matter_elapsed` signals.
-                            updated_at: None,
-                            elapsed_label: None,
-                            ..Default::default()
-                        }
-                    })
-                    .collect();
-            bot.state.running = bot
-                .active_sessions
-                .iter()
-                .filter(|r| r.status_tone() == StatusTone::Running)
-                .count() as u32;
-            bot.state.needs_you = bot.active_sessions.iter().map(|r| r.needs_you).sum();
+            // Never copy Matter items into `bot.active_sessions` (Item #735).
+            // The left sidebar renders ONLY live sub-workers from `bot_active_workers`.
+            let mut running = 0u32;
+            let mut needs_you = 0u32;
+            for item in projection.active_items() {
+                let mut tone = item.tone();
+                let thread = s.conversations.get(&bot.workspace_id);
+                if item.presentation.as_ref().is_some_and(|p| {
+                    p.phase == crate::rpc::MatterPresentationPhase::NeedsUser
+                }) && let Some(d) = s.matter_details.get(&item.matter_id)
+                    && d.workspace_id == bot.workspace_id
+                    && d.decision_syncing
+                    && !d.other_human_gate
+                    && thread.is_some_and(|t| t.pending.is_empty())
+                    && let Some(g) = &d.last_answered_gate
+                    && (d.decision_source.request_id.as_deref() == Some(g.gate_id.as_str())
+                        && item.action_ids.is_empty()
+                        || item.action_ids.len() == 1
+                            && projection.actions.iter().any(|a| {
+                                a.kind == "decision_gate"
+                                    && a.action_id == item.action_ids[0]
+                                    && matches!(&a.subject, peer_contract::projection::ActionSubject::Gate { gate_id } if gate_id == &g.gate_id)
+                                    && d.decision_source.version == Some(a.version)
+                            }))
+                {
+                    tone = StatusTone::Idle;
+                }
+                match tone {
+                    StatusTone::Running => running = running.saturating_add(1),
+                    StatusTone::Warning => needs_you = needs_you.saturating_add(1),
+                    _ => {}
+                }
+            }
+            bot.state.running = running.max(live_worker_count);
+            bot.state.needs_you = needs_you;
             bot.state.agent_status = None;
             bot.state.phase = None;
             if projection.attempts.iter().any(|a| {
@@ -179,39 +190,23 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
                 bot.state.needs_you = bot.state.needs_you.max(1);
             }
         } else {
-            // During bootstrap never render historical session children. Only
-            // retain an independent live indicator until the projection arrives.
-            if !bot.active_sessions.is_empty() {
-                bot.state.running = 0;
-                bot.state.needs_you = 0;
-                bot.state.phase = None;
-                bot.state.agent_status = None;
-            }
-            bot.active_sessions.retain(|r| {
-                matches!(
-                    r.status.as_str(),
-                    "running"
-                        | "starting"
-                        | "working"
-                        | "verifying"
-                        | "waiting_user"
-                        | "needs_you"
-                        | "needs_user"
-                        | "blocked"
-                        | "failed"
-                )
-            });
-            if !bot.active_sessions.is_empty() {
-                match bot.status_tone() {
-                    StatusTone::Running => bot.state.running = 1,
-                    StatusTone::Warning => bot.state.needs_you = 1,
-                    StatusTone::Error => bot.state.phase = Some("blocked".into()),
+            // During bootstrap retain only live worker indicators; never leak historical sessions.
+            let mut has_error = false;
+            let mut has_warn = false;
+            for r in &bot.active_sessions {
+                match r.status.as_str() {
+                    "blocked" | "failed" => has_error = true,
+                    "waiting_user" | "needs_you" | "needs_user" => has_warn = true,
                     _ => {}
                 }
             }
-            bot.active_sessions.clear();
+            bot.state.running = live_worker_count;
+            bot.state.needs_you = u32::from(has_warn);
+            bot.state.phase = has_error.then(|| "blocked".into());
+            bot.state.agent_status = None;
         }
-        bot.active_session_total = bot.active_sessions.len() as u32;
+        bot.active_sessions.clear();
+        bot.active_session_total = live_worker_count;
         if foreground {
             bot.state.running = bot.state.running.max(1);
         }
@@ -286,11 +281,22 @@ impl RuntimeFields {
             }
         }
         let mut bot_map = HashMap::new();
+        let mut active_workers_map = HashMap::new();
+        let mut worker_elapsed_map = HashMap::new();
         for bot in &next_roster.bots {
             bot_map.insert(
                 bot.workspace_id.clone(),
                 owned_signal(owner, Some(bot.clone())),
             );
+            active_workers_map.insert(
+                bot.workspace_id.clone(),
+                owned_signal(owner, bot.active_workers.clone()),
+            );
+            for w in &bot.active_workers {
+                let rk = active_worker_route_key(&bot.workspace_id, w);
+                worker_elapsed_map
+                    .insert(rk, owned_signal(owner, format_elapsed_sec(w.elapsed_sec)));
+            }
         }
         let mut gate_map = HashMap::new();
         for (gid, gate) in collect_decision_gates(s) {
@@ -326,6 +332,8 @@ impl RuntimeFields {
             column_widths: owned_signal(owner, s.column_widths),
             matter_details: stored(detail_map),
             matter_elapsed: stored(elapsed_map),
+            bot_active_workers: stored(active_workers_map),
+            worker_elapsed: stored(worker_elapsed_map),
             matter_by_id: stored(matter_map),
             bot_rows_by_ws: stored(bot_map),
             decision_by_gate: stored(gate_map),
@@ -345,6 +353,31 @@ impl RuntimeFields {
                     .with_untracked(|s| s.matter_details.get(matter_id).cloned());
                 owned_signal(owner, init)
             })
+        })
+    }
+    pub fn bot_active_workers(
+        self,
+        ws_id: &str,
+    ) -> Signal<Vec<peer_contract::common::ActiveWorkerRow>> {
+        let owner = self.owner;
+        self.bot_active_workers.with(|map| {
+            *map.entry(ws_id.to_owned()).or_insert_with(|| {
+                let init = self.roster.with_untracked(|s| {
+                    s.bots
+                        .iter()
+                        .find(|b| b.workspace_id == ws_id)
+                        .map(|b| b.active_workers.clone())
+                        .unwrap_or_default()
+                });
+                owned_signal(owner, init)
+            })
+        })
+    }
+    pub fn worker_elapsed(self, route_key: &str, initial_sec: u64) -> Signal<String> {
+        let owner = self.owner;
+        self.worker_elapsed.with(|map| {
+            *map.entry(route_key.to_owned())
+                .or_insert_with(|| owned_signal(owner, format_elapsed_sec(initial_sec)))
         })
     }
     #[cfg(test)]
@@ -536,8 +569,44 @@ impl RuntimeFields {
     }
     pub fn publish(self, frame: Signal<RuntimeSnapshot>, latest: RuntimeSnapshot) {
         let owner = self.owner;
-        // 1. Update leaf elapsed timers & exact per-matter projection signals
-        // without touching roster/projection structure or unrelated matters.
+        // 1. Update leaf elapsed timers, per-bot active_workers & exact per-matter signals
+        // without touching roster/projection layout structure or unrelated matters.
+        self.bot_active_workers.with(|map| {
+            let mut present = std::collections::HashSet::new();
+            for bot in &latest.bots {
+                present.insert(bot.workspace_id.as_str());
+                if let Some(sig) = map.get(&bot.workspace_id) {
+                    if sig.with_untracked(|old| old != &bot.active_workers) {
+                        sig.set(bot.active_workers.clone());
+                    }
+                } else {
+                    map.insert(
+                        bot.workspace_id.clone(),
+                        owned_signal(owner, bot.active_workers.clone()),
+                    );
+                }
+            }
+            for (ws, sig) in map.iter() {
+                if !present.contains(ws.as_str()) && sig.with_untracked(|v| !v.is_empty()) {
+                    sig.set(Vec::new());
+                }
+            }
+        });
+        self.worker_elapsed.with(|map| {
+            for bot in &latest.bots {
+                for w in &bot.active_workers {
+                    let rk = active_worker_route_key(&bot.workspace_id, w);
+                    let next = format_elapsed_sec(w.elapsed_sec);
+                    if let Some(sig) = map.get(&rk) {
+                        if sig.with_untracked(|old| old != &next) {
+                            sig.set(next);
+                        }
+                    } else {
+                        map.insert(rk, owned_signal(owner, next));
+                    }
+                }
+            }
+        });
         self.matter_elapsed.with(|map| {
             for p in latest.projections.values() {
                 for item in &p.items {
@@ -803,8 +872,10 @@ fn sidebar_uses_activity_and_background_projection_without_recoloring_idle_sessi
     s.bots[1].state = Default::default();
     let bot = &roster_frame(&s).bots[1];
     assert_eq!(bot.status_tone(), Running);
-    assert_eq!(bot.active_sessions[0].status_tone(), Warning);
-    assert_eq!(bot.active_sessions[1].status_tone(), Running);
+    assert!(
+        bot.active_sessions.is_empty(),
+        "Item #735: Matter projections must never populate bot.active_sessions"
+    );
     let sessions = std::mem::take(&mut s.bots[1].active_sessions);
     s.pin_order = vec![s.bots[1].roster_key()];
     let p = s.projections.get_mut(&ws).unwrap();
@@ -826,12 +897,18 @@ fn sidebar_uses_activity_and_background_projection_without_recoloring_idle_sessi
     for (status, tone) in [
         ("queued", Idle),
         ("blocked", Error),
-        ("failed", Error),
-        ("working", Running),
+        ("failed", Idle),
+        ("working", Idle),
         ("not_started", Idle),
     ] {
         s.bots[1].active_sessions[0].status = status.into();
-        assert_eq!(roster_frame(&s).bots[1].status_tone(), tone);
+        let framed = roster_frame(&s);
+        let actual = framed.bots[1].status_tone();
+        if status == "failed" {
+            assert_eq!(actual, Error);
+        } else {
+            assert_eq!(actual, tone);
+        }
     }
     merge_bot_activity(
         &mut s,
@@ -879,14 +956,30 @@ fn r21_roster_and_work_panel_share_active_membership() {
         p.items=vec![serde_json::from_value(serde_json::json!({"matterId":"fresh","title":"Fresh","presentation":{"phase":phase}})).unwrap()];
         assert_eq!(p.active_items().len(), count);
         let row = &roster_frame(&s).bots[1];
-        assert_eq!(row.active_sessions.len(), count);
-        assert_eq!(row.active_subtask_count(), count);
+        assert_eq!(row.active_sessions.len(), 0);
+        assert_eq!(row.active_session_total, 0);
         assert_eq!(row.state.needs_you, 0);
         assert_eq!(row.status_tone(), tone);
-        if count == 1 {
-            assert_eq!(row.active_sessions[0].matter_id.as_deref(), Some("fresh"));
-        }
     }
+    // Live active_workers drives Bot running tone without changing top-level layout.
+    let before = s.clone();
+    s.bots[1]
+        .active_workers
+        .push(peer_contract::common::ActiveWorkerRow {
+            run_id: "r-live-1".into(),
+            session_id: "s-live-1".into(),
+            title: "核查四引擎只读工具平权".into(),
+            status: "running".into(),
+            runtime_id: "codex".into(),
+            ..Default::default()
+        });
+    assert!(
+        same_layout(&before, &s),
+        "active_workers changes must never remount frame"
+    );
+    let framed = roster_frame(&s);
+    assert_eq!(framed.bots[1].state.running, 1);
+    assert_eq!(framed.bots[1].active_session_total, 1);
 }
 
 // Compare only true top-level skeleton layout keys. Business data, transcripts,
@@ -1054,7 +1147,6 @@ fn r42_needs_you_and_running_coexist_across_work_panel_roster_and_tray() {
         BotListItem, MatterPresentationPhase, MatterPresentationTone, MatterPresentationV1,
         MatterProjectionItem, ProjectionSnapshot,
     };
-    use crate::ui::theme::StatusTone;
     let mut snap = RuntimeSnapshot::default();
     let ws = "ws-dapi".to_owned();
     snap.locale = "zh".into();
@@ -1105,18 +1197,9 @@ fn r42_needs_you_and_running_coexist_across_work_panel_roster_and_tray() {
     let bot = &roster.bots[0];
     assert_eq!(bot.state.needs_you, 1);
     assert_eq!(bot.state.running, 1);
-    assert_eq!(bot.active_sessions.len(), 2);
     assert!(
-        bot.active_sessions
-            .iter()
-            .any(|s| s.matter_id.as_deref() == Some("m-71")
-                && s.status_tone() == StatusTone::Warning)
-    );
-    assert!(
-        bot.active_sessions
-            .iter()
-            .any(|s| s.matter_id.as_deref() == Some("m-73")
-                && s.status_tone() == StatusTone::Running)
+        bot.active_sessions.is_empty(),
+        "Item #735: Matter items must never populate bot.active_sessions"
     );
 
     let tray = crate::ui::tray::project_tray_snapshot(&roster);

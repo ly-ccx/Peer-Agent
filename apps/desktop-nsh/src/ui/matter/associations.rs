@@ -6,7 +6,6 @@ use crate::{
         airspace::OverlayAirspaceCoordinator,
         icons::{PeerIconName as Icon, peer_icon},
         native_menu::{self, Anchor, Item},
-        theme::card_shadow,
     },
 };
 use nsh_core::{element::element_ref, geometry::px};
@@ -214,9 +213,72 @@ fn linked(d: &Detail, c: &MatterDetailCallbacks) -> Vec<(Icon, Item, String)> {
     }
     links
 }
+#[cfg(test)]
 fn hidden_count(runs: usize, active: bool, links: usize, featured: bool) -> usize {
     runs + links - usize::from(active) - usize::from(featured)
 }
+fn worker_status_visual(
+    status: &str,
+    p: crate::ui::theme::FrostPalette,
+) -> (View, &'static str, bool) {
+    match status {
+        "running" | "starting" | "working" | "verifying" => (
+            crate::ui::controls::status_dot(crate::ui::theme::StatusTone::Running, 6.0, None, p),
+            "执行中",
+            true,
+        ),
+        "stopping" => (
+            crate::ui::controls::spinner(11.5, p.graphite_soft),
+            "停止中",
+            true,
+        ),
+        "awaiting_approval" => (
+            crate::ui::controls::status_dot(crate::ui::theme::StatusTone::Warning, 6.0, None, p),
+            "待审批",
+            true,
+        ),
+        "waiting_agent" => (
+            crate::ui::controls::status_dot(crate::ui::theme::StatusTone::Running, 6.0, None, p),
+            "等待主 Bot",
+            true,
+        ),
+        "queued" | "reserved" => (
+            peer_icon(Icon::Clock, 12.0, p.graphite_soft),
+            "排队中",
+            true,
+        ),
+        "completed" | "result_ready" | "accepted" | "done" | "succeeded" | "delivered" => (
+            peer_icon(Icon::Check, 12.0, p.state_success),
+            "已完成",
+            false,
+        ),
+        "failed" | "verification_failed" => (
+            peer_icon(Icon::Warning, 12.0, p.state_danger),
+            "执行异常",
+            false,
+        ),
+        "unknown" | "awaiting_outcome" => {
+            (peer_icon(Icon::Clock, 12.0, p.state_warn), "待核对", false)
+        }
+        "cancelled" | "canceled" | "superseded" | "stopped" => (
+            peer_icon(Icon::Stop, 11.0, p.graphite_mute),
+            "已取消",
+            false,
+        ),
+        _ => (
+            peer_icon(Icon::Clock, 12.0, p.graphite_mute),
+            "已记录",
+            false,
+        ),
+    }
+}
+
+fn format_worker_duration(duration_ms: Option<u64>) -> Option<String> {
+    let ms = duration_ms?;
+    let secs = ms / 1000;
+    Some(crate::ui::runtime_fields::format_elapsed_sec(secs))
+}
+
 pub(super) fn strip(
     theme: Signal<FrostTheme>,
     d: &Detail,
@@ -225,171 +287,249 @@ pub(super) fn strip(
 ) -> View {
     let t = theme.get();
     let p = t.palette();
-    let mut links = linked(d, c);
-    let live = d
-        .active_runs()
+    let dark = t.is_dark();
+    let worker_runs = d.effective_worker_runs();
+    let links = linked(d, c);
+    let visible_links: Vec<_> = links
         .into_iter()
-        .find(|r| r.state != "stopping")
-        .or_else(|| d.active_runs().first().copied());
-    let primary = links.iter().position(|(_, item, _)| !item.disabled);
-    let hidden = hidden_count(d.runs.len(), live.is_some(), links.len(), primary.is_some())
-        .saturating_sub(d.runs.len().min(2) - usize::from(live.is_some()));
-    if d.runs.is_empty() && primary.is_none() && hidden == 0 {
+        .filter(|(_, item, _)| !item.disabled)
+        .collect();
+    if worker_runs.is_empty() && visible_links.is_empty() {
         return view();
     }
-    let chip = |run: Option<&str>| {
-        let selected = run.is_some() && run == c.selected_run.as_deref();
-        let node = view()
-            .flex_row()
-            .items_center()
-            .h(px(25.))
-            .min_w_0()
-            .px(px(7.))
-            .gap(px(4.))
-            .rounded(px(8.))
-            .bg(p.paper_raised)
-            .shadow(card_shadow(t));
-        if selected {
-            node.border_1().border_color(p.graphite_mute)
+
+    let mut container = view().flex_col().gap(px(5.)).pt(px(4.));
+
+    if !worker_runs.is_empty() {
+        let total = worker_runs.len();
+        let active_count = worker_runs.iter().filter(|w| w.is_active).count();
+        let label_text = if active_count > 0 {
+            format!("执行线程 · 共 {total} 条（{active_count} 条运行中）")
         } else {
-            node
-        }
-    };
-    let name = |v: String| {
-        view().flex_1().min_w_0().child(
-            text(v)
-                .truncate()
-                .text_color(p.graphite_base)
-                .text_size(px(11.5)),
-        )
-    };
-    let mut strip = view().flex_row().items_center().gap(px(6.)).h(px(26.));
-    if let Some(r) = live {
-        let select = c.on_select_run.clone();
-        let route = r.route_key(&d.workspace_id);
-        let stop = c.focus.on_stop_run.clone();
-        let sid = r.session_id.clone();
-        let mut node = chip(Some(&r.run_id)).flex_1().child(
-            crate::ui::controls::peer_pressable(theme, "查看执行现场", move || {
-                select(route.clone())
-            })
-            .test_id("active-run-workspace-chip")
-            .flex_1()
-            .min_w_0()
-            .h(px(20.))
-            .px(px(4.))
-            .rounded(px(5.))
-            .flex_row()
-            .items_center()
-            .gap(px(5.))
-            .child(crate::ui::controls::spinner(13., p.state_info))
-            .child(name(r.role_label.clone())),
-        );
-        if !sid.is_empty() && r.state != "stopping" {
-            node = node.child(
-                crate::ui::controls::icon_button(
-                    theme,
-                    Icon::Stop,
-                    11.,
-                    18.,
-                    "停止本轮执行",
-                    || false,
-                    move || stop(sid.clone()),
-                )
-                .test_id("active-run-stop-btn")
-                .rounded(px(5.)),
+            format!("执行线程 · 共 {total} 条")
+        };
+        let expanded = signal(false);
+        let ws_id = d.workspace_id.clone();
+        let primary_active_id = worker_runs
+            .iter()
+            .find(|w| w.is_active && w.status != "stopping")
+            .or_else(|| worker_runs.iter().find(|w| w.is_active))
+            .map(|w| w.run_id.clone());
+        let first_hist_id = worker_runs
+            .iter()
+            .find(|w| !w.is_active)
+            .map(|w| w.run_id.clone());
+        let selected_run = c.selected_run.clone();
+        let on_select_run = c.on_select_run.clone();
+        let on_stop_run = c.focus.on_stop_run.clone();
+
+        container = container
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(label_text)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.graphite_mute),
+                    )
+                    .child(
+                        text("点击直达现场")
+                            .text_size(px(10.5))
+                            .text_color(p.graphite_mute),
+                    ),
+            )
+            .child(dynamic(move || {
+                let show_all = expanded.get();
+                let limit = if show_all { total } else { 4.min(total) };
+                let hidden = total.saturating_sub(4);
+                let mut cluster = view()
+                    .test_id("worker-capsule-grid")
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.));
+                for w in worker_runs.iter().take(limit) {
+                    let (icon_view, status_zh, live_tint) = worker_status_visual(&w.status, p);
+                    let route = crate::rpc::matter::worker_route_key(
+                        &ws_id,
+                        &w.session_id,
+                        w.follow_up_epoch,
+                        &w.run_id,
+                    );
+                    let is_current = selected_run.as_deref() == Some(w.run_id.as_str());
+                    let is_primary_active = primary_active_id.as_deref() == Some(w.run_id.as_str());
+                    let is_first_hist = first_hist_id.as_deref() == Some(w.run_id.as_str());
+                    let select = on_select_run.clone();
+                    let engine_label = peer_state_kernel::format_engine_label(&w.runtime_id);
+                    let mut tip_parts = vec![w.title.clone()];
+                    if !engine_label.is_empty() {
+                        tip_parts.push(engine_label.to_owned());
+                    }
+                    if let Some(model) = w.model_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        tip_parts.push(model.to_owned());
+                    }
+                    tip_parts.push(status_zh.to_owned());
+                    if let Some(dur) = format_worker_duration(w.duration_ms) {
+                        tip_parts.push(dur);
+                    }
+                    let tip_text = tip_parts.join(" · ");
+                    let btn_test_id = if is_primary_active {
+                        "active-run-workspace-chip".to_owned()
+                    } else if is_first_hist {
+                        "history-run-chip".to_owned()
+                    } else {
+                        format!("worker-capsule-btn-{}", w.run_id)
+                    };
+                    // Native borderless, shadowless translucent pill (macOS Tahoe / Mica / Linux native).
+                    let pill_bg = if is_current {
+                        p.control_active
+                    } else if live_tint && w.is_active {
+                        if w.status == "awaiting_approval" {
+                            p.state_warn_soft
+                        } else {
+                            p.state_info_soft
+                        }
+                    } else {
+                        p.control_fill
+                    };
+                    let mut capsule = view()
+                        .test_id(&format!("worker-capsule-{}", w.run_id))
+                        .flex_row()
+                        .items_center()
+                        .h(px(26.))
+                        .min_w(px(140.))
+                        .flex_1()
+                        .px(px(6.))
+                        .gap(px(4.))
+                        .rounded(px(8.))
+                        .bg(pill_bg);
+                    let press =
+                        crate::ui::controls::peer_pressable(theme, w.title.clone(), move || {
+                            select(route.clone())
+                        })
+                        .test_id(&btn_test_id)
+                        .tooltip(tooltip(theme, tip_text))
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(24.))
+                        .px(px(3.))
+                        .rounded(px(6.))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(icon_view)
+                        .child(
+                            view().flex_1().min_w_0().child(
+                                text(w.title.clone())
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.graphite_base),
+                            ),
+                        )
+                        .child(crate::ui::icons::executor_brand_icon(
+                            &w.runtime_id,
+                            None,
+                            12.,
+                            dark,
+                        ));
+                    capsule = capsule.child(press);
+                    if w.is_active && w.status != "stopping" && !w.session_id.is_empty() {
+                        let stop = on_stop_run.clone();
+                        let sid = w.session_id.clone();
+                        capsule = capsule.child(
+                            crate::ui::controls::icon_button(
+                                theme,
+                                Icon::Stop,
+                                10.5,
+                                18.,
+                                "停止本轮执行",
+                                || false,
+                                move || stop(sid.clone()),
+                            )
+                            .test_id("active-run-stop-btn")
+                            .rounded(px(5.)),
+                        );
+                    }
+                    cluster = cluster.child(capsule);
+                }
+                if hidden > 0 {
+                    let toggle_label = if show_all {
+                        "收起".to_owned()
+                    } else {
+                        format!("+{hidden}")
+                    };
+                    cluster = cluster.child(
+                        crate::ui::controls::peer_pressable(
+                            theme,
+                            toggle_label.clone(),
+                            move || expanded.update(|v| *v = !*v),
+                        )
+                        .test_id("worker-capsules-expand")
+                        .flex_shrink_0()
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .bg(p.control_fill)
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text(toggle_label)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.graphite_soft),
+                        ),
+                    );
+                }
+                cluster
+            }));
+    }
+
+    if !visible_links.is_empty() {
+        let mut link_row = view().flex_row().flex_wrap().items_center().gap(px(6.));
+        if visible_links.len() == 1 {
+            let (icon, item, hint) = &visible_links[0];
+            let open = item.action.clone();
+            link_row = link_row.child(
+                crate::ui::controls::peer_pressable(theme, hint.clone(), move || open())
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .bg(p.control_fill)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.))
+                    .tooltip(tooltip(theme, hint.clone()))
+                    .child(peer_icon(*icon, 12.5, p.graphite_soft))
+                    .child(
+                        text(item.label.clone())
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(p.graphite_soft),
+                    ),
+            );
+        } else {
+            let items: Vec<Item> = visible_links.into_iter().map(|(_, i, _)| i).collect();
+            let count = items.len();
+            link_row = link_row.child(
+                menu_button(air, "全部关联", items)
+                    .px(px(8.))
+                    .h(px(24.))
+                    .rounded(px(7.))
+                    .bg(p.control_fill)
+                    .child(
+                        text(format!("关联链接 · {count}"))
+                            .text_size(px(11.))
+                            .text_color(p.graphite_soft),
+                    ),
             );
         }
-        strip = strip.child(node);
+        container = container.child(link_row);
     }
-    for r in d
-        .runs
-        .iter()
-        .filter(|r| live.is_none_or(|active| active.run_id != r.run_id))
-        .take(2 - usize::from(live.is_some()))
-    {
-        let select = c.on_select_run.clone();
-        let key = r.route_key(&d.workspace_id);
-        let (icon, color) = if r.is_failed() {
-            (Icon::Warning, p.state_danger)
-        } else if matches!(
-            r.state.as_str(),
-            "completed" | "done" | "succeeded" | "delivered"
-        ) {
-            (Icon::Check, p.state_success)
-        } else {
-            (Icon::Clock, p.graphite_mute)
-        };
-        strip = strip.child(
-            crate::ui::controls::peer_pressable(theme, r.role_label.clone(), move || {
-                select(key.clone())
-            })
-            .test_id("history-run-chip")
-            .flex_1()
-            .min_w_0()
-            .h(px(24.))
-            .px(px(7.))
-            .rounded(px(8.))
-            .bg(p.control_fill)
-            .flex_row()
-            .items_center()
-            .gap(px(5.))
-            .child(peer_icon(icon, 13., color))
-            .child(name(r.role_label.clone())),
-        );
-    }
-    if let Some(i) = primary {
-        let (icon, item, hint) = &links[i];
-        let open = item.action.clone();
-        strip = strip.child(
-            crate::ui::controls::peer_pressable(theme, hint.clone(), move || open())
-                .flex_1()
-                .min_w_0()
-                .h(px(24.))
-                .px(px(7.))
-                .rounded(px(8.))
-                .bg(p.control_fill)
-                .flex_row()
-                .items_center()
-                .gap(px(5.))
-                .tooltip(tooltip(theme, hint.clone()))
-                .child(peer_icon(*icon, 13., p.graphite_soft))
-                .child(name(item.label.clone())),
-        );
-    }
-    if hidden > 0 {
-        let mut items = Vec::new();
-        for r in &d.runs {
-            let route = r.route_key(&d.workspace_id);
-            let select = c.on_select_run.clone();
-            items.push(Item::new(
-                format!(
-                    "{} · {}",
-                    if r.is_active() {
-                        "运行中"
-                    } else {
-                        "历史运行"
-                    },
-                    r.role_label
-                ),
-                move || select(route.clone()),
-            ));
-        }
-        items.extend(links.drain(..).map(|(_, i, _)| i));
-        strip = strip.child(
-            menu_button(air, "全部关联", items)
-                .px(px(8.))
-                .h(px(24.))
-                .rounded(px(8.))
-                .bg(p.control_hover)
-                .child(
-                    text(format!("+{hidden}"))
-                        .text_size(px(11.5))
-                        .text_color(p.graphite_soft),
-                ),
-        );
-    }
-    strip
+
+    container
 }
 pub(super) fn spec(
     theme: Signal<FrostTheme>,

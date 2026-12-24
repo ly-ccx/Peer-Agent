@@ -957,8 +957,28 @@ impl MatterService {
                     next_run = Some(offset.saturating_add(run_limit));
                 }
             }
+            let all_runs_for_summary = if offset == 0 && next_run.is_none() {
+                runs.clone()
+            } else {
+                let mut fetched = read.runs(&id, 0, 100, false)?;
+                for run in &mut fetched {
+                    execution::retain_human_timeline_evidence(run);
+                    project_run_host_status(read, scope, run);
+                    project_worker_approval(&self.home, scope, run);
+                }
+                if fetched.len() < 100 {
+                    fetched.extend(read.historical_session_page(
+                        &id,
+                        0,
+                        100 - fetched.len() as u32,
+                    )?);
+                }
+                fetched
+            };
+            let worker_runs = build_worker_thread_summaries(&doc, &all_runs_for_summary);
+            doc["workerRuns"] = json!(worker_runs);
             let mut detail = json!({
-                "ok":true, "version":VERSION, "matter":doc, "runs":runs, "nextRunOffset":next_run,
+                "ok":true, "version":VERSION, "matter":doc, "runs":runs, "workerRuns": worker_runs, "nextRunOffset":next_run,
                 "activities":activities, "nextActivitySeq":next_activity,"lastActivitySeq":last,
                 "activityPage":activity_page,
             });
@@ -1008,7 +1028,150 @@ impl MatterService {
         project_run_host_status(read, scope, &mut run);
         Ok(Some(summarize_run(&run)))
     }
+}
 
+/// Build the strongly typed, human-readable `workerRuns[]` summary array for a Matter
+/// (Item #735). Sorted active-first, then newest `startedAt`, `followUpEpoch`, `runId`.
+pub(super) fn build_worker_thread_summaries(doc: &Value, runs: &[Value]) -> Vec<Value> {
+    let matter_title = doc["title"].as_str();
+    let matter_terminal = matches!(doc["status"].as_str(), Some("delivered" | "cancelled"));
+    let sibling_run_count = runs.len().max(1);
+    let mut rows: Vec<(bool, i64, u64, String, Value)> = Vec::with_capacity(runs.len());
+    for run in runs {
+        let run_id = run["runId"]
+            .as_str()
+            .or_else(|| run["id"].as_str())
+            .or_else(|| run["sessionId"].as_str())
+            .unwrap_or("")
+            .trim();
+        if run_id.is_empty() {
+            continue;
+        }
+        let session_id = run["sessionId"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(run_id);
+        let follow_up_epoch = run["followUpEpoch"]
+            .as_u64()
+            .or_else(|| run["epoch"].as_u64())
+            .unwrap_or(0);
+        let worker_conversation_id = run["workerConversationId"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let runtime_id = run["runtimeIdentity"]["manifestId"]
+            .as_str()
+            .or_else(|| run["runtimeIdentity"]["runRuntimeKind"].as_str())
+            .or_else(|| run["engine"].as_str())
+            .or_else(|| run["executorKind"].as_str())
+            .or_else(|| run["runtimeKind"].as_str())
+            .or_else(|| run["runtime"]["kind"].as_str())
+            .unwrap_or("peer")
+            .trim()
+            .to_owned();
+        let model_id = run["runtimeIdentity"]["modelId"]
+            .as_str()
+            .or_else(|| run["model"].as_str())
+            .or_else(|| run["runtime"]["model"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let reasoning_effort = run["reasoningEffort"]
+            .as_str()
+            .or_else(|| run["effort"].as_str())
+            .or_else(|| run["runtime"]["effort"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let host_status = run["hostStatus"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let raw_state = run["state"].as_str().unwrap_or("").trim();
+        let status = match host_status.as_deref() {
+            Some(
+                hs @ ("awaiting_approval"
+                | "waiting_agent"
+                | "verifying"
+                | "result_ready"
+                | "verification_failed"
+                | "awaiting_outcome"
+                | "stopping"),
+            ) => hs.to_owned(),
+            _ if !raw_state.is_empty() => raw_state.to_owned(),
+            _ => host_status.clone().unwrap_or_else(|| "unknown".to_owned()),
+        };
+        let is_active = !matter_terminal && matter_run_live(run);
+        let is_read_only = run["readOnly"] == true
+            || run["isReadOnly"] == true
+            || matches!(
+                run["executionMode"].as_str(),
+                Some("read_only" | "read_only_review" | "read_only_research")
+            );
+        let started_at = run["startedAt"]
+            .as_str()
+            .or_else(|| run["createdAt"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let ended_at = run["endedAt"]
+            .as_str()
+            .or_else(|| run["settledAt"].as_str())
+            .or_else(|| run["completedAt"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let started_ms = started_at.as_deref().and_then(crate::parse_iso_ms);
+        let ended_ms = ended_at.as_deref().and_then(crate::parse_iso_ms);
+        let duration_ms = started_ms
+            .zip(ended_ms)
+            .map(|(s, e)| e.saturating_sub(s).max(0) as u64);
+        let title = peer_state_kernel::derive_worker_title(&peer_state_kernel::WorkerTitleInput {
+            explicit_worker_title: run["workerTitle"].as_str(),
+            plan_title: run["title"].as_str().or_else(|| run["roleLabel"].as_str()),
+            matter_title,
+            brief: run["brief"].as_str(),
+            instruction: run["rawInstruction"]
+                .as_str()
+                .or_else(|| run["instruction"].as_str()),
+            finalization_summary: run["finalizationSummary"].as_str(),
+            summary: run["summary"].as_str(),
+            attempt_no: run["attemptNo"].as_u64(),
+            sibling_run_count,
+            engine_label: Some(&runtime_id),
+        });
+        let value = json!({
+            "runId": run_id,
+            "sessionId": session_id,
+            "followUpEpoch": follow_up_epoch,
+            "workerConversationId": worker_conversation_id,
+            "title": title,
+            "status": status,
+            "hostStatus": host_status,
+            "runtimeId": runtime_id,
+            "modelId": model_id,
+            "reasoningEffort": reasoning_effort,
+            "startedAt": started_at,
+            "endedAt": ended_at,
+            "durationMs": duration_ms,
+            "isActive": is_active,
+            "isReadOnly": is_read_only,
+        });
+        rows.push((
+            is_active,
+            started_ms.unwrap_or(0),
+            follow_up_epoch,
+            run_id.to_owned(),
+            value,
+        ));
+    }
+    rows.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+    });
+    rows.truncate(100);
+    rows.into_iter().map(|(_, _, _, _, v)| v).collect()
+}
+
+impl MatterService {
     fn read_activity_page(
         &self,
         read: &MatterRead<'_>,

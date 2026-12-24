@@ -72,6 +72,7 @@ pub(super) fn normalize(
         return Ok(args);
     }
     for key in [
+        "worker_title",
         "upgrade_to_write",
         "target_runtime",
         "candidate_links",

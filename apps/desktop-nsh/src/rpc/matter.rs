@@ -146,7 +146,7 @@ impl MatterRunItem {
     }
 
     pub fn route_key(&self, ws: &str) -> String {
-        serde_json::json!([ws, self.session_id, self.follow_up_epoch, self.run_id]).to_string()
+        worker_route_key(ws, &self.session_id, self.follow_up_epoch, &self.run_id)
     }
 
     pub fn is_active(&self) -> bool {
@@ -410,6 +410,10 @@ pub struct ReviewTargetSession {
     pub follow_up_epoch: u64,
 }
 
+pub fn worker_route_key(ws: &str, session_id: &str, follow_up_epoch: u64, run_id: &str) -> String {
+    serde_json::json!([ws, session_id, follow_up_epoch, run_id]).to_string()
+}
+
 /// Complete hydrated state for one Matter in `MatterDetailView`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MatterDetailSnapshot {
@@ -448,6 +452,7 @@ pub struct MatterDetailSnapshot {
     pub worktree_facts: Option<MatterWorktreeFacts>,
     pub delivery: Option<MatterDeliveryCandidate>,
     pub runs: Vec<MatterRunItem>,
+    pub worker_runs: Vec<peer_contract::responses::WorkerThreadSummary>,
     pub activities: Vec<MatterCollaborationEvent>,
     pub has_more_activities: bool,
     pub next_activity_seq: Option<i64>,
@@ -484,6 +489,85 @@ impl MatterDetailSnapshot {
             return Vec::new();
         }
         self.runs.iter().filter(|r| r.is_active()).collect()
+    }
+
+    /// Returns authoritative `worker_runs` from Core, or synthesizes cleaned summaries
+    /// from `runs` for sparse legacy/test fixtures (Item #735).
+    pub fn effective_worker_runs(&self) -> Vec<peer_contract::responses::WorkerThreadSummary> {
+        if !self.worker_runs.is_empty() {
+            return self.worker_runs.clone();
+        }
+        let terminal = self.is_terminal();
+        let sibling_count = self.runs.len().max(1);
+        let mut out: Vec<peer_contract::responses::WorkerThreadSummary> = self
+            .runs
+            .iter()
+            .map(|r| {
+                let status = match r.host_status.as_deref() {
+                    Some(
+                        hs @ ("awaiting_approval"
+                        | "waiting_agent"
+                        | "verifying"
+                        | "result_ready"
+                        | "verification_failed"
+                        | "awaiting_outcome"
+                        | "stopping"),
+                    ) => hs.to_owned(),
+                    _ => r.state.clone(),
+                };
+                let runtime_id = r
+                    .manifest_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!r.executor_kind.is_empty()).then_some(r.executor_kind.as_str()))
+                    .unwrap_or("peer")
+                    .to_owned();
+                let title =
+                    peer_state_kernel::derive_worker_title(&peer_state_kernel::WorkerTitleInput {
+                        explicit_worker_title: (!r.role_label.trim().is_empty())
+                            .then_some(r.role_label.as_str()),
+                        matter_title: Some(&self.title),
+                        summary: (!r.summary.trim().is_empty()).then_some(r.summary.as_str()),
+                        sibling_run_count: sibling_count,
+                        engine_label: Some(&runtime_id),
+                        ..Default::default()
+                    });
+                let is_active = !terminal && r.is_active();
+                peer_contract::responses::WorkerThreadSummary {
+                    run_id: r.run_id.clone(),
+                    session_id: r.session_id.clone(),
+                    follow_up_epoch: r.follow_up_epoch,
+                    worker_conversation_id: r.worker_conversation_id.clone(),
+                    title,
+                    status,
+                    host_status: r.host_status.clone(),
+                    runtime_id,
+                    model_id: r.model.clone(),
+                    reasoning_effort: r.effort.clone(),
+                    started_at: self
+                        .run_times
+                        .get(&r.run_id)
+                        .map(|(s, _)| s.clone())
+                        .filter(|s| !s.is_empty()),
+                    ended_at: self
+                        .run_times
+                        .get(&r.run_id)
+                        .map(|(_, e)| e.clone())
+                        .filter(|s| !s.is_empty()),
+                    duration_ms: None,
+                    is_active,
+                    is_read_only: r.is_read_only,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.is_active
+                .cmp(&a.is_active)
+                .then_with(|| b.started_at.cmp(&a.started_at))
+                .then_with(|| b.follow_up_epoch.cmp(&a.follow_up_epoch))
+                .then_with(|| b.run_id.cmp(&a.run_id))
+        });
+        out
     }
 }
 
@@ -751,18 +835,19 @@ pub fn decode_matter_detail(workspace_id: &str, raw: MatterView) -> Option<Matte
         .filter_map(|r| {
             let run_id = r.run_id.or(r.id).or_else(|| r.session_id.clone())?;
             let session_id = r.session_id.unwrap_or_else(|| run_id.clone());
-            let raw_role = r
-                .role_label
-                .or(r.role)
-                .or(r.title)
-                .unwrap_or_else(|| "执行现场".into());
-            let role_label = match raw_role.as_str() {
-                "user" | "host" | "worker" | "agent" | "parent_bot" | "main_bot" => {
-                    timeline::actor(&raw_role, true).into()
-                }
-                name if name.is_empty() || name.contains('_') => "执行助手".into(),
-                _ => raw_role,
-            };
+            let raw_title_candidate = r.title.as_deref().or(r.role_label.as_deref());
+            let raw_role_fallback = r.role.as_deref();
+            let role_label =
+                peer_state_kernel::derive_worker_title(&peer_state_kernel::WorkerTitleInput {
+                    explicit_worker_title: raw_title_candidate,
+                    plan_title: raw_role_fallback,
+                    matter_title: Some(&title),
+                    summary: r.summary.as_deref(),
+                    attempt_no: r.attempt_no,
+                    sibling_run_count: 1,
+                    engine_label: r.engine.as_deref().or(r.executor_kind.as_deref()),
+                    ..Default::default()
+                });
             let identity = r.runtime_identity.as_ref();
             let executor_kind = identity_field(
                 &[
@@ -1003,6 +1088,7 @@ pub fn decode_matter_detail(workspace_id: &str, raw: MatterView) -> Option<Matte
         worktree_facts: m.worktree_facts,
         delivery,
         runs,
+        worker_runs: raw.worker_runs.or(m.worker_runs).unwrap_or_default(),
         activities,
         next_activity_seq: raw.next_activity_seq,
         wait_links,

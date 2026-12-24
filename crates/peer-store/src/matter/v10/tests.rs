@@ -6056,3 +6056,68 @@ fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result
     assert_eq!(retry_after_bound, 0);
     Ok(())
 }
+
+#[test]
+fn item735_worker_title_persists_without_ddl_or_touching_frozen_contract() -> Result<()> {
+    let (_dir, k, l) = fixture()?;
+    k.db.execute(
+        "INSERT INTO matters VALUES('m735','w','bot',?1,735,1,'{\"title\":\"总任务书\",\"goal\":\"g\",\"doneMeans\":\"d\"}','in_progress','research_report',0,0,1,100,100,0,NULL,NULL,NULL,NULL)",
+        [&l],
+    )?;
+    k.db.execute(
+        "INSERT INTO matter_session_owners VALUES('w','s735','m735')",
+        [],
+    )?;
+    let contract_json = r#"{"executionMode":"read_only","isolation":"none"}"#;
+    k.db.execute(
+        "INSERT INTO matter_runs VALUES('r735','w','m735',1,'s735',0,1,'read_only','none','research_report',?1,'digest-735','running',1,100,NULL)",
+        [contract_json],
+    )?;
+    k.db.execute(
+        "INSERT INTO run_resources VALUES('r735',1,'none',NULL,'{\"workerTitle\":\"核查四引擎只读工具平权\",\"instruction\":\"fallback\"}')",
+        [],
+    )?;
+    k.db.execute(
+        "INSERT INTO worker_checkpoints VALUES('r735','plan-matter-735',1,'{\"workerTitle\":\"核查四引擎只读工具平权\",\"instruction\":\"fallback\"}','{\"phase\":\"running\"}',100)",
+        [],
+    )?;
+    // Second run mimics a legacy row without `workerTitle`, ensuring NULL-safe projection & rawInstruction fallback.
+    k.db.execute(
+        "INSERT INTO matter_session_owners VALUES('w','s735-old','m735')",
+        [],
+    )?;
+    k.db.execute(
+        "INSERT INTO matter_runs VALUES('r735-old','w','m735',1,'s735-old',1,2,'read_only','none','research_report',?1,'digest-735','settled',1,50,80)",
+        [contract_json],
+    )?;
+    k.db.execute(
+        "INSERT INTO run_resources VALUES('r735-old',1,'none',NULL,'{\"instruction\":\"Objective: 旧任务首句说明\"}')",
+        [],
+    )?;
+    // Updating workerTitle in mutable JSON tables must NOT change contract_digest or trip frozen_run.
+    k.db.execute(
+        "UPDATE run_resources SET resource_json=json_set(resource_json,'$.workerTitle','核查四引擎只读 Git 平权') WHERE run_id='r735'",
+        [],
+    )?;
+    k.db.execute(
+        "UPDATE worker_checkpoints SET resume_json=json_set(resume_json,'$.workerTitle','核查四引擎只读 Git 平权') WHERE run_id='r735'",
+        [],
+    )?;
+    super::apply_compat_schema(&k.db)?;
+    let (digest, wt_new): (String, Option<String>) = k.db.query_row(
+        "SELECT contract_digest, document->>'workerTitle' FROM run_documents WHERE run_id='r735'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(digest, "digest-735");
+    assert_eq!(wt_new.as_deref(), Some("核查四引擎只读 Git 平权"));
+
+    let (wt_old, raw_old): (Option<String>, Option<String>) = k.db.query_row(
+        "SELECT document->>'workerTitle', document->>'rawInstruction' FROM run_documents WHERE run_id='r735-old'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(wt_old, None);
+    assert_eq!(raw_old.as_deref(), Some("Objective: 旧任务首句说明"));
+    Ok(())
+}

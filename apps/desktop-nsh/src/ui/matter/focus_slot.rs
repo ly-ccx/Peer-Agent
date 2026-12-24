@@ -272,7 +272,7 @@ pub fn select_matter_focus_slot(detail: &MatterDetailSnapshot, locale: Locale) -
         let done_count = detail.runs.len().saturating_sub(active_count);
         let title = if active_count >= 2 {
             if zh {
-                format!("{active_count} 个并行执行现场推进中")
+                format!("{active_count} 条后台线程推进中")
             } else {
                 format!("{active_count} parallel runs in progress")
             }
@@ -284,7 +284,7 @@ pub fn select_matter_focus_slot(detail: &MatterDetailSnapshot, locale: Locale) -
         let detail_line = if !primary.summary.trim().is_empty() {
             primary.summary.clone()
         } else if zh {
-            "隔离执行现场正在推进任务书，完成后自动生成交付摘要与验证回执。".to_owned()
+            "后台线程正在推进任务书，完成后自动生成交付摘要与验证回执。".to_owned()
         } else {
             "Isolated run is progressing and will emit a verified delivery summary.".to_owned()
         };

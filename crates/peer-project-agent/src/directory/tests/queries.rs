@@ -761,6 +761,12 @@ fn query_get_and_list_attention_project_cards_session_titles_and_errors() {
                 phase_label: None,
                 anchor_message_id: None,
                 plan_id: None,
+                run_id: None,
+                host_status: None,
+                runtime_id: None,
+                model_id: None,
+                follow_up_epoch: None,
+                worker_conversation_id: None,
             },
             BotListSession {
                 matter_owner: None,
@@ -778,6 +784,12 @@ fn query_get_and_list_attention_project_cards_session_titles_and_errors() {
                 phase_label: None,
                 anchor_message_id: None,
                 plan_id: None,
+                run_id: None,
+                host_status: None,
+                runtime_id: None,
+                model_id: None,
+                follow_up_epoch: None,
+                worker_conversation_id: None,
             },
             BotListSession {
                 matter_owner: None,
@@ -795,6 +807,12 @@ fn query_get_and_list_attention_project_cards_session_titles_and_errors() {
                 phase_label: None,
                 anchor_message_id: None,
                 plan_id: None,
+                run_id: None,
+                host_status: None,
+                runtime_id: None,
+                model_id: None,
+                follow_up_epoch: None,
+                worker_conversation_id: None,
             },
         ],
     );
@@ -1155,6 +1173,12 @@ fn project_bot_list_item_separates_active_history_and_hides_obligation_indexed()
             phase_label: None,
             anchor_message_id: None,
             plan_id: Some(format!("p-{id}")),
+            run_id: None,
+            host_status: None,
+            runtime_id: None,
+            model_id: None,
+            follow_up_epoch: None,
+            worker_conversation_id: None,
         }
     };
     let sessions = vec![
@@ -1426,6 +1450,12 @@ fn project_bot_attention_excludes_matter_owned_confirmations_and_completion_revi
         phase_label: None,
         anchor_message_id: None,
         plan_id: None,
+        run_id: None,
+        host_status: None,
+        runtime_id: None,
+        model_id: None,
+        follow_up_epoch: None,
+        worker_conversation_id: None,
     };
 
     let sessions = vec![

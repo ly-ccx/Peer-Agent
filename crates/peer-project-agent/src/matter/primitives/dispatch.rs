@@ -160,6 +160,15 @@ impl MatterService {
         let operation_id = required_text(args, "operationId")?;
         validate_key(operation_id)?;
         let title = required_text(args, "title")?;
+        let worker_title = args
+            .get("workerTitle")
+            .or_else(|| args.get("worker_title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(wt) = worker_title {
+            validate_text(wt, 120)?;
+        }
         let goal = required_text(args, "goal")?;
         validate_text(title, 240)?;
         validate_text(goal, MAX_TEXT)?;
@@ -237,6 +246,7 @@ impl MatterService {
         Ok(DispatchRequest {
             operation_id,
             title,
+            worker_title,
             goal,
             constraints,
             done_means,

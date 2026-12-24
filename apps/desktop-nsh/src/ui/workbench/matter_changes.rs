@@ -126,7 +126,7 @@ pub(crate) fn panel(
     detail: Option<&MatterDetailSnapshot>,
     target: (String, Option<String>, Option<String>),
     route: Signal<RightPanelRoute>,
-    task_workspace: Signal<Option<(String, String)>>,
+    task_workspace: Signal<Option<crate::ui::shell::TaskWorkspaceTarget>>,
     mode: Signal<DiffDisplayMode>,
     bridge: Arc<RuntimeBridge>,
 ) -> View {
@@ -174,7 +174,12 @@ pub(crate) fn panel(
                     if let Some((mid, rid)) = back_task.clone() {
                         wide.set(false);
                         route.set(RightPanelRoute::MatterDetail(mid.clone()));
-                        task_workspace.set(Some((mid, rid)));
+                        task_workspace.set(Some(
+                            crate::ui::shell::TaskWorkspaceTarget::MatterRun {
+                                matter_id: mid,
+                                route_key: rid,
+                            },
+                        ));
                     } else {
                         task_workspace.set(None);
                         route.set(back_detail.clone());

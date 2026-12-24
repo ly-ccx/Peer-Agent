@@ -2177,6 +2177,13 @@ impl ProjectHostRuntime {
         let rt = Arc::clone(self);
         let ws = workspace_id.to_owned();
         let sid = session_id.to_owned();
+        if let Some(plan) = self.host.supervisor().find_plan_by_session(&ws, &sid)
+            && let Some(mid) = plan["delegationOrigin"]["matterId"].as_str()
+            && !mid.is_empty()
+        {
+            self.emit_matter_changed(&ws, mid, 0);
+        }
+        self.emit_changed(vec![ws.clone()]);
         if !self.spawner.spawn_isolated_local(
             &format!("peer-worker-{session_id}"),
             move || async move {
@@ -2185,6 +2192,11 @@ impl ProjectHostRuntime {
                 let worker_sid = sid.clone();
                 let worker_cancel = cancel.clone();
                 let expected = rt.host.supervisor().find_plan_by_session(&ws, &sid);
+                let bound_matter_id = expected
+                    .as_ref()
+                    .and_then(|p| p["delegationOrigin"]["matterId"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 let lease = rt.host.lease_epoch(&ws);
                 let live = peer_project_agent::session_projection::WorkerPhase::new(
                     &ws,
@@ -2193,12 +2205,16 @@ impl ProjectHostRuntime {
                 );
                 let notify = Arc::clone(&rt);
                 let target = ws.clone();
+                let phase_matter = bound_matter_id.clone();
                 let joined = tokio::task::spawn_local(
                     peer_runtime::harness::worker::WORKER_CANCEL_CAUSE.scope(
                         cancel_cause.clone(),
                         peer_runtime::model::REQUEST_PHASE.scope(
                             Box::new(move |phase| {
                                 live.publish(phase);
+                                if let Some(mid) = phase_matter.as_deref() {
+                                    notify.emit_matter_changed(&target, mid, 0);
+                                }
                                 notify.emit_changed(vec![target.clone()]);
                             }),
                             async move {
@@ -2236,6 +2252,9 @@ impl ProjectHostRuntime {
                 }
                 if let Ok(mut active) = rt.active_workers.lock() {
                     active.remove(&sid);
+                }
+                if let Some(mid) = bound_matter_id.as_deref() {
+                    rt.emit_matter_changed(&ws, mid, 0);
                 }
                 rt.emit_changed(vec![ws.clone()]);
                 rt.emit_conversation_changed(&ws, None);

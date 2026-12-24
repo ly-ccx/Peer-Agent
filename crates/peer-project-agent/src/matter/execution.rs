@@ -206,6 +206,7 @@ pub(crate) struct RunBinding {
     pub(crate) review_commit: Option<String>,
     pub(crate) context_handoff: Option<peer_protocol::runtime_harness::ContextHandoffPack>,
     pub(crate) handoff_commit: Option<String>,
+    pub(crate) worker_title: Option<String>,
 }
 
 impl RunBinding {
@@ -218,6 +219,13 @@ impl RunBinding {
         origin["matterDispatchOperation"] = json!(self.operation_id);
         origin["matterBriefRevision"] = json!(self.brief_revision);
         origin["matterExecutionMode"] = json!(self.execution_mode);
+        if let Some(title) = self
+            .worker_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            origin["workerTitle"] = json!(title);
+        }
         if let Some(pack) = &self.context_handoff {
             origin["contextHandoffPack"] = json!(pack);
         }
@@ -237,6 +245,7 @@ impl RunBinding {
             execution_mode: mode.as_str(),
             context_handoff: None,
             handoff_commit: None,
+            worker_title: None,
             review_commit: (git["readOnlyReview"] == true)
                 .then(|| git["baselineCommit"].as_str().map(str::to_owned))
                 .flatten(),
@@ -273,6 +282,12 @@ pub(super) struct Dispatch {
     delivery_contract: Option<peer_protocol::projection::DeliveryContract>,
     execution_mode: ExecutionMode,
     instruction: String,
+    #[serde(
+        default,
+        alias = "worker_title",
+        skip_serializing_if = "Option::is_none"
+    )]
+    worker_title: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     resource_tags: Vec<String>,
     #[serde(default)]
@@ -473,6 +488,13 @@ impl MatterService {
                 ExecutionMode::Write
             },
             instruction,
+            worker_title: args
+                .get("workerTitle")
+                .or_else(|| args.get("worker_title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(120).collect()),
             resource_tags: vec![],
             required_capabilities: vec![],
             session_id: None,
@@ -841,6 +863,19 @@ impl MatterService {
         };
         let brief_revision = doc["briefRevision"].as_u64().ok_or_else(invalid)?;
         let activity_id = reserve.receipt["activityId"].as_str().ok_or_else(invalid)?;
+        let engine_hint = request
+            .runtime_spec
+            .as_ref()
+            .map(|s| s.instance_id.as_str());
+        let worker_title =
+            peer_state_kernel::derive_worker_title(&peer_state_kernel::WorkerTitleInput {
+                explicit_worker_title: request.worker_title.as_deref(),
+                matter_title: doc["title"].as_str(),
+                instruction: Some(&request.instruction),
+                sibling_run_count: 1,
+                engine_label: engine_hint,
+                ..Default::default()
+            });
         let binding = RunBinding {
             roster,
             requested_contract: contract,
@@ -851,6 +886,7 @@ impl MatterService {
             review_commit: request.review_commit.clone(),
             context_handoff: None,
             handoff_commit: None,
+            worker_title: Some(worker_title.clone()),
         };
         let target_repo = request.target_repo.as_deref().or(review_repo.as_deref());
         let effect = if let Some(session) = &request.session_id {
@@ -892,12 +928,7 @@ impl MatterService {
                     anchor_message_ids: anchors,
                     input_id: state.current_input_id.clone(),
                     surface: supervisor.surface_str().to_owned(),
-                    title: doc["title"]
-                        .as_str()
-                        .unwrap_or("Matter work")
-                        .chars()
-                        .take(60)
-                        .collect(),
+                    title: worker_title.chars().take(60).collect(),
                     brief: worker_brief(
                         &doc,
                         &instruction,
@@ -1735,6 +1766,7 @@ mod tests {
             delivery_contract: Some(peer_protocol::projection::DeliveryContract::ConditionalFix),
             execution_mode: ExecutionMode::Write,
             instruction: "Run the checks".into(),
+            worker_title: None,
             resource_tags: Vec::new(),
             required_capabilities: vec![],
             session_id: None,
@@ -2218,6 +2250,7 @@ mod tests {
             delivery_contract: None,
             execution_mode: mode,
             instruction: "Check changes".into(),
+            worker_title: None,
             resource_tags: Vec::new(),
             required_capabilities: Vec::new(),
             session_id: None,

@@ -70,6 +70,42 @@ pub struct BotListSession {
     pub anchor_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_conversation_id: Option<String>,
+}
+
+/// Live sub-worker row rendered beneath a Bot avatar in the left sidebar roster (Item #735).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ActiveWorkerRow {
+    pub run_id: String,
+    pub session_id: String,
+    pub follow_up_epoch: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matter_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matter_seq: Option<u32>,
+    pub title: String,
+    pub status: String,
+    pub runtime_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    pub elapsed_sec: u64,
+    pub is_standalone: bool,
 }
 
 /// Small presentation facts from an already visible, committed card.
@@ -139,6 +175,8 @@ pub struct BotListItem {
     pub state: BotRowState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_sessions: Vec<BotListSession>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_workers: Vec<ActiveWorkerRow>,
     #[serde(default)]
     pub active_session_total: usize,
     #[serde(default)]

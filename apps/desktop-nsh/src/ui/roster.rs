@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::rpc::types::{BotPresentation, SessionPresentation};
+use crate::rpc::types::BotPresentation;
 
 use std::{collections::HashSet, rc::Rc};
 
@@ -19,7 +19,7 @@ use nsh_core::{
 };
 
 use crate::{
-    rpc::{BotListItem, BotListSession, GroupChatView},
+    rpc::{BotListItem, GroupChatView},
     state::RuntimeSnapshot,
     ui::{
         cat_avatar::{AvatarCornerMarker, bot_avatar_view},
@@ -59,6 +59,7 @@ pub struct RosterCallbacks {
     pub on_select_bot: Rc<dyn Fn(String)>,
     pub on_select_group: Rc<dyn Fn(String)>,
     pub on_select_subtask: Rc<dyn Fn(String, Option<String>)>,
+    pub on_select_worker: Rc<dyn Fn(String, peer_contract::common::ActiveWorkerRow)>,
     pub on_pointer_down_item: Rc<dyn Fn()>,
     pub on_hover_enter_item: Rc<dyn Fn(String, f32)>,
     pub on_hover_leave_item: Rc<dyn Fn()>,
@@ -476,21 +477,34 @@ pub fn workspace_roster(
                                         &pins,
                                     ),
                                 );
-                                // Show active subtasks for the pinned Global Peer bot cleanly below.
-                                if !bot.active_sessions.is_empty()
-                                    && (is_selected || expanded_set.contains(&bot.workspace_id))
-                                {
-                                    pin_block = pin_block.child(subtask_tree(
+                                // Show ONLY live active sub-workers below the pinned Global Peer bot (Item #735).
+                                let pin_ws = bot.workspace_id.clone();
+                                let pin_bot = bot.clone();
+                                let pin_cb = callbacks.clone();
+                                let pin_workers_sig =
+                                    use_context::<super::runtime_fields::RuntimeFields>()
+                                        .map(|f| f.bot_active_workers(&pin_ws));
+                                let pin_expanded = expanded_set.clone();
+                                pin_block = pin_block.child(dynamic(move || {
+                                    let workers = pin_workers_sig
+                                        .map(|s| s.get())
+                                        .unwrap_or_else(|| pin_bot.active_workers.clone());
+                                    let show = !workers.is_empty()
+                                        && (is_selected || pin_expanded.contains(&pin_ws));
+                                    if !show {
+                                        return view();
+                                    }
+                                    active_worker_tree(
                                         theme,
-                                        bot,
-                                        &bot.active_sessions,
-                                        expanded_set.contains(&bot.workspace_id),
+                                        &pin_bot,
+                                        &workers,
+                                        pin_expanded.contains(&pin_ws),
                                         expanded_subtasks,
-                                        strings,
+                                        dark,
                                         p,
-                                        &callbacks,
-                                    ));
-                                }
+                                        &pin_cb,
+                                    )
+                                }));
                             } else {
                                 let cols = pinned_bots.len().min(3);
                                 for line in pinned_bots.chunks(cols) {
@@ -537,10 +551,6 @@ pub fn workspace_roster(
                             for bot in regular_bots {
                                 let is_selected = current_sel
                                     == Some(RosterSelection::Bot(bot.workspace_id.clone()));
-                                let show_tasks = !bot.active_sessions.is_empty()
-                                    && (is_selected
-                                        || expanded_set.contains(&bot.workspace_id)
-                                        || bot.state.needs_you > 0);
                                 let row_view = regular_bot_row(
                                     theme,
                                     bot,
@@ -554,18 +564,33 @@ pub fn workspace_roster(
                                     &callbacks,
                                 );
                                 list = list.child(drag.bind(row_view, bot, &pins));
-                                if show_tasks {
-                                    list = list.child(subtask_tree(
+                                // Render ONLY live active sub-workers via leaf signal (Item #735).
+                                // Never force-expand for `needs_you > 0` (resting Matters stay on `⚠ N`).
+                                let bot_ws = bot.workspace_id.clone();
+                                let bot_clone = bot.clone();
+                                let cb_clone = callbacks.clone();
+                                let workers_sig =
+                                    use_context::<super::runtime_fields::RuntimeFields>()
+                                        .map(|f| f.bot_active_workers(&bot_ws));
+                                let bot_expanded = expanded_set.clone();
+                                list = list.child(dynamic(move || {
+                                    let workers = workers_sig
+                                        .map(|s| s.get())
+                                        .unwrap_or_else(|| bot_clone.active_workers.clone());
+                                    if workers.is_empty() {
+                                        return view();
+                                    }
+                                    active_worker_tree(
                                         theme,
-                                        bot,
-                                        &bot.active_sessions,
-                                        expanded_set.contains(&bot.workspace_id),
+                                        &bot_clone,
+                                        &workers,
+                                        bot_expanded.contains(&bot_ws),
                                         expanded_subtasks,
-                                        strings,
+                                        dark,
                                         p,
-                                        &callbacks,
-                                    ));
-                                }
+                                        &cb_clone,
+                                    )
+                                }));
                             }
                             container = container.child(list);
                         }
@@ -821,8 +846,8 @@ fn regular_bot_row(
     let preview_clean = bot_preview(bot, strings);
     let preview_text = if !preview_clean.is_empty() {
         preview_clean
-    } else if let Some(first_task) = bot.active_sessions.first() {
-        format!("{}{}", strings.working_prefix, first_task.title)
+    } else if let Some(first_worker) = bot.active_workers.first() {
+        format!("{}{}", strings.working_prefix, first_worker.title)
     } else {
         strings.no_preview.to_owned()
     };
@@ -962,47 +987,55 @@ fn attention_capsule(count: u32, p: FrostPalette) -> View {
         )
 }
 
-/// Expandable active subtask tree (`PinnedSidebarSubtasks.tsx` + `SidebarSubtaskDisclosure.tsx`):
-/// vertical hairline guide on left + up to 3 active subtask items with dot, title, and elapsed.
+/// Live active sub-worker tree beneath a Bot avatar (Item #735).
+/// Strictly displays currently running/active sub-workers (never resting/needs-you Matters).
 #[allow(clippy::too_many_arguments)]
-fn subtask_tree(
+fn active_worker_tree(
     theme: Signal<FrostTheme>,
     bot: &BotListItem,
-    sessions: &[BotListSession],
+    workers: &[peer_contract::common::ActiveWorkerRow],
     expanded_all: bool,
     expanded_subtasks: Signal<HashSet<String>>,
-    strings: UiStrings,
+    dark: bool,
     p: FrostPalette,
     cb: &RosterCallbacks,
 ) -> View {
-    let limit = if expanded_all { sessions.len() } else { 3 };
-    let visible = &sessions[..sessions.len().min(limit)];
-    let hidden_count = sessions.len().saturating_sub(visible.len());
-    let hover_bg = p.chrome_glass_hover;
-    let active_bg = p.chrome_active;
-    let ring = p.focus_ring;
+    let limit = if expanded_all { workers.len() } else { 3 };
+    let visible = &workers[..workers.len().min(limit)];
+    let hidden_count = workers.len().saturating_sub(visible.len());
+    let fields = use_context::<super::runtime_fields::RuntimeFields>();
 
-    let mut rows = view().flex_1().min_w_0().flex_col().gap(px(2.0));
-    for sess in visible {
+    let mut rows = view()
+        .test_id(&format!("sidebar-worker-tree-{}", bot.workspace_id))
+        .flex_1()
+        .min_w_0()
+        .flex_col()
+        .gap(px(2.0));
+    for worker in visible {
         let ws_id = bot.workspace_id.clone();
-        let matter_id = sess.matter_id.clone();
-        let on_subtask = cb.on_select_subtask.clone();
+        let w_click = worker.clone();
+        let on_worker = cb.on_select_worker.clone();
         let on_down = cb.on_pointer_down_item.clone();
-        let tone = sess.status_tone();
-        let elapsed_fallback = sess.elapsed_label.clone().unwrap_or_default();
-        let elapsed_sig = matter_id.as_deref().and_then(|mid| {
-            use_context::<super::runtime_fields::RuntimeFields>().map(|f| f.matter_elapsed(mid))
-        });
+        let tone = match worker.status.as_str() {
+            "awaiting_approval" => StatusTone::Warning,
+            "queued" | "reserved" | "stopping" => StatusTone::Idle,
+            _ => StatusTone::Running,
+        };
+        let route_key = super::runtime_fields::active_worker_route_key(&bot.workspace_id, worker);
+        let fallback_elapsed = super::runtime_fields::format_elapsed_sec(worker.elapsed_sec);
+        let elapsed_sig = fields.map(|f| f.worker_elapsed(&route_key, worker.elapsed_sec));
+        let clean_title = peer_state_kernel::strip_title_status_suffix(&worker.title);
 
         rows = rows.child(
             crate::ui::controls::PeerSelectableRow::new(
                 theme,
                 crate::ui::controls::RowSurface::ChromeGlass,
-                sess.title.clone(),
+                clean_title.clone(),
             )
             .density(crate::ui::controls::RowDensity::Compact)
-            .on_press(move || on_subtask(ws_id.clone(), matter_id.clone()))
+            .on_press(move || on_worker(ws_id.clone(), w_click.clone()))
             .build()
+            .test_id(&format!("sidebar-active-worker-{}", worker.run_id))
             .h(px(24.0))
             .px(px(6.0))
             .flex_row()
@@ -1011,7 +1044,7 @@ fn subtask_tree(
             .on_press_down(move || on_down())
             .child(status_dot(tone, 6.0, None, p))
             .child(
-                text(peer_state_kernel::strip_title_status_suffix(&sess.title))
+                text(clean_title)
                     .text_size(px(FONT_SIZE_MICRO))
                     .truncate()
                     .flex_1()
@@ -1021,11 +1054,17 @@ fn subtask_tree(
                         p.graphite_soft
                     }),
             )
+            .child(crate::ui::icons::executor_brand_icon(
+                &worker.runtime_id,
+                None,
+                12.0,
+                dark,
+            ))
             .child(
                 text(move || {
                     elapsed_sig
                         .map(|s| s.get())
-                        .unwrap_or_else(|| elapsed_fallback.clone())
+                        .unwrap_or_else(|| fallback_elapsed.clone())
                 })
                 .text_size(px(10.5))
                 .whitespace_nowrap()
@@ -1036,14 +1075,14 @@ fn subtask_tree(
 
     if hidden_count > 0 {
         let ws_toggle = bot.workspace_id.clone();
-        let more_label = strings.more_subtasks(hidden_count);
-        let _ = (hover_bg, active_bg, ring);
+        let more_label = format!("还有 {hidden_count} 个运行中子 Worker");
         rows = rows.child(
             crate::ui::controls::peer_pressable(theme, more_label.clone(), move || {
                 expanded_subtasks.update(|set| {
                     set.insert(ws_toggle.clone());
                 });
             })
+            .test_id(&format!("sidebar-worker-expand-{}", bot.workspace_id))
             .h(px(22.0))
             .px(px(6.0))
             .rounded(px(RADIUS_CHIP))
@@ -1057,6 +1096,23 @@ fn subtask_tree(
                     .text_color(p.graphite_mute),
             ),
         );
+    } else if expanded_all && workers.len() > 3 {
+        let ws_toggle = bot.workspace_id.clone();
+        rows = rows.child(
+            crate::ui::controls::peer_pressable(theme, "收起", move || {
+                expanded_subtasks.update(|set| {
+                    set.remove(&ws_toggle);
+                });
+            })
+            .h(px(22.0))
+            .px(px(6.0))
+            .rounded(px(RADIUS_CHIP))
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(peer_icon(PeerIconName::ChevronUp, 11.0, p.graphite_mute))
+            .child(text("收起").text_size(px(10.5)).text_color(p.graphite_mute)),
+        );
     }
 
     view()
@@ -1065,12 +1121,7 @@ fn subtask_tree(
         .py(px(2.0))
         .flex_row()
         .gap(px(8.0))
-        .child(
-            view()
-                .w(px(1.5))
-                .rounded(px(RADIUS_PILL))
-                .bg(p.hairline_strong),
-        )
+        .child(view().w(px(1.5)).rounded(px(RADIUS_PILL)).bg(p.hairline))
         .child(rows)
 }
 

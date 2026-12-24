@@ -18,7 +18,7 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 const COMPAT_PROTOCOL_VERSION: &str = "2025-03-26";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 /// Keep this sentence aligned with `DIRECT_LEAD_NOTE` in peer-project-agent.
-const DIRECT_LEAD_INSTRUCTIONS: &str = "Use only tools listed for this turn. Visible tools: ";
+const DIRECT_LEAD_INSTRUCTIONS: &str = "When dispatch or handoff is available, supply a concise worker_title (10-28 chars) stating what this worker run will actually do. Use only tools listed for this turn. Visible tools: ";
 
 pub struct ControlHttpMount {
     server: Loopback,

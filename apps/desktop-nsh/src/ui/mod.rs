@@ -1066,15 +1066,21 @@ mod tests {
         app.press("工作现场").expect("reopen work panel");
         app.wait_for("工作现场").expect("work panel reopened");
 
-        // Only a projected Matter can open the panel from the roster.
+        // Item #735: resting Matter rows live in the right work panel, never leaked into the sidebar.
         assert!(!app.shows("根治 RosterPeek 选行闪现回归测试"));
         app.press("收起工作现场").expect("isolate the sidebar");
         app.wait_for_gone("项目工作台", std::time::Duration::from_secs(3))
             .unwrap();
-        app.press("#791 根治非置顶 Bot 点击后幽灵 RosterPeek 遮挡")
-            .expect("press subtask row");
+        assert!(
+            !app.shows("#791 根治非置顶 Bot 点击后幽灵 RosterPeek 遮挡"),
+            "resting Matter must not appear under the Bot avatar when work panel is closed"
+        );
+        app.press("工作现场")
+            .expect("reopen work panel from toggle");
         app.wait_for("id:work-panel")
-            .expect("work panel active on subtask click");
+            .expect("work panel active on toggle click");
+        app.wait_for("#791 根治非置顶 Bot 点击后幽灵 RosterPeek 遮挡")
+            .expect("matter row visible in work panel");
     }
 
     #[test]

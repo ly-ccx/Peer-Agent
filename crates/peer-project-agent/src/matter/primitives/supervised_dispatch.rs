@@ -171,6 +171,9 @@ impl MatterService {
         if let Some(id) = args.get("profile") {
             fingerprint["profile"] = id.clone();
         }
+        if let Some(wt) = request.worker_title {
+            fingerprint["workerTitle"] = json!(wt);
+        }
         if let Some(value) = delivery {
             fingerprint["deliveryContract"] = json!(value);
         }
@@ -342,6 +345,15 @@ impl MatterService {
         } else {
             turn.anchors.to_vec()
         };
+        let worker_title =
+            peer_state_kernel::derive_worker_title(&peer_state_kernel::WorkerTitleInput {
+                explicit_worker_title: request.worker_title,
+                matter_title: Some(request.title),
+                instruction: request.instruction,
+                sibling_run_count: 1,
+                engine_label: runtime_spec.as_ref().map(|s| s.instance_id.as_str()),
+                ..Default::default()
+            });
         let summary = supervisor
             .spawn_matter_session(
                 crate::SpawnSessionRequest {
@@ -351,7 +363,7 @@ impl MatterService {
                     anchor_message_ids: anchors,
                     input_id: request.operation_id.to_owned(),
                     surface: supervisor.surface_str().to_owned(),
-                    title: request.title.chars().take(60).collect(),
+                    title: worker_title.chars().take(60).collect(),
                     brief,
                     kind: contract.get().kind.clone(),
                     read_only: execution_mode != "write",
@@ -387,6 +399,7 @@ impl MatterService {
                     review_commit: None,
                     context_handoff: None,
                     handoff_commit: None,
+                    worker_title: Some(worker_title),
                 },
                 args["requireIndependentVerifier"] == true,
                 None,
@@ -502,9 +515,15 @@ impl MatterService {
             None
         };
         let digest = crate::sha256_json(&json!(frozen));
+        let worker_title = plan["delegationOrigin"]["workerTitle"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| plan["title"].as_str().filter(|s| !s.trim().is_empty()))
+            .map(str::to_owned);
         let meta = json!({"deliveryContract":frozen.delivery(),"executionContract":frozen,"contractDigest":digest,"parentContractDigest":parent_digest,
             "runId": session_id,
             "sessionId": session_id,
+            "workerTitle": worker_title,
             "epoch": plan["delegationOrigin"]["followUpEpoch"].as_u64().unwrap_or(0),
             "executionMode": execution_mode,
             "closed": false,
@@ -548,6 +567,7 @@ impl MatterService {
             payload: json!({"executionContract":frozen,"contractDigest":digest,"parentContractDigest":parent_digest,
                 "runId": session_id,
                 "sessionId": session_id,
+                "workerTitle": worker_title,
                 "previousRunId": previous,
             }),
             artifact_path: Some(spec.relative_path.clone()),

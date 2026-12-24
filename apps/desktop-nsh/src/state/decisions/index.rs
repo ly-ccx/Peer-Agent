@@ -337,7 +337,7 @@ pub(in crate::state) async fn reconcile(
             matter_id: mid.clone(),
             after_seq: None,
             activity_limit: if full.is_some() { 50 } else { 1 },
-            run_limit: if full.is_some() { 20 } else { 1 },
+            run_limit: if full.is_some() { 100 } else { 1 },
         };
         let read = if full.is_some() {
             rpc.matter_get(&request).await

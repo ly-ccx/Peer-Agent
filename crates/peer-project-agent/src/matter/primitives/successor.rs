@@ -376,6 +376,16 @@ impl MatterService {
         validate_key(operation)?;
         let brief = required_text(args, "brief")?;
         validate_artifact_text(brief, "brief")?;
+        let explicit_worker_title = args
+            .get("workerTitle")
+            .or_else(|| args.get("worker_title"))
+            .or_else(|| args.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(wt) = explicit_worker_title {
+            validate_text(wt, 120)?;
+        }
         let runtime_spec = match args.get("targetRuntime").filter(|value| !value.is_null()) {
             Some(value) => Some(
                 serde_json::from_value::<peer_protocol::runtime_harness::WorkerRuntimeSpec>(
@@ -419,6 +429,12 @@ impl MatterService {
                 .as_array_mut()
                 .ok_or_else(invalid)?
                 .push(value.clone());
+        }
+        if let Some(wt) = explicit_worker_title {
+            fingerprint
+                .as_array_mut()
+                .ok_or_else(invalid)?
+                .push(json!({"workerTitle": wt}));
         }
 
         if let Some(receipt) = self.replay(turn.scope, operation, &fingerprint)? {
@@ -1138,6 +1154,15 @@ impl MatterService {
         let summary = if let Some(existing) = existing {
             existing
         } else {
+            let worker_title =
+                peer_state_kernel::derive_worker_title(&peer_state_kernel::WorkerTitleInput {
+                    explicit_worker_title,
+                    matter_title: doc["title"].as_str(),
+                    brief: Some(brief),
+                    sibling_run_count: 2,
+                    engine_label: runtime_spec.as_ref().map(|s| s.instance_id.as_str()),
+                    ..Default::default()
+                });
             supervisor
                 .spawn_matter_session(
                     crate::SpawnSessionRequest {
@@ -1151,12 +1176,7 @@ impl MatterService {
                         },
                         input_id: operation.to_owned(),
                         surface: supervisor.surface_str().to_owned(),
-                        title: doc["title"]
-                            .as_str()
-                            .unwrap_or("Matter handoff")
-                            .chars()
-                            .take(60)
-                            .collect(),
+                        title: worker_title.chars().take(60).collect(),
                         brief: if upgrade {
                             format!("Authorized write upgrade. Current deliveryContract={} supersedes the original spec delivery type.\n{assignment}",json!(c.delivery()))
                         } else { assignment },
@@ -1184,6 +1204,7 @@ impl MatterService {
                         review_commit: None,
                         context_handoff: None,
                         handoff_commit,
+                        worker_title: Some(worker_title),
                     },
                     plan.as_ref().is_some_and(|p| {
                         p["delegationOrigin"]["requireIndependentVerifier"] == true

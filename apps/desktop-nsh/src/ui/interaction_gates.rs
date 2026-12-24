@@ -939,9 +939,9 @@ fn entity_signals_and_work_panel_checkout_dedupe() {
 #[test]
 fn full_shell_navigation_takeover_and_geometry_invariants() {
     use crate::rpc::{
-        BotListItem, BotListSession, BotProfileSummary, GroupChatMeta, GroupChatView,
-        LocalizedText, MatterDetailSnapshot, MatterPresentationTone, MatterPresentationV1,
-        MatterProjectionItem, MatterRunItem, ProjectionSnapshot,
+        BotListItem, BotProfileSummary, GroupChatMeta, GroupChatView, LocalizedText,
+        MatterDetailSnapshot, MatterPresentationTone, MatterPresentationV1, MatterProjectionItem,
+        MatterRunItem, ProjectionSnapshot,
     };
     use crate::state::RuntimeBridge;
 
@@ -963,11 +963,20 @@ fn full_shell_navigation_takeover_and_geometry_invariants() {
             ..Default::default()
         },
         path: "/tmp/r44-a".into(),
-        active_sessions: vec![BotListSession {
+        active_workers: vec![peer_contract::common::ActiveWorkerRow {
+            run_id: "r71-live".into(),
+            session_id: "s71-live".into(),
+            follow_up_epoch: 0,
+            worker_conversation_id: Some("w71-live".into()),
             matter_id: Some("m-71".into()),
-            title: "#71 排查变更对比".into(),
+            matter_seq: Some(71),
+            title: "对比 r41 源码核实 diff 索引逻辑".into(),
             status: "running".into(),
-            ..Default::default()
+            runtime_id: "codex".into(),
+            model_id: Some("gpt-6.3-astra".into()),
+            started_at: None,
+            elapsed_sec: 78,
+            is_standalone: false,
         }],
         active_session_total: 1,
         ..Default::default()
@@ -1284,16 +1293,365 @@ fn full_shell_navigation_takeover_and_geometry_invariants() {
         assert_three_pane(&app, &format!("after closing {step}"));
     }
 
-    // 10. Sidebar subtask row click, Switch Bot & Group -> clean 3-pane!
-    app.press("id:left-roster-shell >> label:#71 排查 #68 查看变更对比无法定位未提交改动")
-        .unwrap();
+    // 10. Sidebar active worker row click jumps straight into exact TaskWorkspace,
+    //     then back -> switch Bot & Group -> clean 3-pane!
+    app.press("id:sidebar-active-worker-r71-live").unwrap();
+    app.wait_for("id:task-workspace").unwrap();
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert_full_takeover(
+        &app,
+        "task-workspace",
+        "after clicking sidebar active worker row",
+    );
+    app.press("id:task-workspace-back").unwrap();
     app.wait_for("id:matter-detail-panel").unwrap();
     app.wait(Duration::from_millis(80)).unwrap();
-    assert_three_pane(&app, "after clicking sidebar subtask row");
+    assert_three_pane(&app, "after returning from sidebar active worker");
     bridge_drive.send_ui_command(crate::state::AppCommand::SelectBot(1));
     app.wait(Duration::from_millis(80)).unwrap();
     assert_three_pane(&app, "after switching to Bot 1");
     bridge_drive.send_ui_command(crate::state::AppCommand::SelectGroup("grp-r44".into()));
     app.wait(Duration::from_millis(80)).unwrap();
     assert_three_pane(&app, "after switching to Group");
+}
+
+#[test]
+fn item735_worker_threads_and_sidebar_ia_gates() {
+    use crate::rpc::{
+        BotListItem, BotProfileSummary, LocalizedText, MatterDetailSnapshot,
+        MatterPresentationTone, MatterPresentationV1, MatterProjectionItem, MatterRunItem,
+        ProjectionSnapshot,
+    };
+    use crate::state::RuntimeSnapshot;
+    use peer_contract::common::ActiveWorkerRow;
+    use peer_contract::responses::WorkerThreadSummary;
+    use std::sync::atomic::Ordering;
+
+    let ws_a = "ws-item735-a".to_owned();
+    let mut boot = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh-CN".to_owned(),
+        ..Default::default()
+    };
+    boot.bots.push(BotListItem {
+        workspace_id: ws_a.clone(),
+        bot_id: "bot-735".into(),
+        logical_conversation_id: "conv-735".into(),
+        name: Some("大皮".into()),
+        profile: BotProfileSummary {
+            display_name: "大皮".into(),
+            ..Default::default()
+        },
+        path: "/tmp/item735-a".into(),
+        // Scenario A: 2 parallel live sub-workers (Codex + Claude Code).
+        active_workers: vec![
+            ActiveWorkerRow {
+                run_id: "r-6".into(),
+                session_id: "s-6".into(),
+                follow_up_epoch: 0,
+                worker_conversation_id: Some("w-6".into()),
+                matter_id: Some("m-71".into()),
+                matter_seq: Some(71),
+                title: "对比 r41 源码核实 diff 索引逻辑".into(),
+                status: "running".into(),
+                runtime_id: "codex".into(),
+                model_id: Some("gpt-6.3-astra".into()),
+                started_at: None,
+                elapsed_sec: 78,
+                is_standalone: false,
+            },
+            ActiveWorkerRow {
+                run_id: "r-5".into(),
+                session_id: "s-5".into(),
+                follow_up_epoch: 0,
+                worker_conversation_id: Some("w-5".into()),
+                matter_id: Some("m-71".into()),
+                matter_seq: Some(71),
+                title: "核查四引擎只读 Git 工具平权门禁".into(),
+                status: "running".into(),
+                runtime_id: "claude_code".into(),
+                model_id: Some("sonnet-4-6".into()),
+                started_at: None,
+                elapsed_sec: 24,
+                is_standalone: false,
+            },
+        ],
+        ..Default::default()
+    });
+    let titles = [
+        "提取工作区基线树与分支引用快照",
+        "校验隔离只读沙箱命令放行边界",
+        "复核历史执行日志与错误码",
+        "初查交付记录与未跟踪补丁文件",
+        "核查四引擎只读 Git 工具平权门禁",
+        "对比 r41 源码核实 diff 索引逻辑",
+    ];
+    let runs: Vec<MatterRunItem> = (1..=6)
+        .map(|i| MatterRunItem {
+            run_id: format!("r-{i}"),
+            session_id: format!("s-{i}"),
+            follow_up_epoch: 0,
+            worker_conversation_id: Some(format!("w-{i}")),
+            role_label: titles[i - 1].into(),
+            state: if i >= 5 { "running" } else { "settled" }.into(),
+            host_status: Some(if i >= 5 { "running" } else { "completed" }.into()),
+            executor_kind: if i == 5 { "claude_code" } else { "codex" }.into(),
+            model: Some("gpt-6.3-astra".into()),
+            ..Default::default()
+        })
+        .collect();
+    let worker_runs: Vec<WorkerThreadSummary> = (1..=6)
+        .rev()
+        .map(|i| WorkerThreadSummary {
+            run_id: format!("r-{i}"),
+            session_id: format!("s-{i}"),
+            follow_up_epoch: 0,
+            worker_conversation_id: Some(format!("w-{i}")),
+            title: titles[i - 1].into(),
+            status: if i >= 5 { "running" } else { "completed" }.into(),
+            host_status: Some(if i >= 5 { "running" } else { "completed" }.into()),
+            runtime_id: if i == 5 { "claude_code" } else { "codex" }.into(),
+            model_id: Some("gpt-6.3-astra".into()),
+            is_active: i >= 5,
+            is_read_only: true,
+            ..Default::default()
+        })
+        .collect();
+    boot.projections.insert(
+        ws_a.clone(),
+        ProjectionSnapshot {
+            items: vec![
+                MatterProjectionItem {
+                    matter_id: "m-71".into(),
+                    number: Some(71),
+                    title: "排查 #68 查看变更对比无法定位未提交改动".into(),
+                    presentation: Some(MatterPresentationV1 {
+                        tone: MatterPresentationTone::Active,
+                        badge_label: LocalizedText {
+                            zh: "执行中".into(),
+                            en: "Running".into(),
+                        },
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                MatterProjectionItem {
+                    matter_id: "m-empty".into(),
+                    number: Some(72),
+                    title: "零线程空白任务书".into(),
+                    presentation: Some(MatterPresentationV1 {
+                        tone: MatterPresentationTone::Neutral,
+                        badge_label: LocalizedText {
+                            zh: "待启动".into(),
+                            en: "Pending".into(),
+                        },
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    boot.matter_details.insert(
+        "m-71".into(),
+        MatterDetailSnapshot {
+            workspace_id: ws_a.clone(),
+            matter_id: "m-71".into(),
+            number: 71,
+            title: "排查 #68 查看变更对比无法定位未提交改动".into(),
+            goal: "定位未提交改动差异".into(),
+            status: "running".into(),
+            runs,
+            worker_runs,
+            ..Default::default()
+        },
+    );
+    boot.matter_details.insert(
+        "m-empty".into(),
+        MatterDetailSnapshot {
+            workspace_id: ws_a.clone(),
+            matter_id: "m-empty".into(),
+            number: 72,
+            title: "零线程空白任务书".into(),
+            goal: "验证零线程无死按钮".into(),
+            status: "pending".into(),
+            ..Default::default()
+        },
+    );
+
+    let bridge = crate::state::RuntimeBridge::new_isolated();
+    bridge.update_snapshot(|s| *s = boot.clone());
+    let bridge_h = bridge.clone();
+    type Slot735 = Option<(RuntimeSnapshot, std::sync::Arc<crate::state::RuntimeBridge>)>;
+    static SLOT735: std::sync::Mutex<Slot735> = std::sync::Mutex::new(None);
+    *SLOT735.lock().unwrap() = Some((boot, bridge_h));
+    #[component]
+    fn Item735Harness() -> impl IntoElement {
+        let (snap, bridge) = SLOT735.lock().unwrap().take().unwrap();
+        crate::ui::shell::peer_shell_with_bridge(
+            crate::ui::shell::ShellProps {
+                initial_snapshot: Some(snap),
+                subscribe_bridge: true,
+                initial_work_panel_open: true,
+                initial_right_route: crate::state::RightPanelRoute::MatterDetail("m-71".into()),
+                ..crate::ui::shell::ShellProps::default()
+            },
+            bridge,
+        )
+    }
+    const WIN_W: f32 = 1280.0;
+    let root = nsh_testing::windowed_root::<Item735Harness>();
+    let mut cfg = nsh_engine::EngineConfig::new(root);
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.viewport = nsh_core::geometry::size(px(WIN_W), px(820.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.set_viewport(nsh_core::geometry::size(px(WIN_W), px(820.0)))
+        .unwrap();
+    app.wait_for_gone("正在启动…", Duration::from_secs(4))
+        .unwrap();
+    app.wait_for("id:matter-detail-panel").unwrap();
+    let node_bounds = |a: &nsh_testing::Headless, id: &str| {
+        a.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some(id))
+            .map(|n| n.bounds)
+    };
+
+    // Scenario A: exact 2 live sub-workers mounted under Bot in sidebar!
+    app.wait_for("id:sidebar-active-worker-r-6").unwrap();
+    app.wait_for("id:sidebar-active-worker-r-5").unwrap();
+
+    // Scenario C: 6 capsules -> default 4 visible + `+2` expand button -> toggle 6 -> collapse 4; ZERO "执行现场"!
+    app.wait_for("id:worker-capsule-grid").unwrap();
+    assert!(node_bounds(&app, "worker-capsule-r-6").is_some());
+    assert!(node_bounds(&app, "worker-capsule-r-3").is_some());
+    assert!(
+        node_bounds(&app, "worker-capsule-r-1").is_none(),
+        "only latest 4 capsules should render by default"
+    );
+    let has_generic_label = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .any(|n| n.text.as_ref().is_some_and(|t| t.text.text == "执行现场"));
+    assert!(
+        !has_generic_label,
+        "generic '执行现场' label must be completely removed from Matter detail"
+    );
+    app.press("id:worker-capsules-expand").unwrap();
+    app.wait_for("id:worker-capsule-r-1").unwrap();
+    assert!(node_bounds(&app, "worker-capsule-r-2").is_some());
+
+    // Scenario D: click oldest capsule #1 -> TaskWorkspace opens exact Run #1 at full width!
+    app.press("id:worker-capsule-btn-r-1").unwrap();
+    app.wait_for("id:task-workspace").unwrap();
+    app.wait(Duration::from_millis(80)).unwrap();
+    let left = node_bounds(&app, "left-roster-shell").unwrap();
+    let ws = node_bounds(&app, "task-workspace").unwrap();
+    assert!(
+        ws.size.width.0 >= 1280.0 - left.size.width.0 - 40.0,
+        "historical run #1 TaskWorkspace must take full stage width"
+    );
+
+    // Scenario E: sibling switcher #1 -> #3 -> #6, back to 3-pane, close & click `[≡ 1]` zero hijack!
+    app.wait_for("id:ws-sibling-switcher").unwrap();
+    app.press("id:ws-sibling-switch-r-3").unwrap();
+    app.wait(Duration::from_millis(60)).unwrap();
+    app.press("id:ws-sibling-switch-r-6").unwrap();
+    app.wait(Duration::from_millis(60)).unwrap();
+    app.press("id:task-workspace-back").unwrap();
+    app.wait_for("id:matter-detail-panel").unwrap();
+    bridge.send_ui_command(crate::state::AppCommand::SetWorkPanelOpen(false));
+    app.wait(Duration::from_millis(80)).unwrap();
+    app.press("id:work-panel-toggle").unwrap();
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert!(
+        node_bounds(&app, "task-workspace").is_none(),
+        "clicking [≡ 1] must never hijack back into TaskWorkspace"
+    );
+
+    // Scenario B: both workers finish & Matter transitions to NeedsYou -> sidebar drops to 0 rows,
+    //             FRAME_REMOUNT_COUNT delta == 0!
+    let remounts_before = crate::ui::runtime_fields::FRAME_REMOUNT_COUNT.load(Ordering::Relaxed);
+    bridge.update_snapshot(|s| {
+        s.bots[0].active_workers.clear();
+        if let Some(p) = s.projections.get_mut(&ws_a)
+            && let Some(item) = p.items.iter_mut().find(|m| m.matter_id == "m-71")
+            && let Some(pres) = item.presentation.as_mut()
+        {
+            pres.phase = crate::rpc::MatterPresentationPhase::NeedsUser;
+            pres.tone = MatterPresentationTone::Warn;
+            pres.badge_label = LocalizedText {
+                zh: "需要你".into(),
+                en: "Needs you".into(),
+            };
+        }
+    });
+    app.wait(Duration::from_millis(120)).unwrap();
+    let remounts_after = crate::ui::runtime_fields::FRAME_REMOUNT_COUNT.load(Ordering::Relaxed);
+    assert_eq!(
+        remounts_after, remounts_before,
+        "settling active_workers into NeedsYou must NEVER trigger whole-frame remount"
+    );
+    assert!(
+        node_bounds(&app, "sidebar-active-worker-r-6").is_none()
+            && node_bounds(&app, "sidebar-active-worker-r-5").is_none(),
+        "completed sub-workers and NeedsYou Matters must exit the sidebar tree immediately"
+    );
+
+    // Scenario F: standalone direct worker enters sidebar -> click opens TaskWorkspace (no drawer/switcher) -> exits!
+    bridge.update_snapshot(|s| {
+        s.bots[0].active_workers.push(ActiveWorkerRow {
+            run_id: "r-solo".into(),
+            session_id: "s-solo".into(),
+            follow_up_epoch: 0,
+            worker_conversation_id: Some("w-solo".into()),
+            matter_id: None,
+            matter_seq: None,
+            title: "独立临时诊断脚本检查".into(),
+            status: "running".into(),
+            runtime_id: "codex".into(),
+            model_id: Some("gpt-6.3-astra".into()),
+            started_at: None,
+            elapsed_sec: 12,
+            is_standalone: true,
+        });
+    });
+    app.wait_for("id:sidebar-active-worker-r-solo").unwrap();
+    app.press("id:sidebar-active-worker-r-solo").unwrap();
+    app.wait_for("id:standalone-worker-body").unwrap();
+    assert!(
+        node_bounds(&app, "ws-sibling-switcher").is_none(),
+        "standalone worker must hide sibling switcher strip"
+    );
+    app.press("id:task-workspace-back").unwrap();
+    app.wait(Duration::from_millis(80)).unwrap();
+    bridge.update_snapshot(|s| {
+        s.bots[0].active_workers.clear();
+    });
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert!(
+        node_bounds(&app, "sidebar-active-worker-r-solo").is_none(),
+        "completed standalone worker must exit sidebar"
+    );
+
+    // Scenario G: zero-run Matter renders NO capsule grid and NO dead button!
+    bridge.send_ui_command(crate::state::AppCommand::LoadMatterDetail {
+        workspace_id: ws_a.clone(),
+        matter_id: "m-empty".into(),
+    });
+    bridge.update_snapshot(|s| {
+        if let Some(d) = s.matter_details.get_mut("m-71") {
+            d.runs.clear();
+            d.worker_runs.clear();
+        }
+    });
+    app.wait(Duration::from_millis(120)).unwrap();
+    assert!(
+        node_bounds(&app, "worker-capsule-grid").is_none(),
+        "zero-run Matter must render NO capsule grid or dead button"
+    );
 }

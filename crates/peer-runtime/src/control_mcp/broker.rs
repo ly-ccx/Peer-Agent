@@ -119,6 +119,7 @@ pub(crate) fn control_model_call(
         ControlCall::MatterDispatch {
             operation_id,
             title,
+            worker_title,
             goal,
             done_means,
             spec_body,
@@ -148,6 +149,9 @@ pub(crate) fn control_model_call(
             if !constraints.is_empty() {
                 arguments["constraints"] = json!(constraints);
             }
+            if let Some(worker_title) = worker_title {
+                arguments["workerTitle"] = json!(worker_title);
+            }
             if let Some(instruction) = instruction {
                 arguments["instruction"] = json!(instruction);
             }
@@ -165,6 +169,9 @@ pub(crate) fn control_model_call(
             }
             if let Some(value) = workspace_binding {
                 arguments["workspaceBinding"] = json!(value);
+            }
+            if let Some(worker_title) = worker_title {
+                arguments["workerTitle"] = json!(worker_title);
             }
             if let Some(value) = delivery_contract {
                 arguments["deliveryContract"] = json!(value);
@@ -297,6 +304,7 @@ pub(crate) fn control_model_call(
         ControlCall::MatterHandoffRun {
             matter_id,
             operation_id,
+            worker_title,
             brief,
             delivery_contract,
             upgrade_to_write,
@@ -307,6 +315,9 @@ pub(crate) fn control_model_call(
                 "operationId": operation_id,
                 "brief": brief,
             });
+            if let Some(worker_title) = worker_title {
+                arguments["workerTitle"] = json!(worker_title);
+            }
             if let Some(value) = delivery_contract {
                 arguments["deliveryContract"] = json!(value);
             }

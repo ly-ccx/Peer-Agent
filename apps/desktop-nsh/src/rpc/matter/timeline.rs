@@ -47,7 +47,7 @@ fn title(kind: &str, zh: bool) -> Option<&'static str> {
 pub(super) fn actor(raw: &str, zh: bool) -> &'static str {
     let (cn, en) = match raw {
         "user" | "owner" | "你" => ("你", "You"),
-        "worker" | "执行助手" => ("执行助手", "Worker"),
+        "worker" | "执行助手" => ("子 Agent", "Worker"),
         "parent_bot" | "main_bot" | "agent" | "bot" | "助手" => ("助手", "Assistant"),
         _ => ("系统", "System"),
     };

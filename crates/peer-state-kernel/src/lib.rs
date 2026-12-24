@@ -8,6 +8,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+pub mod worker_title;
+pub use worker_title::{
+    WorkerTitleInput, clean_worker_title_candidate, derive_worker_title, format_engine_label,
+    is_generic_worker_label,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RunId(pub String);
 
@@ -763,6 +769,9 @@ pub fn strip_title_status_suffix(raw: &str) -> String {
         " · 执行失败",
         " · 已取消",
         " · 已暂停",
+        " · 执行中",
+        " · 已完成",
+        " · 等待确认",
         " · Needs decision",
         " · Needs you",
         " · Cancelled",

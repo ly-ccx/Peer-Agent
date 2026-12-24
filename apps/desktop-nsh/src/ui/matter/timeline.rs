@@ -503,8 +503,15 @@ pub(super) fn feed(
                     actions =
                         actions.child(associations::action(theme, "过程记录", move || show()));
                 } else {
+                    let run_btn_label = if !r.role_label.trim().is_empty()
+                        && !peer_state_kernel::is_generic_worker_label(&r.role_label)
+                    {
+                        r.role_label.clone()
+                    } else {
+                        "查看该轮记录".into()
+                    };
                     actions =
-                        actions.child(associations::action(theme, "执行现场", move || {
+                        actions.child(associations::action(theme, run_btn_label, move || {
                             select(key.clone())
                         }));
                 }

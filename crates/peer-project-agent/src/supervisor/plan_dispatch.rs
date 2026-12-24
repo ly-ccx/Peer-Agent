@@ -596,16 +596,32 @@ impl SessionSupervisor {
             origin["planApprovalId"] = json!(aid);
         }
 
+        let worker_title = matter
+            .as_ref()
+            .and_then(|(b, _)| b.worker_title.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                peer_state_kernel::derive_worker_title(&peer_state_kernel::WorkerTitleInput {
+                    explicit_worker_title: Some(req.title.trim()),
+                    instruction: Some(brief.trim()),
+                    sibling_run_count: 1,
+                    engine_label: req.runtime_spec.as_ref().map(|s| s.instance_id.as_str()),
+                    ..Default::default()
+                })
+            });
+        if origin["workerTitle"].is_null() {
+            origin["workerTitle"] = json!(worker_title);
+        }
         let mut plan = json!({
             "planId": plan_id,
             "conversationId": session_id,
             "originWorkspacePath": req.workspace_path,
             "targetWorkspacePath": delivery_binding["executionRoot"],
-            "title": req.title.trim(),
+            "title": worker_title,
             "goal": brief.trim(),
             "tasks": [{
                 "taskId": "task-1",
-                "title": req.title.trim(),
+                "title": worker_title,
                 "status": if blocked { "blocked" } else { "pending" },
                 "evidenceRefs": [],
             }],

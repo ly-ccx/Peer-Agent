@@ -222,6 +222,101 @@ pub fn task_workspace_card(
         ));
     header = header.child(tools);
     let mut stage = view().flex_1().min_w_0().min_h_0().flex_col();
+    // Sibling execution-thread switcher strip when a Matter has > 1 run (Item #735).
+    let sibling_runs = detail.effective_worker_runs();
+    if sibling_runs.len() > 1 {
+        let mut bar = view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .px(px(18.))
+            .py(px(7.))
+            .border_b_1()
+            .border_color(p.hairline)
+            .child(
+                text(format!(
+                    "#{} 执行线程 ({})",
+                    detail.number,
+                    sibling_runs.len()
+                ))
+                .text_size(px(11.))
+                .whitespace_nowrap()
+                .text_color(p.graphite_mute),
+            );
+        for w in &sibling_runs {
+            let is_cur = w.run_id == run.run_id;
+            let select = detail_callbacks.on_select_run.clone();
+            let route = crate::rpc::matter::worker_route_key(
+                &detail.workspace_id,
+                &w.session_id,
+                w.follow_up_epoch,
+                &w.run_id,
+            );
+            let icon_view = match w.status.as_str() {
+                "running" | "starting" | "working" | "verifying" | "stopping" => {
+                    status_dot(StatusTone::Running, 6., None, p)
+                }
+                "awaiting_approval" => peer_icon(Icon::ShieldCheck, 11.5, p.state_warn),
+                "waiting_agent" => status_dot(StatusTone::Running, 6., None, p),
+                "completed" | "result_ready" | "accepted" | "done" | "succeeded" => {
+                    peer_icon(Icon::Check, 11.5, p.state_success)
+                }
+                "failed" | "verification_failed" => peer_icon(Icon::Warning, 11.5, p.state_danger),
+                "cancelled" | "canceled" | "superseded" | "stopped" => {
+                    peer_icon(Icon::Stop, 10.5, p.graphite_mute)
+                }
+                _ => peer_icon(Icon::Clock, 11.5, p.graphite_mute),
+            };
+            let chip = crate::ui::controls::peer_pressable(theme, w.title.clone(), move || {
+                select(route.clone())
+            })
+            .test_id(&format!("ws-sibling-switch-{}", w.run_id))
+            .flex_shrink_0()
+            .h(px(26.))
+            .px(px(9.))
+            .rounded(px(8.))
+            .bg(if is_cur {
+                p.control_active
+            } else if matches!(
+                w.status.as_str(),
+                "running" | "starting" | "working" | "verifying"
+            ) {
+                p.state_info_soft
+            } else if w.status == "awaiting_approval" {
+                p.state_warn_soft
+            } else {
+                p.control_fill
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .child(icon_view)
+            .child(
+                text(w.title.clone())
+                    .text_size(px(11.5))
+                    .font_weight(if is_cur {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .whitespace_nowrap()
+                    .text_color(if is_cur {
+                        p.graphite_base
+                    } else {
+                        p.graphite_soft
+                    }),
+            )
+            .child(executor_brand_icon(&w.runtime_id, None, 11.5, dark));
+            bar = bar.child(chip);
+        }
+        stage = stage.child(
+            scroll()
+                .horizontal()
+                .flex_shrink_0()
+                .child(bar)
+                .test_id("ws-sibling-switcher"),
+        );
+    }
     if let Some(path) = run
         .worktree_path
         .clone()
@@ -566,6 +661,172 @@ pub fn task_workspace_card(
     } else {
         area
     }
+}
+
+/// Full-stage view for a standalone direct worker spawned without a Matter (Item #735).
+/// Reuses `worker_stream::live` while omitting the Matter drawer and sibling switcher strip.
+#[allow(clippy::too_many_arguments)]
+pub fn standalone_worker_workspace_card(
+    theme: Signal<FrostTheme>,
+    locale: Locale,
+    workspace_id: &str,
+    session_id: &str,
+    follow_up_epoch: u64,
+    worker_conversation_id: Option<&str>,
+    title: &str,
+    runtime_id: &str,
+    model_id: Option<&str>,
+    status: &str,
+    bot_name: String,
+    on_back: Rc<dyn Fn()>,
+) -> View {
+    let strings = UiStrings::for_locale(locale);
+    let p = theme.get().palette();
+    let dark = theme.get().is_dark();
+    let clean_title = peer_state_kernel::strip_title_status_suffix(title);
+    let synthetic_detail = MatterDetailSnapshot {
+        workspace_id: workspace_id.to_owned(),
+        title: clean_title.clone(),
+        ..Default::default()
+    };
+    let synthetic_run = MatterRunItem {
+        run_id: session_id.to_owned(),
+        session_id: session_id.to_owned(),
+        follow_up_epoch,
+        worker_conversation_id: worker_conversation_id.map(str::to_owned),
+        role_label: clean_title.clone(),
+        state: status.to_owned(),
+        executor_kind: runtime_id.to_owned(),
+        model: model_id.map(str::to_owned),
+        ..Default::default()
+    };
+    let session = signal(serde_json::Value::Null);
+    let key = synthetic_run.review_key(workspace_id);
+    let identity = signal(super::worker_stream::identity(
+        &synthetic_run,
+        &key,
+        &serde_json::Value::Null,
+        strings,
+    ));
+    provide_context(super::worker_stream::WorkerLabel(identity));
+    let stage_has_failure = synthetic_run.is_failed()
+        || synthetic_run.state == "unknown"
+        || synthetic_run.host_status.as_deref() == Some("awaiting_outcome");
+    provide_context(super::worker_stream::RunStatus(synthetic_run.state.clone()));
+    provide_context(super::worker_stream::StageHasFailure(stage_has_failure));
+    let trace = crate::ui::conversation::quiet_rail::Inspector::new(signal(false));
+    let messages = signal(Vec::<crate::rpc::ConversationMessage>::new());
+    let (capsule_tone, capsule_label) =
+        run_status_capsule(&synthetic_run, synthetic_run.is_active());
+    let island = |right| crate::ui::surface_effects::header_island(theme.get(), right);
+    let engine_label = peer_state_kernel::format_engine_label(runtime_id);
+    let header = view()
+        .h(px(56.))
+        .flex_shrink_0()
+        .px(px(16.))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            island(false)
+                .flex_1()
+                .min_w_0()
+                .max_w(px(520.))
+                .child(
+                    crate::ui::controls::peer_pressable(theme, bot_name.clone(), move || on_back())
+                        .test_id("task-workspace-back")
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .child(peer_icon(
+                            crate::ui::icons::PeerIconName::ArrowLeft,
+                            15.,
+                            p.graphite_soft,
+                        ))
+                        .child(
+                            text(bot_name)
+                                .text_size(px(12.5))
+                                .text_color(p.graphite_base)
+                                .truncate(),
+                        ),
+                )
+                .child(peer_icon(
+                    crate::ui::icons::PeerIconName::ChevronRight,
+                    12.,
+                    p.graphite_mute,
+                ))
+                .child(
+                    view().flex_1().min_w_0().px(px(4.)).child(
+                        text(clean_title)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.graphite_base)
+                            .truncate(),
+                    ),
+                ),
+        )
+        .child(
+            island(true).child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(14.))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .bg(p.control_hover)
+                    .child(status_dot(capsule_tone, 6., None, p))
+                    .child(executor_brand_icon(runtime_id, None, 14., dark))
+                    .child(
+                        text(
+                            if let Some(model) = model_id.filter(|s| !s.trim().is_empty()) {
+                                format!("{engine_label} · {model}")
+                            } else {
+                                engine_label.to_owned()
+                            },
+                        )
+                        .text_size(px(11.5))
+                        .text_color(p.graphite_base)
+                        .whitespace_nowrap(),
+                    )
+                    .child(
+                        text(format!("· {capsule_label}"))
+                            .text_size(px(11.5))
+                            .text_color(p.graphite_soft)
+                            .whitespace_nowrap(),
+                    ),
+            ),
+        );
+    let stream = super::worker_stream::live(
+        theme,
+        strings,
+        &synthetic_detail,
+        &synthetic_run,
+        session,
+        trace,
+        messages,
+    );
+    view()
+        .test_id("task-workspace")
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .flex_col()
+        .overflow_hidden()
+        .bg(p.paper_base)
+        .child(header)
+        .child(
+            view()
+                .test_id("standalone-worker-body")
+                .flex_1()
+                .min_h_0()
+                .flex_col()
+                .child(stream),
+        )
 }
 
 pub(crate) fn run_status_capsule(run: &MatterRunItem, active: bool) -> (StatusTone, &'static str) {

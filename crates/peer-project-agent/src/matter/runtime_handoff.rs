@@ -460,6 +460,7 @@ impl MatterService {
                     review_commit: None,
                     context_handoff: Some(pack),
                     handoff_commit,
+                    worker_title: peer_state_kernel::clean_worker_title_candidate(instruction),
                 };
                 prepared = Some((
                     request,

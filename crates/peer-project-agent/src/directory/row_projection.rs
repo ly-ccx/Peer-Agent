@@ -196,6 +196,12 @@ impl BotDirectory {
             .as_ref()
             .and(profile.active_conversation_id.clone());
         let mut cache = row_cache.map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
+        let active_workers = super::list_projection::build_active_workers(
+            &self.data_home,
+            &workspace_id,
+            sessions,
+            now_ms,
+        );
         if let Some(previous) = cache.as_deref().and_then(Option::as_ref)
             && logical.is_none()
             && previous.row.item.logical_conversation_id.is_none()
@@ -206,12 +212,14 @@ impl BotDirectory {
         {
             let mut row = previous.row.clone();
             row.item.active_runtime_binding = active_runtime_binding;
+            row.item.active_workers = active_workers;
             return row;
         }
         let mut item =
             project_bot_list_item(profile, last_msg, sessions, &attention, cursor.as_deref());
         item.active_runtime_binding = active_runtime_binding;
         item.logical_conversation_id = logical;
+        item.active_workers = active_workers;
         let titles = sessions
             .iter()
             .filter(|s| !s.title.is_empty())

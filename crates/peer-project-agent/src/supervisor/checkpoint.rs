@@ -23,6 +23,7 @@ const SELECTION: &[&str] = &[
     "inputId",
     "surface",
     "kind",
+    "workerTitle",
     "workerRuntimeSelection",
     "profileId",
     "rosterRevision",
@@ -68,6 +69,11 @@ pub(super) fn checkpoint(plan: &Value) -> Result<WorkerCheckpoint, ProjectError>
     }
     for k in ["originWorkspacePath", "successCriteria", "createdAt"] {
         resume[k] = plan[k].clone()
+    }
+    if resume["workerTitle"].is_null()
+        && let Some(title) = plan["title"].as_str().filter(|s| !s.trim().is_empty())
+    {
+        resume["workerTitle"] = json!(title);
     }
     resume["instruction"] = plan["goal"].clone();
     let mut progress = fields(
@@ -207,13 +213,19 @@ pub(crate) fn project(row: Value) -> Value {
         }
     }
     let approval = resume["approvalRequired"] == true || resume["planApprovalId"].is_string();
-    let mut plan = json!({"planId":row["planId"],"conversationId":row["sessionId"],"title":row["title"],"goal":resume["instruction"],
+    let resolved_title = origin["workerTitle"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| run["workerTitle"].as_str().filter(|s| !s.trim().is_empty()))
+        .or_else(|| row["title"].as_str())
+        .unwrap_or("");
+    let mut plan = json!({"planId":row["planId"],"conversationId":row["sessionId"],"title":resolved_title,"goal":resume["instruction"],
         "createdAt":resume["createdAt"],"updatedAt":progress.get("updatedAt").unwrap_or(&resume["createdAt"]),
         "originWorkspacePath":resume["originWorkspacePath"],"targetWorkspacePath":binding["executionRoot"],
         "delegationOrigin":origin,"deliveryBinding":binding,"runner":runner,"status":status,
         "workflowKind":if approval {"plan_approval"}else{"goal_self_driven"},
         "successCriteria":resume["successCriteria"],"evidenceRefs":progress["evidenceRefs"],"version":row["version"],
-        "tasks":[{"taskId":"task-1","title":row["title"],"status":progress["taskStatus"],"evidenceRefs":progress["evidenceRefs"]}],
+        "tasks":[{"taskId":"task-1","title":resolved_title,"status":progress["taskStatus"],"evidenceRefs":progress["evidenceRefs"]}],
         "preparationAttempt":row["attempt"],"checkpointVersion":row["version"],"checkpointRun":row["runId"]});
     let mut execution = serde_json::Map::new();
     if let Some(ts) = started_at {
@@ -498,6 +510,13 @@ impl SessionSupervisor {
         let mut run = json!({"sessionId":session,"attemptNo":attempt,"briefRevision":binding.brief_revision,"planId":id,
            "executionMode":binding.execution_mode,"state":"queued","executionContract":contract,"isolation":b["executionIsolation"],
            "git":{"worktreePath":b["worktreePath"],"isolation":b["executionIsolation"],"baseSha":b["baselineCommit"]},"deliveryBinding":b});
+        if let Some(title) = plan["delegationOrigin"]["workerTitle"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| plan["title"].as_str().filter(|s| !s.trim().is_empty()))
+        {
+            run["workerTitle"] = json!(title);
+        }
         if epoch == 0 {
             run["runId"] = json!(session);
         }

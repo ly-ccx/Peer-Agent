@@ -32,6 +32,13 @@ pub const ANTI_LAZY_ESCALATION_RULE: &str = "Anti-lazy escalation rule: NEVER as
 /// lazy request for locally inspectable Git commits/worktrees to the owner.
 pub const LEAD_ANTI_PASSTHROUGH_RULE: &str = "Anti-passthrough gate: If a worker reports it cannot read a local commit or asks the owner for a committed source path, DO NOT relay that request to the owner. First verify with `git_query` (`worktree_list`, `show`, `grep`) whether the commit or worktree exists locally; if it does, answer or re-dispatch the worker with the exact verified result.";
 
+/// Single source of truth instructing ALL four engines (built-in Peer Core,
+/// Codex, Claude Code, ACP) to supply a concise action-oriented `worker_title`
+/// whenever dispatching or handing off a background worker run (Item #735).
+/// Intentionally avoids specific tool names so it stays safe inside
+/// `DIRECT_LEAD_NOTE` and W1's static prompt prefix.
+pub const WORKER_TITLE_DISPATCH_RULE: &str = "When dispatch or handoff is available, supply a concise worker_title (10-28 chars in the user's language) describing what this specific worker run will actually do (plain text, no UUIDs, no status suffixes, never generic labels like '执行现场' or 'worker').";
+
 /// Relative sensitive paths inside a user's `$HOME` directory.
 pub const HOME_SENSITIVE_REL_PATHS: &[&str] = &[
     ".ssh",

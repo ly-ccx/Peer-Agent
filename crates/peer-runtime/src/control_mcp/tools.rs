@@ -422,7 +422,7 @@ impl ControlTool {
                 "Read Matter lifecycle, waiting owner, events and latest Run state. Workers may omit matter_id for their bound Matter or pass another same-Bot matter_id (e.g. '#30') for read-only history lookup. Request bounded report or spec text with include_report or include_spec."
             }
             Self::MatterDispatch => {
-                "Create a Matter, publish spec.md, and dispatch one background Worker Run (supports Peer, Codex, Claude Code, OpenCode, or ACP via runtime_spec). When dispatching multiple independent read-only investigations in the same turn, pass parallel_split=true or a distinct subgoalId to avoid active_dispatch deduplication. Use workspace_binding='in_place' for general/ops/cleanup/research/non-Git/multi-repo/Global Bot work and 'git_worktree' for isolated parallel Git code edits. Write goal, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can inspect them read-only via matter_list/matter_read), and external reference paths into spec_body; summarize key external specs when not in FullLocal."
+                "Create a Matter, publish spec.md, and dispatch one background Worker Run (supports Peer, Codex, Claude Code, OpenCode, or ACP via runtime_spec). Pass a concise worker_title (10-28 chars) stating what this worker run will actually do (never '执行现场' or UUIDs); keep title for the Matter itself. When dispatching multiple independent read-only investigations in the same turn, pass parallel_split=true or a distinct subgoalId to avoid active_dispatch deduplication. Use workspace_binding='in_place' for general/ops/cleanup/research/non-Git/multi-repo/Global Bot work and 'git_worktree' for isolated parallel Git code edits. Write goal, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can inspect them read-only via matter_list/matter_read), and external reference paths into spec_body; summarize key external specs when not in FullLocal."
             }
             Self::MatterPost => {
                 "Post a message on a Matter: lead replies, revision requests, needs_you, or progress; workers post progress or questions."
@@ -438,7 +438,7 @@ impl ControlTool {
                 "Accept and settle a Matter (outcome='done', requires report evidence) or cancel it (outcome='cancelled')."
             }
             Self::MatterHandoffRun => {
-                "Stop the active Run on a Matter and hand off to a new Run on the target engine/model. Inherit the frozen delivery_contract. A write upgrade requires host authorization."
+                "Stop the active Run on a Matter and hand off to a new Run on the target engine/model. Pass a concise worker_title (10-28 chars) stating what this successor run will actually do. Inherit the frozen delivery_contract. A write upgrade requires host authorization."
             }
         }
     }
@@ -634,7 +634,8 @@ impl ControlTool {
             Self::MatterDispatch => (
                 json!({
                     "operation_id":{"type":"string","pattern":"^[A-Za-z0-9_:.-]{1,160}$","maxLength":160,"maxBytes":160},
-                    "title":{"type":"string","minLength":1,"maxLength":240,"maxBytes":240,"description":"Nonblank, at most 240 UTF-8 bytes"},
+                    "title":{"type":"string","minLength":1,"maxLength":240,"maxBytes":240,"description":"Matter title (nonblank, at most 240 UTF-8 bytes). Use worker_title for the worker run's concise action title."},
+                    "worker_title":peer_protocol::orchestration::worker_title_schema(),
                     "goal":{"type":"string","maxLength":4000,"maxBytes":4000},
                     "done_means":{"type":"array","minItems":1,"description":"Nonblank, 500 UTF-8 bytes each, 1000 bytes total including LF separators","items":{"type":"string","maxLength":500,"maxBytes":500},"maxItems":16},
                     "spec_body":{"type":"string","maxLength":32768,"maxBytes":32768},
@@ -746,6 +747,8 @@ impl ControlTool {
                     "matter_id":{"type":"string","maxLength":128,"description":"Matter UUID or number (e.g. '4' or '#4')."},
                     "operation_id":{"type":"string","pattern":"^[A-Za-z0-9_:.-]{1,160}$","maxLength":160},
                     "brief":{"type":"string","maxLength":3500},
+                    "worker_title":peer_protocol::orchestration::worker_title_schema(),
+                    "title":peer_protocol::orchestration::worker_title_schema(),
                     "delivery_contract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},
                     "upgrade_to_write":{"type":"object","additionalProperties":false,"properties":{"workspace_binding":{"type":"string","enum":["in_place","git_worktree"]},"isolation":{"type":"string","enum":["auto","none","in_place","shared_workspace","worktree","git_worktree"]},"target_repo":{"type":"string","maxLength":512},"base_ref":{"type":"string","maxLength":256}}},
                     "target_runtime":runtime_spec_schema()
@@ -854,6 +857,7 @@ pub enum ControlCall {
     MatterDispatch {
         operation_id: String,
         title: String,
+        worker_title: Option<String>,
         goal: String,
         done_means: Vec<String>,
         spec_body: String,
@@ -919,6 +923,7 @@ pub enum ControlCall {
     MatterHandoffRun {
         matter_id: String,
         operation_id: String,
+        worker_title: Option<String>,
         brief: String,
         delivery_contract: Option<peer_protocol::projection::DeliveryContract>,
         upgrade_to_write: Option<Value>,
@@ -1667,6 +1672,7 @@ pub(super) fn call(
                 &[
                     "operation_id",
                     "title",
+                    "worker_title",
                     "goal",
                     "done_means",
                     "spec_body",
@@ -1691,6 +1697,7 @@ pub(super) fn call(
                 .ok_or(ControlError::InvalidArguments)?;
             let title =
                 optional_text(&input, "title", 240)?.ok_or(ControlError::InvalidArguments)?;
+            let worker_title = optional_text(&input, "worker_title", 120)?;
             let goal =
                 optional_text(&input, "goal", 4000)?.ok_or(ControlError::InvalidArguments)?;
             let spec_body =
@@ -1764,6 +1771,7 @@ pub(super) fn call(
             ControlCall::MatterDispatch {
                 operation_id,
                 title,
+                worker_title,
                 goal,
                 done_means,
                 spec_body,
@@ -2102,6 +2110,8 @@ pub(super) fn call(
                 &[
                     "matter_id",
                     "operation_id",
+                    "worker_title",
+                    "title",
                     "brief",
                     "delivery_contract",
                     "upgrade_to_write",
@@ -2111,6 +2121,10 @@ pub(super) fn call(
             let matter_id = direct_matter_id(scope, &input)?;
             let operation_id = optional_text(&input, "operation_id", 160)?
                 .ok_or(ControlError::InvalidArguments)?;
+            let worker_title = match optional_text(&input, "worker_title", 120)? {
+                Some(wt) => Some(wt),
+                None => optional_text(&input, "title", 120)?,
+            };
             let brief =
                 optional_text(&input, "brief", 3500)?.ok_or(ControlError::InvalidArguments)?;
             let upgrade_to_write = input
@@ -2144,6 +2158,7 @@ pub(super) fn call(
             ControlCall::MatterHandoffRun {
                 matter_id,
                 operation_id,
+                worker_title,
                 brief,
                 delivery_contract: input
                     .get("delivery_contract")

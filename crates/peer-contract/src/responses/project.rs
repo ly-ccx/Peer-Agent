@@ -139,13 +139,47 @@ impl MatterWorktreeFacts {
     }
 }
 
+/// Compact, human-readable summary of one Worker execution thread belonging to a Matter (Item #735).
+/// Zero generic `Value` fields — satisfies `scripts/check-peer-contract.mjs`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WorkerThreadSummary {
+    pub run_id: String,
+    pub session_id: String,
+    pub follow_up_epoch: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_conversation_id: Option<String>,
+    /// Cleaned, 10–28 display-width human-readable action title (never UUID / "执行现场").
+    pub title: String,
+    /// Canonical lifecycle string: queued | running | waiting | awaiting_approval |
+    /// waiting_agent | verifying | stopping | completed | result_ready | failed |
+    /// cancelled | blocked | unknown.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_status: Option<String>,
+    /// Canonical runtime/manifest id (e.g. "peer", "codex", "claude_code", "custom_acp").
+    pub runtime_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub is_active: bool,
+    pub is_read_only: bool,
+}
+
 records! {
-    MatterView {ok:bool} [code:String,version:u64,matter:MatterDocument,active_run:RunView,runs:Vec<RunView>,next_run_offset:u64,activities:Vec<MatterEvent>,events:Vec<MatterEvent>,next_activity_seq:i64,last_activity_seq:i64,activity_page:ActivityPage,wait_links:Vec<WaitLink>,closing_blockers:Vec<Blocker>,presentation:crate::projection::MatterPresentationV1,current_failure:CurrentFailure]
+    MatterView {ok:bool} [code:String,version:u64,matter:MatterDocument,active_run:RunView,runs:Vec<RunView>,worker_runs:Vec<WorkerThreadSummary>,next_run_offset:u64,activities:Vec<MatterEvent>,events:Vec<MatterEvent>,next_activity_seq:i64,last_activity_seq:i64,activity_page:ActivityPage,wait_links:Vec<WaitLink>,closing_blockers:Vec<Blocker>,presentation:crate::projection::MatterPresentationV1,current_failure:CurrentFailure]
     CurrentFailure {} [run_id:String,session_id:String,follow_up_epoch:u64,code:String,diagnostic_id:String]
     ActivityPage {} [items:Vec<MatterEvent>,snapshot_seq:i64,through_seq:i64,next_cursor:String,has_more:bool,watermarks:Watermarks]
     #[derive(Default, PartialEq, Eq)] ActivityCursorWire {} [seq:i64,id:String,cursor:String,thread:i64,coordination:i64,before:String]
     Watermarks {} [thread:i64,coordination:i64]
-    MatterDocument {matter_id:String} [origin:MatterOrigin,origin_chat_id:String,origin_message_id:String,last_effective_change_at:String,delivery_contract:String,delivery_history:Vec<Delivery>,delivery:Delivery,attention_flags:Vec<crate::projection::AttentionFlag>,legacy_compat:bool,workspace_id:String,number:u64,title:String,goal:String,done_means:AcceptanceCriteria,constraints:AcceptanceCriteria,status:String,brief:Brief,revision:u64,brief_revision:u64,latest_seq:i64,created_at:String,updated_at:String,active_run_id:String,needs_you:bool,other_human_gate:bool,lifecycle_state:String,presentation:crate::projection::MatterPresentationV1,open_gate:GateView,needs_you_decision:GateView,last_gate:GateView,last_decision_receipt:GateView,spec_artifact:MatterArtifactMeta,latest_report_artifact:MatterArtifactMeta,spec_body:String,diff_summary:MatterDiffSummary,worktree_facts:MatterWorktreeFacts,runs:Vec<RunView>,wait_links:Vec<WaitLink>,closing_blockers:Vec<Blocker>,evidence_refs:Vec<String>,cancel_reason:String,cancel_settling:bool,fenced_sessions:Vec<String>,workspace_binding:String,deliverables:Vec<Deliverable>,actions:MatterActions,history_withheld:bool]
+    MatterDocument {matter_id:String} [origin:MatterOrigin,origin_chat_id:String,origin_message_id:String,last_effective_change_at:String,delivery_contract:String,delivery_history:Vec<Delivery>,delivery:Delivery,attention_flags:Vec<crate::projection::AttentionFlag>,legacy_compat:bool,workspace_id:String,number:u64,title:String,goal:String,done_means:AcceptanceCriteria,constraints:AcceptanceCriteria,status:String,brief:Brief,revision:u64,brief_revision:u64,latest_seq:i64,created_at:String,updated_at:String,active_run_id:String,needs_you:bool,other_human_gate:bool,lifecycle_state:String,presentation:crate::projection::MatterPresentationV1,open_gate:GateView,needs_you_decision:GateView,last_gate:GateView,last_decision_receipt:GateView,spec_artifact:MatterArtifactMeta,latest_report_artifact:MatterArtifactMeta,spec_body:String,diff_summary:MatterDiffSummary,worktree_facts:MatterWorktreeFacts,runs:Vec<RunView>,worker_runs:Vec<WorkerThreadSummary>,wait_links:Vec<WaitLink>,closing_blockers:Vec<Blocker>,evidence_refs:Vec<String>,cancel_reason:String,cancel_settling:bool,fenced_sessions:Vec<String>,workspace_binding:String,deliverables:Vec<Deliverable>,actions:MatterActions,history_withheld:bool]
     #[derive(Default, PartialEq, Eq)] Delivery {} [summary:String,review_id:String,delivered_at:String,run_id:String,evidence_refs:Vec<String>,follow_up_epoch:u64,status:String,verified_count:u32,total_checks:u32,waived_count:u32,accepted:bool,integrated:bool,report_path:String]
     Criterion {id:String,text:String} [status:String,waiver_receipt_ref:String]
     Brief {} [goal:String,done_means:AcceptanceCriteria,constraints:AcceptanceCriteria]

@@ -125,6 +125,7 @@ pub fn project_bot_list_item(
             agent_status: None,
         },
         active_sessions,
+        active_workers: Vec::new(),
         active_session_total,
         history_session_total,
         active_runtime_binding: None,
@@ -159,4 +160,451 @@ pub fn filter_bot_list(items: Vec<BotListItem>, filter: &BotListFilter) -> Vec<B
             hay.contains(&query)
         })
         .collect()
+}
+
+/// Exact Item #735 §3.3 sidebar membership predicate.
+///
+/// IN: `running` / `starting` / `verifying` / `queued` / `reserved` / `stopping` /
+/// live `awaiting_approval` (tool approval, NOT owner decision) /
+/// live `waiting_agent` (waiting for parent Bot reply with no `open_gate`).
+///
+/// OUT: `completed` / `result_ready` / `accepted` / `failed` / `verification_failed` /
+/// `cancelled` / `superseded` / `blocked` / `paused` / `unknown` / `awaiting_outcome` /
+/// `waiting_user`, or any run whose Matter is terminal or waiting on the owner.
+pub fn is_live_sidebar_worker(
+    status: &str,
+    host_status: Option<&str>,
+    matter_terminal: bool,
+    matter_needs_you: bool,
+    has_open_gate: bool,
+) -> bool {
+    if matter_terminal {
+        return false;
+    }
+    let st = status.trim().to_ascii_lowercase();
+    let hs = host_status
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // Explicit terminal/non-live statuses always exit the sidebar immediately.
+    if matches!(
+        st.as_str(),
+        "completed"
+            | "result_ready"
+            | "accepted"
+            | "failed"
+            | "verification_failed"
+            | "cancelled"
+            | "canceled"
+            | "superseded"
+            | "blocked"
+            | "paused"
+            | "unknown"
+            | "awaiting_outcome"
+            | "waiting_user"
+            | "needs_you"
+            | "needs_user"
+            | "stopped"
+            | "abandoned"
+            | "idle"
+            | "delivered"
+            | "done"
+            | "succeeded"
+    ) {
+        return false;
+    }
+    if matches!(
+        hs.as_str(),
+        "completed"
+            | "result_ready"
+            | "accepted"
+            | "failed"
+            | "verification_failed"
+            | "cancelled"
+            | "canceled"
+            | "superseded"
+            | "blocked"
+            | "paused"
+            | "unknown"
+            | "awaiting_outcome"
+            | "waiting_user"
+            | "needs_you"
+            | "needs_user"
+    ) {
+        return false;
+    }
+
+    // Live tool-approval wait stays visible as an active amber dot (NOT owner decision).
+    if hs == "awaiting_approval" || st == "awaiting_approval" {
+        return !has_open_gate && !matter_needs_you;
+    }
+    // Live parent-bot wait stays visible unless an owner gate owns the Matter.
+    if hs == "waiting_agent" || st == "waiting_agent" {
+        return !has_open_gate && !matter_needs_you;
+    }
+    if st == "waiting" {
+        return false;
+    }
+
+    matches!(
+        st.as_str(),
+        "running" | "starting" | "working" | "verifying" | "queued" | "reserved" | "stopping"
+    )
+}
+
+fn canonical_live_worker_status(status: &str, host_status: Option<&str>) -> String {
+    let hs = host_status
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        hs.as_str(),
+        "awaiting_approval" | "waiting_agent" | "verifying" | "stopping"
+    ) {
+        return hs;
+    }
+    match status.trim().to_ascii_lowercase().as_str() {
+        "starting" | "working" => "running".to_owned(),
+        "reserved" => "queued".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn live_worker_rank(status: &str) -> u8 {
+    match status {
+        "awaiting_approval" => 0,
+        "running" => 1,
+        "verifying" => 2,
+        "waiting_agent" => 3,
+        "stopping" => 4,
+        "queued" => 5,
+        _ => 6,
+    }
+}
+
+struct MatterSidebarInfo {
+    number: Option<u32>,
+    terminal: bool,
+    needs_you: bool,
+    has_open_gate: bool,
+    title: Option<String>,
+    run_count: usize,
+}
+
+fn load_matter_sidebar_info(
+    data_home: &std::path::Path,
+    workspace_id: &str,
+    matter_ids: &[String],
+) -> HashMap<String, MatterSidebarInfo> {
+    let mut map = HashMap::new();
+    if matter_ids.is_empty() {
+        return map;
+    }
+    let store = peer_store::matter::MatterStore::new(data_home);
+    let _: std::result::Result<(), peer_store::matter::MatterStoreError> =
+        store.read(workspace_id, |read| {
+            let Some(read) = read else {
+                return Ok(());
+            };
+            for mid in matter_ids {
+                if let Ok(doc) = read.get(mid) {
+                    let status = doc["status"].as_str().unwrap_or("");
+                    let terminal = matches!(status, "delivered" | "cancelled");
+                    let has_open_gate = doc["openGate"].is_object() && !doc["openGate"].is_null()
+                        || doc["needsYouDecision"].is_object()
+                            && !doc["needsYouDecision"].is_null()
+                        || read.open_gate(mid).ok().flatten().is_some();
+                    let needs_you = doc["needsYou"] == true || has_open_gate;
+                    let number = doc["number"].as_u64().and_then(|n| u32::try_from(n).ok());
+                    let title = doc["title"].as_str().map(str::to_owned);
+                    let run_count = read.runs(mid, 0, 10, false).map(|r| r.len()).unwrap_or(1);
+                    map.insert(
+                        mid.clone(),
+                        MatterSidebarInfo {
+                            number,
+                            terminal,
+                            needs_you,
+                            has_open_gate,
+                            title,
+                            run_count: run_count.max(1),
+                        },
+                    );
+                }
+            }
+            Ok(())
+        });
+    map
+}
+
+/// Build the live left-sidebar `activeWorkers` list for one Bot workspace.
+/// Zero SQLite overhead when a Bot has no candidate live sub-worker sessions.
+pub fn build_active_workers(
+    data_home: &std::path::Path,
+    workspace_id: &str,
+    sessions: &[BotListSession],
+    now_ms: i64,
+) -> Vec<ActiveWorkerRow> {
+    let candidates: Vec<&BotListSession> = sessions
+        .iter()
+        .filter(|s| {
+            is_live_sidebar_worker(&s.status, s.host_status.as_deref(), false, false, false)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matter_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for s in &candidates {
+        if let Some(mid) = s.matter_owner.as_ref().map(|o| &o.matter_id)
+            && seen.insert(mid.clone())
+        {
+            matter_ids.push(mid.clone());
+        }
+    }
+    let matter_map = load_matter_sidebar_info(data_home, workspace_id, &matter_ids);
+
+    let mut rows = Vec::with_capacity(candidates.len());
+    for s in candidates {
+        let matter_id = s.matter_owner.as_ref().map(|o| o.matter_id.clone());
+        let info = matter_id.as_deref().and_then(|mid| matter_map.get(mid));
+        if let Some(info) = info {
+            if !is_live_sidebar_worker(
+                &s.status,
+                s.host_status.as_deref(),
+                info.terminal,
+                info.needs_you,
+                info.has_open_gate,
+            ) {
+                continue;
+            }
+        } else if matter_id.is_some()
+            && !is_live_sidebar_worker(&s.status, s.host_status.as_deref(), false, false, false)
+        {
+            continue;
+        }
+        let canon_status = canonical_live_worker_status(&s.status, s.host_status.as_deref());
+        let runtime_id = s.runtime_id.clone().unwrap_or_else(|| "peer".to_owned());
+        let title = peer_state_kernel::derive_worker_title(&peer_state_kernel::WorkerTitleInput {
+            explicit_worker_title: (!s.title.trim().is_empty()).then_some(s.title.as_str()),
+            matter_title: info.and_then(|i| i.title.as_deref()),
+            sibling_run_count: info.map_or(1, |i| i.run_count),
+            engine_label: Some(&runtime_id),
+            ..Default::default()
+        });
+        let started_ms = s
+            .started_at
+            .as_deref()
+            .or(s.updated_at.as_deref())
+            .and_then(parse_iso_ms);
+        let elapsed_sec = started_ms
+            .map(|ms| now_ms.saturating_sub(ms).max(0) as u64 / 1000)
+            .unwrap_or(0);
+        let is_standalone = matter_id.is_none();
+        let matter_seq = info.and_then(|i| i.number).or_else(|| {
+            s.matter_owner
+                .as_ref()
+                .and_then(|o| o.matter_number)
+                .and_then(|n| u32::try_from(n).ok())
+        });
+        rows.push(ActiveWorkerRow {
+            run_id: s.run_id.clone().unwrap_or_else(|| s.session_id.clone()),
+            session_id: s.session_id.clone(),
+            follow_up_epoch: s
+                .follow_up_epoch
+                .or_else(|| s.matter_owner.as_ref().map(|o| o.follow_up_epoch))
+                .unwrap_or(0),
+            worker_conversation_id: s.worker_conversation_id.clone(),
+            matter_id,
+            matter_seq,
+            title,
+            status: canon_status,
+            runtime_id,
+            model_id: s.model_id.clone(),
+            started_at: s.started_at.clone().or_else(|| s.updated_at.clone()),
+            elapsed_sec,
+            is_standalone,
+        });
+    }
+    rows.sort_by(|a, b| {
+        live_worker_rank(&a.status)
+            .cmp(&live_worker_rank(&b.status))
+            .then_with(|| {
+                let ta = a.started_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
+                let tb = b.started_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
+                tb.cmp(&ta)
+            })
+            .then_with(|| b.run_id.cmp(&a.run_id))
+    });
+    rows
+}
+
+#[cfg(test)]
+mod item735_sidebar_tests {
+    use super::*;
+
+    #[test]
+    fn active_workers_membership_boundary_matrix() {
+        // IN: live worker statuses (including live tool approval & waiting_agent without open gate).
+        for (st, hs) in [
+            ("running", None),
+            ("starting", None),
+            ("verifying", None),
+            ("queued", None),
+            ("reserved", None),
+            ("stopping", None),
+            ("waiting", Some("awaiting_approval")),
+            ("awaiting_approval", None),
+            ("waiting", Some("waiting_agent")),
+            ("waiting_agent", None),
+        ] {
+            assert!(
+                is_live_sidebar_worker(st, hs, false, false, false),
+                "expected IN for status={st} host_status={hs:?}"
+            );
+        }
+        // OUT: terminal, blocked, paused, unknown, waiting_user, or Matter with open_gate / needs_you.
+        for (st, hs) in [
+            ("completed", None),
+            ("result_ready", None),
+            ("accepted", None),
+            ("failed", None),
+            ("verification_failed", None),
+            ("cancelled", None),
+            ("superseded", None),
+            ("blocked", None),
+            ("paused", None),
+            ("unknown", None),
+            ("awaiting_outcome", None),
+            ("waiting_user", None),
+            ("waiting", None),
+            ("running", Some("result_ready")),
+        ] {
+            assert!(
+                !is_live_sidebar_worker(st, hs, false, false, false),
+                "expected OUT for status={st} host_status={hs:?}"
+            );
+        }
+        assert!(!is_live_sidebar_worker("running", None, true, false, false));
+        assert!(!is_live_sidebar_worker(
+            "waiting",
+            Some("waiting_agent"),
+            false,
+            false,
+            true
+        ));
+        assert!(!is_live_sidebar_worker(
+            "waiting",
+            Some("waiting_agent"),
+            false,
+            true,
+            false
+        ));
+        assert!(!is_live_sidebar_worker(
+            "waiting",
+            Some("awaiting_approval"),
+            false,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn standalone_direct_worker_enters_active_workers_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let sess = BotListSession {
+            session_id: "standalone-1".into(),
+            matter_owner: None,
+            title: "执行现场".into(),
+            status: "running".into(),
+            updated_at: Some("2026-12-24T01:00:00Z".into()),
+            started_at: Some("2026-12-24T01:00:00Z".into()),
+            ended_at: None,
+            result_confirmation_required: None,
+            completion_review_required: false,
+            conversation_id: Some("worker-standalone-1".into()),
+            queue_reason: None,
+            follow_up: None,
+            phase_label: None,
+            anchor_message_id: None,
+            plan_id: Some("plan-standalone-1".into()),
+            run_id: Some("run-standalone-1".into()),
+            host_status: Some("running".into()),
+            runtime_id: Some("codex".into()),
+            model_id: Some("gpt-6.3-astra".into()),
+            follow_up_epoch: Some(0),
+            worker_conversation_id: Some("worker-standalone-1".into()),
+        };
+        let rows = build_active_workers(
+            dir.path(),
+            "ws-a",
+            &[sess],
+            parse_iso_ms("2026-12-24T01:01:18Z").unwrap(),
+        );
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_standalone);
+        assert_eq!(rows[0].matter_id, None);
+        assert_eq!(rows[0].elapsed_sec, 78);
+        assert_eq!(rows[0].runtime_id, "codex");
+        assert!(!peer_state_kernel::is_generic_worker_label(&rows[0].title));
+    }
+
+    #[test]
+    fn all_four_engines_share_worker_title_schema_and_prompt_rule() {
+        let native_tools = crate::matter::tools::manifests();
+        for tool in ["matter_dispatch", "matter_handoff_run"] {
+            let entry = native_tools
+                .iter()
+                .find(|(name, _)| name == tool)
+                .expect("native tool present");
+            assert!(
+                entry.1["inputSchema"]["properties"]["workerTitle"].is_object(),
+                "native {tool} missing workerTitle schema"
+            );
+        }
+        let legacy = native_tools
+            .iter()
+            .find(|(name, _)| name == "dispatch_matter_run")
+            .expect("dispatch_matter_run present");
+        assert!(
+            legacy.1["inputSchema"]["properties"]["run"]["properties"]["workerTitle"].is_object()
+        );
+        let ws_schema = peer_protocol::orchestration::tool_schema("worker_start");
+        assert!(ws_schema["properties"]["worker_title"].is_object());
+        let instructions =
+            peer_runtime::system_context::instructions::ProjectInstructions::default();
+        let sys_ctx = crate::system_context::assemble_project_agent_context(
+            &crate::system_context::ProjectAgentContextInput {
+                pending_decisions: None,
+                subagent_roster: None,
+                workspace_id: "ws-735",
+                workspace_path: "/tmp/ws-735",
+                bot_name: "大皮",
+                communication_style: "default",
+                provider: "peer",
+                model: "gpt-6.3-astra",
+                turn_kind: "user",
+                instructions: &instructions,
+                vault_rules: None,
+                memories: &[],
+                omitted_memories: 0,
+                sessions: &[],
+                objectives: &[],
+                current_input_anchors: &[],
+                wake_events: &[],
+                continuity_summary: None,
+                retry_continuity: None,
+                working_context: None,
+                agent_messages: &[],
+                skill_pack_catalog: None,
+                mounted_capabilities_summary: None,
+                host_surface: "desktop",
+                interactive_publishing_available: false,
+                routine_capable: false,
+                interactive_catalog_prompt: None,
+            },
+        );
+        assert!(sys_ctx.contains("worker_title"));
+        assert!(crate::runner::external_launch::DIRECT_LEAD_NOTE.contains("worker_title"));
+    }
 }

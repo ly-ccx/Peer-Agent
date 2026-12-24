@@ -103,6 +103,7 @@ pub(crate) enum ResumeChoice {
 struct DispatchRequest<'a> {
     operation_id: &'a str,
     title: &'a str,
+    worker_title: Option<&'a str>,
     goal: &'a str,
     constraints: Vec<String>,
     done_means: String,

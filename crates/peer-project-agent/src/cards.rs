@@ -3403,6 +3403,12 @@ mod tests {
             result_confirmation_required: None,
             completion_review_required: false,
             follow_up: None,
+            run_id: None,
+            host_status: None,
+            runtime_id: None,
+            model_id: None,
+            follow_up_epoch: None,
+            worker_conversation_id: None,
         };
         let open_task_cards = project_waiting_user_question_cards_with_queued(
             data_home,
