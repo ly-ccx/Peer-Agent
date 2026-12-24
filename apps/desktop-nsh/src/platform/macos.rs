@@ -440,6 +440,7 @@ fn run_silent_perf_probe() -> ExitCode {
 
 mod composer_capture;
 mod regression_capture;
+pub(crate) use regression_capture::r45_usage_activity_fixture;
 
 fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     if let Err(err) = fs::create_dir_all(capture_dir) {
@@ -1443,7 +1444,15 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 if let Some(gid) = spec.select_group {
                     bridge.send_ui_command(AppCommand::SelectGroup(gid.to_owned()));
                 } else if let Some(idx) = spec.select_bot_idx {
-                    bridge.send_ui_command(AppCommand::SelectBot(idx));
+                    if scenes {
+                        if let Some(bot) = bridge.presentation_snapshot().bots.get(idx) {
+                            bridge.send_ui_command(AppCommand::SelectWorkspace(
+                                bot.workspace_id.clone(),
+                            ));
+                        }
+                    } else {
+                        bridge.send_ui_command(AppCommand::SelectBot(idx));
+                    }
                 }
                 bridge.send_ui_command(AppCommand::SetBotDrawerOpen(spec.bot_drawer_open));
             }

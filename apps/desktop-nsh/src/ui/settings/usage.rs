@@ -604,7 +604,7 @@ pub fn daily_activity_chart_view(
                 .unwrap_or(1)
                 .max(1);
 
-            let format_axis_val = |v: u64| -> String {
+            let format_axis_val = |v: f64| -> String {
                 match cur_metric {
                     UsageChartMetric::Cost => {
                         let currency = points
@@ -614,19 +614,18 @@ pub fn daily_activity_chart_view(
                             .map(String::as_str)
                             .unwrap_or("USD");
                         let sym = if currency == "CNY" { "¥" } else { "$" };
-                        if v == 0 {
+                        if v <= 0.0 {
                             format!("{sym}0")
+                        } else if v >= 10.0 {
+                            format!("{sym}{:.0}", v)
+                        } else if v >= 0.1 {
+                            format!("{sym}{:.2}", v)
                         } else {
-                            let dollars = v as f64 / 100.0;
-                            if dollars >= 10.0 {
-                                format!("{sym}{:.0}", dollars)
-                            } else {
-                                format!("{sym}{:.2}", dollars)
-                            }
+                            format!("{sym}{:.3}", v)
                         }
                     }
-                    UsageChartMetric::Tokens if calls_only => v.to_string(),
-                    UsageChartMetric::Tokens => format_compact_tokens(v),
+                    UsageChartMetric::Tokens if calls_only => format!("{:.0}", v),
+                    UsageChartMetric::Tokens => format_compact_tokens(v.round() as u64),
                 }
             };
             let sparse = !hourly && points.len() <= 7;
@@ -794,8 +793,12 @@ pub fn daily_activity_chart_view(
                 }
             }
 
+            let max_axis = match cur_metric {
+                UsageChartMetric::Cost => max_val as f64 / 100.0,
+                UsageChartMetric::Tokens => max_val as f64,
+            };
             let y_axis = view()
-                .w(px(44.0))
+                .w(px(48.0))
                 .h(px(124.0))
                 .pb(px(22.0))
                 .flex_shrink_0()
@@ -804,19 +807,19 @@ pub fn daily_activity_chart_view(
                 .items_end()
                 .pr(px(8.0))
                 .child(
-                    text(format_axis_val(max_val))
+                    text(format_axis_val(max_axis))
                         .text_size(px(FONT_SIZE_MICRO))
                         .whitespace_nowrap()
                         .text_color(pal.graphite_fade),
                 )
                 .child(
-                    text(format_axis_val(max_val / 2))
+                    text(format_axis_val(max_axis / 2.0))
                         .text_size(px(FONT_SIZE_MICRO))
                         .whitespace_nowrap()
                         .text_color(pal.graphite_fade),
                 )
                 .child(
-                    text(format_axis_val(0))
+                    text(format_axis_val(0.0))
                         .text_size(px(FONT_SIZE_MICRO))
                         .whitespace_nowrap()
                         .text_color(pal.graphite_fade),
@@ -1195,43 +1198,75 @@ fn activity_heatmap_view(
 
     let cell_size = 13.0_f32;
     let cell_gap = 3.0_f32;
+    let col_pitch = cell_size + cell_gap;
+    let grid_w = (weeks.len() as f32) * col_pitch - cell_gap;
 
-    // Month header row aligned over the first week column where each month appears.
-    let mut month_row = view().flex_row().gap(px(cell_gap)).pl(px(22.0));
+    // Unclipped month header strip aligned over the first week column of each month.
+    let mut month_row = view()
+        .relative()
+        .w(px(grid_w))
+        .h(px(14.0))
+        .ml(px(22.0))
+        .flex_shrink_0();
     let mut last_month = 0u32;
-    for col in &weeks {
+    let mut last_label_col: Option<usize> = None;
+    for (col_idx, col) in weeks.iter().enumerate() {
         let first_month = col
             .first()
             .and_then(|c| chrono::NaiveDate::parse_from_str(&c.date, "%Y-%m-%d").ok())
             .map(|d| d.month())
             .unwrap_or(0);
-        let lbl = if first_month != 0 && first_month != last_month {
+        if first_month != 0 && first_month != last_month {
             last_month = first_month;
-            if zh {
-                format!("{first_month}月")
-            } else {
-                [
-                    "", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
-                    "Nov", "Dec",
-                ][first_month as usize]
-                    .to_owned()
+            if last_label_col.is_none_or(|prev| col_idx >= prev + 2) {
+                last_label_col = Some(col_idx);
+                let lbl = if zh {
+                    format!("{first_month}月")
+                } else {
+                    [
+                        "", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                        "Nov", "Dec",
+                    ][first_month as usize]
+                        .to_owned()
+                };
+                month_row = month_row.child(
+                    view()
+                        .absolute()
+                        .left(px(col_idx as f32 * col_pitch))
+                        .top_0()
+                        .child(
+                            text(lbl)
+                                .text_size(px(10.0))
+                                .whitespace_nowrap()
+                                .text_color(p.graphite_fade),
+                        ),
+                );
+            }
+        }
+    }
+
+    // Derived 16-week activity stats displayed alongside the grid to avoid dead card void.
+    let (mut longest_streak, mut cur_streak, mut total_heat_calls) = (0usize, 0usize, 0u64);
+    let mut peak_cell: Option<&crate::rpc::UsageHeatmapCell> = None;
+    for c in &flat_cells {
+        if c.calls > 0 || c.total_tokens > 0 {
+            cur_streak += 1;
+            longest_streak = longest_streak.max(cur_streak);
+            total_heat_calls += u64::from(c.calls);
+            if peak_cell.is_none_or(|pk| c.total_tokens > pk.total_tokens) {
+                peak_cell = Some(c);
             }
         } else {
-            String::new()
-        };
-        month_row = month_row.child(
-            view()
-                .w(px(cell_size))
-                .flex_shrink_0()
-                .overflow_hidden()
-                .child(
-                    text(lbl)
-                        .text_size(px(10.0))
-                        .whitespace_nowrap()
-                        .text_color(p.graphite_fade),
-                ),
-        );
+            cur_streak = 0;
+        }
     }
+    let peak_label = peak_cell
+        .and_then(|c| c.date.get(5..))
+        .unwrap_or("—")
+        .to_owned();
+    let peak_sub = peak_cell
+        .map(|c| format_compact_tokens(c.total_tokens))
+        .unwrap_or_else(|| "0".into());
 
     let weekday_col = view()
         .w(px(18.0))
@@ -1360,18 +1395,149 @@ fn activity_heatmap_view(
         .child(
             view()
                 .w_full()
-                .flex_col()
-                .gap(px(4.0))
+                .flex_row()
                 .items_center()
+                .gap(px(24.0))
                 .child(
-                    view().flex_col().gap(px(4.0)).child(month_row).child(
-                        view()
-                            .flex_row()
-                            .gap(px(4.0))
-                            .items_start()
-                            .child(weekday_col)
-                            .child(grid_cols),
-                    ),
+                    view()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .gap(px(4.0))
+                        .child(month_row)
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap(px(4.0))
+                                .items_start()
+                                .child(weekday_col)
+                                .child(grid_cols),
+                        ),
+                )
+                .child(view().w(px(0.5)).h(px(106.0)).bg(p.hairline))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap(px(16.0))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text(if zh { "活跃天数" } else { "Active days" })
+                                                .text_size(px(FONT_SIZE_MICRO))
+                                                .text_color(p.graphite_fade),
+                                        )
+                                        .child(
+                                            text(format!("{active_days}"))
+                                                .text_size(px(18.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.graphite_base),
+                                        )
+                                        .child(
+                                            text(if zh { "近 112 天" } else { "Past 112 days" })
+                                                .text_size(px(FONT_SIZE_MICRO))
+                                                .text_color(p.graphite_mute),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text(if zh {
+                                                "最长连续"
+                                            } else {
+                                                "Longest streak"
+                                            })
+                                            .text_size(px(FONT_SIZE_MICRO))
+                                            .text_color(p.graphite_fade),
+                                        )
+                                        .child(
+                                            text(if zh {
+                                                format!("{longest_streak} 天")
+                                            } else {
+                                                format!("{longest_streak}d")
+                                            })
+                                            .text_size(px(18.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.graphite_base),
+                                        )
+                                        .child(
+                                            text(if zh {
+                                                "连续有调用"
+                                            } else {
+                                                "Consecutive"
+                                            })
+                                            .text_size(px(FONT_SIZE_MICRO))
+                                            .text_color(p.graphite_mute),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap(px(16.0))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text(if zh { "累计调用" } else { "Total calls" })
+                                                .text_size(px(FONT_SIZE_MICRO))
+                                                .text_color(p.graphite_fade),
+                                        )
+                                        .child(
+                                            text(format!("{total_heat_calls}"))
+                                                .text_size(px(18.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.graphite_base),
+                                        )
+                                        .child(
+                                            text(if zh {
+                                                "含全部引擎"
+                                            } else {
+                                                "All engines"
+                                            })
+                                            .text_size(px(FONT_SIZE_MICRO))
+                                            .text_color(p.graphite_mute),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text(if zh { "峰值日" } else { "Peak day" })
+                                                .text_size(px(FONT_SIZE_MICRO))
+                                                .text_color(p.graphite_fade),
+                                        )
+                                        .child(
+                                            text(peak_label)
+                                                .text_size(px(18.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.graphite_base),
+                                        )
+                                        .child(
+                                            text(format!("{peak_sub} Tokens"))
+                                                .text_size(px(FONT_SIZE_MICRO))
+                                                .text_color(p.graphite_mute),
+                                        ),
+                                ),
+                        ),
                 ),
         )
         .child(detail_strip)

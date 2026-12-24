@@ -2839,3 +2839,102 @@ fn prepare_r45_settled_decision_chronological(s: &mut crate::state::RuntimeSnaps
         });
     }
 }
+
+/// Realistic staged `UsageSnapshot` JSON for `r45-native-settings-usage*` captures.
+/// Flows through the real `serde_json::from_value::<UsageSnapshot>` -> `project()` ->
+/// deduplication -> `daily_activity_chart_view` -> `activity_heatmap_view` pipeline.
+pub(crate) fn r45_usage_activity_fixture(window: Option<&str>) -> serde_json::Value {
+    use serde_json::json;
+    let is_16w = window == Some("16w");
+    let end = chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+    let mut trend = Vec::new();
+    if is_16w {
+        let start = end - chrono::Duration::days(108);
+        let mut day = start;
+        let mut idx = 0u64;
+        while day <= end {
+            // Deterministic varied activity spanning levels 0..=4 across Sep-Dec.
+            let h = (idx * 37 + 11) % 17;
+            let (calls, tokens, cost_usd) = if h < 4 {
+                (0u64, 0u64, 0.0)
+            } else if h < 8 {
+                (
+                    3 + (idx % 4),
+                    2_400_000 + (idx % 3) * 800_000,
+                    1.4 + (idx % 3) as f64 * 0.5,
+                )
+            } else if h < 12 {
+                (
+                    11 + (idx % 6),
+                    11_000_000 + (idx % 4) * 2_100_000,
+                    6.8 + (idx % 4) as f64 * 1.1,
+                )
+            } else if h < 15 {
+                (
+                    22 + (idx % 7),
+                    24_000_000 + (idx % 5) * 3_200_000,
+                    16.5 + (idx % 3) as f64 * 2.4,
+                )
+            } else {
+                (
+                    36 + (idx % 9),
+                    44_000_000 + (idx % 4) * 5_000_000,
+                    34.2 + (idx % 3) as f64 * 4.5,
+                )
+            };
+            if calls > 0 {
+                trend.push(json!({
+                    "date": day.to_string(),
+                    "totalTokens": tokens,
+                    "providerRequestCount": calls,
+                    "cacheReadTokens": (tokens * 66) / 100,
+                    "inputTokens": (tokens * 28) / 100,
+                    "costByCurrency": {"USD": cost_usd}
+                }));
+            }
+            day += chrono::Duration::days(1);
+            idx += 1;
+        }
+    } else {
+        for (date, calls, tokens, cost_usd) in [
+            ("2026-12-21", 28u64, 24_600_000u64, 18.40),
+            ("2026-12-22", 42u64, 38_200_000u64, 29.85),
+            ("2026-12-23", 61u64, 51_400_000u64, 44.12),
+            ("2026-12-24", 35u64, 24_900_000u64, 22.05),
+        ] {
+            trend.push(json!({
+                "date": date,
+                "totalTokens": tokens,
+                "providerRequestCount": calls,
+                "cacheReadTokens": (tokens * 66) / 100,
+                "inputTokens": (tokens * 28) / 100,
+                "costByCurrency": {"USD": cost_usd}
+            }));
+        }
+    }
+    json!({
+        "activity": {
+            "interval": "day",
+            "totals": {
+                "totalTokens": 139_100_000u64,
+                "inputTokens": 40_100_000u64,
+                "cacheReadTokens": 92_400_000u64,
+                "providerRequestCount": 166u64,
+                "costByCurrency": {"USD": 114.42}
+            },
+            "byModel": [
+                {"key": "gemini-4-neon", "groupId": "grp-gemini", "totalTokens": 76_900_000u64, "costByCurrency": {"USD": 20.74}},
+                {"key": "gpt-6.3-astra", "groupId": "grp-codex", "totalTokens": 46_200_000u64, "costByCurrency": {"USD": 60.84}},
+                {"key": "gpt-6.3-astra", "groupId": "grp-openai", "totalTokens": 7_400_000u64, "costByCurrency": {"USD": 26.31}},
+                {"key": "GPT-6.3-Astra", "groupId": "grp-relay", "totalTokens": 6_000_000u64, "costByCurrency": {"USD": 6.41}},
+                {"key": "deepseek-v4.1-flash", "groupId": "grp-ds", "totalTokens": 2_600_000u64, "costByCurrency": {"USD": 0.12}}
+            ],
+            "byRuntime": [
+                {"key": "codex", "totalTokens": 76_900_000u64, "costByCurrency": {"USD": 20.74}},
+                {"key": "claude_code", "totalTokens": 59_600_000u64, "costByCurrency": {"USD": 93.56}},
+                {"key": "peer", "totalTokens": 2_600_000u64, "costByCurrency": {"USD": 0.12}}
+            ],
+            "trend": trend
+        }
+    })
+}

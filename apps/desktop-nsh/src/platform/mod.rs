@@ -17,6 +17,8 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::configure_main_color_space;
 #[cfg(target_os = "macos")]
+pub(crate) use macos::r45_usage_activity_fixture;
+#[cfg(target_os = "macos")]
 pub use macos::run;
 pub(crate) fn reduce_motion() -> bool {
     #[cfg(target_os = "macos")]

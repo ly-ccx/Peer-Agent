@@ -1203,6 +1203,15 @@ impl RuntimeBridge {
     ) -> Option<serde_json::Value> {
         // A staged capture should not race the empty, isolated host ledger.
         #[cfg(target_os = "macos")]
+        if self.capture_scene.get().is_some()
+            && matches!(
+                std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref(),
+                Ok("r45-native-settings-usage" | "r45-native-settings-usage-bottom")
+            )
+        {
+            return Some(crate::platform::r45_usage_activity_fixture(query.window));
+        }
+        #[cfg(target_os = "macos")]
         if self
             .capture_scene
             .get()
