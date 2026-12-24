@@ -495,7 +495,7 @@ pub fn scrubber_overlay(
             let zh = strings.locale.is_zh();
             crate::ui::surface_effects::popover(theme, crate::ui::surface_effects::Panel::Search)
                 .absolute()
-                .top(px(58.0))
+                .top(px(62.0))
                 .right(px(48.0))
                 .w(px(300.0))
                 .h(px(36.0))

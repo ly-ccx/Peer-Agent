@@ -746,3 +746,75 @@ pub fn event<N: NotificationSpec>(name: &str) {
     assert_eq!(canonical, json!(decoded), "{}", N::METHOD);
     assert!(decode_notification::<N>("invalid", canonical).is_err());
 }
+
+#[test]
+fn legacy_user_settings_with_custom_colors_palette_round_trips() {
+    let payload = json!({
+        "ok": true,
+        "schemaVersion": 3,
+        "locale": "zh-CN",
+        "appearance": {
+            "windowMaterial": "glass",
+            "mode": "system",
+            "palette": "frost",
+            "density": "comfortable",
+            "fontScale": "medium",
+            "customColors": {
+                "light": {
+                    "accent": "#2563EB",
+                    "background": "#FFFFFF",
+                    "foreground": "#1A1B1E"
+                },
+                "dark": {
+                    "accent": "#60A5FA",
+                    "background": "#151518",
+                    "foreground": null
+                }
+            },
+            "codeFontSize": 12,
+            "diffMarkerMode": "color",
+            "glassOpacity": 100,
+            "bodyFontSize": 14,
+            "diffStyle": "split",
+            "chatAmbientStyle": "bot",
+            "chatAmbientFlow": true
+        },
+        "updateChannel": "stable",
+        "localAccessLevel": "full_local",
+        "projectAgent": {
+            "shell": "bots",
+            "shellIntroPending": false,
+            "shellIntroDismissed": true,
+            "proactivity": "standard",
+            "quietHours": { "enabled": false, "start": "23:00", "end": "08:00" },
+            "digestTime": "09:00",
+            "interactiveResults": true,
+            "concurrency": 4,
+            "communicationStyle": "detailed"
+        },
+        "workspaces": [{
+            "id": "ws-1",
+            "path": "/tmp/demo",
+            "name": "Demo",
+            "addedAt": "2026-12-01T00:00:00Z",
+            "linkedFolders": []
+        }],
+        "activeWorkspace": "ws-1",
+        "desktopRosterPins": ["ws-1"],
+        "desktopColumnWidths": [249, 459]
+    });
+    let parsed: responses::UserSettings = serde_json::from_value(payload).unwrap();
+    assert_eq!(parsed.schema_version, Some(3));
+    assert_eq!(parsed.desktop_column_widths, Some([249, 459]));
+    let Some(responses::AppearanceSetting::Options(opts)) = parsed.appearance.as_ref() else {
+        panic!("expected AppearanceSetting::Options");
+    };
+    let Some(params::AppearancePreference::Palette(custom)) = opts.get("customColors") else {
+        panic!("expected customColors Palette");
+    };
+    assert_eq!(custom["light"]["accent"].as_deref(), Some("#2563EB"));
+    assert_eq!(custom["dark"]["foreground"], None);
+    let roundtrip = json!(parsed);
+    let reparsed: responses::UserSettings = serde_json::from_value(roundtrip).unwrap();
+    assert_eq!(parsed, reparsed);
+}

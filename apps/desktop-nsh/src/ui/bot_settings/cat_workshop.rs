@@ -281,25 +281,45 @@ pub fn cat_avatar_workshop_view(
             for &bg_opt in CatBgTheme::ALL {
                 let selected = bg_opt == cur_bg;
                 let cb = Rc::clone(&spec_cb_colors);
+                let label = bg_opt.label(zh);
                 swatches = swatches.child(
-                    crate::ui::controls::PeerButton::ghost(theme, bg_opt.label(zh))
-                        .height(28.0)
-                        .padding_x(0.0)
-                        .radius(RADIUS_PILL)
-                        .selected_when(move || selected)
-                        .on_press(move || {
-                            let mut next = spec_sig.get_untracked();
-                            next.theme = bg_opt;
-                            custom_image_sig.set(None);
-                            spec_sig.set(next);
-                            cb(next);
-                        })
-                        .build()
-                        .w(px(28.0))
-                        .bg(bg_opt.swatch_hsla())
-                        .when(selected, |v| {
-                            v.child(peer_icon(PeerIconName::Check, 13.0, pal.qr_bg))
-                        }),
+                    crate::ui::controls::peer_pressable(theme, label, move || {
+                        let mut next = spec_sig.get_untracked();
+                        next.theme = bg_opt;
+                        custom_image_sig.set(None);
+                        spec_sig.set(next);
+                        cb(next);
+                    })
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(RADIUS_PILL))
+                    .bg(bg_opt.swatch_hsla())
+                    .items_center()
+                    .justify_center()
+                    .style_with(move |s| {
+                        if selected {
+                            s.outline(px(2.0))
+                                .outline_offset(px(2.0))
+                                .outline_color(pal.focus_ring)
+                        } else {
+                            s
+                        }
+                    })
+                    .tooltip(
+                        view()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(crate::ui::theme::RADIUS_SM))
+                            .bg(move || theme.get().palette().paper_raised)
+                            .child(
+                                text(label)
+                                    .text_size(px(crate::ui::theme::FONT_SIZE_META))
+                                    .text_color(move || theme.get().palette().graphite_base),
+                            ),
+                    )
+                    .when(selected, |v| {
+                        v.child(peer_icon(PeerIconName::Check, 13.0, pal.qr_bg))
+                    }),
                 );
             }
             view()

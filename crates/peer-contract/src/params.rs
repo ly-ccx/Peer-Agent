@@ -1170,6 +1170,9 @@ pub enum AppearancePreference {
     Flag(bool),
     Text(String),
     Number(serde_json::Number),
+    /// Preserves nested theme custom-color palettes (e.g. `customColors: { light: {...}, dark: {...} }`)
+    /// written by earlier Desktop releases without loosening `UserSettings` to `serde_json::Value`.
+    Palette(std::collections::BTreeMap<String, std::collections::BTreeMap<String, Option<String>>>),
     Reset,
 }
 
