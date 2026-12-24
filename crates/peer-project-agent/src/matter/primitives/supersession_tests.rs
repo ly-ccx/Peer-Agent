@@ -16,6 +16,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_write(false)
+    }
+    fn with_write(write: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let host = NativeProjectHost::new(home.path(), "supersession", Some(1)).unwrap();
@@ -25,6 +28,19 @@ impl Fixture {
         let lease_epoch = host.lease_epoch(&scope).expect("fixture host lease epoch");
         let parent = profile.agent_conversation_id.unwrap();
         let service = MatterService::new(home.path());
+        let mut request = json!({"operationId":"dispatch", "title":"Check the specification",
+                "goal":"Verify the assigned work", "doneMeans":"Verification complete",
+                "deliveryContract":"research_report","specBody":"The specification is available here.", "isolation":"none"});
+        if write {
+            crate::matter::adr164_wave_a_tests::init_git_repo(workspace.path());
+            crate::matter::adr164_wave_a_tests::set_access(
+                home.path(),
+                &scope,
+                &parent,
+                peer_protocol::LocalAccessLevel::FullLocal,
+            );
+            request = json!({"operationId":"dispatch","title":"Edit a file","goal":"Edit in checkout","doneMeans":"Report changes","specBody":"Edit a file and report.","deliveryContract":"code_patch","workspaceBinding":"git_worktree"});
+        }
         let opened = service
             .dispatch_supervised(
                 host.supervisor(),
@@ -35,9 +51,7 @@ impl Fixture {
                     anchors: &["input".to_owned()],
                     holds_lease: true,
                 },
-                &json!({"operationId":"dispatch", "title":"Check the specification",
-                "goal":"Verify the assigned work", "doneMeans":"Verification complete",
-                "deliveryContract":"research_report","specBody":"The specification is available here.", "isolation":"none"}),
+                &request,
             )
             .unwrap();
         Self {
@@ -792,7 +806,7 @@ fn handoff_supervised_settles_parked_or_unstarted_runs_and_admits_promotion() {
 
 #[test]
 fn handoff_supervised_rejects_unproven_running_stop_and_retains_original_slot() {
-    let f = Fixture::new();
+    let f = Fixture::with_write(true);
     f.service
         .store
         .acquire_worker_run_lease(&f.scope, &f.matter, &f.run, 0, now_ms())
@@ -820,7 +834,7 @@ fn handoff_supervised_rejects_unproven_running_stop_and_retains_original_slot() 
 #[test]
 fn handoff_supervised_rejects_unknown_sqlite_run_without_cancelling() {
     for mode in ["sqlite_unknown", "meta_unknown"] {
-        let fixture = Fixture::new();
+        let fixture = Fixture::with_write(true);
         fixture.host.ensure_lease(&fixture.scope).unwrap();
         if mode == "sqlite_unknown" {
             use peer_store::matter::v10::{Operation, Run};
@@ -1060,7 +1074,7 @@ fn deliver_run_message_requires_settlement_then_admits_successor() {
 
     // 4. unknown prior epoch must stay rejected with RUN_CLOSED and never lose unknown state.
     {
-        let fixture = Fixture::new();
+        let fixture = Fixture::with_write(true);
         seed_resumable_worker_checkpoint(&fixture, &fixture.run);
         finish_execution(&fixture, true);
 
@@ -1210,7 +1224,7 @@ fn restart_single_successor_at_every_boundary() {
 
 #[test]
 fn restart_unknown_preserves_claim_and_reservation() {
-    let f = Fixture::new();
+    let f = Fixture::with_write(true);
     f.host.ensure_lease(&f.scope).unwrap();
     let turn = LiveDispatch {
         scope: &f.scope,

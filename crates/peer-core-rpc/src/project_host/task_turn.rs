@@ -352,6 +352,13 @@ pub(super) fn claim(
             && let Some(job) =
                 try_autonomous_wake_handoff(&rt, k, &source.bot, &epoch, &writer, &mut snap, &mail)?
         {
+            k.mark_local_wake_claim(
+                f,
+                &snap.authority.run.run_id,
+                snap.authority.run.epoch,
+                mail.seq,
+                mail.lease_generation,
+            )?;
             return Ok(job);
         }
         (snap.authority.run, Subject::Mail(mail), None)

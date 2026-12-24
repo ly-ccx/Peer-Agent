@@ -15,7 +15,17 @@ pub struct Conclusion<'a> {
     pub action: Option<(&'a str, Value)>,
 }
 impl MatterKernelV10 {
-    pub fn settle_run(&mut self, op: Operation, r: Run, mut evidence: Evidence) -> Result<String> {
+    pub fn settle_run(&mut self, op: Operation, r: Run, evidence: Evidence) -> Result<String> {
+        self.settle_reviewed(op, r, evidence, None)
+    }
+    /// Publish the worker verdict before the mailbox can be claimed.
+    pub fn settle_reviewed(
+        &mut self,
+        op: Operation,
+        r: Run,
+        mut evidence: Evidence,
+        review: Option<(&str, &Value)>,
+    ) -> Result<String> {
         evidence.evidence_refs.sort();
         evidence.evidence_refs.dedup();
         let digest = hash(&serde_json::to_vec(&(
@@ -24,7 +34,12 @@ impl MatterKernelV10 {
             &evidence.evidence_refs,
             evidence.outcome,
         ))?);
-        let result = self.write_tx(op, "settle", Some(r.matter), (r, &evidence), |db| {
+        let fingerprint = if let Some(verdict) = review {
+            json!([r, &evidence, verdict])
+        } else {
+            json!([r, &evidence])
+        };
+        let result = self.write_tx(op, "settle", Some(r.matter), fingerprint, |db| {
             let f = op.fence;
             if evidence.report_digest.is_empty() || evidence.evidence_refs.is_empty() {
                 return Err(Error::Invalid);
@@ -58,7 +73,9 @@ impl MatterKernelV10 {
             db.execute("UPDATE worker_checkpoints SET progress_json=json_set(progress_json,'$.evidenceRefs',json(?)),version=version+1,updated_at=?
                 WHERE run_id=? AND EXISTS(SELECT 1 FROM worker_plan_heads h WHERE h.run_id=worker_checkpoints.run_id AND h.plan_id=worker_checkpoints.plan_id)",
                 params![json!(evidence.evidence_refs).to_string(),f.now,r.run])?;
-            r.settle(db,op,&digest,evidence.outcome,evidence.lease_token,"pending")
+            let id=r.settle(db,op,&digest,evidence.outcome,evidence.lease_token,"pending")?;
+            if let Some((status,details))=review {record_review(db,&id,1,status,details)?;}
+            Ok(id)
         });
         match result {
             Err(Error::Replay(original)) => Ok(original),

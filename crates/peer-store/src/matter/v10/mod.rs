@@ -6,6 +6,7 @@ pub use actor::{
 };
 mod heartbeat;
 mod worker_launch;
+mod worker_recovery;
 pub use heartbeat::{MaintenanceNeedDetail, WorkspaceHeartbeat};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
@@ -13,6 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 pub use worker_launch::WorkerLaunch;
+pub use worker_recovery::*;
 mod attempts;
 mod autonomous;
 mod background;
@@ -650,13 +652,21 @@ impl MatterKernelV10 {
         args: impl Serialize,
         apply: impl FnOnce(&Connection) -> Result<String>,
     ) -> Result<String> {
+        Self::write_on(&mut self.db, op, method, matter, args, apply)
+    }
+    fn write_on(
+        conn: &mut Connection,
+        op: Operation,
+        method: &str,
+        matter: Option<&str>,
+        args: impl Serialize,
+        apply: impl FnOnce(&Connection) -> Result<String>,
+    ) -> Result<String> {
         let f = op.fence;
         if op.key.is_empty() {
             return Err(Error::Invalid);
         }
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         f.check(&tx)?;
         let digest =
             Sha256::digest(serde_json::to_vec(&(f.workspace, method, matter, args))?).to_vec();

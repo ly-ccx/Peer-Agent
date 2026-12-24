@@ -6237,3 +6237,99 @@ fn foreground_crash_fences_only_unreceipted_writes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn worker_reader_expiry_is_interrupted_once_with_mail_and_no_replay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut k = MatterKernelV10::open_isolated(dir.path())?;
+    let logical = k.initialize_workspace(F, 10000, "bot")?;
+    k.initialize_run(op("create"),&logical,R,"s",&json!({"deliveryContract":"research_report","executionMode":"read_only","isolation":"none"}),10)?;
+    let later = |key| Operation {
+        fence: Fence { now: 120, ..F },
+        key,
+    };
+    assert_eq!(k.reclaim_expired_leases_batch(later("expiry"), 32)?.runs, 1);
+    assert_eq!(k.reclaim_expired_leases_batch(later("again"), 32)?.runs, 0);
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM matter_results WHERE execution_outcome='interrupted' AND verification_status='skipped'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE state='pending' AND kind='settled'"
+        ),
+        1
+    );
+    assert!(k.settle_run(later("late"), R, evidence("late")).is_err());
+    Ok(())
+}
+#[test]
+fn expired_settlement_claim_only_requeues_before_transport_dispatch() -> Result<()> {
+    for dispatched in [false, true] {
+        let (_dir, mut k, _) = fixture()?;
+        let id = k.settle_reviewed(
+            op("finish"),
+            R,
+            evidence("report"),
+            Some(("passed", &json!({"ok":true}))),
+        )?;
+        let r = Run { version: 2, ..R };
+        k.claim_finalization(op("claim"), r, &id, 2, 110)?;
+        k.mark_local_wake_claim(F, "r", 0, 1, 1)?;
+        if dispatched {
+            let key = hash(json!(["r", 0, 1, 1]).to_string().as_bytes());
+            k.db.execute("INSERT INTO control_operations VALUES('w','task-transport',?,'task_turn','digest','unknown','m',NULL,100)",[key])?;
+        }
+        let later = |key| Operation {
+            fence: Fence { now: 120, ..F },
+            key,
+        };
+        assert_eq!(k.reclaim_expired_leases_batch(later("expiry"), 32)?.mail, 1);
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM worker_mailbox WHERE state='unknown'"
+            ),
+            i64::from(dispatched)
+        );
+        assert_eq!(
+            k.claim_finalization(later("reclaim"), r, &id, 4, 200)
+                .is_ok(),
+            !dispatched
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unstarted_reader_cannot_leave_an_unknown_write_effect() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut k = MatterKernelV10::open_isolated(dir.path())?;
+    let logical = k.initialize_workspace(F, 10000, "bot")?;
+    k.initialize_run(op("create"), &logical, R, "s",
+        &json!({"deliveryContract":"research_report","executionMode":"read_only","isolation":"none"}), 10)?;
+    k.db.execute_batch(
+        "UPDATE matter_runs SET state='reserved', started_at=NULL; DELETE FROM matter_run_leases",
+    )?;
+    let receipt = k.retain_unknown_execution(op("unconfirmed"), R)?;
+    assert_eq!(k.retain_unknown_execution(op("unconfirmed"), R)?, receipt);
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM matter_results WHERE execution_outcome='interrupted'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE kind='settled'"
+        ),
+        1
+    );
+    Ok(())
+}

@@ -535,12 +535,41 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
         || input.timeline_status == T::Unknown
         || input.mailbox_unknown;
     let active_unknown = !matter_terminal && has_historical_unknown;
+    if active_unknown
+        && !matches!(
+            input.run_state.as_deref(),
+            Some("effect_unknown" | "unknown")
+        )
+        && input.execution_outcome != Some(O::Unknown)
+    {
+        return MatterPresentationV1 {
+            phase: Phase::NeedsUser,
+            tone: Tone::Warn,
+            badge_label: loc("交付待核实", "Delivery unconfirmed"),
+            detail_line: Some(loc(
+                "执行记录已保留，请核对结果是否送达。",
+                "Execution history preserved. Check result delivery.",
+            )),
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![open_detail()],
+        };
+    }
     if active_unknown {
         let tool_calls = input
             .evidence_facts
             .as_ref()
             .map_or(0, |ev| ev.tool_call_count);
-        let detail = if tool_calls > 0 {
+        let detail = if input.is_git_worktree {
+            loc(
+                format!(
+                    "执行中断，已保留隔离目录和 {tool_calls} 条命令记录。核对后交由主 Bot 继续，不会自动合并。"
+                ),
+                format!(
+                    "Interrupted. Isolated changes and {tool_calls} commands retained. Return to the bot for review without merging."
+                ),
+            )
+        } else if tool_calls > 0 {
             loc(
                 format!("执行中途失联，已保留崩溃前 {tool_calls} 条命令记录"),
                 format!("Execution lost contact; {tool_calls} pre-crash tool records preserved"),
@@ -1216,7 +1245,14 @@ fn pre_crash_evidence_fallback(
     let home = data_home?;
     let run = run?;
     let is_unknown = matches!(run.state.as_str(), "effect_unknown" | "unknown")
-        || execution_outcome == Some(ProjectionOutcome::Unknown);
+        || matches!(
+            execution_outcome,
+            Some(
+                ProjectionOutcome::Unknown
+                    | ProjectionOutcome::Interrupted
+                    | ProjectionOutcome::Failed
+            )
+        );
     if !is_unknown || run.session_id.trim().is_empty() {
         return None;
     }
@@ -1996,6 +2032,24 @@ fn item(
             0,
             "需要拍板",
             "Decision required",
+        ));
+    }
+    if r.is_none()
+        && m.status == "in_progress"
+        && run.is_some_and(|r| {
+            r.state == "effect_unknown" && Some(&r.run_id) == m.active_run_id.as_ref()
+        })
+    {
+        actions.push(action(
+            ActionSubject::Matter {
+                matter_id: m.matter_id.clone(),
+            },
+            &m.matter_id,
+            m.revision,
+            "reconcile",
+            1,
+            "核对执行效果",
+            "Reconcile effects",
         ));
     }
     if let Some(x) = r {

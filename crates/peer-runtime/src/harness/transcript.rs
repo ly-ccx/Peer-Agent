@@ -38,7 +38,9 @@ impl UsageReceipt {
     }
 }
 
+type Terminal = std::sync::Arc<std::sync::OnceLock<(RuntimeFrozenIdentity, String)>>;
 pub struct HarnessTranscript {
+    terminal: Option<Terminal>,
     group_speaker: bool,
     usage: Option<tokio::sync::mpsc::Sender<UsageReceipt>>,
     foreground: Option<Box<ForegroundReceipt>>,
@@ -65,6 +67,7 @@ impl HarnessTranscript {
     ) -> Self {
         Self {
             store: ConversationStore::new(home),
+            terminal: None,
             task: None,
             group_speaker: false,
             usage: None,
@@ -194,13 +197,29 @@ impl HarnessTranscript {
             Err("runtime_attempt_previously_dispatched")
         }
     }
+    /// The supervisor can observe a *newly committed* terminal without a
+    /// second, fallible history scan. Never trust a replay or another identity.
+    pub fn watch_terminal(&mut self) -> impl Fn(&RuntimeFrozenIdentity) -> Option<String> + use<> {
+        let cell = Terminal::default();
+        self.terminal = Some(cell.clone());
+        move |identity| {
+            cell.get()
+                .filter(|(expected, _)| json!(expected) == json!(identity))
+                .map(|(_, state)| state.clone())
+        }
+    }
     pub(super) fn finish(
         &self,
         f: &RuntimeFrozenIdentity,
         state: &str,
         session: &str,
     ) -> Result<(), &'static str> {
-        self.write(f, "terminal", state, session).map(|_| ())
+        if self.write(f, "terminal", state, session)?
+            && let Some(cell) = &self.terminal
+        {
+            let _ = cell.set((f.clone(), state.to_owned()));
+        }
+        Ok(())
     }
     pub fn receipt(&self, f: &RuntimeFrozenIdentity) -> Result<Option<Value>, &'static str> {
         if self.is_task() || self.foreground.is_some() {

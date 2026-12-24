@@ -33,7 +33,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-fn init_git_repo(repo: &Path) -> String {
+pub(super) fn init_git_repo(repo: &Path) -> String {
     fs::create_dir_all(repo).unwrap();
     git(repo, &["init", "-b", "main"]);
     fs::write(repo.join("README.md"), "initial\n").unwrap();
@@ -175,7 +175,7 @@ fn seed_five_engines(_home: &Path, _bin_dir: &Path) -> Vec<(&'static str, Option
     vec![("peer_core", None)]
 }
 
-fn set_access(home: &Path, scope: &str, _conv_id: &str, level: LocalAccessLevel) {
+pub(super) fn set_access(home: &Path, scope: &str, _conv_id: &str, level: LocalAccessLevel) {
     let policy = PolicyStore::new(home);
     let _ = policy.initialize(level, &now_iso(), None);
     let current = policy.read_or_register(scope, &now_iso()).unwrap();

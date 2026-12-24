@@ -247,9 +247,10 @@ impl MatterKernelV10 {
         let f = op.fence;
         let receipt = self.write_tx(op, "reclaim", None, limit, |db| {
             let mut left = limit.min(32);
-            let mail = db.execute("UPDATE worker_mailbox SET state='unknown',version=version+1 WHERE rowid IN (SELECT b.rowid FROM
+            let recovered=worker_recovery::recover_unstarted_finalizers(db,f,left)?;
+            let mail = recovered + db.execute("UPDATE worker_mailbox SET state='unknown',version=version+1 WHERE rowid IN (SELECT b.rowid FROM
             worker_mailbox b JOIN matter_runs r USING(run_id) WHERE b.state='leased' AND lease_until<=? AND
-            scope=? ORDER BY lease_until LIMIT ?)", params![f.now, f.workspace, left])?;
+            scope=? ORDER BY lease_until LIMIT ?)", params![f.now, f.workspace, left-recovered])?;
             left -= mail;
             let ids = db.prepare("SELECT t.attempt_id FROM turn_attempts t JOIN logical_conversations
             USING(logical_conversation_id) WHERE state IN ('running','preparing','parked') AND lease_until<=?1 AND
@@ -605,6 +606,9 @@ pub(crate) fn expire_runs(db: &Connection, f: Fence, limit: usize) -> Result<usi
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (run, matter, epoch, token) in &expired {
+        let key = format!("lease-expired:{run}:{epoch}:{token}");
+        if let Some(version)=db.query_row("SELECT version FROM authorized_run_slots WHERE scope=? AND matter_id=? AND run_id=? AND epoch=? AND execution_mode='read_only' AND state IN ('running','waiting','stopping')",params![f.workspace,matter,run,epoch],|r|r.get(0)).optional()?
+        && worker_recovery::interrupt_reader(db,Operation{fence:f,key:&key},Run{matter,run,epoch:*epoch,version},"run_lease_expired")?.is_some(){continue}
         if db.execute("UPDATE matter_runs SET state='effect_unknown',version=version+1
             WHERE scope=? AND matter_id=? AND run_id=? AND epoch=? AND state IN ('running','waiting','stopping')",params![f.workspace,matter,run,epoch])?==0 {continue}
         termination::notify_unknown(db, f, matter, run)?;
@@ -612,7 +616,6 @@ pub(crate) fn expire_runs(db: &Connection, f: Fence, limit: usize) -> Result<usi
             "UPDATE matters SET activity_seq=activity_seq+1 WHERE matter_id=? AND scope=?",
             params![matter, f.workspace],
         )?)?;
-        let key = format!("lease-expired:{run}:{epoch}:{token}");
         let payload = json!({"reason":"run_lease_expired","runId":run,"fencingToken":token});
         one(db.execute("INSERT INTO matter_activities(activity_id,matter_id,seq,kind,actor_kind,body,payload_json,operation_id,created_at,projection_kind)
             SELECT ?,matter_id,activity_seq,'status_changed','host','',?,?,?,'execution_unknown' FROM matters WHERE matter_id=?",

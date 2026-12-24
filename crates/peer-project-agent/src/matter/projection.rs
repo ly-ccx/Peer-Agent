@@ -837,7 +837,7 @@ impl MatterService {
         let activity_limit = page.activity_limit.unwrap_or(30).clamp(1, 100);
         let run_limit = page.run_limit.unwrap_or(20).clamp(1, 100);
         let offset = page.run_offset.unwrap_or(0);
-        self.read(scope, |read| {
+        let mut detail=self.read(scope, |read| {
             let read = read.ok_or(MatterStoreError::NotFound)?;
             let mut doc = match number {
                 Some(number) => read.get_by_number(number)?,
@@ -983,7 +983,23 @@ impl MatterService {
                 detail["activeRun"] = json!(active_run);
             }
             Ok(detail)
-        })
+        })?;
+        // Run Git only on an open detail, outside the SQLite reader and
+        // only after revalidating the registered checkout against this Bot.
+        if detail["matter"]["presentation"]["phase"] == "effect_unknown"
+            && let Some(binding) = detail["runs"][0].get("deliveryBinding")
+            && binding["executionIsolation"] == "worktree"
+            && let Ok(Some(entry)) = crate::ProjectRegistry::new(&self.home).get(scope)
+            && crate::worktree::verify_target(
+                &self.home,
+                std::path::Path::new(&entry.path),
+                binding,
+            )
+            && let Some(wf) = crate::worktree::collect_worktree_facts(binding)
+        {
+            detail["matter"]["worktreeFacts"] = json!({"aheadCommits":wf.ahead_commits,"dirtyCount":wf.dirty_count,"untrackedCount":wf.untracked_count});
+        }
+        Ok(detail)
     }
 
     fn active_run_for_tool(

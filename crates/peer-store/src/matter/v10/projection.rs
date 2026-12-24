@@ -1055,6 +1055,7 @@ fn collect_active_matter_ids(
            FROM matter_runs r
            JOIN matters m ON m.matter_id=r.matter_id
           WHERE r.state IN ('reserved','running','waiting','stopping','effect_unknown')
+            AND (r.state!='effect_unknown' OR m.status NOT IN ('cancelled','delivered','closed','archived','completed'))
             AND m.scope=?1 AND m.owner_bot_id=?2",
         params![w, b],
     )?;

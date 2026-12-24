@@ -39,6 +39,36 @@ pub fn execute(
     {
         return Err(Error::Incompatible);
     }
+    if kind == "reconcile" && q.confirmed == Some(true) {
+        if q.retry_input.is_some()
+            || q.attempt_id.is_some()
+            || q.workspace_id != main.workspace
+            || q.bot_id != main.bot
+            || q.logical_conversation_id != main.logical
+        {
+            return Err(Error::Incompatible);
+        }
+        let id = q
+            .action_id
+            .strip_prefix("reconcile-")
+            .filter(|id| !id.is_empty())
+            .ok_or(Error::Incompatible)?;
+        let fence = checked_fence(host, k, main, None, true)?;
+        let receipt = db::actor_for(host.data_home())
+            .map_err(|_| Error::Retryable)?
+            .reconcile_worker(
+                db::Operation {
+                    fence,
+                    key: &q.operation_id,
+                },
+                main.bot,
+                main.logical,
+                id,
+                q.expected_version,
+                db::WorkerResolution::OwnerAcknowledged,
+            )?;
+        return Ok(json!({"status":"committed","receipt":receipt}));
+    }
     let skip = kind == "confirm_skip_unknown";
     if skip {
         let id = q
@@ -288,6 +318,16 @@ pub(crate) fn acquire_fence<'a>(
     main: Main<'a>,
     generation: Option<i64>,
 ) -> Result<db::Fence<'a>> {
+    checked_fence(host, k, main, generation, false)
+}
+
+fn checked_fence<'a>(
+    host: &'a crate::NativeProjectHost,
+    k: &mut db::MatterKernelV10,
+    main: Main<'a>,
+    generation: Option<i64>,
+    reuse_active: bool,
+) -> Result<db::Fence<'a>> {
     let w = main.workspace;
     if !host.holds_lease(w) {
         host.ensure_lease(w).map_err(|_| Error::Retryable)?;
@@ -310,8 +350,14 @@ pub(crate) fn acquire_fence<'a>(
     {
         return Err(Error::StaleEpoch);
     }
+    // Reconciliation is one short actor transaction. Avoid a second WAL
+    // commit on a healthy lease. write_on rechecks owner, mode and generation.
     let writer =
-        k.acquire_or_renew_workspace_lease(w, owner, Some(state.generation), now, 15000)?;
+        if reuse_active && state.owner == owner && state.lease_until > now.saturating_add(5000) {
+            state
+        } else {
+            k.acquire_or_renew_workspace_lease(w, owner, Some(state.generation), now, 15000)?
+        };
     let fence = db::Fence {
         workspace: w,
         owner,

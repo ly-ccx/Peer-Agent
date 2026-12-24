@@ -509,7 +509,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
             && matches!(
                 std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref(),
                 Ok("r43-work-panel-single-status-and-interrupted"
-                    | "r44-native-work-panel-interrupted")
+                    | "r44-native-work-panel-interrupted"
+                    | "r34-task-workspace-parent-completed-delivery")
             ),
     );
     let groups_expanded = signal(true);

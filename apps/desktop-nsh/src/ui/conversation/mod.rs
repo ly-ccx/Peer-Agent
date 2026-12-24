@@ -478,6 +478,11 @@ pub fn bot_conversation_view(
                         })
                     }
                 }))
+                .child(crate::ui::matter::reconcile::alert(
+                    theme,
+                    bot.workspace_id.clone(),
+                    zh,
+                ))
                 .child(approvals::pending(
                     theme,
                     strings,

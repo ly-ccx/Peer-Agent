@@ -365,7 +365,18 @@ pub(crate) fn action(ctx: &ServerContext, p: Value, kind: &str) -> Result<Value,
         },
     )?;
     if result["status"] == "committed" {
-        if matches!(kind, "confirm_skip_unknown" | "reconcile") {
+        if kind == "reconcile" && q.confirmed == Some(true) {
+            // The current result is durable. A full ordered projection can
+            // include hundreds of unrelated timeline rows. Refresh via the
+            // ordinary matter + conversation invalidations off the click path.
+            if let Some(matter) = q.action_id.strip_prefix("reconcile-") {
+                ctx.project_host.emit_matter_changed(
+                    &q.workspace_id,
+                    matter,
+                    q.expected_version.saturating_add(1) as u64,
+                );
+            }
+        } else if matches!(kind, "confirm_skip_unknown" | "reconcile") {
             let req = ReadProjectionV1Request {
                 workspace_id: q.workspace_id.clone(),
                 bot_id: q.bot_id.clone(),

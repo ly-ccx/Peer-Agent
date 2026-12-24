@@ -5,6 +5,9 @@
 use super::worker_kernel::{
     WorkerExecutionPlan, WorkerTurnKernel, cancel_outcome, error_outcome, outcome,
 };
+use super::worker_lease::WorkerRunLease;
+#[cfg(test)]
+use super::worker_lease::spawn_lease_heartbeat;
 use super::worker_transcript::{ExternalTranscriptBuilder, WorkerStreamEvent, drain_worker_stream};
 use super::*;
 use peer_protocol::project_matter::WorkerCheckoutFailure;
@@ -556,7 +559,9 @@ impl SessionSupervisor {
             lease.retain();
         }
         let attempt_id = frozen.attempt_id.clone();
-        let (result, ()) = tokio::join!(
+        let mut journal = transcript();
+        let committed = journal.watch_terminal();
+        let (mut result, ()) = tokio::join!(
             async {
                 let mut observe = |event| match event {
                     WorkerObservation::Text(text) => {
@@ -816,7 +821,7 @@ impl SessionSupervisor {
                         WorkerEpisode {
                             tools: Some(&mut tools),
                             identity: frozen.clone(),
-                            transcript: transcript(),
+                            transcript: journal,
                             prompt: &prompt,
                             prompt_without_control: without_control.as_ref().map(|result| {
                                 result.as_ref().map(String::as_str).map_err(|error| *error)
@@ -837,7 +842,10 @@ impl SessionSupervisor {
         peer_runtime::model::notify_phase(peer_runtime::model::RequestPhase::Settling);
         let receipt = last_frozen
             .as_ref()
-            .map(|identity| transcript().receipt(identity))
+            .map(|identity| match committed(identity) {
+                Some(status) => Ok(Some(json!({"phase":"terminal","status":status}))),
+                None => transcript().receipt(identity),
+            })
             .transpose();
         let unconfirmed = match &receipt {
             Ok(Some(Some(row))) => row["phase"] != "terminal" || row["status"] == "effect_unknown",
@@ -848,42 +856,66 @@ impl SessionSupervisor {
             |builder: &ExternalTranscriptBuilder,
              interrupted_note: Option<&str>,
              failure_code: Option<&str>| {
-                if let Some(msg) =
-                    builder.to_assistant_message(&frozen, interrupted_note, failure_code)
-                {
+                if let Some(msg) = builder.to_assistant_message(
+                    last_frozen.as_ref().unwrap_or(&frozen),
+                    interrupted_note,
+                    failure_code,
+                ) {
                     let at = msg["createdAt"].as_str().unwrap_or("").to_owned();
                     let _ = self
                         .conversations
                         .append_message_idempotent(session, &msg, &at, None);
                 }
             };
-        if unconfirmed
-            || lease_lost() && last_frozen.is_some()
-            || result
-                .as_ref()
-                .is_err_and(|error| *error == "runtime_stop_unconfirmed")
-        {
-            if let Ok(mut k) = ir_kernel.lock() {
-                k.finish("interrupted", Some("execution_outcome_unknown"));
-            }
-            persist_external_transcript(
-                &transcript_builder,
-                Some("工具调用已中断（连接出错）"),
-                Some("execution_outcome_unknown"),
-            );
+        let completed = matches!(&receipt,Ok(Some(Some(row))) if row["phase"]=="terminal" && row["status"]=="completed");
+        let stop_unconfirmed = matches!(result, Err("runtime_stop_unconfirmed"));
+        let lost = lease_lost() && last_frozen.is_some();
+        let cleanup = if !read_only && (unconfirmed || lost || stop_unconfirmed) {
             drop(tools);
-            return self.retain_external_unknown(plan, workspace, session, owns);
-        }
-        if Box::pin(tools.finish()).await.is_err() || lease_lost() && last_frozen.is_some() {
-            if let Ok(mut k) = ir_kernel.lock() {
-                k.finish("interrupted", Some("execution_outcome_unknown"));
+            None
+        } else {
+            Box::pin(tools.finish_worker()).await.err()
+        };
+        let reason = if lost || lease_lost() && last_frozen.is_some() {
+            Some("worker_lease_lost")
+        } else if unconfirmed {
+            Some(
+                receipt
+                    .as_ref()
+                    .err()
+                    .copied()
+                    .unwrap_or("worker_terminal_missing"),
+            )
+        } else if stop_unconfirmed {
+            Some("runtime_stop_unconfirmed")
+        } else {
+            cleanup.as_ref().map(|_| "worker_cleanup_failed")
+        };
+        if let Some(code) = reason {
+            if !read_only || lease_lost() {
+                if let Ok(mut k) = ir_kernel.lock() {
+                    k.finish("interrupted", Some(code));
+                }
+                persist_external_transcript(
+                    &transcript_builder,
+                    Some("执行中断，已保留现有记录"),
+                    Some(code),
+                );
+                return self.retain_external_unknown(plan, workspace, session, owns);
             }
-            persist_external_transcript(
-                &transcript_builder,
-                Some("工具调用已中断（连接出错）"),
-                Some("execution_outcome_unknown"),
-            );
-            return self.retain_external_unknown(plan, workspace, session, owns);
+            // No writable capability. A stop/billing error cannot erase an
+            // exact completed turn. Never replace revocation or cancellation.
+            if completed && stop_unconfirmed {
+                result = Ok(WorkerCompletion::Completed);
+            } else if !completed
+                && !matches!(
+                    result,
+                    Ok(WorkerCompletion::Cancelled)
+                        | Err("runtime_authority_changed" | "policy_revoked")
+                )
+            {
+                result = Ok(WorkerCompletion::Interrupted(code));
+            }
         }
         if let Some(lease) = &mut lease {
             lease.retain = false;
@@ -930,11 +962,12 @@ impl SessionSupervisor {
         if let Ok(mut k) = ir_kernel.lock() {
             k.finish(result.status, result.stop["failureReasonCode"].as_str());
         }
-        if !denials.is_empty() || protocol_stop.is_some() {
+        if !denials.is_empty() || protocol_stop.is_some() || reason.is_some() {
             result.stop["workerDiagnostic"] = json!({
                 "permissionDenials": denials.into_iter().map(|(_, denial)| denial).collect::<Vec<_>>(),
                 "cancelledToolSteps": cancelled_steps.len(),
                 "stopReason": protocol_stop,
+                "settlementDiagnostic":reason,
             });
         }
         if result.status == "completed"
@@ -1137,137 +1170,6 @@ fn cancelled_start(lease_lost: bool) -> ProjectError {
     } else {
         ProjectError::code("CANCELLED")
     }
-}
-
-pub(super) struct WorkerRunLease {
-    home: std::path::PathBuf,
-    scope: String,
-    run: String,
-    token: i64,
-    lost: CancellationToken,
-    heartbeat: tokio::task::JoinHandle<()>,
-    retain: bool,
-}
-
-impl WorkerRunLease {
-    pub(super) fn token(&self) -> Option<i64> {
-        (!self.lost.is_cancelled()).then_some(self.token)
-    }
-    pub(super) fn new(
-        home: &Path,
-        scope: &str,
-        matter: &str,
-        run: &str,
-        token: i64,
-        cancel: &CancellationToken,
-    ) -> Self {
-        let lost = CancellationToken::new();
-        let cancel = cancel.clone();
-        let heartbeat_lost = lost.clone();
-        let (beat_home, beat_scope, beat_matter, beat_run) = (
-            home.to_owned(),
-            scope.to_owned(),
-            matter.to_owned(),
-            run.to_owned(),
-        );
-        let heartbeat = spawn_lease_heartbeat(heartbeat_lost, cancel, move || {
-            crate::matter::beat_external_lease_status(
-                &beat_home,
-                &beat_scope,
-                &beat_matter,
-                &beat_run,
-                token,
-            )
-        });
-        Self {
-            home: home.to_owned(),
-            scope: scope.to_owned(),
-            run: run.to_owned(),
-            token,
-            lost,
-            heartbeat,
-            retain: false,
-        }
-    }
-
-    fn retain(&mut self) {
-        self.retain = true;
-    }
-}
-
-impl Drop for WorkerRunLease {
-    fn drop(&mut self) {
-        self.heartbeat.abort();
-        if !self.retain {
-            let _ = crate::matter::release_external_lease(
-                &self.home,
-                &self.scope,
-                &self.run,
-                self.token,
-            );
-        }
-    }
-}
-
-const LEASE_HEARTBEAT_PERIOD: Duration = Duration::from_secs(15);
-const LEASE_TTL_WINDOW: Duration = Duration::from_secs(60);
-const LEASE_SAFETY_MARGIN: Duration = Duration::from_secs(5);
-const LEASE_BUSY_BACKOFFS: [Duration; 3] = [
-    Duration::from_secs(3),
-    Duration::from_secs(6),
-    Duration::from_secs(10),
-];
-
-fn spawn_lease_heartbeat(
-    lost: CancellationToken,
-    cancel: CancellationToken,
-    mut beat: impl FnMut() -> peer_store::matter::LeaseBeatStatus + Send + 'static,
-) -> tokio::task::JoinHandle<()> {
-    use peer_store::matter::LeaseBeatStatus;
-    let mut last_ok = tokio::time::Instant::now();
-    tokio::spawn(async move {
-        let mut wait = LEASE_HEARTBEAT_PERIOD;
-        let mut busy_attempt = 0usize;
-        let mut next_tick = last_ok + wait;
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep_until(next_tick) => {}
-            }
-            if cancel.is_cancelled() {
-                break;
-            }
-            match beat() {
-                LeaseBeatStatus::Ok => {
-                    last_ok = tokio::time::Instant::now();
-                    busy_attempt = 0;
-                    wait = LEASE_HEARTBEAT_PERIOD;
-                    next_tick = last_ok + wait;
-                }
-                LeaseBeatStatus::TransientBusy => {
-                    let deadline = last_ok + LEASE_TTL_WINDOW.saturating_sub(LEASE_SAFETY_MARGIN);
-                    let now = tokio::time::Instant::now();
-                    if now >= deadline {
-                        lost.cancel();
-                        cancel.cancel();
-                        break;
-                    }
-                    let backoff =
-                        LEASE_BUSY_BACKOFFS[busy_attempt.min(LEASE_BUSY_BACKOFFS.len() - 1)];
-                    busy_attempt = busy_attempt.saturating_add(1);
-                    let remaining = deadline.saturating_duration_since(now);
-                    wait = backoff.min(remaining);
-                    next_tick = now + wait;
-                }
-                LeaseBeatStatus::FenceLost => {
-                    lost.cancel();
-                    cancel.cancel();
-                    break;
-                }
-            }
-        }
-    })
 }
 
 #[cfg(test)]

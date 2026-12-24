@@ -3015,6 +3015,10 @@ impl Host<'_> {
         }
     }
     async fn finish(&mut self) -> Result<Option<Value>, HostError> {
+        self.finish_execution(false).await
+    }
+
+    async fn finish_execution(&mut self, worker: bool) -> Result<Option<Value>, HostError> {
         let browsers = self.providers.close_browsers().await;
         // The shared loop and all model-observation callbacks have returned.
         // Closing admission cannot replace their actual completion.
@@ -3083,7 +3087,16 @@ impl Host<'_> {
         })();
         stopped?;
         self.release_worker_checkout()?;
-        let lifetime = billing?;
+        // Once the stop proof and checkout release are durable, an accounting
+        // error can only leave usage pending. Its own recovery record stays
+        // unacknowledged. It cannot undo a completed worker's file effects.
+        let lifetime = match billing {
+            Err(_) if worker => {
+                eprintln!("worker_usage_commit_pending");
+                None
+            }
+            other => other?,
+        };
         self.live
             .forget_ended(&self.identity)
             .map_err(|_| HostError("native_execution_stop_unproven"))?;

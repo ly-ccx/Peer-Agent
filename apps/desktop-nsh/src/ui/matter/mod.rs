@@ -23,6 +23,7 @@ mod associations;
 pub mod cards;
 pub mod detail_view;
 pub mod focus_slot;
+pub(crate) mod reconcile;
 pub mod task_workspace;
 mod timeline;
 

@@ -400,10 +400,12 @@ async fn read_projection_v1_live_route_and_registration_guard() {
         refreshed["attempts"][0]["version"],
         action["version"].as_u64().unwrap() + 1
     );
-    assert_eq!(receipt, json!({"status":"committed","receipt":a}));
+    assert_eq!(receipt["status"], "committed");
+    assert_eq!(receipt["receipt"], a);
+    assert_eq!(receipt["projection"]["attempts"], refreshed["attempts"]);
     assert_eq!(skip(&ctx, q.clone()).unwrap(), receipt);
     q["operationId"] = json!("new");
-    assert!(skip(&ctx, q).is_err());
+    assert_eq!(skip(&ctx, q).unwrap()["receipt"], a);
     let current = handler(&ctx, params).unwrap();
     assert_eq!(current["attempts"][0]["state"], "cancelled");
     assert_eq!(current["attempts"][0]["retryable"], false);

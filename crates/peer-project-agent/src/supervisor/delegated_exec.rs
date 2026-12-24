@@ -1060,7 +1060,7 @@ impl SessionSupervisor {
                         question,
                         worker_lease
                             .as_ref()
-                            .and_then(external_worker::WorkerRunLease::token),
+                            .and_then(super::worker_lease::WorkerRunLease::token),
                     )?;
                     path_lease_guard.keep_alive();
                     return Ok(outcome);
@@ -1329,7 +1329,7 @@ impl SessionSupervisor {
             if updated["delegationOrigin"]["matterId"].is_string() {
                 let token = worker_lease
                     .as_ref()
-                    .and_then(external_worker::WorkerRunLease::token);
+                    .and_then(super::worker_lease::WorkerRunLease::token);
                 self.persist_matter_terminal(&mut updated, token)?;
             } else {
                 self.persist_terminal_transition(&mut updated, "worker")?;

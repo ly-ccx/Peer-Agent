@@ -405,6 +405,9 @@ pub enum FailureSubjectV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum ActionSubject {
+    Matter {
+        matter_id: String,
+    },
     Gate {
         gate_id: String,
     },

@@ -2226,6 +2226,9 @@ impl ProjectHostRuntime {
                     ),
                 )
                 .await;
+                // The transaction already published settled. Do not delay the
+                // parent behind worktree cleanup or an unrelated matter pump.
+                rt.due_work.notify_one();
                 if joined.is_ok() && !cancel.is_cancelled() {
                     rt.host.settle_worker_matter_async(&ws, &cancel).await;
                     rt.due_work.notify_one();
@@ -2253,6 +2256,7 @@ impl ProjectHostRuntime {
                 if let Ok(mut active) = rt.active_workers.lock() {
                     active.remove(&sid);
                 }
+                rt.due_work.notify_one();
                 if let Some(mid) = bound_matter_id.as_deref() {
                     rt.emit_matter_changed(&ws, mid, 0);
                 }

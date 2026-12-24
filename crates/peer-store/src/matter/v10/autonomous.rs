@@ -460,14 +460,9 @@ impl MatterKernelV10 {
             }
         }
 
-        let delivery_contract: String = tx
-            .query_row(
-                "SELECT delivery_contract FROM matter_runs WHERE scope=?1 AND run_id=?2",
-                params![workspace, result.run_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| "code_patch".to_owned());
+        let (delivery_contract,reader):(String,bool)=tx.query_row(
+            "SELECT delivery_contract,execution_mode='read_only' FROM matter_runs WHERE scope=?1 AND run_id=?2",
+            params![workspace,result.run_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let failure_reason_code = extract_failure_reason_code(&result.verification_json);
         let worktree_fingerprint = extract_worktree_fingerprint(&result.verification_json);
         let interrupted_reason = classify_non_idle_interruption(
@@ -475,6 +470,14 @@ impl MatterKernelV10 {
             &result.verification_status,
             failure_reason_code.as_deref(),
         )
+        .filter(|reason| {
+            !(*reason == "engine_interrupted"
+                && (reader
+                    || matches!(
+                        failure_reason_code.as_deref(),
+                        Some("owner_reconciled" | "clean_checkout")
+                    )))
+        })
         .map(str::to_owned);
 
         let chain_total = prior_hops.len() as u32;

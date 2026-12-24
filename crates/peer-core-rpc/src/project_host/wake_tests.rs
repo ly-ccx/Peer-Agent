@@ -126,15 +126,15 @@ async fn heartbeat_fences_panicked_attempt_and_keeps_other_workspaces_running() 
     runtime.due_work.notify_one();
     wait_terminal(home.path(), "interrupted").await;
     wait_terminal(home.path(), "after-heartbeat").await;
-    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    // The panic was in model loading, before dispatch. The effect ledger
+    // proves no write was in flight, so queued input can progress once.
+    wait_terminal(home.path(), "coalesced").await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
     assert_eq!(attempt(home.path(), "after-heartbeat").0, "failed");
-    // A panic is not a receipt proving rejection. Keep subsequent input durable
-    // behind this conversation’s unknown attempt until reconciliation.
-    assert_eq!(
-        attempt(home.path(), "coalesced"),
-        ("queued".into(), None, 0)
-    );
-    assert_eq!(attempt(home.path(), "interrupted").0, "effect_unknown");
+    assert_eq!(attempt(home.path(), "coalesced").0, "failed");
+    let interrupted = attempt(home.path(), "interrupted");
+    assert_eq!(interrupted.0, "failed");
+    assert_eq!(interrupted.2, 1);
     engine.shutdown_and_drain().await;
 }
 
@@ -1066,8 +1066,8 @@ for raw in sys.stdin:
     wait_terminal(home.path(), "denied-input").await;
     let before = history();
     let (state, original, retryable) = attempt(home.path(), "denied-input");
-    assert_eq!(state, "effect_unknown", "{before:?}");
-    assert_eq!(retryable, 0);
+    assert_eq!(state, "failed", "{before:?}");
+    assert_eq!(retryable, 1);
     let original = original.unwrap();
     assert!(!before.iter().any(|row| row["kind"] == "agent_reply"));
     assert!(
@@ -1092,6 +1092,11 @@ for raw in sys.stdin:
             .unwrap(),
         0
     );
+    // Preserve coverage for pre-r45b denial rows and the unrelated inbox
+    // gate. Replay the exact historic classification after asserting that
+    // fresh denials no longer enter it.
+    assert_eq!(rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap()
+        .execute("UPDATE turn_attempts SET state='effect_unknown',retryable=0 WHERE input_id='denied-input' AND state='failed'",[]).unwrap(),1);
     probe_unknown_inbox(home.path(), workspace, &conversation);
     for pass in 0..5 {
         if pass == 1 {

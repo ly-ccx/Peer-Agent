@@ -878,7 +878,20 @@ async fn blocked_candidates_never_send_verifier_http() {
         sup.persist_matter_terminal(&mut copy, Some(lease.fencing_token))
             .unwrap();
         if case == "missing" {
-            assert_eq!(copy["delegationOrigin"]["runtimeOutcome"], "unknown");
+            let k = peer_store::matter::v10::MatterKernelV10::open_live(&sup.data_home).unwrap();
+            let current = k
+                .resolve_run_authority(&f.scope, session, 0, 1)
+                .unwrap()
+                .unwrap();
+            let run = &current.run;
+            let context = k
+                .read_task_turn_context(&f.scope, &run.matter_id, &run.run_id, 0, Some(1), 1)
+                .unwrap();
+            let result = context.result.unwrap();
+            assert_eq!(run.state, "settled");
+            assert_eq!(result.execution_outcome, "failed");
+            assert_eq!(result.verification_status, "skipped");
+            assert_eq!(context.target.unwrap().kind, "settled");
         } else {
             let persisted = sup.find_plan_by_session(&f.scope, session).unwrap();
             let error = sup

@@ -185,7 +185,9 @@ impl MatterKernelV10 {
             }
             if let Some(token)=token {
                 let evidence=hash(&serde_json::to_vec(&(Option::<String>::None,receipt,digest,outcome))?);
-                return r.settle(db,op,&evidence,outcome,token,"skipped")
+                let result=r.settle(db,op,&evidence,outcome,token,"skipped")?;
+                if let Some(code)=proof.failure_code {results::record_review(db,&result,1,"skipped",&json!({"failureReasonCode":code}))?;}
+                return Ok(result)
             }
             one(db.execute("UPDATE matter_runs SET state='settled',ended_at=?,version=version+1 WHERE run_id=? AND state='reserved' AND version=? AND started_at IS NULL",
                 params![f.now,r.run,r.version])?)?;
@@ -213,6 +215,7 @@ impl MatterKernelV10 {
             if !matches!(r.check(db,op.fence.workspace)?.as_str(),"reserved"|"running"|"waiting"|"stopping") {
                 return Err(Error::Conflict)
             }
+            if let Some(result)=worker_recovery::interrupt_reader(db,op,r,"worker_exit_unconfirmed")? {return Ok(result)}
             one(db.execute("UPDATE matter_runs SET state='effect_unknown',version=version+1 WHERE run_id=? AND version=?",params![r.run,r.version])?)?;
             notify_unknown(db,op.fence,r.matter,r.run)?;
             Ok(r.run.to_owned())

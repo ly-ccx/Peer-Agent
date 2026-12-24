@@ -547,6 +547,12 @@ mod fair_delivery_tests {
         host.ensure_lease(&scope).unwrap();
         let parent = profile.agent_conversation_id.unwrap();
         let service = MatterService::new(home.path());
+        crate::matter::adr164_wave_a_tests::set_access(
+            home.path(),
+            &scope,
+            &parent,
+            peer_protocol::LocalAccessLevel::FullLocal,
+        );
         let opened = service
             .dispatch_supervised(
                 host.supervisor(),
@@ -559,7 +565,7 @@ mod fair_delivery_tests {
                 },
                 &json!({"operationId":"dispatch", "title":"Check the specification",
                 "goal":"Verify the assigned work", "doneMeans":"Verification complete",
-                "deliveryContract":"research_report","specBody":"The specification is available here.", "isolation":"none"}),
+                "taskKind":"ops","accessMode":"workspace_write","workspaceBinding":"in_place","specBody":"Edit a file and report."}),
             )
             .unwrap();
 

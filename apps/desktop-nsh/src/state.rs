@@ -83,6 +83,7 @@ mod startup;
 pub mod subagent_roster;
 pub(crate) mod usage_refresh;
 mod workbench;
+pub(crate) mod worker_recovery;
 mod worker_view;
 
 /// Active top-level presentation mode for the desktop shell.

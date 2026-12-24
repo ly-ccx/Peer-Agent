@@ -783,14 +783,22 @@ impl DirectTurnToolExecutor<'_> {
         Ok(result)
     }
 
-    pub async fn finish(mut self) -> Result<(), HostError> {
+    pub async fn finish(self) -> Result<(), HostError> {
+        self.finish_checked(false).await
+    }
+
+    pub async fn finish_worker(self) -> Result<(), HostError> {
+        self.finish_checked(true).await
+    }
+
+    async fn finish_checked(mut self, worker: bool) -> Result<(), HostError> {
         if self.host.browser_dialog.is_some() {
             self.host.owned.cancel();
             let _ = self.host.finish_browser_dialog(false).await;
             let _ = self.host.finish().await;
             return Err(HostError("execution_outcome_unknown"));
         }
-        self.host.finish().await?;
+        self.host.finish_execution(worker).await?;
         Ok(())
     }
 }

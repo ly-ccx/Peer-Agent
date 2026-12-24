@@ -399,6 +399,10 @@ fn matter_row(
                 .whitespace_nowrap()
                 .text_color(p.graphite_fade),
             )
+            .child(super::matter::reconcile::button(
+                theme,
+                item.matter_id.clone(),
+            ))
             .child(peer_icon(PeerIconName::ChevronRight, 13.0, p.graphite_fade)),
     )
 }

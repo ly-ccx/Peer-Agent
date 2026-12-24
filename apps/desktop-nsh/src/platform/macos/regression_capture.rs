@@ -290,6 +290,10 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
             "r34-task-workspace-four-identities-live-paper-2x.png",
             "r34-task-workspace-four-identities-live-obsidian-2x.png",
         ),
+        "r34-task-workspace-parent-completed-delivery" => (
+            "r34-task-workspace-parent-completed-delivery-paper-2x.png",
+            "r34-task-workspace-parent-completed-delivery-obsidian-2x.png",
+        ),
         "r34-task-workspace-completed-delivery" => (
             "r34-task-workspace-completed-delivery-paper-2x.png",
             "r34-task-workspace-completed-delivery-obsidian-2x.png",
@@ -1712,6 +1716,69 @@ fn prepare_r28(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
     }
     composer_capture::prepare_actions(s, dir);
     let ws = s.bots[1].workspace_id.clone();
+    if suite == "r34-task-workspace-parent-completed-delivery" {
+        use crate::rpc::{
+            LocalizedText, MatterPresentationPhase as Phase, MatterPresentationTone as Tone,
+            MatterPresentationV1, MatterProjectionItem,
+        };
+        let bot = &mut s.bots[1];
+        bot.active_sessions.clear();
+        bot.preview = "已收到盘点报告，正在核查两项临时目录。".into();
+        let projection = s.projections.get_mut(&ws).unwrap();
+        projection.wire.actions.clear();
+        projection.wire.rail.clear();
+        projection.wire.archived_total = Some(1);
+        projection.items = [
+            (
+                6,
+                "核查两项临时目录的用途",
+                Phase::Running,
+                Tone::Active,
+                "进行中",
+                "Running",
+            ),
+            (
+                5,
+                "盘点本机开发缓存与临时目录",
+                Phase::Done,
+                Tone::Good,
+                "已完成",
+                "Completed",
+            ),
+        ]
+        .into_iter()
+        .map(|(n, title, phase, tone, zh, en)| MatterProjectionItem {
+            matter_id: format!("m-{n}"),
+            number: Some(n),
+            title: title.into(),
+            display: Some(LocalizedText {
+                zh: format!("#{n} {title}"),
+                en: format!("#{n} {title}"),
+            }),
+            archived: n == 5,
+            presentation: Some(MatterPresentationV1 {
+                phase,
+                tone,
+                badge_label: LocalizedText {
+                    zh: zh.into(),
+                    en: en.into(),
+                },
+                detail_line: None,
+                duration_ms: (n == 5).then_some(12600),
+            }),
+            ..Default::default()
+        })
+        .collect();
+        let c = s.conversations.get_mut(&ws).unwrap();
+        c.messages=crate::rpc::decode_read_conversation(
+            serde_json::from_value(json!({"ok":true,"messages":[
+                {"id":"goal","kind":"user_input","createdAt":"2026-12-25T00:00:00Z","content":"请先盘点开发缓存和临时目录，整理一份清理建议。先不要删除文件。"},
+                {"id":"dispatch","kind":"agent_reply","createdAt":"2026-12-25T00:00:03Z","content":"我已把只读盘点交给子任务 #5，等报告返回后会核对哪些目录仍在使用。"},
+                {"id":"wake","kind":"agent_reply","createdAt":"2026-12-25T00:00:19Z","content":"已收到 #5 的盘点报告。我复核了仍在使用的目录，已将它们从清理建议中排除。\n\n可以优先查看已归档版本的构建缓存。临时目录中还有两项用途不明，我已派发 #6 做只读核查。所有文件均已保留。"}
+            ]})).unwrap()
+        ).messages.into();
+        return;
+    }
     if suite == "r28-link-notice" {
         s.command_error = Some("未找到文件：worktree_fences.rs，请检查工作区和文件路径。".into());
         return;

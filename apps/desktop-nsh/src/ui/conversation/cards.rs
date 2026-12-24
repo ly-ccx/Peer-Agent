@@ -963,6 +963,10 @@ pub fn matter_anchor_card(
                             .text_color(p.graphite_mute),
                     )
                 })
+                .child(crate::ui::matter::reconcile::button(
+                    theme,
+                    anchor.matter_id,
+                ))
                 .child(peer_icon(PeerIconName::ChevronRight, 13.0, p.graphite_mute)),
         )
 }

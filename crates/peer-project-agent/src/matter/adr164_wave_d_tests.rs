@@ -186,7 +186,7 @@ fn r08_v2_1_two_partition_bounded_projection_no_invisibility_and_cursor_paginati
             );
         }
 
-        // 8 active / unclosed Matters with DELIBERATELY OLDER timestamps (1_600_000_001_000 .. +8s)
+        // 7 active / unclosed Matters and 1 archived historical unknown with DELIBERATELY OLDER timestamps (1_600_000_001_000 .. +8s)
         // — far older than ALL 165 closed Matters! None of them may EVER be hidden/truncated.
         let old_base = 1_600_000_000_000_i64;
 
@@ -214,21 +214,21 @@ fn r08_v2_1_two_partition_bounded_projection_no_invisibility_and_cursor_paginati
         )
         .unwrap();
 
-        // 4. delivered matter with effect_unknown run
+        // 4. Delivered matter with a historical unknown. Its run stays auditable in the archive.
         tx.execute(
             "INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,brief_revision,brief_json,status,delivery_contract,changed_at,created_at,delivery_json)
-             VALUES('m-act-4',?1,?2,?3,4,1,?4,'delivered','code_patch',?5,?5,'{\"summary\":\"partial\"}')",
-            params![scope, bot_id, logical, empty_brief_json("m-act-4", 4, "delivered", "2025-01-01T00:00:04Z", ""), old_base + 4],
+             VALUES('m-closed-history',?1,?2,?3,4,1,?4,'delivered','code_patch',?5,?5,'{\"summary\":\"partial\"}')",
+            params![scope, bot_id, logical, empty_brief_json("m-closed-history", 4, "delivered", "2025-01-01T00:00:04Z", ""), old_base + 4],
         )
         .unwrap();
         tx.execute(
-            "INSERT INTO matter_session_owners VALUES(?1,'s-act-4','m-act-4')",
+            "INSERT INTO matter_session_owners VALUES(?1,'s-act-4','m-closed-history')",
             [scope],
         )
         .unwrap();
         tx.execute(
             "INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,execution_mode,isolation,delivery_contract,contract_json,contract_digest,state,started_at)
-             VALUES('r-act-4',?1,'m-act-4',1,'s-act-4',0,1,'write','none','code_patch','{}','d4','effect_unknown',?2)",
+             VALUES('r-act-4',?1,'m-closed-history',1,'s-act-4',0,1,'write','none','code_patch','{}','d4','effect_unknown',?2)",
             params![scope, old_base + 4],
         )
         .unwrap();
@@ -342,10 +342,11 @@ fn r08_v2_1_two_partition_bounded_projection_no_invisibility_and_cursor_paginati
         )
         .unwrap();
 
-    // Partition 1: 100% of all 8 active/unclosed Matters are returned regardless of old timestamps.
-    assert_eq!(snap.active_matter_count, 8);
+    // Partition 1: 100% of all 7 active/unclosed Matters are returned regardless of old timestamps.
+    assert_eq!(snap.active_matter_count, 7);
     let snap_ids: BTreeSet<&str> = snap.matters.iter().map(|m| m.matter_id.as_str()).collect();
-    for i in 1..=8 {
+    assert!(!snap_ids.contains("m-closed-history"));
+    for i in [1, 2, 3, 5, 6, 7, 8] {
         let id = format!("m-act-{i}");
         assert!(
             snap_ids.contains(id.as_str()),
@@ -354,12 +355,12 @@ fn r08_v2_1_two_partition_bounded_projection_no_invisibility_and_cursor_paginati
     }
 
     // Partition 2: Closed window strictly bounded to DEFAULT_CLOSED_MATTER_WINDOW (30).
-    assert_eq!(snap.matters.len(), 8 + DEFAULT_CLOSED_MATTER_WINDOW);
-    assert_eq!(snap.archived_total, 165);
+    assert_eq!(snap.matters.len(), 7 + DEFAULT_CLOSED_MATTER_WINDOW);
+    assert_eq!(snap.archived_total, 166);
     assert!(snap.has_more_archived);
     assert!(snap.next_archived_cursor.is_some());
 
-    // Child tables strictly pruned to selected matter_ids (ZERO leakage from 135 excluded archived matters).
+    // Child tables strictly pruned to selected matter_ids (ZERO leakage from 136 excluded archived matters).
     assert!(
         snap.runs
             .iter()
@@ -398,8 +399,8 @@ fn r08_v2_1_two_partition_bounded_projection_no_invisibility_and_cursor_paginati
         locale: "zh".to_owned(),
     };
     let proj = read_projection_v1(&kernel, main, &req, vec![]).unwrap();
-    assert_eq!(proj.items.len(), 8 + DEFAULT_CLOSED_MATTER_WINDOW);
-    assert_eq!(proj.archived_total, Some(165));
+    assert_eq!(proj.items.len(), 7 + DEFAULT_CLOSED_MATTER_WINDOW);
+    assert_eq!(proj.archived_total, Some(166));
     assert_eq!(proj.has_more_archived, Some(true));
     assert!(proj.next_archived_cursor.is_some());
     assert!(
@@ -409,7 +410,7 @@ fn r08_v2_1_two_partition_bounded_projection_no_invisibility_and_cursor_paginati
         "open decision gate on oldest active matter must reach ProjectionBar actions"
     );
 
-    // Deterministic cursor pagination traverses ALL remaining 135 archived Matters with 0 duplicates, 0 gaps,
+    // Deterministic cursor pagination traverses ALL remaining 136 archived Matters with 0 duplicates, 0 gaps,
     // and authoritative MatterPresentationV1 on every single row!
     let mut seen_closed: BTreeSet<String> = snap
         .matters
@@ -446,8 +447,9 @@ fn r08_v2_1_two_partition_bounded_projection_no_invisibility_and_cursor_paginati
             assert!(page.next_cursor.is_none());
         }
     }
-    assert_eq!(extra_count, 135);
-    assert_eq!(seen_closed.len(), 165);
+    assert_eq!(extra_count, 136);
+    assert_eq!(seen_closed.len(), 166);
+    assert!(seen_closed.contains("m-closed-history"));
 }
 
 #[test]

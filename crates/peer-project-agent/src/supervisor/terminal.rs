@@ -53,7 +53,7 @@ impl SessionSupervisor {
         &self,
         plan: &Value,
         cancel: &CancellationToken,
-    ) -> Result<Option<external_worker::WorkerRunLease>, ProjectError> {
+    ) -> Result<Option<super::worker_lease::WorkerRunLease>, ProjectError> {
         let origin = &plan["delegationOrigin"];
         let Some(matter) = origin["matterId"].as_str() else {
             return Ok(None);
@@ -63,7 +63,7 @@ impl SessionSupervisor {
         let lease = MatterStore::new(&self.data_home)
             .claim_preflight_worker(&proof, chrono::Utc::now().timestamp_millis())
             .map_err(|_| unconfirmed())?;
-        Ok(Some(external_worker::WorkerRunLease::new(
+        Ok(Some(super::worker_lease::WorkerRunLease::new(
             &self.data_home,
             workspace,
             matter,
@@ -273,27 +273,22 @@ impl SessionSupervisor {
                     && s.len() <= 96
                     && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             });
+        // An observed clean exit with missing/invalid delivery is a failed
+        // contract. Never infer an unobserved write from an artifact error.
+        let delivery_missing = outcome == "completed" && report.is_none() && !uncertain;
+        let (kind, failure_reason_code) = if delivery_missing {
+            (
+                token.map(|lease_token| WorkerFailed { lease_token }),
+                Some("delivery_unavailable"),
+            )
+        } else {
+            (kind, failure_reason_code)
+        };
         self.release_path_lease(session);
         if let (Some(report), Some(lease_token)) = (report, token) {
-            // Collect host evidence and optional worktree facts BEFORE settle_run so no
-            // subprocess latency sits between settle_run (which wakes the scheduler) and
-            // record_verification (which CAS-updates matter_results version=1).
             let inspection = self.inspect_candidate_details(plan);
             let mut refs = self.indexed_evidence_refs_for_plan(plan);
             refs.insert(format!("artifact:sha256:{}", report.sha256));
-            let result = k
-                .settle_run(
-                    op,
-                    run,
-                    db::Evidence {
-                        report_digest: &report.sha256,
-                        commit: plan["matterResultGit"]["commit"].as_str(),
-                        evidence_refs: refs.into_iter().collect(),
-                        outcome,
-                        lease_token,
-                    },
-                )
-                .map_err(|_| unconfirmed())?;
             let mut review = plan["verificationV2"].clone();
             if outcome == "completed"
                 && review.is_null()
@@ -357,24 +352,20 @@ impl SessionSupervisor {
             {
                 verified["failureReasonCode"] = json!(code);
             }
-            k.record_verification(
-                db::Operation {
-                    fence,
-                    key: &format!("review:{result}"),
+            k.settle_reviewed(
+                op,
+                run,
+                db::Evidence {
+                    report_digest: &report.sha256,
+                    commit: plan["matterResultGit"]["commit"].as_str(),
+                    evidence_refs: refs.into_iter().collect(),
+                    outcome,
+                    lease_token,
                 },
-                db::Run {
-                    version: run.version + 1,
-                    ..run
-                },
-                &result,
-                1,
-                status,
-                &verified,
+                Some((status, &verified)),
             )
             .map_err(|_| unconfirmed())?;
-        } else if let Some(kind) = kind.filter(|_| {
-            !uncertain && origin["reportPath"].is_null() && origin["reportRegisterError"].is_null()
-        }) {
+        } else if let Some(kind) = kind.filter(|_| !uncertain) {
             let digest = sha256_json(&json!([
                 workspace,
                 matter,
@@ -407,32 +398,8 @@ impl SessionSupervisor {
                 proof,
             )
             .map_err(|_| unconfirmed())?;
-            let settled_id = k
-                .terminate_without_report(op, run, &receipt, proof)
+            k.terminate_without_report(op, run, &receipt, proof)
                 .map_err(|_| unconfirmed())?;
-            let produces_result = matches!(
-                kind,
-                ParkedCancelled { .. }
-                    | WorkerFailed { .. }
-                    | WorkerCancelled { .. }
-                    | WorkerInterrupted { .. }
-            );
-            if produces_result && let Some(code) = failure_reason_code {
-                let _ = k.record_verification(
-                    db::Operation {
-                        fence,
-                        key: &format!("review-term:{settled_id}"),
-                    },
-                    db::Run {
-                        version: run.version + 1,
-                        ..run
-                    },
-                    &settled_id,
-                    1,
-                    "skipped",
-                    &json!({ "failureReasonCode": code }),
-                );
-            }
         } else {
             k.retain_unknown_execution(
                 db::Operation {
@@ -442,7 +409,12 @@ impl SessionSupervisor {
                 run,
             )
             .map_err(|_| unconfirmed())?;
-            plan["delegationOrigin"]["runtimeOutcome"] = json!("unknown");
+            plan["delegationOrigin"]["runtimeOutcome"] =
+                json!(if row.execution_mode == "read_only" {
+                    "interrupted"
+                } else {
+                    "unknown"
+                });
             return Ok(());
         }
         if origin["runtimeOutcome"] != "unknown" && external_worker::external(plan) {
@@ -457,7 +429,7 @@ impl SessionSupervisor {
 }
 
 #[test]
-fn host_failure_without_report_records_real_exit_or_retains_fence() {
+fn host_failure_without_report_records_real_exit_or_read_only_interruption() {
     for confirmed in [true, false] {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
@@ -482,17 +454,16 @@ fn host_failure_without_report_records_real_exit_or_retains_fence() {
             .persist_matter_terminal(&mut plan, confirmed.then_some(1))
             .unwrap();
         let context = k
-            .read_task_turn_context(w, "m", "r", 0, confirmed.then_some(1), 1)
+            .read_task_turn_context(w, "m", "r", 0, Some(1), 1)
             .unwrap();
-        if confirmed {
-            let result = context.result.unwrap();
-            assert_eq!(result.execution_outcome, "failed");
-            assert_eq!(result.verification_status, "skipped");
-            assert_eq!(context.target.unwrap().kind, "settled");
-        } else {
-            assert_eq!(context.authority.run.state, "effect_unknown");
-            assert!(context.result.is_none());
-        }
+        assert_eq!(context.authority.run.state, "settled");
+        let result = context.result.unwrap();
+        assert_eq!(
+            result.execution_outcome,
+            if confirmed { "failed" } else { "interrupted" }
+        );
+        assert_eq!(result.verification_status, "skipped");
+        assert_eq!(context.target.unwrap().kind, "settled");
         assert!(plan["delegationOrigin"]["terminalEvent"].is_null());
     }
 }

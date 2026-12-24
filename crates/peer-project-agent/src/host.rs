@@ -786,4 +786,5 @@ mod queries;
 mod user_input;
 mod wake_turn;
 mod worker_launch;
+mod worker_recovery;
 mod workspace_lease;

@@ -450,6 +450,36 @@ pub fn matter_detail_card(
             })
         }));
     }
+    if detail
+        .presentation
+        .as_ref()
+        .is_some_and(|p| p.phase == crate::rpc::MatterPresentationPhase::EffectUnknown)
+    {
+        let zh = locale.is_zh();
+        let summary = match (&detail.worktree_facts, zh) {
+            (Some(w), true) => format!(
+                "隔离目录有 {} 个提交、{} 项未提交改动。核对后交由主 Bot 继续，不会自动合并。",
+                w.ahead_commits,
+                w.total_dirty()
+            ),
+            (Some(w), false) => format!(
+                "{} commits and {} pending changes. Return to the bot for review without merging.",
+                w.ahead_commits,
+                w.total_dirty()
+            ),
+            (None, true) => "未收到完整的执行回执。核对后交由主 Bot 继续，已有改动会保留。".into(),
+            (None, false) => {
+                "Execution was not confirmed. Existing changes will be preserved for review.".into()
+            }
+        };
+        right = right
+            .child(
+                text(summary)
+                    .text_size(px(crate::ui::theme::FONT_SIZE_META))
+                    .text_color(p.graphite_base),
+            )
+            .child(super::reconcile::button(theme, detail.matter_id.clone()));
+    }
     right = right.when(
         !detail.fenced_sessions.is_empty() || detail.cancel_settling,
         |v| {

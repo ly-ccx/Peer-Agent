@@ -2138,3 +2138,6 @@ async fn r42_cancelled_run_breaker_projects_needs_you_and_stays_active_on_resume
     );
     engine.shutdown_and_drain().await;
 }
+
+#[cfg(unix)]
+mod worker_closure;

@@ -1,0 +1,275 @@
+//! Recover the current authorized slot only. Never replay a tool or alter an
+//! existing result, a retired slot, a checkout or its independent stop fence.
+use super::*;
+
+pub(super) fn interrupt_reader(
+    db: &Connection,
+    op: Operation,
+    r: Run,
+    reason: &str,
+) -> Result<Option<String>> {
+    let state: Option<String> = db
+        .query_row(
+            "SELECT state FROM authorized_run_slots
+         WHERE scope=? AND matter_id=? AND run_id=? AND epoch=? AND version=?
+           AND execution_mode='read_only'
+           AND state IN ('reserved','running','waiting','stopping')",
+            params![op.fence.workspace, r.matter, r.run, r.epoch, r.version],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(state) = state else { return Ok(None) };
+    db.execute("UPDATE matter_run_leases SET state='expired',updated_at=? WHERE matter_id=? AND run_id=? AND follow_up_epoch=? AND state='active'",params![op.fence.now,r.matter,r.run,r.epoch])?;
+    let digest = hash(&serde_json::to_vec(&(r, reason, op.key))?);
+    let result = r.finish_released(db, op, &digest, "interrupted", "skipped", &state)?;
+    results::record_review(
+        db,
+        &result,
+        1,
+        "skipped",
+        &json!({"failureReasonCode":reason}),
+    )?;
+    Ok(Some(result))
+}
+
+pub struct UnconfirmedWorker {
+    pub matter: String,
+    pub revision: i64,
+    pub run: String,
+    pub session: String,
+    pub epoch: i64,
+    pub plan: String,
+    pub resume: String,
+    pub read_only: bool,
+    pub isolation: String,
+    pub binding: Option<String>,
+}
+
+impl MatterKernelV10 {
+    pub fn unconfirmed_workers(
+        &self,
+        workspace: &str,
+        bot: &str,
+        logical: &str,
+    ) -> Result<Vec<UnconfirmedWorker>> {
+        let mut query = self.db.prepare(
+            "SELECT m.matter_id,m.revision,r.run_id,r.session_id,r.epoch,
+            c.plan_id,c.resume_json,r.execution_mode='read_only',r.isolation,x.resource_json
+          FROM matters m JOIN authorized_run_slots r USING(scope,matter_id)
+          JOIN worker_plan_heads h USING(run_id) JOIN worker_checkpoints c USING(run_id,plan_id)
+          LEFT JOIN run_resources x USING(run_id)
+          WHERE m.scope=? AND m.owner_bot_id=? AND m.logical_conversation_id=? AND m.status='in_progress'
+          AND m.active_run_id=r.run_id AND r.state='effect_unknown' AND (r.started_at IS NOT NULL OR r.execution_mode='read_only') AND NOT EXISTS(SELECT 1 FROM matter_results WHERE run_id=r.run_id)
+          AND NOT EXISTS(SELECT 1 FROM matter_run_leases WHERE run_id=r.run_id AND state='active' AND heartbeat_at_ms+ttl_ms>?)",
+        )?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let rows = query.query_map(params![workspace, bot, logical, now], |row| {
+            Ok(UnconfirmedWorker {
+                matter: row.get(0)?,
+                revision: row.get(1)?,
+                run: row.get(2)?,
+                session: row.get(3)?,
+                epoch: row.get(4)?,
+                plan: row.get(5)?,
+                resume: row.get(6)?,
+                read_only: row.get(7)?,
+                isolation: row.get(8)?,
+                binding: row.get(9)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+pub enum WorkerResolution<'a> {
+    RecoveredReport(&'a crate::WrittenArtifact),
+    InterruptedReader,
+    CleanCheckout,
+    OwnerAcknowledged,
+}
+
+impl MatterActor {
+    pub fn reconcile_worker(
+        &self,
+        op: Operation,
+        bot: &str,
+        logical: &str,
+        matter: &str,
+        revision: i64,
+        resolution: WorkerResolution<'_>,
+    ) -> Result<String> {
+        let f = op.fence;
+        let (reason, report) = match resolution {
+            WorkerResolution::RecoveredReport(artifact) => ("recovered_report", Some(artifact)),
+            WorkerResolution::InterruptedReader => ("interrupted_reader", None),
+            WorkerResolution::CleanCheckout => ("clean_checkout", None),
+            WorkerResolution::OwnerAcknowledged => ("owner_reconciled", None),
+        };
+        let fingerprint = (bot, logical, revision, reason, report.map(|a| &a.sha256));
+        let apply = |db: &Connection| -> Result<String> {
+            super::super::erasure::check_pending(db).map_err(|_| Error::Fenced)?;
+            let mut blocked = db.prepare(
+                    "SELECT 1 FROM data_migration_markers WHERE workspace_id=? AND state IN ('copying','quarantined')
+                     UNION ALL SELECT 1 FROM legacy_map WHERE workspace_id=? AND disposition='unknown'",
+                )?;
+            if blocked.exists(params![f.workspace, f.workspace])? {
+                return Err(Error::Fenced);
+            }
+            let confirmed = matches!(resolution, WorkerResolution::OwnerAcknowledged);
+            let (run, epoch, version, session, reader, isolation): (String, i64, i64, String, bool, String) = db.query_row(
+                    "SELECT r.run_id,r.epoch,r.version,r.session_id,r.execution_mode='read_only',r.isolation
+                    FROM authorized_run_slots r JOIN matters m USING(scope,matter_id)
+                    JOIN logical_conversations l ON l.logical_conversation_id=m.logical_conversation_id AND l.workspace_id=m.scope AND l.bot_id=m.owner_bot_id
+                    WHERE m.scope=?1 AND m.owner_bot_id=?2 AND m.logical_conversation_id=?3 AND m.matter_id=?4 AND m.revision=?5
+                    AND m.status='in_progress' AND m.active_run_id=r.run_id AND r.state='effect_unknown' AND (r.started_at IS NOT NULL OR r.execution_mode='read_only')
+                    AND NOT EXISTS(SELECT 1 FROM matter_results WHERE run_id=r.run_id)
+                    AND NOT EXISTS(SELECT 1 FROM matter_run_leases WHERE run_id=r.run_id AND state='active' AND heartbeat_at_ms+ttl_ms>?6 AND ?7=0)
+                    AND NOT EXISTS(SELECT 1 FROM worker_mailbox WHERE run_id=r.run_id AND (kind='settled' OR state IN ('leased','unknown')))
+                    AND NOT EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND subject_id IN (?4,r.run_id,r.session_id) AND state IN ('pending','unknown'))",
+                    params![f.workspace,bot,logical,matter,revision,f.now,confirmed],
+                    |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
+                ).optional()?.ok_or(Error::Conflict)?;
+            if (matches!(
+                resolution,
+                WorkerResolution::RecoveredReport(_) | WorkerResolution::InterruptedReader
+            ) && !reader)
+                || (matches!(resolution, WorkerResolution::CleanCheckout)
+                    && (reader || isolation != "worktree"))
+            {
+                return Err(Error::Conflict);
+            }
+            let r = Run {
+                matter,
+                run: &run,
+                epoch,
+                version,
+            };
+            let mut review = json!({"failureReasonCode":reason});
+            let (outcome, digest) = if let Some(a) = report {
+                if a.relative_path != format!("runs/{session}/report.md")
+                    || a.bytes == 0
+                    || a.sha256.len() != 64
+                {
+                    return Err(Error::Invalid);
+                }
+                db.execute("INSERT INTO matter_artifacts(matter_id,kind,run_id,version,relative_path,sha256,bytes,created_at) VALUES(?,'report',?,?,?,?,?,?)",
+                        params![matter,session,epoch+1,a.relative_path,a.sha256,a.bytes,crate::lease::stamp(f.now).map_err(|_|Error::Invalid)?])?;
+                let refs = json!([format!("artifact:sha256:{}", a.sha256)]);
+                one(db.execute(
+                        "UPDATE worker_checkpoints
+                         SET progress_json=json_set(progress_json,'$.evidenceRefs',json(?)),version=version+1,updated_at=?
+                         WHERE run_id=? AND plan_id=(SELECT plan_id FROM worker_plan_heads WHERE run_id=?)",
+                        params![refs.to_string(),f.now,run,run],
+                    )?)?;
+                review = json!({"recovery":"matched_terminal_report"});
+                (
+                    "completed",
+                    hash(&serde_json::to_vec(&(
+                        &a.sha256,
+                        Option::<String>::None,
+                        refs,
+                        "completed",
+                    ))?),
+                )
+            } else {
+                (
+                    "interrupted",
+                    hash(&serde_json::to_vec(&(r, reason, op.key))?),
+                )
+            };
+            db.execute("UPDATE matter_run_leases SET state='expired',updated_at=? WHERE run_id=? AND state='active' AND (heartbeat_at_ms+ttl_ms<=? OR ?)",params![f.now,run,f.now,confirmed])?;
+            let result =
+                r.finish_released(db, op, &digest, outcome, "skipped", "effect_unknown")?;
+            results::record_review(db, &result, 1, "skipped", &review)?;
+            one(db.execute("UPDATE matters SET revision=revision+1,changed_at=? WHERE scope=? AND matter_id=? AND revision=?",params![f.now,f.workspace,matter,revision])?)?;
+            Ok(result)
+        };
+        self.with_writer(Some(bot), |conn| {
+            let value = MatterKernelV10::write_on(
+                conn,
+                op,
+                "reconcile_worker",
+                Some(matter),
+                fingerprint,
+                apply,
+            );
+            let dirty = value.is_ok();
+            Ok((value, dirty))
+        })
+        .map_err(|_| Error::Unknown)?
+    }
+}
+
+impl MatterKernelV10 {
+    /// This generation is committed to the local, atomic handoff. It will
+    /// never execute the fallback model call. Older and direct claims lack
+    /// this proof even when there is no external CLI transport record.
+    pub fn mark_local_wake_claim(
+        &mut self,
+        f: Fence,
+        run: &str,
+        epoch: i64,
+        seq: i64,
+        generation: i64,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        f.check(&tx)?;
+        let key = hash(json!([run, epoch, seq, generation]).to_string().as_bytes());
+        one(tx.execute(
+            "INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,state,subject_id,receipt_json,updated_at_ms)
+             SELECT r.scope,'worker-wake',?1,'local_handoff',?1,'committed',r.matter_id,'{}',?2
+             FROM authorized_run_slots r JOIN worker_mailbox b USING(matter_id,run_id,epoch)
+             WHERE r.scope=?3 AND r.run_id=?4 AND r.epoch=?5 AND b.seq=?6 AND b.lease_generation=?7
+             AND b.kind='settled' AND b.state='leased' AND b.lease_owner=?8 AND b.lease_until>?2",
+            params![key,f.now,f.workspace,run,epoch,seq,generation,f.owner],
+        )?)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// A committed handoff already acked its mail atomically. Only a proven
+/// local handoff can be retried without duplicating a model call.
+pub(super) fn recover_unstarted_finalizers(
+    db: &Connection,
+    f: Fence,
+    limit: usize,
+) -> Result<usize> {
+    let mut query = db.prepare(
+        "SELECT b.run_id,b.epoch,b.seq,b.lease_generation,b.attempts FROM worker_mailbox b
+        JOIN matter_results t USING(run_id,epoch,matter_id)
+        WHERE b.state='leased' AND b.kind='settled' AND b.lease_until<=? AND t.workspace_id=?
+          AND t.finalization_status='running' ORDER BY b.lease_until,b.run_id LIMIT ?",
+    )?;
+    let rows = query
+        .query_map(params![f.now, f.workspace, limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut recovered = 0;
+    for (run, epoch, seq, generation, attempts) in rows {
+        let key = hash(json!([run, epoch, seq, generation]).to_string().as_bytes());
+        let mut proof = db.prepare(
+            "SELECT 1 FROM control_operations WHERE scope=?1 AND principal='worker-wake'
+             AND operation_id=?2 AND method='local_handoff' AND state='committed'
+             AND NOT EXISTS(SELECT 1 FROM control_operations WHERE scope=?1
+                AND principal='task-transport' AND operation_id=?2)",
+        )?;
+        if !proof.exists(params![f.workspace, key])? {
+            continue;
+        }
+        let exhausted = attempts >= 3;
+        one(db.execute("UPDATE matter_results SET finalization_status=?,version=version+1 WHERE run_id=? AND finalization_status='running'",params![if exhausted{"failed"}else{"pending"},run])?)?;
+        one(db.execute("UPDATE worker_mailbox SET state=?,lease_owner=NULL,lease_until=NULL,lease_generation=lease_generation+1,version=version+1,next_due_at=? WHERE run_id=? AND epoch=? AND seq=? AND lease_generation=? AND state='leased'",params![if exhausted{"dead_letter"}else{"pending"},f.now,run,epoch,seq,generation])?)?;
+        recovered += 1;
+    }
+    Ok(recovered)
+}

@@ -194,6 +194,7 @@ impl NativeProjectHost {
                                         .recover_workspace(workspace_id, cancel, true),
                                 )
                                 .await?;
+                                self.recover_worker_results(workspace_id)?;
                                 let _ = self.heal_stranded_answered_gates(workspace_id);
                                 let _ = self.obligation_service().suspend_live(workspace_id);
                                 if let Some(ref conv_id) = conv_id_opt {
