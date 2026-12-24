@@ -1778,18 +1778,19 @@ fn reported_usage(usage: &Value) -> Option<RuntimeTurnUsage> {
     let read = usage["cacheReadTokens"].as_u64().unwrap_or_default();
     let write = usage["cacheWriteTokens"].as_u64().unwrap_or_default();
     Some(RuntimeTurnUsage {
-        amounts: UsageAmounts {
-            input_tokens: input,
-            output_tokens: output,
-            cache_read_tokens: read,
-            cache_write_tokens: write,
-            total_tokens: usage["totalTokens"].as_u64().unwrap_or(
-                input
-                    .checked_add(output)?
-                    .checked_add(read)?
-                    .checked_add(write)?,
-            ),
-        },
+        amounts: super::turn::amounts(
+            peer_protocol::driver_ir::UsageAccountingMode::SeparateCache,
+            input,
+            output,
+            read,
+            write,
+        )
+        .map(|mut a| {
+            if let Some(total) = usage["totalTokens"].as_u64() {
+                a.total_tokens = total;
+            }
+            a
+        })?,
         provider_request_count: usage["providerRequestCount"].as_u64().unwrap_or_default(),
         request_breakdown: Vec::new(),
     })

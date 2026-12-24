@@ -1,6 +1,7 @@
 //! The editor, transcript and routing scroll owner have a longer lifetime than
 //! the current choice. Publish the changing fields independently of their layout.
 #![forbid(unsafe_code)]
+use crate::rpc::types::{BotPresentation, SessionPresentation};
 use crate::{
     rpc::{
         BotListItem, ConversationCard, ConversationMessage, DecisionGateCardModel,
@@ -134,14 +135,14 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
                             && !d.other_human_gate
                             && thread.is_some_and(|t| t.pending.is_empty())
                             && let Some(g) = &d.last_answered_gate
-                            && (d.decision_source["requestId"] == g.gate_id
+                            && (d.decision_source.request_id.as_deref() == Some(g.gate_id.as_str())
                                 && item.action_ids.is_empty()
                                 || item.action_ids.len() == 1
                                     && projection.actions.iter().any(|a| {
-                                        a["kind"] == "decision_gate"
-                                            && a["actionId"] == item.action_ids[0]
-                                            && a["subject"]["gateId"] == g.gate_id
-                                            && a["version"] == d.decision_source["version"]
+                                        a.kind == "decision_gate"
+                                            && a.action_id == item.action_ids[0]
+                                            && matches!(&a.subject, peer_contract::projection::ActionSubject::Gate { gate_id } if gate_id == &g.gate_id)
+                                            && d.decision_source.version == Some(a.version)
                                     }))
                         {
                             tone = StatusTone::Idle;
@@ -171,11 +172,10 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
             bot.state.needs_you = bot.active_sessions.iter().map(|r| r.needs_you).sum();
             bot.state.agent_status = None;
             bot.state.phase = None;
-            if projection
-                .attempts
-                .iter()
-                .any(|a| a["state"] == "effect_unknown" && a["supersededByAttemptId"].is_null())
-            {
+            if projection.attempts.iter().any(|a| {
+                a.state == peer_contract::projection::AttemptState::EffectUnknown
+                    && a.superseded_by_attempt_id.is_none()
+            }) {
                 bot.state.needs_you = bot.state.needs_you.max(1);
             }
         } else {
@@ -835,9 +835,18 @@ fn sidebar_uses_activity_and_background_projection_without_recoloring_idle_sessi
     }
     merge_bot_activity(
         &mut s,
-        BotActivityNotification::from_params(
-            &serde_json::json!({"workspaceId":ws,"turnId":"live","phase":"thinking","revision":1}),
-        )
+        BotActivityNotification::from_params(&serde_json::json!({
+            "workspaceId": ws,
+            "status": "active",
+            "activity": {
+                "turnId": "live",
+                "conversationId": "",
+                "phase": "thinking",
+                "revision": 1,
+                "replyText": "",
+                "replyTo": []
+            }
+        }))
         .unwrap(),
     );
     assert_eq!(roster_frame(&s).bots[1].status_tone(), Running);
@@ -1341,7 +1350,7 @@ fn r43_concurrent_streaming_and_matter_updates_zero_remounts() {
             for sec in 19..=23 {
                 cur.revision += 1;
                 if let Some(p) = cur.projections.get_mut(&ws_key) {
-                    p.snapshot_seq += 1;
+                    p.wire.snapshot_seq += 1;
                     for item in &mut p.items {
                         item.elapsed_label = Some(format!("{sec}s"));
                     }

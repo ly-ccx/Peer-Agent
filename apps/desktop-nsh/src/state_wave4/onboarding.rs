@@ -71,7 +71,7 @@ pub(crate) fn prepare(s: &mut RuntimeSnapshot, suite: &str) {
             _ => format!("/opt/homebrew/bin/{id}"),
         };
         if state != "unconfigured" {
-            d.configured.push(json!({"instanceId":iid,"manifestId":id,"displayName":name,"enabled":true,"authMode":"byos","launchArgs":[]}));
+            d.configured.push(serde_json::from_value(json!({"instanceId":iid,"manifestId":id,"displayName":name,"enabled":true,"authMode":"byos","launchArgs":[]})).unwrap());
         }
         d.guides.entry(id.into()).or_default().login_hint = Some("login".into());
         d.entries.push(RuntimeDirectoryEntry {

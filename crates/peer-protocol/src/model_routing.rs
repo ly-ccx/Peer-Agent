@@ -1,4 +1,5 @@
 //! Optional engine-aware fields in the existing model-routing settings document.
+pub use peer_contract::model_routing::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -40,20 +41,6 @@ impl RoutingTargetBinding {
     pub fn runtime_id(&self) -> &str {
         self.runtime_id.as_deref().unwrap_or(PEER_ROUTING_RUNTIME)
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RoutingRuntimeModel {
-    #[serde(default)]
-    pub supports_fast_mode: bool,
-    pub id: String,
-    pub label: String,
-    pub family: String,
-    pub supports_vision: bool,
-    pub reasoning_effort_levels: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_reasoning_effort: Option<String>,
 }
 
 #[cfg(test)]

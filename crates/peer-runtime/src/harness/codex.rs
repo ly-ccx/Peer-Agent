@@ -469,22 +469,17 @@ fn usage_amounts(value: &Value) -> Option<UsageAmounts> {
     let written = value["cacheWriteInputTokens"].as_u64().unwrap_or(0);
     let input = value["inputTokens"]
         .as_u64()
-        .or_else(|| value["input_tokens"].as_u64())?
-        .checked_sub(cached)?
-        .checked_sub(written)?;
+        .or_else(|| value["input_tokens"].as_u64())?;
     let output = value["outputTokens"]
         .as_u64()
         .or_else(|| value["output_tokens"].as_u64())?;
-    Some(UsageAmounts {
-        input_tokens: input,
-        output_tokens: output,
-        cache_read_tokens: cached,
-        cache_write_tokens: written,
-        total_tokens: input
-            .checked_add(output)?
-            .checked_add(cached)?
-            .checked_add(written)?,
-    })
+    super::turn::amounts(
+        peer_protocol::driver_ir::UsageAccountingMode::InclusiveCache,
+        input,
+        output,
+        cached,
+        written,
+    )
 }
 
 fn usage_delta(total: &UsageAmounts, before: &UsageAmounts) -> Option<UsageAmounts> {
@@ -1264,7 +1259,7 @@ impl CodexAppServerHarness {
                     };
                     let mut actual = identity.clone();
                     actual.model.clone_from(&self.model);
-                    transcript.settle_usage(&actual, thread, self.turn.as_deref(), &billed)?;
+                    transcript.report_usage(&actual, thread, self.turn.as_deref(), billed, None)?;
                 }
                 transcript.finish(identity, &status, thread)?;
                 self.transcript = None;

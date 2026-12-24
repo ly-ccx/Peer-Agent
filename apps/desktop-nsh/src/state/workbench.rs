@@ -1,31 +1,31 @@
 //! Scope every read to a bot, never to the desktop's process directory.
 use super::*;
 use crate::rpc::decode_read_dir;
-use serde_json::{Value, json};
 
-fn changes(raw: &Value) -> Option<GitChangesSnapshot> {
-    if raw["isGitRepo"] != true {
+fn changes(raw: &peer_contract::responses::GitStatus) -> Option<GitChangesSnapshot> {
+    if !raw.is_git_repo {
         return None;
     }
-    let files = raw["entries"]
-        .as_array()?
+    let files = raw
+        .entries
+        .as_deref()?
         .iter()
-        .filter_map(|v| {
-            let index = v["index"].as_str().unwrap_or(".");
-            let work = v["worktree"].as_str().unwrap_or(".");
-            Some(GitChangedFile {
-                path: v["path"].as_str()?.into(),
+        .map(|v| {
+            let index = v.index.as_deref().unwrap_or(".");
+            let work = v.worktree.as_deref().unwrap_or(".");
+            GitChangedFile {
+                path: v.path.clone(),
                 status: if work == "." { index } else { work }.into(),
                 staged: !matches!(index, "." | "?"),
                 ..Default::default()
-            })
+            }
         })
         .collect();
     Some(GitChangesSnapshot {
         ok: true,
         files,
-        branch: raw["branch"].as_str().unwrap_or_default().into(),
-        head_sha: raw["headShort"].as_str().unwrap_or_default().into(),
+        branch: raw.branch.clone().unwrap_or_default(),
+        head_sha: raw.head_short.clone().unwrap_or_default(),
         ..Default::default()
     })
 }
@@ -35,30 +35,41 @@ pub(super) async fn load(rpc: &PeerRpcClient, bridge: &RuntimeBridge, ws: &str, 
     let Some(bot) = snap.bots.iter().find(|b| b.workspace_id == ws) else {
         return;
     };
-    let read = rpc.inner().request(
-        "fs.read_dir",
-        json!({"documentReference":{"workspaceId":ws,"kind":"directory","path":dir}}),
-    );
+    let dir_params = peer_contract::params::FsReadDirParams {
+        abs_path: None,
+        workspace_root: None,
+        document_reference: Some(peer_contract::params::DocumentRefInput {
+            workspace_link: None,
+            workspace_id: Some(ws.to_owned()),
+            kind: Some("directory".into()),
+            path: Some(dir.to_owned()),
+            task: None,
+        }),
+    };
+    let read = rpc.call::<peer_contract::registry::FsReadDir>(&dir_params);
     let (result, git, pages) = tokio::join!(
         read,
         rpc.project_git_status(ws),
         rpc.page_list(Some(&bot.workspace_id))
     );
-    let raw = result.unwrap_or_default();
-    let Some(root) = raw["resolvedFrom"].as_str().filter(|_| raw["ok"] == true) else {
-        bridge.update_snapshot(|s| {
-            s.command_error = Some(
-                if s.locale.starts_with("zh") {
-                    "无法读取项目目录，请检查文件夹和访问权限。"
-                } else {
-                    "Cannot read the project folder. Check access and try again."
-                }
-                .into(),
-            )
-        });
-        return;
+    let dir_wire = match result {
+        Ok(d) if d.ok == Some(true) && d.resolved_from.is_some() => d,
+        _ => {
+            bridge.update_snapshot(|s| {
+                s.command_error = Some(
+                    if s.locale.starts_with("zh") {
+                        "无法读取项目目录，请检查文件夹和访问权限。"
+                    } else {
+                        "Cannot read the project folder. Check access and try again."
+                    }
+                    .into(),
+                )
+            });
+            return;
+        }
     };
-    let mut entries = decode_read_dir(&raw, root).entries;
+    let root = dir_wire.resolved_from.clone().unwrap_or_default();
+    let mut entries = decode_read_dir(dir_wire, &root).entries;
     let git = git.ok().as_ref().and_then(changes);
     if let Some(g) = &git {
         let statuses = g
@@ -80,7 +91,7 @@ pub(super) async fn load(rpc: &PeerRpcClient, bridge: &RuntimeBridge, ws: &str, 
         }
         let wb = s.workbench_workspaces.entry(ws.into()).or_default();
         if dir == "." {
-            wb.workspace_root = root.into();
+            wb.workspace_root = root;
             wb.dir_entries = entries;
         } else if wb.workspace_root == root
             && let Some(index) = wb
@@ -121,11 +132,7 @@ pub(super) async fn page(rpc: &PeerRpcClient, bridge: &RuntimeBridge, ws: &str, 
     let Ok(raw) = rpc.page_get(id, None).await else {
         return;
     };
-    let page = raw.get("page").unwrap_or(&raw);
-    let content = page
-        .get("content")
-        .or_else(|| page.get("body"))
-        .and_then(Value::as_str);
+    let content = raw.content.as_deref();
     bridge.update_snapshot(|s| {
         if let Some(wb) = s.workbench_workspaces.get_mut(ws)
             && let Some(summary) = wb.pages.iter().find(|p| p.id == id)
@@ -187,8 +194,8 @@ pub(super) async fn more_events(rpc: &PeerRpcClient, b: &RuntimeBridge, ws: &str
         .snapshot()
         .matter_details
         .get(id)
-        .filter(|d| d.workspace_id == ws && !d.activity_cursor.is_null())
-        .map(|d| (d.activity_cursor.clone(), d.revision))
+        .filter(|d| d.workspace_id == ws)
+        .and_then(|d| Some((d.activity_cursor.clone()?, d.revision)))
     else {
         return;
     };
@@ -197,10 +204,10 @@ pub(super) async fn more_events(rpc: &PeerRpcClient, b: &RuntimeBridge, ws: &str
             if let Some(d) = s.matter_details.get_mut(id)
                 && d.workspace_id == ws
                 && d.revision == revision
-                && d.activity_cursor == cursor
+                && d.activity_cursor.as_ref() == Some(&cursor)
             {
                 crate::rpc::matter::merge_matter_events(d, events);
-                d.has_more_activities = !next.is_null();
+                d.has_more_activities = next.is_some();
                 d.activity_cursor = next;
             }
         }),

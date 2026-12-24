@@ -1051,9 +1051,7 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
         if tool_output(body, "open-direct-matter").is_some() {
             return sse_text_response("I opened the task dossier.");
         }
-        let request = body["messages"].as_array().unwrap().iter().rev()
-            .find(|message| message["role"] == "user")
-            .and_then(|message| message["content"].as_str()).unwrap_or_default();
+        let request = original_user_inputs(body).last().copied().unwrap();
         if request.contains("record the direct proof") {
             return call("open-direct-matter", "create_matter", json!({"brief":{
                 "title":"Check proof file","goal":"Read the proof file directly in this Matter",

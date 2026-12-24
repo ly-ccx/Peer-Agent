@@ -1,10 +1,9 @@
 use crate::{
-    classic::{self, ModelLoader},
+    classic::ModelLoader,
     classic_conversations,
-    classic_goal::{self, ClassicGoalRegistry},
-    classic_llm, classic_mcp, classic_skills,
+    classic_goal::ClassicGoalRegistry,
     classic_streams::ClassicStreamRegistry,
-    classic_usage, project, project_bot_live,
+    project, project_bot_live,
     project_host::ProjectHostRuntime,
     project_io::{self, ProjectIo},
     protocol::{
@@ -99,7 +98,7 @@ mod probe_receipt_tests {
         )
         .expect("engine");
         let ctx = engine.context_for_client(1);
-        let fut = ctx.handle_request("core.ping", Value::Null);
+        let fut = ctx.handle_request(peer_contract::registry::CORE_PING, Value::Null);
         let sz = future_size(&fut);
         assert!(
             sz <= 4_096,
@@ -142,7 +141,10 @@ mod probe_receipt_tests {
                             .expect("connect_io");
 
                     let ping = client
-                        .request("core.ping", json!({ "probeHost": false }))
+                        .request(
+                            peer_contract::registry::CORE_PING,
+                            json!({ "probeHost": false }),
+                        )
                         .await
                         .expect("core.ping on 1 MiB stack");
                     assert_eq!(ping["ok"], true);
@@ -154,19 +156,22 @@ mod probe_receipt_tests {
                     assert!(status.is_object());
 
                     let settings = client
-                        .request("settings.get", json!({}))
+                        .request(peer_contract::registry::SETTINGS_GET, json!({}))
                         .await
                         .expect("settings.get on 1 MiB stack");
                     assert!(settings.is_object());
 
                     let workspaces = client
-                        .request("workspace.list", json!({}))
+                        .request(peer_contract::registry::WORKSPACE_LIST, json!({}))
                         .await
                         .expect("workspace.list on 1 MiB stack");
                     assert!(workspaces.is_object() || workspaces.is_array());
 
                     let providers = client
-                        .request("classic.llm.providers.list", json!({}))
+                        .request(
+                            peer_contract::registry::CLASSIC_LLM_PROVIDERS_LIST,
+                            json!({}),
+                        )
                         .await
                         .expect("classic.llm.providers.list on 1 MiB stack");
                     assert!(providers.is_object() || providers.is_array());
@@ -294,6 +299,7 @@ impl Drop for PendingReverseCall {
 }
 
 struct ClientSlot {
+    context: std::sync::Weak<ServerContext>,
     desktop_browser: Option<peer_browser::host_bridge::DesktopRegistration>,
     writer: FrameWriter,
     initialized: bool,
@@ -307,6 +313,14 @@ pub struct PeerHub {
     next_host_call_id: AtomicU64,
     clients: Mutex<HashMap<u64, ClientSlot>>,
     presence_runtime: Mutex<std::sync::Weak<ProjectHostRuntime>>,
+}
+
+// Older persistence adapters return serialized domain records. Validate them
+// before fan-out. Log only the type, never the record or its credentials.
+pub(crate) fn event_record<T: serde::de::DeserializeOwned>(v: Value) -> Option<T> {
+    serde_json::from_value(v)
+        .map_err(|_| eprintln!("Invalid event record for {}", std::any::type_name::<T>()))
+        .ok()
 }
 
 impl PeerHub {
@@ -325,6 +339,7 @@ impl PeerHub {
             guard.insert(
                 client_id,
                 ClientSlot {
+                    context: Default::default(),
                     desktop_browser: None,
                     writer,
                     initialized: false,
@@ -415,11 +430,18 @@ impl PeerHub {
         Ok(merged)
     }
 
-    pub(crate) async fn broadcast_notification(
+    pub(crate) async fn emit<N: peer_contract::NotificationSpec>(
         &self,
-        method: &str,
-        params: Value,
+        payload: N::Payload,
     ) -> io::Result<()> {
+        self.broadcast_notification(
+            N::METHOD,
+            serde_json::to_value(payload).map_err(io::Error::other)?,
+        )
+        .await
+    }
+
+    async fn broadcast_notification(&self, method: &str, params: Value) -> io::Result<()> {
         let writers: Vec<FrameWriter> = {
             let Ok(guard) = self.clients.lock() else {
                 return Ok(());
@@ -650,7 +672,29 @@ impl RpcPeer {
         )
     }
 
-    pub(crate) async fn notify_caller(&self, method: &str, params: Value) -> io::Result<()> {
+    pub(crate) async fn emit<N: peer_contract::NotificationSpec>(
+        &self,
+        payload: N::Payload,
+    ) -> io::Result<()> {
+        self.notify(
+            N::METHOD,
+            serde_json::to_value(payload).map_err(io::Error::other)?,
+        )
+        .await
+    }
+
+    pub(crate) async fn emit_caller<N: peer_contract::NotificationSpec>(
+        &self,
+        payload: N::Payload,
+    ) -> io::Result<()> {
+        self.notify_caller(
+            N::METHOD,
+            serde_json::to_value(payload).map_err(io::Error::other)?,
+        )
+        .await
+    }
+
+    async fn notify_caller(&self, method: &str, params: Value) -> io::Result<()> {
         let writer = self
             .client_id
             .and_then(|id| {
@@ -671,15 +715,15 @@ impl RpcPeer {
         .map_err(|_| io::ErrorKind::TimedOut)?
     }
 
-    pub async fn notify(&self, method: &str, params: Value) -> io::Result<()> {
+    async fn notify(&self, method: &str, params: Value) -> io::Result<()> {
         if matches!(
             method,
-            "project.bot.changed"
-                | "project.bot.conversationChanged"
-                | "project.bot.activity"
-                | "project.matter.changed"
-                | "group.chat.changed"
-                | "project.bot.globalPreferences.changed"
+            peer_contract::registry::PROJECT_BOT_CHANGED
+                | peer_contract::registry::PROJECT_BOT_CONVERSATION_CHANGED
+                | peer_contract::registry::PROJECT_BOT_ACTIVITY
+                | peer_contract::registry::PROJECT_MATTER_CHANGED
+                | peer_contract::registry::GROUP_CHAT_CHANGED
+                | peer_contract::registry::PROJECT_BOT_GLOBAL_PREFERENCES_CHANGED
         ) && let Some(runtime) = self
             .hub
             .presence_runtime
@@ -688,6 +732,21 @@ impl RpcPeer {
             .and_then(|runtime| runtime.upgrade())
         {
             runtime.invalidate_presence(method, &params);
+        }
+        if method.starts_with("project.") {
+            let recipients = self
+                .hub
+                .clients
+                .lock()
+                .map(|slots| {
+                    slots
+                        .values()
+                        .filter(|s| s.initialized)
+                        .map(|s| (s.context.clone(), s.writer.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            crate::vnext_projection::ordered::publish(recipients, method, &params).await;
         }
         self.hub.broadcast_notification(method, params).await
     }
@@ -1131,7 +1190,8 @@ impl CoreEngine {
         params: Value,
     ) -> Result<Value, RpcError> {
         if crate::control::local_only(method)
-            || method == "project.bot.search" && params.get("version").is_some()
+            || method == peer_contract::registry::PROJECT_BOT_SEARCH
+                && params.get("version").is_some()
         {
             return Err(RpcError::method_not_found(method));
         }
@@ -1153,7 +1213,7 @@ impl CoreEngine {
         let shutdown = self.shutdown.clone();
         tokio::task::spawn_blocking(move || {
             service.handle(
-                "computerUse.emergencyStop",
+                peer_contract::registry::COMPUTER_USE_EMERGENCY_STOP,
                 json!({"version": 1}),
                 0,
                 &shutdown,
@@ -1207,7 +1267,8 @@ impl CoreEngine {
     }
 
     pub fn context_for_client(self: &Arc<Self>, client_id: u64) -> Arc<ServerContext> {
-        Arc::new(ServerContext {
+        let context = Arc::new(ServerContext {
+            journals: Default::default(),
             config: self.config.clone(),
             started_at: self.started_at,
             engine: Arc::clone(self),
@@ -1231,7 +1292,13 @@ impl CoreEngine {
             local_tx: self.local_tx.clone(),
             active_background: Arc::clone(&self.active_background),
             background_done: Arc::clone(&self.background_done),
-        })
+        });
+        if let Ok(mut slots) = self.hub.clients.lock()
+            && let Some(slot) = slots.get_mut(&client_id)
+        {
+            slot.context = Arc::downgrade(&context);
+        }
+        context
     }
 
     async fn drain_background(&self) {
@@ -1283,6 +1350,7 @@ impl CoreEngine {
 }
 
 pub struct ServerContext {
+    pub(crate) journals: crate::vnext_projection::ordered::Journals,
     pub config: CoreServerConfig,
     pub started_at: Instant,
     engine: Arc<CoreEngine>,
@@ -1616,7 +1684,8 @@ impl ServerContext {
                 | "memory.consolidate"
                 | "project.worktree.ownerClearFenceAndRemove"
                 | "project.worktree.listFencedCleanupCandidates"
-        ) || (method == "project.bot.submitInput" && params.get("browserSelection").is_some())
+        ) || (method == peer_contract::registry::PROJECT_BOT_SUBMIT_INPUT
+            && params.get("browserSelection").is_some())
         {
             let interactive = match self.engine.hub.clients.lock() {
                 Ok(guard) => guard
@@ -1702,16 +1771,16 @@ impl ServerContext {
         if let Some(group_method) = method.strip_prefix("group.chat.") {
             return Box::pin(crate::group_chat::handle(self, group_method, params));
         }
-        if method == "project.profile.update"
+        if method == peer_contract::registry::PROJECT_PROFILE_UPDATE
             && params.get("runtimeBinding").is_some_and(|v| !v.is_null())
         {
             return Box::pin(self.handle_profile_update_with_runtime_binding(params));
         }
-        if method == "project.bot.submitInput" {
+        if method == peer_contract::registry::PROJECT_BOT_SUBMIT_INPUT {
             self.input_prediction().preempt();
         }
         if let Some((lane, handle)) = project_io::operation(method, &params) {
-            let handle = if method == "project.profile.update" {
+            let handle = if method == peer_contract::registry::PROJECT_PROFILE_UPDATE {
                 handle_profile_update
             } else {
                 handle
@@ -1768,7 +1837,7 @@ impl ServerContext {
         }
         if method.starts_with("classic.usage.")
             || method.starts_with("runtime.")
-            || method == "usage.snapshot"
+            || method == peer_contract::registry::USAGE_SNAPSHOT
         {
             return self.dispatch_usage_and_runtime_rpc(method, params);
         }
@@ -2011,26 +2080,39 @@ impl ServerContext {
             if let Some((id, revision)) = id.zip(revision) {
                 let _ = self
                     .peer
-                    .notify(
-                        "routine.changed",
-                        json!({"routineId":id,"revision":revision}),
+                    .emit::<peer_contract::registry::RoutineChanged>(
+                        peer_contract::events::RoutineNotice {
+                            r#type: None,
+                            routine_id: Some(id.to_owned()),
+                            revision: Some(revision),
+                            globally_paused: None,
+                            run_id: None,
+                            status: None,
+                        },
                     )
                     .await;
                 crate::task_overview_rpc::emit_changed(
                     self,
                     "routine_changed",
-                    json!({"routineId": id, "revision": revision}),
+                    peer_contract::events::TaskChanged {
+                        routine_id: Some(id.into()),
+                        revision: Some(revision),
+                        ..Default::default()
+                    },
                 )
                 .await;
             } else if method == "set_runtime_paused" {
                 let _ = self
                     .peer
-                    .notify(
-                        "routine.changed",
-                        json!({
-                            "type": "runtime_state_changed",
-                            "globallyPaused": value["globallyPaused"],
-                        }),
+                    .emit::<peer_contract::registry::RoutineChanged>(
+                        peer_contract::events::RoutineNotice {
+                            r#type: Some("runtime_state_changed".into()),
+                            routine_id: None,
+                            revision: None,
+                            globally_paused: value["globallyPaused"].as_bool(),
+                            run_id: None,
+                            status: None,
+                        },
                     )
                     .await;
             }
@@ -2077,14 +2159,18 @@ impl ServerContext {
                 }
             }
         }
-        let Some((lane, _)) = project_io::operation("project.profile.update", &params) else {
-            return Err(RpcError::method_not_found("project.profile.update"));
+        let Some((lane, _)) =
+            project_io::operation(peer_contract::registry::PROJECT_PROFILE_UPDATE, &params)
+        else {
+            return Err(RpcError::method_not_found(
+                peer_contract::registry::PROJECT_PROFILE_UPDATE,
+            ));
         };
         self.engine
             .project_io
             .run(
                 Arc::clone(self),
-                "project.profile.update".into(),
+                peer_contract::registry::PROJECT_PROFILE_UPDATE.into(),
                 lane,
                 params,
                 handle_profile_update,
@@ -2133,7 +2219,7 @@ impl ServerContext {
         external_capabilities: Vec<ExternalCapabilityManifest>,
     ) -> RpcFuture<'a> {
         match method {
-            "core.ping" => Box::pin(self.handle_core_ping(params)),
+            peer_contract::registry::CORE_PING => Box::pin(self.handle_core_ping(params)),
             "core.capabilities.list" => ready_rpc(
                 serde_json::to_value(CapabilitiesListResult {
                     domains: classic_domains(),
@@ -2150,11 +2236,13 @@ impl ServerContext {
             "runtime.projection.get" => ready_rpc(
                 crate::settings_rpc::handle_runtime_projection_get(self, params),
             ),
-            "settings.get" if params["initialRoster"] == true => {
+            peer_contract::registry::SETTINGS_GET if params["initialRoster"] == true => {
                 Box::pin(crate::settings_rpc::startup_settings(self))
             }
-            "settings.get" => Box::pin(crate::settings_rpc::handle_settings_get(self)),
-            "settings.update" => {
+            peer_contract::registry::SETTINGS_GET => {
+                Box::pin(crate::settings_rpc::handle_settings_get(self))
+            }
+            peer_contract::registry::SETTINGS_UPDATE => {
                 Box::pin(crate::settings_rpc::handle_settings_update(self, params))
             }
             "settings.export" => {
@@ -2172,10 +2260,12 @@ impl ServerContext {
             "developer_settings.reset" => {
                 Box::pin(crate::settings_rpc::handle_developer_settings_reset(self))
             }
-            "developer_settings.diagnostics" => ready_rpc(
+            peer_contract::registry::DEVELOPER_SETTINGS_DIAGNOSTICS => ready_rpc(
                 crate::settings_rpc::handle_developer_settings_diagnostics(self, params),
             ),
-            "locale.set" => Box::pin(crate::settings_rpc::handle_locale_set(self, params)),
+            peer_contract::registry::LOCALE_SET => {
+                Box::pin(crate::settings_rpc::handle_locale_set(self, params))
+            }
             "pending_task.write" => {
                 Box::pin(crate::settings_rpc::handle_pending_task_write(self, params))
             }
@@ -2186,15 +2276,17 @@ impl ServerContext {
                 Box::pin(crate::settings_rpc::handle_pending_task_peek(self, params))
             }
             "pending_task.clear" => Box::pin(crate::settings_rpc::handle_pending_task_clear(self)),
-            "model_routing.get" => Box::pin(crate::model_routing_rpc::handle_get(self)),
-            "model_routing.update" => {
+            peer_contract::registry::MODEL_ROUTING_GET => {
+                Box::pin(crate::model_routing_rpc::handle_get(self))
+            }
+            peer_contract::registry::MODEL_ROUTING_UPDATE => {
                 Box::pin(crate::model_routing_rpc::handle_update(self, params))
             }
             "model_routing.preview" => Box::pin(crate::model_routing_rpc::handle_preview(self)),
-            "input_prediction.request" => {
+            peer_contract::registry::INPUT_PREDICTION_REQUEST => {
                 Box::pin(crate::input_prediction_rpc::handle_request(self, params))
             }
-            "input_prediction.cancel" => {
+            peer_contract::registry::INPUT_PREDICTION_CANCEL => {
                 ready_rpc(crate::input_prediction_rpc::handle_cancel(self, params))
             }
             "input_prediction.validate" => {
@@ -2214,7 +2306,9 @@ impl ServerContext {
         params: Value,
     ) -> RpcFuture<'a> {
         match method {
-            "workspace.list" => Box::pin(crate::workspace_rpc::handle_list(self)),
+            peer_contract::registry::WORKSPACE_LIST => {
+                Box::pin(crate::workspace_rpc::handle_list(self))
+            }
             "workspace.ensure_default" => {
                 Box::pin(crate::workspace_rpc::handle_ensure_default(self))
             }
@@ -2244,176 +2338,21 @@ impl ServerContext {
     }
 
     #[inline(never)]
-    fn dispatch_classic_chat_and_workbench_rpc<'a>(
-        self: &'a Arc<Self>,
-        method: &'a str,
-        params: Value,
-    ) -> RpcFuture<'a> {
-        match method {
-            "classic.chat.send" => {
-                self.input_prediction().preempt();
-                Box::pin(classic::handle_send(self, params))
-            }
-            "classic.chat.start_task" => {
-                self.input_prediction().preempt();
-                Box::pin(classic::handle_start_task(self, params))
-            }
-            "classic.chat.abort" => ready_rpc(classic::handle_abort(self, params)),
-            "classic.chat.reattach" => ready_rpc(classic::handle_reattach(self, params)),
-            "classic.chat.listActive" => ready_rpc(classic::handle_list_active(self)),
-            "classic.chat.compact" => Box::pin(classic::handle_compact(self, params)),
-            "classic.chat.compaction.get" => {
-                ready_rpc(classic::handle_compaction_get(self, params))
-            }
-            "classic.chat.context_restored" => {
-                Box::pin(classic_conversations::handle_context_restored(self, params))
-            }
-            "task_overview.list" => ready_rpc(crate::task_overview_rpc::handle_list(self, params)),
-            "task_overview.mark_read" => {
-                Box::pin(crate::task_overview_rpc::handle_mark_read(self, params))
-            }
-            "diagnostics.prompt_snapshots.list" => {
-                ready_rpc(crate::diagnostics_rpc::handle_snapshots_list(self, params))
-            }
-            "diagnostics.prompt_snapshots.get" => {
-                ready_rpc(crate::diagnostics_rpc::handle_snapshots_get(self, params))
-            }
-            "diagnostics.prompt_context_epochs.list" => ready_rpc(
-                crate::diagnostics_rpc::handle_context_epochs_list(self, params),
-            ),
-            "diagnostics.prompt_context_epochs.events" => ready_rpc(
-                crate::diagnostics_rpc::handle_context_epochs_events(self, params),
-            ),
-            "diagnostics.prompt_context_epochs.chain" => ready_rpc(
-                crate::diagnostics_rpc::handle_context_epochs_chain(self, params),
-            ),
-            "selection.quote" => ready_rpc(crate::selection_rpc::handle_quote(self, params)),
-            "selection.create_child" => {
-                Box::pin(crate::selection_rpc::handle_create_child(self, params))
-            }
-            "selection.list_children" => {
-                ready_rpc(crate::selection_rpc::handle_list_children(self, params))
-            }
-            "selection.read_child" => {
-                ready_rpc(crate::selection_rpc::handle_read_child(self, params))
-            }
-            "selection.save_draft" => {
-                ready_rpc(crate::selection_rpc::handle_save_draft(self, params))
-            }
-            "notifications.set_foreground" => ready_rpc(
-                crate::notifications_rpc::handle_set_foreground(self, params),
-            ),
-            "notifications.mark_read" => {
-                ready_rpc(crate::notifications_rpc::handle_mark_read(self, params))
-            }
-            "notifications.evaluate" => {
-                Box::pin(crate::notifications_rpc::handle_evaluate(self, params))
-            }
-            "conversation.browser_partition" => ready_rpc(
-                classic_conversations::handle_browser_partition(self, params),
-            ),
-            "classic.permission.decide" => {
-                ready_rpc(classic::handle_permission_decide(self, params))
-            }
-            "classic.access.set" => ready_rpc(classic::handle_access_set(self, params)),
-            "classic.goal.start" => Box::pin(classic_goal::handle_start(self, params)),
-            "classic.goal.resume" => Box::pin(classic_goal::handle_resume(self, params)),
-            "classic.goal.pause" => Box::pin(classic_goal::handle_pause(self, params)),
-            "classic.goal.clear" => Box::pin(classic_goal::handle_clear(self, params)),
-            "classic.goal.getState" => ready_rpc(classic_goal::handle_get_state(self, params)),
-            _ => ready_rpc(Err(RpcError::method_not_found(method))),
-        }
-    }
-
-    #[inline(never)]
-    fn dispatch_classic_conversations_rpc<'a>(
-        self: &'a Arc<Self>,
-        method: &'a str,
-        params: Value,
-    ) -> RpcFuture<'a> {
-        match method {
-            "classic.conversations.list" => {
-                ready_rpc(classic_conversations::handle_list(self, params))
-            }
-            "classic.conversations.search" => {
-                ready_rpc(classic_conversations::handle_search(self, params))
-            }
-            "classic.conversations.create" => {
-                Box::pin(classic_conversations::handle_create(self, params))
-            }
-            "classic.conversations.get" => {
-                ready_rpc(classic_conversations::handle_get(self, params))
-            }
-            "classic.conversations.updateTitle" => {
-                Box::pin(classic_conversations::handle_update_title(self, params))
-            }
-            "classic.conversations.updateMode" => {
-                Box::pin(classic_conversations::handle_update_mode(self, params))
-            }
-            "classic.conversations.updateFastMode" => {
-                Box::pin(classic_conversations::handle_update_fast_mode(self, params))
-            }
-            "classic.conversations.updatePreferredExecutionIsolation" => Box::pin(
-                classic_conversations::handle_update_preferred_execution_isolation(self, params),
-            ),
-            "classic.conversations.updateModelEffort" => Box::pin(
-                classic_conversations::handle_update_model_effort(self, params),
-            ),
-            "classic.conversations.appendMessage" => {
-                Box::pin(classic_conversations::handle_append_message(self, params))
-            }
-            "classic.conversations.updateLastMessage" => Box::pin(
-                classic_conversations::handle_update_last_message(self, params),
-            ),
-            "classic.conversations.replaceMessages" => {
-                Box::pin(classic_conversations::handle_replace_messages(self, params))
-            }
-            "classic.conversations.archive" => {
-                Box::pin(classic_conversations::handle_archive(self, params))
-            }
-            "classic.conversations.restore" => {
-                Box::pin(classic_conversations::handle_restore(self, params))
-            }
-            "classic.conversations.pin" => {
-                Box::pin(classic_conversations::handle_pin(self, params))
-            }
-            "classic.conversations.unpin" => {
-                Box::pin(classic_conversations::handle_unpin(self, params))
-            }
-            "classic.conversations.reorderPinned" => {
-                Box::pin(classic_conversations::handle_reorder_pinned(self, params))
-            }
-            "classic.conversations.autoArchive" => {
-                Box::pin(classic_conversations::handle_auto_archive(self, params))
-            }
-            "classic.conversations.delete" => {
-                Box::pin(classic_conversations::handle_delete(self, params))
-            }
-            "classic.conversations.addUsage" => {
-                Box::pin(classic_conversations::handle_add_usage(self, params))
-            }
-            "classic.conversations.markRead" => {
-                Box::pin(classic_conversations::handle_mark_read(self, params))
-            }
-            "classic.conversations.set_active" => {
-                Box::pin(classic_conversations::handle_set_active(self, params))
-            }
-            _ => ready_rpc(Err(RpcError::method_not_found(method))),
-        }
-    }
-
-    #[inline(never)]
     fn dispatch_usage_and_runtime_rpc<'a>(
         self: &'a Arc<Self>,
         method: &'a str,
         params: Value,
     ) -> RpcFuture<'a> {
         match method {
-            "usage.snapshot" => Box::pin(crate::runtime_rpc::usage(self, params)),
+            peer_contract::registry::USAGE_SNAPSHOT => {
+                Box::pin(crate::runtime_rpc::usage(self, params))
+            }
             "runtime.projection.get" => ready_rpc(
                 crate::settings_rpc::handle_runtime_projection_get(self, params),
             ),
-            "runtime.manifests.list" => ready_rpc(crate::runtime_rpc::manifests(params)),
+            peer_contract::registry::RUNTIME_MANIFESTS_LIST => {
+                ready_rpc(crate::runtime_rpc::manifests(params))
+            }
             "runtime.loginPlan" | "runtime.openLoginTerminal" => {
                 Box::pin(crate::runtime_rpc::open_login_terminal(
                     method == "runtime.loginPlan",
@@ -2421,212 +2360,14 @@ impl ServerContext {
                     params,
                 ))
             }
-            "runtime.install" => Box::pin(crate::runtime_rpc::install(self, params)),
-            "runtime.list" => ready_rpc(crate::runtime_rpc::list(params)),
-            "runtime.probe" => Box::pin(crate::runtime_rpc::probe(self, params)),
-            "classic.usage.stats" => Box::pin(classic_usage::handle_stats(self, params)),
-            "classic.usage.daily" => Box::pin(classic_usage::handle_daily(self, params)),
-            "classic.usage.day" => Box::pin(classic_usage::handle_day(self, params)),
-            "classic.usage.channelBudget" => {
-                Box::pin(classic_usage::handle_channel_budget(self, params))
+            peer_contract::registry::RUNTIME_INSTALL => {
+                Box::pin(crate::runtime_rpc::install(self, params))
             }
-            "classic.usage.saveChannelBudget" => {
-                ready_rpc(classic_usage::handle_save_channel_budget(self, params))
+            peer_contract::registry::RUNTIME_LIST => ready_rpc(crate::runtime_rpc::list(params)),
+            peer_contract::registry::RUNTIME_PROBE => {
+                Box::pin(crate::runtime_rpc::probe(self, params))
             }
-            "classic.usage.cacheHitRate" => Box::pin(classic_usage::handle_cache_hit_rate(self)),
-            _ => ready_rpc(Err(RpcError::method_not_found(method))),
-        }
-    }
-
-    #[inline(never)]
-    fn dispatch_classic_skills_rpc<'a>(
-        self: &'a Arc<Self>,
-        method: &'a str,
-        params: Value,
-    ) -> RpcFuture<'a> {
-        match method {
-            "classic.skills.list" | "classic.skills.refresh" => {
-                ready_rpc(classic_skills::handle_list(self, params))
-            }
-            "classic.skills.getDetail" | "classic.skills.get_detail" => {
-                ready_rpc(classic_skills::handle_get_detail(self, params))
-            }
-            "classic.skills.saveFromPrompt" | "classic.skills.save_from_prompt" => {
-                ready_rpc(classic_skills::handle_save_from_prompt(self, params))
-            }
-            "classic.skills.enable" => {
-                ready_rpc(classic_skills::handle_set_enabled(self, params, true))
-            }
-            "classic.skills.disable" => {
-                ready_rpc(classic_skills::handle_set_enabled(self, params, false))
-            }
-            "classic.skills.listAvailable" | "classic.skills.list_available" => {
-                ready_rpc(classic_skills::handle_list_available(self, params))
-            }
-            "classic.skills.link" => ready_rpc(classic_skills::handle_link(self, params)),
-            "classic.skills.unlink" => ready_rpc(classic_skills::handle_unlink(self, params)),
-            "classic.skills.uninstall" => ready_rpc(classic_skills::handle_uninstall(self, params)),
-            "classic.skills.install_targets" => {
-                Box::pin(classic_skills::handle_install_targets(self, params))
-            }
-            "classic.skills.upload_zip" => {
-                Box::pin(classic_skills::handle_upload_zip(self, params))
-            }
-            "classic.skills.marketplace_list" => {
-                Box::pin(classic_skills::handle_marketplace_list(self, params))
-            }
-            "classic.skills.marketplace_detail" => {
-                Box::pin(classic_skills::handle_marketplace_detail(self, params))
-            }
-            "classic.skills.marketplace_install" => {
-                Box::pin(classic_skills::handle_marketplace_install(self, params))
-            }
-            "classic.skills.skillhub_query" => {
-                Box::pin(classic_skills::handle_skillhub_query(self, params))
-            }
-            "classic.skills.skillhub_detail" => {
-                Box::pin(classic_skills::handle_skillhub_detail(params))
-            }
-            "classic.skills.skillhub_status" => {
-                ready_rpc(classic_skills::handle_skillhub_status(self))
-            }
-            "classic.skills.skillhub_sync" => ready_rpc(classic_skills::handle_skillhub_sync(self)),
-            "classic.skills.skillhub_install" => {
-                Box::pin(classic_skills::handle_skillhub_install(self, params))
-            }
-            "classic.skills.skillhub_categories" => {
-                Box::pin(classic_skills::handle_skillhub_categories(params))
-            }
-            "classic.skills.qoder_query" => Box::pin(classic_skills::handle_qoder_query(params)),
-            "classic.skills.qoder_detail" => Box::pin(classic_skills::handle_qoder_detail(params)),
-            "classic.skills.qoder_install" => {
-                Box::pin(classic_skills::handle_qoder_install(self, params))
-            }
-            "classic.skills.qoder_taxonomies" => {
-                Box::pin(classic_skills::handle_qoder_taxonomies(params))
-            }
-            _ => ready_rpc(Err(RpcError::method_not_found(method))),
-        }
-    }
-
-    #[inline(never)]
-    fn dispatch_classic_mcp_rpc<'a>(
-        self: &'a Arc<Self>,
-        method: &'a str,
-        params: Value,
-    ) -> RpcFuture<'a> {
-        match method {
-            "classic.mcp.listInstalled" | "classic.mcp.list_installed" => {
-                ready_rpc(classic_mcp::handle_list_installed(self))
-            }
-            "classic.mcp.listCapabilities" | "classic.mcp.list_capabilities" => {
-                ready_rpc(classic_mcp::handle_list_capabilities(self))
-            }
-            "classic.mcp.listCredentials" | "classic.mcp.list_credentials" => {
-                ready_rpc(classic_mcp::handle_list_credentials(self))
-            }
-            "classic.mcp.putCredential" | "classic.mcp.credential_put" => {
-                Box::pin(classic_mcp::handle_put_credential(self, params))
-            }
-            "classic.mcp.deleteCredential" | "classic.mcp.credential_delete" => {
-                Box::pin(classic_mcp::handle_delete_credential(self, params))
-            }
-            "classic.mcp.upsertServer" | "classic.mcp.upsert_server" | "classic.mcp.install" => {
-                ready_rpc(classic_mcp::handle_upsert_server(self, params))
-            }
-            "classic.mcp.uninstall" => Box::pin(classic_mcp::handle_uninstall(self, params)),
-            "classic.mcp.setEnabled" | "classic.mcp.set_enabled" => {
-                ready_rpc(classic_mcp::handle_set_enabled(self, params))
-            }
-            "classic.mcp.setToolVisibility" | "classic.mcp.set_tool_visibility" => {
-                ready_rpc(classic_mcp::handle_set_tool_visibility(self, params))
-            }
-            "classic.mcp.testConnection" | "classic.mcp.test_connection" => {
-                Box::pin(classic_mcp::handle_test_connection(self, params))
-            }
-            "classic.mcp.refreshManifest" | "classic.mcp.refresh_manifest" => {
-                Box::pin(classic_mcp::handle_refresh_manifest(self, params))
-            }
-            "classic.mcp.connectAndRegister" | "classic.mcp.connect_and_register" => {
-                Box::pin(classic_mcp::handle_connect_and_register(self, params))
-            }
-            "classic.mcp.readResource" | "classic.mcp.read_resource" => {
-                Box::pin(classic_mcp::handle_read_resource(self, params))
-            }
-            "classic.mcp.getPrompt" | "classic.mcp.get_prompt" => {
-                Box::pin(classic_mcp::handle_get_prompt(self, params))
-            }
-            "classic.mcp.oauthStart" | "classic.mcp.oauth_start" | "classic.mcp.startOAuth" => {
-                Box::pin(classic_mcp::handle_oauth_start(self, params))
-            }
-            "classic.mcp.oauthFinish" | "classic.mcp.oauth_finish" | "classic.mcp.finishOAuth" => {
-                Box::pin(classic_mcp::handle_oauth_finish(self, params))
-            }
-            "classic.mcp.oauthCancel" | "classic.mcp.oauth_cancel" | "classic.mcp.cancelOAuth" => {
-                Box::pin(classic_mcp::handle_oauth_cancel(self, params))
-            }
-            _ => ready_rpc(Err(RpcError::method_not_found(method))),
-        }
-    }
-
-    #[inline(never)]
-    fn dispatch_classic_llm_rpc<'a>(
-        self: &'a Arc<Self>,
-        method: &'a str,
-        params: Value,
-    ) -> RpcFuture<'a> {
-        match method {
-            "classic.llm.subscriptionModels" => {
-                Box::pin(classic_llm::handle_subscription_models(self, params))
-            }
-            "classic.llm.catalog" => ready_rpc(classic_llm::handle_catalog(self)),
-            "classic.llm.complete" => Box::pin(classic_llm::handle_complete(self, params)),
-            "classic.llm.quota" => Box::pin(classic_llm::handle_quota(self, params)),
-            "classic.llm.channels.list" => ready_rpc(classic_llm::handle_channels_list()),
-            "classic.llm.service_templates.list" => {
-                ready_rpc(classic_llm::handle_service_templates_list())
-            }
-            "classic.llm.providers.list" => ready_rpc(classic_llm::handle_providers_list(self)),
-            "classic.llm.providers.groups" => ready_rpc(classic_llm::handle_providers_groups(self)),
-            "classic.llm.providers.add" => {
-                Box::pin(classic_llm::handle_providers_add(self, params))
-            }
-            "classic.llm.providers.update" => {
-                Box::pin(classic_llm::handle_providers_update(self, params))
-            }
-            "classic.llm.providers.duplicate" => {
-                Box::pin(classic_llm::handle_providers_duplicate(self, params))
-            }
-            "classic.llm.providers.add_model" => {
-                Box::pin(classic_llm::handle_providers_add_model(self, params))
-            }
-            "classic.llm.providers.duplicate_model" => {
-                Box::pin(classic_llm::handle_providers_duplicate_model(self, params))
-            }
-            "classic.llm.providers.remove" => {
-                Box::pin(classic_llm::handle_providers_remove(self, params))
-            }
-            "classic.llm.providers.remove_group" => {
-                Box::pin(classic_llm::handle_providers_remove_group(self, params))
-            }
-            "classic.llm.providers.set_default" => {
-                Box::pin(classic_llm::handle_providers_set_default(self, params))
-            }
-            "classic.llm.providers.test" => {
-                Box::pin(classic_llm::handle_providers_test(self, params))
-            }
-            "classic.llm.models.list" => Box::pin(classic_llm::handle_models_list(self, params)),
-            "classic.llm.models.fetch" => Box::pin(classic_llm::handle_models_fetch(self, params)),
-            "classic.llm.pricing.backfill" => Box::pin(classic_llm::handle_pricing_backfill(self)),
-            "classic.llm.account_usage" => {
-                Box::pin(classic_llm::handle_account_usage(self, params))
-            }
-            "classic.llm.oauth.start" => Box::pin(classic_llm::handle_oauth_start(self, params)),
-            "classic.llm.oauth.cancel" => Box::pin(classic_llm::handle_oauth_cancel(self, params)),
-            "classic.llm.oauth.pending" => ready_rpc(classic_llm::handle_oauth_pending(self)),
-            "classic.llm.infer" => Box::pin(classic_llm::handle_infer(self, params)),
-            "classic.llm.countTokens" => Box::pin(classic_llm::handle_count_tokens(self, params)),
-            _ => ready_rpc(Err(RpcError::method_not_found(method))),
+            _ => self.dispatch_classic_usage_rpc(method, params),
         }
     }
 
@@ -2641,7 +2382,7 @@ impl ServerContext {
             "project.memory.forget" => ready_rpc(project::handle_memory_forget(self, params)),
             "project.memory.restore" => ready_rpc(project::handle_memory_restore(self, params)),
             "project.memory.edit" => ready_rpc(project::handle_memory_edit(self, params)),
-            "project.memory.setSwitches" => {
+            peer_contract::registry::PROJECT_MEMORY_SET_SWITCHES => {
                 ready_rpc(project::handle_memory_set_switches(self, params))
             }
             "project.session.submit_coordination_decision" => ready_rpc(
@@ -2650,7 +2391,7 @@ impl ServerContext {
             "project.bot.hostConfigure" => {
                 Box::pin(project_bot_live::handle_host_configure(self, params))
             }
-            "project.bot.ensureGlobal" => {
+            peer_contract::registry::PROJECT_BOT_ENSURE_GLOBAL => {
                 let ctx = Arc::clone(self);
                 Box::pin(async move {
                     tokio::task::spawn_blocking(move || {
@@ -2660,21 +2401,25 @@ impl ServerContext {
                     .map_err(|_| RpcError::internal_error("global identity check failed"))?
                 })
             }
-            "project.bot.globalPreferences.get" => {
+            peer_contract::registry::PROJECT_BOT_GLOBAL_PREFERENCES_GET => {
                 ready_rpc(project_bot_live::handle_global_preferences(self))
             }
-            "project.bot.globalPreferences.update" => Box::pin(
+            peer_contract::registry::PROJECT_BOT_GLOBAL_PREFERENCES_UPDATE => Box::pin(
                 project_bot_live::handle_update_global_preferences(self, params),
             ),
-            "project.bot.create" => Box::pin(project_bot_live::handle_create(self, params)),
-            "project.bot.delete" => Box::pin(project_bot_live::handle_delete(self, params)),
+            peer_contract::registry::PROJECT_BOT_CREATE => {
+                Box::pin(project_bot_live::handle_create(self, params))
+            }
+            peer_contract::registry::PROJECT_BOT_DELETE => {
+                Box::pin(project_bot_live::handle_delete(self, params))
+            }
             "project.bot.rebindFolder" => {
                 Box::pin(project_bot_live::handle_rebind_folder(self, params))
             }
-            "project.bot.stopResponse" => {
+            peer_contract::registry::PROJECT_BOT_STOP_RESPONSE => {
                 ready_rpc(project_bot_live::handle_stop_response(self, params))
             }
-            "project.bot.cancelSession" => {
+            peer_contract::registry::PROJECT_BOT_CANCEL_SESSION => {
                 ready_rpc(project_bot_live::handle_cancel_session(self, params))
             }
             "project.bot.resumeSession" => {
@@ -2683,7 +2428,7 @@ impl ServerContext {
             "project.bot.verifySession" => {
                 Box::pin(project_bot_live::handle_verify_session(self, params))
             }
-            "project.bot.decideObligation" => {
+            peer_contract::registry::PROJECT_BOT_DECIDE_OBLIGATION => {
                 Box::pin(project_bot_live::handle_decide_obligation(self, params))
             }
             "project.worktree.ownerClearFenceAndRemove" => {
@@ -2692,7 +2437,7 @@ impl ServerContext {
             "project.bot.requestClaimClosure" => {
                 Box::pin(project_bot_live::handle_request_claim_closure(self, params))
             }
-            "project.bot.decideApproval" => {
+            peer_contract::registry::PROJECT_BOT_DECIDE_APPROVAL => {
                 Box::pin(project_bot_live::handle_decide_approval(self, params))
             }
             "project.bot.startFamiliarize" => {
@@ -2704,13 +2449,16 @@ impl ServerContext {
             "project.bot.acceptReadme" => {
                 ready_rpc(project_bot_live::handle_accept_readme(self, params))
             }
-            "project.bot.retry" => Box::pin(project_bot_live::handle_retry(self, params)),
+            peer_contract::registry::PROJECT_BOT_RETRY => {
+                Box::pin(project_bot_live::handle_retry(self, params))
+            }
             "project.bot.takeoverHost" => {
                 ready_rpc(project_bot_live::handle_takeover_host(self, params))
             }
             "project.bot.recovery" => Box::pin(project_bot_live::handle_recovery(self, params)),
             "project.bot.wake" => ready_rpc(project_bot_live::handle_wake(self, params)),
-            "sandbox.status" | "sandbox.hooks.list" => {
+            peer_contract::registry::SANDBOX_STATUS
+            | peer_contract::registry::SANDBOX_HOOKS_LIST => {
                 Box::pin(crate::sandbox_rpc::handle(method, params))
             }
             _ => ready_rpc(Err(RpcError::method_not_found(method))),
@@ -2718,10 +2466,10 @@ impl ServerContext {
     }
 }
 
-type RpcFuture<'a> =
+pub(crate) type RpcFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, RpcError>> + Send + 'a>>;
 
-fn ready_rpc<'a>(res: Result<Value, RpcError>) -> RpcFuture<'a> {
+pub(crate) fn ready_rpc<'a>(res: Result<Value, RpcError>) -> RpcFuture<'a> {
     Box::pin(std::future::ready(res))
 }
 

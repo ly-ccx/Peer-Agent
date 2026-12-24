@@ -1,7 +1,7 @@
 //! Keep the open drawer's snapshot separate from chat runtime picks.
 use super::{RuntimeBridge, RuntimeSnapshot};
 use crate::rpc::PeerRpcClient;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RosterState {
@@ -61,37 +61,50 @@ pub(super) async fn load(
     let mut error = None;
     let mut saved = None;
     if let Some(body) = patch {
-        match rpc.inner().request("project.bot.roster.patch", body).await {
-            Ok(v) if v["ok"] == true => {
-                saved = v["operationId"].as_str().map(str::to_owned);
-                receipt = Some(v);
-            }
-            Ok(v) => {
-                error = Some(
-                    match v["code"].as_str() {
-                        Some("ROSTER_REVISION_CONFLICT" | "REGISTRATION_CONFLICT") => {
-                            "配置已更新。请核对新值后再保存。"
+        let typed: Result<peer_contract::responses::RosterPatchParams, _> =
+            serde_json::from_value(body);
+        match typed {
+            Ok(req) => match rpc
+                .call::<peer_contract::registry::ProjectBotRosterPatch>(&req)
+                .await
+            {
+                Ok(r) if r.ok => {
+                    saved = r.operation_id.clone();
+                    receipt = serde_json::to_value(r).ok();
+                }
+                Ok(v) => {
+                    error = Some(
+                        match v.code.as_deref() {
+                            Some("ROSTER_REVISION_CONFLICT" | "REGISTRATION_CONFLICT") => {
+                                "配置已更新。请核对新值后再保存。"
+                            }
+                            Some("ROSTER_MODEL_INVALID") => "该模型或思考力度不可用，请重新选择。",
+                            Some("INVALID_INPUT" | "ROSTER_INVALID") => {
+                                "请检查标识、名称和描述。每个 Bot 最多添加 24 项。"
+                            }
+                            _ => "未保存，请检查执行引擎和访问权限。",
                         }
-                        Some("ROSTER_MODEL_INVALID") => "该模型或思考力度不可用，请重新选择。",
-                        Some("INVALID_INPUT" | "ROSTER_INVALID") => {
-                            "请检查标识、名称和描述。每个 Bot 最多添加 24 项。"
-                        }
-                        _ => "未保存，请检查执行引擎和访问权限。",
-                    }
-                    .to_owned(),
-                )
-            }
-            Err(_) => error = Some("保存结果未知，请刷新核对。".into()),
+                        .to_owned(),
+                    )
+                }
+                Err(_) => error = Some("保存结果未知，请刷新核对。".into()),
+            },
+            Err(_) => error = Some("请检查标识、名称和描述。每个 Bot 最多添加 24 项。".into()),
         }
     }
     let data = rpc
-        .inner()
-        .request("project.bot.roster.get", json!({"workspaceId":ws}))
+        .call::<peer_contract::registry::ProjectBotRosterGet>(&peer_contract::wire::Workspace {
+            workspace_id: ws.to_owned(),
+        })
         .await;
     bridge.update_snapshot(|s: &mut RuntimeSnapshot| {
         let state = s.subagent_rosters.entry(ws.into()).or_default();
         match data {
-            Ok(v) if v["ok"] == true && v["workspaceId"] == ws => state.merge(v),
+            Ok(v) if v.ok && v.workspace_id.as_deref() == Some(ws) => {
+                if let Ok(json_v) = serde_json::to_value(v) {
+                    state.merge(json_v);
+                }
+            }
             _ => error = Some("无法读取点名册，请重试。".into()),
         }
         if let Some(r) = receipt.filter(|r| r["workspaceId"] == ws) {
@@ -106,6 +119,7 @@ pub(super) async fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[test]
     fn revisions_and_receipts_are_scoped_to_registration() {
         let mut s = RosterState::default();

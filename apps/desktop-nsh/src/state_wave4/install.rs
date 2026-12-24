@@ -78,52 +78,67 @@ pub(super) async fn run(
     let Ok(receipt) = result else {
         return fail("offline");
     };
-    if receipt["ok"] != true || receipt["manifestId"] != id || !receipt["binaryPath"].is_string() {
-        return fail(match receipt["code"].as_str() {
+    let Some(binary_path) = receipt
+        .binary_path
+        .clone()
+        .filter(|_| receipt.ok && receipt.manifest_id.as_deref() == Some(id.as_str()))
+    else {
+        return fail(match receipt.code.as_deref() {
             Some("RUNTIME_INSTALL_CHECKSUM_MISMATCH") => "checksum",
-            _ if receipt["missingTool"].is_string() => "tool",
+            _ if receipt.missing_tool.is_some() => "tool",
             _ => "failed",
         });
-    }
+    };
     b.update_snapshot(|s| {
         s.install_log.record("saving", None);
         s.installation = Some(Installation::Running(id.clone(), target.clone(), None))
     });
-    let mut instance = if let Some(target) = target {
-        let Some(config) = dir
-            .configured
-            .iter()
-            .find(|v| v["instanceId"] == target && v["manifestId"] == id)
-        else {
+    let instance = if let Some(target) = target {
+        let Some(config) = dir.configured.iter().find(|v| {
+            v.instance_id.as_deref() == Some(target.as_str())
+                && v.manifest_id.as_deref() == Some(id.as_str())
+        }) else {
             return fail("save");
         };
-        config.clone()
+        peer_contract::runtime_manifest::RuntimeInstanceSettings {
+            instance_id: config.instance_id.clone().unwrap_or(target),
+            manifest_id: config.manifest_id.clone().unwrap_or_else(|| id.clone()),
+            display_name: config.display_name.clone().unwrap_or_else(|| id.clone()),
+            enabled: config.enabled.unwrap_or(true),
+            auth_mode: config
+                .auth_mode
+                .as_deref()
+                .and_then(|s| serde_json::from_value(json!(s)).ok())
+                .unwrap_or(peer_contract::runtime_manifest::RuntimeAuthMode::Byos),
+            binary_path: Some(binary_path),
+            config_dir: config.config_dir.clone(),
+            launch_args: config.launch_args.clone().unwrap_or_default(),
+            idle_release_minutes: config.idle_release_minutes.unwrap_or(5),
+        }
     } else {
         let name = dir
             .manifests
             .iter()
             .find(|m| m.0 == id)
-            .map(|m| m.1.as_str())
-            .unwrap_or(&id);
-        json!({"instanceId":next_operation_id("engine"),"manifestId":id,"displayName":name,"enabled":true,"authMode":"byos","launchArgs":[]})
-    };
-    let instance_id = instance["instanceId"].clone();
-    if let Some(obj) = instance.as_object_mut() {
-        for key in ["createdAt", "updatedAt", "builtin"] {
-            obj.remove(key);
+            .map(|m| m.1.clone())
+            .unwrap_or_else(|| id.clone());
+        peer_contract::runtime_manifest::RuntimeInstanceSettings {
+            instance_id: next_operation_id("engine"),
+            manifest_id: id.clone(),
+            display_name: name,
+            enabled: true,
+            auth_mode: peer_contract::runtime_manifest::RuntimeAuthMode::Byos,
+            binary_path: Some(binary_path),
+            config_dir: None,
+            launch_args: vec![],
+            idle_release_minutes: 5,
         }
-    }
-    instance["binaryPath"] = receipt["binaryPath"].clone();
-    if !rpc
-        .runtime_upsert(dir.revision, instance)
-        .await
-        .is_ok_and(|v| v["revision"].is_u64())
-    {
-        return fail("save");
-    }
-    let Some(instance_id) = instance_id.as_str() else {
-        return fail("save");
     };
+    let instance_id = instance.instance_id.clone();
+    if !rpc.runtime_upsert(dir.revision, instance).await.is_ok() {
+        return fail("save");
+    }
+    let instance_id = instance_id.as_str();
     b.update_snapshot(|s| {
         s.install_log.record("probing", None);
         s.runtime_directory

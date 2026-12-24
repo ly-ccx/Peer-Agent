@@ -1266,9 +1266,11 @@ async fn real_peer_native_stdio_wave3_matter_fs_git_pages_resource_edit_openui_e
         .await
         .expect("project.matter.list against real peer-native");
     assert!(
-        matters.is_object() || matters.is_array(),
+        serde_json::json!(&matters).is_object() || serde_json::json!(&matters).is_array(),
         "project.matter.list returned structured JSON"
     );
+    assert!(matters.ok);
+    assert_eq!(matters.workspace_id.as_deref(), Some(ws_id.as_str()));
 
     let pages = client
         .page_list(Some(&ws_id))
@@ -1280,7 +1282,9 @@ async fn real_peer_native_stdio_wave3_matter_fs_git_pages_resource_edit_openui_e
         .resource_edit_list(&ws_id)
         .await
         .expect("resource_edit.list against real peer-native");
-    assert!(drafts.is_object() || drafts.is_array());
+    assert!(serde_json::json!(&drafts).is_object() || serde_json::json!(&drafts).is_array());
+
+    assert!(drafts.ok && drafts.drafts.is_some() && drafts.operations.is_some());
 
     // `project.git.status` and `interactive_results.read_state` may return structured JSON or
     // clean protocol-level domain response (e.g. non-git temp dir / missing result id) —

@@ -7,15 +7,14 @@
 
 mod bot_bus_rpc;
 mod browser_control;
-pub mod classic;
+mod classic_compat;
+pub use classic_compat::classic;
+pub(crate) use classic_compat::classic_conversations;
+pub(crate) use classic_compat::classic_goal;
+pub(crate) use classic_compat::classic_llm;
+pub(crate) use classic_compat::classic_skills;
+pub(crate) use classic_compat::classic_streams;
 pub use peer_store::usage_queries::canonical_runtime;
-mod classic_conversations;
-mod classic_goal;
-mod classic_llm;
-mod classic_mcp;
-mod classic_skills;
-mod classic_streams;
-mod classic_usage;
 pub mod client;
 mod computer_use_rpc;
 mod control;
@@ -60,7 +59,9 @@ mod verification;
 mod workspace;
 mod workspace_rpc;
 
+pub(crate) use classic::WorkerConversationOutput;
 pub use classic::{ModelLoader, ResolvedTurnModel};
+pub(crate) use classic_streams::ClassicStreamRegistry;
 pub use client::{DaemonClient, HostRequestHandler, RawDaemonConnection};
 pub use computer_use_rpc::ComputerUseRuntimeConfig;
 pub use daemon::{

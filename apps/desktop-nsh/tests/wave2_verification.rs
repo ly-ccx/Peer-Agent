@@ -836,7 +836,7 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
             id: "a-1".to_owned(),
             name: "trace.json".to_owned(),
             mime_type: "application/json".to_owned(),
-            size_bytes: 4096,
+            size_bytes: 4096.into(),
             kind: AttachmentKind::File,
             local_path: None,
             data_url: None,

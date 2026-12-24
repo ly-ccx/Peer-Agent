@@ -1,0 +1,125 @@
+use super::*;
+
+impl SessionSupervisor {
+    pub fn scheduler(&self) -> &ExecutionScheduler {
+        &self.scheduler
+    }
+
+    pub(super) fn plan_file(&self, plan_id: &str) -> PathBuf {
+        self.goal_plans_dir.join(format!("{plan_id}.json"))
+    }
+
+    pub(super) fn index_file(&self) -> PathBuf {
+        self.goal_plans_dir.join("index.jsonl")
+    }
+
+    pub fn read_plan(&self, plan_id: &str) -> Result<Value, ProjectError> {
+        Self::load_current_plan(&self.data_home, plan_id, &self.plan_file(plan_id))
+    }
+
+    pub(super) fn load_current_plan(
+        home: &Path,
+        plan_id: &str,
+        path: &Path,
+    ) -> Result<Value, ProjectError> {
+        if plan_id.starts_with("plan-matter-") {
+            return checkpoint::worker_projection(home, plan_id);
+        }
+        let raw = fs::read_to_string(path).map_err(|_| ProjectError::code("NOT_FOUND"))?;
+        let plan: Value =
+            serde_json::from_str(&raw).map_err(|_| ProjectError::code("GOAL_SOURCE_INVALID"))?;
+        if !plan["delegationOrigin"]["matterId"].is_null() {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
+        Ok(plan)
+    }
+
+    pub fn save_plan_json(&self, plan: &Value) -> Result<(), ProjectError> {
+        let _transition = self.transition_lock()?;
+        self.write_plan(plan)
+    }
+
+    pub(super) fn write_plan(&self, plan: &Value) -> Result<(), ProjectError> {
+        if plan["delegationOrigin"]["matterId"].is_string()
+            || plan["planId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("plan-matter-"))
+        {
+            return self.write_checkpoint(plan);
+        }
+        let plan_id = plan["planId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        fs::create_dir_all(&self.goal_plans_dir)
+            .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
+        let index_path = self.index_file();
+        let _lock = DirectoryLock::acquire(&index_path, LOCK_TIMEOUT, None)?;
+        // Preserve the plan publisher's I/O error contract and avoid changing
+        // the plan body when the index cannot be published at this location.
+        match fs::symlink_metadata(&index_path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(ProjectError::new(
+                    "IO_ERROR",
+                    format!(
+                        "cannot rename to {}: expected a regular file",
+                        index_path.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(ProjectError::new(
+                    "IO_ERROR",
+                    format!("inspect {}: {error}", index_path.display()),
+                ));
+            }
+            _ => {}
+        }
+        let mut timed_plan;
+        let plan = if plan["delegationOrigin"].is_object() {
+            let previous = self.read_plan(plan_id).unwrap_or(Value::Null);
+            let times = session_execution_times(plan, &previous, &now_iso());
+            let has_times = times.as_object().is_some_and(|fields| !fields.is_empty());
+            let erased = &previous["delegationOrigin"]["coordinationErasureGeneration"];
+            if has_times || erased.is_string() {
+                timed_plan = plan.clone();
+                if has_times {
+                    timed_plan["sessionExecution"] = times;
+                }
+                if erased.is_string() {
+                    let origin = &mut timed_plan["delegationOrigin"];
+                    if !origin["coordinationErasureGeneration"].is_string() {
+                        origin["coordinationErasureGeneration"] = erased.clone();
+                    }
+                    if origin["agentWaitQuestion"].is_string() {
+                        origin["agentWaitQuestion"] =
+                            json!(peer_runtime::parent_coordination::erasure::ERASED_BODY);
+                    }
+                }
+                &timed_plan
+            } else {
+                plan
+            }
+        } else {
+            plan
+        };
+        let body = serde_json::to_string_pretty(plan)
+            .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
+        atomic_write(&self.plan_file(plan_id), format!("{body}\n").as_bytes())?;
+
+        let index_row = json!({
+            "planId": plan_id,
+            "conversationId": plan["conversationId"],
+            "title": plan["title"],
+            "status": plan["status"],
+            "createdAt": plan["createdAt"],
+            "updatedAt": plan["updatedAt"],
+        });
+        peer_store::GoalStore::new(&self.data_home).publish_index_entry(&index_row, &_lock)?;
+        if let Ok(mut cache) = self.plan_cache.lock() {
+            cache.index_stamp = None;
+            cache.entries.remove(plan_id);
+        }
+        Ok(())
+    }
+}

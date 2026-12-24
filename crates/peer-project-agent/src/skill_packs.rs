@@ -431,7 +431,7 @@ pub(crate) fn without_memory_definitions(definitions: &Value) -> Value {
     tools.retain(|tool| {
         !tool["function"]["name"]
             .as_str()
-            .is_some_and(|name| name.starts_with("memory_"))
+            .is_some_and(|name| name.starts_with("memory_") || is_memory_capability(name))
     });
     for tool in &mut tools {
         if tool["function"]["name"] == ACTIVATE_SKILL_PACK_TOOL
@@ -445,8 +445,8 @@ pub(crate) fn without_memory_definitions(definitions: &Value) -> Value {
     Value::Array(tools)
 }
 
-/// Return tool definitions sorted by `ordered_caps` so newly activated packs always append
-/// to the end of `tools_json`, preserving provider KV prompt-cache prefixes across rounds.
+/// Preserve activation order in the projection. The model encoder canonicalizes
+/// the wire definitions and rotates the prefix when this set changes.
 pub fn ordered_definitions(projection: &RuntimeProjection, ordered_caps: &[String]) -> Value {
     let defs = projection.definitions();
     let Some(items) = defs.as_array() else {

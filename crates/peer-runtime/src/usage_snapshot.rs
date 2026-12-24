@@ -296,9 +296,7 @@ pub async fn snapshot(
     let (classic, local, official, other, (runtime, runtime_pending)) = tokio::join!(
         async {
             match classic {
-                Some(view) => classic::read(home, view, force, classic_scope)
-                    .await
-                    .map(Some),
+                Some(view) => view.read(home, force, classic_scope).await.map(Some),
                 None => Ok(None),
             }
         },

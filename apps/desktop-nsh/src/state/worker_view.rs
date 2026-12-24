@@ -12,22 +12,41 @@ impl RuntimeBridge {
     ) -> Result<(Value, Value, Value), &'static str> {
         let (rpc, worker) = self.read_client.get().ok_or("尚未连接")?;
         let rpc = rpc.clone();
-        worker
-            .spawn(async move { key.load(&rpc, before, tail_only).await })
+        let (s, page, tail) = worker
+            .spawn(async move { key.load_typed(&rpc, before, tail_only).await })
             .await
-            .map_err(|_| "读取中断")?
+            .map_err(|_| "读取中断")??;
+        Ok((
+            serde_json::to_value(s).unwrap_or(Value::Null),
+            page.and_then(|p| serde_json::to_value(p).ok())
+                .unwrap_or(Value::Null),
+            tail.and_then(|t| serde_json::to_value(t).ok())
+                .unwrap_or(Value::Null),
+        ))
     }
     pub(crate) async fn task_patch(&self, request: Value) -> Option<Value> {
         let (rpc, worker) = self.read_client.get()?;
         let rpc = rpc.clone();
         worker
             .spawn(async move {
-                let method = if request["fromRef"].is_string() {
-                    "git.diff_range"
+                if request["fromRef"].is_string() {
+                    let req = serde_json::from_value::<peer_contract::params::GitDiffRangeParams>(
+                        request,
+                    )
+                    .ok()?;
+                    rpc.call::<peer_contract::registry::GitDiffRange>(&req)
+                        .await
+                        .ok()
+                        .and_then(|v| serde_json::to_value(v).ok())
                 } else {
-                    "git.diff"
-                };
-                rpc.inner().request(method, request).await.ok()
+                    let req =
+                        serde_json::from_value::<peer_contract::params::GitDiffParams>(request)
+                            .ok()?;
+                    rpc.call::<peer_contract::registry::GitDiff>(&req)
+                        .await
+                        .ok()
+                        .and_then(|v| serde_json::to_value(v).ok())
+                }
             })
             .await
             .ok()?

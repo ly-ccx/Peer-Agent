@@ -5,14 +5,7 @@ use peer_runtime::manifest::ManifestCatalog;
 use serde_json::Value;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Engine {
-    PeerCore,
-    Codex,
-    ClaudeCode,
-    AcpOpenCode,
-    AcpGemini,
-}
+pub use peer_protocol::runtime_harness::RuntimeKind as Engine;
 #[derive(Debug)]
 pub struct Session {
     pub engine_id: Engine,
@@ -21,30 +14,28 @@ pub struct Session {
     pub isolation_mode: &'static str,
     pub native_session_id: String,
 }
-impl Engine {
-    fn manifest(self) -> &'static str {
+trait Protocol {
+    fn terminal(self) -> &'static str;
+    fn fresh(self, manifest: &str) -> Result<Session>;
+}
+impl Protocol for Engine {
+    fn terminal(self) -> &'static str {
         match self {
-            Self::PeerCore => "peer",
-            Self::Codex => "codex",
-            Self::ClaudeCode => "claude_code",
-            Self::AcpOpenCode => "opencode",
-            Self::AcpGemini => "gemini_cli",
-        }
-    }
-    pub fn terminal(self) -> &'static str {
-        match self {
-            Self::PeerCore | Self::Codex => "completed",
+            Self::Peer | Self::Codex => "completed",
             Self::ClaudeCode => "success",
-            Self::AcpOpenCode | Self::AcpGemini => "end_turn",
+            Self::Acp => "end_turn",
         }
     }
-    fn fresh(self) -> Result<Session> {
-        let m = ManifestCatalog::get(self.manifest()).ok_or(Error::InfraUnavailable)?;
+    fn fresh(self, manifest: &str) -> Result<Session> {
+        let m = ManifestCatalog::get(manifest).ok_or(Error::InfraUnavailable)?;
+        if m.kind() != self {
+            return Err(Error::Conflict);
+        }
         Ok(Session {
             engine_id: self,
             manifest_id: m.id.clone(),
             manifest_version: m.manifest_version,
-            isolation_mode: if self == Self::PeerCore {
+            isolation_mode: if self == Self::Peer {
                 "isolated_context"
             } else {
                 "one_shot"
@@ -73,10 +64,7 @@ pub fn execute(
     adapter: &mut impl VNextOrchestrationEngine,
     c: &Context,
 ) -> Result<Candidate> {
-    if c.identity.runtime_identity != engine.manifest() {
-        return Err(Error::Conflict);
-    }
-    let session = engine.fresh()?;
+    let session = engine.fresh(&c.identity.runtime_identity)?;
     let s = adapter.start_new(&session, &c.system_context, &c.untrusted_facts)?;
     if s.session_id != session.native_session_id
         || s.error
@@ -239,14 +227,12 @@ impl<T: SessionTransport> VNextOrchestrationEngine for ProtocolAdapter<T> {
                 (_, Handoff(report)) if out.staged_report.is_none() => {
                     out.staged_report = Some(report)
                 }
-                (Engine::PeerCore, PeerCompleted)
+                (Engine::Peer, PeerCompleted)
                 | (Engine::Codex, CodexCompleted { error: false })
                 | (Engine::ClaudeCode, ClaudeResult { success: true }) => {
                     out.terminal = Some(s.engine_id.terminal().into())
                 }
-                (Engine::AcpGemini | Engine::AcpOpenCode, AcpStop { reason }) => {
-                    out.terminal = Some(reason)
-                }
+                (Engine::Acp, AcpStop { reason }) => out.terminal = Some(reason),
                 _ => out.error = true,
             }
         })?;

@@ -17,7 +17,6 @@ use nsh_core::{
     },
     platform::Os,
 };
-use serde_json::json;
 
 use crate::rpc::PeerRpcClient;
 
@@ -269,7 +268,6 @@ impl EmergencyStopHotkeyController {
 /// `PeerRpcClient::call_control` lane so bulk traffic can never delay stopping desktop input.
 pub async fn send_emergency_stop_control(
     rpc: &PeerRpcClient,
-) -> Result<serde_json::Value, peer_core_rpc::LocalCoreError> {
-    rpc.call_control("computerUse.emergencyStop", json!({ "version": 1 }))
-        .await
+) -> Result<peer_contract::responses::EmergencyStopped, peer_core_rpc::LocalCoreError> {
+    rpc.computer_use_emergency_stop().await
 }

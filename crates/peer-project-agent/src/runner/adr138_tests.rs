@@ -430,8 +430,18 @@ async fn memory_policy_change_preserves_dispatch_receipt_and_delivers_one_result
                 .any(|tool| { tool["function"]["name"] == "memory_search" })
         );
         let messages = follow_up["messages"].as_array().unwrap();
+        let tail = messages.last().unwrap();
+        assert_eq!(tail["role"], "user");
+        assert!(
+            tail["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("<state-delta>")
+        );
+        assert_ne!(requests[0]["messages"][0], messages[0]);
+        assert_eq!(messages[messages.len() - 2]["role"], "tool");
         assert_eq!(
-            messages[messages.len() - 2]["tool_calls"][0]["function"]["arguments"],
+            messages[messages.len() - 3]["tool_calls"][0]["function"]["arguments"],
             "{}"
         );
         assert_eq!(

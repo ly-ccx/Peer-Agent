@@ -26,7 +26,7 @@ impl Draft {
             self.status.clear();
         }
     }
-    pub fn request(
+    pub fn build_request(
         &self,
         ws: &str,
         mid: &str,
@@ -66,7 +66,7 @@ impl RuntimeBridge {
         revision: u64,
         card: Value,
     ) -> bool {
-        let Some((method, data)) = d.request(&ws, &mid, revision, &card) else {
+        let Some((method, data)) = d.build_request(&ws, &mid, revision, &card) else {
             return false;
         };
         let Some((rpc, worker)) = self.read_client.get() else {
@@ -74,7 +74,57 @@ impl RuntimeBridge {
         };
         let rpc = rpc.clone();
         let result = worker
-            .spawn(async move { rpc.inner().request(method, data).await })
+            .spawn(async move {
+                match method {
+                    "project.bot.submitInput" => {
+                        let req: peer_contract::conversation::SubmitInputRequest =
+                            serde_json::from_value(data).map_err(|e| {
+                                peer_core_rpc::LocalCoreError::Protocol {
+                                    message: e.to_string(),
+                                }
+                            })?;
+                        rpc.call::<peer_contract::registry::ProjectBotSubmitInput>(&req)
+                            .await
+                            .map(|v| serde_json::to_value(v).unwrap_or_default())
+                    }
+                    "project.matter.comment" => {
+                        let req: peer_contract::responses::MatterCommentParams =
+                            serde_json::from_value(data).map_err(|e| {
+                                peer_core_rpc::LocalCoreError::Protocol {
+                                    message: e.to_string(),
+                                }
+                            })?;
+                        rpc.call::<peer_contract::registry::ProjectMatterComment>(&req)
+                            .await
+                            .map(|v| serde_json::to_value(v).unwrap_or_default())
+                    }
+                    "project.matter.request_revision" => {
+                        let req: peer_contract::matter::Versioned<
+                            peer_contract::matter::MatterRequestRevisionRequest,
+                        > = serde_json::from_value(data).map_err(|e| {
+                            peer_core_rpc::LocalCoreError::Protocol {
+                                message: e.to_string(),
+                            }
+                        })?;
+                        rpc.call::<peer_contract::registry::ProjectMatterRequestRevision>(&req)
+                            .await
+                            .map(|v| serde_json::to_value(v).unwrap_or_default())
+                    }
+                    _ => {
+                        let req: peer_contract::responses::SubmitCoordinationDecisionParams =
+                            serde_json::from_value(data).map_err(|e| {
+                                peer_core_rpc::LocalCoreError::Protocol {
+                                    message: e.to_string(),
+                                }
+                            })?;
+                        rpc.call::<peer_contract::registry::ProjectSessionSubmitCoordinationDecision>(
+                            &req,
+                        )
+                        .await
+                        .map(|v| serde_json::to_value(v).unwrap_or_default())
+                    }
+                }
+            })
             .await;
         let ok = result.is_ok_and(|r| {
             r.is_ok_and(|v| {
@@ -108,23 +158,26 @@ impl RuntimeBridge {
         let rpc = rpc.clone();
         worker
             .spawn(async move {
-                let mut args = args;
+                let mut req: peer_contract::responses::CoordinationLogParams =
+                    serde_json::from_value(args).ok()?;
                 let mut rows = Vec::new();
                 let mut seen = std::collections::HashSet::new();
                 loop {
                     let v = rpc
-                        .inner()
-                        .request("project.session.coordination_log", args.clone())
+                        .call::<peer_contract::registry::ProjectSessionCoordinationLog>(&req)
                         .await
                         .ok()?;
-                    rows.extend(v["items"].as_array()?.iter().cloned());
-                    let Some(c) = v["nextCursor"].as_str() else {
+                    let items = v.items?;
+                    for item in items {
+                        rows.push(serde_json::to_value(item).ok()?);
+                    }
+                    let Some(c) = v.next_cursor else {
                         break;
                     };
-                    if !seen.insert(c.to_owned()) {
+                    if !seen.insert(c.clone()) {
                         return None;
                     }
-                    args["beforeCursor"] = json!(c);
+                    req.before_cursor = Some(c);
                 }
                 Some(rows)
             })
@@ -140,14 +193,14 @@ fn bot_draft_has_no_worker_target_and_revision_has_checklist() {
         op: "key".into(),
         ..Default::default()
     };
-    let (method, p) = d.request("w", "m", 2, &Value::Null).unwrap();
+    let (method, p) = d.build_request("w", "m", 2, &Value::Null).unwrap();
     assert_eq!(method, "project.bot.submitInput");
     assert!(p.get("taskRefs").is_none());
     assert_eq!(p["matterId"], "m");
     assert_eq!(p["expectedVersion"], 2);
     d.mode = Mode::Revision;
     assert_eq!(
-        d.request("w", "m", 2, &Value::Null).unwrap().1["mustFix"],
+        d.build_request("w", "m", 2, &Value::Null).unwrap().1["mustFix"],
         json!(["a", "b"])
     );
 }

@@ -454,27 +454,27 @@ fn resolve_create_target(
 pub(crate) fn handles(method: &str) -> bool {
     matches!(
         method,
-        "file.request_preview"
+        peer_contract::registry::FILE_REQUEST_PREVIEW
             | "file.revoke_preview"
             | "file.resolve_document"
-            | "file.read"
+            | peer_contract::registry::FILE_READ
             | "file.read_image_data_url"
             | "file.write"
             | "resource_window.read"
             | "fs.exists"
             | "fs.mkdir"
-            | "fs.read_dir"
+            | peer_contract::registry::FS_READ_DIR
             | "fs.watch_dirs"
-            | "git.diff"
-            | "git.diff_range"
+            | peer_contract::registry::GIT_DIFF
+            | peer_contract::registry::GIT_DIFF_RANGE
             | "git.list_branches"
             | "git.create_branch"
-            | "project.git.status"
-            | "project.git.overview"
-            | "project.git.branches"
+            | peer_contract::registry::PROJECT_GIT_STATUS
+            | peer_contract::registry::PROJECT_GIT_OVERVIEW
+            | peer_contract::registry::PROJECT_GIT_BRANCHES
             | "project.git.switch_branch"
             | "project.git.create_branch"
-            | "project.git.set_default_base"
+            | peer_contract::registry::PROJECT_GIT_SET_DEFAULT_BASE
     )
 }
 
@@ -497,7 +497,7 @@ pub(crate) async fn handle(
     let ctx_clone = Arc::clone(ctx);
     let method_owned = method.to_owned();
     tokio::task::spawn_blocking(move || match method_owned.as_str() {
-        "file.request_preview" => {
+        peer_contract::registry::FILE_REQUEST_PREVIEW => {
             let sender_key = sender_key_from_params(&params);
             ctx_clone
                 .fs_service()
@@ -505,23 +505,29 @@ pub(crate) async fn handle(
                 .request(&ctx_clone, &sender_key, &params)
         }
         "file.resolve_document" => handle_file_resolve_document(&ctx_clone, &params),
-        "file.read" => handle_file_read(&ctx_clone, &params),
+        peer_contract::registry::FILE_READ => handle_file_read(&ctx_clone, &params),
         "file.read_image_data_url" => handle_file_read_image_data_url(&ctx_clone, &params),
         "file.write" => handle_file_write(&ctx_clone, &params),
         "resource_window.read" => handle_resource_window_read(&ctx_clone, &params),
         "fs.exists" => handle_fs_exists(&ctx_clone, &params),
         "fs.mkdir" => handle_fs_mkdir(&ctx_clone, &params),
-        "fs.read_dir" => handle_fs_read_dir(&ctx_clone, &params),
-        "git.diff" => git::handle_git_diff(&ctx_clone, &params),
-        "git.diff_range" => git::handle_git_diff_range(&ctx_clone, &params),
+        peer_contract::registry::FS_READ_DIR => handle_fs_read_dir(&ctx_clone, &params),
+        peer_contract::registry::GIT_DIFF => git::handle_git_diff(&ctx_clone, &params),
+        peer_contract::registry::GIT_DIFF_RANGE => git::handle_git_diff_range(&ctx_clone, &params),
         "git.list_branches" => git::handle_git_list_branches(&params),
         "git.create_branch" => git::handle_git_create_branch(&params),
-        "project.git.status" => git::handle_project_git_status(&ctx_clone, &params),
-        "project.git.overview" => git::handle_project_git_overview(&ctx_clone, &params),
-        "project.git.branches" => git::handle_project_git_branches(&ctx_clone, &params),
+        peer_contract::registry::PROJECT_GIT_STATUS => {
+            git::handle_project_git_status(&ctx_clone, &params)
+        }
+        peer_contract::registry::PROJECT_GIT_OVERVIEW => {
+            git::handle_project_git_overview(&ctx_clone, &params)
+        }
+        peer_contract::registry::PROJECT_GIT_BRANCHES => {
+            git::handle_project_git_branches(&ctx_clone, &params)
+        }
         "project.git.switch_branch" => git::handle_project_git_mutate(&ctx_clone, &params, false),
         "project.git.create_branch" => git::handle_project_git_mutate(&ctx_clone, &params, true),
-        "project.git.set_default_base" => {
+        peer_contract::registry::PROJECT_GIT_SET_DEFAULT_BASE => {
             git::handle_project_git_set_default_base(&ctx_clone, &params)
         }
         _ => json!({ "ok": false, "status": "error", "error": "method_not_found" }),

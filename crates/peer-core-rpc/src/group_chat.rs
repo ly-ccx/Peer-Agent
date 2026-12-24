@@ -11,7 +11,13 @@ pub(crate) async fn handle(
     method: &str,
     params: Value,
 ) -> Result<Value, RpcError> {
-    let params = if params.is_null() { json!({}) } else { params };
+    let mut params = if params.is_null() { json!({}) } else { params };
+    if let Some(legacy) = params.as_object_mut().and_then(|p| p.remove("groupId")) {
+        if params.get("groupChatId").is_some() {
+            return Err(invalid());
+        }
+        params["groupChatId"] = legacy;
+    }
     if !params.is_object() {
         return Err(RpcError::invalid_params("Expected group parameters"));
     }
@@ -98,10 +104,26 @@ fn dispatch(
         "create" => groups.create(parse(params)?),
         "update" => groups.update(parse(params)?),
         "archive" => groups.archive(parse(params)?),
-        "newConversation" if params.get("expectedRevision").is_none() => {
-            groups.append_boundary(parse(params)?)
+        "newConversation" => {
+            use peer_contract::{ExpectedRevision, GroupBoundary};
+            let req: GroupBoundary = parse(params)?;
+            match req.expected_revision {
+                ExpectedRevision::Omitted => {
+                    groups.append_boundary(peer_protocol::group_chat::AppendGroupBoundary {
+                        group_chat_id: req.group_chat_id,
+                        operation_id: req.operation_id,
+                    })
+                }
+                ExpectedRevision::Null => return Err(invalid()),
+                ExpectedRevision::Revision(expected_revision) => {
+                    groups.new_conversation(peer_protocol::group_chat::ReviseGroupChat {
+                        group_chat_id: req.group_chat_id,
+                        operation_id: req.operation_id,
+                        expected_revision,
+                    })
+                }
+            }
         }
-        "newConversation" => groups.new_conversation(parse(params)?),
         "send" => groups.admit(parse(params)?),
         _ => return Err(RpcError::method_not_found(method)),
     };
@@ -134,4 +156,35 @@ fn rejected(error: &ProjectError) -> Value {
         value["message"] = json!(error.detail);
     }
     value
+}
+
+#[cfg(test)]
+mod ordered_tests {
+    use super::*;
+    #[test]
+    fn boundary_omitted_null_stale_and_current() {
+        let home = tempfile::tempdir().unwrap();
+        let groups = GroupChatOrchestrator::new(home.path());
+        let id = "ddc0218a-07d8-40cf-8b50-47d2724b6101";
+        let dir = home.path().join("group-chats").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = "2026-12-21T00:00:00Z";
+        let meta = json!({"id":id,"title":"test","description":"","memberBotIds":["a","b"],"coordinatorBotId":"a","pinnedPageIds":[],"createdAt":at,"updatedAt":at,"archived":false,"revision":1});
+        let event = json!({"groupId":id,"seq":1,"eventId":"event1","authorKind":"system","at":at,"type":"member_changed","payload":{"meta":meta}});
+        std::fs::write(dir.join("events.jsonl"), format!("{event}\n")).unwrap();
+        let call = |op: &str, rev: Option<Value>| {
+            let mut params = json!({"groupChatId":id,"operationId":op});
+            if let Some(value) = rev {
+                params["expectedRevision"] = value
+            }
+            dispatch(&groups, "newConversation", params)
+        };
+        assert!(call("null", Some(Value::Null)).is_err());
+        assert_eq!(
+            call("stale", Some(json!(0))).unwrap()["code"],
+            "REVISION_CONFLICT"
+        );
+        assert_eq!(call("current", Some(json!(1))).unwrap()["ok"], true);
+        assert_eq!(call("omitted", None).unwrap()["ok"], true);
+    }
 }

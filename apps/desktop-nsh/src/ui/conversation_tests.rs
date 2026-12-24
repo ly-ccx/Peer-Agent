@@ -54,7 +54,15 @@ fn mount_motion(
             id,
             ConversationThreadState {
                 loaded: true,
-                messages: decode_read_conversation(&raw).messages.into(),
+                messages: decode_read_conversation(
+                    serde_json::from_value(raw.clone()).unwrap_or_else(|_| {
+                        let mut v = raw;
+                        v["ok"] = json!(true);
+                        serde_json::from_value(v).unwrap()
+                    }),
+                )
+                .messages
+                .into(),
                 ..Default::default()
             },
         );
@@ -206,12 +214,12 @@ fn streaming_shell_preserves_scroll_and_history() {
         text.push_str("新的进展。");
         b.update_snapshot(|s| {
             s.bots[0].preview=format!("预览 {i}");
-            if let Some(p)=s.projections.get_mut(&ws){p.snapshot_seq+=1;}
-            let activity=|tool|BotActivityNotification::from_params(&json!({"workspaceId":ws,"turnId":"t","revision":i*2+i32::from(tool),"phase":if tool{"tool"}else{"responding"},"replyText":if tool{""}else{&text},"segments":[{"name":"list_files","status":"done"}]})).unwrap();
+            if let Some(p)=s.projections.get_mut(&ws){p.wire.snapshot_seq+=1;}
+            let activity=|tool|BotActivityNotification::from_params(&json!({"workspaceId":ws,"status":"active","activity":{"turnId":"t","conversationId":"","revision":i*2+i32::from(tool),"phase":if tool{"tool"}else{"responding"},"replyText":if tool{""}else{&text},"replyTo":[],"segments":[{"name":"list_files","status":"done"}]}})).unwrap();
             merge_bot_activity(s,activity(false));
             if i % 5==0 {
                 merge_bot_activity(s,activity(true));
-                merge_conversation_page(s.conversations.get_mut(&ws).unwrap(),decode_read_conversation(&json!({"messages":history})),false);
+                merge_conversation_page(s.conversations.get_mut(&ws).unwrap(),decode_read_conversation(serde_json::from_value(json!({"ok":true,"messages":history})).unwrap()),false);
             }
         });
         app.wait(Duration::from_millis(55)).unwrap();
@@ -255,13 +263,15 @@ fn streaming_shell_preserves_scroll_and_history() {
         merge_bot_activity(
             s,
             BotActivityNotification::from_params(
-                &json!({"workspaceId":ws,"turnId":"t","phase":"turnCompleted","revision":200}),
+                &json!({"workspaceId":ws,"status":"active","activity":{"turnId":"t","conversationId":"","phase":"turnCompleted","revision":200,"replyText":"","replyTo":[]}}),
             )
             .unwrap(),
         );
         merge_conversation_page(
             s.conversations.get_mut(&ws).unwrap(),
-            decode_read_conversation(&json!({"messages":history})),
+            decode_read_conversation(
+                serde_json::from_value(json!({"ok":true,"messages":history})).unwrap(),
+            ),
             false,
         );
     });
@@ -271,7 +281,9 @@ fn streaming_shell_preserves_scroll_and_history() {
     b.update_snapshot(|s| {
         merge_conversation_page(
             s.conversations.get_mut(&ws).unwrap(),
-            decode_read_conversation(&json!({"messages":history})),
+            decode_read_conversation(
+                serde_json::from_value(json!({"ok":true,"messages":history})).unwrap(),
+            ),
             false,
         )
     });
@@ -431,18 +443,18 @@ fn send_message_never_flashes_above_composer() {
             if i<=1{
                 let c=s.conversations.get_mut(&ws).unwrap();
                 if i==1{c.messages[2].delivery_state=crate::rpc::DeliveryReceiptState::Queued;}
-                merge_conversation_page(c,decode_read_conversation(&json!({"messages":&history[..2]})),false);
+                merge_conversation_page(c,decode_read_conversation(serde_json::from_value(json!({"ok":true,"messages":&history[..2]})).unwrap()),false);
             }
             else if i<=5{
                 s.bots[0].preview=format!("已更新 {i}");
-                let p=s.projections.entry(ws.clone()).or_default();p.snapshot_seq+=1;
+                let p=s.projections.entry(ws.clone()).or_default();p.wire.snapshot_seq+=1;
                 s.last_notification=Some(if i==2{crate::rpc::CONVERSATION_CHANGED}else{crate::rpc::BOT_CHANGED}.into());
-                merge_conversation_page(s.conversations.get_mut(&ws).unwrap(),decode_read_conversation(&json!({"messages":history})),false);
+                merge_conversation_page(s.conversations.get_mut(&ws).unwrap(),decode_read_conversation(serde_json::from_value(json!({"ok":true,"messages":history})).unwrap()),false);
             }else{
-                merge_bot_activity(s,BotActivityNotification::from_params(&json!({"workspaceId":ws,"turnId":"t","revision":i,"phase":if i==26{"turnCompleted"}else{"responding"},"replyText":if i<8{String::new()}else{format!("更新 {i}")}})).unwrap());
+                merge_bot_activity(s,BotActivityNotification::from_params(&json!({"workspaceId":ws,"status":"active","activity":{"turnId":"t","conversationId":"","revision":i,"phase":if i==26{"turnCompleted"}else{"responding"},"replyText":if i<8{String::new()}else{format!("更新 {i}")},"replyTo":[]}})).unwrap());
                 if i==26{
                     history.push(json!({"id":"answer","kind":"agent_reply","turnId":"t","content":"完成"}));
-                    merge_conversation_page(s.conversations.get_mut(&ws).unwrap(),decode_read_conversation(&json!({"messages":history})),false);
+                    merge_conversation_page(s.conversations.get_mut(&ws).unwrap(),decode_read_conversation(serde_json::from_value(json!({"ok":true,"messages":history})).unwrap()),false);
                 }
             }
         });
@@ -491,9 +503,9 @@ fn unknown_has_one_versioned_action_then_separate_confirmation() {
         let logical=default_bot(&s.bots).unwrap().effective_conversation_id();
         s.conversations.get_mut(&ws).unwrap().logical_conversation_id=logical.clone();
         let p=s.projections.entry(ws.clone()).or_default();
-        p.logical_conversation_id=logical;
-        p.attempts=vec![json!({"inputId":"input","state":"effect_unknown","attemptId":"turn","version":4,"actionIds":["reconcile","confirm_skip_unknown"]})];
-        p.actions=["reconcile","confirm_skip_unknown"].map(|kind|json!({"actionId":kind,"kind":kind,"subject":{"attemptId":"turn"},"enabled":true,"version":4})).to_vec();
+        p.wire.logical_conversation_id=logical;
+        p.wire.attempts=vec![serde_json::from_value(json!({"inputId":"input","state":"effect_unknown","attemptId":"turn","version":4,"retryable":false,"actionIds":["reconcile","confirm_skip_unknown"]})).unwrap()];
+        p.wire.actions=["reconcile","confirm_skip_unknown"].map(|kind|serde_json::from_value(json!({"actionId":kind,"kind":kind,"subject":{"attemptId":"turn"},"enabled":true,"version":4,"display":{"zh":"","en":""},"target":"","priority":0})).unwrap()).to_vec();
     });
     app.wait_for("核对前序回合").unwrap();
     assert!(!app.shows("检查状态"));
@@ -503,7 +515,7 @@ fn unknown_has_one_versioned_action_then_separate_confirmation() {
             .iter()
             .any(|s| s.contains("缺少中断详情，请先核对执行结果"))
     );
-    b.update_snapshot(|s|s.projections.get_mut(&ws).unwrap().attempts[0]["failure"]=json!({"subject":{"attemptId":"turn"},"failureStage":"codex_turn","causeCode":"STREAM_DISCONNECTED","durationMs":98311,"retryable":false}));
+    b.update_snapshot(|s|s.projections.get_mut(&ws).unwrap().wire.attempts[0].failure=Some(serde_json::from_value(json!({"subject":{"kind":"attempt","attemptId":"turn"},"failureStage":"codex_turn","causeCode":"STREAM_DISCONNECTED","helperLookupSource":"none","helperExists":null,"helperExitKind":null,"durationMs":98311,"retryable":false,"diagnosticId":"diag-1","userSafeMessage":"连接意外断开"})).unwrap()));
     app.wait(Duration::from_millis(100)).unwrap();
     assert!(
         app.screen()
@@ -512,24 +524,27 @@ fn unknown_has_one_versioned_action_then_separate_confirmation() {
             .any(|s| s.contains("连接意外断开"))
     );
     assert!(app.screen().texts().iter().any(|s| s.contains("98 秒")));
-    for (stage, cause, expected) in [
+    for (stage, cause, msg, expected) in [
         (
             "acp_turn",
             "PROCESS_EXITED",
+            "执行进程意外退出",
             "外部引擎 回合中断（执行进程意外退出）",
         ),
         (
             "claude_turn",
             "INVALID_FRAME",
+            "响应格式异常",
             "Claude Code 回合中断（响应格式异常）",
         ),
         (
             "lease_recovery",
             "LEASE_EXPIRED",
+            "后台执行租约已过期，未能确认最终结果",
             "的回合中断（长时间未收到执行状态，暂时无法确认结果）",
         ),
     ] {
-        b.update_snapshot(|s|s.projections.get_mut(&ws).unwrap().attempts[0]["failure"]=json!({"subject":{"attemptId":"turn"},"failureStage":stage,"causeCode":cause,"retryable":false}));
+        b.update_snapshot(|s|s.projections.get_mut(&ws).unwrap().wire.attempts[0].failure=Some(serde_json::from_value(json!({"subject":{"kind":"attempt","attemptId":"turn"},"failureStage":stage,"causeCode":cause,"helperLookupSource":"none","helperExists":null,"helperExitKind":null,"retryable":false,"diagnosticId":"diag-1","userSafeMessage":msg})).unwrap()));
         app.wait(Duration::from_millis(100)).unwrap();
         assert!(
             app.screen().texts().iter().any(|s| s.contains(expected)),
@@ -547,7 +562,7 @@ fn unknown_has_one_versioned_action_then_separate_confirmation() {
     // server projects its action before the client has checked this version.
     let projection = b.snapshot().projections[&ws].clone();
     let premature = crate::state::delivery::Recovery::ConfirmSkip {
-        logical: projection.logical_conversation_id,
+        logical: projection.logical_conversation_id.clone(),
         generation: projection.generation,
         attempt: "turn".into(),
         action: "confirm_skip_unknown".into(),
@@ -789,13 +804,13 @@ fn context_ring_tracks_usage_without_remounting_history() {
     app.press_key("Escape").unwrap();
     app.wait_for_gone("缓存命中率", Duration::from_secs(1))
         .unwrap();
-    b.update_snapshot(|s|merge_bot_activity(s,BotActivityNotification::from_params(&json!({"workspaceId":ws,"turnId":"live","phase":"responding","revision":3,"runtimeContextUsage":{"used":80,"size":100}})).unwrap()));
+    b.update_snapshot(|s|merge_bot_activity(s,BotActivityNotification::from_params(&json!({"workspaceId":ws,"status":"active","activity":{"turnId":"live","conversationId":"","phase":"responding","revision":3,"replyText":"","replyTo":[],"runtimeContextUsage":{"used":80,"size":100}}})).unwrap()));
     app.wait_for("80%").unwrap();
     app.press("id:context-usage").unwrap();
     app.wait_for("本轮尚无缓存数据").unwrap();
     assert!(app.shows("会话合计") && app.shows("68% · 68.0K") && !app.shows("耗时"));
     for (revision, read, label) in [(4, 0, "0% · 0"), (5, 32, "40% · 32")] {
-        b.update_snapshot(|s|merge_bot_activity(s,BotActivityNotification::from_params(&json!({"workspaceId":ws,"turnId":"live","phase":"responding","revision":revision,"elapsedMs":2000,"runtimeContextUsage":{"used":80,"size":100},"usage":{"inputTokens":80-read,"cacheReadTokens":read,"outputTokens":18}})).unwrap()));
+        b.update_snapshot(|s|merge_bot_activity(s,BotActivityNotification::from_params(&json!({"workspaceId":ws,"status":"active","activity":{"turnId":"live","conversationId":"","phase":"responding","revision":revision,"elapsedMs":2000,"replyText":"","replyTo":[],"runtimeContextUsage":{"used":80,"size":100},"usage":{"inputTokens":80-read,"cacheReadTokens":read,"outputTokens":18}}})).unwrap()));
         app.wait_for(label).unwrap();
         for key in ["当前回合", "会话合计", "9.0 tok/s", "500"] {
             assert!(app.shows(key), "{key}")
@@ -808,10 +823,13 @@ fn context_ring_tracks_usage_without_remounting_history() {
         merge_bot_activity(
             s,
             BotActivityNotification::from_params(&json!({
-                "workspaceId":ws,"turnId":"live","phase":"responding","revision":6,
-                "startedAtMs":chrono::Utc::now().timestamp_millis()-1500,
-                "elapsedMs":0,"runtimeContextUsage":{"used":17,"size":258400},
-                "usage":{"inputTokens":8,"cacheReadTokens":5,"outputTokens":4}
+                "workspaceId":ws,"status":"active","activity":{
+                    "turnId":"live","conversationId":"","phase":"responding","revision":6,
+                    "replyText":"","replyTo":[],
+                    "startedAtMs":chrono::Utc::now().timestamp_millis()-1500,
+                    "elapsedMs":0,"runtimeContextUsage":{"used":17,"size":258400},
+                    "usage":{"inputTokens":8,"cacheReadTokens":5,"outputTokens":4}
+                }
             }))
             .unwrap(),
         )
@@ -901,7 +919,7 @@ fn process_panel_and_working_matter_keep_history_mounted() {
     assert_eq!(ids(&app), first);
     b.update_snapshot(|s|{
     let p=s.projections.entry(ws.clone()).or_default();
-    p.archived_total=65;
+    p.wire.archived_total=Some(65);
     p.items=vec![serde_json::from_value(json!({"matterId":"fresh","title":"新派发的核对任务","presentation":{"phase":"running","badgeLabel":{"zh":"执行中","en":"Running"}}})).unwrap()];
  });
     app.wait_for("新派发的核对任务").unwrap();
@@ -913,7 +931,7 @@ fn process_panel_and_working_matter_keep_history_mounted() {
     assert_eq!(ids(&app), first);
     for i in 1..=2 {
         let segs:Vec<_>=(0..i).map(|j|json!({"id":format!("l{j}"),"toolName":"read_file","status":if j==i-1{"running"}else{"succeeded"}})).collect();
-        b.update_snapshot(|s|merge_bot_activity(s,BotActivityNotification::from_params(&json!({"workspaceId":ws,"turnId":"t","phase":"responding","revision":i,"replyText":"核对中","segments":segs})).unwrap()));
+        b.update_snapshot(|s|merge_bot_activity(s,BotActivityNotification::from_params(&json!({"workspaceId":ws,"status":"active","activity":{"turnId":"t","conversationId":"","phase":"responding","revision":i,"replyText":"核对中","replyTo":[],"segments":segs}})).unwrap()));
         if i == 1 {
             app.wait_for("id:inspect-live:t").unwrap();
             app.press("id:inspect-live:t").unwrap();
@@ -940,8 +958,8 @@ fn projection_only_attempt_reattaches_and_clears() {
             c.logical_conversation_id = "logical".into();
             assert!(c.live_turn.is_none());
             let p = s.projections.entry(ws.clone()).or_default();
-            p.logical_conversation_id = "logical".into();
-            p.attempts = vec![json!({"inputId":"i","attemptId":"a","state":state})];
+            p.wire.logical_conversation_id = "logical".into();
+            p.wire.attempts = vec![serde_json::from_value(json!({"inputId":"i","attemptId":"a","state":state,"version":1,"retryable":false,"actionIds":[]})).unwrap()];
             let bot = s.bots.iter_mut().find(|b| b.workspace_id == ws).unwrap();
             bot.state.running = 0;
             bot.state.needs_you = 1;
@@ -1450,7 +1468,16 @@ fn busy_composer() -> (Headless, Arc<RuntimeBridge>, String) {
         merge_bot_activity(
             s,
             BotActivityNotification::from_params(&json!({
-                "workspaceId":ws, "turnId":"running", "revision":1, "phase":"responding"
+                "workspaceId": ws,
+                "status": "active",
+                "activity": {
+                    "turnId": "running",
+                    "conversationId": "",
+                    "revision": 1,
+                    "phase": "responding",
+                    "replyText": "",
+                    "replyTo": []
+                }
             }))
             .unwrap(),
         );
@@ -1809,9 +1836,9 @@ fn r19_real_checkout_actions() {
     });
     rt.block_on(rpc.activate_bot_host()).unwrap();
     let list = rt.block_on(rpc.fenced_checkouts(ws)).unwrap();
-    let row = list["candidates"][0].clone();
-    assert_eq!(row["matterNumber"], 61, "{list}");
-    let mid = row["matterId"].as_str().unwrap();
+    let row = list.candidates.as_deref().unwrap()[0].clone();
+    assert_eq!(row.matter_number, Some(61), "{list:?}");
+    let mid = row.matter_id.as_deref().unwrap();
     let detail = rt
         .block_on(rpc.matter_get(&crate::rpc::MatterGetRequest {
             workspace_id: ws.into(),
@@ -1836,6 +1863,7 @@ fn r19_real_checkout_actions() {
         let thread = s.conversations.remove(&old).unwrap();
         s.conversations.insert(ws.into(), thread);
         s.matter_details.insert(mid.into(), detail);
+        let row = serde_json::to_value(&row).unwrap();
         s.fenced_checkouts.insert(ws.into(), vec![row.clone()]);
     });
     b.send_ui_command(AppCommand::SelectWorkspace(ws.into()));
@@ -1858,7 +1886,7 @@ fn r19_real_checkout_actions() {
     app.press("确认删除").unwrap();
     app.wait_for("确认删除工作目录？").unwrap();
     assert!(!has_node(&app, "owner-dirty"));
-    let tree = std::path::Path::new(row["worktreePath"].as_str().unwrap());
+    let tree = std::path::Path::new(row.worktree_path.as_deref().unwrap());
     std::fs::write(tree.join("draft"), "unsaved").unwrap();
     for dirty in [false, true] {
         if dirty {
@@ -1907,8 +1935,8 @@ fn r20_restores_failure_without_sending_or_overwriting() {
     b.update_snapshot(|s|{
         s.conversations.get_mut(&ws).unwrap().logical_conversation_id="conversation".into();
         let p=s.projections.entry(ws.clone()).or_default();
-        p.logical_conversation_id="conversation".into();
-        p.attempts=vec![json!({"attemptId":"a","inputId":"old","state":"failed","failure":{"failureStage":"frozen","causeCode":"MODEL_MISMATCH"}})];
+        p.wire.logical_conversation_id="conversation".into();
+        p.wire.attempts=vec![serde_json::from_value(json!({"attemptId":"a","inputId":"old","state":"failed","version":1,"retryable":false,"actionIds":[],"failure":{"subject":{"kind":"attempt","attemptId":"a"},"failureStage":"frozen","causeCode":"MODEL_MISMATCH","helperLookupSource":"none","helperExists":null,"helperExitKind":null,"retryable":false,"diagnosticId":"diag-1","userSafeMessage":"模型与绑定不匹配"}})).unwrap()];
     });
     // A logical conversation switch remounts the editor. Let that switch
     // complete before pressing any controls on the new conversation.
@@ -2210,7 +2238,7 @@ fn r21_committed_reply_fences_late_activity_and_unfinished_tool() {
         900.,
     );
     let act = |rev| {
-        BotActivityNotification::from_params(&json!({"workspaceId":ws,"conversationId":"logical","turnId":"t","phase":"running","revision":rev,"replyTo":["u"],"segments":[{"kind":"tool","id":"miss","name":"bash","status":"running"},{"kind":"tool","id":"ok","name":"read","status":"done"}]})).unwrap()
+        BotActivityNotification::from_params(&json!({"workspaceId":ws,"status":"active","activity":{"conversationId":"logical","turnId":"t","phase":"running","revision":rev,"replyText":"","replyTo":["u"],"segments":[{"kind":"tool","id":"miss","name":"bash","status":"running"},{"kind":"tool","id":"ok","name":"read","status":"done"}]}})).unwrap()
     };
     b.update_snapshot(|s| {
         s.conversations
@@ -2220,18 +2248,19 @@ fn r21_committed_reply_fences_late_activity_and_unfinished_tool() {
         let p = s.projections.entry(ws.clone()).or_default();
         // This bot has no independent background Matter in this scenario.
         p.items.clear();
-        p.logical_conversation_id = "logical".into();
-        p.attempts = vec![json!({"attemptId":"a","inputId":"i","turnId":"t","state":"running"})];
+        p.wire.logical_conversation_id = "logical".into();
+        p.wire.attempts = vec![serde_json::from_value(json!({"attemptId":"a","inputId":"i","state":"running","version":1,"retryable":false,"actionIds":[]})).unwrap()];
         merge_bot_activity(s, act(1));
     });
     app.wait_for("id:composer-stop").unwrap();
     b.update_snapshot(|s| {
-        s.projections.get_mut(&ws).unwrap().attempts[0]["state"] = json!("answered");
+        s.projections.get_mut(&ws).unwrap().wire.attempts[0].state =
+            peer_contract::projection::AttemptState::Answered;
     });
     app.wait_for_gone("id:composer-stop", Duration::from_secs(2))
         .unwrap();
     b.update_snapshot(|s|{
-        let page=decode_read_conversation(&json!({"messages":[{"id":"u","role":"user","inputId":"i","content":"核对"},{"id":"r","role":"assistant","kind":"agent_reply","turnId":"t","content":"已核对","replyTo":["u"],"meta":{"diagnosticTiming":{"durationMs":514300}},"directSteps":[{"toolCallId":"miss","action":"bash","status":"running"},{"toolCallId":"ok","action":"read","status":"done"}]}]}));
+        let page=decode_read_conversation(serde_json::from_value(json!({"ok":true,"messages":[{"id":"u","role":"user","inputId":"i","content":"核对"},{"id":"r","role":"assistant","kind":"agent_reply","turnId":"t","content":"已核对","replyTo":["u"],"meta":{"diagnosticTiming":{"durationMs":514300}},"directSteps":[{"toolCallId":"miss","action":"bash","status":"running"},{"toolCallId":"ok","action":"read","status":"done"}]}]})).unwrap());
         merge_conversation_page(s.conversations.get_mut(&ws).unwrap(),page,false);
         merge_bot_activity(s,act(9));
     });
@@ -2322,12 +2351,9 @@ fn seven_quotas_refresh_without_reflow_or_modal_reentry() {
     b.update_snapshot(|s| {
         s.usage_state = Default::default();
         let rows = (0..7).map(|i| channel(i, Some(30 + i))).collect::<Vec<_>>();
-        merge_usage_snapshot(
-            &mut s.usage_state,
-            Some(&json!({"quotaChannels":rows})),
-            None,
-            None,
-        );
+        let snap: peer_contract::wire::UsageSnapshot =
+            serde_json::from_value(json!({"quotaChannels":rows})).unwrap();
+        merge_usage_snapshot(&mut s.usage_state, Some(&snap), None, None);
     });
     b.send_ui_command(AppCommand::SetUsageModalOpen(true));
     app.wait_for("id:quota-toggle-c0").unwrap();
@@ -2360,12 +2386,9 @@ fn seven_quotas_refresh_without_reflow_or_modal_reentry() {
                 1..=7 => vec![channel(step - 1, Some(90 - step))],
                 _ => vec![],
             };
-            merge_usage_snapshot(
-                &mut s.usage_state,
-                Some(&json!({"quotaChannels":rows})),
-                None,
-                None,
-            );
+            let snap: peer_contract::wire::UsageSnapshot =
+                serde_json::from_value(json!({"quotaChannels":rows})).unwrap();
+            merge_usage_snapshot(&mut s.usage_state, Some(&snap), None, None);
             assert_eq!(s.usage_state.channels.len(), 7);
             assert!(s.usage_state.channels.iter().all(|c| c.windows.len() == 1));
         });
@@ -2430,7 +2453,11 @@ fn queued_users_follow_live_and_persisted_reply() {
                 |i| json!({"id":format!("u{i}"),"role":"user","content":"text","pending":"queued"}),
             )
             .collect::<Vec<_>>();
-        let load = |rows: &[serde_json::Value]| decode_read_conversation(&json!({"messages":rows}));
+        let load = |rows: &[serde_json::Value]| {
+            decode_read_conversation(
+                serde_json::from_value(json!({"ok":true,"messages":rows})).unwrap(),
+            )
+        };
         let ids = |c: &ConversationThreadState| {
             c.messages.iter().map(|r| r.id.clone()).collect::<Vec<_>>()
         };
@@ -2439,7 +2466,7 @@ fn queued_users_follow_live_and_persisted_reply() {
             load(&rows),
             false,
         );
-        merge_bot_activity(&mut s,BotActivityNotification::from_params(&json!({"workspaceId":"ws","turnId":"a","phase":"responding","replyTo":["u1"],"revision":1,"replyText":"text"})).unwrap());
+        merge_bot_activity(&mut s,BotActivityNotification::from_params(&json!({"workspaceId":"ws","status":"active","activity":{"turnId":"a","conversationId":"","phase":"responding","replyTo":["u1"],"revision":1,"replyText":"text"}})).unwrap());
         let c = s.conversations.get_mut("ws").unwrap();
         let mut expected = vec!["u1", "live:a", "u2", "u3"];
         expected.truncate(count + 1);
@@ -2452,7 +2479,7 @@ fn queued_users_follow_live_and_persisted_reply() {
             merge_conversation_page(c, load(&rows), false);
             assert_eq!(ids(c), expected);
         }
-        merge_bot_activity(&mut s,BotActivityNotification::from_params(&json!({"workspaceId":"ws","turnId":"wake","phase":"responding","revision":1,"replyText":"background"})).unwrap());
+        merge_bot_activity(&mut s,BotActivityNotification::from_params(&json!({"workspaceId":"ws","status":"active","activity":{"turnId":"wake","conversationId":"","phase":"responding","replyTo":[],"revision":1,"replyText":"background"}})).unwrap());
         assert_eq!(ids(&s.conversations["ws"]).last().unwrap(), "live:wake");
     }
 }
@@ -2628,7 +2655,8 @@ fn r35_inline_reminder_locates_and_dispatches_one_versioned_answer() {
     );
     let mut worker = b.test_worker();
     b.update_snapshot(|s|{
-        let d=crate::rpc::matter::decode_matter_detail(&ws,&json!({"matter":{"matterId":"inline","number":7,"revision":9,"needsYouDecision":{"requestId":"r","revision":3,"question":"接着核查吗？","options":[{"id":"keep","label":"继续只读核查"}]}}})).unwrap();
+        let view: peer_contract::responses::MatterView = serde_json::from_value(json!({"ok":true,"matter":{"matterId":"inline","number":7,"revision":9,"needsYouDecision":{"requestId":"r","revision":3,"question":"接着核查吗？","options":[{"id":"keep","label":"继续只读核查"}]}}})).unwrap();
+        let d=crate::rpc::matter::decode_matter_detail(&ws,view).unwrap();
         decisions::index::accept(s,d);
     });
     app.wait_for("去拍板").unwrap();

@@ -7238,7 +7238,11 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
     )
     .unwrap();
 
-    let initial_tools_slot: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let initial_tools_slot = Arc::new(Mutex::new((
+        Vec::<String>::new(),
+        Vec::<Value>::new(),
+        String::new(),
+    )));
     let initial_tools_writer = Arc::clone(&initial_tools_slot);
     let initial_tools_reader = Arc::clone(&initial_tools_slot);
     let anchor_clone = anchor.clone();
@@ -7283,7 +7287,12 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
                     "project_agent must never project {forbidden}"
                 );
             }
-            *initial_tools_writer.lock().unwrap() = tools;
+            assert!(tools.windows(2).all(|pair| pair[0] < pair[1]));
+            *initial_tools_writer.lock().unwrap() = (
+                tools,
+                req["tools"].as_array().unwrap().clone(),
+                request_text_for_role(req, "system"),
+            );
 
             sse_tool_call(
                 "prog-1",
@@ -7291,7 +7300,9 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
                 &json!({ "packs": ["memory", "objectives", "legacy_matter"] }),
             )
         }),
-        // Round 2: prefix stays byte-identical, unlocked tools append strictly at the tail.
+        // ADR 167 D2 canonicalizes the entire admitted set by name. A new tool
+        // rotates the digest. Every previously admitted definition must stay
+        // byte-identical and maintain its relative order.
         Box::new(move |req| {
             let activate_out = last_tool_result_json(req).expect("activate_skill_pack output");
             assert_eq!(activate_out["ok"], true);
@@ -7303,21 +7314,39 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
             assert!(activate_out["guides"]["objectives"].as_str().is_some());
 
             let tools = tool_names_from_request(req);
-            let initial = initial_tools_reader.lock().unwrap().clone();
-            assert_eq!(
-                &tools[..initial.len()],
-                &initial[..],
-                "KV-cache stability: prefix tool order must remain identical after activation"
+            let (initial, definitions, original_system) =
+                initial_tools_reader.lock().unwrap().clone();
+            let current_system = request_text_for_role(req, "system");
+            assert_ne!(
+                adr145::split_isolation_prefix(&original_system).0,
+                adr145::split_isolation_prefix(&current_system).0
             );
-            let tail = &tools[initial.len()..];
-            assert!(tail.iter().any(|t| t == "memory_remember"));
-            assert!(tail.iter().any(|t| t == "memory_list"));
-            assert!(tail.iter().any(|t| t == "memory_forget"));
-            assert!(tail.iter().any(|t| t == "create_objective"));
+            assert!(tools.windows(2).all(|pair| pair[0] < pair[1]));
+            let current = req["tools"].as_array().unwrap();
+            assert_eq!(current.len(), tools.len());
+            let retained: Vec<_> = tools
+                .iter()
+                .zip(current)
+                .filter(|(name, _)| initial.contains(name))
+                .map(|(_, schema)| schema)
+                .collect();
+            assert_eq!(
+                serde_json::to_vec(&retained).unwrap(),
+                serde_json::to_vec(&definitions).unwrap()
+            );
+            let added: Vec<_> = tools
+                .iter()
+                .filter(|name| !initial.contains(name))
+                .cloned()
+                .collect();
+            assert!(added.iter().any(|t| t == "memory_remember"));
+            assert!(added.iter().any(|t| t == "memory_list"));
+            assert!(added.iter().any(|t| t == "memory_forget"));
+            assert!(added.iter().any(|t| t == "create_objective"));
             for name in ["create_matter", "dispatch_matter_run", "update_matter"] {
                 assert!(
-                    tail.iter().any(|tool| tool == name),
-                    "activated legacy matter tool missing from the tail: {name}"
+                    added.iter().any(|tool| tool == name),
+                    "activated legacy matter tool missing from the new projection: {name}"
                 );
             }
             assert!(

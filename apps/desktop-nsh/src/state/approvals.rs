@@ -126,26 +126,38 @@ pub(super) async fn refresh(rpc: &PeerRpcClient, b: &RuntimeBridge, ws: &str) {
                 .map(|c| c.logical_conversation_id.clone())
         })
         .unwrap_or_default();
+    let direct_req = peer_contract::responses::ListApprovalsParams {
+        workspace_id: Some(ws.to_owned()),
+        conversation_id: Some(conversation.clone()),
+        direct_turn: Some(true),
+        state: None,
+        stream_id: None,
+    };
+    let worker_req = peer_contract::responses::ListApprovalsParams {
+        workspace_id: Some(ws.to_owned()),
+        conversation_id: None,
+        direct_turn: None,
+        state: Some("open".into()),
+        stream_id: None,
+    };
+    let grant_req = peer_contract::responses::ListObligationGrantsParams {
+        workspace_id: ws.to_owned(),
+        parent_conversation_id: Some(conversation.clone()),
+    };
     let (direct, workers, grants) = tokio::join!(
-        rpc.inner().request(
-            "project.bot.listApprovals",
-            json!({"workspaceId":ws,"conversationId":conversation,"directTurn":true})
-        ),
-        rpc.inner().request(
-            "project.bot.listApprovals",
-            json!({"workspaceId":ws,"state":"open"})
-        ),
-        rpc.inner().request(
-            "project.bot.listObligationGrants",
-            json!({"workspaceId":ws,"parentConversationId":conversation})
-        )
+        rpc.call::<peer_contract::registry::ProjectBotListApprovals>(&direct_req),
+        rpc.call::<peer_contract::registry::ProjectBotListApprovals>(&worker_req),
+        rpc.call::<peer_contract::registry::ProjectBotListObligationGrants>(&grant_req)
     );
-    let (Ok(d), Ok(w), Ok(g)) = (direct, workers, grants) else {
+    let (Ok(d_raw), Ok(w_raw), Ok(g_raw)) = (direct, workers, grants) else {
         return;
     };
-    if d["ok"] != true || w["ok"] != true || g["ok"] != true {
+    if !d_raw.ok || !w_raw.ok || !g_raw.ok {
         return;
     }
+    let d = serde_json::to_value(d_raw).unwrap_or_default();
+    let w = serde_json::to_value(w_raw).unwrap_or_default();
+    let g = serde_json::to_value(g_raw).unwrap_or_default();
     let mut rows = Vec::<Pending>::new();
     for v in [&d["directCards"], &w["approvals"]]
         .into_iter()
@@ -220,12 +232,28 @@ pub(super) async fn decide(
         data["selectedUploadPath"] = json!(path);
     }
     data["operationId"] = json!(format!("nsh-{:x}", Sha256::digest(data.to_string())));
-    let method = if row.obligation {
-        "project.bot.decideObligation"
+    let response = if row.obligation {
+        match serde_json::from_value::<peer_contract::conversation::DecideObligationRequest>(data) {
+            Ok(req) => rpc
+                .call::<peer_contract::registry::ProjectBotDecideObligation>(&req)
+                .await
+                .map(|v| serde_json::to_value(v).unwrap_or_default()),
+            Err(_) => Err(peer_core_rpc::LocalCoreError::Protocol {
+                message: "invalid decideObligation".into(),
+            }),
+        }
     } else {
-        "project.bot.decideApproval"
-    };
-    let response = rpc.inner().request(method, data).await.map(|v| {
+        match serde_json::from_value::<peer_contract::conversation::DecideApprovalRequest>(data) {
+            Ok(req) => rpc
+                .call::<peer_contract::registry::ProjectBotDecideApproval>(&req)
+                .await
+                .map(|v| serde_json::to_value(v).unwrap_or_default()),
+            Err(_) => Err(peer_core_rpc::LocalCoreError::Protocol {
+                message: "invalid decideApproval".into(),
+            }),
+        }
+    }
+    .map(|v| {
         if v["ok"] == true {
             v
         } else {

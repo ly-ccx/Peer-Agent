@@ -14,6 +14,7 @@ impl NativeModel {
         Ok(PreparedRequest {
             owner: self,
             browser_images: None,
+            prefix_metrics: None,
             inherited_memory: false,
             body,
             bytes: bytes.into(),

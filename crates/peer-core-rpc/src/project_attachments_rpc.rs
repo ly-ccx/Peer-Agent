@@ -933,7 +933,7 @@ pub(crate) fn ingest_attachment_path(
             "id": hydrated["id"],
             "name": hydrated["name"],
             "mimeType": hydrated["mimeType"],
-            "size": hydrated["size"],
+            "sizeBytes": hydrated["size"],
             "sourceKind": "user_upload",
             "kind": "image",
             "blobDigest": blob_digest,
@@ -971,7 +971,7 @@ pub(crate) fn ingest_attachment_path(
                 "id": hydrated["id"],
                 "name": hydrated["name"],
                 "mimeType": hydrated["mimeType"],
-                "size": hydrated["size"],
+                "sizeBytes": hydrated["size"],
                 "sourceKind": "user_upload",
                 "kind": "text",
                 "draftBlobDigest": draft_digest,
@@ -1014,7 +1014,7 @@ pub(crate) fn ingest_attachment_path(
         "id": hydrated["id"],
         "name": hydrated["name"],
         "mimeType": hydrated["mimeType"],
-        "size": hydrated["size"],
+        "sizeBytes": hydrated["size"],
         "sourceKind": "user_upload",
         "kind": "file",
         "blobDigest": blob_digest,
@@ -1265,7 +1265,7 @@ mod tests {
         .unwrap();
         assert_eq!(ingested.summary["kind"], "file");
         assert_eq!(ingested.summary["mimeType"], "video/mp4");
-        assert_eq!(ingested.summary["size"], video_bytes.len());
+        assert_eq!(ingested.summary["sizeBytes"], video_bytes.len());
         assert_eq!(ingested.summary["blobDigest"], expected_digest);
         assert_eq!(ingested.summary["name"], "演示_视频_1.mp4");
         assert!(
@@ -1318,7 +1318,7 @@ mod tests {
         .unwrap();
         assert_eq!(log_ingested.summary["kind"], "file");
         assert_eq!(log_ingested.summary["mimeType"], "text/plain");
-        assert_eq!(log_ingested.summary["size"], log_bytes.len());
+        assert_eq!(log_ingested.summary["sizeBytes"], log_bytes.len());
         assert!(
             resolve_workspace_file_attachment_path(&home, ws, &log_ingested.hydrated).is_some()
         );
@@ -1355,5 +1355,47 @@ mod tests {
             ingest_attachment_path(&home, ws, huge_bin.to_str().unwrap(), None, None, None).err(),
             Some("ATTACHMENT_TOO_LARGE")
         );
+    }
+}
+
+#[cfg(test)]
+mod ordered_tests {
+    use super::*;
+    #[tokio::test]
+    async fn ingest_persist_and_read_preserve_id_and_size() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let engine = crate::CoreEngine::new(
+            crate::CoreServerConfig::new("test", home.path().into()),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let ctx = engine.context_for_client(1);
+        let (workspace, _) = ctx
+            .project_host
+            .host()
+            .bind_workspace(repo.path(), Some("Files"))
+            .unwrap();
+        let file = repo.path().join("draft.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let id = "att-ordered";
+        let result = handle_attachments_ingest_path(
+            &ctx,
+            json!({"id":id,"workspaceId":workspace.workspace_id,"path":file}),
+        )
+        .unwrap();
+        let summary = &result["attachment"];
+        assert_eq!(summary["id"], id);
+        assert_eq!(summary["sizeBytes"], 5);
+        assert!(summary.get("size").is_none());
+        let persisted =
+            resolve_incoming_attachment(&ctx, &workspace.workspace_id, None, summary.clone())
+                .unwrap();
+        let wire: peer_contract::wire::Attachment = serde_json::from_value(persisted).unwrap();
+        assert_eq!(wire.id, id);
+        assert_eq!(wire.size_bytes.0, Some(5));
+        assert_eq!(json!(wire)["sizeBytes"], 5);
+        engine.shutdown_and_drain().await;
     }
 }

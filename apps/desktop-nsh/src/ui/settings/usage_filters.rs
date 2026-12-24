@@ -127,9 +127,15 @@ pub fn activity(
         let source = usage.get();
         // The cache is scoped to this exact filter, never a different channel or period.
         let raw = data.get();
+        let snap_wire = raw
+            .as_ref()
+            .and_then(|v| {
+                serde_json::from_value::<peer_contract::wire::UsageSnapshot>(v.clone()).ok()
+            })
+            .unwrap_or_default();
         let mut out = project(
             &source,
-            raw.as_ref().unwrap_or(&serde_json::Value::Null),
+            &snap_wire,
             &q,
             ["byModel", "byChannel", "byRuntime", "byRole"][facet.get()],
         );

@@ -383,19 +383,38 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
 
     let clean_list = rpc.runtime_instances_list().await.unwrap();
     let manifests = rpc.runtime_manifests_list().await.unwrap();
-    assert!(manifests["manifests"].as_array().unwrap().len() >= 12);
+    assert!(manifests.manifests.len() >= 12);
     for (rev, id, manifest, name) in [
         (0, "codex-work", "codex", "Codex CLI"),
         (1, "open-work", "opencode", "OpenCode"),
     ] {
-        let receipt=rpc.runtime_upsert(rev,json!({"instanceId":id,"manifestId":manifest,"displayName":name,"enabled":false,"authMode":"byos"})).await.unwrap();
-        assert_eq!(receipt["revision"], rev + 1);
+        let receipt = rpc
+            .runtime_upsert(
+                rev,
+                peer_contract::runtime_manifest::RuntimeInstanceSettings {
+                    instance_id: id.into(),
+                    manifest_id: manifest.into(),
+                    display_name: name.into(),
+                    enabled: false,
+                    auth_mode: peer_contract::runtime_manifest::RuntimeAuthMode::Byos,
+                    binary_path: None,
+                    config_dir: None,
+                    launch_args: vec![],
+                    idle_release_minutes: peer_contract::runtime_manifest::IDLE_RELEASE_MINUTES,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.revision, rev + 1);
     }
-    assert_eq!(clean_list["defaultInstanceId"], "peer-builtin");
+    assert_eq!(
+        clean_list.default_instance_id.as_deref(),
+        Some("peer-builtin")
+    );
     assert!(rpc.runtime_delete(0, "open-work").await.is_err());
     let stats = rpc.usage_stats().await.unwrap();
     fs::create_dir_all(data_home.join("usage")).unwrap();
-    fs::write(data_home.join("usage/requests.jsonl"),format!("{}\n",json!({"id":"legacy-ledger-event","conversationId":"legacy-conversation","at":stats["generatedAt"],"model":"deepseek-chat","modelProviderId":DEEPSEEK_UUID,"groupId":"grp-deepseek","inputTokens":12345,"outputTokens":456,"estimatedCostUsd":1.25}))).unwrap();
+    fs::write(data_home.join("usage/requests.jsonl"),format!("{}\n",json!({"id":"legacy-ledger-event","conversationId":"legacy-conversation","at":stats.generated_at,"model":"deepseek-chat","modelProviderId":DEEPSEEK_UUID,"groupId":"grp-deepseek","inputTokens":12345,"outputTokens":456,"estimatedCostUsd":1.25}))).unwrap();
     // Seed real Bots, cat avatar parts, group chat, and channel budget via real Core RPCs!
     let _ = rpc.ensure_global_bot().await.expect("ensure global bot");
     let created_bot = rpc
@@ -419,9 +438,9 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         }))
         .await
         .expect("update bot profile with real avatarParts schema");
-    assert_eq!(
-        prof_res["ok"], true,
-        "avatarParts update must succeed on real core: {prof_res}"
+    assert!(
+        prof_res.ok,
+        "avatarParts update must succeed on real core: {prof_res:?}"
     );
 
     // Save real ADR 142 channel budget on GLM Coding Plan (`grp-glm-cn`) using exact real schema
@@ -429,7 +448,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         .usage_channel_budget("grp-glm-cn")
         .await
         .expect("read channel budget");
-    let rev = budget_get["revision"].as_str().unwrap_or("");
+    let rev = budget_get.revision.as_str();
     let budget_save = rpc
         .usage_save_channel_budget(
             "grp-glm-cn",
@@ -442,25 +461,55 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         .await
         .expect("save channel budget");
     assert!(
-        budget_save
-            .get("revision")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.is_empty()),
-        "channel budget save must return updated revision: {budget_save}"
+        !budget_save.revision.is_empty(),
+        "channel budget save must return updated revision: {budget_save:?}"
     );
 
     let usage = rpc.usage_snapshot().await.unwrap();
-    assert!(usage["l1"]["page"]["totals"].is_object() && usage["l2"].is_array());
-    assert_eq!(usage["l3"]["missingReason"], "refresh_not_requested");
-    assert_eq!(usage["l4"]["missingReason"], "channel_required");
+    assert!(
+        usage
+            .l1
+            .as_ref()
+            .and_then(|l| l.page.as_ref())
+            .and_then(|p| p.totals.as_ref())
+            .is_some()
+            && matches!(usage.l2, Some(peer_contract::wire::LocalUsage::Layers(_)))
+    );
+    assert_eq!(
+        usage.l3.as_ref().and_then(|l| l.missing_reason.as_deref()),
+        Some("refresh_not_requested")
+    );
+    assert_eq!(
+        usage.l4.as_ref().and_then(|l| l.missing_reason.as_deref()),
+        Some("channel_required")
+    );
     let query = peer_desktop_nsh::rpc::usage::activity::ActivityQuery {
         window: Some("30d"),
         ..Default::default()
     };
     let activity = rpc.usage_activity(&query).await.expect("scoped activity");
-    assert_eq!(activity["activity"]["totals"]["totalTokens"], 12801);
-    assert_eq!(activity["activity"]["byModel"][0]["key"], "deepseek-chat");
-    assert_eq!(activity["activity"]["byChannel"][0]["key"], "grp-deepseek");
+    let act = activity.activity.as_ref().expect("activity");
+    assert_eq!(
+        act.totals
+            .as_ref()
+            .and_then(|t| t.total_tokens.as_ref())
+            .and_then(|n| n.as_u64()),
+        Some(12801)
+    );
+    assert_eq!(
+        act.by_model
+            .as_deref()
+            .and_then(|m| m.first())
+            .and_then(|r| r.key.as_deref()),
+        Some("deepseek-chat")
+    );
+    assert_eq!(
+        act.by_channel
+            .as_deref()
+            .and_then(|m| m.first())
+            .and_then(|r| r.key.as_deref()),
+        Some("grp-deepseek")
+    );
     use peer_desktop_nsh::rpc::usage::activity::{ActivityQuery, project};
     let base = project(&Default::default(), &activity, &query, "byModel");
     assert_eq!(
@@ -520,7 +569,13 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         assert!(filtered.attribution.is_empty());
     }
     let budget = rpc.usage_channel_budget("grp-glm-cn").await.unwrap();
-    assert_eq!(budget["localBudget"]["effectiveLimitUsd"], "42");
+    assert_eq!(
+        budget
+            .local_budget
+            .as_ref()
+            .and_then(|b| b.effective_limit_usd.as_deref()),
+        Some("42")
+    );
     if let Some(path) = std::env::var_os("NSH_USAGE_FIXTURE") {
         let dir = PathBuf::from(path);
         fs::create_dir_all(&dir).unwrap();
@@ -569,16 +624,18 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         })
         .await
         .expect("set_conversation_runtime with sanitized RuntimeBinding");
-    assert_eq!(
-        set_rt_res.get("ok").and_then(|v| v.as_bool()),
-        Some(true),
-        "sanitized canonical Peer RuntimeBinding must pass real peer-core validation: {set_rt_res}"
+    assert!(
+        set_rt_res.ok,
+        "sanitized canonical Peer RuntimeBinding must pass real peer-core validation: {set_rt_res:?}"
     );
     assert_eq!(
-        decode_read_conversation(&set_rt_res)
-            .active_runtime
-            .unwrap()
-            .fast_mode,
+        set_rt_res
+            .thread_runtime
+            .as_ref()
+            .and_then(|t| t.runtime_candidate.as_ref().or(t.runtime_binding.as_ref()))
+            .or(set_rt_res.runtime_candidate.as_ref())
+            .or(set_rt_res.runtime_binding.as_ref())
+            .and_then(|b| b.fast_mode),
         Some(true)
     );
     // Also verify disambiguation when two channels (`grp-glm-cn` & `grp-opencode-go`) share `glm-5`:
@@ -598,16 +655,18 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         })
         .await
         .expect("set_conversation_runtime with disambiguated glm-5");
-    assert_eq!(
-        set_glm_res.get("ok").and_then(|v| v.as_bool()),
-        Some(true),
-        "disambiguated grp-opencode-go::glm-5 must pass real peer-core validation: {set_glm_res}"
+    assert!(
+        set_glm_res.ok,
+        "disambiguated grp-opencode-go::glm-5 must pass real peer-core validation: {set_glm_res:?}"
     );
     assert_eq!(
-        decode_read_conversation(&set_glm_res)
-            .active_runtime
-            .unwrap()
-            .fast_mode,
+        set_glm_res
+            .thread_runtime
+            .as_ref()
+            .and_then(|t| t.runtime_candidate.as_ref().or(t.runtime_binding.as_ref()))
+            .or(set_glm_res.runtime_candidate.as_ref())
+            .or(set_glm_res.runtime_binding.as_ref())
+            .and_then(|b| b.fast_mode),
         Some(false)
     );
     // Switch back to grp-openai::gpt-5.4 (high effort) for UI assertion below.
@@ -651,6 +710,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
             include_quiet_feed: Some(true),
             source_version: None,
             delta_cursor: None,
+            process_for: None,
         })
         .await
         .unwrap();
@@ -715,6 +775,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
             include_quiet_feed: Some(true),
             source_version: None,
             delta_cursor: None,
+            process_for: None,
         })
         .await
         .expect("readConversation on real core");
@@ -738,39 +799,42 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     );
     // Also verify real `interactions` message envelope decoding (user_input, empty agent_turn skip,
     // agent_reply, context_boundary, nextCursor + hasMore).
-    let decoded_hist = decode_read_conversation(&json!({
-        "ok": true,
-        "logicalConversationId": conv_id,
-        "nextCursor": "cur-older-1",
-        "hasMore": true,
-        "messages": [
-            {
-                "id": "hist-u-1",
-                "role": "user",
-                "kind": "user_input",
-                "content": "请检查真实模型提供商与思考力度配置",
-                "createdAt": "2026-12-20T09:00:00.000Z"
-            },
-            {
-                "id": "hist-turn-empty",
-                "role": "assistant",
-                "kind": "agent_turn",
-                "content": ""
-            },
-            {
-                "id": "hist-a-1",
-                "role": "assistant",
-                "kind": "agent_reply",
-                "content": "已完成核查：5 个渠道与 9 个模型全部正常解析，零 UUID 泄露。",
-                "createdAt": "2026-12-20T09:00:12.000Z"
-            },
-            {
-                "id": "hist-ctx-1",
-                "kind": "context_boundary",
-                "content": "已切换执行模型"
-            }
-        ]
-    }));
+    let decoded_hist = decode_read_conversation(
+        serde_json::from_value(json!({
+            "ok": true,
+            "logicalConversationId": conv_id,
+            "nextCursor": "cur-older-1",
+            "hasMore": true,
+            "messages": [
+                {
+                    "id": "hist-u-1",
+                    "role": "user",
+                    "kind": "user_input",
+                    "content": "请检查真实模型提供商与思考力度配置",
+                    "createdAt": "2026-12-20T09:00:00.000Z"
+                },
+                {
+                    "id": "hist-turn-empty",
+                    "role": "assistant",
+                    "kind": "agent_turn",
+                    "content": ""
+                },
+                {
+                    "id": "hist-a-1",
+                    "role": "assistant",
+                    "kind": "agent_reply",
+                    "content": "已完成核查：5 个渠道与 9 个模型全部正常解析，零 UUID 泄露。",
+                    "createdAt": "2026-12-20T09:00:12.000Z"
+                },
+                {
+                    "id": "hist-ctx-1",
+                    "kind": "context_boundary",
+                    "content": "已切换执行模型"
+                }
+            ]
+        }))
+        .unwrap(),
+    );
     assert!(decoded_hist.has_older);
     assert_eq!(decoded_hist.next_before.as_deref(), Some("cur-older-1"));
     assert_eq!(
@@ -1021,21 +1085,22 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         UpdateChannelPreference::Beta
     );
     let status = rpc.sandbox_status().await.unwrap();
-    let probe = &status["probe"];
-    if probe["availability"]["partial_or_unavailable"].is_object()
-        || probe["availability"]["unavailable"].is_object()
-    {
-        assert_eq!(snap.security_state.sandbox_enforced, Some(false));
+    let expected_enforced = status.probe.as_ref().and_then(|p| match &p.availability {
+        peer_contract::responses::Availability::State(s) if s == "enforced" => Some(true),
+        peer_contract::responses::Availability::State(s)
+            if matches!(s.as_str(), "degraded" | "unavailable") =>
+        {
+            Some(false)
+        }
+        peer_contract::responses::Availability::Partial { .. } => Some(false),
+        _ => None,
+    });
+    assert_eq!(snap.security_state.sandbox_enforced, expected_enforced);
+    if expected_enforced.is_some() {
+        assert_eq!(snap.security_state.sandbox_backend, status.scope);
     } else {
-        assert_eq!(
-            snap.security_state.sandbox_enforced,
-            probe["enforced"].as_bool()
-        );
+        assert!(snap.security_state.sandbox_backend.is_empty());
     }
-    assert_eq!(
-        snap.security_state.sandbox_backend,
-        probe["backend"].as_str().unwrap_or_default()
-    );
     assert!(!snap.remote_access.enabled);
 
     // ── HARD ASSERTION 5: Headless UI render checks on the REAL hydrated RuntimeSnapshot ──
@@ -1208,7 +1273,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     .await;
     assert_eq!(bridge.snapshot().command_error, None);
     assert_eq!(
-        rpc.runtime_delete(2, "open-work").await.unwrap()["revision"],
+        rpc.runtime_delete(2, "open-work").await.unwrap().revision,
         3
     );
     let mut saved = bridge.snapshot().settings_state;
@@ -1227,6 +1292,11 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         peer_desktop_nsh::state::AppCommand::SaveFullSettings(saved),
     )
     .await;
+    assert_eq!(
+        bridge.snapshot().command_error,
+        None,
+        "SaveFullSettings failed"
+    );
     rpc.update_appearance_mode(SettingsAppearanceMode::Dark)
         .await
         .unwrap();
@@ -1285,18 +1355,25 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         .unwrap();
     }
     let bot_fast=rpc.update_bot_profile(json!({"workspaceId":ws_id,"runtimeBinding":{"kind":"peer","model":"grp-openai::gpt-5.4","fastMode":true}})).await.unwrap();
-    assert_eq!(bot_fast["ok"], true, "{bot_fast}");
+    assert!(bot_fast.ok, "{bot_fast:?}");
     let route_fast=rpc.model_routing_update(json!({"roles":{"project_agent":{"mode":"fixed","target":{"runtimeId":"local:peer","modelId":OPENAI_1_UUID,"fastMode":true}}}})).await.unwrap();
     assert_eq!(
-        route_fast.pointer("/routing/roles/project_agent/target/fastMode"),
-        Some(&json!(true)),
-        "{route_fast}"
+        route_fast
+            .routing
+            .roles
+            .as_ref()
+            .and_then(|r| r.get("project_agent"))
+            .and_then(|c| c.target.as_ref())
+            .and_then(|t| t.fast_mode),
+        Some(true),
+        "{route_fast:?}"
     );
     rpc.shutdown(true)
         .await
         .expect("graceful shutdown of real peer-native");
     let reopened = PeerRpcClient::connect(cfg).await.unwrap();
-    let raw = reopened.get_settings_raw().await.unwrap();
+    let settings = reopened.get_settings_raw().await.unwrap();
+    let raw = serde_json::json!(&settings);
     assert_eq!(raw["appearance"]["diffStyle"], "split");
     assert_eq!(raw["appearance"]["density"], "compact");
     assert_eq!(raw["emergencyStopHotkey"], "CmdOrCtrl+Shift+K");
@@ -1307,8 +1384,13 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     assert_eq!(raw["memory"]["autoCurate"], false);
     assert_eq!(raw["memory"]["learnPreferences"], false);
     assert_eq!(
-        reopened.vault_global_rules_get().await.unwrap()["content"],
-        ""
+        reopened
+            .vault_global_rules_get()
+            .await
+            .unwrap()
+            .content
+            .as_deref(),
+        Some("")
     );
     #[cfg(debug_assertions)]
     {
@@ -1316,7 +1398,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         assert_eq!(raw["updateAutoCheck"], false);
     }
     let mut restored = peer_desktop_nsh::rpc::FullSettingsState::default();
-    peer_desktop_nsh::rpc::apply_settings_json(&mut restored, Some(&raw), None);
+    peer_desktop_nsh::rpc::apply_settings_json(&mut restored, Some(&settings), None);
     assert_eq!(restored.glass_opacity, 91);
     assert_eq!((restored.body_font_size, restored.code_font_size), (17, 12));
     assert_eq!(restored.appearance_mode, SettingsAppearanceMode::Dark);
@@ -1331,13 +1413,14 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         Some(true)
     );
     let routing = reopened.model_routing_get().await.unwrap();
+    let routing_json = serde_json::to_value(&routing).unwrap();
     assert_eq!(
-        routing.pointer("/routing/roles/project_agent/target/fastMode"),
+        routing_json.pointer("/routing/roles/project_agent/target/fastMode"),
         Some(&json!(true)),
-        "{routing}"
+        "{routing_json}"
     );
     assert_eq!(
-        routing
+        routing_json
             .pointer("/routing/roles/session_worker/target/modelId")
             .unwrap(),
         DEEPSEEK_UUID
@@ -1378,7 +1461,7 @@ async fn clean_settings_and_drawer_use_real_core_contracts() {
     assert!(!snap.security_state.computer_use_enabled);
     assert!(snap.remote_access.unavailable);
     assert_eq!(
-        rpc.runtime_pool_release_all().await.unwrap()["releasedCount"],
+        rpc.runtime_pool_release_all().await.unwrap().released_count,
         0
     );
     for method in [
@@ -1404,14 +1487,23 @@ async fn clean_settings_and_drawer_use_real_core_contracts() {
             .await
             .unwrap_or_else(|_| panic!("{method} failed"));
     }
-    assert!(rpc.usage_daily("1m").await.unwrap()["days"].is_array());
-    assert!(rpc.computer_use_policy_get().await.unwrap()["policy"].is_object());
+    assert!(match rpc.usage_daily("1m").await.unwrap() {
+        peer_contract::wire::DailyUsage::Window(w) => w.days.is_some(),
+        peer_contract::wire::DailyUsage::Rows(_) => true,
+    });
+    assert!(
+        rpc.computer_use_policy_get()
+            .await
+            .unwrap()
+            .policy
+            .is_some()
+    );
     let mem = rpc.bot_memory(&ws).await.unwrap();
     let receipt = rpc
         .project_memory_set_switches(&ws, mem.global_memory_enabled, false, &mem)
         .await
         .unwrap();
-    assert_eq!(receipt["ok"], true);
+    assert!(receipt.ok);
     assert!(!rpc.bot_memory(&ws).await.unwrap().project_memory_enabled);
     rpc.shutdown(true).await.unwrap();
 }
@@ -1440,17 +1532,32 @@ async fn configured_external_probe_round_trips_both_projections() {
         .with_reverse_host(build_nsh_reverse_host_handler(|_| Ok(()), |_| {}));
     let rpc = PeerRpcClient::connect(cfg).await.unwrap();
     let id = "codex-offline";
-    let saved=rpc.runtime_upsert(0,json!({"instanceId":id,"manifestId":"codex","displayName":"Offline Codex","authMode":"byos","enabled":true,"binaryPath":cli})).await.unwrap();
-    let probes = rpc.runtime_instances_probe_all().await.unwrap();
-    let probe = probes["probes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["instanceId"] == id)
+    let saved = rpc
+        .runtime_upsert(
+            0,
+            peer_contract::runtime_manifest::RuntimeInstanceSettings {
+                instance_id: id.into(),
+                manifest_id: "codex".into(),
+                display_name: "Offline Codex".into(),
+                auth_mode: peer_contract::runtime_manifest::RuntimeAuthMode::Byos,
+                enabled: true,
+                binary_path: Some(cli.to_string_lossy().into_owned()),
+                config_dir: None,
+                launch_args: vec![],
+                idle_release_minutes: peer_contract::runtime_manifest::IDLE_RELEASE_MINUTES,
+            },
+        )
+        .await
         .unwrap();
-    eprintln!("revision={} fixture={probe}", probes["revision"]);
-    assert_eq!(probes["revision"], saved["revision"]);
-    assert_eq!(probe["routingModels"][0]["id"], "gpt-5.5");
+    let probes = rpc.runtime_instances_probe_all().await.unwrap();
+    let probe = probes
+        .probes
+        .iter()
+        .find(|p| p.observed.instance_id == id)
+        .unwrap();
+    eprintln!("revision={} fixture={probe:?}", probes.revision);
+    assert_eq!(probes.revision, saved.revision);
+    assert_eq!(probe.routing_models[0].id, "gpt-5.5");
     let bridge = RuntimeBridge::updater_settings_bridge(rpc.clone());
     for _ in 0..2 {
         hydrate_wave4_domains_rpc(&rpc, &bridge).await;
@@ -1620,11 +1727,33 @@ fn discovered_engine_round_trip() {
     let home = PathBuf::from(std::env::var_os("NSH_ENGINE_HOME").unwrap());
     if stage == "initial" {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let cfg=LocalCoreClientConfig::new(&home).with_binary_path(binary).with_transport(TransportMode::Stdio).with_client_info("peer-desktop",env!("CARGO_PKG_VERSION"));
-            let rpc=PeerRpcClient::connect(cfg).await.unwrap();
-            let raw=rpc.runtime_instances_list().await.unwrap();
-            assert!(raw["discoveredInstances"].as_array().unwrap().iter().any(|v|v["instanceId"]=="codex-default"));
-            rpc.runtime_upsert(0,json!({"instanceId":"configured","manifestId":"codex","displayName":"Configured","authMode":"byos","enabled":true,"binaryPath":home.join("codex")})).await.unwrap();
+            let cfg = LocalCoreClientConfig::new(&home)
+                .with_binary_path(binary)
+                .with_transport(TransportMode::Stdio)
+                .with_client_info("peer-desktop", env!("CARGO_PKG_VERSION"));
+            let rpc = PeerRpcClient::connect(cfg).await.unwrap();
+            let raw = rpc.runtime_instances_list().await.unwrap();
+            assert!(
+                raw.discovered_instances
+                    .iter()
+                    .any(|v| v.instance_id.as_deref() == Some("codex-default"))
+            );
+            rpc.runtime_upsert(
+                0,
+                peer_contract::runtime_manifest::RuntimeInstanceSettings {
+                    instance_id: "configured".into(),
+                    manifest_id: "codex".into(),
+                    display_name: "Configured".into(),
+                    auth_mode: peer_contract::runtime_manifest::RuntimeAuthMode::Byos,
+                    enabled: true,
+                    binary_path: Some(home.join("codex").to_string_lossy().into_owned()),
+                    config_dir: None,
+                    launch_args: vec![],
+                    idle_release_minutes: peer_contract::runtime_manifest::IDLE_RELEASE_MINUTES,
+                },
+            )
+            .await
+            .unwrap();
             rpc.create_managed_bot("大皮").await.unwrap();
             rpc.shutdown(true).await.unwrap();
         });

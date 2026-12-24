@@ -3611,6 +3611,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "peer-contract"
+version = "0.2.0-rc.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "peer-core-rpc"
 version = "0.2.0-rc.1"
 dependencies = [
@@ -3627,6 +3635,7 @@ dependencies = [
  "peer-browser",
  "peer-client-core",
  "peer-computer-use",
+ "peer-contract",
  "peer-project-agent",
  "peer-protocol",
  "peer-relay",
@@ -3668,6 +3677,7 @@ dependencies = [
  "nsh-testing",
  "nsh-updater",
  "objc2-core-graphics",
+ "peer-contract",
  "peer-core-rpc",
  "peer-project-agent",
  "peer-state-kernel",
@@ -3723,6 +3733,7 @@ dependencies = [
 name = "peer-protocol"
 version = "0.2.0-rc.1"
 dependencies = [
+ "peer-contract",
  "rust_decimal",
  "ryu-js",
  "serde",

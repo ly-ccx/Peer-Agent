@@ -472,11 +472,14 @@ impl crate::NativeProjectHost {
         let w = &ctx.workspace;
         let epoch = self.lease_epoch(w).ok_or_else(denied)?;
         tokio::pin!(runner);
+        let renewal = std::time::Duration::from_secs(4);
+        let mut next = tokio::time::Instant::now() + renewal;
         loop {
             tokio::select! {
                 biased;
                 value=&mut runner=>break value,
-                _=tokio::time::sleep(std::time::Duration::from_secs(4)), if !running.is_cancelled() && ctx.phase.load(Ordering::Acquire)==0=>{
+                _=tokio::time::sleep_until(next), if !running.is_cancelled() && ctx.phase.load(Ordering::Acquire)==0=>{
+                    next=tokio::time::Instant::now()+renewal;
                     if self.heartbeat_logical_input(w,&epoch).is_err() ||
                        ctx.kernel().and_then(|mut k|k.heartbeat_foreground(ctx.token()).map_err(|_|denied())).is_err(){
                         running.cancel();
@@ -625,8 +628,14 @@ impl crate::NativeProjectHost {
         let running = cancel.child_token();
         let runner = LOGICAL.scope(
             ctx.clone(),
-            self.runner()
-                .run_foreground_wake_turn(opts, model, verifier, admission, selection, &running),
+            self.runner().run_foreground_turn(
+                opts,
+                model,
+                verifier,
+                admission,
+                Some(selection),
+                &running,
+            ),
         );
         let result = self.drive_logical(&ctx, &running, runner).await;
         if ctx.phase.load(Ordering::Acquire) != 2 {
@@ -797,12 +806,12 @@ impl crate::NativeProjectHost {
         let _active_input = self.active_input_guard(w, original, t.turn, running.clone())?;
         let runner = LOGICAL.scope(
             ctx.clone(),
-            self.runner().run_foreground_user_turn(
+            self.runner().run_foreground_turn(
                 &opts,
                 model,
                 verifier,
                 TurnAdmission::default(),
-                &selection,
+                Some(&selection),
                 &running,
             ),
         );

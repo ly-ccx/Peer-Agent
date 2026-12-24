@@ -1723,7 +1723,11 @@ async fn real_peer_native_graceful_shutdown_before_install_and_control_estop() {
         .computer_use_emergency_stop()
         .await
         .expect("computerUse.emergencyStop via call_control against real peer-native");
-    assert!(estop_resp.is_object() || estop_resp.is_boolean());
+    assert!(
+        serde_json::json!(&estop_resp).is_object() || serde_json::json!(&estop_resp).is_boolean()
+    );
+
+    assert!(estop_resp.ok && estop_resp.elapsed_ms >= 0.0);
 
     // 2. Stage a verified loopback update and prove `install_and_restart` gracefully
     //    shuts down `peer-native` FIRST (confirming daemon exit) before swapping binaries.

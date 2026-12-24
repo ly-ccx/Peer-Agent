@@ -107,40 +107,45 @@ impl Scope {
     }
 }
 async fn resolve(rpc: &PeerRpcClient, scope: &Scope, path: &str) -> Result<String, &'static str> {
-    let v = rpc
-        .inner()
-        .request(
-            "file.resolve_document",
-            json!({"reference":scope.reference(path)}),
+    let ref_input: peer_contract::params::DocumentRefInput =
+        serde_json::from_value(scope.reference(path)).map_err(|_| DENIED)?;
+    let res = rpc
+        .call::<peer_contract::registry::FileResolveDocument>(
+            &peer_contract::responses::DocumentRefLookupParams {
+                reference: Some(ref_input),
+                document_reference: None,
+            },
         )
         .await
         .map_err(|_| "无法核对工作区文件。")?;
-    if v["ok"] != true {
+    if !res.ok {
+        let v = serde_json::to_value(&res).unwrap_or_default();
         return Err(reason(&v));
     }
-    let target = v["target"].as_str().ok_or(DENIED)?;
-    let root = v["root"]
-        .as_str()
+    let target = res.target.ok_or(DENIED)?;
+    let root = res
+        .root
         .filter(|r| Path::new(r).is_absolute())
         .ok_or(DENIED)?;
-    if !Path::new(target).starts_with(root) {
+    if !Path::new(&target).starts_with(&root) {
         return Err(DENIED);
     }
-    Ok(target.into())
+    Ok(target)
 }
 async fn image(rpc: &PeerRpcClient, scope: &Scope, path: &str) -> Result<String, &'static str> {
-    let v = rpc
-        .inner()
-        .request(
-            "file.read_image_data_url",
-            json!({"documentReference":scope.reference(path)}),
+    let ref_input: peer_contract::params::DocumentRefInput =
+        serde_json::from_value(scope.reference(path)).map_err(|_| "图片读取失败。")?;
+    let res = rpc
+        .call::<peer_contract::registry::FileReadImageDataUrl>(
+            &peer_contract::responses::DocumentRefLookupParams {
+                reference: None,
+                document_reference: Some(ref_input),
+            },
         )
         .await
         .map_err(|_| "图片读取失败。")?;
-    v["dataUrl"]
-        .as_str()
+    res.data_url
         .filter(|s| s.starts_with("data:image/") && !s.contains(['"', '\'', '<', '>']))
-        .map(str::to_owned)
         .ok_or("图片不可读或过大。")
 }
 async fn embed(rpc: &PeerRpcClient, scope: &Scope, path: &str, mut html: String) -> String {
@@ -225,23 +230,41 @@ impl RuntimeBridge {
 
         let (path, content) = worker
             .spawn(async move {
-                let path=match resolve(&rpc,&scope,&relative).await{
-                    Err("未找到文件，请检查链接。") if fallback.is_some()=> resolve(&rpc,&scope,fallback.as_deref().ok_or(DENIED)?).await?,
-                    other=>other?
+                let path = match resolve(&rpc, &scope, &relative).await {
+                    Err("未找到文件，请检查链接。") if fallback.is_some() => {
+                        resolve(&rpc, &scope, fallback.as_deref().ok_or(DENIED)?).await?
+                    }
+                    other => other?,
                 };
                 let mut content = if kind == Destination::Image {
                     let data = image(&rpc, &scope, &path).await?;
                     format!(r#"<img style="max-width:100%" src="{data}">"#)
                 } else {
-                    let v = rpc
-                        .inner().request("file.read",json!({"senderId":"nsh-workbench","documentReference":scope.reference(&path)}))
+                    let res = rpc
+                        .call::<peer_contract::registry::FileRead>(
+                            &peer_contract::params::FileReadParams::Document(
+                                peer_contract::params::DocumentLookup {
+                                    sender_id: "nsh-workbench".into(),
+                                    document_reference: peer_contract::params::FileReference {
+                                        workspace_link: Some(true),
+                                        workspace_id: scope.ws.clone(),
+                                        kind: "file".into(),
+                                        path: path.clone(),
+                                    },
+                                    preview_token: None,
+                                },
+                            ),
+                        )
                         .await
                         .map_err(|_| "未能读取文件，请检查路径及权限。")?;
-                    if v["ok"]!=true{return Err(reason(&v))}
-                    if v["truncated"] == true {
+                    if res.ok != Some(true) {
+                        let v = serde_json::to_value(&res).unwrap_or_default();
+                        return Err(reason(&v));
+                    }
+                    if res.truncated == Some(true) {
                         return Err("文件过大，无法完整预览。");
                     }
-                    v["content"].as_str().ok_or("文件格式不支持。")?.to_owned()
+                    res.content.ok_or("文件格式不支持。")?
                 };
                 if kind == Destination::Preview {
                     content = embed(&rpc, &scope, &path, content).await;
@@ -398,18 +421,21 @@ async fn r30_project_bot_main_chat_opens_real_core_documents_without_cached_rost
     .await
     .unwrap();
     let created = rpc
-        .inner()
-        .request(
-            "project.bot.create",
-            json!({"path":root,"startFamiliarize":false}),
-        )
+        .call::<peer_contract::registry::ProjectBotCreate>(&peer_contract::wire::CreateBot {
+            kind: "folder".into(),
+            display_name: "Link".into(),
+            folder_path: Some(root.to_string_lossy().into_owned()),
+        })
         .await
         .unwrap();
-    let ws = created["workspaceId"]
-        .as_str()
-        .or_else(|| created["profile"]["workspaceId"].as_str())
-        .unwrap()
-        .to_owned();
+    let ws = if !created.workspace_id.is_empty() {
+        created.workspace_id
+    } else {
+        created
+            .profile
+            .and_then(|p| p.workspace_id)
+            .unwrap_or_default()
+    };
     let bridge = RuntimeBridge::new_isolated();
     bridge.attach_reader(&rpc);
     bridge.update_snapshot(|s| {

@@ -155,7 +155,7 @@ impl NotificationService {
     fn evaluate_internal(
         &self,
         input: &EvaluateParams,
-    ) -> Result<(Value, Option<Value>), RpcError> {
+    ) -> Result<(Value, Option<peer_contract::events::HostNotification>), RpcError> {
         let (settings, default_locale) = self.read_settings();
         let locale = input
             .locale
@@ -290,28 +290,30 @@ impl NotificationService {
         receipt.last_notified_attention_version = attention_version;
         save_receipts(&self.receipt_file, &guard)?;
 
-        let show_payload = json!({
-            "id": dedupe_key,
-            "title": title,
-            "body": body,
-            "routePayload": {
-                "kind": "conversation",
-                "taskId": task_id,
-                "conversationId": input.conversation_id,
-                "workspacePath": input.workspace_path,
-                "messageId": input.message_id,
-                "attentionVersion": attention_version,
-                "source": "system-notification",
-            }
-        });
+        let show_payload = peer_contract::events::HostNotification {
+            id: Some(dedupe_key),
+            title,
+            body,
+            route_payload: Some(peer_contract::events::NotificationRoute {
+                kind: "conversation".into(),
+                source: "system-notification".into(),
+                task_id: Some(task_id.into()),
+                conversation_id: input.conversation_id.clone(),
+                workspace_path: input.workspace_path.clone(),
+                message_id: input.message_id.clone(),
+                attention_version: Some(attention_version),
+                event_id: None,
+                workspace_id: None,
+            }),
+        };
 
         Ok((
             json!({
                 "action": "notify",
                 "reason": "notified",
                 "attentionVersion": attention_version,
-                "dedupeKey": show_payload["id"],
-                "copy": { "title": show_payload["title"], "body": show_payload["body"] },
+                "dedupeKey": show_payload.id,
+                "copy": { "title": show_payload.title, "body": show_payload.body },
                 "shown": true,
             }),
             Some(show_payload),
@@ -322,7 +324,7 @@ impl NotificationService {
         &self,
         input: &EvaluateParams,
         fg: &ForegroundState,
-    ) -> Result<(Value, Option<Value>), RpcError> {
+    ) -> Result<(Value, Option<peer_contract::events::HostNotification>), RpcError> {
         let decision = input.surfacing_decision.as_deref().unwrap_or("");
         if decision != "interrupt" {
             return Ok((
@@ -385,25 +387,28 @@ impl NotificationService {
             input.body.as_deref().unwrap_or(""),
             input.card_summary.as_deref().unwrap_or(""),
         );
-        let show_payload = json!({
-            "id": format!("{event_id}#1"),
-            "title": title,
-            "body": body,
-            "routePayload": {
-                "kind": "bot",
-                "eventId": event_id,
-                "workspaceId": ws_id,
-                "messageId": input.message_id,
-                "attentionVersion": 1,
-                "source": "project-agent-notification",
-            }
-        });
+        let show_payload = peer_contract::events::HostNotification {
+            id: Some(format!("{event_id}#1")),
+            title: title.into(),
+            body: body.clone(),
+            route_payload: Some(peer_contract::events::NotificationRoute {
+                kind: "bot".into(),
+                source: "project-agent-notification".into(),
+                event_id: Some(event_id.into()),
+                workspace_id: Some(ws_id.into()),
+                message_id: input.message_id.clone(),
+                attention_version: Some(1),
+                task_id: None,
+                conversation_id: None,
+                workspace_path: None,
+            }),
+        };
         Ok((
             json!({
                 "action": "notify",
                 "reason": "interrupt",
                 "eventId": event_id,
-                "dedupeKey": show_payload["id"],
+                "dedupeKey": show_payload.id,
                 "copy": { "title": title, "body": body },
                 "shown": true,
             }),
@@ -664,7 +669,10 @@ pub async fn handle_evaluate(ctx: &ServerContext, params_val: Value) -> Result<V
     };
     let (decision, show_payload) = ctx.notifications().evaluate_internal(&params)?;
     if let Some(payload) = show_payload {
-        let _ = ctx.peer.notify("host.notification.show", payload).await;
+        let _ = ctx
+            .peer
+            .emit::<peer_contract::registry::HostNotificationShow>(payload)
+            .await;
     }
     Ok(decision)
 }

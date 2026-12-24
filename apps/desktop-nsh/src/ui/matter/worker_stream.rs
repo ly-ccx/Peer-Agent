@@ -60,7 +60,12 @@ pub(super) fn live(
                 };
                 match result {
                     Ok((s, page, tail)) => {
-                        cid = key.verified(&s);
+                        cid =
+                            serde_json::from_value::<peer_contract::responses::WorkerSessionView>(
+                                s.clone(),
+                            )
+                            .ok()
+                            .and_then(|w| key.verified_session(&w));
                         if !session.try_set(s) {
                             return;
                         }
@@ -313,31 +318,38 @@ pub(super) fn identity(
 ) -> String {
     use crate::rpc::matter::identity_field;
     let live = &session["runtimeIdentity"];
-    let verified = key.verified(session).is_some()
-        && run
-            .attempt_id
-            .as_deref()
-            .is_none_or(|attempt| live["attemptId"] == attempt)
-        && run
-            .plan_id
-            .as_deref()
-            .is_none_or(|plan| live["runId"].is_null() || live["runId"] == plan);
+    let verified =
+        serde_json::from_value::<peer_contract::responses::WorkerSessionView>(session.clone())
+            .ok()
+            .and_then(|w| key.verified_session(&w))
+            .is_some()
+            && run
+                .attempt_id
+                .as_deref()
+                .is_none_or(|attempt| live["attemptId"] == attempt)
+            && run
+                .plan_id
+                .as_deref()
+                .is_none_or(|plan| live["runId"].is_null() || live["runId"] == plan);
     let (live, worker) = if verified {
         (live, &session["origin"]["modelSelection"]["worker"])
     } else {
         (&Value::Null, &Value::Null)
     };
-    let manifest = identity_field(&[&live["manifestId"], &live["runRuntimeKind"]], false);
+    let manifest = identity_field(
+        &[live["manifestId"].as_str(), live["runRuntimeKind"].as_str()],
+        false,
+    );
     let kind = manifest.as_deref().unwrap_or(&run.executor_kind);
     let brand =
         super::worker_transcript::engine(kind, manifest.as_deref().or(run.manifest_id.as_deref()));
-    let model =
-        identity_field(&[&live["model"], &worker["modelId"]], false).or_else(|| run.model.clone());
+    let model = identity_field(&[live["model"].as_str(), worker["modelId"].as_str()], false)
+        .or_else(|| run.model.clone());
     let effort = identity_field(
         &[
-            &live["effort"],
-            &live["reasoningEffort"],
-            &worker["reasoningEffort"],
+            live["effort"].as_str(),
+            live["reasoningEffort"].as_str(),
+            worker["reasoningEffort"].as_str(),
         ],
         true,
     )

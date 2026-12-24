@@ -1,4 +1,4 @@
-use super::{RunTurnOptions, TurnEndKind, codex::TurnContent, logical::LogicalTurn};
+use super::{RunTurnOptions, TurnEndKind, external_settlement::TurnContent, logical::LogicalTurn};
 use crate::NativeProjectHost;
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
 use peer_runtime::harness::{AcpDeniedTargetCategory, AcpPermissionDenial};

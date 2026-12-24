@@ -9,7 +9,6 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 use crate::rpc::RuntimeBinding;
@@ -359,34 +358,7 @@ pub fn short_branch_name(raw: &str) -> String {
         .to_owned()
 }
 
-/// Request payload for `project.conversation.setRuntime`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetConversationRuntimeRequest {
-    pub workspace_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub conversation_id: Option<String>,
-    pub runtime_binding: RuntimeBinding,
-}
-
-/// Request payload for `input_prediction.request` (ADR 115).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InputPredictionRequest {
-    pub request_id: String,
-    pub workspace_id: String,
-    pub conversation_id: String,
-    pub composer_instance_id: String,
-    pub surface: String,
-    pub mode: String,
-    pub draft_version: i64,
-    pub draft_text: String,
-    pub selection_start: usize,
-    pub selection_end: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub quote_message_id: Option<String>,
-}
-
+pub use peer_contract::common::{InputPredictionRequest, SetConversationRuntimeRequest};
 /// Decoded ghost prediction suggestion from `input_prediction.request`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InputPredictionCandidate {
@@ -395,188 +367,75 @@ pub struct InputPredictionCandidate {
     pub text: String,
     pub draft_version: i64,
 }
-pub(crate) fn probe_current(instances: Option<&Value>, probes: &Value) -> bool {
-    probes
-        .get("revision")
-        .and_then(Value::as_u64)
-        .is_none_or(|r| Some(r) == instances.and_then(|v| v["revision"].as_u64()))
-}
 
-pub(super) fn probe_matches(p: &Value, id: &str, kind: &str, manifest: Option<&str>) -> bool {
-    let k = p["kind"].as_str().or_else(|| p["runtimeKind"].as_str());
-    let product = p["manifestId"]
-        .as_str()
-        .or_else(|| p["acpProductId"].as_str());
-    if k.is_some_and(|k| k != kind) || product.zip(manifest).is_some_and(|(a, b)| a != b) {
-        return false;
-    }
-    if let Some(i) = p["instanceId"].as_str() {
-        return i == id;
-    }
-    product.map_or(k == Some(kind) && kind != "acp", |m| Some(m) == manifest)
-}
-
-/// RuntimeInstanceConfig carries a manifest reference. Match FrozenRuntimeInstance::kind.
-pub(super) fn instance_kind<'a>(item: &'a Value, manifests: Option<&Value>) -> Option<&'a str> {
-    if let Some(kind) = item
-        .get("kind")
-        .or_else(|| item.get("runtimeKind"))
-        .and_then(Value::as_str)
-    {
-        return Some(kind);
-    }
-    let id = item["manifestId"].as_str()?;
-    let transport = manifests
-        .and_then(|root| root.as_array().or_else(|| root["manifests"].as_array()))
-        .and_then(|rows| rows.iter().find(|row| row["id"] == id))
-        .and_then(|row| row["transport"].as_str());
-    match transport {
-        Some("peer_native") => Some("peer"),
-        Some("codex_app_server") => Some("codex"),
-        Some("claude_stream_json") => Some("claude_code"),
-        Some("acp_stdio") => Some("acp"),
-        _ if item["instanceId"] == "peer-builtin" => Some("peer"),
-        _ => {
-            tracing::warn!(
-                method = "runtime.instances.list",
-                path = "instances[].manifestId",
-                "unresolved runtime manifest"
-            );
-            None
-        }
-    }
-}
-
-/// Decodes `runtime.list` + `runtime.instances.list` + per-kind `runtime.probe`
-/// responses into a purely dynamic [`RuntimeCatalogState`] (zero hardcoded models/efforts).
+use peer_contract::{
+    model_catalog::ModelCatalogEntry,
+    responses::{ProbeResult, Provider},
+    wire::{ManifestCatalog, RuntimeCatalog},
+};
 pub fn decode_runtime_catalog(
-    list_val: Option<&Value>,
-    instances_val: Option<&Value>,
-    probes: &[Value],
+    list: Option<&RuntimeCatalog>,
+    instances: Option<&Instances>,
+    probes: &[ProbeResult],
 ) -> RuntimeCatalogState {
-    decode_runtime_catalog_with_llm(list_val, instances_val, None, probes, None, None)
+    decode_runtime_catalog_with_llm(list, instances, None, probes, None, None)
 }
 
-/// Full real-Core dynamic runtime catalog decoder combining:
-/// - `runtime.list` + `runtime.instances.list` + `runtime.manifests.list`
-/// - `runtime.instances.probe({ all: true })` / `runtime.probe`
-/// - `classic.llm.catalog` + `classic.llm.providers.groups` (human-readable Peer Core models
-///   with zero raw UUID display names and per-model deduplicated reasoning efforts).
 pub fn decode_runtime_catalog_with_llm(
-    list_val: Option<&Value>,
-    instances_val: Option<&Value>,
-    manifests_val: Option<&Value>,
-    probes: &[Value],
-    llm_catalog_val: Option<&Value>,
-    llm_providers_val: Option<&Value>,
+    list_val: Option<&RuntimeCatalog>,
+    instances_val: Option<&Instances>,
+    manifests_val: Option<&ManifestCatalog>,
+    probes: &[ProbeResult],
+    llm_catalog_val: Option<&[ModelCatalogEntry]>,
+    llm_providers_val: Option<&[Provider]>,
 ) -> RuntimeCatalogState {
     let mut engines: Vec<RuntimeEngineOption> = Vec::new();
-    let mut manifest_names: HashMap<String, String> = HashMap::new();
-
-    if let Some(man_root) = manifests_val {
-        let arr = man_root
-            .as_array()
-            .or_else(|| man_root.get("manifests").and_then(Value::as_array))
-            .or_else(|| man_root.get("items").and_then(Value::as_array));
-        if let Some(items) = arr {
-            for item in items {
-                if let Some(id) = item
-                    .get("id")
-                    .or_else(|| item.get("manifestId"))
-                    .and_then(Value::as_str)
-                {
-                    let name = item
-                        .get("displayName")
-                        .or_else(|| item.get("name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or(id);
-                    manifest_names.insert(id.to_owned(), name.to_owned());
-                }
-            }
+    let directory = RuntimeDirectory::decode(instances_val, manifests_val);
+    for (item, manifest, identity) in directory.entries() {
+        let kind = &identity.kind;
+        let raw_instance_id = identity
+            .instance_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let instance_id = raw_instance_id
+            .filter(|id| !id.contains(':'))
+            .map(str::to_owned);
+        let acp_product_id = item.acp_product_id.clone().or_else(|| {
+            kind.eq_ignore_ascii_case("acp")
+                .then(|| identity.manifest_id.clone())
+                .flatten()
+        });
+        let id = raw_instance_id
+            .map(str::to_owned)
+            .or_else(|| acp_product_id.clone())
+            .unwrap_or_else(|| kind.clone());
+        if engines.iter().any(|e| {
+            e.id == id
+                || (instance_id.is_some() && e.instance_id == instance_id)
+                || (kind.eq_ignore_ascii_case("peer") && e.kind.eq_ignore_ascii_case("peer"))
+        }) {
+            continue;
         }
+        let display_name = runtime_name(item, manifest, kind);
+        engines.push(RuntimeEngineOption {
+            diagnostic: None,
+            id,
+            kind: kind.clone(),
+            display_name,
+            instance_id,
+            acp_product_id,
+            admitted: item.admitted.or(item.enabled).unwrap_or(false),
+            models: vec![],
+            supported_efforts: vec![],
+        });
     }
-
-    if let Some(inst_root) = instances_val {
-        let mut all_entries: Vec<&Value> = Vec::new();
-        for key in ["instances", "discoveredInstances"] {
-            if let Some(arr) = inst_root.get(key).and_then(Value::as_array) {
-                all_entries.extend(arr.iter());
-            }
-        }
-        for item in all_entries {
-            let Some(kind) = crate::rpc::runtime::instance_kind(item, manifests_val) else {
+    if let Some(list_root) = list_val {
+        for item in &list_root.instances {
+            let Some(kind) = item.kind.as_deref() else {
                 continue;
             };
-            let raw_instance_id = item
-                .get("instanceId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            // Keep protocol-valid instanceId (no ':' synthetic prefix); fall back to None for builtin.
-            let instance_id = raw_instance_id
-                .filter(|s| !s.contains(':'))
-                .map(str::to_owned);
-            let acp_product_id = item
-                .get("acpProductId")
-                .or_else(|| item.get("manifestId"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let id = raw_instance_id
-                .map(str::to_owned)
-                .or_else(|| acp_product_id.clone())
-                .unwrap_or_else(|| kind.to_owned());
-            if engines.iter().any(|e| {
-                e.id == id
-                    || (instance_id.is_some() && e.instance_id == instance_id)
-                    || (kind.eq_ignore_ascii_case("peer") && e.kind.eq_ignore_ascii_case("peer"))
-            }) {
-                continue;
-            }
-            let display_name = item
-                .get("displayName")
-                .or_else(|| item.get("name"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    acp_product_id
-                        .as_deref()
-                        .and_then(|mid| manifest_names.get(mid).cloned())
-                })
-                .unwrap_or_else(|| {
-                    crate::ui::icons::runtime_brand_label(acp_product_id.as_deref().unwrap_or(kind))
-                });
-            let admitted = item
-                .get("enabled")
-                .or_else(|| item.get("admitted"))
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            engines.push(RuntimeEngineOption {
-                diagnostic: None,
-                id,
-                kind: kind.to_owned(),
-                display_name,
-                instance_id,
-                acp_product_id,
-                admitted,
-                models: Vec::new(),
-                supported_efforts: Vec::new(),
-            });
-        }
-    }
-
-    if let Some(list_root) = list_val
-        && let Some(arr) = list_root.get("instances").and_then(Value::as_array)
-    {
-        for item in arr {
-            let Some(kind) = item.get("kind").and_then(Value::as_str) else {
-                continue;
-            };
-            let raw_instance_id = item
-                .get("instanceId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let raw_instance_id = item.instance_id.as_deref().filter(|s| !s.is_empty());
             let instance_id = raw_instance_id
                 .filter(|s| !s.contains(':'))
                 .map(str::to_owned);
@@ -603,262 +462,96 @@ pub fn decode_runtime_catalog_with_llm(
         }
     }
 
-    // Build lookup map of Peer Core models from `classic.llm.catalog` + `classic.llm.providers.groups`
-    // so Peer Core NEVER displays raw config UUIDs as model labels!
-    type ProviderModelMeta = (String, String, bool, Vec<String>, Option<String>);
-    let mut provider_meta_by_id: HashMap<String, ProviderModelMeta> = HashMap::new();
-    if let Some(prov_root) = llm_providers_val {
-        let arr = prov_root
-            .as_array()
-            .or_else(|| prov_root.get("items").and_then(Value::as_array))
-            .or_else(|| prov_root.get("providers").and_then(Value::as_array));
-        if let Some(items) = arr {
-            for item in items {
-                let Some(id) = item.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let model_slug = item
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                if model_slug.is_empty() {
-                    continue;
-                }
-                let model_label = item
-                    .get("modelLabel")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !looks_like_uuid(s))
-                    .unwrap_or(model_slug)
-                    .to_owned();
-                let provider_name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("")
-                    .to_owned();
-                let is_default = item
-                    .get("isDefault")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let efforts: Vec<String> = item
-                    .get("reasoningEffortLevels")
-                    .or_else(|| item.get("reasoningEffortValues"))
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let default_effort = item
-                    .get("reasoningDefaultEffort")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                provider_meta_by_id.insert(
-                    id.to_owned(),
-                    (
-                        model_label,
-                        provider_name,
-                        is_default,
-                        normalize_and_dedup_efforts(&efforts),
-                        default_effort,
-                    ),
-                );
-            }
-        }
+    let providers = llm_providers_val.unwrap_or_default();
+    let mut peer_models_from_catalog = Vec::new();
+    for model in llm_catalog_val.unwrap_or_default() {
+        let Some(entry_id) = model.entry_id.as_ref().filter(|id| !id.trim().is_empty()) else {
+            continue;
+        };
+        let provider = providers.iter().find(|p| &p.id == entry_id);
+        let model_slug = (!looks_like_uuid(&model.model_id) && !model.model_id.trim().is_empty())
+            .then(|| model.model_id.clone());
+        let id = model_slug
+            .as_ref()
+            .filter(|_| !model.provider_id.is_empty())
+            .map(|slug| format!("{}::{slug}", model.provider_id))
+            .unwrap_or_else(|| entry_id.clone());
+        let (short, channel) = model
+            .display_name
+            .split_once(" · ")
+            .unwrap_or((&model.display_name, ""));
+        let visible = |s: &&str| !s.is_empty() && !looks_like_uuid(s);
+        let label = provider
+            .and_then(|p| p.model_label.as_deref())
+            .filter(visible)
+            .or(Some(short).filter(visible))
+            .or(model_slug.as_deref())
+            .unwrap_or("已配置模型")
+            .to_string();
+        let provider_label = provider
+            .and_then(|p| p.name.as_deref())
+            .filter(visible)
+            .or(Some(channel).filter(visible))
+            .map(str::to_owned);
+        let efforts = if model.supported_reasoning_efforts.is_empty() {
+            provider
+                .and_then(|p| p.reasoning_effort_levels.as_deref())
+                .unwrap_or_default()
+        } else {
+            &model.supported_reasoning_efforts
+        };
+        let supported_efforts = normalize_and_dedup_efforts(efforts);
+        let default_effort = (!model.default_reasoning_effort.is_empty())
+            .then(|| model.default_reasoning_effort.clone())
+            .or_else(|| supported_efforts.first().cloned());
+        peer_models_from_catalog.push(RuntimeModelOption {
+            supports_fast_mode: model.supports_fast_mode,
+            id,
+            entry_id: Some(entry_id.clone()),
+            label,
+            provider_label,
+            model_slug,
+            supported_efforts,
+            default_effort,
+            is_default: provider.and_then(|p| p.is_default).unwrap_or_default(),
+        });
     }
-
-    let mut peer_models_from_catalog: Vec<RuntimeModelOption> = Vec::new();
-    if let Some(cat_root) = llm_catalog_val {
-        let arr = cat_root
-            .as_array()
-            .or_else(|| cat_root.get("items").and_then(Value::as_array))
-            .or_else(|| cat_root.get("models").and_then(Value::as_array));
-        if let Some(items) = arr {
-            for item in items {
-                let Some(entry_id) = item
-                    .get("entryId")
-                    .or_else(|| item.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let provider_group_id = item
-                    .get("providerId")
-                    .or_else(|| item.get("groupId"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let model_slug = item
-                    .get("modelId")
-                    .or_else(|| item.get("model"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !looks_like_uuid(s))
-                    .map(str::to_owned);
-                let canonical_wire_id = match (provider_group_id, model_slug.as_deref()) {
-                    (Some(pid), Some(slug)) => format!("{pid}::{slug}"),
-                    _ => entry_id.to_owned(),
-                };
-                let provider_meta = provider_meta_by_id.get(entry_id);
-                let raw_display = item
-                    .get("displayName")
-                    .or_else(|| item.get("modelLabel"))
-                    .or_else(|| item.get("label"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !looks_like_uuid(s));
-                // `classic.llm.catalog` formats `displayName` as `"{modelLabel} · {channelName}"`.
-                // Split cleanly so `label` is the short model name and `provider_label` is the
-                // channel subtitle without repeating the channel name twice in popover rows.
-                let (split_model, split_provider) = raw_display
-                    .and_then(|s| s.split_once(" · "))
-                    .map(|(m, p)| (Some(m.trim()), Some(p.trim())))
-                    .unwrap_or((raw_display, None));
-                let provider_label = provider_meta
-                    .map(|m| m.1.clone())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| split_provider.filter(|s| !s.is_empty()).map(str::to_owned))
-                    .or_else(|| {
-                        item.get("providerName")
-                            .or_else(|| item.get("providerLabel"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    });
-                let base_label = provider_meta
-                    .map(|m| m.0.clone())
-                    .filter(|s| !s.is_empty() && !looks_like_uuid(s))
-                    .or_else(|| {
-                        split_model
-                            .filter(|s| !s.is_empty() && !looks_like_uuid(s))
-                            .map(str::to_owned)
-                    })
-                    .or_else(|| model_slug.clone())
-                    .unwrap_or_else(|| "已配置模型".to_owned());
-                let raw_efforts: Vec<String> = item
-                    .get("supportedReasoningEfforts")
-                    .or_else(|| item.get("reasoningEffortLevels"))
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .filter(|v: &Vec<String>| !v.is_empty())
-                    .or_else(|| provider_meta.map(|m| m.3.clone()))
-                    .unwrap_or_default();
-                let supported_efforts = normalize_and_dedup_efforts(&raw_efforts);
-                let default_effort = item
-                    .get("defaultReasoningEffort")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| provider_meta.and_then(|m| m.4.clone()))
-                    .or_else(|| supported_efforts.first().cloned());
-                let is_default = item
-                    .get("isDefault")
-                    .and_then(Value::as_bool)
-                    .unwrap_or_else(|| provider_meta.is_some_and(|m| m.2));
-                peer_models_from_catalog.push(RuntimeModelOption {
-                    supports_fast_mode: item["supportsFastMode"] == true,
-                    id: canonical_wire_id,
-                    entry_id: Some(entry_id.to_owned()),
-                    label: base_label,
-                    provider_label,
-                    model_slug,
-                    supported_efforts,
-                    default_effort,
-                    is_default,
-                });
-            }
-        }
-    }
-    // If `classic.llm.catalog` was empty or unavailable, fall back cleanly to `classic.llm.providers.groups`.
-    if peer_models_from_catalog.is_empty()
-        && let Some(prov_root) = llm_providers_val
-        && let Some(items) = prov_root
-            .as_array()
-            .or_else(|| prov_root.get("items").and_then(Value::as_array))
-    {
-        for item in items {
-            let Some(entry_id) = item.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(model_slug) = item
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !looks_like_uuid(s))
+    if peer_models_from_catalog.is_empty() {
+        for p in providers {
+            let Some(slug) = p
+                .model
+                .as_deref()
+                .filter(|m| !m.is_empty() && !looks_like_uuid(m))
             else {
                 continue;
             };
-            let label = item
-                .get("modelLabel")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !looks_like_uuid(s))
-                .unwrap_or(model_slug)
-                .to_owned();
-            let provider_label = item
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let efforts: Vec<String> = item
-                .get("reasoningEffortLevels")
-                .or_else(|| item.get("reasoningEffortValues"))
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let supported_efforts = normalize_and_dedup_efforts(&efforts);
-            let default_effort = item
-                .get("reasoningDefaultEffort")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| supported_efforts.first().cloned());
-            let group_id = item
-                .get("groupId")
-                .or_else(|| item.get("providerId"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let canonical_wire_id = match group_id {
-                Some(gid) => format!("{gid}::{model_slug}"),
-                None => entry_id.to_owned(),
-            };
+            let supported_efforts = normalize_and_dedup_efforts(
+                p.reasoning_effort_levels.as_deref().unwrap_or_default(),
+            );
             peer_models_from_catalog.push(RuntimeModelOption {
-                supports_fast_mode: item["supportsFastMode"] == true,
-                id: canonical_wire_id,
-                entry_id: Some(entry_id.to_owned()),
-                label,
-                provider_label,
-                model_slug: Some(model_slug.to_owned()),
+                supports_fast_mode: false,
+                id: p
+                    .group_id
+                    .as_ref()
+                    .map(|g| format!("{g}::{slug}"))
+                    .unwrap_or_else(|| p.id.clone()),
+                entry_id: Some(p.id.clone()),
+                label: p
+                    .model_label
+                    .clone()
+                    .filter(|s| !looks_like_uuid(s))
+                    .unwrap_or_else(|| slug.into()),
+                provider_label: p.name.clone(),
+                model_slug: Some(slug.into()),
+                default_effort: p
+                    .reasoning_default_effort
+                    .clone()
+                    .or_else(|| supported_efforts.first().cloned()),
                 supported_efforts,
-                default_effort,
-                is_default: item
-                    .get("isDefault")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                is_default: p.is_default.unwrap_or(false),
             });
         }
     }
-
-    // Disambiguate duplicate display labels across different provider channels
-    // (e.g. `deepseek-chat · DeepSeek` vs `deepseek-chat · OpenRouter`).
     let mut label_counts: HashMap<String, usize> = HashMap::new();
     for m in &peer_models_from_catalog {
         *label_counts.entry(m.label.clone()).or_default() += 1;
@@ -873,254 +566,67 @@ pub fn decode_runtime_catalog_with_llm(
         }
     }
 
-    // Flatten probes: support both single probe objects (`runtime.probe`) and batched probe arrays
-    // (`runtime.instances.probe({ all: true })` returning `{ probes: [...] }`).
-    let mut flat_probes: Vec<&Value> = Vec::new();
-    for p in probes {
-        if !probe_current(instances_val, p) {
-            continue;
+    for probe in probes {
+        let kind = probe.kind.as_str();
+        let instance_id = Some(probe.instance_id.as_str()).filter(|v| !v.is_empty());
+        let admitted = probe.admitted;
+        let caps = probe.capabilities.as_ref();
+        let probe_efforts =
+            normalize_and_dedup_efforts(caps.map(|c| c.efforts.as_slice()).unwrap_or_default());
+        let mut probe_models = Vec::new();
+        for model in probe.routing_models.iter().flatten() {
+            let efforts = if model.reasoning_effort_levels.is_empty() {
+                probe_efforts.clone()
+            } else {
+                normalize_and_dedup_efforts(&model.reasoning_effort_levels)
+            };
+            probe_models.push(RuntimeModelOption {
+                supports_fast_mode: model.supports_fast_mode,
+                id: model.id.clone(),
+                entry_id: None,
+                model_slug: Some(model.id.clone()),
+                label: model.label.clone(),
+                provider_label: None,
+                default_effort: model
+                    .default_reasoning_effort
+                    .clone()
+                    .or_else(|| efforts.first().cloned()),
+                supported_efforts: efforts,
+                is_default: false,
+            });
         }
-        if let Some(arr) = p.get("probes").and_then(Value::as_array) {
-            flat_probes.extend(arr.iter());
-        } else if let Some(arr) = p.as_array() {
-            flat_probes.extend(arr.iter());
-        } else if p.is_object() {
-            flat_probes.push(p);
+        if probe_models.is_empty() {
+            for model in caps
+                .into_iter()
+                .flat_map(|c| &c.models)
+                .filter(|id| !looks_like_uuid(id))
+            {
+                probe_models.push(RuntimeModelOption {
+                    supports_fast_mode: false,
+                    id: model.clone(),
+                    entry_id: None,
+                    model_slug: Some(model.clone()),
+                    label: model.clone(),
+                    provider_label: None,
+                    default_effort: probe_efforts.first().cloned(),
+                    supported_efforts: probe_efforts.clone(),
+                    is_default: false,
+                });
+            }
         }
-    }
-
-    // Merge capabilities (dynamic models & dynamic deduplicated reasoning efforts) from each probe result.
-    for probe in flat_probes {
-        let kind = probe
-            .get("kind")
-            .or_else(|| probe.get("runtimeKind"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let instance_id = probe.get("instanceId").and_then(Value::as_str);
-        let caps = probe.get("capabilities");
-        let raw_probe_efforts: Vec<String> = caps
-            .and_then(|c| c.get("efforts"))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let probe_efforts = normalize_and_dedup_efforts(&raw_probe_efforts);
-
-        // Prefer structured `routingModels` when returned by `runtime.instances.probe`.
-        let routing_models: Vec<RuntimeModelOption> = probe
-            .get("routingModels")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|m| {
-                        let id = m
-                            .get("id")
-                            .or_else(|| m.get("modelId"))
-                            .and_then(Value::as_str)?
-                            .to_owned();
-                        let label = m
-                            .get("label")
-                            .or_else(|| m.get("displayName"))
-                            .or_else(|| m.get("name"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && !looks_like_uuid(s))
-                            .map(str::to_owned)
-                            .or_else(|| provider_meta_by_id.get(&id).map(|meta| meta.0.clone()))
-                            .unwrap_or_else(|| {
-                                if looks_like_uuid(&id) {
-                                    "已配置模型".to_owned()
-                                } else {
-                                    id.clone()
-                                }
-                            });
-                        let raw_effs: Vec<String> = m
-                            .get("supportedReasoningEfforts")
-                            .or_else(|| m.get("reasoningEffortLevels"))
-                            .or_else(|| m.get("efforts"))
-                            .and_then(Value::as_array)
-                            .map(|ea| {
-                                ea.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(str::to_owned)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let supported_efforts = if raw_effs.is_empty() {
-                            probe_efforts.clone()
-                        } else {
-                            normalize_and_dedup_efforts(&raw_effs)
-                        };
-                        Some(RuntimeModelOption {
-                            supports_fast_mode: m["supportsFastMode"] == true,
-                            model_slug: m
-                                .get("modelId")
-                                .and_then(Value::as_str)
-                                .filter(|s| !looks_like_uuid(s))
-                                .map(str::to_owned)
-                                .or_else(|| (!looks_like_uuid(&id)).then(|| id.clone())),
-                            entry_id: m.get("entryId").and_then(Value::as_str).map(str::to_owned),
-                            id,
-                            label,
-                            provider_label: m
-                                .get("providerLabel")
-                                .or_else(|| m.get("providerName"))
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            default_effort: m
-                                .get("defaultReasoningEffort")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                                .or_else(|| supported_efforts.first().cloned()),
-                            supported_efforts,
-                            is_default: m
-                                .get("isDefault")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let probe_models: Vec<RuntimeModelOption> = if !routing_models.is_empty() {
-            routing_models
-        } else {
-            caps.and_then(|c| c.get("models"))
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|m| {
-                            if let Some(s) = m.as_str() {
-                                if let Some((mlabel, pname, is_def, meffs, mdef_eff)) =
-                                    provider_meta_by_id.get(s)
-                                {
-                                    return Some(RuntimeModelOption {
-                                        supports_fast_mode: false,
-                                        id: s.to_owned(),
-                                        entry_id: Some(s.to_owned()),
-                                        label: mlabel.clone(),
-                                        provider_label: (!pname.is_empty()).then(|| pname.clone()),
-                                        model_slug: Some(mlabel.clone()),
-                                        supported_efforts: meffs.clone(),
-                                        default_effort: mdef_eff
-                                            .clone()
-                                            .or_else(|| meffs.first().cloned()),
-                                        is_default: *is_def,
-                                    });
-                                }
-                                // Never expose raw unresolved UUID strings as model labels.
-                                if looks_like_uuid(s) {
-                                    return None;
-                                }
-                                Some(RuntimeModelOption {
-                                    supports_fast_mode: false,
-                                    id: s.to_owned(),
-                                    entry_id: None,
-                                    label: s.to_owned(),
-                                    provider_label: None,
-                                    model_slug: Some(s.to_owned()),
-                                    supported_efforts: probe_efforts.clone(),
-                                    default_effort: probe_efforts.first().cloned(),
-                                    is_default: false,
-                                })
-                            } else if let Some(obj) = m.as_object() {
-                                let id = obj.get("id").and_then(Value::as_str)?.to_owned();
-                                let label = obj
-                                    .get("label")
-                                    .or_else(|| obj.get("displayName"))
-                                    .or_else(|| obj.get("name"))
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.trim().is_empty() && !looks_like_uuid(s))
-                                    .map(str::to_owned)
-                                    .or_else(|| {
-                                        provider_meta_by_id.get(&id).map(|meta| meta.0.clone())
-                                    })?;
-                                let model_efforts: Vec<String> = obj
-                                    .get("supportedReasoningEfforts")
-                                    .or_else(|| obj.get("efforts"))
-                                    .and_then(Value::as_array)
-                                    .map(|ea| {
-                                        ea.iter()
-                                            .filter_map(Value::as_str)
-                                            .map(str::to_owned)
-                                            .collect()
-                                    })
-                                    .filter(|v: &Vec<String>| !v.is_empty())
-                                    .map(|v| normalize_and_dedup_efforts(&v))
-                                    .unwrap_or_else(|| probe_efforts.clone());
-                                Some(RuntimeModelOption {
-                                    supports_fast_mode: obj
-                                        .get("supportsFastMode")
-                                        .is_some_and(|v| *v == true),
-                                    model_slug: obj
-                                        .get("modelId")
-                                        .and_then(Value::as_str)
-                                        .filter(|s| !looks_like_uuid(s))
-                                        .map(str::to_owned)
-                                        .or_else(|| (!looks_like_uuid(&id)).then(|| id.clone())),
-                                    entry_id: obj
-                                        .get("entryId")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned),
-                                    id,
-                                    label,
-                                    provider_label: obj
-                                        .get("providerLabel")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned),
-                                    default_effort: model_efforts.first().cloned(),
-                                    supported_efforts: model_efforts,
-                                    is_default: obj
-                                        .get("isDefault")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false),
-                                })
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-
-        let mut matches = engines
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| probe_matches(probe, &e.id, &e.kind, e.acp_product_id.as_deref()));
-        let target = matches.next().map(|(i, _)| i);
-        if matches.next().is_some() {
-            continue;
-        }
-        if let Some(i) = target {
-            let target = &mut engines[i];
-            target.diagnostic = probe["diagnostic"].as_str().map(str::to_owned);
-            target.admitted = selectable_probe(probe);
+        if let Some(target) = engines.iter_mut().find(|e| match instance_id {
+            Some(iid) => e.instance_id.as_deref() == Some(iid) || e.id == iid,
+            None => !kind.is_empty() && e.kind.eq_ignore_ascii_case(kind),
+        }) {
+            target.admitted = admitted || !probe_models.is_empty();
             if !probe_models.is_empty() {
                 target.models = probe_models;
             }
-            target.supported_efforts = if probe_efforts.is_empty() {
-                normalize_and_dedup_efforts(
-                    &target
-                        .models
-                        .iter()
-                        .flat_map(|m| m.supported_efforts.iter().cloned())
-                        .collect::<Vec<_>>(),
-                )
-            } else {
-                probe_efforts
-            };
-        } else if !kind.is_empty() && instances_val.is_none() {
-            let acp_product_id = probe
-                .get("acpProductId")
-                .or_else(|| probe.get("manifestId"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            if !probe_efforts.is_empty() {
+                target.supported_efforts = probe_efforts;
+            }
+        } else if !kind.is_empty() {
+            let acp_product_id = probe.manifest_id.clone();
             let clean_inst = instance_id
                 .filter(|s| !s.is_empty() && !s.contains(':'))
                 .map(str::to_owned);
@@ -1133,7 +639,7 @@ pub fn decode_runtime_catalog_with_llm(
                 ),
                 instance_id: clean_inst,
                 acp_product_id,
-                admitted: selectable_probe(probe),
+                admitted: admitted || !probe_models.is_empty(),
                 models: probe_models,
                 supported_efforts: probe_efforts,
             });
@@ -1191,103 +697,170 @@ pub fn decode_runtime_catalog_with_llm(
 }
 
 /// Decodes `project.git.overview` into [`GitOverviewState`].
-pub fn decode_git_overview(raw: &Value) -> GitOverviewState {
-    let mode = raw
-        .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or("none")
-        .to_owned();
+pub fn decode_git_overview(raw: peer_contract::responses::GitOverview) -> GitOverviewState {
+    let default_bases = raw.default_bases.unwrap_or_default();
     let repos = raw
-        .get("repos")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|r| {
-                    let repo_key = r.get("repoKey").and_then(Value::as_str)?.to_owned();
-                    let name = r
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&repo_key)
-                        .to_owned();
-                    Some(GitRepoSummary {
-                        repo_key,
-                        name,
-                        head_ref: r
-                            .get("headRef")
-                            .or_else(|| r.get("branch"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        default_base: r
-                            .get("defaultBase")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        dirty: r.get("dirty").and_then(Value::as_bool).unwrap_or(false),
-                    })
-                })
-                .collect()
+        .repos
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| {
+            let key = r.repo_key?;
+            Some(GitRepoSummary {
+                name: r.name.unwrap_or_else(|| key.clone()),
+                head_ref: r.branch,
+                default_base: default_bases.get(&key).cloned(),
+                dirty: r.clean == Some(false),
+                repo_key: key,
+            })
         })
-        .unwrap_or_default();
-    let mut default_bases = HashMap::new();
-    if let Some(obj) = raw.get("defaultBases").and_then(Value::as_object) {
-        for (k, v) in obj {
-            if let Some(s) = v.as_str() {
-                default_bases.insert(k.clone(), s.to_owned());
-            }
-        }
-    }
+        .collect();
     GitOverviewState {
-        mode,
+        mode: raw.mode.unwrap_or_else(|| "none".into()),
         repos,
-        default_bases,
+        default_bases: default_bases.into_iter().collect(),
         candidate_branches: Vec::new(),
         managed_worktrees: Vec::new(),
     }
 }
-
 /// Decodes `input_prediction.request` response into an optional ghost candidate.
 pub fn decode_input_prediction(
     request_id: &str,
     draft_version: i64,
-    raw: &Value,
+    raw: peer_contract::wire::Prediction,
 ) -> Option<InputPredictionCandidate> {
-    let cand = raw.get("candidate").unwrap_or(raw);
-    let kind = cand.get("kind").and_then(Value::as_str)?;
-    let text = match kind {
-        "next_turn" => cand.get("text").and_then(Value::as_str)?,
-        "continuation" => cand.get("suffix").and_then(Value::as_str)?,
+    let (kind, text, suffix) = match raw.candidate {
+        Some(c) => (c.kind, c.text, c.suffix),
+        None => (raw.kind?, raw.text, raw.suffix),
+    };
+    let text = match kind.as_str() {
+        "next_turn" => text?,
+        "continuation" => suffix?,
         _ => return None,
     };
-    if text.is_empty() {
-        return None;
-    }
-    Some(InputPredictionCandidate {
-        request_id: request_id.to_owned(),
-        kind: kind.to_owned(),
-        text: text.to_owned(),
+    (!text.is_empty()).then(|| InputPredictionCandidate {
+        request_id: request_id.into(),
+        kind,
+        text,
         draft_version,
     })
 }
 
-pub(super) fn selectable_probe(probe: &serde_json::Value) -> bool {
-    probe["admitted"] == true
-        && probe["protocolState"] == "passed"
-        && probe["installState"] == "installed"
-        && ((probe["state"] == "connected"
-            && probe["kind"] == "acp"
-            && probe["configured"] == true
-            && probe["authState"] == "unknown")
-            || (probe["state"] == "ready"
-                && matches!(
-                    probe["authState"].as_str(),
-                    Some("authenticated" | "not_applicable" | "anonymous_allowed")
-                )))
+use peer_contract::{
+    RuntimeIdentity,
+    wire::{Instance, Instances, Manifest},
+};
+pub(super) struct RuntimeDirectory {
+    pub instances: Instances,
+    manifests: HashMap<String, Manifest>,
 }
-#[test]
-fn admission_does_not_prove_authentication() {
-    let mut probe = serde_json::json!({"admitted":true,"state":"ready","installState":"installed","protocolState":"passed","authState":"authenticated"});
-    assert!(selectable_probe(&probe));
-    for state in ["unknown", "auth_required"] {
-        probe["authState"] = state.into();
-        assert!(!selectable_probe(&probe));
+pub(super) fn runtime_name(item: &Instance, manifest: Option<&Manifest>, kind: &str) -> String {
+    item.display_name
+        .as_ref()
+        .or(item.name.as_ref())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| manifest.and_then(|m| m.display_name.as_ref().or(m.name.as_ref())))
+        .cloned()
+        .unwrap_or_else(|| {
+            crate::ui::icons::runtime_brand_label(
+                item.manifest_id
+                    .as_deref()
+                    .or(item.acp_product_id.as_deref())
+                    .unwrap_or(kind),
+            )
+        })
+}
+impl RuntimeDirectory {
+    pub fn decode(instances: Option<&Instances>, manifests: Option<&ManifestCatalog>) -> Self {
+        let manifests = manifests
+            .into_iter()
+            .flat_map(|m| &m.manifests)
+            .map(|m| (m.id.clone(), m.clone()))
+            .collect();
+        Self {
+            manifests,
+            instances: instances.cloned().unwrap_or_default(),
+        }
+    }
+    pub fn entries(&self) -> impl Iterator<Item = (&Instance, Option<&Manifest>, RuntimeIdentity)> {
+        self.instances
+            .instances
+            .iter()
+            .chain(&self.instances.discovered_instances)
+            .filter_map(|item| {
+                let manifest_id = item.manifest_id.as_ref().or(item.acp_product_id.as_ref());
+                let manifest = manifest_id.and_then(|m| self.manifests.get(m));
+                let kind = item
+                    .kind
+                    .as_deref()
+                    .filter(|k| !k.trim().is_empty())
+                    .or_else(|| manifest.and_then(|m| m.kind.as_deref()))
+                    .or_else(|| match manifest?.transport.as_deref()? {
+                        "peer_native" => Some("peer"),
+                        "codex_app_server" => Some("codex"),
+                        "claude_stream_json" => Some("claude_code"),
+                        "acp_stdio" => Some("acp"),
+                        _ => None,
+                    });
+                let Some(kind) = kind.filter(|k| !k.trim().is_empty()) else {
+                    eprintln!(
+                        "runtime.instances.list: missing protocol kind and manifest transport"
+                    );
+                    return None;
+                };
+                Some((
+                    item,
+                    manifest,
+                    RuntimeIdentity {
+                        manifest_id: manifest_id.cloned(),
+                        instance_id: item.instance_id.clone(),
+                        kind: kind.to_owned(),
+                    },
+                ))
+            })
+    }
+}
+
+pub(crate) fn probe_current(instances: Option<&Instances>, revision: Option<u64>) -> bool {
+    revision.is_none_or(|r| Some(r) == instances.and_then(|v| v.revision))
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn a_probe_only_updates_its_matching_installation() {
+        let instances=serde_json::from_value(json!({"instances":[{"instanceId":"a","manifestId":"vendor","enabled":true},{"instanceId":"b","manifestId":"vendor","enabled":true}]})).unwrap();
+        let manifests = serde_json::from_value(
+            json!({"manifests":[{"id":"vendor","displayName":"Vendor","transport":"acp_stdio"}]}),
+        )
+        .unwrap();
+        let probe = serde_json::from_value(json!({"kind":"acp","instanceId":"b","admitted":false}))
+            .unwrap();
+        let state = decode_runtime_catalog_with_llm(
+            None,
+            Some(&instances),
+            Some(&manifests),
+            &[probe],
+            None,
+            None,
+        );
+        assert!(state.engines.iter().find(|e| e.id == "a").unwrap().admitted);
+        assert!(!state.engines.iter().find(|e| e.id == "b").unwrap().admitted);
+    }
+
+    #[test]
+    fn transport_resolves_protocol_without_using_brand_as_kind() {
+        let i = json!({"instances":[{"instanceId":"custom_1","manifestId":"vendor_tool","enabled":true},{"manifestId":"orphan"}]});
+        let m = json!({"manifests":[{"id":"vendor_tool","displayName":"Tool","transport":"acp_stdio"}]});
+        let d = RuntimeDirectory::decode(
+            Some(&serde_json::from_value(i).unwrap()),
+            Some(&serde_json::from_value(m).unwrap()),
+        );
+        let rows = d.entries().collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2.kind, "acp");
+        assert_eq!(rows[0].2.manifest_id.as_deref(), Some("vendor_tool"));
+        assert_eq!(rows[0].2.instance_id.as_deref(), Some("custom_1"));
     }
 }

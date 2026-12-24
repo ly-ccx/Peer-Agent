@@ -64,6 +64,7 @@ fn install_case(
         )
         .unwrap();
     f.host.close();
+    peer_store::matter::v10::evict_actor(home);
     let path = home.join(MATTER_DATABASE);
     let old = Connection::open(&path).unwrap();
     assert_eq!(

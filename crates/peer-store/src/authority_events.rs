@@ -81,6 +81,15 @@ pub(crate) fn policy_committed(home: &Path, workspace: &str) {
         });
     }
     invalidate(&directory);
+    // Preserve cross-process invalidation on macOS when another process appends
+    // to an already-open WAL (kqueue directory watches miss in-place appends).
+    // Scoped to the single workspace dir so sibling bots see zero wake noise.
+    #[cfg(target_os = "macos")]
+    drop(tempfile::tempfile_in(if directory.is_dir() {
+        &directory
+    } else {
+        &runtime
+    }));
 }
 
 fn subscribe(home: &Path, workspace: &str) -> Result<Arc<Source>, StoreError> {

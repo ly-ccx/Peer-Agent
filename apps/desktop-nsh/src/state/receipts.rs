@@ -1,19 +1,22 @@
 //! Render only the attempt for this input in this logical conversation. The
 //! timeline owns terminal cards. A projected action is scoped and versioned.
 use super::*;
-use serde_json::{Value, json};
 
-fn retry<'a>(p: &'a ProjectionSnapshot, attempt: &Value) -> Option<&'a Value> {
+use peer_contract::projection::{
+    ActionSubject, AttemptState, NeedsYouActionProjection, TurnAttemptProjection,
+};
+
+fn retry<'a>(
+    p: &'a ProjectionSnapshot,
+    attempt: &TurnAttemptProjection,
+) -> Option<&'a NeedsYouActionProjection> {
     p.actions.iter().find(|a| {
-        a["kind"] == "retry_attempt"
-            && a["version"].as_u64().is_some()
-            && a["actionId"].as_str().is_some_and(|s| !s.is_empty())
-            && a["enabled"] == true
-            && a["subject"]["attemptId"] == attempt["attemptId"]
-            && a["version"] == attempt["version"]
-            && attempt["actionIds"]
-                .as_array()
-                .is_some_and(|ids| ids.contains(&a["actionId"]))
+        a.kind == "retry_attempt"
+            && !a.action_id.is_empty()
+            && a.enabled
+            && matches!(&a.subject, ActionSubject::Attempt { attempt_id } if attempt_id == &attempt.attempt_id)
+            && a.version == attempt.version
+            && attempt.action_ids.contains(&a.action_id)
     })
 }
 
@@ -42,16 +45,15 @@ pub(super) fn reconcile_terminal(c: &mut ConversationThreadState, p: Option<&Pro
     }
     let terminal = p.is_some_and(|p| {
         p.attempts.iter().any(|a| {
-            a["supersededByAttemptId"].is_null()
+            a.superseded_by_attempt_id.is_none()
                 && matches!(
-                    a["state"].as_str(),
-                    Some("answered" | "completed" | "cancelled" | "failed" | "effect_unknown")
+                    a.state,
+                    AttemptState::Answered
+                        | AttemptState::Cancelled
+                        | AttemptState::Failed
+                        | AttemptState::EffectUnknown
                 )
-                && (a["turnId"] == *turn
-                    || a["attemptId"] == *turn
-                    || a["inputId"]
-                        .as_str()
-                        .is_some_and(|id| refs.iter().any(|r| r == id)))
+                && (a.attempt_id == *turn || refs.iter().any(|r| r == &a.input_id))
         })
     });
     let final_row = c.messages.iter_mut().find(|m| {
@@ -62,9 +64,9 @@ pub(super) fn reconcile_terminal(c: &mut ConversationThreadState, p: Option<&Pro
                 || (!refs.is_empty()
                     && m.reply_to.iter().any(|id| refs.contains(id))
                     && p.is_none_or(|p| {
-                        !p.attempts
-                            .iter()
-                            .any(|a| matches!(a["state"].as_str(), Some("preparing" | "running")))
+                        !p.attempts.iter().any(|a| {
+                            matches!(a.state, AttemptState::Preparing | AttemptState::Running)
+                        })
                     })))
     });
     let committed = final_row.is_some();
@@ -166,23 +168,24 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
         for a in p
             .attempts
             .iter()
-            .filter(|a| a["supersededByAttemptId"].is_null())
+            .filter(|a| a.superseded_by_attempt_id.is_none())
         {
-            let Some(id) = a["inputId"].as_str() else {
-                continue;
-            };
+            let id = a.input_id.as_str();
             let Some(row) = c.messages.iter_mut().find(|m| {
                 m.role == ConversationRole::User
                     && (m.input_id.as_deref() == Some(id) || m.id == id)
             }) else {
                 if !committed.contains(id)
-                    && matches!(a["state"].as_str(), Some("preparing" | "running"))
+                    && matches!(a.state, AttemptState::Preparing | AttemptState::Running)
                 {
-                    pending = Some((id.to_owned(), id.to_owned(), a));
+                    pending = Some((id.to_owned(), id.to_owned()));
                 } else if committed.contains(id)
                     || matches!(
-                        a["state"].as_str(),
-                        Some("failed" | "cancelled" | "answered" | "completed" | "effect_unknown")
+                        a.state,
+                        AttemptState::Failed
+                            | AttemptState::Cancelled
+                            | AttemptState::Answered
+                            | AttemptState::EffectUnknown
                     )
                 {
                     settled.insert(id.to_owned());
@@ -193,26 +196,31 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
             let replied = committed.contains(id) || committed.contains(&row.id);
             if replied
                 || matches!(
-                    a["state"].as_str(),
-                    Some("failed" | "cancelled" | "answered" | "completed" | "effect_unknown")
+                    a.state,
+                    AttemptState::Failed
+                        | AttemptState::Cancelled
+                        | AttemptState::Answered
+                        | AttemptState::EffectUnknown
                 )
             {
                 settled.insert(id.to_owned());
                 settled.insert(row.id.clone());
-            } else if matches!(a["state"].as_str(), Some("preparing" | "running"))
+            } else if matches!(a.state, AttemptState::Preparing | AttemptState::Running)
                 && !matches!(
                     row.delivery_state,
                     Replied | Stopped | Uncertain | NeedsRecovery
                 )
             {
-                pending = Some((id.to_owned(), row.id.clone(), a));
+                pending = Some((id.to_owned(), row.id.clone()));
             }
             if replied {
                 row.delivery_state = Replied;
                 continue;
             }
 
-            if a["state"] == "failed" && (failures.contains(id) || failures.contains(&row.id)) {
+            if a.state == AttemptState::Failed
+                && (failures.contains(id) || failures.contains(&row.id))
+            {
                 row.delivery_state = NeedsRecovery;
                 continue;
             }
@@ -222,20 +230,20 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
             ) {
                 continue;
             }
-            row.delivery_state = match a["state"].as_str() {
-                Some("queued") => Queued,
-                Some("preparing" | "running") => Responding,
-                Some("effect_unknown" | "unknown_effect") => Uncertain,
-                Some("cancelled") => Stopped,
-                Some("answered" | "completed") => Replied,
-                Some("failed" | "needs_recovery" | "paused" | "parked" | "suspended") => {
+            row.delivery_state = match a.state {
+                AttemptState::Queued => Queued,
+                AttemptState::Preparing | AttemptState::Running => Responding,
+                AttemptState::EffectUnknown => Uncertain,
+                AttemptState::Cancelled => Stopped,
+                AttemptState::Answered => Replied,
+                AttemptState::Failed => {
                     row.cards
                         .retain(|c| !matches!(c, ConversationCard::Failure(_)));
-                    let diag = &a["failure"];
+                    let diag = a.failure.as_ref().map(|f| f.fields());
                     let zh = s.locale.starts_with("zh");
-                    let code = diag["causeCode"].as_str().unwrap_or("UNKNOWN");
-                    let message = diag["userSafeMessage"]
-                        .as_str()
+                    let code = diag.map(|d| d.cause_code.as_str()).unwrap_or("UNKNOWN");
+                    let message = diag
+                        .map(|d| d.user_safe_message.as_str())
                         .filter(|_| code != "UNKNOWN")
                         .unwrap_or(if zh {
                             "未能生成回复，请检查模型和账号。"
@@ -245,25 +253,20 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
                     row.cards
                         .push(ConversationCard::Failure(crate::rpc::FailureCardModel {
                             friendly_message: message.into(),
-                            stage_label: if matches!(
-                                a["state"].as_str(),
-                                Some("paused" | "suspended" | "parked")
-                            ) {
-                                "paused"
-                            } else {
-                                diag["failureStage"].as_str().unwrap_or_default()
-                            }
-                            .into(),
+                            stage_label: diag
+                                .map(|d| d.failure_stage.as_str())
+                                .unwrap_or_default()
+                                .into(),
                             cause_code: code.into(),
-                            diagnostic_id: diag["diagnosticId"].as_str().unwrap_or_default().into(),
-                            retryable: a["state"] == "failed"
-                                && a["retryable"] == true
-                                && retry(p, a).is_some(),
+                            diagnostic_id: diag
+                                .map(|d| d.diagnostic_id.as_str())
+                                .unwrap_or_default()
+                                .into(),
+                            retryable: a.retryable && retry(p, a).is_some(),
                             ..Default::default()
                         }));
                     NeedsRecovery
                 }
-                _ => continue,
             }
         }
         let mut ended = None;
@@ -291,16 +294,14 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
         {
             c.live_turn = None;
         }
-        if let Some((input, row, attempt)) = pending
+        if let Some((input, row)) = pending
             && !c.messages.iter().any(|m| m.streaming)
             && !c.live_turn.as_ref().is_some_and(|t| !t.finished)
         {
-            let reported = crate::rpc::conversation::reported_runtime(attempt);
             let (runtime_kind, runtime_manifest_id) = brand(
                 &s.runtime_catalog,
-                reported
+                c.active_runtime
                     .as_ref()
-                    .or(c.active_runtime.as_ref())
                     .or_else(|| bot_binding(&s.bots, ws)),
             );
             c.messages.push(crate::rpc::ConversationMessage {
@@ -369,36 +370,46 @@ pub(super) async fn retry_input(
         return false;
     };
     let Some(a) = p.attempts.iter().find(|a| {
-        a["inputId"] == id
-            && a["state"] == "failed"
-            && a["retryable"] == true
-            && a["supersededByAttemptId"].is_null()
+        a.input_id == id
+            && a.state == AttemptState::Failed
+            && a.retryable
+            && a.superseded_by_attempt_id.is_none()
     }) else {
         return false;
     };
     let Some(action) = retry(p, a) else {
         return false;
     };
-    let params = json!({"workspaceId":ws,"botId":bot.effective_bot_id(),"logicalConversationId":p.logical_conversation_id,"actionId":action["actionId"],"operationId":format!("retry-{}-{}",a["attemptId"].as_str().unwrap_or_default(),a["version"]),"expectedVersion":action["version"]});
-    rpc.inner()
-        .request("project.bot.retryAttempt", params)
+    let req = peer_contract::responses::ProjectionActionParams {
+        workspace_id: ws.to_owned(),
+        bot_id: bot.effective_bot_id().to_owned(),
+        logical_conversation_id: p.logical_conversation_id.clone(),
+        action_id: action.action_id.clone(),
+        operation_id: format!("retry-{}-{}", a.attempt_id, a.version),
+        expected_version: action.version,
+        attempt_id: None,
+        confirmed: None,
+        answers: None,
+    };
+    rpc.call::<peer_contract::registry::ProjectBotRetryAttempt>(&req)
         .await
-        .is_ok_and(|v| v["status"] == "committed")
+        .is_ok_and(|v| v.status.as_deref() == Some("committed"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[test]
     fn historical_receipt_uses_only_matching_unsuperseded_attempt() {
         let mut s = RuntimeSnapshot::default();
         let ws = "one";
-        let p:ProjectionSnapshot=serde_json::from_value(json!({"logicalConversationId":"c","attempts":[
-            {"inputId":"a","attemptId":"a1","state":"failed","supersededByAttemptId":"a2"},
-            {"inputId":"a","attemptId":"a2","state":"running"},
-            {"inputId":"b","attemptId":"b1","state":"effect_unknown"},
-            {"inputId":"d","attemptId":"d1","state":"failed","version":2,"actionIds":["r"],"retryable":true,"failure":{"causeCode":"CREDENTIAL_MISSING","userSafeMessage":"缺少凭据"}}],
-            "actions":[{"subject":{"attemptId":"d1"},"version":2,"actionId":"r","kind":"retry_attempt","enabled":true}]})).unwrap();
+        let p: ProjectionSnapshot = serde_json::from_value(json!({"schemaVersion":1,"generation":1,"snapshotSeq":1,"logicalConversationId":"c","segmentNo":1,"sourceWatermarks":{},"items":[],"attempts":[
+            {"inputId":"a","attemptId":"a1","state":"failed","supersededByAttemptId":"a2","version":1,"retryable":false,"actionIds":[]},
+            {"inputId":"a","attemptId":"a2","state":"running","version":1,"retryable":false,"actionIds":[]},
+            {"inputId":"b","attemptId":"b1","state":"effect_unknown","version":1,"retryable":false,"actionIds":[]},
+            {"inputId":"d","attemptId":"d1","state":"failed","version":2,"actionIds":["r"],"retryable":true,"failure":{"subject":{"kind":"attempt","attemptId":"d1"},"failureStage":"oauth","causeCode":"CREDENTIAL_MISSING","helperLookupSource":"none","helperExists":null,"helperExitKind":null,"retryable":true,"diagnosticId":"diag-1","userSafeMessage":"缺少凭据"}}],
+            "rail":[],"actions":[{"subject":{"attemptId":"d1"},"version":2,"actionId":"r","kind":"retry_attempt","enabled":true,"display":{"zh":"","en":""},"target":"","priority":0}],"tombstones":[],"resetRequired":false})).unwrap();
         s.projections.insert(ws.into(), p);
         let c = s.conversations.entry(ws.into()).or_default();
         c.logical_conversation_id = "c".into();
@@ -423,6 +434,7 @@ mod tests {
 #[test]
 fn processing_uses_the_reported_engine_across_partial_frames() {
     use crate::ui::icons::{PEER_EXECUTOR_SVG, resolve_runtime_brand_id, runtime_brand_svg};
+    use serde_json::{Value, json};
     for (kind, manifest, expected) in [
         ("peer", None, "peer"),
         ("acp", Some("antigravity_acp"), "antigravity-acp"),
@@ -436,7 +448,7 @@ fn processing_uses_the_reported_engine_across_partial_frames() {
             ..Default::default()
         });
         let activity = |rev, runtime| {
-            BotActivityNotification::from_params(&json!({"workspaceId":"w","turnId":"t","phase":"thinking","revision":rev,"runtime":runtime})).unwrap()
+            BotActivityNotification::from_params(&json!({"workspaceId":"w","status":"active","activity":{"turnId":"t","conversationId":"","phase":"thinking","revision":rev,"replyText":"","replyTo":[],"runtime":runtime}})).unwrap()
         };
         merge_bot_activity(
             &mut s,

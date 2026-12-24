@@ -172,7 +172,7 @@ fn from_bytes(prefix: &str, name: &str, mime: &str, data: &[u8]) -> ComposerAtta
         } else {
             name.to_owned()
         },
-        size_bytes: data.len() as u64,
+        size_bytes: peer_contract::AttachmentByteSize(Some(data.len() as u64)),
         mime_type: mime.to_owned(),
         ..Default::default()
     };
@@ -346,7 +346,7 @@ pub fn attachments_from_local_paths(
             id: attachment_id(prefix),
             name,
             mime_type,
-            size_bytes,
+            size_bytes: peer_contract::AttachmentByteSize(Some(size_bytes)),
             kind,
             local_path: Some(path_str.into()),
             ..Default::default()
@@ -746,8 +746,8 @@ pub fn composer_attachments_strip(
         let icon = attachment_icon(att);
         let remove_cb = Rc::clone(&on_remove);
         let aid = att.id.clone();
-        let size_str = if att.size_bytes > 0 {
-            format_attachment_size(att.size_bytes)
+        let size_str = if let Some(bytes) = att.size_bytes.0 {
+            format_attachment_size(bytes)
         } else {
             String::new()
         };
@@ -857,7 +857,10 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].kind, AttachmentKind::File);
         assert_eq!(items[0].mime_type, "video/mp4");
-        assert_eq!(items[0].size_bytes, 14);
+        assert_eq!(
+            items[0].size_bytes,
+            peer_contract::AttachmentByteSize(Some(14))
+        );
         assert_eq!(attachment_icon(&items[0]), PeerIconName::Play);
         assert_eq!(items[1].mime_type, "application/zip");
         assert_eq!(attachment_icon(&items[1]), PeerIconName::Package);
@@ -872,7 +875,7 @@ mod tests {
             id: "att-1".into(),
             name: "clip.mp4".into(),
             mime_type: "video/mp4".into(),
-            size_bytes: 14,
+            size_bytes: peer_contract::AttachmentByteSize(Some(14)),
             blob_digest: Some(digest.clone()),
             kind: AttachmentKind::File,
             ..Default::default()

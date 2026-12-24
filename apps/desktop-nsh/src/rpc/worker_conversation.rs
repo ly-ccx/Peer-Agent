@@ -1,5 +1,10 @@
 //! Only a verified session may select a public worker window.
-use serde_json::{Value, json};
+use peer_contract::registry::{ClassicChatReattach, ClassicConversationsGet, ProjectBotGetSession};
+use peer_contract::responses::{
+    ClassicChatReattachParams, ClassicChatReattachResult, ClassicConversationGetParams,
+    ClassicConversationWindow, GetSessionParams, VerifySessionParams, WorkerSessionView,
+};
+
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) struct RunKey {
     pub ws: String,
@@ -7,145 +12,185 @@ pub(crate) struct RunKey {
     pub epoch: u64,
     pub expected: Option<String>,
 }
+
 pub(crate) fn is_worker_stream_id(id: &str) -> bool {
     id.starts_with("worker-") || id.starts_with("external-worker-")
 }
 
 impl RunKey {
-    pub fn verified(&self, s: &Value) -> Option<String> {
-        let cid = s["conversationId"].as_str().filter(|x| !x.is_empty())?;
-        (s["workspaceId"] == self.ws
-            && s["sessionId"] == self.session
-            && s["followUpEpoch"].as_u64().unwrap_or(0) == self.epoch
-            && s["code"].is_null()
+    pub fn verified_session(&self, s: &WorkerSessionView) -> Option<String> {
+        let cid = s.conversation_id.as_deref().filter(|x| !x.is_empty())?;
+        (s.workspace_id == self.ws
+            && s.session_id == self.session
+            && s.follow_up_epoch.unwrap_or(0) == self.epoch
+            && s.code.is_none()
             && self.expected.as_deref().is_none_or(|c| c == cid))
         .then(|| cid.to_owned())
     }
-    pub fn review(&self, session: &Value, operation: &str) -> Option<Value> {
-        self.verified(session)?;
-        let result = session["resultId"].as_str().filter(|id| !id.is_empty())?;
-        let version = session["reviewRevision"].as_i64().filter(|v| *v > 0)?;
-        Some(
-            json!({"workspaceId":self.ws,"sessionId":self.session,"operationId":operation,"expectedVersion":version,"expectedResultId":result}),
-        )
+
+    pub fn review_params(
+        &self,
+        session: &WorkerSessionView,
+        operation: &str,
+    ) -> Option<VerifySessionParams> {
+        self.verified_session(session)?;
+        let result = session.result_id.as_deref().filter(|id| !id.is_empty())?;
+        let version = session.review_revision.filter(|v| *v > 0)?;
+        Some(VerifySessionParams {
+            workspace_id: self.ws.clone(),
+            session_id: self.session.clone(),
+            operation_id: operation.to_owned(),
+            expected_version: version,
+            expected_result_id: result.to_owned(),
+            focus: None,
+        })
     }
-    pub async fn load(
+
+    pub async fn load_typed(
         &self,
         rpc: &super::PeerRpcClient,
         before: Option<String>,
         tail_only: bool,
-    ) -> Result<(Value, Value, Value), &'static str> {
-        let session = rpc
-            .inner()
-            .request(
-                "project.bot.getSession",
-                json!({"sessionId":self.session,"detail":"report"}),
-            )
+    ) -> Result<
+        (
+            WorkerSessionView,
+            Option<ClassicConversationWindow>,
+            Option<ClassicChatReattachResult>,
+        ),
+        &'static str,
+    > {
+        let session_resp = rpc
+            .call::<ProjectBotGetSession>(&GetSessionParams {
+                session_id: self.session.clone(),
+                detail: Some("report".into()),
+            })
             .await
             .map_err(|_| "无法读取执行信息（getSession）")?;
-        let s = &session["session"];
+        let s = session_resp
+            .session
+            .ok_or("无法读取执行信息（getSession）")?;
         let cid = self
-            .verified(s)
+            .verified_session(&s)
             .ok_or("该轮历史身份校验未通过（已切换为只读）")?;
         let history = async {
             if tail_only {
-                return Ok(Value::Null);
+                return Ok(None);
             }
-            let mut args = json!({"id":cid,"limit":48});
-            if let Some(c) = &before {
-                args["before"] = json!(c);
-            }
-            let v = rpc
-                .inner()
-                .request("classic.conversations.get", args)
+            let Some(page) = rpc
+                .call::<ClassicConversationsGet>(&ClassicConversationGetParams {
+                    id: cid.clone(),
+                    limit: Some(48),
+                    before: before.clone(),
+                    full: None,
+                })
                 .await
-                .map_err(|_| "未能读取会话历史（conversations.get）")?;
-            if v["meta"]["id"] != cid
-                || !v["window"].is_array()
-                || (v["hasMore"] == true
-                    && (!v["cursor"].is_string() || v["cursor"].as_str() == before.as_deref()))
-            {
+                .map_err(|_| "未能读取会话历史（conversations.get）")?
+            else {
+                return Err("会话历史结构不可用");
+            };
+            let meta_ok = page.meta.as_ref().is_some_and(|m| m.id == cid);
+            let rows_ok = page.window.is_some();
+            let cursor_ok = page.has_more != Some(true)
+                || page
+                    .cursor
+                    .as_deref()
+                    .is_some_and(|c| Some(c) != before.as_deref());
+            if !meta_ok || !rows_ok || !cursor_ok {
                 return Err("会话历史结构不可用");
             }
-            Ok(v)
+            Ok(Some(page))
         };
         let live = async {
             if before.is_some() {
-                return Ok(Value::Null);
+                return Ok(None);
             }
-            let v = rpc
-                .inner()
-                .request("classic.chat.reattach", json!({"conversationId":cid}))
+            let Some(tail) = rpc
+                .call::<ClassicChatReattach>(&ClassicChatReattachParams {
+                    conversation_id: Some(cid.clone()),
+                    stream_id: None,
+                })
                 .await
-                .map_err(|_| "实时会话连接中断（reattach）")?;
-            if !v.is_null()
-                && (v["conversationId"] != cid
-                    || !v["streamId"].as_str().is_some_and(is_worker_stream_id))
+                .map_err(|_| "实时会话连接中断（reattach）")?
+            else {
+                return Ok(None);
+            };
+            if tail.conversation_id.as_deref() != Some(cid.as_str())
+                || !tail.stream_id.as_deref().is_some_and(is_worker_stream_id)
             {
                 return Err("实时会话身份不匹配（streamId）");
             }
-            Ok(v)
+            Ok(Some(tail))
         };
         let (page, tail) = tokio::join!(history, live);
         let page = page?;
         let mut tail = tail?;
-        if !tail.is_null()
-            && tail["isStreaming"] != true
-            && let Some(rows) = page["window"].as_array()
+        if let Some(t) = &tail
+            && t.is_streaming != Some(true)
+            && let Some(rows) = page.as_ref().and_then(|p| p.window.as_deref())
         {
-            let tail_msg_id = tail["assistantMessageId"]
-                .as_str()
-                .filter(|s| !s.is_empty());
-            let tail_turn_id = tail["turnId"].as_str().filter(|s| !s.is_empty());
+            let tail_msg_id = t.assistant_message_id.as_deref().filter(|x| !x.is_empty());
+            let tail_turn_id = t.turn_id.as_deref().filter(|x| !x.is_empty());
             let already_persisted = rows.iter().any(|row| {
-                row["role"] == "assistant"
-                    && (tail_msg_id.is_some_and(|id| row["id"].as_str() == Some(id))
-                        || tail_turn_id.is_some_and(|tid| row["turnId"].as_str() == Some(tid)))
+                row.role == "assistant"
+                    && (tail_msg_id.is_some_and(|id| row.id == id)
+                        || tail_turn_id.is_some_and(|tid| row.turn_id.as_deref() == Some(tid)))
             });
             if already_persisted {
-                tail = Value::Null;
+                tail = None;
             }
         }
-        Ok((s.clone(), page, tail))
+        Ok((s, page, tail))
     }
 }
-#[test]
-fn old_epoch_cannot_borrow_new_history() {
-    let k = RunKey {
-        ws: "w".into(),
-        session: "s".into(),
-        epoch: 1,
-        expected: Some("c".into()),
-    };
-    let mut s = json!({"workspaceId":"w","sessionId":"s","followUpEpoch":1,"conversationId":"c"});
-    assert!(k.verified(&s).is_some());
-    s["followUpEpoch"] = json!(2);
-    assert!(k.verified(&s).is_none());
-}
 
-#[test]
-fn reverify_is_bound_to_the_projected_result_and_epoch() {
-    let key = RunKey {
-        ws: "w".into(),
-        session: "s".into(),
-        epoch: 2,
-        expected: Some("c".into()),
-    };
-    let mut s = json!({"workspaceId":"w","sessionId":"s","followUpEpoch":2,"conversationId":"c","resultId":"r","revision":24});
-    assert!(key.review(&s, "o").is_none());
-    s["reviewRevision"] = json!(3);
-    let args = key.review(&s, "o").unwrap();
-    assert_eq!(args["expectedVersion"], 3);
-    assert_eq!(args["expectedResultId"], "r");
-    s["followUpEpoch"] = json!(3);
-    assert!(key.review(&s, "o").is_none());
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn worker_stream_id_accepts_worker_and_legacy_external_prefixes_only() {
-    assert!(is_worker_stream_id("worker-123"));
-    assert!(is_worker_stream_id("worker-external-worker-abc"));
-    assert!(is_worker_stream_id("external-worker-abc"));
-    assert!(!is_worker_stream_id("main-123"));
-    assert!(!is_worker_stream_id(""));
+    #[test]
+    fn old_epoch_cannot_borrow_new_history() {
+        let k = RunKey {
+            ws: "w".into(),
+            session: "s".into(),
+            epoch: 1,
+            expected: Some("c".into()),
+        };
+        let mut s: WorkerSessionView = serde_json::from_value(serde_json::json!(
+            {"workspaceId":"w","sessionId":"s","followUpEpoch":1,"conversationId":"c"}
+        ))
+        .unwrap();
+        assert!(k.verified_session(&s).is_some());
+        s.follow_up_epoch = Some(2);
+        assert!(k.verified_session(&s).is_none());
+    }
+
+    #[test]
+    fn reverify_is_bound_to_the_projected_result_and_epoch() {
+        let key = RunKey {
+            ws: "w".into(),
+            session: "s".into(),
+            epoch: 2,
+            expected: Some("c".into()),
+        };
+        let mut s: WorkerSessionView = serde_json::from_value(serde_json::json!(
+            {"workspaceId":"w","sessionId":"s","followUpEpoch":2,"conversationId":"c","resultId":"r","revision":24}
+        ))
+        .unwrap();
+        assert!(key.review_params(&s, "o").is_none());
+        s.review_revision = Some(3);
+        let args = key.review_params(&s, "o").unwrap();
+        assert_eq!(args.expected_version, 3);
+        assert_eq!(args.expected_result_id, "r");
+        s.follow_up_epoch = Some(3);
+        assert!(key.review_params(&s, "o").is_none());
+    }
+
+    #[test]
+    fn worker_stream_id_accepts_worker_and_legacy_external_prefixes_only() {
+        assert!(is_worker_stream_id("worker-123"));
+        assert!(is_worker_stream_id("worker-external-worker-abc"));
+        assert!(is_worker_stream_id("external-worker-abc"));
+        assert!(!is_worker_stream_id("main-123"));
+        assert!(!is_worker_stream_id(""));
+    }
 }

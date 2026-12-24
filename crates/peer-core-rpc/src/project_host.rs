@@ -18,7 +18,7 @@ mod store_wake;
 mod task_turn;
 use foreground_slice::{FOREGROUND_SLICE, ForegroundSlice, ParkedTurns};
 
-use crate::{RpcPeer, classic::ModelLoader, server::LocalBackgroundSpawner};
+use crate::{ModelLoader, RpcPeer, server::LocalBackgroundSpawner};
 use peer_project_agent::{
     BotProfile, LeaseStatus, NativeProjectHost, PendingProbe, ProjectAgentActivity, ProjectError,
     host::CandidateReviewPermit,
@@ -251,7 +251,7 @@ pub struct ProjectHostRuntime {
     host: Arc<NativeProjectHost>,
     webhook_sources: Vec<peer_runtime::credentials::WebhookSource>,
     peer: RpcPeer,
-    streams: crate::classic_streams::ClassicStreamRegistry,
+    streams: crate::ClassicStreamRegistry,
     spawner: LocalBackgroundSpawner,
     model_loader: Option<ModelLoader>,
     enabled: AtomicBool,
@@ -294,7 +294,7 @@ impl ProjectHostRuntime {
         data_home: PathBuf,
         app_version: &str,
         peer: RpcPeer,
-        streams: crate::classic_streams::ClassicStreamRegistry,
+        streams: crate::ClassicStreamRegistry,
         spawner: LocalBackgroundSpawner,
         model_loader: Option<ModelLoader>,
         daemon: bool,
@@ -318,7 +318,13 @@ impl ProjectHostRuntime {
             move |event| {
                 let peer = peer.clone();
                 spawner.spawn_send(async move {
-                    let _ = peer.notify("project.bot.changed", event).await;
+                    if let Ok(payload) =
+                        serde_json::from_value::<peer_contract::events::BotChanged>(event)
+                    {
+                        let _ = peer
+                            .emit::<peer_contract::registry::ProjectBotChanged>(payload)
+                            .await;
+                    }
                 });
             }
         }));
@@ -330,7 +336,9 @@ impl ProjectHostRuntime {
                 routines::observe_page(&update);
                 let peer = peer.clone();
                 spawner.spawn_send(async move {
-                    let _ = peer.notify("page.updated", json!(update)).await;
+                    let _ = peer
+                        .emit::<peer_contract::registry::PageUpdated>(update)
+                        .await;
                 });
             }
         }));
@@ -785,11 +793,13 @@ impl ProjectHostRuntime {
         let peer = self.peer.clone();
         if memory_policy_changed {
             self.spawner.spawn_send(async move {
+                let event = peer_contract::events::BotChanged {
+                    workspace_ids,
+                    memory_policy_changed: Some(true),
+                    ..Default::default()
+                };
                 let _ = peer
-                    .notify(
-                        "project.bot.changed",
-                        json!({"workspaceIds":workspace_ids,"memoryPolicyChanged":true}),
-                    )
+                    .emit::<peer_contract::registry::ProjectBotChanged>(event)
                     .await;
             });
             return;
@@ -808,8 +818,12 @@ impl ProjectHostRuntime {
         self.spawner.spawn_send(async move {
             tokio::task::yield_now().await;
             let ids = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+            let event = peer_contract::events::BotChanged {
+                workspace_ids: ids.into_iter().collect(),
+                ..Default::default()
+            };
             let _ = peer
-                .notify("project.bot.changed", json!({"workspaceIds":ids}))
+                .emit::<peer_contract::registry::ProjectBotChanged>(event)
                 .await;
         });
     }
@@ -873,21 +887,25 @@ impl ProjectHostRuntime {
         ));
         let seq = self.delta_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let peer = self.peer.clone();
-        let payload = json!({
-            "workspaceId": workspace,
-            "matterId": matter,
-            "revision": revision,
-            "seq": seq,
-        });
+        let payload = peer_contract::wire::MatterChanged {
+            workspace_id: workspace.into(),
+            matter_id: matter.into(),
+            revision,
+            seq: Some(seq),
+        };
         self.spawner.spawn_send(async move {
-            let _ = peer.notify("project.matter.changed", payload).await;
+            let _ = peer
+                .emit::<peer_contract::registry::ProjectMatterChanged>(payload)
+                .await;
         });
     }
 
-    pub(crate) fn emit_vault_changed(&self, notification: Value) {
+    pub(crate) fn emit_vault_changed(&self, event: peer_contract::events::VaultChanged) {
         let peer = self.peer.clone();
         self.spawner.spawn_send(async move {
-            let _ = peer.notify("vault.changed", notification).await;
+            let _ = peer
+                .emit::<peer_contract::registry::VaultChangedSpec>(event)
+                .await;
         });
     }
 
@@ -895,7 +913,9 @@ impl ProjectHostRuntime {
         let peer = self.peer.clone();
         self.spawner.spawn_send(async move {
             let _ = peer
-                .notify("workspace.botTeams.changed", json!({"revision":revision}))
+                .emit::<peer_contract::registry::WorkspaceBotTeamsChanged>(
+                    peer_contract::events::Revision { revision },
+                )
                 .await;
         });
     }
@@ -903,7 +923,9 @@ impl ProjectHostRuntime {
     pub fn emit_page_updated(&self, update: peer_protocol::pages::PageUpdated) {
         let peer = self.peer.clone();
         self.spawner.spawn_send(async move {
-            let _ = peer.notify("page.updated", json!(update)).await;
+            let _ = peer
+                .emit::<peer_contract::registry::PageUpdated>(update)
+                .await;
         });
     }
 
@@ -912,20 +934,23 @@ impl ProjectHostRuntime {
         let ws = workspace_id.to_owned();
         let cid = conversation_id.map(str::to_owned);
         self.spawner.spawn_send(async move {
-            let mut payload = json!({ "workspaceId": ws });
-            if let Some(conv) = cid {
-                payload["conversationId"] = json!(conv);
-            }
             let _ = peer
-                .notify("project.bot.conversationChanged", payload)
+                .emit::<peer_contract::registry::ProjectBotConversationChanged>(
+                    peer_contract::wire::ConversationChanged {
+                        workspace_id: ws,
+                        conversation_id: cid,
+                    },
+                )
                 .await;
         });
     }
 
-    pub fn emit_obligation_grants(&self, payload: Value) {
+    pub fn emit_obligation_grants(&self, event: peer_contract::events::Grants) {
         let peer = self.peer.clone();
         self.spawner.spawn_send(async move {
-            let _ = peer.notify("project.bot.obligationGrants", payload).await;
+            let _ = peer
+                .emit::<peer_contract::registry::ProjectBotObligationGrants>(event)
+                .await;
         });
     }
 
@@ -1159,16 +1184,16 @@ impl ProjectHostRuntime {
             .unwrap_or(HEARTBEAT_INTERVAL.as_millis() as u64);
         let _ = self.spawner.spawn(move |_guard| {
             tokio::task::spawn_local(async move {
-                let mut ticker = tokio::time::interval(Duration::from_millis(hb_ms));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                ticker.tick().await;
+                let period = Duration::from_millis(hb_ms);
+                let mut next = tokio::time::Instant::now() + period;
                 let mut tick_count: u64 = 0;
                 let mut heartbeat = None;
                 loop {
                     tokio::select! {
                         biased;
                         _ = cancel_hb.cancelled() => break,
-                        _ = ticker.tick() => {
+                        _ = tokio::time::sleep_until(next) => {
+                            next = tokio::time::Instant::now() + period;
                             if !rt_hb.is_enabled() {
                                 break;
                             }
@@ -2387,7 +2412,7 @@ impl ProjectHostRuntime {
                     live_approvals: Arc::clone(&self.live_approvals),
                     shutdown: cancel.clone(),
                 };
-                let mut output = crate::classic::WorkerConversationOutput::new(
+                let mut output = crate::WorkerConversationOutput::new(
                     self.peer.clone(),
                     self.streams.clone(),
                     cancel.clone(),
@@ -3174,10 +3199,16 @@ impl PermissionInput for DirectApprovalPermissionInput {
                 return Unavailable;
             }
             if let Some(event) = groups::notification(&self.data_home) {
-                let _ = self.peer.notify("group.chat.changed", event).await;
+                let _ = self
+                    .peer
+                    .emit::<peer_contract::registry::GroupChatChanged>(event)
+                    .await;
             }
             if let Some(event) = routines::notification() {
-                let _ = self.peer.notify("routine.changed", event).await;
+                let _ = self
+                    .peer
+                    .emit::<peer_contract::registry::RoutineChanged>(event)
+                    .await;
             }
             let (tx, rx) = oneshot::channel();
             if let Ok(mut approvals) = self.approvals.lock() {
@@ -3202,9 +3233,11 @@ impl PermissionInput for DirectApprovalPermissionInput {
             };
             if self
                 .peer
-                .notify(
-                    "project.bot.changed",
-                    json!({"workspaceIds": [self.workspace_id]}),
+                .emit::<peer_contract::registry::ProjectBotChanged>(
+                    peer_contract::events::BotChanged {
+                        workspace_ids: vec![self.workspace_id.clone()],
+                        ..Default::default()
+                    },
                 )
                 .await
                 .is_err()
@@ -3224,10 +3257,16 @@ impl PermissionInput for DirectApprovalPermissionInput {
                 return Unavailable;
             }
             if let Some(event) = groups::notification(&self.data_home) {
-                let _ = self.peer.notify("group.chat.changed", event).await;
+                let _ = self
+                    .peer
+                    .emit::<peer_contract::registry::GroupChatChanged>(event)
+                    .await;
             }
             if let Some(event) = routines::notification() {
-                let _ = self.peer.notify("routine.changed", event).await;
+                let _ = self
+                    .peer
+                    .emit::<peer_contract::registry::RoutineChanged>(event)
+                    .await;
             }
             decision
         })
@@ -3433,9 +3472,11 @@ impl PermissionInput for BotApprovalPermissionInput {
 
             let _ = self
                 .peer
-                .notify(
-                    "project.bot.changed",
-                    json!({ "workspaceIds": [self.workspace_id] }),
+                .emit::<peer_contract::registry::ProjectBotChanged>(
+                    peer_contract::events::BotChanged {
+                        workspace_ids: vec![self.workspace_id.clone()],
+                        ..Default::default()
+                    },
                 )
                 .await;
 

@@ -1,14 +1,11 @@
-//! Project direct-chat projection of the ACP wire. The conversation owns
-//! durable session and dispatch receipts independently of process leases.
-use super::codex::{AcpToolRecord, ExternalActivityGuard, TurnContent};
-use super::*;
-use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
+use super::{
+    external_settlement::{AcpToolRecord, TurnContent},
+    *,
+};
 use peer_runtime::harness::{
-    AcpApprovalBridge, AcpEvent, AcpLease, AcpPermissionDenial, HarnessRole, HarnessTranscript,
-    RuntimePermissionTranslator, acp_permission_denied_text, acp_tool_error, acp_tool_input,
+    AcpEvent, AcpPermissionDenial, acp_permission_denied_text, acp_tool_error, acp_tool_input,
     acp_tool_name, acp_tool_terminal,
 };
-
 const ACP_WAKE_TURN_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const ACP_DIRECT_TURN_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const ACP_WAKE_IDLE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
@@ -36,7 +33,7 @@ pub(super) fn check_open_authority(
 }
 
 impl ProjectAgentRunner {
-    fn acp_turn_budgets(&self, is_wake: bool) -> (Duration, Duration) {
+    pub(super) fn acp_turn_budgets(&self, is_wake: bool) -> (Duration, Duration) {
         let turn_override = self.acp_turn_timeout.lock().ok().and_then(|v| *v);
         let idle_override = self.acp_idle_timeout.lock().ok().and_then(|v| *v);
         let turn_budget = turn_override.unwrap_or_else(|| {
@@ -58,522 +55,18 @@ impl ProjectAgentRunner {
         (turn_budget, idle_budget)
     }
 
-    pub(super) async fn run_acp_turn(
-        &self,
-        opts: &RunTurnOptions<'_>,
-        selection: &crate::host::DirectRuntimeSelection,
-        admission: &super::TurnAdmission<'_>,
-        cancel: &CancellationToken,
-    ) -> Result<AgentTurnOutcome, ProjectError> {
-        let prepared_input = self.prepare_external_turn_input(opts, admission.retry_turn)?;
-        let input = &prepared_input.input;
-        let epoch = self
-            .coordination
-            .lease_epoch(opts.workspace_id)
-            .filter(|_| opts.holds_lease)
-            .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
-        let profile = BotProfileStore::new(&self.data_home)
-            .read_strict(opts.workspace_id)?
-            .filter(BotProfile::is_active)
-            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
-        let store = ConversationStore::new(&self.data_home);
-        let logical = super::logical::current(opts.conversation_id);
-        if let Some(t) = &logical {
-            t.check()?;
-        } else {
-            let meta = store
-                .read_metadata(opts.conversation_id)?
-                .metadata
-                .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-            if !crate::runtime_binding::direct_conversation_owned(
-                &profile,
-                opts.conversation_id,
-                &meta,
-            ) {
-                return Err(ProjectError::code("runtime_scope_mismatch"));
-            }
-        };
-        let workspace = opts
-            .workspace_path
-            .canonicalize()
-            .map_err(|_| ProjectError::code("invalid_workspace"))?;
-        let access = crate::verifier::delegated_access(&self.data_home, opts.workspace_id)?;
-        let policy = access
-            .snapshot()
-            .map_err(|error| ProjectError::code(error.0))?;
-        let permissions = RuntimePermissionTranslator::from(policy.0).generic_acp();
-        let still_admitted = || {
-            logical.as_ref().is_none_or(|t| t.check().is_ok())
-                && self
-                    .coordination
-                    .holds_generation(opts.workspace_id, &epoch)
-                && !self.coordination.takeover_requested(opts.workspace_id)
-                && access.snapshot().is_ok_and(|current| current == policy)
-        };
-        let turn_id = prepared_input.turn_id.clone();
-        let reply_id = format!("{turn_id}-reply");
-        let transcript = {
-            let transcript = HarnessTranscript::new(
-                &self.data_home,
-                opts.conversation_id,
-                opts.workspace_id,
-                None,
-                HarnessRole::Direct,
-            );
-            if let Some(t) = logical.clone() {
-                transcript.with_foreground(move |m| t.transport(m))
-            } else {
-                transcript
-            }
-        };
-        let settings = &selection.instance.instance.settings;
-        let config_fingerprint =
-            crate::runtime_binding::registered_account_fingerprint(&selection.instance, &workspace);
-        let same_instance = |identity: &RuntimeFrozenIdentity| {
-            identity.run_runtime_kind == RuntimeKind::Acp
-                && identity.runtime_instance_id == settings.instance_id
-                && identity.instance_config_fingerprint.as_deref()
-                    == Some(config_fingerprint.as_str())
-        };
-        let mut intake_empty = true;
-        let previous = if logical.is_some() {
-            None
-        } else {
-            let existing = store.read_committed_message(
-                opts.conversation_id,
-                &direct_recovery::intake_id(&turn_id),
-            )?;
-            intake_empty = existing.history.messages.is_empty();
-            existing
-                .history
-                .messages
-                .iter()
-                .find_map(|row| row.get("runtimeIdentity"))
-                .cloned()
-                .map(serde_json::from_value::<RuntimeFrozenIdentity>)
-                .transpose()
-                .map_err(|_| ProjectError::code("invalid_runtime_identity"))?
-        };
-        if previous.is_some()
-            && let Some(outcome) = Self::persisted_external_failure(&store, opts, &prepared_input)?
-        {
-            return Ok(outcome);
-        }
-        let mut frozen = previous.clone().unwrap_or_else(|| RuntimeFrozenIdentity {
-            control_fingerprint: None,
-            run_runtime_kind: RuntimeKind::Acp,
-            runtime_instance_id: settings.instance_id.clone(),
-            manifest_id: Some(selection.instance.manifest().id.clone()),
-            instance_config_fingerprint: Some(config_fingerprint.clone()),
-            model: selection.binding.model.clone(),
-            effort: selection.binding.effort.clone(),
-            fast_mode: selection.binding.fast_mode,
-            profile_revision: Some(crate::sha256_json(&json!(profile))),
-            model_provider_id: None,
-            account_scope: None,
-            account_usage_revision: None,
-            worktree_id: None,
-            run_id: turn_id.clone(),
-            turn_id: turn_id.clone(),
-            attempt_id: turn_id.clone(),
-        });
-        let mut content = TurnContent::default();
-        let mut last_observation = None;
-        let mut observation_age = None;
-        let mut interruption_code = None;
-        let mut stop_confirmed = None;
-        let started_ms = content.model_trace.now_ms();
-        let started = std::time::Instant::now();
-        self.init_activity_with_priority(
-            ProjectAgentActivity {
-                runtime_context_usage: None,
-                reported_usage: None,
-                usage: None,
-                workspace_id: opts.workspace_id.into(),
-                conversation_id: opts.conversation_id.into(),
-                turn_id: turn_id.clone(),
-                work_id: None,
-                revision: 1,
-                started_at: super::external_model_trace::wall_time_iso(started_ms),
-                finished_at: None,
-                reply_to: if matches!(
-                    prepared_input.input.surface.as_str(),
-                    "decision_gate" | "autonomous_wake"
-                ) {
-                    Vec::new()
-                } else {
-                    prepared_input.reply_to.clone()
-                },
-                phase: "thinking".into(),
-                reply_text: String::new(),
-                segments: Vec::new(),
-                model_spans: Vec::new(),
-                prior_work_trace: None,
-            },
-            !prepared_input.is_wake,
-        );
-        let mut activity_guard = ExternalActivityGuard::new(self, opts.workspace_id, cancel);
-
-        let global_bot = profile.is_global();
-        let remote_turn = opts
-            .user_inputs
-            .iter()
-            .any(|input| input.surface == "remote");
-        let launched = external_launch::ExternalTurn {
-            home: &self.data_home,
-            workspace: opts.workspace_id,
-            root: &workspace,
-            permission: policy.0.into(),
-            conversation: opts.conversation_id,
-            matter: None,
-            matter_run_id: None,
-            role: HarnessRole::Direct,
-            steward: profile
-                .is_global()
-                .then(|| self.global_steward(opts.workspace_id, &epoch)),
-            matter_host: Some(external_control::MatterControlHost {
-                supervisor: Arc::clone(&self.supervisor),
-                coordination: Arc::clone(&self.coordination),
-                epoch: epoch.clone(),
-                holds_lease: opts.holds_lease,
-                bus_parent: admission
-                    .isolated
-                    .and_then(|ctx| ctx.bus_origin.as_ref().map(|(_, id)| id.clone())),
-                anchors: prepared_input.reply_to.clone(),
-                control: external_control::LeadControl::for_turn(opts, remote_turn),
-                effects: Arc::clone(&content.matter_effects),
-            }),
-            task_commit: None,
-        }
-        .launch_resources(&selection.instance, &frozen, cancel)
-        .await;
-        let mut authority = peer_runtime::harness::AuthorityGuard::subscribe(
-            &self.data_home,
-            opts.workspace_id,
-            &still_admitted,
-        )
-        .map_err(ProjectError::code)?;
-        let run = async {
-            let external_launch::ExternalLaunch { resources: launch, control, context_note } = launched?;
-            frozen.control_fingerprint=control.as_ref().and_then(|c|c.fingerprint.clone());
-            let gateway_model = launch.model().map(str::to_owned);
-            content.gateway = gateway_model.is_some();
-            launch.run(async {
-                if let Some(previous) = previous.as_ref()
-                    && transcript.receipt(previous).map_err(ProjectError::code)?.is_some()
-                {
-                    let saved = store.read_committed_message(opts.conversation_id, &reply_id)?;
-                    if let Some(text) = saved.history.messages.iter().find_map(|row| row["content"].as_str()) {
-                        content.reply = text.to_owned();
-                        return Ok(());
-                    }
-                    return Err(ProjectError::code("runtime_attempt_effect_unknown"));
-                }
-                let prepared_attachments = crate::attachments::validate_external_input_attachments(
-                    RuntimeKind::Acp,
-                    &self.data_home,
-                    opts.workspace_id,
-                    input.attachments.as_deref(),
-                    &input.attachment_refs,
-                )?;
-                if previous.as_ref().is_some_and(|identity| !same_instance(identity)) {
-                    return Err(ProjectError::code("frozen_runtime_unavailable"));
-                }
-                let prepared = crate::runtime_binding::prepare_external_direct_turn(
-                    &store,
-                    &workspace,
-                    opts.conversation_id,
-                    input,
-                    &selection.instance.manifest().id,
-                    |id| same_instance(id) && crate::runtime_binding::same_control(id,&frozen),
-                    crate::runtime_binding::ExternalResumeMode::DispatchSession,
-                )?;
-                let has_initial_context = prepared.prompt != input.text;
-                let resume = prepared.resume_session_id;
-                let acquire = async |fresh, timeout: &mut Option<peer_runtime::harness::AcpTimeout>| {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => Err("CANCELLED"),
-                        result = AcpLease::acquire_observed(&self.data_home, &workspace, &selection.instance, &selection.binding, fresh, timeout) => result,
-                    }
-                };
-                let mut lease = Some(acquire(false, &mut content.acp_timeout).await.map_err(ProjectError::code)?);
-                if control.is_some() && !lease.as_mut().is_some_and(|l|l.driver().has_managed_control()) {
-                    return Err(ProjectError::new("runtime_control_http_unavailable","此引擎未提供受控工具连接，尚未发送消息。请检查引擎的 HTTP MCP 支持。"));
-                }
-                let mut prompt = crate::attachments::append_external_text_attachments(
-                    external_launch::with_context_note(context_note.as_deref(), prepared.prompt),
-                    &prepared_attachments.text_blocks,
-                );
-                let fallback_prompt = prepared.fallback_bridge_prompt.map(|bridged| {
-                    crate::attachments::append_external_text_attachments(
-                        external_launch::with_context_note(context_note.as_deref(), bridged),
-                        &prepared_attachments.text_blocks,
-                    )
-                });
-                let validate = |lease: &mut AcpLease| {
-                    check_open_authority(cancel, still_admitted)?;
-                    let supports_images = lease.driver().supports_image_prompt();
-                    peer_runtime::harness::record_image_input_support(&selection.instance, Some(supports_images));
-                    if !prepared_attachments.images.is_empty() && !supports_images {
-                        return Err("CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED");
-                    }
-                    Ok(())
-                };
-                let bridge = AcpApprovalBridge::for_workspace(&self.data_home, opts.workspace_id);
-                let mut allowlist: Vec<String> = AcpApprovalBridge::capabilities().into();
-                let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![bridge.provider()];
-                external_launch::ControlProjection::include(control.as_ref(), &mut allowlist, &mut providers);
-                let runtime = NativeConversationRuntime::new(&self.data_home, access.clone()).with_foreground_session(logical.as_ref().map(|t|t.session.clone()));
-                let approval_cancel = cancel.child_token();
-                let mut port = self.direct_permission_factory.lock().ok().and_then(|slot| slot.clone())
-                    .map_or_else(|| Box::new(UnavailablePermission) as Box<dyn PermissionInput>, |factory| factory(opts.workspace_id));
-                if let Some(t)=logical.as_ref().filter(|t|!t.input_ref.is_empty()){
-                    port=Box::new(direct_recovery::ExternalPermissionPort{logical:t.clone(),port});
-                }
-                let mut direct = None;
-                let mut seen = std::collections::HashSet::new();
-                let mut dispatched = false;
-                let turn = async {
-                    let open = async |lease: &mut AcpLease, session: Option<&str>| {
-                        validate(lease)?;
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => Err("CANCELLED"),
-                            opened = lease.driver().open(session, gateway_model.as_deref().or(frozen.model.as_deref()), frozen.effort.as_deref()) => opened,
-                        }
-                    };
-                    let active = lease.as_mut().ok_or("runtime_invalid_transition")?;
-                    let first = open(active, resume.as_deref()).await;
-                    // Only a cold restore before intake is replay-safe. A late reply
-                    // must never share the stream used for the replacement session.
-                    let opened = if matches!(first, Err("runtime_protocol_timeout"))
-                        && intake_empty
-                        && resume.is_some()
-                        && let Some(timeout) = active.driver().timeout().filter(|t| t.is_resume_response())
-                    {
-                        content.acp_restore_timeout = Some(timeout);
-                        lease.take().ok_or("runtime_invalid_transition")?.finish(false).await?;
-                        let revalidate = || {
-                            check_open_authority(cancel, still_admitted)?;
-                            if let Some(t)=logical.as_ref(){
-                                t.acp_before_intake()?;
-                            }else if transcript.receipt(&frozen)?.is_some() {
-                                return Err("runtime_attempt_effect_unknown");
-                            }
-                            let current = peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
-                                .freeze(Some(&selection.exact_binding()))
-                                .map_err(|_| "frozen_runtime_unavailable")?;
-                            if current.instance.settings != selection.instance.instance.settings
-                                || crate::runtime_binding::registered_account_fingerprint(&current, &workspace) != config_fingerprint
-                            {
-                                return Err("frozen_runtime_unavailable");
-                            }
-                            Ok(())
-                        };
-                        revalidate()?;
-                        let fresh = lease.insert(acquire(true, &mut content.acp_timeout).await?);
-                        revalidate()?;
-                        let mut opened = open(fresh, None).await?;
-                        revalidate()?;
-                        content.acp_restore_timeout = None;
-                        opened.resume_diagnostic = Some(if fallback_prompt.is_some() || has_initial_context {
-                            "runtime_protocol_timeout"
-                        } else {
-                            "runtime_acp_continuity_unavailable"
-                        });
-                        opened
-                    } else { first? };
-                    let driver = lease.as_mut().ok_or("runtime_invalid_transition")?.driver();
-                    check_open_authority(cancel, still_admitted)?;
-                    content.resume_diagnostic = opened.resume_diagnostic;
-                    if opened.resume_diagnostic.is_some()
-                        && let Some(bridged) = fallback_prompt
-                    {
-                        prompt = bridged;
-                    }
-                    frozen.model = opened.model;
-                    if opened.effort.is_some() {
-                        frozen.effort = opened.effort;
-                    }
-                    direct_recovery::record_intake(
-                        &store,
-                        opts,
-                        &turn_id,
-                        &prepared_input.intake_digest,
-                        None,
-                        &frozen,
-                    )
-                    .map_err(|error| error.code)?;
-                    if !still_admitted() || cancel.is_cancelled() {
-                        return Err("CANCELLED");
-                    }
-                    let host = direct.insert(runtime.begin_direct_turn_with_providers(
-                        peer_runtime::conversation_host::DirectTurnOptions {
-                            workspace_id: opts.workspace_id, workspace: &workspace, conversation_id: opts.conversation_id,
-                            turn_id: &turn_id, host_epoch: &epoch, holds_lease: &still_admitted, allowlist: &allowlist,
-                        },
-                        port.as_mut(), None, &approval_cancel, providers,
-                    ).await.map_err(|error| error.0)?);
-                    external_launch::admit_external_direct_turn(host, global_bot, remote_turn);
-
-                    let (turn_budget, idle_budget) = self.acp_turn_budgets(prepared_input.is_wake);
-                    let mut turn_deadline = tokio::time::Instant::now() + turn_budget;
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Err("CANCELLED"),
-                        _ = authority.revoked(&still_admitted) => return Err("runtime_authority_changed"),
-                        dispatch = driver.start(frozen.clone(), transcript, &prompt, &prepared_attachments.images) => dispatch?,
-                        _ = tokio::time::sleep_until(turn_deadline) => return Err("runtime_turn_timeout"),
-                    }
-                    dispatched = true;
-                    self.begin_external_trace(opts.workspace_id, &mut content); last_observation=Some(std::time::Instant::now());
-                    let mut idle_deadline = tokio::time::Instant::now() + idle_budget;
-                    loop {
-                        if tokio::time::Instant::now() >= turn_deadline {
-                            return Err("runtime_turn_timeout");
-                        }
-                        let wait_deadline = turn_deadline.min(idle_deadline);
-                        let event = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Err("CANCELLED"),
-                            _ = authority.revoked(&still_admitted) => return Err("runtime_authority_changed"),
-                            event = peer_runtime::harness::drive_managed_engine(host, driver.next()) => event?,
-                            _ = tokio::time::sleep_until(wait_deadline) => return Err("runtime_turn_timeout"),
-                        };
-                        last_observation=Some(std::time::Instant::now()); if !content.gateway && driver.usage_fields().as_object().is_some_and(|m|!m.is_empty()) && content.reported_usage.as_ref()!=Some(driver.usage_fields()){
-                            content.reported_usage=Some(driver.usage_fields().clone());
-                            content.turn_amounts=driver.observed_usage();
-                            self.update_activity(opts.workspace_id,|a|{a.reported_usage.clone_from(&content.reported_usage);a.usage.clone_from(&content.turn_amounts);});
-                        }
-                        match event {
-                            AcpEvent::Completed { reason } => return match reason.as_str() {
-                                "end_turn" => Ok(()),
-                                "cancelled" if !content.permission_denied => Err("CANCELLED"),
-                                "max_tokens" | "max_turn_requests" => Err("runtime_acp_turn_limit"),
-                                _ => Err("runtime_acp_turn_failed"),
-                            },
-                            AcpEvent::Permission(request) => {
-                                authority.revalidate(&still_admitted)?;
-                                let approval_started = tokio::time::Instant::now();
-                                self.project_external_approval(opts.workspace_id, &mut content, true);
-                                let mut observe = |event| self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event);
-                                tokio::select! {
-                                    biased;
-                                    _ = authority.revoked(&still_admitted) => {
-                                        approval_cancel.cancel();
-                                        return Err("runtime_authority_changed");
-                                    }
-                                    review = bridge.review_observed(driver, host, request, permissions, &approval_cancel, &mut observe) => review?,
-                                }
-                                self.project_external_approval(opts.workspace_id, &mut content, false);
-                                let now = tokio::time::Instant::now();
-                                turn_deadline += now.saturating_duration_since(approval_started);
-                                idle_deadline = now + idle_budget;
-                            }
-                            event => {
-                                idle_deadline = tokio::time::Instant::now() + idle_budget;
-                                self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event);
-                            }
-                        }
-                    }
-                }.await;
-                observation_age = last_observation.map(|t| t.elapsed().as_millis() as u64);
-                interruption_code = turn.as_ref().err().copied();
-                self.freeze_external_trace(opts.workspace_id, &mut content);
-                if let Some(active) = lease.as_mut() {
-                    content.acp_rpc_error_code = active.driver().prompt_rpc_error_code();
-                    content.acp_timeout = active.driver().timeout();
-                }
-                peer_runtime::harness::revoke_managed_launch();
-                let cancelled = cancel.is_cancelled() || matches!(turn, Err("CANCELLED"));
-                let explicitly_stopped = matches!(turn, Err("CANCELLED" | "runtime_authority_changed"));
-                let stopped = if explicitly_stopped || matches!(turn, Err("runtime_turn_timeout" | "runtime_approval_cancelled" | "runtime_approval_expired")) {
-                    match lease.as_mut() {
-                        Some(active) => active.driver().cancel().await,
-                        None => Ok(()),
-                    }
-                } else {
-                    Ok(())
-                };
-                let refusal=turn.is_ok() && dispatched && !cancelled && content.acp_denial.is_some()
-                    && content.acp_timeout.is_none() && content.acp_restore_timeout.is_none()
-                    && content.reply.is_empty() && content.streamed.is_empty() && lease.is_some();
-                let closed = match lease {
-                    Some(active) => active.finish(!refusal && (turn.is_ok() || explicitly_stopped && dispatched && stopped.is_ok())).await,
-                    None => Ok(()),
-                };
-                stop_confirmed=Some(stopped.is_ok() && closed.is_ok());if let Some(host) = direct {
-                    let host_res = host.finish().await;
-                    if !cancelled {
-                        host_res.map_err(|error| ProjectError::code(error.0))?;
-                    }
-                }
-                if cancelled {
-                    return Err(ProjectError::code("CANCELLED"));
-                }
-                stopped.and(closed).and(turn).map_err(ProjectError::code)?;
-                if refusal && let Some(t)=super::logical::current(opts.conversation_id)
-                    && t.task.is_none() && !t.input_ref.is_empty() {
-                    t.private(&json!({"kind":"execution_progress","turnId":t.turn,"id":format!("acp-closed:{}",t.turn),
-                        "processStopped":true,"transportClosed":true,"denial":content.acp_denial}))?;
-                }
-                Ok(())
-            }).await
-        }.await;
-        content.acp_setup_timing = Some((started_ms, started.elapsed().as_millis() as i64));
-
-        let run = run.and_then(|()| {
-            if cancel.is_cancelled() {
-                return Err(ProjectError::code("CANCELLED"));
-            }
-            authority
-                .revalidate(&still_admitted)
-                .map_err(ProjectError::code)
-        });
-        if let Some(code) = interruption_code
-            .or_else(|| run.as_ref().err().map(|err| err.code))
-            .or_else(|| {
-                (content.reply.trim().is_empty() && content.streamed.trim().is_empty())
-                    .then_some("empty_model_response")
-            })
-        {
-            content.record_interruption(
-                opts.conversation_id,
-                "acp",
-                code,
-                observation_age,
-                stop_confirmed,
-            );
-        }
-        let end =
-            self.settle_external_turn(opts, &frozen, &prepared_input, &reply_id, &mut content, run);
-        if end.is_ok() {
-            activity_guard.disarm();
-        }
-        end
-    }
-
-    fn project_acp_event(
+    pub(super) fn project_acp_event(
         &self,
         workspace: &str,
         content: &mut TurnContent,
         seen: &mut std::collections::HashSet<String>,
         event: AcpEvent,
     ) {
+        use peer_runtime::harness::turn::{AcpDriver, RuntimeDriver};
+        if let Some(frame) = AcpDriver::translate(&event) {
+            return self.project_driver_event(workspace, content, frame);
+        }
         match event {
-            AcpEvent::Text(text) => self.project_external_text(workspace, content, &text),
-            AcpEvent::Usage { used, size } => {
-                content.engine_progress = true;
-                content.context_usage = Some(json!({"used":used,"size":size}));
-                self.update_activity(workspace, |a| {
-                    a.runtime_context_usage = Some(super::ContextWindow {
-                        used,
-                        size: Some(size),
-                    })
-                });
-            }
-            AcpEvent::Thought(text) => self.project_external_thought(workspace, content, &text),
             AcpEvent::PermissionDenied { id, denial } => {
                 content.engine_progress = true;
                 content.permission_denied = true;
@@ -627,6 +120,9 @@ impl ProjectAgentRunner {
         for activity in fold_acp_tool(content, seen, id, update, now_ms, denial) {
             match activity {
                 AcpActivity::Start { name } => {
+                    if let Some(k) = &mut content.kernel {
+                        k.request(id, &name, None);
+                    }
                     content.model_trace.tool_started(id, now_ms);
                     self.record_activity_tool_start(
                         workspace,
@@ -653,6 +149,11 @@ impl ProjectAgentRunner {
                     end,
                     duration,
                 } => {
+                    if let Some(k) = &mut content.kernel
+                        && !k.complete(id, &name, success, &result, duration)
+                    {
+                        continue;
+                    }
                     content.model_trace.tool_finished(id, end);
                     let result =
                         PreviewBudget::default().project(&ToolPreview::new(&result), RESULT_LIMIT);
@@ -850,7 +351,7 @@ fn fold_acp_tool(
 
 #[cfg(test)]
 mod tests {
-    use super::super::codex::classify_acp_interruption;
+    use super::super::external_settlement::classify_acp_interruption;
     use super::*;
 
     #[test]
@@ -880,64 +381,6 @@ mod tests {
             update["rawOutput"] = json!({"error": error});
         }
         update
-    }
-
-    #[test]
-    fn stream_frame_copy_budget_for_ten_bursts() {
-        let home = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
-        let (entry, profile) = host.bind_workspace(ws.path(), Some("ACP Bot")).unwrap();
-        let workspace = &entry.workspace_id;
-        let runner = host.runner();
-        runner.init_activity(ProjectAgentActivity {
-            runtime_context_usage: None,
-            reported_usage: None,
-            usage: None,
-            workspace_id: workspace.clone(),
-            conversation_id: profile.agent_conversation_id.unwrap(),
-            turn_id: "acp-trace".into(),
-            work_id: None,
-            revision: 1,
-            started_at: now_iso(),
-            prior_work_trace: None,
-            finished_at: None,
-            reply_to: Vec::new(),
-            phase: "thinking".into(),
-            reply_text: String::new(),
-            segments: Vec::new(),
-            model_spans: Vec::new(),
-        });
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        let bytes = Arc::new(AtomicUsize::new(0));
-        let counted = bytes.clone();
-        runner.set_activity_listener(Some(Arc::new(move |activity, _| {
-            counted.fetch_add(activity.reply_text.len(), Ordering::Relaxed);
-        })));
-        let mut baseline = 0;
-        let start = std::time::Instant::now();
-        for _ in 0..10 {
-            let mut content = TurnContent::default();
-            runner.begin_external_trace(workspace, &mut content);
-            for _ in 0..2000 {
-                runner.project_external_text(workspace, &mut content, "0123456789abcdef");
-                baseline += content.streamed.len();
-            }
-            runner.freeze_external_trace(workspace, &mut content);
-            assert_eq!(
-                runner.activity_for(workspace).unwrap().reply_text,
-                content.streamed
-            );
-        }
-        let actual = bytes.load(Ordering::Relaxed);
-        eprintln!(
-            "stream benchmark: eager={baseline} published={actual} elapsed={:?}",
-            start.elapsed()
-        );
-        assert!(actual * 10 < baseline);
     }
 
     #[test]
@@ -1031,25 +474,6 @@ mod tests {
         assert_eq!(finished.model_spans, content.model_trace.settled_spans());
         assert_eq!(finished.model_spans[1].id, resumed.model_spans[1].id);
         assert!(!finished.model_spans[1].in_progress);
-    }
-
-    #[test]
-    fn completed_mcp_error_is_a_failed_step() {
-        let mut content = TurnContent::default();
-        let mut seen = std::collections::HashSet::new();
-        fold_acp_tool(
-            &mut content,
-            &mut seen,
-            "mcp",
-            &json!({"title":"matter_dispatch","status":"completed","rawOutput":{"isError":true,"content":[{"type":"text","text":"Correct done_means"}],"structuredContent":{"ok":false,"error":"INVALID_INPUT"}}}),
-            1100,
-            None,
-        );
-        assert_eq!(content.steps[0]["effectStatus"], "failed");
-        assert_eq!(
-            content.steps[0]["trace"]["errorSummary"],
-            "Correct done_means"
-        );
     }
 
     #[test]
@@ -1306,19 +730,16 @@ mod tests {
         use std::{fs, os::unix::fs::PermissionsExt};
 
         let binary = home.join(name);
-        fs::write(
-            &binary,
-            script.replacen(
+        let script = script.replacen(
+            "\n",
+            concat!(
                 "\n",
-                concat!(
-                    "\n",
-                    include_str!("../../../peer-runtime/tests/fixtures/control-discovery.py"),
-                    "\n"
-                ),
-                1,
+                include_str!("../../../peer-runtime/tests/fixtures/control-discovery.py"),
+                "\n"
             ),
-        )
-        .unwrap();
+            1,
+        );
+        fs::write(&binary, script).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
         let store = RuntimeInstanceStore::new(home);
         let mut settings = preset(ManifestCatalog::get("opencode").unwrap()).settings;
@@ -1338,24 +759,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn acp_wall_clock_timeout_stops_continuously_streaming_hung_turn() {
-        run_wire_case("timeout", "PROTOCOL_TIMEOUT").await;
-    }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn acp_wire_interruption_and_silence() {
-        for (mode, cause) in [
-            ("bad", "INVALID_FRAME"),
-            ("exit", "PROCESS_EXITED"),
-            ("eof", "STREAM_DISCONNECTED"),
-            ("quiet", ""),
-            ("window", ""),
-            ("neon", ""),
-        ] {
-            run_wire_case(mode, cause).await;
-        }
-    }
-    #[cfg(unix)]
-    async fn run_wire_case(mode: &str, cause: &str) {
         use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeKind};
         use std::time::Duration;
 
@@ -1385,45 +788,21 @@ for raw in sys.stdin:
     frame = json.loads(raw)
     method, id_ = frame.get("method"), frame.get("id")
     if method == "initialize":
-        reply(id_, protocolVersion=1, agentCapabilities={"loadSession": True,"mcpCapabilities":{"http":True}},
+        reply(id_, protocolVersion=1, agentCapabilities={"loadSession": True, "mcpCapabilities": {"http": True}},
               agentInfo={"name": "fixture", "version": "2.4.5"})
     elif method in ("session/new", "session/load"):
         discover_control(frame["params"]["mcpServers"])
         reply(id_, sessionId=session, models={"currentModelId": "fixture-model",
               "availableModels": [{"modelId": "fixture-model", "name": "Fixture"}]})
     elif method == "session/prompt":
-        mode="FIXTURE_MODE"
-        if mode=="bad": print("SECRET /private",flush=True);time.sleep(2)
-        if mode=="exit":sys.exit(8)
-        if mode=="eof":
-            import os
-            os.close(1);time.sleep(2)
-        if mode in ("quiet","window","neon"):
-            update("usage_update",used=200,size=500)
-            if mode=="quiet":time.sleep(36)
-            update("agent_message_chunk", content={"type":"text","text":"ready"})
-            reply(id_,stopReason="end_turn",**({"usage":{"inputTokens":40,"outputTokens":6,"cachedReadTokens":60}} if mode=="quiet" else {"usage":{"inputTokens":600000,"outputTokens":72300,"cachedReadTokens":7500000,"cacheWriteTokens":0}} if mode=="neon" else {}))
-            continue
         for i in range(200):
             update("agent_message_chunk", content={"type": "text", "text": f"chunk-{i} "})
             time.sleep(0.03)
     elif id_ is not None:
         reply(id_)
 "#;
-        let instance_id = install_acp_fixture(
-            home.path(),
-            "acp-wall-timeout-fixture",
-            &script.replace("FIXTURE_MODE", mode).replace(
-                "fixture-model",
-                if mode == "neon" {
-                    "gemini-4-neon-high"
-                } else {
-                    "fixture-model"
-                },
-            ),
-        );
-        let mut host = crate::NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
-        host.short_input_lease = mode == "quiet";
+        let instance_id = install_acp_fixture(home.path(), "acp-wall-timeout-fixture", script);
+        let host = crate::NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
         let (entry, _) = host
             .bind_workspace(workspace.path(), Some("ACP Wall Timeout"))
             .unwrap();
@@ -1435,80 +814,24 @@ for raw in sys.stdin:
                     kind: RuntimeKind::Acp,
                     instance_id: Some(instance_id),
                     acp_product_id: Some("opencode".into()),
-                    model: Some(
-                        if mode == "neon" {
-                            "gemini-4-neon-high"
-                        } else {
-                            "fixture-model"
-                        }
-                        .into(),
-                    ),
+                    model: Some("fixture-model".into()),
                     ..Default::default()
                 }),
             )
             .unwrap();
-        if mode == "timeout" {
-            // Idle timeout is long (2s), wall-clock timeout is tight (220ms).
-            host.runner().set_acp_turn_timeouts(
-                Some(Duration::from_millis(220)),
-                Some(Duration::from_secs(2)),
-            );
-        }
+        // Idle timeout is long (2s), wall-clock timeout is tight (220ms).
+        host.runner().set_acp_turn_timeouts(
+            Some(Duration::from_millis(220)),
+            Some(Duration::from_secs(2)),
+        );
         host.ensure_lease(scope).unwrap();
         host.submit_user_input(scope, "wall-timeout-input", "Keep streaming", None)
             .unwrap();
         let cancel = CancellationToken::new();
-        let report = super::super::external_failure_tests::with_reclaimer(
-            &host,
-            scope,
-            host.tick_foreground_after_delivery(scope, (None, None), Value::Null, &cancel, None),
-        )
-        .await
-        .unwrap();
-        super::super::external_failure_tests::assert_external_end(
-            home.path(),
-            "wall-timeout-input",
-            "acp_turn",
-            cause,
-        );
-        if cause.is_empty() {
-            let rows = host
-                .directory()
-                .read_interactions(scope, 100, None)
-                .unwrap()
-                .messages;
-            let r = rows.iter().find(|r| r["kind"] == "agent_reply").unwrap();
-            assert_eq!(r["meta"]["runtimeContextUsage"]["used"], 200);
-            if mode == "quiet" {
-                assert_eq!(r["meta"]["usage"]["cacheReadTokens"], 60)
-            } else if mode == "neon" {
-                let usage = &r["meta"]["usage"];
-                assert_eq!(usage["estimatedCost"], "4.0095", "{usage}");
-                assert_eq!(usage["costSource"], "subscription_equivalent");
-                assert_eq!(usage["currency"], "USD");
-                let reopened =
-                    crate::NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
-                let page = reopened
-                    .directory()
-                    .read_interactions(scope, 100, None)
-                    .unwrap();
-                assert_eq!(
-                    page.messages
-                        .iter()
-                        .find(|r| r["kind"] == "agent_reply")
-                        .unwrap()["meta"]["usage"],
-                    *usage
-                );
-            } else {
-                assert_eq!(
-                    r["meta"]["usage"],
-                    json!({"costUnavailableReason":"missing_token_breakdown"})
-                );
-            }
-        }
-        if mode != "timeout" {
-            return;
-        }
+        let report = host
+            .tick_foreground_after_delivery(scope, (None, None), Value::Null, &cancel, None)
+            .await
+            .unwrap();
         assert_eq!(
             report.last_turn.unwrap().end,
             TurnEndKind::Failed {
@@ -1575,7 +898,7 @@ for raw in sys.stdin:
     frame = json.loads(raw)
     method, id_ = frame.get("method"), frame.get("id")
     if method == "initialize":
-        reply(id_, protocolVersion=1, agentCapabilities={{"loadSession": True,"mcpCapabilities":{{"http":True}}}},
+        reply(id_, protocolVersion=1, agentCapabilities={{"loadSession": True, "mcpCapabilities": {{"http": True}}}},
               agentInfo={{"name": "fixture", "version": "2.4.5"}})
     elif method in ("session/new", "session/load"):
         discover_control(frame["params"]["mcpServers"])

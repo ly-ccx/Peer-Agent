@@ -16,6 +16,13 @@ pub mod usage;
 pub mod workbench;
 pub(crate) mod worker_conversation;
 
+#[cfg(test)]
+pub(crate) const READ_INPUT_IMAGE: &str = peer_contract::registry::PROJECT_BOT_READ_INPUT_IMAGE;
+#[cfg(test)]
+pub(crate) const CONVERSATION_CHANGED: &str =
+    peer_contract::registry::PROJECT_BOT_CONVERSATION_CHANGED;
+pub(crate) const BOT_CHANGED: &str = peer_contract::registry::PROJECT_BOT_CHANGED;
+
 pub use automations::{
     AutomationCenterState, AutomationProposalItem, AutomationRoutineItem, AutomationRunRecord,
     decode_routines_list,
@@ -38,9 +45,9 @@ pub use settings::{
     oauth_status_display_label, protocol_display_label, resolve_settings_section,
 };
 pub use usage::{
-    DailyActivityPoint, QuotaChannelCard, QuotaHealth, QuotaWindowItem, UnifiedUsageState,
-    UsageAttributionRow, UsageHeatmapCell, format_compact_tokens, merge_usage_snapshot,
-    sort_quota_channels,
+    DailyActivityPoint, NativeCosts, QuotaChannelCard, QuotaHealth, QuotaWindowItem,
+    UnifiedUsageState, UsageAttributionRow, UsageHeatmapCell, format_compact_tokens,
+    merge_usage_snapshot, sort_quota_channels,
 };
 
 pub use conversation::{
@@ -93,12 +100,12 @@ pub use workbench::{
     short_version_tag,
 };
 
+use peer_contract::matter::{DecisionAnswer, DetailPage, ForceClose, MatterQuery, Versioned};
 use peer_core_rpc::{
     BundleRebindOutcome, ConnectionState, DefaultReverseHostHandler, FilteredEventReceiver,
     HostNotificationEvent, LocalCoreClient, LocalCoreClientConfig, LocalCoreError, RpcError,
-    TransportMode, is_priority_control_method,
+    TransportMode,
 };
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -106,9 +113,14 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// Reverse host surface identifier declared by the pure-Rust NSH desktop shell.
 pub const NSH_HOST_SURFACE: &str = "peer-desktop-nsh";
 
+#[cfg(test)]
+type ReadTrace = Arc<std::sync::Mutex<Vec<(String, bool, usize, usize)>>>;
+
 /// Strongly typed domain RPC client wrapping [`LocalCoreClient`].
 #[derive(Clone, Debug)]
 pub struct PeerRpcClient {
+    #[cfg(test)]
+    pub(crate) reads: ReadTrace,
     inner: LocalCoreClient,
     daemon_home: Option<PathBuf>,
 }
@@ -119,7 +131,12 @@ impl PeerRpcClient {
         let daemon_home =
             matches!(config.transport, TransportMode::Daemon).then(|| config.data_home.clone());
         let inner = LocalCoreClient::connect(config).await?;
-        Ok(Self { inner, daemon_home })
+        Ok(Self {
+            inner,
+            daemon_home,
+            #[cfg(test)]
+            reads: Default::default(),
+        })
     }
 
     /// Connects over an arbitrary bidirectional byte stream (used by tests).
@@ -136,6 +153,8 @@ impl PeerRpcClient {
         Ok(Self {
             inner,
             daemon_home: None,
+            #[cfg(test)]
+            reads: Default::default(),
         })
     }
 
@@ -144,6 +163,8 @@ impl PeerRpcClient {
         Self {
             inner,
             daemon_home: None,
+            #[cfg(test)]
+            reads: Default::default(),
         }
     }
 
@@ -165,7 +186,7 @@ impl PeerRpcClient {
 
     /// Sends `core.ping` on the high-priority control write lane.
     pub async fn ping(&self, probe_host: bool) -> Result<CorePingResult, LocalCoreError> {
-        self.call_typed("core.ping", json!({ "probeHost": probe_host }))
+        self.call::<peer_contract::registry::CorePing>(&peer_contract::wire::Ping { probe_host })
             .await
     }
 
@@ -180,26 +201,20 @@ impl PeerRpcClient {
         self.inner.verify_or_rebind_bundle().await
     }
 
-    /// Reads persisted settings (`settings.get`), preserving raw JSON for full Settings hydration.
+    /// Reads persisted settings (`settings.get`), projected for the settings view.
     pub async fn get_settings(&self) -> Result<SettingsSnapshot, LocalCoreError> {
-        let raw = self.read_domain("settings.get", json!({})).await?;
-        Self::decode_settings(raw)
-    }
-    fn decode_settings(raw: Value) -> Result<SettingsSnapshot, LocalCoreError> {
-        let mut snap: SettingsSnapshot =
-            serde_path_to_error::deserialize(raw.clone()).map_err(|err| {
-                tracing::warn!(method="settings.get",path=%err.path(),"invalid Core response");
-                LocalCoreError::Protocol {
-                    message: format!("invalid settings response at {}", err.path()),
-                }
-            })?;
-        snap.raw_json = Some(raw);
-        Ok(snap)
+        let raw = self
+            .call::<peer_contract::registry::SettingsGet>(&peer_contract::wire::Empty {})
+            .await?;
+        Ok(SettingsSnapshot::from(raw))
     }
 
-    /// Reads raw persisted settings JSON (`settings.get`).
-    pub async fn get_settings_raw(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("settings.get", json!({})).await
+    /// Reads the full typed settings record (`settings.get`).
+    pub async fn get_settings_raw(
+        &self,
+    ) -> Result<peer_contract::responses::UserSettings, LocalCoreError> {
+        self.call::<peer_contract::registry::SettingsGet>(&peer_contract::wire::Empty {})
+            .await
     }
 
     /// Persists the selected Frost v2 appearance mode (`settings.update`).
@@ -208,10 +223,11 @@ impl PeerRpcClient {
         mode: SettingsAppearanceMode,
     ) -> Result<SettingsSnapshot, LocalCoreError> {
         let appearance = self.appearance_patch(mode, None).await?;
-        self.call_typed("settings.update", json!({ "appearance": appearance }))
-            .await
+        let raw = self
+            .update_settings_patch(json!({ "appearance": appearance }))
+            .await?;
+        Ok(SettingsSnapshot::from(raw))
     }
-
     // Core merges only top-level keys. Preserve other clients' appearance preferences.
     pub(crate) async fn appearance_patch(
         &self,
@@ -219,116 +235,41 @@ impl PeerRpcClient {
         opacity: Option<u8>,
     ) -> Result<Value, LocalCoreError> {
         let raw = self.get_settings_raw().await?;
-        let mut appearance = raw
-            .get("appearance")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        appearance.insert("mode".into(), json!(mode));
+        let mut appearance = match raw.appearance {
+            Some(peer_contract::responses::AppearanceSetting::Options(values)) => values,
+            _ => Default::default(),
+        };
+        use peer_contract::params::AppearancePreference;
+        appearance.insert(
+            "mode".into(),
+            AppearancePreference::Text(
+                match mode {
+                    SettingsAppearanceMode::Light => "light",
+                    SettingsAppearanceMode::Dark => "dark",
+                    SettingsAppearanceMode::System => "system",
+                }
+                .into(),
+            ),
+        );
         if let Some(opacity) = opacity {
-            appearance.insert("glassOpacity".into(), json!(opacity.clamp(40, 100)));
+            appearance.insert(
+                "glassOpacity".into(),
+                AppearancePreference::Number(opacity.clamp(40, 100).into()),
+            );
         }
-        Ok(Value::Object(appearance))
-    }
-
-    /// Desktop owns host activation. Core acquires leases and recovers queued work.
-    pub async fn activate_bot_host(&self) -> Result<(), LocalCoreError> {
-        let status = self
-            .inner
-            .request_with_timeout(
-                "project.bot.hostConfigure",
-                json!({"enabled":true}),
-                Duration::from_secs(60),
-            )
-            .await?;
-        if status["enabled"] == true && status["ok"] != false {
-            Ok(())
-        } else {
-            let message = ["errorCode", "code", "message", "error"]
-                .iter()
-                .filter_map(|key| status[key].as_str())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            Err(LocalCoreError::Protocol {
-                message: if message.is_empty() {
-                    "Bot host inactive".into()
-                } else {
-                    message
-                },
-            })
-        }
+        Ok(json!(appearance))
     }
 
     /// Lists all configured Project Agent Bots (`project.bot.list`).
     pub async fn list_bots(&self) -> Result<BotListResponse, LocalCoreError> {
-        self.call_typed("project.bot.list", json!({})).await
-    }
-
-    /// The project registry also owns folders that are absent from workspace.list.
-    pub async fn project_folder(&self, id: &str) -> Result<String, LocalCoreError> {
-        let detail = self
-            .inner
-            .request("project.bot.get", json!({"workspaceId":id}))
-            .await?;
-        detail["path"]
-            .as_str()
-            .filter(|p| {
-                !p.is_empty() && detail["ok"] == true && detail["item"]["workspaceId"] == id
-            })
-            .map(str::to_owned)
-            .ok_or_else(|| LocalCoreError::Protocol {
-                message: "Project folder unavailable".into(),
-            })
-    }
-
-    /// A list delta has no path field. Retain other known paths without probing every bot on each event.
-    pub async fn roster_with_paths(
-        &self,
-        prior: &[BotListItem],
-        changed: Option<&str>,
-    ) -> Result<Vec<BotListItem>, LocalCoreError> {
-        let mut items = Self::resolve_roster(self.list_bots().await?, &[])?;
-        for item in &mut items {
-            if changed == Some(item.workspace_id.as_str()) && !item.is_global() {
-                item.path = self.project_folder(&item.workspace_id).await?;
-            } else if item.path.is_empty()
-                && let Some(old) = prior.iter().find(|b| b.workspace_id == item.workspace_id)
-            {
-                item.path.clone_from(&old.path);
-            }
-        }
-        Ok(items)
-    }
-
-    fn resolve_roster(
-        roster: BotListResponse,
-        workspaces: &[WorkspaceSummary],
-    ) -> Result<Vec<BotListItem>, LocalCoreError> {
-        let ws_paths: HashMap<&str, &str> = workspaces
-            .iter()
-            .map(|w| (w.id.as_str(), w.path.as_str()))
-            .collect();
-
-        if !roster.ok {
-            return Err(LocalCoreError::Protocol {
-                message: "Roster unavailable".into(),
-            });
-        }
-        let mut bots = roster.items;
-        for bot in &mut bots {
-            if bot.path.trim().is_empty()
-                && let Some(path) = ws_paths.get(bot.workspace_id.as_str())
-            {
-                bot.path = (*path).to_owned();
-            }
-        }
-
-        Ok(bots)
+        self.call::<peer_contract::registry::ProjectBotList>(&peer_contract::wire::Empty {})
+            .await
     }
 
     /// Ensures the global `Peer` Bot exists (`project.bot.ensureGlobal`).
     pub async fn ensure_global_bot(&self) -> Result<BotMutationResponse, LocalCoreError> {
-        self.call_typed("project.bot.ensureGlobal", json!({})).await
+        self.call::<peer_contract::registry::ProjectBotEnsureGlobal>(&peer_contract::wire::Empty {})
+            .await
     }
 
     /// Creates a managed Bot (`project.bot.create`).
@@ -336,10 +277,11 @@ impl PeerRpcClient {
         &self,
         display_name: &str,
     ) -> Result<BotMutationResponse, LocalCoreError> {
-        self.call_typed(
-            "project.bot.create",
-            json!({ "kind": "managed", "displayName": display_name }),
-        )
+        self.call::<peer_contract::registry::ProjectBotCreate>(&peer_contract::wire::CreateBot {
+            kind: "managed".into(),
+            display_name: display_name.into(),
+            folder_path: None,
+        })
         .await
     }
 
@@ -348,14 +290,18 @@ impl PeerRpcClient {
         &self,
         workspace_id: &str,
     ) -> Result<BotMutationResponse, LocalCoreError> {
-        self.call_typed("project.bot.delete", json!({ "workspaceId": workspace_id }))
-            .await
+        self.call::<peer_contract::registry::ProjectBotDelete>(&peer_contract::wire::Workspace {
+            workspace_id: workspace_id.into(),
+        })
+        .await
     }
 
     /// Reads Global Bot visibility / pin preferences (`project.bot.globalPreferences.get`).
     pub async fn get_global_preferences(&self) -> Result<GlobalBotPreferences, LocalCoreError> {
-        self.call_typed("project.bot.globalPreferences.get", json!({}))
-            .await
+        self.call::<peer_contract::registry::ProjectBotGlobalPreferencesGet>(
+            &peer_contract::wire::Empty {},
+        )
+        .await
     }
 
     /// Updates Global Bot visibility / pin preferences (`project.bot.globalPreferences.update`).
@@ -364,50 +310,17 @@ impl PeerRpcClient {
         visible: Option<bool>,
         pinned: Option<bool>,
     ) -> Result<GlobalBotPreferences, LocalCoreError> {
-        let mut map = serde_json::Map::new();
-        if let Some(v) = visible {
-            map.insert("visible".to_owned(), Value::Bool(v));
-        }
-        if let Some(p) = pinned {
-            map.insert("pinned".to_owned(), Value::Bool(p));
-        }
-        self.call_typed("project.bot.globalPreferences.update", Value::Object(map))
-            .await
+        self.call::<peer_contract::registry::ProjectBotGlobalPreferencesUpdate>(
+            &peer_contract::params::ProjectBotGlobalPreferencesUpdateParams { visible, pinned },
+        )
+        .await
     }
 
     /// Lists multi-Bot group chats (`group.chat.list`), gracefully returning an
     /// empty list if the domain is empty or unavailable.
     pub async fn list_groups(&self) -> Result<GroupChatListResponse, LocalCoreError> {
-        let mut result = GroupChatListResponse::default();
-        let mut cursors = std::collections::HashSet::new();
-        let mut restarted = false;
-        loop {
-            let mut request = json!({"archived":false,"limit":100});
-            if let Some(cursor) = result.next_cursor.take() {
-                request["cursor"] = json!(cursor);
-            }
-            let page: GroupChatListResponse = self.call_typed("group.chat.list", request).await?;
-            if !page.ok {
-                if !restarted && page.code.as_deref() == Some("STALE_CURSOR") {
-                    restarted = true;
-                    result.items.clear();
-                    cursors.clear();
-                    continue;
-                }
-                return Ok(page);
-            }
-            result
-                .items
-                .extend(page.items.into_iter().filter(|g| !g.meta.archived));
-            let Some(cursor) = page.next_cursor else {
-                result.ok = true;
-                return Ok(result);
-            };
-            if !cursors.insert(cursor.clone()) {
-                return Ok(GroupChatListResponse::default());
-            }
-            result.next_cursor = Some(cursor);
-        }
+        self.call::<peer_contract::registry::GroupChatList>(&peer_contract::wire::Empty {})
+            .await
     }
 
     /// Reads an uploaded custom Bot photo avatar (`project.profile.readAvatar`).
@@ -415,9 +328,10 @@ impl PeerRpcClient {
         &self,
         workspace_id: &str,
     ) -> Result<ReadAvatarResponse, LocalCoreError> {
-        self.call_typed(
-            "project.profile.readAvatar",
-            json!({ "workspaceId": workspace_id }),
+        self.call::<peer_contract::registry::ProjectProfileReadAvatar>(
+            &peer_contract::wire::Workspace {
+                workspace_id: workspace_id.into(),
+            },
         )
         .await
     }
@@ -427,125 +341,60 @@ impl PeerRpcClient {
         &self,
         req: &ReadProjectionRequest,
     ) -> Result<ProjectionSnapshot, LocalCoreError> {
-        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed serializing ReadProjectionRequest: {err}"),
-        })?;
-        self.call_typed("project.bot.readProjectionV1", params)
+        self.call::<peer_contract::registry::ProjectBotReadProjectionV1>(req)
             .await
-    }
-
-    /// Foreground attempts are newest first. A blocking turn can precede the
-    /// visible page. Continue through full Matter pages as well, without
-    /// combining results across a reset or a new snapshot.
-    pub(crate) async fn read_delivery_projection(
-        &self,
-        req: &ReadProjectionRequest,
-    ) -> Result<ProjectionSnapshot, LocalCoreError> {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Page {
-            next_cursor: Option<String>,
-            #[serde(default)]
-            reset_required: bool,
-            #[serde(flatten)]
-            snapshot: ProjectionSnapshot,
-        }
-        let mut params = serde_json::to_value(req).map_err(|e| LocalCoreError::Protocol {
-            message: e.to_string(),
-        })?;
-        let method = "project.bot.readProjectionV1";
-        let mut page: Page = self.call_typed(method, params.clone()).await?;
-        if page.snapshot.items.len() == req.limit as usize
-            || page
-                .snapshot
-                .attempts
-                .iter()
-                .any(|a| a["state"] == "queued")
-            || page
-                .snapshot
-                .actions
-                .iter()
-                .any(|a| a["kind"] == "reconcile" && a["subject"]["attemptId"].is_string())
-        {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while let Some(cursor) = page.next_cursor.take() {
-                params["cursor"] = json!(cursor);
-                params["limit"] = json!(512);
-                let Ok(Ok(next)) = tokio::time::timeout_at(
-                    deadline,
-                    self.call_typed::<Page>(method, params.clone()),
-                )
-                .await
-                else {
-                    break;
-                };
-                if next.reset_required
-                    || next.snapshot.snapshot_seq != page.snapshot.snapshot_seq
-                    || next.snapshot.generation != page.snapshot.generation
-                    || next.snapshot.logical_conversation_id
-                        != page.snapshot.logical_conversation_id
-                {
-                    break;
-                }
-                let full = next.snapshot.attempts.len() == 512 || next.snapshot.items.len() == 512;
-                page.snapshot.items.extend(next.snapshot.items);
-                page.snapshot.attempts.extend(next.snapshot.attempts);
-                if !full || next.next_cursor.as_deref() == Some(&cursor) {
-                    break;
-                }
-                page.next_cursor = next.next_cursor;
-            }
-        }
-        Ok(page.snapshot)
+            .map(|read| match read {
+                peer_contract::ProjectionRead::Snapshot(page) => page.into(),
+                peer_contract::ProjectionRead::Replay(delta) => delta.projection.into(),
+            })
     }
 
     /// Lists registered workspaces (`workspace.list`).
     pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceSummary>, LocalCoreError> {
-        let raw = self.inner.request("workspace.list", json!({})).await?;
-        Self::decode_workspaces(raw)
-    }
-    fn decode_workspaces(raw: Value) -> Result<Vec<WorkspaceSummary>, LocalCoreError> {
-        let array = if let Some(arr) = raw.as_array() {
-            arr.clone()
-        } else if let Some(arr) = raw.get("items").and_then(Value::as_array) {
-            arr.clone()
-        } else if let Some(arr) = raw.get("workspaces").and_then(Value::as_array) {
-            arr.clone()
-        } else {
-            tracing::warn!(
-                method = "workspace.list",
-                path = "$",
-                "invalid Core response"
-            );
-            return Err(LocalCoreError::Protocol {
-                message: "invalid workspace list".into(),
-            });
+        let raw = self
+            .call::<peer_contract::registry::WorkspaceList>(&peer_contract::wire::Empty {})
+            .await?;
+        use peer_contract::responses::WorkspaceDirectory;
+        let entries = match raw {
+            WorkspaceDirectory::Current(index) => index.workspaces,
+            WorkspaceDirectory::Legacy(rows) => rows,
         };
-        serde_path_to_error::deserialize(Value::Array(array)).map_err(|err| {
-            tracing::warn!(method="workspace.list",path=%err.path(),"invalid Core response");
-            LocalCoreError::Protocol {
-                message: format!("invalid workspace list at {}", err.path()),
-            }
-        })
+        Ok(entries
+            .into_iter()
+            .map(|ws| WorkspaceSummary {
+                id: ws.id,
+                path: ws.path,
+                name: ws.name,
+            })
+            .collect())
     }
 
     /// Sends a high-priority control-plane request (preempting queued normal bulk frames via
     /// `LocalCoreClient`'s priority control lane with a tight 5-second bound).
-    pub async fn call_control(&self, method: &str, params: Value) -> Result<Value, LocalCoreError> {
-        // `LocalCoreClient::request_with_timeout` routes `is_priority_control_method`
-        // (`project.bot.stopResponse`, `project.bot.cancelSession`, `$/cancelRequest`,
-        // `core.ping`, `core.shutdown`) onto `WritePriority::Control`.
-        let _is_control_lane = is_priority_control_method(method);
-        self.inner
-            .request_with_timeout(method, params, Duration::from_secs(5))
-            .await
+    pub async fn call_control<E: peer_contract::RpcEndpoint>(
+        &self,
+        req: &E::Request,
+    ) -> Result<E::Response, LocalCoreError> {
+        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+            message: format!("{} request: {err}", E::METHOD),
+        })?;
+        Self::response::<E>(
+            self.inner
+                .request_with_timeout(E::METHOD, params, Duration::from_secs(5))
+                .await?,
+        )
     }
 
     /// Cancels an active Bot generation on the high-priority control write lane.
-    pub async fn stop_response(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
-        self.call_control(
-            "project.bot.stopResponse",
-            json!({ "workspaceId": workspace_id }),
+    pub async fn stop_response(
+        &self,
+        workspace_id: &str,
+    ) -> Result<peer_contract::responses::BotStopped, LocalCoreError> {
+        self.call_control::<peer_contract::registry::ProjectBotStopResponse>(
+            &peer_contract::params::ProjectBotStopResponseParams {
+                workspace_id: Some(workspace_id.into()),
+                turn_id: None,
+            },
         )
         .await
     }
@@ -555,10 +404,12 @@ impl PeerRpcClient {
         &self,
         workspace_id: &str,
         turn_id: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.call_control(
-            "project.bot.stopResponse",
-            json!({ "workspaceId": workspace_id, "turnId": turn_id }),
+    ) -> Result<peer_contract::responses::BotStopped, LocalCoreError> {
+        self.call_control::<peer_contract::registry::ProjectBotStopResponse>(
+            &peer_contract::params::ProjectBotStopResponseParams {
+                workspace_id: Some(workspace_id.into()),
+                turn_id: Some(turn_id.into()),
+            },
         )
         .await
     }
@@ -568,10 +419,13 @@ impl PeerRpcClient {
         &self,
         workspace_id: &str,
         session_id: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.call_control(
-            "project.bot.cancelSession",
-            json!({ "workspaceId": workspace_id, "sessionId": session_id, "reason": "user_cancel" }),
+    ) -> Result<peer_contract::responses::BotSessionCancelled, LocalCoreError> {
+        self.call_control::<peer_contract::registry::ProjectBotCancelSession>(
+            &peer_contract::params::ProjectBotCancelSessionParams {
+                workspace_id: Some(workspace_id.into()),
+                session_id: Some(session_id.into()),
+                reason: Some("user_cancel".into()),
+            },
         )
         .await
     }
@@ -581,125 +435,9 @@ impl PeerRpcClient {
         &self,
         req: &ReadConversationRequest,
     ) -> Result<ReadConversationResponse, LocalCoreError> {
-        let mut params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed serializing ReadConversationRequest: {err}"),
-        })?;
-        params["latest"] = json!(true);
-        let raw = self
-            .inner
-            .request("project.bot.readConversation", params)
-            .await?;
-        Ok(decode_read_conversation(&raw))
-    }
-
-    /// Stream-stage a user-selected local file path through Core (`attachments.ingest_path`).
-    /// Core enforces symlink/path/size checks and returns canonical metadata + content digest.
-    pub async fn ingest_attachment_path(
-        &self,
-        ws: &str,
-        path: &str,
-        id: Option<&str>,
-        name: Option<&str>,
-        mime_type: Option<&str>,
-    ) -> Result<ComposerAttachmentPayload, String> {
-        let mut params = json!({"workspaceId": ws, "path": path});
-        if let Some(id) = id.filter(|s| !s.trim().is_empty()) {
-            params["id"] = json!(id);
-        }
-        if let Some(name) = name.filter(|s| !s.trim().is_empty()) {
-            params["name"] = json!(name);
-        }
-        if let Some(mime) = mime_type.filter(|s| !s.trim().is_empty()) {
-            params["mimeType"] = json!(mime);
-        }
-        let result = self
-            .inner
-            .request("attachments.ingest_path", params)
+        self.call::<peer_contract::registry::ProjectBotReadConversation>(req)
             .await
-            .map_err(|_| "ATTACHMENT_INGEST_FAILED".to_owned())?;
-        if result["ok"] != true {
-            return Err(result["code"]
-                .as_str()
-                .unwrap_or("ATTACHMENT_INGEST_FAILED")
-                .to_owned());
-        }
-        let att = &result["attachment"];
-        let kind = match att["kind"].as_str().unwrap_or("file") {
-            "image" => AttachmentKind::Image,
-            "text" => AttachmentKind::Text,
-            "file" => AttachmentKind::File,
-            _ => AttachmentKind::Unsupported,
-        };
-        Ok(ComposerAttachmentPayload {
-            id: att["id"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| id.unwrap_or("attachment").to_owned()),
-            name: att["name"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| name.unwrap_or("attachment.bin").to_owned()),
-            mime_type: att["mimeType"]
-                .as_str()
-                .unwrap_or("application/octet-stream")
-                .to_owned(),
-            size_bytes: att["size"].as_u64().unwrap_or(0),
-            text: None,
-            blob_digest: att["blobDigest"].as_str().map(str::to_owned),
-            draft_blob_digest: att["draftBlobDigest"].as_str().map(str::to_owned),
-            kind,
-            local_path: None,
-            data_url: None,
-        })
-    }
-
-    /// Import only the path from a native paste/drop. Core enforces path, type
-    /// and size checks, then returns the digest used by the history reader.
-    pub(crate) async fn ingest_selected_image(
-        &self,
-        ws: &str,
-        path: &str,
-    ) -> Option<(String, String)> {
-        let result = self
-            .inner
-            .request(
-                "attachments.ingest_path",
-                json!({"workspaceId":ws,"path":path}),
-            )
-            .await
-            .ok()?;
-        let image = &result["attachment"];
-        if result["ok"] != true || image["kind"] != "image" {
-            return None;
-        }
-        Some((
-            image["blobDigest"].as_str()?.into(),
-            image["mimeType"].as_str()?.into(),
-        ))
-    }
-
-    /// Read only the verified blob of a visible history image.
-    pub async fn read_input_image(
-        &self,
-        workspace_id: &str,
-        digest: &str,
-        mime: &str,
-    ) -> Option<String> {
-        let result = self
-            .inner
-            .request(
-                crate::rpc::READ_INPUT_IMAGE,
-                json!({"workspaceId":workspace_id,"blobDigest":digest,"mimeType":mime}),
-            )
-            .await
-            .ok()?;
-        if result["ok"] != true {
-            return None;
-        }
-        result["dataUrl"]
-            .as_str()
-            .filter(|v| v.starts_with("data:image/"))
-            .map(str::to_owned)
+            .map(conversation::decode_read_conversation)
     }
 
     /// Submits a human message with optional quote, attachments, or runtime override (`project.bot.submitInput`).
@@ -707,64 +445,79 @@ impl PeerRpcClient {
         &self,
         req: &SubmitInputRequest,
     ) -> Result<SubmitInputResponse, LocalCoreError> {
-        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed serializing SubmitInputRequest: {err}"),
-        })?;
-        self.call_typed("project.bot.submitInput", params).await
-    }
-
-    pub async fn retry_delivery(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.bot.retry",
-                json!({"workspaceId":workspace_id,"delivery":true}),
-            )
+        self.call::<peer_contract::registry::ProjectBotSubmitInput>(req)
             .await
     }
+
     /// Retries a failed turn in place (`project.bot.retry`).
     pub async fn retry_turn(
         &self,
         workspace_id: &str,
         turn_id: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.bot.retry",
-                json!({ "workspaceId": workspace_id, "turnId": turn_id }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::BotRetried, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectBotRetry>(
+            &peer_contract::params::ProjectBotRetryParams {
+                workspace_id: Some(workspace_id.to_owned()),
+                turn_id: Some(turn_id.to_owned()),
+                delivery: None,
+            },
+        )
+        .await
     }
 
     /// Starts a new logical conversation boundary for a Bot (`project.bot.newConversation`).
-    pub async fn new_conversation(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.bot.newConversation",
-                json!({ "workspaceId": workspace_id }),
-            )
-            .await
+    pub async fn new_conversation(
+        &self,
+        workspace_id: &str,
+    ) -> Result<peer_contract::responses::ConversationCreated, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectBotNewConversation>(
+            &peer_contract::params::ProjectBotNewConversationParams {
+                workspace_id: Some(workspace_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Marks a Bot conversation as read (`project.bot.markRead`).
-    pub async fn mark_read(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.bot.markRead",
-                json!({ "workspaceId": workspace_id }),
-            )
-            .await
+    pub async fn mark_read(
+        &self,
+        workspace_id: &str,
+    ) -> Result<peer_contract::responses::BotRead, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectBotMarkRead>(
+            &peer_contract::params::ProjectBotMarkReadParams {
+                workspace_id: Some(workspace_id.to_owned()),
+            },
+        )
+        .await
+    }
+
+    /// Submits an answer (selected option or free text) for a 「需要你拍板」 decision gate.
+    pub async fn answer_decision_gate(
+        &self,
+        req: &AnswerDecisionRequest,
+    ) -> Result<peer_contract::responses::MatterMutation, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectMatterAnswerDecision>(
+            &peer_contract::params::ProjectMatterAnswerDecisionParams {
+                workspace_id: Some(req.workspace_id.clone()),
+                matter_id: Some(req.matter_id.clone()),
+                gate_id: Some(req.gate_id.clone()),
+                answers: vec![DecisionAnswer {
+                    question_id: req.question_id.clone(),
+                    option_id: req.option_id.clone(),
+                    text: req.text.clone(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// Approves or denies a direct tool authorization card (`project.bot.decideApproval`).
     pub async fn decide_approval(
         &self,
         req: &DecideApprovalRequest,
-    ) -> Result<Value, LocalCoreError> {
-        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed serializing DecideApprovalRequest: {err}"),
-        })?;
-        self.inner
-            .request("project.bot.decideApproval", params)
+    ) -> Result<peer_contract::responses::ApprovalDecision, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectBotDecideApproval>(req)
             .await
     }
 
@@ -772,12 +525,8 @@ impl PeerRpcClient {
     pub async fn decide_obligation(
         &self,
         req: &DecideObligationRequest,
-    ) -> Result<Value, LocalCoreError> {
-        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed serializing DecideObligationRequest: {err}"),
-        })?;
-        self.inner
-            .request("project.bot.decideObligation", params)
+    ) -> Result<peer_contract::responses::ObligationDecision, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectBotDecideObligation>(req)
             .await
     }
 
@@ -787,17 +536,15 @@ impl PeerRpcClient {
         workspace_id: &str,
         handoff_id: &str,
         action: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.bot.actHandoffCard",
-                json!({
-                    "workspaceId": workspace_id,
-                    "handoffId": handoff_id,
-                    "action": action,
-                }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::HandoffAction, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectBotActHandoffCard>(
+            &peer_contract::params::ProjectBotActHandoffCardParams {
+                workspace_id: Some(workspace_id.to_owned()),
+                handoff_id: Some(handoff_id.to_owned()),
+                action: Some(action.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Reads an offline inline canvas document referenced by `::peer-canvas{file="..."}`.
@@ -805,10 +552,8 @@ impl PeerRpcClient {
         &self,
         req: &ReadInlineCanvasRequest,
     ) -> Result<ReadInlineCanvasResponse, LocalCoreError> {
-        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed serializing ReadInlineCanvasRequest: {err}"),
-        })?;
-        self.call_typed("project.inline_canvas.read", params).await
+        self.call::<peer_contract::registry::ProjectInlineCanvasRead>(req)
+            .await
     }
 
     /// Reads the dynamic runtime engine, model, and reasoning-effort catalog from Peer Core
@@ -825,25 +570,43 @@ impl PeerRpcClient {
             llm_groups_res,
             all_probes_res,
         ) = tokio::join!(
-            self.inner.request("runtime.list", json!({})),
-            self.read_domain("runtime.instances.list", json!({})),
-            self.read_domain("runtime.manifests.list", json!({})),
-            self.read_domain("classic.llm.catalog", json!({})),
-            self.read_domain("classic.llm.providers.groups", json!({})),
-            self.read_domain("runtime.instances.probe", json!({ "all": true })),
+            self.call::<peer_contract::registry::RuntimeList>(&peer_contract::wire::Empty {}),
+            self.call::<peer_contract::registry::RuntimeInstancesList>(
+                &peer_contract::wire::Empty {}
+            ),
+            self.call::<peer_contract::registry::RuntimeManifestsList>(
+                &peer_contract::wire::Empty {}
+            ),
+            self.call::<peer_contract::registry::ClassicLlmCatalog>(&peer_contract::wire::Empty {}),
+            self.call::<peer_contract::registry::ClassicLlmProvidersGroups>(
+                &peer_contract::wire::Empty {}
+            ),
+            self.call::<peer_contract::registry::RuntimeInstancesProbe>(
+                &peer_contract::params::RuntimeInstancesProbeParams {
+                    all: Some(true),
+                    instance_id: None,
+                },
+            ),
         );
         let mut probes = Vec::new();
         if let Ok(all_p) = all_probes_res {
-            probes.push(all_p);
-        } else {
-            let (peer_probe, codex_probe, claude_probe) = tokio::join!(
-                self.inner
-                    .request("runtime.probe", json!({ "kind": "peer" })),
-                self.inner
-                    .request("runtime.probe", json!({ "kind": "codex" })),
-                self.inner
-                    .request("runtime.probe", json!({ "kind": "claude_code" })),
+            probes.extend(
+                all_p
+                    .probes
+                    .into_iter()
+                    .map(peer_contract::responses::ProbeResult::from),
             );
+        } else {
+            let probe = async |kind: &str| {
+                self.call::<peer_contract::registry::RuntimeProbe>(
+                    &peer_contract::params::RuntimeProbeParams {
+                        kind: Some(kind.to_owned()),
+                    },
+                )
+                .await
+            };
+            let (peer_probe, codex_probe, claude_probe) =
+                tokio::join!(probe("peer"), probe("codex"), probe("claude_code"));
             for v in [peer_probe, codex_probe, claude_probe]
                 .into_iter()
                 .flatten()
@@ -856,8 +619,8 @@ impl PeerRpcClient {
             instances_res.ok().as_ref(),
             manifests_res.ok().as_ref(),
             &probes,
-            llm_catalog_res.ok().as_ref(),
-            llm_groups_res.ok().as_ref(),
+            llm_catalog_res.ok().as_deref(),
+            llm_groups_res.ok().as_deref(),
         ))
     }
 
@@ -866,12 +629,8 @@ impl PeerRpcClient {
     pub async fn set_conversation_runtime(
         &self,
         req: &SetConversationRuntimeRequest,
-    ) -> Result<Value, LocalCoreError> {
-        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed serializing SetConversationRuntimeRequest: {err}"),
-        })?;
-        self.inner
-            .request("project.conversation.setRuntime", params)
+    ) -> Result<peer_contract::responses::RuntimeSelected, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectConversationSetRuntime>(req)
             .await
     }
 
@@ -880,38 +639,61 @@ impl PeerRpcClient {
         &self,
         workspace_id: &str,
     ) -> Result<WorkspaceAccessLevel, LocalCoreError> {
-        self.access_revision(workspace_id).await.map(|p| p.0)
+        let raw = self
+            .call::<peer_contract::registry::ProjectAccessRead>(&peer_contract::wire::Workspace {
+                workspace_id: workspace_id.into(),
+            })
+            .await?;
+        let level = raw
+            .access_level
+            .or_else(|| raw.policy.and_then(|p| p.access_level))
+            .or(raw.level);
+        let level_str = level.as_deref().unwrap_or("session_only");
+        Ok(WorkspaceAccessLevel::from_api_str(level_str))
     }
+
+    /// Updates workspace execution permission access level (`project.access.update`).
+    pub async fn update_access_policy(
+        &self,
+        workspace_id: &str,
+        level: WorkspaceAccessLevel,
+        expected_revision: u64,
+    ) -> Result<peer_contract::wire::AccessLevel, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectAccessUpdate>(
+            &peer_contract::params::ProjectAccessUpdateParams {
+                workspace_id: Some(workspace_id.to_owned()),
+                access_level: Some(level.as_api_str().to_owned()),
+                expected_revision: Some(expected_revision),
+            },
+        )
+        .await
+    }
+
     pub async fn access_revision(
         &self,
         id: &str,
     ) -> Result<(WorkspaceAccessLevel, u64), LocalCoreError> {
-        let v = self
-            .inner
-            .request("project.access.read", json!({"workspaceId":id}))
+        let raw = self
+            .call::<peer_contract::registry::ProjectAccessRead>(&peer_contract::wire::Workspace {
+                workspace_id: id.into(),
+            })
             .await?;
-        let policy = &v["policy"];
-        if v["ok"] == true
-            && policy["workspaceId"] == id
-            && let Some(revision) = policy["revision"].as_u64()
-            && let Some(raw) = policy["accessLevel"].as_str()
-        {
-            let level = WorkspaceAccessLevel::from_api_str(raw);
-            if level.as_api_str() == raw {
-                return Ok((level, revision));
-            }
+        let policy = raw.policy.ok_or_else(|| LocalCoreError::Protocol {
+            message: "Access policy unavailable".into(),
+        })?;
+        if !raw.ok || policy.workspace_id.as_deref() != Some(id) {
+            return Err(LocalCoreError::Protocol {
+                message: "Access policy identity mismatch".into(),
+            });
         }
-        Err(LocalCoreError::Protocol {
-            message: "Invalid project policy".into(),
-        })
-    }
-    pub async fn update_access_policy(
-        &self,
-        id: &str,
-        level: WorkspaceAccessLevel,
-        revision: u64,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner.request("project.access.update",json!({"workspaceId":id,"accessLevel":level.as_api_str(),"expectedRevision":revision})).await
+        let rev = policy.revision.ok_or_else(|| LocalCoreError::Protocol {
+            message: "Access policy revision missing".into(),
+        })?;
+        let level = raw.access_level.or(policy.access_level).or(raw.level);
+        Ok((
+            WorkspaceAccessLevel::from_api_str(level.as_deref().unwrap_or("ask_before_local")),
+            rev,
+        ))
     }
 
     /// Queries Git worktrees and default baseline branches (`project.git.overview`).
@@ -920,13 +702,13 @@ impl PeerRpcClient {
         workspace_id: &str,
     ) -> Result<GitOverviewState, LocalCoreError> {
         let raw = self
-            .inner
-            .request(
-                "project.git.overview",
-                json!({ "workspaceId": workspace_id }),
+            .call::<peer_contract::registry::ProjectGitOverview>(
+                &peer_contract::params::ProjectGitOverviewParams {
+                    workspace_id: Some(workspace_id.to_owned()),
+                },
             )
             .await?;
-        Ok(decode_git_overview(&raw))
+        Ok(decode_git_overview(raw))
     }
 
     /// Lists candidate baseline branches for a repo (`project.git.branches`).
@@ -934,39 +716,21 @@ impl PeerRpcClient {
         &self,
         workspace_id: &str,
         repo_key: &str,
-    ) -> Result<(Option<String>, Vec<String>), LocalCoreError> {
+    ) -> Result<Vec<String>, LocalCoreError> {
         let raw = self
-            .inner
-            .request(
-                "project.git.branches",
-                json!({ "workspaceId": workspace_id, "repoKey": repo_key }),
+            .call::<peer_contract::registry::ProjectGitBranches>(
+                &peer_contract::params::ProjectGitBranchesParams {
+                    workspace_id: Some(workspace_id.to_owned()),
+                    repo_key: Some(repo_key.to_owned()),
+                },
             )
             .await?;
-        let keys = ["branches", "baselines", "candidates", "items"];
-        if raw["ok"] == false || !keys.iter().any(|key| raw[*key].is_array()) {
-            return Err(LocalCoreError::Protocol {
-                message: raw["code"]
-                    .as_str()
-                    .unwrap_or("invalid git branches response")
-                    .into(),
-            });
-        }
-        let current = raw["current"].as_str().map(short_branch_name);
-        let mut branches = Vec::new();
-        for key in keys {
-            if let Some(arr) = raw.get(key).and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(name) = item
-                        .as_str()
-                        .or_else(|| item.get("name").and_then(Value::as_str))
-                        .or_else(|| item.get("ref").and_then(Value::as_str))
-                    {
-                        branches.push(short_branch_name(name));
-                    }
-                }
-            }
-        }
-        Ok((current, branches))
+        Ok(raw
+            .candidates
+            .unwrap_or_default()
+            .into_iter()
+            .map(|branch| short_branch_name(&branch.name))
+            .collect())
     }
 
     /// Records the default baseline branch for future worktrees without mutating the main
@@ -976,17 +740,15 @@ impl PeerRpcClient {
         workspace_id: &str,
         repo_key: &str,
         base_ref: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.git.set_default_base",
-                json!({
-                    "workspaceId": workspace_id,
-                    "repoKey": repo_key,
-                    "baseRef": base_ref,
-                }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::DefaultBase, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectGitSetDefaultBase>(
+            &peer_contract::params::ProjectGitSetDefaultBaseParams {
+                workspace_id: Some(workspace_id.to_owned()),
+                repo_key: Some(repo_key.to_owned()),
+                base_ref: Some(base_ref.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Requests an ADR 115 ghost input prediction (`input_prediction.request`).
@@ -994,17 +756,13 @@ impl PeerRpcClient {
         &self,
         req: &InputPredictionRequest,
     ) -> Result<Option<InputPredictionCandidate>, LocalCoreError> {
-        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed serializing InputPredictionRequest: {err}"),
-        })?;
         let raw = self
-            .inner
-            .request("input_prediction.request", params)
+            .call::<peer_contract::registry::RequestInputPrediction>(req)
             .await?;
-        Ok(decode_input_prediction(
+        Ok(runtime::decode_input_prediction(
             &req.request_id,
             req.draft_version,
-            &raw,
+            raw,
         ))
     }
 
@@ -1012,26 +770,13 @@ impl PeerRpcClient {
     pub async fn cancel_input_prediction(
         &self,
         composer_instance_id: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "input_prediction.cancel",
-                json!({ "composerInstanceId": composer_instance_id }),
-            )
-            .await
-    }
-
-    pub async fn new_group_conversation(
-        &self,
-        id: &str,
-        op: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "group.chat.newConversation",
-                json!({"groupChatId":id,"operationId":op}),
-            )
-            .await
+    ) -> Result<peer_contract::responses::PredictionCancelled, LocalCoreError> {
+        self.call::<peer_contract::registry::InputPredictionCancel>(
+            &peer_contract::params::InputPredictionCancelParams {
+                composer_instance_id: Some(composer_instance_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Reads paginated multi-Bot group chat events (`group.chat.window`).
@@ -1042,20 +787,16 @@ impl PeerRpcClient {
         after_seq: Option<u64>,
         limit: usize,
     ) -> Result<GroupWindowResponse, LocalCoreError> {
-        let mut map = serde_json::Map::new();
-        map.insert("groupChatId".to_owned(), json!(group_chat_id));
-        map.insert("limit".to_owned(), json!(limit));
-        if let Some(cursor) = before_cursor {
-            map.insert("beforeCursor".to_owned(), json!(cursor));
-        }
-        if let Some(seq) = after_seq {
-            map.insert("afterSeq".to_owned(), json!(seq));
-        }
-        let raw = self
-            .inner
-            .request("group.chat.window", Value::Object(map))
-            .await?;
-        Ok(decode_group_window(&raw))
+        self.call::<peer_contract::registry::GroupChatWindow>(
+            &peer_contract::wire::GroupWindowRequest {
+                group_chat_id: group_chat_id.into(),
+                before_cursor: before_cursor.map(String::from),
+                after_seq,
+                limit,
+            },
+        )
+        .await
+        .map(decode_group_window)
     }
 
     /// Creates a new 2–6 member multi-Bot group chat (`group.chat.create`).
@@ -1063,10 +804,8 @@ impl PeerRpcClient {
         &self,
         req: &CreateGroupChatRequest,
     ) -> Result<GroupMutationResponse, LocalCoreError> {
-        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed serializing CreateGroupChatRequest: {err}"),
-        })?;
-        self.call_typed("group.chat.create", params).await
+        self.call::<peer_contract::registry::GroupChatCreate>(req)
+            .await
     }
 
     /// Updates a multi-Bot group chat's title, description, or members (`group.chat.update`).
@@ -1074,10 +813,8 @@ impl PeerRpcClient {
         &self,
         req: &UpdateGroupChatRequest,
     ) -> Result<GroupMutationResponse, LocalCoreError> {
-        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed serializing UpdateGroupChatRequest: {err}"),
-        })?;
-        self.call_typed("group.chat.update", params).await
+        self.call::<peer_contract::registry::GroupChatUpdate>(req)
+            .await
     }
 
     /// Archives/deletes a multi-Bot group chat (`group.chat.archive`).
@@ -1085,43 +822,31 @@ impl PeerRpcClient {
         &self,
         req: &ArchiveGroupChatRequest,
     ) -> Result<GroupMutationResponse, LocalCoreError> {
-        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed serializing ArchiveGroupChatRequest: {err}"),
-        })?;
-        self.call_typed("group.chat.archive", params).await
+        self.call::<peer_contract::registry::GroupChatArchive>(req)
+            .await
     }
 
     /// Sends a message with structured `@mention` targets into a group chat (`group.chat.send`).
     pub async fn send_group_message(
         &self,
         req: &SendGroupChatRequest,
-    ) -> Result<Value, LocalCoreError> {
-        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed serializing SendGroupChatRequest: {err}"),
-        })?;
-        self.inner.request("group.chat.send", params).await
+    ) -> Result<peer_contract::responses::GroupSent, LocalCoreError> {
+        self.call::<peer_contract::registry::GroupChatSend>(req)
+            .await
     }
 
     /// High-priority cancel for an active multi-Bot group turn (`group.chat.cancel`).
     pub async fn cancel_group_turn(
         &self,
         req: &CancelGroupTurnRequest,
-    ) -> Result<Value, LocalCoreError> {
-        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed serializing CancelGroupTurnRequest: {err}"),
-        })?;
-        self.call_control("group.chat.cancel", params).await
+    ) -> Result<peer_contract::responses::GroupCancelled, LocalCoreError> {
+        self.call_control::<peer_contract::registry::GroupChatCancel>(req)
+            .await
     }
 
     /// Hydrates a complete idempotent bootstrap snapshot (used on initial connect,
     /// reconnect generation bump, and `ResyncRequired`).
     pub async fn bootstrap(&self) -> Result<BootstrapSnapshot, LocalCoreError> {
-        self.roster(false).await
-    }
-    pub(crate) async fn initial_roster(&self) -> Result<BootstrapSnapshot, LocalCoreError> {
-        self.roster(true).await
-    }
-    async fn roster(&self, defer_groups: bool) -> Result<BootstrapSnapshot, LocalCoreError> {
         let (server_version, daemon_pid, connection_generation) = match self.state() {
             ConnectionState::Connected {
                 generation,
@@ -1140,44 +865,30 @@ impl PeerRpcClient {
             }
         };
 
-        let (settings_res, bots_res, groups_res, prefs_res) = tokio::join!(
-            async {
-                if defer_groups {
-                    let mut raw = self
-                        .read_domain("settings.get", json!({"initialRoster":true}))
-                        .await?;
-                    if raw["configuredWorkspaces"].is_array() && raw["settings"].is_object() {
-                        return Ok::<_, LocalCoreError>((
-                            Self::decode_settings(raw["settings"].take())?,
-                            Self::decode_workspaces(raw["configuredWorkspaces"].take())?,
-                        ));
-                    }
-                    // A compatible earlier daemon may ignore the optional projection.
-                    return Ok((
-                        Self::decode_settings(raw)?,
-                        self.list_workspaces().await.unwrap_or_default(),
-                    ));
-                }
-                Ok((
-                    self.get_settings().await?,
-                    self.list_workspaces().await.unwrap_or_default(),
-                ))
-            },
-            self.call_typed::<BotListResponse>(
-                "project.bot.list",
-                json!({"initialRoster":defer_groups})
-            ),
-            async {
-                if defer_groups {
-                    None
-                } else {
-                    self.list_groups().await.ok()
-                }
-            },
-            self.get_global_preferences()
+        let (settings_res, bots_res, groups_res, prefs_res, workspaces_res) = tokio::join!(
+            self.get_settings(),
+            self.list_bots(),
+            self.list_groups(),
+            self.get_global_preferences(),
+            self.list_workspaces(),
         );
-        let (settings, workspaces) = settings_res?;
-        let bots = Self::resolve_roster(bots_res?, &workspaces)?;
+
+        let settings = settings_res?;
+        let workspaces = workspaces_res.unwrap_or_default();
+        let ws_paths: HashMap<&str, &str> = workspaces
+            .iter()
+            .map(|w| (w.id.as_str(), w.path.as_str()))
+            .collect();
+
+        let mut bots = bots_res?.items;
+        for bot in &mut bots {
+            if bot.path.trim().is_empty()
+                && let Some(path) = ws_paths.get(bot.workspace_id.as_str())
+            {
+                bot.path = (*path).to_owned();
+            }
+        }
+
         let groups = groups_res.map(|r| r.items).unwrap_or_default();
         let global_preferences = prefs_res.unwrap_or_default();
 
@@ -1196,25 +907,18 @@ impl PeerRpcClient {
     // ── Wave 3: Matter Detail, Collaboration, Runs, Worktree Handoff & Closing ──
 
     /// Lists Matters in a workspace (`project.matter.list`).
-    pub async fn matter_list(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.matter.list",
-                json!({ "workspaceId": workspace_id, "version": 1 }),
-            )
-            .await
-    }
-
-    /// A bounded snapshot for inline decisions, without the run archive or event stream.
-    pub(crate) async fn decision_detail(
+    pub async fn matter_list(
         &self,
-        req: &MatterGetRequest,
-    ) -> Result<Option<MatterDetailSnapshot>, LocalCoreError> {
-        let raw = self
-            .inner
-            .request("project.matter.get", req.to_params())
-            .await?;
-        Ok(decode_matter_detail(&req.workspace_id, &raw))
+        workspace_id: &str,
+    ) -> Result<peer_contract::wire::MatterList, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectMatterList>(
+            &peer_contract::params::ProjectMatterListParams {
+                workspace_id: Some(workspace_id.to_owned()),
+                version: Some(1),
+                page: None,
+            },
+        )
+        .await
     }
 
     /// Reads complete Matter details (`project.matter.get`), including runs and paginated events.
@@ -1222,119 +926,38 @@ impl PeerRpcClient {
         &self,
         req: &MatterGetRequest,
     ) -> Result<Option<MatterDetailSnapshot>, LocalCoreError> {
+        let params = Versioned::new(MatterQuery {
+            workspace_id: req.workspace_id.clone(),
+            matter_id: req.matter_id.clone(),
+            page: DetailPage {
+                after_seq: req.after_seq,
+                activity_limit: req.activity_limit,
+                run_limit: req.run_limit,
+                activity_cursor: None,
+            },
+        });
         let raw = self
-            .inner
-            .request("project.matter.get", req.to_params())
+            .call::<peer_contract::registry::ProjectMatterGet>(&params)
             .await?;
-        let mut detail = decode_matter_detail(&req.workspace_id, &raw);
-        if let Some(d) = &mut detail {
-            let mut offset = raw["nextRunOffset"].as_u64();
-            let mut ids = d
-                .runs
-                .iter()
-                .map(|run| run.route_key(&req.workspace_id))
-                .collect::<std::collections::HashSet<_>>();
-            while let Some(next) = offset {
-                let mut params = req.to_params();
-                params["page"]["runOffset"] = json!(next);
-                params["page"]["runLimit"] = json!(100);
-                let page = self.inner.request("project.matter.get", params).await?;
-                let Some(more) = decode_matter_detail(&req.workspace_id, &page) else {
-                    break;
-                };
-                if more.revision != d.revision || more.runs.is_empty() {
-                    break;
-                }
-                d.run_times.extend(more.run_times);
-                d.runs.extend(
-                    more.runs
-                        .into_iter()
-                        .filter(|r| ids.insert(r.route_key(&req.workspace_id))),
-                );
-                offset = page["nextRunOffset"].as_u64().filter(|n| *n > next);
-            }
-            let events = self
-                .matter_events(&req.workspace_id, &req.matter_id, 0, 200)
-                .await?;
-            matter::merge_matter_events(d, events);
-            // Only hydrate the latest result. Older sessions are verified on opening
-            // their workspace, avoiding an unbounded request per timeline entry.
-            if !d.is_terminal()
-                && !d.finalization_retryable
-                && let Some(r) = d
-                    .runs
-                    .iter()
-                    .filter(|r| !r.is_active() && !r.is_failed() && !r.session_id.is_empty())
-                    .max_by_key(|r| {
-                        d.run_times
-                            .get(&r.run_id)
-                            .and_then(|t| crate::local_time::instant(&t.1))
-                    })
-                && let Ok(report) = self
-                    .inner
-                    .request(
-                        "project.bot.getSession",
-                        json!({"sessionId":r.session_id,"detail":"report"}),
-                    )
-                    .await
-            {
-                let s = &report["session"];
-                if r.review_key(&d.workspace_id).verified(s).is_some()
-                    && s["matterId"].as_str().is_none_or(|id| id == d.matter_id)
-                {
-                    let mut binding = json!({});
-                    for field in [
-                        "workspaceId",
-                        "sessionId",
-                        "conversationId",
-                        "followUpEpoch",
-                        "reviewRevision",
-                        "resultId",
-                    ] {
-                        binding[field] = s[field].clone();
-                    }
-                    d.review_target = Some((r.route_key(&d.workspace_id), binding));
-                }
-            }
-        }
-        Ok(detail)
+        Ok(decode_matter_detail(&req.workspace_id, raw))
     }
 
-    pub(crate) async fn older_activity(
-        &self,
-        ws: &str,
-        id: &str,
-        cursor: &Value,
-        revision: u64,
-    ) -> Result<(Vec<MatterCollaborationEvent>, Value), LocalCoreError> {
-        let page=self.inner.request("project.matter.get",json!({"workspaceId":ws,"matterId":id,"version":1,"page":{"activityCursor":cursor,"activityLimit":50,"runLimit":1}})).await?;
-        let next = &page["activityPage"]["nextCursor"];
-        if page["ok"] != true
-            || !page["activityPage"]["items"].is_array()
-            || page["matter"]["revision"] != revision
-            || next == cursor
-        {
-            return Err(LocalCoreError::Protocol {
-                message: "stale activity cursor".into(),
-            });
-        }
-        Ok((decode_matter_events(&page), next.clone()))
-    }
     /// Reads a Matter collaboration artifact such as `spec.md`, `report.md`, or `diff.json`
     /// (`project.matter.read_artifact`).
     pub async fn matter_read_artifact(
         &self,
         req: &MatterReadArtifactRequest,
     ) -> Result<String, LocalCoreError> {
-        let raw = self
-            .inner
-            .request("project.matter.read_artifact", req.to_params())
+        let result = self
+            .call::<peer_contract::registry::ProjectMatterReadArtifact>(&Versioned::new(
+                req.clone(),
+            ))
             .await?;
-        Ok(raw
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned())
+        result.text.ok_or_else(|| LocalCoreError::Protocol {
+            message: result
+                .code
+                .unwrap_or_else(|| "Missing artifact text".into()),
+        })
     }
 
     /// Reads paginated collaboration & decision events (`project.matter.events`).
@@ -1345,33 +968,18 @@ impl PeerRpcClient {
         after_seq: i64,
         limit: u32,
     ) -> Result<Vec<MatterCollaborationEvent>, LocalCoreError> {
-        let mut after = after_seq;
-        let mut out = Vec::new();
-        loop {
-            let raw=self.inner.request("project.matter.events",json!({"workspaceId":workspace_id,"matterId":matter_id,"afterSeq":after,"limit":limit,"version":1})).await?;
-            let invalid = || LocalCoreError::Protocol {
-                message: "invalid matter event page".into(),
-            };
-            if raw["ok"] != true || raw["matterId"] != matter_id {
-                return Err(invalid());
-            }
-            let latest = raw["latestSeq"].as_i64().ok_or_else(invalid)?;
-            if latest <= after {
-                break;
-            }
-            let next = raw["events"]
-                .as_array()
-                .and_then(|a| a.last())
-                .and_then(|v| v["seq"].as_i64())
-                .filter(|n| *n > after)
-                .ok_or_else(invalid)?;
-            out.extend(decode_matter_events(&raw));
-            after = next;
-            if after >= latest {
-                break;
-            }
-        }
-        Ok(out)
+        let raw = self
+            .call::<peer_contract::registry::ProjectMatterEvents>(
+                &peer_contract::params::ProjectMatterEventsParams {
+                    workspace_id: workspace_id.into(),
+                    matter_id: matter_id.into(),
+                    after_seq,
+                    limit,
+                    version: 1,
+                },
+            )
+            .await?;
+        Ok(decode_matter_events(raw))
     }
 
     /// Exports a full Matter Markdown dossier (`project.matter.export_markdown`).
@@ -1380,22 +988,18 @@ impl PeerRpcClient {
         workspace_id: &str,
         matter_id: &str,
     ) -> Result<String, LocalCoreError> {
-        let raw = self
-            .inner
-            .request(
-                "project.matter.export_markdown",
-                json!({
-                    "workspaceId": workspace_id,
-                    "matterId": matter_id,
-                    "version": 1,
-                }),
+        let result = self
+            .call::<peer_contract::registry::ProjectMatterExportMarkdown>(
+                &peer_contract::params::ProjectMatterExportMarkdownParams {
+                    workspace_id: Some(workspace_id.into()),
+                    matter_id: Some(matter_id.into()),
+                    version: Some(1),
+                },
             )
             .await?;
-        Ok(raw
-            .get("markdown")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned())
+        result.markdown.ok_or_else(|| LocalCoreError::Protocol {
+            message: result.code.unwrap_or_else(|| "Missing export".into()),
+        })
     }
 
     /// Previews closing requirements & active blockers (`project.matter.close_preview`).
@@ -1405,69 +1009,23 @@ impl PeerRpcClient {
         matter_id: &str,
     ) -> Result<MatterClosePreviewResponse, LocalCoreError> {
         let raw = self
-            .inner
-            .request(
-                "project.matter.close_preview",
-                json!({
-                    "workspaceId": workspace_id,
-                    "matterId": matter_id,
-                    "version": 1,
-                }),
+            .call::<peer_contract::registry::ProjectMatterClosePreview>(
+                &peer_contract::params::ProjectMatterClosePreviewParams {
+                    workspace_id: Some(workspace_id.to_owned()),
+                    matter_id: Some(matter_id.to_owned()),
+                    version: Some(1),
+                },
             )
             .await?;
-        Ok(decode_close_preview(&raw))
+        Ok(decode_close_preview(raw))
     }
 
     /// Closes a Matter normally once closing blockers are cleared (`project.matter.close`).
-    pub async fn matter_close(&self, req: &MatterCloseRequest) -> Result<Value, LocalCoreError> {
-        let mut params = serde_json::Map::new();
-        params.insert("workspaceId".to_owned(), json!(req.workspace_id));
-        params.insert("matterId".to_owned(), json!(req.matter_id));
-        params.insert("revision".to_owned(), json!(req.revision));
-        if let Some(br) = req.brief_revision {
-            params.insert("briefRevision".to_owned(), json!(br));
-        }
-        params.insert("operationId".to_owned(), json!(req.operation_id));
-        if let Some(ref s) = req.summary {
-            params.insert("summary".to_owned(), json!(s));
-        }
-        params.insert("version".to_owned(), json!(1));
-        self.inner
-            .request("project.matter.close", Value::Object(params))
-            .await
-    }
-
-    pub async fn fenced_checkouts(&self, ws: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.worktree.listFencedCleanupCandidates",
-                json!({"workspaceId":ws}),
-            )
-            .await
-    }
-    pub async fn owner_remove_checkout(
+    pub async fn matter_close(
         &self,
-        ws: &str,
-        id: &str,
-        action: crate::state::CheckoutAction,
-    ) -> Result<Value, LocalCoreError> {
-        let (remove, allow_dirty) = match action {
-            crate::state::CheckoutAction::RemoveDirectory { allow_dirty } => (true, allow_dirty),
-            crate::state::CheckoutAction::ClearRecord => (false, false),
-        };
-        self.inner.request("project.worktree.ownerClearFenceAndRemove",json!({"workspaceId":ws,"worktreeId":id,"ownerConfirmedNoLiveProcess":true,"allowDirty":allow_dirty,"removeDirectory":remove})).await
-    }
-
-    pub async fn review_worker_exit(
-        &self,
-        workspace: &str,
-        session: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.bot.requestClaimClosure",
-                json!({"workspaceId":workspace,"sessionId":session}),
-            )
+        req: &MatterCloseRequest,
+    ) -> Result<peer_contract::responses::MatterMutation, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectMatterClose>(&Versioned::new(req.clone()))
             .await
     }
 
@@ -1476,22 +1034,12 @@ impl PeerRpcClient {
     pub async fn matter_force_close(
         &self,
         req: &MatterForceCloseRequest,
-    ) -> Result<Value, LocalCoreError> {
-        let mut params = serde_json::Map::new();
-        params.insert("workspaceId".to_owned(), json!(req.workspace_id));
-        params.insert("matterId".to_owned(), json!(req.matter_id));
-        params.insert("revision".to_owned(), json!(req.revision));
-        if let Some(br) = req.brief_revision {
-            params.insert("briefRevision".to_owned(), json!(br));
-        }
-        params.insert("operationId".to_owned(), json!(req.operation_id));
-        params.insert("force".to_owned(), json!(true));
-        params.insert("forceReason".to_owned(), json!(req.force_reason));
-        params.insert("reconcileUnknown".to_owned(), json!(req.reconcile_unknown));
-        params.insert("version".to_owned(), json!(1));
-        self.inner
-            .request("project.matter.force_close", Value::Object(params))
-            .await
+    ) -> Result<peer_contract::responses::MatterMutation, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectMatterForceClose>(&Versioned::new(ForceClose {
+            force: true,
+            command: req.clone(),
+        }))
+        .await
     }
 
     /// Reopens a settled or cancelled Matter (`project.matter.reopen`).
@@ -1503,92 +1051,76 @@ impl PeerRpcClient {
         brief_revision: Option<u64>,
         operation_id: &str,
         reason: &str,
-    ) -> Result<Value, LocalCoreError> {
-        let mut params = serde_json::Map::new();
-        params.insert("workspaceId".to_owned(), json!(workspace_id));
-        params.insert("matterId".to_owned(), json!(matter_id));
-        params.insert("revision".to_owned(), json!(revision));
-        if let Some(br) = brief_revision {
-            params.insert("briefRevision".to_owned(), json!(br));
-        }
-        params.insert("operationId".to_owned(), json!(operation_id));
-        params.insert("reason".to_owned(), json!(reason));
-        params.insert("version".to_owned(), json!(1));
-        self.inner
-            .request("project.matter.reopen", Value::Object(params))
-            .await
+    ) -> Result<peer_contract::responses::MatterMutation, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectMatterReopen>(
+            &peer_contract::params::ProjectMatterReopenParams {
+                workspace_id: Some(workspace_id.into()),
+                matter_id: Some(matter_id.into()),
+                revision: Some(revision),
+                brief_revision,
+                operation_id: Some(operation_id.into()),
+                reason: Some(reason.into()),
+                version: Some(1),
+            },
+        )
+        .await
     }
 
     /// Requests a revision pass on a Matter (`project.matter.request_revision`).
     pub async fn matter_request_revision(
         &self,
         req: &MatterRequestRevisionRequest,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.matter.request_revision",
-                json!({
-                    "workspaceId": req.workspace_id,
-                    "matterId": req.matter_id,
-                    "expectedRevision": req.expected_revision,
-                    "body": req.body,
-                    "mustFix": req.must_fix,
-                    "operationId": req.operation_id,
-                    "version": 1,
-                }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::MatterMutation, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectMatterRequestRevision>(&Versioned::new(
+            req.clone(),
+        ))
+        .await
     }
 
     /// Hands off Matter execution to another configured runtime engine (`project.matter.handoff_runtime`).
     pub async fn matter_handoff_runtime(
         &self,
         req: &MatterHandoffRuntimeRequest,
-    ) -> Result<Value, LocalCoreError> {
-        let mut params = serde_json::Map::new();
-        params.insert("workspaceId".to_owned(), json!(req.workspace_id));
-        params.insert("matterId".to_owned(), json!(req.matter_id));
-        params.insert("operationId".to_owned(), json!(req.operation_id));
-        params.insert("targetRuntime".to_owned(), json!(req.target_runtime));
-        params.insert("instruction".to_owned(), json!(req.instruction));
-        let preview=self.inner.request("project.matter.handoff_runtime_preview",json!({"workspaceId":req.workspace_id,"matterId":req.matter_id,"version":1,"targetRuntime":req.target_runtime})).await?;
-        let token = preview["previewToken"]
-            .as_str()
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or_else(|| LocalCoreError::Protocol {
-                message: "handoff preview unavailable".into(),
-            })?;
-        params.insert("previewToken".into(), json!(token));
-        let rev = req
-            .revision
-            .filter(|n| *n > 0)
-            .ok_or_else(|| LocalCoreError::Protocol {
-                message: "stale handoff".into(),
-            })?;
-        params.insert("revision".into(), json!(rev));
-        params.insert("version".to_owned(), json!(1));
-        self.inner
-            .request("project.matter.handoff_runtime", Value::Object(params))
-            .await
+    ) -> Result<peer_contract::responses::MatterMutation, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectMatterHandoffRuntime>(&Versioned::new(
+            req.clone(),
+        ))
+        .await
     }
 
     /// Resolves managed worktree delivery / integration / conflict actions (`project.worktree.handoff_resolve`).
     pub async fn worktree_handoff_resolve(
         &self,
         req: &MatterWorktreeHandoffRequest,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.worktree.handoff_resolve",
-                json!({
-                    "workspaceId": req.workspace_id,
-                    "matterId": req.matter_id,
-                    "operationId": req.operation_id,
-                    "action": req.action,
-                    "cleanup_worktree": req.cleanup_worktree,
-                }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::WorktreeResolution, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectWorktreeHandoffResolve>(
+            &peer_contract::params::ProjectWorktreeHandoffResolveParams {
+                workspace_id: req.workspace_id.clone(),
+                matter_id: req.matter_id.clone(),
+                operation_id: req.operation_id.clone(),
+                action: req.action.clone(),
+                cleanup_worktree: Some(req.cleanup_worktree),
+            },
+        )
+        .await
+    }
+
+    /// Retries Matter finalization follow-up (`project.matter.retry_finalization`).
+    pub async fn matter_retry_finalization(
+        &self,
+        workspace_id: &str,
+        matter_id: &str,
+        operation_id: &str,
+    ) -> Result<peer_contract::responses::MatterMutation, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectMatterRetryFinalization>(
+            &peer_contract::params::ProjectMatterRetryFinalizationParams {
+                workspace_id: Some(workspace_id.to_owned()),
+                matter_id: Some(matter_id.to_owned()),
+                operation_id: Some(operation_id.to_owned()),
+                version: Some(1),
+            },
+        )
+        .await
     }
 
     // ── Wave 3: Workbench FS, External Preview Gate, Git, Pages, ResourceEdit & OpenUI ──
@@ -1599,16 +1131,17 @@ impl PeerRpcClient {
         abs_path: &str,
         workspace_root: Option<&str>,
     ) -> Result<ReadDirResponse, LocalCoreError> {
-        let mut params = serde_json::Map::new();
-        params.insert("absPath".to_owned(), json!(abs_path));
-        if let Some(root) = workspace_root {
-            params.insert("workspaceRoot".to_owned(), json!(root));
-        }
-        let raw = self
-            .inner
-            .request("fs.read_dir", Value::Object(params))
+        let dir = self
+            .call::<peer_contract::registry::FsReadDir>(&peer_contract::params::FsReadDirParams {
+                abs_path: Some(abs_path.into()),
+                workspace_root: workspace_root.map(str::to_owned),
+                document_reference: None,
+            })
             .await?;
-        Ok(decode_read_dir(&raw, workspace_root.unwrap_or(abs_path)))
+        Ok(workbench::decode_read_dir(
+            dir,
+            workspace_root.unwrap_or(abs_path),
+        ))
     }
 
     /// Reads a scoped workspace file or approved external preview file (`file.read`).
@@ -1618,19 +1151,16 @@ impl PeerRpcClient {
         workspace_root: Option<&str>,
         preview_token: Option<&str>,
     ) -> Result<ReadFileResponse, LocalCoreError> {
-        let mut params = serde_json::Map::new();
-        params.insert("absPath".to_owned(), json!(abs_path));
-        if let Some(root) = workspace_root {
-            params.insert("workspaceRoot".to_owned(), json!(root));
-        }
-        if let Some(token) = preview_token {
-            params.insert("previewToken".to_owned(), json!(token));
-        }
-        let raw = self
-            .inner
-            .request("file.read", Value::Object(params))
+        let file = self
+            .call::<peer_contract::registry::FileRead>(
+                &peer_contract::params::FileReadParams::File(peer_contract::params::FileLookup {
+                    abs_path: abs_path.into(),
+                    workspace_root: workspace_root.map(str::to_owned),
+                    preview_token: preview_token.map(str::to_owned),
+                }),
+            )
             .await?;
-        Ok(decode_file_read(&raw))
+        Ok(workbench::decode_file_read(file))
     }
 
     /// Requests or confirms a one-time external read-only preview token (`file.request_preview`).
@@ -1640,24 +1170,21 @@ impl PeerRpcClient {
         conversation_id: &str,
         path: &str,
         challenge: Option<&str>,
-    ) -> Result<Value, LocalCoreError> {
-        let mut params = serde_json::Map::new();
-        params.insert(
-            "reference".to_owned(),
-            json!({
-                "workspaceId": workspace_id,
-                "path": path,
-                "kind": "file",
-            }),
-        );
-        params.insert("senderId".into(), json!("nsh-workbench"));
-        params.insert("conversationId".to_owned(), json!(conversation_id));
-        if let Some(ch) = challenge {
-            params.insert("challenge".to_owned(), json!(ch));
-        }
-        self.inner
-            .request("file.request_preview", Value::Object(params))
-            .await
+    ) -> Result<peer_contract::responses::PreviewResult, LocalCoreError> {
+        self.call::<peer_contract::registry::FileRequestPreview>(
+            &peer_contract::params::FileRequestPreviewParams {
+                sender_id: "nsh-workbench".into(),
+                conversation_id: conversation_id.into(),
+                challenge: challenge.map(str::to_owned),
+                reference: peer_contract::params::FileReference {
+                    workspace_link: None,
+                    workspace_id: workspace_id.into(),
+                    path: path.into(),
+                    kind: "file".into(),
+                },
+            },
+        )
+        .await
     }
 
     /// Reads Git diff patch for a workspace file (`git.diff`).
@@ -1667,23 +1194,15 @@ impl PeerRpcClient {
         rel_path: Option<&str>,
         comparison: Option<&str>,
     ) -> Result<String, LocalCoreError> {
-        let mut params = serde_json::Map::new();
-        params.insert("workspaceRoot".to_owned(), json!(workspace_root));
-        if let Some(rp) = rel_path {
-            params.insert("relPath".to_owned(), json!(rp));
-        }
-        if let Some(cmp) = comparison {
-            params.insert("comparison".to_owned(), json!(cmp));
-        }
         let raw = self
-            .inner
-            .request("git.diff", Value::Object(params))
+            .call::<peer_contract::registry::GitDiff>(&peer_contract::params::GitDiffParams {
+                workspace_root: Some(workspace_root.into()),
+                rel_path: rel_path.map(str::to_owned),
+                comparison: comparison.map(str::to_owned),
+                document_reference: None,
+            })
             .await?;
-        Ok(raw
-            .get("diffText")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned())
+        Ok(raw.diff_text.unwrap_or_default())
     }
 
     /// Reads Git diff patch across a commit range (`git.diff_range`).
@@ -1693,28 +1212,29 @@ impl PeerRpcClient {
         from_ref: &str,
         to_ref: Option<&str>,
     ) -> Result<String, LocalCoreError> {
-        let mut params = serde_json::Map::new();
-        params.insert("workspaceRoot".to_owned(), json!(workspace_root));
-        params.insert("fromRef".to_owned(), json!(from_ref));
-        if let Some(tr) = to_ref {
-            params.insert("toRef".to_owned(), json!(tr));
-        }
         let raw = self
-            .inner
-            .request("git.diff_range", Value::Object(params))
+            .call::<peer_contract::registry::GitDiffRange>(
+                &peer_contract::params::GitDiffRangeParams {
+                    workspace_root: Some(workspace_root.into()),
+                    from_ref: Some(from_ref.into()),
+                    to_ref: to_ref.map(str::to_owned),
+                },
+            )
             .await?;
-        Ok(raw
-            .get("diffText")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned())
+        Ok(raw.diff_text.unwrap_or_default())
     }
 
     /// Reads project Git status summary (`project.git.status`).
-    pub async fn project_git_status(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("project.git.status", json!({ "workspaceId": workspace_id }))
-            .await
+    pub async fn project_git_status(
+        &self,
+        workspace_id: &str,
+    ) -> Result<peer_contract::responses::GitStatus, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectGitStatus>(
+            &peer_contract::params::ProjectGitStatusParams {
+                workspace_id: Some(workspace_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Lists versioned Pages (`page.list`).
@@ -1722,12 +1242,12 @@ impl PeerRpcClient {
         &self,
         owner_bot_id: Option<&str>,
     ) -> Result<Vec<WorkbenchPageSummary>, LocalCoreError> {
-        let params = match owner_bot_id {
-            Some(owner) => json!({ "botId": owner, "kind":"document" }),
-            None => json!({}),
-        };
-        let raw = self.inner.request("page.list", params).await?;
-        Ok(decode_page_list(&raw))
+        let raw = self
+            .call::<peer_contract::registry::PageList>(&peer_contract::params::PageListParams {
+                owner_bot_id: owner_bot_id.map(str::to_owned),
+            })
+            .await?;
+        Ok(decode_page_list(raw))
     }
 
     /// Reads a Page body at optional historical revision (`page.get`).
@@ -1735,24 +1255,32 @@ impl PeerRpcClient {
         &self,
         page_id: &str,
         revision: Option<u64>,
-    ) -> Result<Value, LocalCoreError> {
-        let mut params = serde_json::Map::new();
-        params.insert("pageId".to_owned(), json!(page_id));
-        if let Some(rev) = revision {
-            params.insert("revision".to_owned(), json!(rev));
-        }
-        self.inner.request("page.get", Value::Object(params)).await
+    ) -> Result<peer_contract::responses::PageContent, LocalCoreError> {
+        self.call::<peer_contract::registry::PageGet>(&peer_contract::params::PageGetParams {
+            page_id: Some(page_id.into()),
+            revision,
+        })
+        .await
     }
 
     /// Lists revision history for a Page (`page.revisions`).
-    pub async fn page_revisions(&self, page_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("page.revisions", json!({ "pageId": page_id }))
-            .await
+    pub async fn page_revisions(
+        &self,
+        page_id: &str,
+    ) -> Result<peer_contract::responses::PageHistory, LocalCoreError> {
+        self.call::<peer_contract::registry::PageRevisions>(
+            &peer_contract::params::PageRevisionsParams {
+                page_id: Some(page_id.to_owned()),
+            },
+        )
+        .await
     }
 
-    pub async fn resource_edit_list(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner.request("resource_edit.list",json!({"senderId":"nsh-workbench","senderRole":"main","request":{"workspaceId":workspace_id}})).await
+    pub async fn resource_edit_list(
+        &self,
+        workspace_id: &str,
+    ) -> Result<peer_contract::responses::EditList, LocalCoreError> {
+        self.checked_request::<peer_contract::registry::ResourceEditList>(json!({"senderId":"nsh-workbench","senderRole":"main","request":{"workspaceId":workspace_id}})).await
     }
     pub async fn interactive_read_state(
         &self,
@@ -1760,158 +1288,223 @@ impl PeerRpcClient {
         conversation_id: &str,
         result_id: &str,
         content_version: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "interactive_results.read_state",
-                json!({
-                    "reference": {
-                        "owner": {
-                            "workspaceId": workspace_id,
-                            "conversationId": conversation_id,
-                        },
-                        "resultId": result_id,
-                        "contentVersion": content_version,
-                    }
-                }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::InteractiveRead, LocalCoreError> {
+        self.call::<peer_contract::registry::InteractiveResultsReadState>(
+            &peer_contract::params::InteractiveResultsReadStateParams {
+                reference: peer_contract::params::ResultReference {
+                    owner: peer_contract::params::ResultOwner {
+                        workspace_id: workspace_id.into(),
+                        conversation_id: conversation_id.into(),
+                    },
+                    result_id: result_id.into(),
+                    content_version: content_version.into(),
+                },
+            },
+        )
+        .await
     }
 
     // ── Wave 4: Settings, Runtimes, Providers, OAuth, Routing, Usage, Security, Remote, Bot Profile, Automations, Skills/MCP, Search ──
 
     /// Updates arbitrary settings fields (`settings.update`).
-    pub async fn update_settings_patch(&self, patch: Value) -> Result<Value, LocalCoreError> {
-        self.inner.request("settings.update", patch).await
+    pub async fn update_settings_patch(
+        &self,
+        patch: Value,
+    ) -> Result<peer_contract::responses::UserSettings, LocalCoreError> {
+        self.checked_request::<peer_contract::registry::SettingsUpdate>(patch)
+            .await
     }
 
     /// Sets UI display locale (`locale.set`).
-    pub async fn set_locale(&self, locale: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("locale.set", json!({ "locale": locale }))
-            .await
+    pub async fn set_locale(
+        &self,
+        locale: &str,
+    ) -> Result<peer_contract::responses::SessionLocale, LocalCoreError> {
+        self.call::<peer_contract::registry::LocaleSet>(&peer_contract::params::LocaleSetParams {
+            locale: Some(locale.to_owned()),
+        })
+        .await
     }
 
     /// Reads redacted developer diagnostics (`developer_settings.diagnostics`).
-    pub async fn developer_diagnostics(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("developer_settings.diagnostics", json!({}))
-            .await
+    pub async fn developer_diagnostics(
+        &self,
+    ) -> Result<peer_contract::responses::DeveloperDiagnostics, LocalCoreError> {
+        self.call::<peer_contract::registry::DeveloperSettingsDiagnostics>(
+            &peer_contract::wire::Empty {},
+        )
+        .await
     }
 
     /// Lists runtime manifests (`runtime.manifests.list`).
-    pub async fn runtime_manifests_list(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("runtime.manifests.list", json!({})).await
+    pub async fn runtime_manifests_list(
+        &self,
+    ) -> Result<peer_contract::wire::ManifestCatalog, LocalCoreError> {
+        self.call::<peer_contract::registry::RuntimeManifestsList>(&peer_contract::wire::Empty {})
+            .await
     }
 
     /// Lists runtime instances (`runtime.instances.list`).
-    pub async fn runtime_instances_list(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("runtime.instances.list", json!({})).await
+    pub async fn runtime_instances_list(
+        &self,
+    ) -> Result<peer_contract::wire::Instances, LocalCoreError> {
+        self.call::<peer_contract::registry::RuntimeInstancesList>(&peer_contract::wire::Empty {})
+            .await
     }
 
-    pub async fn runtime_upsert(
-        &self,
-        revision: u64,
-        instance: Value,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "runtime.instances.upsert",
-                json!({"expectedRevision":revision,"instance":instance}),
-            )
-            .await
-    }
-    pub async fn runtime_delete(&self, revision: u64, id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "runtime.instances.delete",
-                json!({"expectedRevision":revision,"instanceId":id}),
-            )
-            .await
-    }
     /// Sets default runtime instance (`runtime.instances.setDefault`).
     pub async fn runtime_set_default(
         &self,
         instance_id: &str,
         expected_revision: Option<u64>,
-    ) -> Result<Value, LocalCoreError> {
-        let mut map = serde_json::Map::new();
-        map.insert("instanceId".to_owned(), json!(instance_id));
-        if let Some(rev) = expected_revision {
-            map.insert("expectedRevision".to_owned(), json!(rev));
-        }
-        self.inner
-            .request("runtime.instances.setDefault", Value::Object(map))
-            .await
+    ) -> Result<peer_contract::runtime_manifest::RuntimeInstanceMutationResult, LocalCoreError>
+    {
+        self.call::<peer_contract::registry::RuntimeInstancesSetDefault>(
+            &peer_contract::params::RuntimeInstancesSetDefaultParams {
+                instance_id: Some(instance_id.into()),
+                expected_revision,
+            },
+        )
+        .await
     }
 
     /// Probes all configured & discovered runtime instances (`runtime.instances.probe`).
-    pub async fn runtime_instances_probe_all(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("runtime.instances.probe", json!({ "all": true }))
-            .await
-    }
-
-    pub async fn probe_instance(&self, id: &str) -> Result<Value, LocalCoreError> {
-        self.read_domain("runtime.instances.probe", json!({"instanceId":id}))
-            .await
+    pub async fn runtime_instances_probe_all(
+        &self,
+    ) -> Result<peer_contract::runtime_manifest::RuntimeInstancesProbeResult, LocalCoreError> {
+        self.call::<peer_contract::registry::RuntimeInstancesProbe>(
+            &peer_contract::params::RuntimeInstancesProbeParams {
+                all: Some(true),
+                instance_id: None,
+            },
+        )
+        .await
     }
 
     /// Reads runtime process pool status (`runtime.pool.status`).
-    pub async fn runtime_pool_status(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("runtime.pool.status", json!({})).await
+    pub async fn runtime_pool_status(
+        &self,
+    ) -> Result<peer_contract::runtime_manifest::RuntimePoolStatus, LocalCoreError> {
+        self.call::<peer_contract::registry::RuntimePoolStatus>(&peer_contract::wire::Empty {})
+            .await
     }
 
     /// Probes a runtime kind (`runtime.probe`).
-    pub async fn runtime_probe(&self, kind: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("runtime.probe", json!({ "kind": kind }))
-            .await
+    pub async fn runtime_probe(
+        &self,
+        kind: &str,
+    ) -> Result<peer_contract::responses::ProbeResult, LocalCoreError> {
+        self.call::<peer_contract::registry::RuntimeProbe>(
+            &peer_contract::params::RuntimeProbeParams {
+                kind: Some(kind.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Installs a managed runtime (`runtime.install`).
     pub async fn runtime_install(
         &self,
         manifest_id: &str,
-        operation: &str,
-        force: bool,
-    ) -> Result<Value, LocalCoreError> {
-        let mut payload = json!({ "manifestId": manifest_id,"operationId":operation });
-        if force {
-            payload["forceReinstall"] = json!(true);
-        }
-        self.inner
-            .request_with_timeout("runtime.install", payload, Duration::from_secs(300))
-            .await
+        operation_id: &str,
+        force_reinstall: bool,
+    ) -> Result<peer_contract::responses::InstallOutcome, LocalCoreError> {
+        self.call::<peer_contract::registry::RuntimeInstall>(
+            &peer_contract::params::RuntimeInstallParams {
+                manifest_id: Some(manifest_id.to_owned()),
+                operation_id: Some(operation_id.to_owned()),
+                force_reinstall: force_reinstall.then_some(true),
+            },
+        )
+        .await
+    }
+
+    pub async fn runtime_upsert(
+        &self,
+        revision: u64,
+        instance: peer_contract::runtime_manifest::RuntimeInstanceSettings,
+    ) -> Result<peer_contract::runtime_manifest::RuntimeInstanceUpsertResult, LocalCoreError> {
+        self.call::<peer_contract::registry::RuntimeInstancesUpsert>(
+            &peer_contract::runtime_manifest::RuntimeInstanceUpsertInput {
+                expected_revision: Some(revision),
+                instance,
+            },
+        )
+        .await
+    }
+
+    pub async fn runtime_delete(
+        &self,
+        revision: u64,
+        id: &str,
+    ) -> Result<peer_contract::runtime_manifest::RuntimeInstanceMutationResult, LocalCoreError>
+    {
+        self.call::<peer_contract::registry::RuntimeInstancesDelete>(
+            &peer_contract::runtime_manifest::RuntimeInstanceMutationInput {
+                expected_revision: Some(revision),
+                instance_id: id.to_owned(),
+            },
+        )
+        .await
+    }
+
+    pub async fn probe_instance(
+        &self,
+        id: &str,
+    ) -> Result<peer_contract::runtime_manifest::RuntimeInstancesProbeResult, LocalCoreError> {
+        self.call::<peer_contract::registry::RuntimeInstancesProbe>(
+            &peer_contract::params::RuntimeInstancesProbeParams {
+                all: None,
+                instance_id: Some(id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Releases idle runtime pool processes (`runtime.pool.release`).
-    pub async fn runtime_pool_release_all(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("runtime.pool.release", json!({ "all": true }))
-            .await
+    pub async fn runtime_pool_release_all(
+        &self,
+    ) -> Result<peer_contract::runtime_manifest::RuntimePoolReleaseResult, LocalCoreError> {
+        self.call::<peer_contract::registry::RuntimePoolRelease>(
+            &peer_contract::params::RuntimePoolReleaseParams { all: Some(true) },
+        )
+        .await
     }
 
     /// Lists configured LLM providers (`classic.llm.providers.list`).
-    pub async fn llm_providers_list(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("classic.llm.providers.list", json!({}))
-            .await
+    pub async fn llm_providers_list(
+        &self,
+    ) -> Result<Vec<peer_contract::responses::Provider>, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicLlmProvidersList>(
+            &peer_contract::wire::Empty {},
+        )
+        .await
     }
 
     /// Lists all configured LLM provider channel groups including empty channels (`classic.llm.providers.groups`).
-    pub async fn llm_providers_groups(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("classic.llm.providers.groups", json!({}))
-            .await
+    pub async fn llm_providers_groups(
+        &self,
+    ) -> Result<Vec<peer_contract::responses::Provider>, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicLlmProvidersGroups>(
+            &peer_contract::wire::Empty {},
+        )
+        .await
     }
 
     /// Lists normalized Peer Core model catalog entries (`classic.llm.catalog`).
-    pub async fn llm_catalog(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("classic.llm.catalog", json!({})).await
+    pub async fn llm_catalog(
+        &self,
+    ) -> Result<Vec<peer_contract::model_catalog::ModelCatalogEntry>, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicLlmCatalog>(&peer_contract::wire::Empty {})
+            .await
     }
 
     /// Adds an LLM provider (`classic.llm.providers.add`).
-    pub async fn llm_provider_add(&self, payload: Value) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("classic.llm.providers.add", payload)
+    pub async fn llm_provider_add(
+        &self,
+        payload: Value,
+    ) -> Result<peer_contract::responses::Provider, LocalCoreError> {
+        self.checked_request::<peer_contract::registry::ClassicLlmProvidersAdd>(payload)
             .await
     }
 
@@ -1920,57 +1513,72 @@ impl PeerRpcClient {
         &self,
         group_id: &str,
         patch: Value,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "classic.llm.providers.add_model",
-                json!({ "groupId": group_id, "patch": patch }),
-            )
-            .await
+    ) -> Result<Vec<peer_contract::responses::Provider>, LocalCoreError> {
+        self.checked_request::<peer_contract::registry::ClassicLlmProvidersAddModel>(
+            json!({ "groupId": group_id, "patch": patch }),
+        )
+        .await
     }
 
     /// Updates an LLM provider (`classic.llm.providers.update`).
-    pub async fn llm_provider_update(&self, payload: Value) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("classic.llm.providers.update", payload)
+    pub async fn llm_provider_update(
+        &self,
+        payload: Value,
+    ) -> Result<peer_contract::responses::Provider, LocalCoreError> {
+        self.checked_request::<peer_contract::registry::ClassicLlmProvidersUpdate>(payload)
             .await
     }
 
     /// Removes a single LLM model entry (`classic.llm.providers.remove`).
-    pub async fn llm_provider_remove(&self, provider_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("classic.llm.providers.remove", json!({ "id": provider_id }))
-            .await
+    pub async fn llm_provider_remove(
+        &self,
+        provider_id: &str,
+    ) -> Result<Vec<peer_contract::responses::Provider>, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicLlmProvidersRemove>(
+            &peer_contract::params::ClassicLlmProvidersRemoveParams {
+                id: Some(provider_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Removes an entire LLM provider channel group (`classic.llm.providers.remove_group`).
-    pub async fn llm_provider_remove_group(&self, group_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "classic.llm.providers.remove_group",
-                json!({ "groupId": group_id }),
-            )
-            .await
+    pub async fn llm_provider_remove_group(
+        &self,
+        group_id: &str,
+    ) -> Result<Vec<peer_contract::responses::Provider>, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicLlmProvidersRemoveGroup>(
+            &peer_contract::params::ClassicLlmProvidersRemoveGroupParams {
+                group_id: Some(group_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Marks one model config entry as the default Peer Core model (`classic.llm.providers.set_default`).
     pub async fn llm_provider_set_default(
         &self,
         provider_id: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "classic.llm.providers.set_default",
-                json!({ "id": provider_id }),
-            )
-            .await
+    ) -> Result<Vec<peer_contract::responses::Provider>, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicLlmProvidersSetDefault>(
+            &peer_contract::params::ClassicLlmProvidersSetDefaultParams {
+                id: Some(provider_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Tests LLM provider connectivity (`classic.llm.providers.test`).
-    pub async fn llm_provider_test(&self, provider_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("classic.llm.providers.test", json!({ "id": provider_id }))
-            .await
+    pub async fn llm_provider_test(
+        &self,
+        provider_id: &str,
+    ) -> Result<peer_contract::responses::ProviderTest, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicLlmProvidersTest>(
+            &peer_contract::params::ClassicLlmProvidersTestParams {
+                id: Some(provider_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Lists / refreshes remote models for a provider channel (`classic.llm.models.list`).
@@ -1978,115 +1586,103 @@ impl PeerRpcClient {
         &self,
         provider_id: &str,
         force: bool,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "classic.llm.models.list",
-                json!({ "id": provider_id, "force": force }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::ModelsResult, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicLlmModelsList>(
+            &peer_contract::params::ClassicLlmModelsListParams {
+                id: Some(provider_id.to_owned()),
+                force: Some(force),
+            },
+        )
+        .await
     }
 
     /// Starts an LLM OAuth session (`classic.llm.oauth.start`).
-    pub async fn llm_oauth_start(&self, payload: Value) -> Result<Value, LocalCoreError> {
-        self.inner.request("classic.llm.oauth.start", payload).await
+    pub async fn llm_oauth_start(
+        &self,
+        payload: Value,
+    ) -> Result<peer_contract::events::OAuthEvent, LocalCoreError> {
+        self.checked_request::<peer_contract::registry::ClassicLlmOauthStart>(payload)
+            .await
     }
 
     /// Cancels a pending LLM OAuth session (`classic.llm.oauth.cancel`).
     pub async fn llm_oauth_cancel(
         &self,
         session_id: Option<&str>,
-    ) -> Result<Value, LocalCoreError> {
-        let params = match session_id {
-            Some(id) => json!({ "sessionId": id }),
-            None => json!({}),
-        };
-        self.inner.request("classic.llm.oauth.cancel", params).await
+    ) -> Result<peer_contract::responses::OAuthCancelResult, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicLlmOauthCancel>(
+            &peer_contract::params::ClassicLlmOauthCancelParams {
+                session_id: session_id.map(str::to_owned),
+            },
+        )
+        .await
     }
 
     /// Reads pending LLM OAuth state (`classic.llm.oauth.pending`).
-    pub async fn llm_oauth_pending(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("classic.llm.oauth.pending", json!({}))
+    pub async fn llm_oauth_pending(
+        &self,
+    ) -> Result<Option<peer_contract::events::OAuthEvent>, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicLlmOauthPending>(&peer_contract::wire::Empty {})
             .await
     }
 
     /// Reads model routing config (`model_routing.get`).
-    pub async fn model_routing_get(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("model_routing.get", json!({})).await
+    pub async fn model_routing_get(
+        &self,
+    ) -> Result<peer_contract::responses::RoutingState, LocalCoreError> {
+        self.call::<peer_contract::registry::ModelRoutingGet>(&peer_contract::wire::Empty {})
+            .await
     }
 
     /// Updates model routing config (`model_routing.update`).
-    pub async fn model_routing_update(&self, patch: Value) -> Result<Value, LocalCoreError> {
-        self.inner.request("model_routing.update", patch).await
+    pub async fn model_routing_update(
+        &self,
+        patch: Value,
+    ) -> Result<peer_contract::responses::RoutingState, LocalCoreError> {
+        self.checked_request::<peer_contract::registry::ModelRoutingUpdate>(patch)
+            .await
     }
 
     /// Reads four-layer unified usage snapshot (`usage.snapshot`).
-    pub async fn usage_snapshot(&self) -> Result<Value, LocalCoreError> {
-        self.usage_snapshot_refresh(false).await
-    }
-
-    pub(crate) async fn usage_snapshot_refresh(
+    pub async fn usage_snapshot(
         &self,
-        force: bool,
-    ) -> Result<Value, LocalCoreError> {
-        self.read_domain("usage.snapshot", json!({"forceRefresh":force}))
-            .await
-    }
-
-    pub async fn usage_activity(
-        &self,
-        query: &usage::activity::ActivityQuery,
-    ) -> Result<Value, LocalCoreError> {
-        self.read_domain("usage.snapshot", query.params()).await
-    }
-    pub async fn usage_official(
-        &self,
-        group: Option<&str>,
-        force: bool,
-    ) -> Result<Value, LocalCoreError> {
-        let mut filters = json!({"limit":1});
-        if let Some(id) = group {
-            filters["groupId"] = json!(id);
-        }
-        self.read_domain("usage.snapshot",json!({"window":"30d","filters":filters,"includeLocalLedger":false,"refreshSubscription":group.is_some(),"refreshVendor":group.is_some(),"refreshRuntime":group.is_none(),"forceRefresh":force})).await
+    ) -> Result<peer_contract::wire::UsageSnapshot, LocalCoreError> {
+        self.call::<peer_contract::registry::ReadUsageSnapshot>(
+            &peer_contract::params::UsageSnapshotQueryParams::default(),
+        )
+        .await
     }
 
     /// Reads classic usage summary stats (`classic.usage.stats`).
-    pub async fn usage_stats(&self) -> Result<Value, LocalCoreError> {
+    pub async fn usage_stats(&self) -> Result<peer_contract::wire::UsageStats, LocalCoreError> {
         self.usage_stats_refresh(false).await
     }
 
-    pub(crate) async fn usage_stats_refresh(&self, force: bool) -> Result<Value, LocalCoreError> {
-        self.read_domain("classic.usage.stats", json!({"forceRefresh":force}))
-            .await
-    }
-
     /// Reads daily usage activity series (`classic.usage.daily`).
-    pub async fn usage_daily(&self, range: &str) -> Result<Value, LocalCoreError> {
-        self.usage_daily_refresh(range, false).await
-    }
-
-    pub(crate) async fn usage_daily_refresh(
+    pub async fn usage_daily(
         &self,
         range: &str,
-        force: bool,
-    ) -> Result<Value, LocalCoreError> {
-        self.read_domain(
-            "classic.usage.daily",
-            json!({ "range": range,"forceRefresh":force }),
+    ) -> Result<peer_contract::wire::DailyUsage, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicUsageDaily>(
+            &peer_contract::params::ClassicUsageDailyParams {
+                range: Some(range.to_owned()),
+                force_refresh: None,
+            },
         )
         .await
     }
 
     /// Reads ADR 142 channel budget (`classic.usage.channelBudget`).
-    pub async fn usage_channel_budget(&self, group_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "classic.usage.channelBudget",
-                json!({ "groupId": group_id }),
-            )
-            .await
+    pub async fn usage_channel_budget(
+        &self,
+        group_id: &str,
+    ) -> Result<peer_contract::responses::BudgetView, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicUsageChannelBudget>(
+            &peer_contract::params::ClassicUsageChannelBudgetParams {
+                group_id: Some(group_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Saves ADR 142 channel budget & billing calibration (`classic.usage.saveChannelBudget`).
@@ -2095,27 +1691,29 @@ impl PeerRpcClient {
         group_id: &str,
         revision: &str,
         config: Value,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "classic.usage.saveChannelBudget",
-                json!({
-                    "groupId": group_id,
-                    "revision": revision,
-                    "config": config,
-                }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::BudgetSaved, LocalCoreError> {
+        self.checked_request::<peer_contract::registry::ClassicUsageSaveChannelBudget>(json!({
+            "groupId": group_id,
+            "revision": revision,
+            "config": config,
+        }))
+        .await
     }
 
     /// Reads Vault summary (`vault.summary`).
-    pub async fn vault_summary(&self) -> Result<Value, LocalCoreError> {
-        self.inner.request("vault.summary", json!({})).await
+    pub async fn vault_summary(
+        &self,
+    ) -> Result<peer_contract::responses::VaultOverview, LocalCoreError> {
+        self.call::<peer_contract::registry::VaultSummary>(&peer_contract::wire::Empty {})
+            .await
     }
 
     /// Reads global rules (`vault.global_rules.get`).
-    pub async fn vault_global_rules_get(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("vault.global_rules.get", json!({})).await
+    pub async fn vault_global_rules_get(
+        &self,
+    ) -> Result<peer_contract::wire::GlobalRules, LocalCoreError> {
+        self.call::<peer_contract::registry::VaultGlobalRulesGet>(&peer_contract::wire::Empty {})
+            .await
     }
 
     /// Saves global rules (`vault.global_rules.set`).
@@ -2123,22 +1721,26 @@ impl PeerRpcClient {
         &self,
         content: &str,
         expected_revision: Option<&str>,
-    ) -> Result<Value, LocalCoreError> {
-        let mut map = serde_json::Map::new();
-        map.insert("content".to_owned(), json!(content));
-        if let Some(rev) = expected_revision
-            && !rev.is_empty()
-        {
-            map.insert("expectedRevision".to_owned(), json!(rev));
-        }
-        self.inner
-            .request("vault.global_rules.set", Value::Object(map))
-            .await
+    ) -> Result<peer_contract::responses::GlobalRulesSaved, LocalCoreError> {
+        self.call::<peer_contract::registry::VaultGlobalRulesSet>(
+            &peer_contract::params::VaultGlobalRulesSetParams {
+                content: content.into(),
+                expected_revision: expected_revision
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_owned),
+            },
+        )
+        .await
     }
 
     /// Lists Vault standing approval rules (`vault.rules.list`).
-    pub async fn vault_rules_list(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("vault.rules.list", json!({})).await
+    pub async fn vault_rules_list(
+        &self,
+    ) -> Result<peer_contract::responses::VaultRules, LocalCoreError> {
+        self.call::<peer_contract::registry::VaultRulesList>(
+            &peer_contract::params::VaultRulesListParams::default(),
+        )
+        .await
     }
 
     /// Revokes a standing approval rule (`vault.rules.revoke`).
@@ -2147,86 +1749,120 @@ impl PeerRpcClient {
         rule_id: &str,
         expected_revision: u64,
         operation_id: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "vault.rules.revoke",
-                json!({
-                    "ruleId": rule_id,
-                    "expectedRevision": expected_revision,
-                    "operationId": operation_id,
-                }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::RuleRevocation, LocalCoreError> {
+        self.call::<peer_contract::registry::VaultRulesRevoke>(
+            &peer_contract::params::VaultRulesRevokeParams {
+                rule_id: Some(rule_id.to_owned()),
+                expected_revision: Some(expected_revision),
+                operation_id: Some(operation_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Reads OS execution sandbox baseline status (`sandbox.status`).
-    pub async fn sandbox_status(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("sandbox.status", json!({})).await
-    }
-
-    /// Lists configured OS sandbox hooks (`sandbox.hooks.list`).
-    pub async fn sandbox_hooks_list(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("sandbox.hooks.list", json!({})).await
-    }
-
-    /// Reads Computer Use policy (`computerUse.policy.get`).
-    pub async fn computer_use_policy_get(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("computerUse.policy.get", json!({ "version": 1 }))
+    pub async fn sandbox_status(
+        &self,
+    ) -> Result<peer_contract::responses::SandboxReport, LocalCoreError> {
+        self.call::<peer_contract::registry::SandboxStatus>(&peer_contract::wire::Empty {})
             .await
     }
 
+    /// Lists configured OS sandbox hooks (`sandbox.hooks.list`).
+    pub async fn sandbox_hooks_list(
+        &self,
+    ) -> Result<peer_contract::responses::HookLayers, LocalCoreError> {
+        self.call::<peer_contract::registry::SandboxHooksList>(&peer_contract::wire::Empty {})
+            .await
+    }
+
+    /// Reads Computer Use policy (`computerUse.policy.get`).
+    pub async fn computer_use_policy_get(
+        &self,
+    ) -> Result<peer_contract::responses::PolicyResult, LocalCoreError> {
+        self.call::<peer_contract::registry::ComputerUsePolicyGet>(
+            &peer_contract::params::ComputerUsePolicyGetParams { version: Some(1) },
+        )
+        .await
+    }
+
     /// Updates Computer Use policy (`computerUse.policy.update`).
-    pub async fn computer_use_policy_update(&self, patch: Value) -> Result<Value, LocalCoreError> {
-        self.inner.request("computerUse.policy.update", patch).await
+    pub async fn computer_use_policy_update(
+        &self,
+        patch: Value,
+    ) -> Result<peer_contract::responses::PolicyResult, LocalCoreError> {
+        self.checked_request::<peer_contract::registry::ComputerUsePolicyUpdate>(patch)
+            .await
     }
 
     /// Triggers Computer Use immediate emergency stop (`computerUse.emergencyStop`)
     /// over the high-priority control lane so it is never queued behind active turns.
-    pub async fn computer_use_emergency_stop(&self) -> Result<Value, LocalCoreError> {
-        self.call_control("computerUse.emergencyStop", json!({ "version": 1 }))
-            .await
+    pub async fn computer_use_emergency_stop(
+        &self,
+    ) -> Result<peer_contract::responses::EmergencyStopped, LocalCoreError> {
+        self.call_control::<peer_contract::registry::ComputerUseEmergencyStop>(
+            &peer_contract::params::ComputerUseEmergencyStopParams { version: Some(1) },
+        )
+        .await
     }
 
     /// Reads ADR 155 mobile remote access status (`remoteAccess.status`).
-    pub async fn remote_access_status(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("remoteAccess.status", json!({})).await
+    pub async fn remote_access_status(
+        &self,
+    ) -> Result<peer_contract::responses::RemoteStatus, LocalCoreError> {
+        self.call::<peer_contract::registry::RemoteAccessStatus>(&peer_contract::wire::Empty {})
+            .await
     }
 
     /// Lists ADR 155 paired mobile devices (`remoteAccess.listDevices`).
-    pub async fn remote_access_list_devices(&self) -> Result<Value, LocalCoreError> {
-        self.read_domain("remoteAccess.listDevices", json!({}))
-            .await
+    pub async fn remote_access_list_devices(
+        &self,
+    ) -> Result<peer_contract::responses::DeviceList, LocalCoreError> {
+        self.call::<peer_contract::registry::RemoteAccessListDevices>(
+            &peer_contract::wire::Empty {},
+        )
+        .await
     }
 
     /// Updates ADR 155 remote access configuration (`remoteAccess.setConfig`).
-    pub async fn remote_access_set_config(&self, patch: Value) -> Result<Value, LocalCoreError> {
-        self.inner.request("remoteAccess.setConfig", patch).await
+    pub async fn remote_access_set_config(
+        &self,
+        patch: Value,
+    ) -> Result<peer_contract::responses::RemoteStatus, LocalCoreError> {
+        self.checked_request::<peer_contract::registry::RemoteAccessSetConfig>(patch)
+            .await
     }
 
     /// Creates a new ADR 155 mobile pairing QR session (`remoteAccess.createPairing`).
-    pub async fn remote_access_create_pairing(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("remoteAccess.createPairing", json!({}))
-            .await
+    pub async fn remote_access_create_pairing(
+        &self,
+    ) -> Result<peer_contract::responses::PairingOffer, LocalCoreError> {
+        self.call::<peer_contract::registry::RemoteAccessCreatePairing>(
+            &peer_contract::wire::Empty {},
+        )
+        .await
     }
 
     /// Revokes a paired ADR 155 mobile device (`remoteAccess.revokeDevice`).
     pub async fn remote_access_revoke_device(
         &self,
         device_id: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "remoteAccess.revokeDevice",
-                json!({ "deviceId": device_id }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::DeviceRevoked, LocalCoreError> {
+        self.call::<peer_contract::registry::RemoteAccessRevokeDevice>(
+            &peer_contract::params::RemoteAccessRevokeDeviceParams {
+                device_id: Some(device_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Updates a Bot profile (display name, description, avatar parts, runtime) (`project.profile.update`).
-    pub async fn update_bot_profile(&self, patch: Value) -> Result<Value, LocalCoreError> {
-        self.inner.request("project.profile.update", patch).await
+    pub async fn update_bot_profile(
+        &self,
+        patch: Value,
+    ) -> Result<peer_contract::responses::ProfileUpdated, LocalCoreError> {
+        self.checked_request::<peer_contract::registry::ProjectProfileUpdate>(patch)
+            .await
     }
 
     /// Creates a folder-bound project Bot (`project.bot.create` with `kind: "folder"`).
@@ -2235,89 +1871,25 @@ impl PeerRpcClient {
         display_name: &str,
         folder_path: &str,
     ) -> Result<BotMutationResponse, LocalCoreError> {
-        self.call_typed(
-            "project.bot.create",
-            json!({
-                "kind": "folder",
-                "displayName": display_name,
-                "workspacePath": folder_path,
-            }),
-        )
+        self.call::<peer_contract::registry::ProjectBotCreate>(&peer_contract::wire::CreateBot {
+            kind: "folder".into(),
+            display_name: display_name.into(),
+            folder_path: Some(folder_path.into()),
+        })
         .await
     }
 
     /// Lists Bot memories (`project.memory.list`).
-    pub async fn project_memory_list(&self, workspace_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.memory.list",
-                json!({ "workspaceId": workspace_id }),
-            )
-            .await
-    }
-
-    pub async fn bot_memory(&self, workspace_id: &str) -> Result<BotMemoryState, LocalCoreError> {
-        let (list, review) = tokio::try_join!(
-            self.project_memory_list(workspace_id),
-            self.inner.request(
-                "memory.candidates.list",
-                json!({"workspaceId":workspace_id})
-            )
-        )?;
-        let invalid = || LocalCoreError::Protocol {
-            message: "Invalid memory response".into(),
-        };
-        let policy = &list["policy"];
-        if list["ok"] != true {
-            return Err(invalid());
-        }
-        let mut state = BotMemoryState {
-            settings_revision: policy["settingsRevision"]
-                .as_str()
-                .ok_or_else(invalid)?
-                .into(),
-            profile_revision: policy["profileRevision"]
-                .as_str()
-                .ok_or_else(invalid)?
-                .into(),
-            global_memory_enabled: policy["globalEnabled"].as_bool().ok_or_else(invalid)?,
-            project_memory_enabled: policy["projectEnabled"].as_bool().ok_or_else(invalid)?,
-            ..Default::default()
-        };
-        for item in list["items"].as_array().ok_or_else(invalid)? {
-            state.items.push(BotMemoryEntry {
-                id: item["id"].as_str().ok_or_else(invalid)?.into(),
-                title: if item["scope"] == "global" {
-                    "全局记忆"
-                } else {
-                    "项目记忆"
-                }
-                .into(),
-                excerpt: item["text"].as_str().ok_or_else(invalid)?.into(),
-                updated_at: item["updatedAt"].as_str().unwrap_or_default().into(),
-                pinned: item["pinned"].as_bool().unwrap_or_default(),
-                source_file: if item["pinned"] == true {
-                    "已置顶"
-                } else {
-                    "已保存"
-                }
-                .into(),
-            });
-        }
-        if let Some(rows) = review["candidates"].as_array() {
-            for row in rows {
-                state.candidates.push(BotMemoryCandidate {
-                    candidate_id: row["id"].as_str().ok_or_else(invalid)?.into(),
-                    revision: row["revision"].as_u64().ok_or_else(invalid)?,
-                    topic: "记忆建议".into(),
-                    summary: row["text"].as_str().ok_or_else(invalid)?.into(),
-                    confidence_label: "待确认".into(),
-                });
-            }
-        } else if policy["useMemory"] == true {
-            return Err(invalid());
-        }
-        Ok(state)
+    pub async fn project_memory_list(
+        &self,
+        workspace_id: &str,
+    ) -> Result<peer_contract::responses::MemoryList, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectMemoryList>(
+            &peer_contract::params::ProjectMemoryListParams {
+                workspace_id: Some(workspace_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Updates Bot global/project memory switches (`project.memory.setSwitches`).
@@ -2327,17 +1899,25 @@ impl PeerRpcClient {
         global_enabled: bool,
         project_enabled: bool,
         memory: &BotMemoryState,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.memory.setSwitches",
-                json!({
-                    "workspaceId": workspace_id,
-                    "patch":{"globalEnabled":global_enabled,"projectEnabled":project_enabled},
-                    "expected":{"settingsRevision":memory.settings_revision,"profileRevision":memory.profile_revision},
+    ) -> Result<peer_contract::responses::MemorySwitches, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectMemorySetSwitches>(
+            &peer_contract::params::ProjectMemorySetSwitchesParams {
+                workspace_id: Some(workspace_id.to_owned()),
+                global_enabled: None,
+                project_enabled: None,
+                patch: Some(peer_contract::params::MemorySwitchesPatch {
+                    global_enabled: Some(global_enabled),
+                    project_enabled: Some(project_enabled),
+                    auto_curate: None,
+                    learn_preferences: None,
                 }),
-            )
-            .await
+                expected: Some(peer_contract::params::MemoryExpectedRevisions {
+                    settings_revision: Some(memory.settings_revision.clone()),
+                    profile_revision: Some(memory.profile_revision.clone()),
+                }),
+            },
+        )
+        .await
     }
 
     /// Resolves a pending memory candidate suggestion (`memory.candidates.resolve`).
@@ -2345,18 +1925,18 @@ impl PeerRpcClient {
         &self,
         workspace_id: &str,
         candidate_id: &str,
-        revision: u64,
+        expected_revision: u64,
         action: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "memory.candidates.resolve",
-                json!({
-                    "workspaceId": workspace_id,
-                    "id": candidate_id, "revision":revision, "choice":action,
-                }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::MemoryResolution, LocalCoreError> {
+        self.call::<peer_contract::registry::MemoryCandidatesResolve>(
+            &peer_contract::params::MemoryCandidatesResolveParams {
+                workspace_id: Some(workspace_id.to_owned()),
+                candidate_id: Some(candidate_id.to_owned()),
+                expected_revision: Some(expected_revision),
+                action: Some(action.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Cross-corpus Bot/Matter/Message/Memory search (`project.bot.search`).
@@ -2364,29 +1944,40 @@ impl PeerRpcClient {
         &self,
         workspace_id: &str,
         query: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.bot.search",
-                json!({ "workspaceId": workspace_id, "query": query }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::BotSearch, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectBotSearch>(
+            &peer_contract::params::ProjectBotSearchParams {
+                workspace_id: Some(workspace_id.to_owned()),
+                query: Some(query.to_owned()),
+            },
+        )
+        .await
     }
 
-    pub async fn proposal_metadata(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "classic.conversations.list",
-                json!({"includeMessageCount":false}),
-            )
-            .await
+    pub async fn proposal_metadata(
+        &self,
+    ) -> Result<Vec<peer_contract::responses::ConversationMeta>, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicConversationsList>(
+            &peer_contract::params::ClassicConversationsListParams {
+                include_message_count: Some(false),
+            },
+        )
+        .await
     }
     pub async fn act_on_proposal(
         &self,
         proposal: &AutomationProposalItem,
         approve: bool,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner.request("routine.proposal.act",json!({"conversationId":proposal.conversation_id,"proposalId":proposal.proposal_id,"fingerprint":proposal.fingerprint,"action":if approve{"confirm"}else{"cancel"}})).await
+    ) -> Result<peer_contract::responses::ProposalAction, LocalCoreError> {
+        self.call::<peer_contract::registry::RoutineProposalAct>(
+            &peer_contract::params::RoutineProposalActParams {
+                conversation_id: proposal.conversation_id.clone(),
+                proposal_id: proposal.proposal_id.clone(),
+                fingerprint: proposal.fingerprint.clone(),
+                action: if approve { "confirm" } else { "cancel" }.into(),
+            },
+        )
+        .await
     }
     pub async fn toggle_routine(
         &self,
@@ -2394,42 +1985,65 @@ impl PeerRpcClient {
         revision: u64,
         enabled: bool,
         operation: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner.request("routine.toggle",json!({"operationId":operation,"routineId":id,"expectedRevision":revision,"enabled":enabled})).await
+    ) -> Result<peer_contract::responses::RoutineMutation, LocalCoreError> {
+        self.call::<peer_contract::registry::RoutineToggle>(
+            &peer_contract::params::RoutineToggleParams {
+                operation_id: Some(operation.to_owned()),
+                routine_id: Some(id.to_owned()),
+                expected_revision: Some(revision),
+                enabled: Some(enabled),
+            },
+        )
+        .await
     }
-    pub async fn register_server(&self, record: &McpServerRecord) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "classic.mcp.connectAndRegister",
-                json!({"serverUrl":record.endpoint_or_command,"serverName":record.name}),
-            )
-            .await
+    pub async fn register_server(
+        &self,
+        record: &McpServerRecord,
+    ) -> Result<peer_contract::responses::McpConnection, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicMcpConnectAndRegister>(
+            &peer_contract::params::ClassicMcpConnectAndRegisterParams {
+                server_url: Some(record.endpoint_or_command.to_owned()),
+                server_name: Some(record.name.to_owned()),
+            },
+        )
+        .await
     }
     pub async fn finish_mcp_login(
         &self,
         server: &str,
         code: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "classic.mcp.oauthFinish",
-                json!({"serverId":server,"authorizationCode":code}),
-            )
-            .await
+    ) -> Result<peer_contract::responses::McpFinish, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicMcpOauthFinish>(
+            &peer_contract::params::ClassicMcpOauthFinishParams {
+                server_id: Some(server.to_owned()),
+                authorization_code: Some(code.to_owned()),
+            },
+        )
+        .await
     }
     /// Lists routines & read-only watches (`routine.list`).
-    pub async fn routines_list(&self) -> Result<Value, LocalCoreError> {
-        self.inner.request("routine.list", json!({})).await
+    pub async fn routines_list(
+        &self,
+    ) -> Result<peer_contract::responses::RoutinePage, LocalCoreError> {
+        self.call::<peer_contract::registry::RoutineList>(&peer_contract::wire::Empty {})
+            .await
     }
 
     /// Reads routine scheduler runtime state (`routine.runtime_state`).
-    pub async fn routines_runtime_state(&self) -> Result<Value, LocalCoreError> {
-        self.inner.request("routine.runtime_state", json!({})).await
+    pub async fn routines_runtime_state(
+        &self,
+    ) -> Result<peer_contract::responses::RoutineState, LocalCoreError> {
+        self.call::<peer_contract::registry::RoutineRuntimeState>(&peer_contract::wire::Empty {})
+            .await
     }
 
     /// Creates a routine (`routine.create`).
-    pub async fn routine_create(&self, payload: Value) -> Result<Value, LocalCoreError> {
-        self.inner.request("routine.create", payload).await
+    pub async fn routine_create(
+        &self,
+        payload: Value,
+    ) -> Result<peer_contract::responses::RoutineMutation, LocalCoreError> {
+        self.checked_request::<peer_contract::registry::RoutineCreate>(payload)
+            .await
     }
 
     /// Deletes a routine (`routine.delete`).
@@ -2438,18 +2052,16 @@ impl PeerRpcClient {
         routine_id: &str,
         expected_revision: u64,
         operation_id: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "routine.delete",
-                json!({
-                    "confirmed": true,
-                    "routineId": routine_id,
-                    "expectedRevision": expected_revision,
-                    "operationId": operation_id,
-                }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::RoutineMutation, LocalCoreError> {
+        self.call::<peer_contract::registry::RoutineDelete>(
+            &peer_contract::params::RoutineDeleteParams {
+                confirmed: Some(true),
+                routine_id: Some(routine_id.to_owned()),
+                expected_revision: Some(expected_revision),
+                operation_id: Some(operation_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Triggers an immediate routine run (`routine.run_now`).
@@ -2458,88 +2070,64 @@ impl PeerRpcClient {
         routine_id: &str,
         expected_revision: u64,
         operation_id: &str,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "routine.run_now",
-                json!({
-                    "routineId": routine_id,
-                    "expectedRevision": expected_revision,
-                    "operationId": operation_id,
-                }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::RoutineLaunch, LocalCoreError> {
+        self.call::<peer_contract::registry::RoutineRunNow>(
+            &peer_contract::params::RoutineRunNowParams {
+                routine_id: Some(routine_id.to_owned()),
+                expected_revision: Some(expected_revision),
+                operation_id: Some(operation_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Pauses or resumes the routine scheduler (`routine.set_runtime_paused`).
-    pub async fn routines_set_paused(&self, paused: bool) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("routine.set_runtime_paused", json!({ "paused": paused }))
-            .await
+    pub async fn routines_set_paused(
+        &self,
+        paused: bool,
+    ) -> Result<peer_contract::responses::RoutineState, LocalCoreError> {
+        self.call::<peer_contract::registry::RoutineSetRuntimePaused>(
+            &peer_contract::params::RoutineSetRuntimePausedParams {
+                paused: Some(paused),
+            },
+        )
+        .await
     }
 
-    pub async fn uninstall_skill(
-        &self,
-        id: &str,
-        path: Option<&str>,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "classic.skills.uninstall",
-                json!({"skillId":id,"workspacePath":path}),
-            )
-            .await
-    }
-    pub async fn uninstall_server(&self, id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("classic.mcp.uninstall", json!({"serverId":id}))
-            .await
-    }
-    pub async fn rebind_folder(&self, ws: &str, path: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "project.bot.rebindFolder",
-                json!({"workspaceId":ws,"workspacePath":path}),
-            )
-            .await
-    }
-    pub async fn domain_skills(&self, paths: &[String]) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("classic.skills.list", json!({"workspacePaths":paths}))
-            .await
-    }
-    pub async fn upload_skill(
-        &self,
-        b64: String,
-        path: Option<String>,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner.request("classic.skills.upload_zip",json!({"zipBase64":b64,"scope":if path.is_some(){"workspace"}else{"global"},"workspacePath":path})).await
-    }
-    pub async fn runs(&self, id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("routine.runs", json!({"routineId":id,"limit":10}))
-            .await
-    }
     /// Lists installed Skills (`classic.skills.list`).
-    pub async fn skills_list(&self) -> Result<Value, LocalCoreError> {
-        self.inner.request("classic.skills.list", json!({})).await
+    pub async fn skills_list(
+        &self,
+    ) -> Result<Vec<peer_contract::responses::InstalledSkill>, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicSkillsList>(
+            &peer_contract::params::ClassicSkillsListParams::default(),
+        )
+        .await
     }
 
     /// Enables or disables an installed Skill (`classic.skills.enable` / `disable`).
     pub async fn skill_set_enabled(
         &self,
         skill_id: &str,
-        path: Option<&str>,
+        workspace_path: Option<&str>,
         enabled: bool,
-    ) -> Result<Value, LocalCoreError> {
-        let method = if enabled {
-            "classic.skills.enable"
-        } else {
-            "classic.skills.disable"
-        };
-        self.inner
-            .request(method, json!({ "skillId": skill_id,"workspacePath":path }))
+    ) -> Result<Vec<peer_contract::responses::InstalledSkill>, LocalCoreError> {
+        if enabled {
+            self.call::<peer_contract::registry::ClassicSkillsEnable>(
+                &peer_contract::params::ClassicSkillsEnableParams {
+                    skill_id: Some(skill_id.into()),
+                    workspace_path: workspace_path.map(str::to_owned),
+                },
+            )
             .await
+        } else {
+            self.call::<peer_contract::registry::ClassicSkillsDisable>(
+                &peer_contract::params::ClassicSkillsDisableParams {
+                    skill_id: Some(skill_id.into()),
+                    workspace_path: workspace_path.map(str::to_owned),
+                },
+            )
+            .await
+        }
     }
 
     /// Queries SkillHub market (`classic.skills.skillhub_query`).
@@ -2547,13 +2135,14 @@ impl PeerRpcClient {
         &self,
         query: &str,
         page: u32,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "classic.skills.skillhub_query",
-                json!({ "query": query, "page": page }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::SkillPage, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicSkillsSkillhubQuery>(
+            &peer_contract::params::ClassicSkillsSkillhubQueryParams {
+                query: Some(query.to_owned()),
+                page: Some(u64::from(page)),
+            },
+        )
+        .await
     }
 
     /// Queries ADR 136 preserved Qoder Skill Market (`classic.skills.qoder_query`).
@@ -2561,13 +2150,14 @@ impl PeerRpcClient {
         &self,
         query: &str,
         page: u32,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "classic.skills.qoder_query",
-                json!({ "query": query, "page": page }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::SkillPage, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicSkillsQoderQuery>(
+            &peer_contract::params::ClassicSkillsQoderQueryParams {
+                query: Some(query.to_owned()),
+                page: Some(u64::from(page)),
+            },
+        )
+        .await
     }
 
     /// Installs a Skill from SkillHub (`classic.skills.skillhub_install`).
@@ -2575,27 +2165,14 @@ impl PeerRpcClient {
         &self,
         slug: &str,
         workspace_id: Option<&str>,
-    ) -> Result<Value, LocalCoreError> {
-        let parts: Vec<String> =
-            serde_json::from_str(slug).map_err(|_| LocalCoreError::Protocol {
-                message: "Missing skill identity".into(),
-            })?;
-        let [ns, name, version] = parts.as_slice() else {
-            return Err(LocalCoreError::Protocol {
-                message: "Incomplete skill identity".into(),
-            });
-        };
-        let mut map = serde_json::Map::new();
-        map.insert("namespace".into(), json!(ns));
-        map.insert("slug".into(), json!(name));
-        map.insert("version".into(), json!(version));
-        if let Some(ws) = workspace_id {
-            map.insert("scope".into(), json!("workspace"));
-            map.insert("workspaceId".into(), json!(ws));
-        }
-        self.inner
-            .request("classic.skills.skillhub_install", Value::Object(map))
-            .await
+    ) -> Result<peer_contract::responses::SkillInstallation, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicSkillsSkillhubInstall>(
+            &peer_contract::params::ClassicSkillsSkillhubInstallParams {
+                slug: Some(slug.into()),
+                workspace_id: workspace_id.filter(|w| !w.is_empty()).map(str::to_owned),
+            },
+        )
+        .await
     }
 
     /// Installs a Skill from ADR 136 Qoder Market (`classic.skills.qoder_install`).
@@ -2603,32 +2180,34 @@ impl PeerRpcClient {
         &self,
         slug: &str,
         workspace_id: Option<&str>,
-    ) -> Result<Value, LocalCoreError> {
-        let mut map = serde_json::Map::new();
-        map.insert("skillId".to_owned(), json!(slug));
-        if let Some(ws) = workspace_id
-            && !ws.is_empty()
-        {
-            map.insert("scope".into(), json!("workspace"));
-            map.insert("workspaceId".to_owned(), json!(ws));
-        }
-        self.inner
-            .request("classic.skills.qoder_install", Value::Object(map))
-            .await
+    ) -> Result<peer_contract::responses::SkillInstallation, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicSkillsQoderInstall>(
+            &peer_contract::params::ClassicSkillsQoderInstallParams {
+                slug: Some(slug.into()),
+                workspace_id: workspace_id.filter(|w| !w.is_empty()).map(str::to_owned),
+            },
+        )
+        .await
     }
 
     /// Lists installed MCP servers (`classic.mcp.listInstalled`).
-    pub async fn mcp_list_installed(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("classic.mcp.listInstalled", json!({}))
-            .await
+    pub async fn mcp_list_installed(
+        &self,
+    ) -> Result<peer_contract::responses::InstalledServers, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicMcpListInstalled>(
+            &peer_contract::wire::Empty {},
+        )
+        .await
     }
 
     /// Lists projected MCP tool manifests (`classic.mcp.listCapabilities`).
-    pub async fn mcp_list_capabilities(&self) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("classic.mcp.listCapabilities", json!({}))
-            .await
+    pub async fn mcp_list_capabilities(
+        &self,
+    ) -> Result<Vec<peer_contract::responses::McpCapability>, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicMcpListCapabilities>(
+            &peer_contract::wire::Empty {},
+        )
+        .await
     }
 
     /// Enables or disables an MCP server (`classic.mcp.setEnabled`).
@@ -2636,42 +2215,53 @@ impl PeerRpcClient {
         &self,
         server_id: &str,
         enabled: bool,
-    ) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "classic.mcp.setEnabled",
-                json!({ "serverId": server_id, "enabled": enabled }),
-            )
-            .await
+    ) -> Result<peer_contract::responses::McpServer, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicMcpSetEnabled>(
+            &peer_contract::params::ClassicMcpSetEnabledParams {
+                server_id: Some(server_id.to_owned()),
+                enabled: Some(enabled),
+            },
+        )
+        .await
     }
 
     /// Refreshes an MCP server manifest (`classic.mcp.refreshManifest`).
-    pub async fn mcp_refresh_manifest(&self, server_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request(
-                "classic.mcp.refreshManifest",
-                json!({ "serverId": server_id }),
-            )
-            .await
+    pub async fn mcp_refresh_manifest(
+        &self,
+        server_id: &str,
+    ) -> Result<peer_contract::responses::McpConnection, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicMcpRefreshManifest>(
+            &peer_contract::params::ClassicMcpRefreshManifestParams {
+                server_id: Some(server_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Starts OAuth authorization for an MCP server (`classic.mcp.oauthStart`).
-    pub async fn mcp_oauth_start(&self, server_id: &str) -> Result<Value, LocalCoreError> {
-        self.inner
-            .request("classic.mcp.oauthStart", json!({ "serverId": server_id }))
-            .await
+    pub async fn mcp_oauth_start(
+        &self,
+        server_id: &str,
+    ) -> Result<peer_contract::events::OAuthEvent, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicMcpOauthStart>(
+            &peer_contract::params::ClassicMcpOauthStartParams {
+                server_id: Some(server_id.to_owned()),
+            },
+        )
+        .await
     }
 
     /// Cancels an in-flight MCP OAuth session (`classic.mcp.oauthCancel`).
     pub async fn mcp_oauth_cancel(
         &self,
         session_id: Option<&str>,
-    ) -> Result<Value, LocalCoreError> {
-        let params = match session_id {
-            Some(id) => json!({ "sessionId": id }),
-            None => json!({}),
-        };
-        self.inner.request("classic.mcp.oauthCancel", params).await
+    ) -> Result<peer_contract::responses::OAuthCancelResult, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicMcpOauthCancel>(
+            &peer_contract::params::ClassicMcpOauthCancelParams {
+                session_id: session_id.map(str::to_owned),
+            },
+        )
+        .await
     }
 
     /// Installation requires shutdown of the shared daemon even if more clients are attached.
@@ -2697,91 +2287,535 @@ impl PeerRpcClient {
     }
 
     /// Gracefully shuts down the client (and isolated daemon if `shutdown_if_last`).
-    pub async fn shutdown_if_idle(&self) -> Result<(), LocalCoreError> {
-        self.inner.shutdown_if_idle().await
-    }
     pub async fn shutdown(&self, shutdown_if_last: bool) -> Result<(), LocalCoreError> {
         self.inner.shutdown(shutdown_if_last).await
     }
 
-    /// Validate the wire envelope before a partial settings projection can erase cached facts.
-    async fn read_domain(&self, method: &str, params: Value) -> Result<Value, LocalCoreError> {
-        let value = self.inner.request(method, params).await.inspect_err(|_| {
-            tracing::warn!(method, path = "$", "Core read unavailable");
-        })?;
-        let (path, valid) = match method {
-            "runtime.instances.list" => (
-                "instances[].manifestId",
-                value["instances"].as_array().is_some_and(|rows| {
-                    rows.iter().any(|row| row["instanceId"] == "peer-builtin")
-                        && rows
-                            .iter()
-                            .all(|r| r["manifestId"].is_string() && r["instanceId"].is_string())
-                }) && value["revision"].is_u64(),
-            ),
-            "runtime.manifests.list" => (
-                "manifests[].transport",
-                value["manifests"].as_array().is_some_and(|rows| {
-                    !rows.is_empty()
-                        && rows
-                            .iter()
-                            .all(|r| r["transport"].is_string() && r["id"].is_string())
-                }),
-            ),
-            "runtime.pool.status" => (
-                "slots[].state",
-                value["slots"].as_array().is_some_and(|rows| {
-                    rows.iter()
-                        .all(|r| matches!(r["state"].as_str(), Some("busy" | "idle")))
-                }),
-            ),
-            "runtime.instances.probe" => ("probes", value["probes"].is_array()),
-            "model_routing.get" => ("routing.roles", value["routing"]["roles"].is_object()),
-            "classic.usage.stats" => (
-                "totals.totalTokens",
-                value["totals"]["totalTokens"].is_number(),
-            ),
-            "classic.usage.daily" => ("days", value["days"].is_array()),
-            "usage.snapshot" => ("l1", value["l1"].is_object()),
-            "sandbox.status" => ("probe", value["probe"].is_object()),
-            "sandbox.hooks.list" => ("layers", value["layers"].is_array()),
-            "vault.rules.list" => ("items", value["items"].is_array()),
-            "vault.global_rules.get" => ("content", value["content"].is_string()),
-            "computerUse.policy.get" => ("policy.enabled", value["policy"]["enabled"].is_boolean()),
-            "remoteAccess.status" => ("enabled", value["enabled"].is_boolean()),
-            "remoteAccess.listDevices" => ("devices", value["devices"].is_array()),
-            "classic.llm.providers.groups"
-            | "classic.llm.providers.list"
-            | "classic.llm.catalog" => (
-                "$",
-                value.is_array()
-                    || value["items"].is_array()
-                    || value["models"].is_array()
-                    || value["providers"].is_array(),
-            ),
-            _ => ("$", value.is_object()),
-        };
-        if !valid {
-            tracing::warn!(method, path, "invalid Core response");
-            return Err(LocalCoreError::Protocol {
-                message: format!("invalid {method} response at {path}"),
-            });
-        }
-        Ok(value)
+    pub async fn shutdown_if_idle(&self) -> Result<(), LocalCoreError> {
+        self.inner.shutdown_if_idle().await
     }
 
-    async fn call_typed<T: DeserializeOwned>(
+    pub async fn activate_bot_host(&self) -> Result<(), LocalCoreError> {
+        let status = self
+            .call::<peer_contract::registry::ProjectBotHostConfigure>(
+                &peer_contract::responses::BotHostConfigureParams {
+                    enabled: true,
+                    proactivity: None,
+                    concurrency: None,
+                    heartbeat_interval_ms: None,
+                    interactive_results: None,
+                },
+            )
+            .await?;
+        if status.enabled && status.ok != Some(false) {
+            Ok(())
+        } else {
+            let message = [status.error_code, status.code, status.message, status.error]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Err(LocalCoreError::Protocol {
+                message: if message.is_empty() {
+                    "Bot host inactive".into()
+                } else {
+                    message
+                },
+            })
+        }
+    }
+
+    pub async fn project_folder(&self, id: &str) -> Result<String, LocalCoreError> {
+        let detail = self
+            .call::<peer_contract::registry::ProjectBotGet>(&peer_contract::wire::Workspace {
+                workspace_id: id.to_owned(),
+            })
+            .await?;
+        detail
+            .path
+            .filter(|p| {
+                !p.is_empty()
+                    && detail.ok
+                    && detail.item.as_ref().is_some_and(|i| i.workspace_id == id)
+            })
+            .ok_or_else(|| LocalCoreError::Protocol {
+                message: "Project folder unavailable".into(),
+            })
+    }
+
+    pub async fn roster_with_paths(
         &self,
-        method: &str,
-        params: Value,
-    ) -> Result<T, LocalCoreError> {
-        let value = self.inner.request(method, params).await?;
-        serde_path_to_error::deserialize(value).map_err(|err| {
-            tracing::warn!(method, path = %err.path(), "invalid Core response");
-            LocalCoreError::Protocol {
-                message: format!("failed decoding '{method}' at {}", err.path()),
+        prior: &[BotListItem],
+        changed: Option<&str>,
+    ) -> Result<Vec<BotListItem>, LocalCoreError> {
+        let mut items = self.list_bots().await?.items;
+        for item in &mut items {
+            if changed == Some(item.workspace_id.as_str()) && !item.is_global() {
+                item.path = self.project_folder(&item.workspace_id).await?;
+            } else if item.path.is_empty()
+                && let Some(old) = prior.iter().find(|b| b.workspace_id == item.workspace_id)
+            {
+                item.path.clone_from(&old.path);
             }
+        }
+        Ok(items)
+    }
+
+    pub(crate) async fn initial_roster(&self) -> Result<BootstrapSnapshot, LocalCoreError> {
+        self.bootstrap().await
+    }
+
+    pub async fn ingest_attachment_path(
+        &self,
+        ws: &str,
+        path: &str,
+        id: Option<&str>,
+        name: Option<&str>,
+        mime_type: Option<&str>,
+    ) -> Result<ComposerAttachmentPayload, String> {
+        let resp = self
+            .call::<peer_contract::registry::AttachmentsIngestPath>(
+                &peer_contract::responses::IngestAttachmentParams {
+                    workspace_id: ws.to_owned(),
+                    path: path.to_owned(),
+                    id: id.filter(|s| !s.trim().is_empty()).map(str::to_owned),
+                    name: name.filter(|s| !s.trim().is_empty()).map(str::to_owned),
+                    mime_type: mime_type
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .or(resp.code)
+                .unwrap_or_else(|| "INGEST_FAILED".into()));
+        }
+        resp.attachment
+            .ok_or_else(|| "INGEST_EMPTY_ATTACHMENT".into())
+    }
+
+    pub(crate) async fn ingest_selected_image(
+        &self,
+        ws: &str,
+        path: &str,
+    ) -> Option<(String, String)> {
+        let att = self
+            .ingest_attachment_path(ws, path, None, None, None)
+            .await
+            .ok()?;
+        if att.kind != AttachmentKind::Image {
+            return None;
+        }
+        Some((att.blob_digest?, att.mime_type))
+    }
+
+    pub async fn read_input_image(
+        &self,
+        workspace_id: &str,
+        digest: &str,
+        mime: &str,
+    ) -> Option<String> {
+        let resp = self
+            .call::<peer_contract::registry::ProjectBotReadInputImage>(
+                &peer_contract::responses::ReadInputImageParams {
+                    workspace_id: workspace_id.to_owned(),
+                    blob_digest: digest.to_owned(),
+                    mime_type: mime.to_owned(),
+                },
+            )
+            .await
+            .ok()?;
+        resp.ok
+            .then_some(resp.data_url)
+            .flatten()
+            .filter(|v| v.starts_with("data:image/"))
+    }
+
+    pub async fn retry_delivery(
+        &self,
+        workspace_id: &str,
+    ) -> Result<peer_contract::responses::BotRetried, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectBotRetry>(
+            &peer_contract::params::ProjectBotRetryParams {
+                workspace_id: Some(workspace_id.to_owned()),
+                turn_id: None,
+                delivery: Some(true),
+            },
+        )
+        .await
+    }
+
+    pub async fn new_group_conversation(
+        &self,
+        id: &str,
+        op: &str,
+    ) -> Result<GroupMutationResponse, LocalCoreError> {
+        self.call::<peer_contract::registry::GroupChatNewConversation>(
+            &peer_contract::GroupBoundary {
+                group_chat_id: id.to_owned(),
+                operation_id: op.to_owned(),
+                expected_revision: peer_contract::ExpectedRevision::Omitted,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn decision_detail(
+        &self,
+        req: &MatterGetRequest,
+    ) -> Result<Option<MatterDetailSnapshot>, LocalCoreError> {
+        self.matter_get(req).await
+    }
+
+    pub(crate) async fn older_activity(
+        &self,
+        ws: &str,
+        id: &str,
+        cursor: &str,
+        revision: u64,
+    ) -> Result<(Vec<MatterCollaborationEvent>, Option<String>), LocalCoreError> {
+        let params = Versioned::new(MatterQuery {
+            workspace_id: ws.to_owned(),
+            matter_id: id.to_owned(),
+            page: DetailPage {
+                after_seq: None,
+                activity_limit: 50,
+                run_limit: 1,
+                activity_cursor: Some(cursor.to_owned()),
+            },
+        });
+        let raw = self
+            .call::<peer_contract::registry::ProjectMatterGet>(&params)
+            .await?;
+        let detail = decode_matter_detail(ws, raw).ok_or_else(|| LocalCoreError::Protocol {
+            message: "stale activity cursor".into(),
+        })?;
+        if detail.revision != revision || detail.activity_cursor.as_deref() == Some(cursor) {
+            return Err(LocalCoreError::Protocol {
+                message: "stale activity cursor".into(),
+            });
+        }
+        Ok((detail.activities, detail.activity_cursor))
+    }
+
+    pub async fn fenced_checkouts(
+        &self,
+        ws: &str,
+    ) -> Result<peer_contract::responses::FencedCheckoutsResult, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectWorktreeListFencedCleanupCandidates>(
+            &peer_contract::wire::Workspace {
+                workspace_id: ws.to_owned(),
+            },
+        )
+        .await
+    }
+
+    pub async fn owner_remove_checkout(
+        &self,
+        ws: &str,
+        id: &str,
+        action: crate::state::CheckoutAction,
+    ) -> Result<peer_contract::responses::OwnerCheckoutResult, LocalCoreError> {
+        let (remove_directory, allow_dirty) = match action {
+            crate::state::CheckoutAction::RemoveDirectory { allow_dirty } => (true, allow_dirty),
+            crate::state::CheckoutAction::ClearRecord => (false, false),
+        };
+        self.call::<peer_contract::registry::ProjectWorktreeOwnerClearFenceAndRemove>(
+            &peer_contract::responses::OwnerRemoveCheckoutParams {
+                workspace_id: ws.to_owned(),
+                worktree_id: id.to_owned(),
+                owner_confirmed_no_live_process: true,
+                allow_dirty,
+                remove_directory,
+            },
+        )
+        .await
+    }
+
+    pub async fn review_worker_exit(
+        &self,
+        workspace: &str,
+        session: &str,
+    ) -> Result<peer_contract::responses::ClaimClosureResult, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectBotRequestClaimClosure>(
+            &peer_contract::responses::RequestClaimClosureParams {
+                workspace_id: workspace.to_owned(),
+                session_id: session.to_owned(),
+                claim_id: None,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn usage_snapshot_refresh(
+        &self,
+        force: bool,
+    ) -> Result<peer_contract::wire::UsageSnapshot, LocalCoreError> {
+        self.call::<peer_contract::registry::ReadUsageSnapshot>(
+            &peer_contract::params::UsageSnapshotQueryParams {
+                force_refresh: Some(force),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn usage_activity(
+        &self,
+        query: &usage::activity::ActivityQuery,
+    ) -> Result<peer_contract::wire::UsageSnapshot, LocalCoreError> {
+        self.call::<peer_contract::registry::ReadUsageSnapshot>(&query.params())
+            .await
+    }
+
+    pub async fn usage_official(
+        &self,
+        group: Option<&str>,
+        force: bool,
+    ) -> Result<peer_contract::wire::UsageSnapshot, LocalCoreError> {
+        self.call::<peer_contract::registry::ReadUsageSnapshot>(
+            &peer_contract::params::UsageSnapshotQueryParams {
+                window: Some("30d".into()),
+                filters: Some(peer_contract::params::UsageActivityFiltersParams {
+                    group_id: group.map(str::to_owned),
+                    limit: 1,
+                    ..Default::default()
+                }),
+                include_local_ledger: Some(false),
+                refresh_subscription: Some(group.is_some()),
+                refresh_vendor: Some(group.is_some()),
+                refresh_runtime: Some(group.is_none()),
+                force_refresh: Some(force),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn usage_stats_refresh(
+        &self,
+        force: bool,
+    ) -> Result<peer_contract::wire::UsageStats, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicUsageStats>(
+            &peer_contract::params::ClassicUsageStatsParams {
+                force_refresh: Some(force),
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn usage_daily_refresh(
+        &self,
+        range: &str,
+        force: bool,
+    ) -> Result<peer_contract::wire::DailyUsage, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicUsageDaily>(
+            &peer_contract::params::ClassicUsageDailyParams {
+                range: Some(range.to_owned()),
+                force_refresh: force.then_some(true),
+            },
+        )
+        .await
+    }
+
+    pub async fn bot_memory(&self, workspace_id: &str) -> Result<BotMemoryState, LocalCoreError> {
+        let ws_req = peer_contract::wire::Workspace {
+            workspace_id: workspace_id.to_owned(),
+        };
+        let (list, cands) = tokio::try_join!(
+            self.project_memory_list(workspace_id),
+            self.call::<peer_contract::registry::MemoryCandidatesList>(&ws_req),
+        )?;
+        if !list.ok {
+            return Err(LocalCoreError::Protocol {
+                message: "Invalid memory response".into(),
+            });
+        }
+        let policy = list.policy.as_ref();
+        let items = list
+            .items
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| BotMemoryEntry {
+                id: m.id.or(m.memory_id).unwrap_or_default(),
+                source_file: m.topic.or(m.scope).unwrap_or_default(),
+                title: m.kind.unwrap_or_default(),
+                excerpt: m.summary.or(m.content).or(m.text).unwrap_or_default(),
+                pinned: m.pinned.unwrap_or(false),
+                updated_at: m.updated_at.unwrap_or_default(),
+            })
+            .collect();
+        let candidates = cands
+            .items
+            .or(cands.candidates)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| BotMemoryCandidate {
+                revision: c.revision.unwrap_or_default(),
+                candidate_id: c.candidate_id,
+                topic: c.topic.unwrap_or_default(),
+                summary: c.summary.unwrap_or_default(),
+                confidence_label: c.confidence_label.or(c.confidence).unwrap_or_default(),
+            })
+            .collect();
+        Ok(BotMemoryState {
+            settings_revision: policy
+                .and_then(|p| p.settings_revision.clone())
+                .unwrap_or_default(),
+            profile_revision: policy
+                .and_then(|p| p.profile_revision.clone())
+                .unwrap_or_default(),
+            global_memory_enabled: policy.and_then(|p| p.global_enabled).unwrap_or(true),
+            project_memory_enabled: policy.and_then(|p| p.project_enabled).unwrap_or(true),
+            items,
+            candidates,
         })
+    }
+
+    pub async fn uninstall_skill(
+        &self,
+        id: &str,
+        path: Option<&str>,
+    ) -> Result<peer_contract::responses::UninstallSkillResult, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicSkillsUninstall>(
+            &peer_contract::responses::UninstallSkillParams {
+                skill_id: id.to_owned(),
+                workspace_path: path.map(str::to_owned),
+                active_workspace: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn uninstall_server(
+        &self,
+        id: &str,
+    ) -> Result<peer_contract::responses::UninstallMcpResult, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicMcpUninstall>(
+            &peer_contract::responses::UninstallMcpParams {
+                server_id: id.to_owned(),
+            },
+        )
+        .await
+    }
+
+    pub async fn rebind_folder(
+        &self,
+        ws: &str,
+        path: &str,
+    ) -> Result<peer_contract::responses::RebindFolderResult, LocalCoreError> {
+        self.call::<peer_contract::registry::ProjectBotRebindFolder>(
+            &peer_contract::responses::RebindFolderParams {
+                workspace_id: ws.to_owned(),
+                workspace_path: path.to_owned(),
+            },
+        )
+        .await
+    }
+
+    pub async fn domain_skills(
+        &self,
+        paths: &[String],
+    ) -> Result<Vec<peer_contract::responses::InstalledSkill>, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicSkillsList>(
+            &peer_contract::params::ClassicSkillsListParams {
+                workspace_paths: Some(paths.to_vec()),
+            },
+        )
+        .await
+    }
+
+    pub async fn upload_skill(
+        &self,
+        b64: String,
+        path: Option<String>,
+    ) -> Result<peer_contract::responses::SkillInstallation, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicSkillsUploadZip>(
+            &peer_contract::responses::UploadSkillZipParams {
+                zip_base64: b64,
+                scope: if path.is_some() {
+                    "workspace"
+                } else {
+                    "global"
+                }
+                .to_owned(),
+                workspace_path: path,
+            },
+        )
+        .await
+    }
+
+    pub async fn runs(
+        &self,
+        id: &str,
+    ) -> Result<peer_contract::responses::RoutineRunsResult, LocalCoreError> {
+        self.call::<peer_contract::registry::RoutineRuns>(
+            &peer_contract::responses::RoutineRunsParams {
+                routine_id: id.to_owned(),
+                limit: Some(10),
+            },
+        )
+        .await
+    }
+
+    // Dynamic patches still originate in state reducers. Reject a partial decode before
+    // dispatch: losing nulls, unknown fields or a revision would change the operation.
+    async fn checked_request<E: peer_contract::RpcEndpoint>(
+        &self,
+        patch: Value,
+    ) -> Result<E::Response, LocalCoreError> {
+        let invalid = || LocalCoreError::Protocol {
+            message: format!(
+                "{} request does not match the registered contract",
+                E::METHOD
+            ),
+        };
+        let request: E::Request = serde_json::from_value(patch.clone()).map_err(|_| invalid())?;
+        if serde_json::to_value(&request).map_err(|_| invalid())? != patch {
+            return Err(invalid());
+        }
+        self.call::<E>(&request).await
+    }
+    /// Decode once at the transport boundary, including control responses.
+    fn response<E: peer_contract::RpcEndpoint>(
+        value: Value,
+    ) -> Result<E::Response, LocalCoreError> {
+        serde_json::from_value(value).map_err(|err| LocalCoreError::Protocol {
+            message: format!("failed decoding '{}' response: {err}", E::METHOD),
+        })
+    }
+    pub async fn call<E: peer_contract::RpcEndpoint>(
+        &self,
+        req: &E::Request,
+    ) -> Result<E::Response, LocalCoreError> {
+        let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
+            message: format!("{} request: {err}", E::METHOD),
+        })?;
+        #[cfg(test)]
+        let full = params.get("afterSeq").is_none();
+        let value = self.inner.request(E::METHOD, params).await?;
+        #[cfg(test)]
+        if matches!(
+            E::METHOD,
+            peer_contract::registry::PROJECT_BOT_READ_PROJECTION_V1
+                | peer_contract::registry::PROJECT_BOT_READ_CONVERSATION
+        ) {
+            let rows = ["messages", "items", "attempts", "actions", "rail"]
+                .iter()
+                .filter_map(|key| value[*key].as_array())
+                .map(Vec::len)
+                .sum();
+            self.reads.lock().unwrap().push((
+                E::METHOD.into(),
+                full,
+                rows,
+                value.to_string().len(),
+            ));
+        }
+        Self::response::<E>(value)
     }
 }
 
@@ -2831,7 +2865,6 @@ pub fn build_client_config(
 
     let mut cfg = LocalCoreClientConfig::new(data_home)
         .with_transport(transport)
-        .with_expected_version(env!("CARGO_PKG_VERSION"))
         // Canonical desktop client identity recognized by `peer-core-rpc` for local-host
         // desktop capabilities (`computerUse.*`, `remoteAccess.*`), while the reverse host
         // surface continues identifying itself as `NSH_HOST_SURFACE` ("peer-desktop-nsh").
@@ -2847,12 +2880,6 @@ pub fn build_client_config(
 
     cfg
 }
-
-pub(crate) const READ_INPUT_IMAGE: &str = "project.bot.read_input_image";
-
-pub(crate) const CONVERSATION_CHANGED: &str = "project.bot.conversationChanged";
-
-pub(crate) const BOT_CHANGED: &str = "project.bot.changed";
 
 #[cfg(test)]
 mod tests {
@@ -2878,13 +2905,6 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut reader = BufReader::new(server_read);
             let mut line = String::new();
-            let mut branches = [
-                json!({"ok":true, "current":"main", "candidates":[{"name":"main"},{"name":"old"}]}),
-                json!({"ok":true, "current":"new", "candidates":[{"name":"main"},{"name":"new"}]}),
-                json!({"ok":false, "code":"git_unavailable"}),
-                json!({"ok":true, "current":"main", "candidates":[{"name":"main"}]}),
-            ]
-            .into_iter();
             loop {
                 line.clear();
                 let n = reader.read_line(&mut line).await.expect("read");
@@ -2915,25 +2935,24 @@ mod tests {
                         };
                         serde_json::to_value(init).expect("init")
                     }
-                    "runtime.install" => {
-                        assert_eq!(
-                            msg["params"],
-                            json!({"manifestId":"claude_code","operationId":"install-example"})
-                        );
-                        send_frame(&mut server_write,&json!({"jsonrpc":"2.0","method":"runtime.install.progress","params":{"operationId":"install-example","manifestId":"claude_code","phase":"downloading","percent":31}})).await;
-                        json!({"ok":true,"manifestId":"claude_code","installedVersion":"1.2.3","binaryPath":"/fixture/claude"})
-                    }
-                    "project.git.branches" => {
-                        assert_eq!(
-                            msg["params"],
-                            json!({"workspaceId":"ws-alpha","repoKey":"."})
-                        );
-                        branches.next().expect("one request per open")
-                    }
                     "core.ping" => json!({
                         "ok": true,
                         "hostProbe": { "ok": true, "surface": NSH_HOST_SURFACE }
                     }),
+                    "remoteAccess.setConfig" => {
+                        assert_eq!(
+                            msg["params"],
+                            json!({"expectedRevision":4,"enabled":false,"lanDiscoveryEnabled":false,"relayUrl":null})
+                        );
+                        json!({"ok":true,"enabled":false})
+                    }
+                    "settings.update" => {
+                        assert_eq!(
+                            msg["params"],
+                            json!({"appearance":{"mode":"dark","glassOpacity":90}})
+                        );
+                        json!({"ok":true})
+                    }
                     "settings.get" => json!({
                         "locale": "zh-CN",
                         "localAccessLevel": "ask_before_local",
@@ -3001,18 +3020,20 @@ mod tests {
                     ]),
                     "project.bot.readProjectionV1" => json!({
                         "schemaVersion": 1,
-                        "logicalConversationId": "conv-alpha",
+                        "logicalConversationId":"conv-alpha","generation":1,"snapshotSeq":1,"segmentNo":1,"sourceWatermarks":{},"attempts":[],"rail":[],"actions":[],"tombstones":[],"resetRequired":false,
                         "archivedTotal": 2,
                         "items": [
                             {
-                                "matterId": "m-1",
+                                "matterId":"m-1","briefRevision":1,"version":1,"executionOutcome":null,
+                                "verification":{"status":"pending","deliveryValidity":"missing","l1":"pending","l2":null,"reasonCodes":[]},
+                                "finalization":{"status":"pending"},"timeline":{"status":"none"},"resourceAvailability":"available","actionIds":[],"semanticCode":"running",
                                 "number": 1,
                                 "display": { "zh": "校验 Frost v2 主题对比度", "en": "Verify Frost v2 contrast" },
                                 "presentation": {
                                     "phase": "running",
                                     "tone": "active",
                                     "badgeLabel": { "zh": "执行中", "en": "Running" },
-                                    "durationMs": 42000
+                                    "durationMs": 42000,"attentionFlags":[],"actions":[]
                                 }
                             }
                         ]
@@ -3074,39 +3095,22 @@ mod tests {
             .await
             .expect("connect_io");
 
-        let bridge = crate::state::RuntimeBridge::new_isolated();
-        bridge.attach_reader(&rpc);
-        let mut events = rpc.subscribe_events();
-        let receipt = rpc
-            .runtime_install("claude_code", "install-example", false)
-            .await
-            .unwrap();
-        assert_eq!(receipt["binaryPath"], "/fixture/claude");
-        let progress = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        // Preserve explicit null, and refuse a destructive edit if any input
+        // field would be omitted by the contract before dispatch.
+        assert!(rpc.remote_access_set_config(json!({"expectedRevision":4,"enabled":false,"lanDiscoveryEnabled":false,"relayUrl":null})).await.unwrap().ok==Some(true));
         assert!(
-            matches!(progress,peer_core_rpc::LocalCoreEvent::Notification{method,params} if method=="runtime.install.progress" && params["percent"]==31)
+            rpc.update_settings_patch(json!({"appearance":{"mode":"dark","glassOpacity":90}}))
+                .await
+                .unwrap()
+                .ok
+                == Some(true)
         );
-        let open = || {
-            let mut initial = GitOverviewState::default();
-            initial.repos.push(GitRepoSummary {
-                repo_key: ".".into(),
-                ..Default::default()
-            });
-            initial.candidate_branches = vec!["stale".into()];
-            bridge.git_menu("ws-alpha".into(), initial)
-        };
-        let first = open().await.unwrap();
-        assert_eq!(first.candidate_branches, ["main", "old"]);
-        assert_eq!(first.active_base_ref(), "main");
-        let second = open().await.unwrap();
-        assert_eq!(second.candidate_branches, ["main", "new"]);
-        assert_eq!(second.active_base_ref(), "new");
-        assert!(open().await.is_none());
-        assert_eq!(open().await.unwrap().candidate_branches, ["main"]);
-
+        for patch in [json!({"unsupported":false}), json!({"locale":null})] {
+            assert!(matches!(
+                rpc.update_settings_patch(patch).await,
+                Err(LocalCoreError::Protocol { .. })
+            ));
+        }
         let ping = rpc.ping(true).await.expect("ping");
         assert!(ping.ok);
         assert_eq!(
@@ -3138,6 +3142,8 @@ mod tests {
 
         let proj = rpc
             .read_projection_v1(&ReadProjectionRequest {
+                after_seq: None,
+                cursor: None,
                 workspace_id: "ws-alpha".to_owned(),
                 bot_id: "bot-alpha".to_owned(),
                 logical_conversation_id: "conv-alpha".to_owned(),
@@ -3146,7 +3152,7 @@ mod tests {
             })
             .await
             .expect("projection");
-        assert_eq!(proj.schema_version, 1);
+        assert_eq!(u8::from(proj.schema_version.clone()), 1);
         assert_eq!(proj.items.len(), 1);
         assert_eq!(
             proj.items[0].authoritative_badge(crate::ui::i18n::Locale::ZhCn),
@@ -3176,7 +3182,7 @@ mod tests {
         );
         bridge.update_snapshot(|s|{
           s.oauth_session=Some(OAuthSessionState{domain:"mcp".into(),session_id:"s1".into(),provider_or_server_id:"demo".into(),flow:"manual".into(),authorization_url:String::new(),user_code:None,expires_at:None,status:OAuthSessionPhase::AwaitingAuthorization,message:None});
-          s.automations.proposals=automations::active_proposals(&json!([{"id":"c1","automationCreateContext":{"activeProposal":{"proposalId":"p1","conversationId":"c1","fingerprint":"fp","status":"proposed","definition":{"name":"Daily","prompt":"test","workspacePath":"/tmp","schedule":{"timezone":"UTC"}}}}}]));
+          s.automations.proposals=automations::active_proposals(&serde_json::from_value::<Vec<peer_contract::responses::ConversationMeta>>(json!([{"id":"c1","automationCreateContext":{"activeProposal":{"proposalId":"p1","conversationId":"c1","fingerprint":"fp","status":"proposed","definition":{"name":"Daily","prompt":"test","workspacePath":"/tmp","schedule":{"timezone":"UTC"}}}}}])).unwrap());
         });
         handle_wave4_worker_command(
             &rpc,
@@ -3204,7 +3210,7 @@ mod tests {
         assert!(bridge.snapshot().command_error.is_some());
         assert!(bridge.snapshot().automations.routines.is_empty());
         let stop = rpc.stop_response("ws-alpha").await.expect("stop");
-        assert_eq!(stop["stopped"], true);
+        assert_eq!(stop.stopped, Some(true));
 
         rpc.shutdown(false).await.expect("shutdown");
         let _ = server.await;

@@ -21,6 +21,8 @@ pub use popover::{
     resolve_tray_popover_bounds, tray_popover_card, tray_popover_window,
 };
 
+use crate::rpc::types::BotPresentation;
+
 use crate::{
     rpc::BotListItem,
     state::RuntimeSnapshot,
@@ -220,32 +222,33 @@ pub fn project_tray_snapshot(snap: &RuntimeSnapshot) -> TraySnapshot {
             continue;
         }
         let is_working = bot_is_working(bot);
-        let auth_needs_you =
-            snap.projections
-                .get(&bot.workspace_id)
-                .map(|proj| {
-                    let count = proj
-                        .active_items()
-                        .iter()
-                        .filter(|item| {
-                            item.presentation.as_ref().is_some_and(|p| {
-                                matches!(
-                                    p.phase,
-                                    crate::rpc::MatterPresentationPhase::NeedsUser
-                                        | crate::rpc::MatterPresentationPhase::EffectUnknown
-                                )
-                            })
+        let auth_needs_you = snap
+            .projections
+            .get(&bot.workspace_id)
+            .map(|proj| {
+                let count = proj
+                    .active_items()
+                    .iter()
+                    .filter(|item| {
+                        item.presentation.as_ref().is_some_and(|p| {
+                            matches!(
+                                p.phase,
+                                crate::rpc::MatterPresentationPhase::NeedsUser
+                                    | crate::rpc::MatterPresentationPhase::EffectUnknown
+                            )
                         })
-                        .count() as u32;
-                    if proj.attempts.iter().any(|a| {
-                        a["state"] == "effect_unknown" && a["supersededByAttemptId"].is_null()
-                    }) {
-                        count.max(1)
-                    } else {
-                        count
-                    }
-                })
-                .unwrap_or(bot.state.needs_you);
+                    })
+                    .count() as u32;
+                if proj.attempts.iter().any(|a| {
+                    a.state == peer_contract::projection::AttemptState::EffectUnknown
+                        && a.superseded_by_attempt_id.is_none()
+                }) {
+                    count.max(1)
+                } else {
+                    count
+                }
+            })
+            .unwrap_or(bot.state.needs_you);
         if auth_needs_you > 0 {
             needs_you_count += auth_needs_you as usize;
             let mut entry = build_tray_bot_entry(bot, snap, is_working);

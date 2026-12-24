@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+use crate::rpc::types::BotPresentation;
+
 use std::{
     collections::HashSet,
     rc::Rc,
@@ -308,6 +310,7 @@ pub fn peer_shell(props: ShellProps) -> View {
 }
 
 pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridge>) -> View {
+    provide_context(crate::ui::composer::continuity::ComposerMemory::default());
     let initial = props.initial_snapshot.unwrap_or_else(|| bridge.snapshot());
     let initial_sel = resolve_default_selection(&initial);
     let initial_pins = initial.pin_order.clone();

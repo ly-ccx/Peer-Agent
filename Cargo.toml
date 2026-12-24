@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/peer-contract",
   "crates/peer-credential-helper",
   "crates/peer-protocol",
   "crates/peer-state-kernel",

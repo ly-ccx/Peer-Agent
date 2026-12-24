@@ -126,6 +126,7 @@ pub(crate) fn control_syntax(allowed: impl Fn(&str) -> bool) -> Option<String> {
             syntax.push(format!("peer group {op} --json"))
         }
     }
+    syntax.sort_unstable();
     (!syntax.is_empty()).then(||format!("Available control syntax includes {}. Inspect static argument schemas with peer agent-context --json. Use only tools granted to this turn.{}",syntax.join(", "),if group{GROUP_GUIDANCE}else{""}))
 }
 
@@ -687,15 +688,21 @@ fn assemble(
     if indexes.is_none() {
         return (render(&sections), String::new(), fingerprints);
     }
-    let (dynamic, shared): (Vec<_>, Vec<_>) = sections.into_iter().partition(|section| {
+    // Future capabilities and continuity sources default to turn data until
+    // their stability has been established. Never hoist a mutable L7 index.
+    let (shared, dynamic): (Vec<_>, Vec<_>) = sections.into_iter().partition(|section| {
         matches!(
             section["layer"].as_str(),
-            Some("L6_MODE_REMINDER" | "L7_CONTINUITY")
-        ) && section["id"] != "project-agent.memory-index"
-            || matches!(
-                section["id"].as_str(),
-                Some("project-agent.skill-packs" | "project-agent.mounted-capabilities")
+            Some("L0_CORE" | "L1_AGENT" | "L2_RUNTIME" | "L3_INSTRUCTIONS")
+        ) || matches!(
+            section["id"].as_str(),
+            Some(
+                "project-agent.action-evidence"
+                    | "project-agent.matter-bus"
+                    | "project-agent.quiet-orchestration-discipline"
+                    | "project-agent.parent-coordination"
             )
+        )
     });
     (render(&shared), render(&dynamic), fingerprints)
 }
@@ -833,6 +840,41 @@ mod tests {
             interactive_publishing_available: false,
             routine_capable: false,
             interactive_catalog_prompt: None,
+        }
+    }
+
+    #[test]
+    fn changing_sources_and_managed_indexes_are_exclusively_turn_data() {
+        use peer_protocol::memory::{MemoryRef, MemoryRevision, MemoryScopeKey};
+        let mut input = sample_input("natural");
+        let prior = crate::context_delta::SectionFingerprints::default();
+        let (baseline, _, _) = assemble_thread_context(&input, &prior, &[], &QuoteScope::None);
+        let sessions=[serde_json::from_value(json!({"sessionId":"active","workspaceId":"ws-1","conversationId":"c","planId":"p","title":"fixture-roster","status":"running","phase":"active","readOnly":true,"priority":"normal","updatedAt":"now","accepted":false})).unwrap()];
+        input.sessions = &sessions;
+        input.turn_kind = "wake";
+        input.continuity_summary = Some("fixture-compact");
+        input.interactive_publishing_available = true;
+        input.interactive_catalog_prompt = Some("fixture-catalog");
+        let reference = MemoryRef {
+            scope_key: MemoryScopeKey::global(),
+            id: "entry".into(),
+            revision: MemoryRevision::from_bytes(b"revision"),
+        };
+        let (system, delta, _) = assemble_thread_context(
+            &input,
+            &prior,
+            &[(reference, "fixture-index".into())],
+            &QuoteScope::None,
+        );
+        assert_eq!(baseline, system);
+        for text in [
+            "fixture-index",
+            "fixture-compact",
+            "fixture-roster",
+            "fixture-catalog",
+        ] {
+            assert!(delta.contains(text), "{text}");
+            assert!(!system.contains(text));
         }
     }
 

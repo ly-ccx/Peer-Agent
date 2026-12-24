@@ -170,16 +170,16 @@ struct MarkReadParams {
     conversation_ids: Vec<String>,
 }
 
-pub(crate) async fn emit_changed(ctx: &ServerContext, reason: &str, detail: Value) {
-    let mut payload = match detail {
-        Value::Object(map) => map,
-        _ => serde_json::Map::new(),
-    };
-    payload.insert("reason".into(), json!(reason));
-    payload.insert("changedAt".into(), json!(Utc::now().to_rfc3339()));
+pub(crate) async fn emit_changed(
+    ctx: &ServerContext,
+    reason: &str,
+    mut event: peer_contract::events::TaskChanged,
+) {
+    event.reason = reason.into();
+    event.changed_at = Utc::now().to_rfc3339();
     let _ = ctx
         .peer
-        .notify("task_overview.changed", Value::Object(payload))
+        .emit::<peer_contract::registry::TaskOverviewChanged>(event)
         .await;
 }
 
@@ -518,7 +518,15 @@ pub async fn handle_mark_read(ctx: &ServerContext, params_val: Value) -> Result<
     }
     let marked_count = ctx.task_overview().mark_read_batch(&unique_ids, &now)?;
 
-    emit_changed(ctx, "mark_read", json!({ "conversationIds": unique_ids })).await;
+    emit_changed(
+        ctx,
+        "mark_read",
+        peer_contract::events::TaskChanged {
+            conversation_ids: Some(unique_ids),
+            ..Default::default()
+        },
+    )
+    .await;
 
     Ok(json!({ "markedCount": marked_count }))
 }

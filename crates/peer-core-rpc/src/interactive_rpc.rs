@@ -343,7 +343,7 @@ impl InteractiveRpcService {
                 | "interactive_results.cancel_open"
                 | "interactive_results.acquire"
                 | "interactive_results.release"
-                | "interactive_results.read_state"
+                | peer_contract::registry::INTERACTIVE_RESULTS_READ_STATE
                 | "interactive_results.read_versions"
                 | "interactive_results.open_version"
                 | "interactive_results.prepare_draft"
@@ -902,7 +902,9 @@ impl InteractiveRpcService {
         match method {
             "interactive_results.open" => self.handle_open(ctx, caller, req),
             "interactive_results.cancel_open" => self.handle_cancel_open(caller, req),
-            "interactive_results.read_state" => self.handle_read_state(ctx, caller, req),
+            peer_contract::registry::INTERACTIVE_RESULTS_READ_STATE => {
+                self.handle_read_state(ctx, caller, req)
+            }
             "interactive_results.read_versions" => self.handle_read_versions(ctx, caller, req),
             "interactive_results.open_version" => self.handle_open_version(ctx, caller, req),
             "interactive_results.acquire" => self.handle_acquire(ctx, caller, req),

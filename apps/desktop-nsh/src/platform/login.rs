@@ -123,15 +123,17 @@ impl Login {
         manifest: &str,
         revision: u64,
     ) -> Option<String> {
-        let p = Plan::parse(
-            rpc.inner()
-                .request(
-                    "runtime.loginPlan",
-                    json!({"instanceId":id,"expectedRevision":revision}),
-                )
-                .await
-                .ok()?,
-        )?;
+        let p = rpc
+            .call::<peer_contract::registry::RuntimeLoginPlan>(
+                &peer_contract::responses::LoginPlanParams {
+                    instance_id: id.to_owned(),
+                    expected_revision: revision,
+                },
+            )
+            .await
+            .ok()
+            .and_then(|v| serde_json::to_value(v).ok())
+            .and_then(Plan::parse)?;
         (p.instance_id == id && p.manifest_id == manifest && p.revision == revision)
             .then(|| p.command())
     }
@@ -168,12 +170,15 @@ impl Login {
         revision: u64,
         copy: bool,
     ) -> bool {
-        let request = json!({"instanceId":id,"expectedRevision":revision});
+        let req = peer_contract::responses::LoginPlanParams {
+            instance_id: id.to_owned(),
+            expected_revision: revision,
+        };
         let Some(mut plan) = rpc
-            .inner()
-            .request("runtime.loginPlan", request.clone())
+            .call::<peer_contract::registry::RuntimeLoginPlan>(&req)
             .await
             .ok()
+            .and_then(|v| serde_json::to_value(v).ok())
             .and_then(Plan::parse)
         else {
             return false;
@@ -206,15 +211,12 @@ impl Login {
             *slot = Some(plan);
         }
         let result = rpc
-            .inner()
-            .request("runtime.openLoginTerminal", request)
+            .call::<peer_contract::registry::RuntimeOpenLoginTerminal>(&req)
             .await;
         if let Ok(mut p) = self.pending.lock() {
             p.take();
         }
-        let opened = result.is_ok_and(|v| {
-            v["opened"] == true && v["revision"] == next && v["requiresReprobe"] == true
-        });
+        let opened = result.is_ok_and(|v| v.opened && v.revision == next && v.requires_reprobe);
         if opened && let Ok(mut pending) = self.reprobe.lock() {
             *pending = Some(id.into());
         }

@@ -40,6 +40,7 @@ impl Host {
             approvals: vec![],
         };
         if let Some(fields) = use_context::<RuntimeFields>() {
+            use crate::rpc::types::BotPresentation;
             fields.live.with_untracked(|s| {
                 if let Some(bot) = s.bots.iter().find(|b| b.workspace_id == d.workspace_id) {
                     host.name = bot.display_name().to_string();
@@ -81,13 +82,14 @@ fn covered(e: &Event, d: &Detail) -> bool {
             e.kind == "run_settled"
                 && r.result_id
                     .as_deref()
-                    .is_some_and(|id| !id.is_empty() && e.facts["ref"] == id)
+                    .is_some_and(|id| !id.is_empty() && e.facts.result_ref.as_deref() == Some(id))
         }
     }) else {
         return false;
     };
+    let facts_json = serde_json::to_value(&e.facts).unwrap_or(serde_json::Value::Null);
     let known = |keys: &[&str]| {
-        e.facts.as_object().is_none_or(|o| {
+        facts_json.as_object().is_none_or(|o| {
             o.iter()
                 .all(|(k, v)| v.is_null() || keys.contains(&k.as_str()))
         })
@@ -101,8 +103,9 @@ fn covered(e: &Event, d: &Detail) -> bool {
                 .artifact_path
                 .as_ref()
                 .is_none_or(|p| p.rsplit(['/', '\\']).next() == Some("spec.md"))
-                && e.facts["sessionId"]
-                    .as_str()
+                && e.facts
+                    .session_id
+                    .as_deref()
                     .is_none_or(|s| s == r.session_id)
                 && known(&[
                     "runId",
@@ -142,17 +145,17 @@ fn covered(e: &Event, d: &Detail) -> bool {
             ];
             let progress = matches!(e.body.as_str(), "进行中" | "进行中。")
                 && phases.iter().all(|k| {
-                    e.facts[*k].is_null()
+                    facts_json[*k].is_null()
                         || matches!(
-                            e.facts[*k].as_str(),
+                            facts_json[*k].as_str(),
                             Some("queued" | "running" | "verifying" | "in_progress")
                         )
                 });
             e.artifact_path.is_none()
                 && (progress
                     || (e.raw_body.is_none()
-                        && e.facts["from"] == e.facts["to"]
-                        && e.facts["to"] == r.state
+                        && e.facts.from == e.facts.to
+                        && e.facts.to.as_deref() == Some(r.state.as_str())
                         && matches!(r.state.as_str(), "running" | "completed")))
                 && known(&[
                     "runId",
@@ -507,9 +510,14 @@ pub(super) fn feed(
                 }
                 if let Some((route, session)) = &d.review_target
                     && route == &r.route_key(&d.workspace_id)
+                    && let Ok(session_view) =
+                        serde_json::from_value::<peer_contract::responses::WorkerSessionView>(
+                            serde_json::to_value(session).unwrap_or_default(),
+                        )
                     && let Some(params) = r
                         .review_key(&d.workspace_id)
-                        .review(session, &crate::ui::shell::next_op_id("verify"))
+                        .review_params(&session_view, &crate::ui::shell::next_op_id("verify"))
+                        .and_then(|p| serde_json::to_value(p).ok())
                 {
                     let b =
                         use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
@@ -1053,18 +1061,25 @@ fn one_question_and_receipt_across_independent_ledgers() {
         approvals: vec![],
     };
     let mut d = Detail {
-        decision_source: json!({"gateId":"g","status":"open","questions":[{"questionId":"q","prompt":"Choose"}]}),
+        decision_source: serde_json::from_value(json!({"gateId":"g","status":"open","questions":[{"questionId":"q","prompt":"Choose"}]})).unwrap(),
         ..Default::default()
+    };
+    let ev = |raw: serde_json::Value| {
+        let mut v = raw;
+        if v.get("ok").is_none() {
+            v["ok"] = json!(true);
+        }
+        decode_matter_events(serde_json::from_value(v).unwrap())
     };
     d.open_gate = crate::rpc::matter::decode_gate(&d.decision_source, "m");
     merge_matter_events(
         &mut d,
-        decode_matter_events(&json!({"activityPage":{"items":[
+        ev(json!({"activityPage":{"items":[
         {"activityId":"ask-hash","kind":"decision_asked","payload":{"gateId":"g"}}]}})),
     );
     merge_matter_events(
         &mut d,
-        decode_matter_events(&json!({"events":[
+        ev(json!({"events":[
         {"eventId":"g","kind":"needs_you","blocking":true,"payload":{"gateId":"g"}}]})),
     );
     assert!(matches!(
@@ -1077,12 +1092,12 @@ fn one_question_and_receipt_across_independent_ledgers() {
     d.open_gate = None;
     merge_matter_events(
         &mut d,
-        decode_matter_events(&json!({"events":[
+        ev(json!({"events":[
         {"eventId":"r","kind":"owner_reply","replyTo":"g","body":"Choice","payload":{"gateId":"g"}}]})),
     );
     merge_matter_events(
         &mut d,
-        decode_matter_events(&json!({"activityPage":{"items":[
+        ev(json!({"activityPage":{"items":[
         {"activityId":"reply-hash","kind":"decision_answered","body":"Choice","payload":{"gateId":"g"}}]}})),
     );
     assert!(
@@ -1170,10 +1185,11 @@ fn exact_success_only_and_no_collapsing_owner_notes_or_blockers() {
             false,
         ),
     ] {
-        let ev = crate::rpc::decode_matter_events(
-            &json!({"events":[{"kind":kind,"authorRole":actor,"body":body,"payload":facts}]}),
+        let view: peer_contract::responses::MatterChanges = serde_json::from_value(
+            json!({"ok":true,"events":[{"kind":kind,"authorRole":actor,"body":body,"payload":facts}]}),
         )
-        .remove(0);
+        .unwrap();
+        let ev = crate::rpc::decode_matter_events(view).remove(0);
         assert_eq!(covered(&ev, &d), hide, "{ev:?}");
         if facts["state"] == "blocked" {
             assert_eq!(ev.body, "执行受阻");
@@ -1195,7 +1211,7 @@ fn legacy_host_transitions_fold_only_with_their_run_and_keep_the_spec() {
             host_status: Some("result_ready".into()),
             ..Default::default()
         }],
-        activities: crate::rpc::decode_matter_events(&json!({"events":[
+        activities: crate::rpc::decode_matter_events(serde_json::from_value(json!({"ok":true,"events":[
             {"seq":1,"kind":"run_started","authorRole":"host","body":"开始执行","artifactPath":"runs/r/spec.md","payload":{"runId":"r","sessionId":"s","executionContract":{},"contractDigest":"hash"}},
             {"seq":2,"kind":"status_changed","actorKind":"host","payload":{"runId":"r","previousState":"queued","previousHostStatus":"queued","from":"queued","to":"running","hostStatus":"running","state":"running"}},
             {"seq":3,"kind":"status_changed","actorKind":"host","runId":"r","body":"进行中"},
@@ -1206,7 +1222,7 @@ fn legacy_host_transitions_fold_only_with_their_run_and_keep_the_spec() {
             {"seq":8,"kind":"decision_answered","authorRole":"owner","body":"继续"},
             {"seq":9,"kind":"status_changed","actorKind":"host","runId":"r","body":"进行中","blocking":true},
             {"seq":10,"kind":"run_settled","actorKind":"host","body":"执行结束","payload":{"ref":"other"}}
-        ]})),
+        ]})).unwrap()),
         ..Default::default()
     };
     let host = Host {

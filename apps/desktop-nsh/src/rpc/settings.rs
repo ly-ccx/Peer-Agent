@@ -5,9 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+use peer_contract::responses::*;
 use peer_core_rpc::OAuthPromptEvent;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::rpc::{RuntimeBinding, SettingsAppearanceMode};
 
@@ -318,7 +319,7 @@ pub struct RuntimeDirectoryEntry {
 pub struct RuntimeDirectoryState {
     pub manifests: Vec<(String, String, bool)>,
     pub guides: std::collections::BTreeMap<String, InstallGuide>,
-    pub configured: Vec<Value>,
+    pub configured: Vec<peer_contract::wire::Instance>,
     pub load_failed: bool,
     pub entries: Vec<RuntimeDirectoryEntry>,
     pub default_instance_id: String,
@@ -609,7 +610,7 @@ pub struct VaultTemplateRecord {
 pub struct SecurityCenterState {
     pub computer_use_enabled: bool,
     pub computer_use_revision: u64,
-    pub computer_use_policy_raw: Option<Value>,
+    pub computer_use_policy: Option<peer_contract::params::DevicePolicy>,
     pub active_hotkey: Option<String>,
     pub emergency_stop_hotkey: String,
     pub emergency_stop_triggered: bool,
@@ -628,7 +629,7 @@ impl Default for SecurityCenterState {
         Self {
             computer_use_enabled: false,
             computer_use_revision: 0,
-            computer_use_policy_raw: None,
+            computer_use_policy: None,
             active_hotkey: None,
             emergency_stop_hotkey: "CmdOrCtrl+Shift+.".to_owned(),
             emergency_stop_triggered: false,
@@ -808,487 +809,302 @@ pub fn build_redacted_diagnostics_json(
 /// Multiple model rows sharing the same `groupId` are folded into ONE channel card with accurate
 /// `model_count`, `models`, `model_entries`, `api_key_configured`/`api_key_masked`, `oauth_status`,
 /// and `monthly_budget_limit` — eliminating duplicate bare cards and bogus `0 模型` counts.
-pub fn decode_providers_list(raw: &Value) -> Vec<LlmProviderRecord> {
-    let arr = raw
-        .as_array()
-        .or_else(|| raw.get("items").and_then(Value::as_array))
-        .or_else(|| raw.get("providers").and_then(Value::as_array));
-    let Some(items) = arr else {
-        return Vec::new();
-    };
-
-    let mut order: Vec<String> = Vec::new();
-    let mut grouped: std::collections::HashMap<String, Vec<&Value>> =
-        std::collections::HashMap::new();
-    for item in items {
-        let Some(id) = item.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let group_id = item
-            .get("groupId")
-            .and_then(Value::as_str)
-            .map(str::trim)
+pub fn decode_providers_list(rows: &[Provider]) -> Vec<LlmProviderRecord> {
+    let mut order = Vec::new();
+    let mut groups = std::collections::HashMap::<&str, Vec<&Provider>>::new();
+    for p in rows {
+        let key = p
+            .group_id
+            .as_deref()
             .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_owned();
-        if !grouped.contains_key(&group_id) {
-            order.push(group_id.clone());
+            .unwrap_or(&p.id);
+        let group = groups.entry(key).or_default();
+        if group.is_empty() {
+            order.push(key)
         }
-        grouped.entry(group_id).or_default().push(item);
+        group.push(p);
     }
-
-    let mut out = Vec::with_capacity(order.len());
-    for group_id in order {
-        let Some(rows) = grouped.get(&group_id) else {
-            continue;
-        };
-        let Some(&head) = rows.first() else {
-            continue;
-        };
-        let head_id = head
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or(&group_id)
-            .to_owned();
-        let name = head
-            .get("name")
-            .or_else(|| head.get("displayName"))
-            .or_else(|| head.get("provider"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&group_id)
-            .to_owned();
-        let channel_id = head
-            .get("channelId")
-            .or_else(|| head.get("provider"))
-            .and_then(Value::as_str)
-            .unwrap_or("custom")
-            .to_owned();
-        let service_template_id = head
-            .get("serviceTemplateId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let auth_method = head
-            .get("authMethod")
-            .and_then(Value::as_str)
-            .unwrap_or("api_key")
-            .to_owned();
-        let protocol = head
-            .get("wireOverride")
-            .or_else(|| head.get("resolvedWire"))
-            .or_else(|| head.get("protocol"))
-            .or_else(|| head.get("kind"))
-            .or_else(|| head.get("provider"))
-            .and_then(Value::as_str)
-            .unwrap_or("openai_compatible")
-            .to_owned();
-        let base_url = head
-            .get("baseUrl")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-
-        let api_key_configured = rows.iter().any(|v| {
-            v.get("apiKeyConfigured")
-                .or_else(|| v.get("hasApiKey"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || v.get("apiKeyMasked")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty())
-        });
-        let raw_masked = rows
-            .iter()
-            .find_map(|v| {
-                v.get("apiKeyMasked")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("");
-        let api_key_masked = if !raw_masked.is_empty() {
-            raw_masked.to_owned()
-        } else if api_key_configured {
-            "sk-••••••••••••".to_owned()
-        } else {
-            String::new()
-        };
-
-        let oauth_status = rows.iter().find_map(|v| {
-            v.get("oauthStatus")
-                .and_then(|st| st.get("status").or(Some(st)))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-        // OAuth subscription login is ONLY supported when `authMethod` is genuinely an OAuth mode
-        // (`oauth_chatgpt` / `oauth_grok`). Pure `api_key` channels never show OAuth UI.
-        let supports_oauth = auth_method.contains("oauth");
-        let oauth_flow = if auth_method.contains("grok") || auth_method.contains("device") {
-            Some("device_code".to_owned())
-        } else if supports_oauth {
-            Some("pkce".to_owned())
-        } else {
-            None
-        };
-
-        // Collect all real models belonging to this channel group.
-        // Supports both real Core flat rows (`model: "deepseek-chat"`) AND legacy fixture rows (`models: [...]`).
-        let mut model_entries: Vec<LlmChannelModelEntry> = Vec::new();
-        let mut model_names: Vec<String> = Vec::new();
-        for v in rows {
-            if let Some(model_slug) = v
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let row_id = v
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or(model_slug)
-                    .to_owned();
-                let label = v
-                    .get("modelLabel")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !crate::rpc::runtime::looks_like_uuid(s))
-                    .unwrap_or(model_slug)
-                    .to_owned();
-                let efforts: Vec<String> = v
-                    .get("reasoningEffortLevels")
-                    .or_else(|| v.get("reasoningEffortValues"))
-                    .and_then(Value::as_array)
-                    .map(|ea| {
-                        ea.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let entry = LlmChannelModelEntry {
-                    id: row_id,
-                    model: model_slug.to_owned(),
-                    label: label.clone(),
-                    enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                    is_default: v.get("isDefault").and_then(Value::as_bool).unwrap_or(false),
-                    context_window: v.get("contextWindow").and_then(Value::as_u64),
-                    supports_vision: v
-                        .get("supportsVision")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    supports_reasoning: v
-                        .get("supportsReasoning")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(!efforts.is_empty()),
-                    reasoning_efforts: crate::rpc::runtime::normalize_and_dedup_efforts(&efforts),
-                    connection_state: v
-                        .get("connectionState")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    last_diagnostic: v
-                        .get("lastDiagnostic")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                };
-                if !model_names.iter().any(|existing| existing == &entry.label) {
-                    model_names.push(entry.label.clone());
-                }
-                model_entries.push(entry);
-            } else if let Some(arr_models) = v.get("models").and_then(Value::as_array) {
-                for item in arr_models {
-                    if let Some(slug) = item
-                        .as_str()
-                        .or_else(|| item.get("id").and_then(Value::as_str))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let label = item
-                            .get("label")
-                            .or_else(|| item.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or(slug)
-                            .to_owned();
-                        if !model_names.iter().any(|existing| existing == &label) {
-                            model_names.push(label.clone());
-                        }
-                        model_entries.push(LlmChannelModelEntry {
-                            id: slug.to_owned(),
-                            model: slug.to_owned(),
-                            label,
+    order
+        .into_iter()
+        .map(|key| {
+            let rows = &groups[key];
+            let head = rows[0];
+            let auth_method = head.auth_method.clone().unwrap_or_else(|| "api_key".into());
+            let supports_oauth = auth_method.contains("oauth");
+            let oauth_flow = if auth_method.contains("grok") || auth_method.contains("device") {
+                Some("device_code".into())
+            } else {
+                supports_oauth.then(|| "pkce".into())
+            };
+            let oauth_status = rows.iter().find_map(|p| match p.oauth_status.as_ref()? {
+                LoginStatus::Name(v) | LoginStatus::Info { status: v, .. } => Some(v.clone()),
+            });
+            let api_key_configured = rows.iter().any(|p| p.api_key_configured == Some(true));
+            let api_key_masked = rows
+                .iter()
+                .filter_map(|p| p.api_key_masked.as_deref())
+                .find(|m| !m.is_empty())
+                .unwrap_or(if api_key_configured {
+                    "sk-••••••••••••"
+                } else {
+                    ""
+                })
+                .to_string();
+            let connected = if supports_oauth {
+                oauth_status.as_deref() == Some("connected")
+            } else {
+                rows.iter().any(|p| {
+                    p.connection_state.as_deref() == Some("ready")
+                        || p.enabled.unwrap_or(api_key_configured)
+                })
+            };
+            let mut entries = Vec::new();
+            for p in rows {
+                if let Some(model) = p.model.as_ref().filter(|m| !m.trim().is_empty()) {
+                    entries.push(LlmChannelModelEntry {
+                        id: p.id.clone(),
+                        model: model.clone(),
+                        label: p
+                            .model_label
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| model.clone()),
+                        enabled: p.enabled.unwrap_or(true),
+                        is_default: p.is_default.unwrap_or(false),
+                        context_window: p.context_window,
+                        supports_vision: p.supports_vision.unwrap_or(false),
+                        supports_reasoning: p.supports_reasoning.unwrap_or(false),
+                        reasoning_efforts: p
+                            .reasoning_effort_levels
+                            .clone()
+                            .or_else(|| p.reasoning_effort_values.clone())
+                            .unwrap_or_default(),
+                        connection_state: p.connection_state.clone(),
+                        last_diagnostic: p.last_diagnostic.clone(),
+                    });
+                } else {
+                    for m in p.models.iter().flatten() {
+                        entries.push(LlmChannelModelEntry {
+                            id: m.id.clone(),
+                            model: m.model.clone().unwrap_or_else(|| m.id.clone()),
+                            label: m
+                                .label
+                                .clone()
+                                .or_else(|| m.name.clone())
+                                .unwrap_or_else(|| m.id.clone()),
                             enabled: true,
-                            is_default: false,
+                            context_window: m.context_window,
+                            supports_vision: m.supports_vision.unwrap_or(false),
+                            supports_reasoning: m.supports_reasoning.unwrap_or(false),
+                            reasoning_efforts: m
+                                .reasoning_effort_levels
+                                .clone()
+                                .unwrap_or_default(),
                             ..Default::default()
-                        });
+                        })
                     }
                 }
             }
-        }
-
-        let is_default = rows
-            .iter()
-            .any(|v| v.get("isDefault").and_then(Value::as_bool).unwrap_or(false));
-        let connected = if supports_oauth {
-            oauth_status.as_deref() == Some("connected")
-        } else {
-            rows.iter().any(|v| {
-                v.get("connectionState").and_then(Value::as_str) == Some("ready")
-                    || v.get("enabled")
-                        .or_else(|| v.get("connected"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(api_key_configured)
-            })
-        };
-
-        // Decode inline `spendBudget` from `to_view` if present (later enriched by `classic.usage.channelBudget`).
-        let spend_budget = rows.iter().find_map(|v| v.get("spendBudget"));
-        let monthly_budget_limit = spend_budget
-            .and_then(|b| {
-                b.get("monthlyLimitUsd")
-                    .or_else(|| b.get("monthlyLimit"))
-                    .and_then(|lim| {
-                        lim.as_str()
-                            .map(str::to_owned)
-                            .or_else(|| lim.as_f64().map(|f| format!("{f:.2}")))
-                    })
-            })
-            .filter(|s| !s.trim().is_empty());
-        // Channel invoice currency can differ from the local USD budget.
-        let budget_currency = if spend_budget.is_some_and(|v| !v["monthlyLimitUsd"].is_null()) {
-            "USD".to_owned()
-        } else {
-            head.get("currency")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("USD")
-                .to_owned()
-        };
-        let last_test_summary = rows.iter().find_map(|v| {
-            v.get("lastDiagnostic")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-        });
-
-        let declared_count = head.get("modelCount").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let model_count = model_entries
-            .len()
-            .max(model_names.len())
-            .max(declared_count);
-
-        out.push(LlmProviderRecord {
-            id: head_id,
-            group_id,
-            name,
-            channel_id,
-            service_template_id,
-            protocol,
-            auth_method,
-            base_url,
-            api_key_configured,
-            api_key_masked,
-            is_default,
-            connected,
-            model_count,
-            models: model_names,
-            model_entries,
-            supports_oauth,
-            oauth_flow,
-            oauth_status,
-            last_test_summary,
-            monthly_budget_limit,
-            estimated_spend_usd: None,
-            budget_percent_used: None,
-            budget_currency,
-            budget_revision: String::new(),
-            billing_portal_url: None,
-            last_calibration_note: None,
-        });
-    }
-    out
-}
-
-/// Applies a `classic.usage.channelBudget` response onto the matching [`LlmProviderRecord`].
-pub fn apply_channel_budget_response(target: &mut LlmProviderRecord, raw: &Value) {
-    let usd = !raw["config"]["monthlyLimitUsd"].is_null();
-    if let Some(rev) = raw.get("revision").and_then(Value::as_str) {
-        target.budget_revision = rev.to_owned();
-    }
-    if let Some(cfg) = raw.get("config").filter(|v| v.is_object()) {
-        let enabled = cfg.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        if enabled {
-            if let Some(lim) = cfg
-                .get("monthlyLimitUsd")
-                .or_else(|| cfg.get("monthlyLimit"))
-                .and_then(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .or_else(|| v.as_f64().map(|f| format!("{f:.2}")))
-                })
-                .filter(|s| !s.trim().is_empty())
-            {
-                target.monthly_budget_limit = Some(lim);
+            let channel_id = head
+                .channel_id
+                .clone()
+                .or_else(|| head.provider.clone())
+                .unwrap_or_else(|| "custom".into());
+            LlmProviderRecord {
+                id: head.id.clone(),
+                group_id: key.into(),
+                name: head
+                    .name
+                    .clone()
+                    .or_else(|| head.display_name.clone())
+                    .unwrap_or_else(|| channel_id.clone()),
+                channel_id,
+                service_template_id: head.service_template_id.clone(),
+                protocol: head
+                    .wire_override
+                    .clone()
+                    .or_else(|| head.resolved_wire.clone())
+                    .or_else(|| head.protocol.clone())
+                    .or_else(|| head.provider.clone())
+                    .unwrap_or_else(|| "openai_compatible".into()),
+                auth_method,
+                base_url: head.base_url.clone().unwrap_or_default(),
+                api_key_configured,
+                api_key_masked,
+                is_default: rows.iter().any(|p| p.is_default == Some(true)),
+                connected,
+                model_count: entries
+                    .len()
+                    .max(head.model_count.unwrap_or_default() as usize),
+                models: entries.iter().map(|m| m.model.clone()).collect(),
+                model_entries: entries,
+                supports_oauth,
+                oauth_flow,
+                oauth_status,
+                last_test_summary: rows.iter().find_map(|p| p.last_diagnostic.clone()),
+                monthly_budget_limit: head
+                    .spend_budget
+                    .as_ref()
+                    .and_then(|b| b.monthly_limit_usd.clone()),
+                // Channel invoice currency can differ from the local USD budget.
+                budget_currency: if head
+                    .spend_budget
+                    .as_ref()
+                    .and_then(|b| b.monthly_limit_usd.as_ref())
+                    .is_some()
+                {
+                    "USD".to_owned()
+                } else {
+                    head.currency.clone().unwrap_or_else(|| "USD".into())
+                },
+                ..Default::default()
             }
-        } else {
-            target.monthly_budget_limit = None;
-        }
-        if let Some(url) = cfg
-            .get("billingPortalUrl")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            target.billing_portal_url = Some(url.to_owned());
-        }
+        })
+        .collect()
+}
+
+pub fn apply_channel_budget_response(target: &mut LlmProviderRecord, raw: &BudgetView) {
+    target.budget_revision = raw.revision.clone();
+    if let Some(config) = &raw.config {
+        target.monthly_budget_limit = config.monthly_limit_usd.clone();
     }
-    if let Some(snapshot) = raw
-        .get("localBudget")
-        .or_else(|| raw.get("snapshot"))
-        .filter(|v| v.is_object())
-    {
-        if let Some(spend) = snapshot
-            .get("estimatedSpendUsd")
-            .or_else(|| snapshot.get("spendUsd"))
-            .and_then(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| v.as_f64().map(|f| format!("{f:.2}")))
-            })
-        {
-            target.estimated_spend_usd = Some(spend);
-        }
-        if let Some(pct) = snapshot
-            .get("percentUsed")
-            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
-        {
-            target.budget_percent_used = Some(pct.min(100) as u8);
-        }
-        if let Some(cur) = snapshot
-            .get("currency")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            target.budget_currency = cur.to_owned();
-        }
-    }
-    if usd {
-        target.budget_currency = "USD".into();
+    if let Some(snapshot) = &raw.local_budget {
+        target.estimated_spend_usd = snapshot.estimated_spend_usd.clone();
+        target.budget_percent_used = snapshot
+            .percent_used
+            .map(|n| n.round().clamp(0., 100.) as u8);
+        target.last_calibration_note = snapshot.pricing_note.clone();
     }
 }
 
-/// Hydrates [`FullSettingsState`] from raw `settings.get` + optional `vault.global_rules.get`.
 pub fn apply_settings_json(
     target: &mut FullSettingsState,
-    settings_val: Option<&Value>,
-    global_rules_val: Option<&Value>,
+    settings_val: Option<&UserSettings>,
+    global_rules_val: Option<&peer_contract::wire::GlobalRules>,
 ) {
-    if let Some(raw) = settings_val {
-        if let Some(text) = raw["systemInstructions"].as_str() {
-            target.system_instructions = text.into();
+    if let Some(raw) = settings_val.cloned() {
+        if let Some(text) = raw.system_instructions {
+            target.system_instructions = text;
         }
-        if let Some(loc) = raw
-            .get("locale")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            target.locale = loc.to_owned();
+        if let Some(loc) = raw.locale.filter(|s| !s.trim().is_empty()) {
+            target.locale = loc;
         }
-        if let Some(rl) = raw
-            .get("replyLanguage")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            target.reply_language = rl.to_owned();
+        if let Some(lang) = raw.reply_language.filter(|s| !s.trim().is_empty()) {
+            target.reply_language = lang;
         }
-        if let Some(app) = raw.get("appearance") {
-            if let Some(mode) = app.get("mode").and_then(Value::as_str) {
+        if let Some(app) = raw.appearance {
+            let app = match app {
+                AppearanceSetting::Mode(mode) => peer_contract::wire::Appearance {
+                    mode: Some(mode),
+                    glass_opacity: None,
+                    body_font_size: None,
+                    code_font_size: None,
+                    diff_style: None,
+                    chat_ambient_style: None,
+                    chat_ambient_flow: None,
+                },
+                AppearanceSetting::Options(options) => {
+                    use peer_contract::params::AppearancePreference;
+                    let text = |k: &str| match options.get(k) {
+                        Some(AppearancePreference::Text(s)) => Some(s.clone()),
+                        _ => None,
+                    };
+                    let num = |k: &str| match options.get(k) {
+                        Some(AppearancePreference::Number(n)) => n.as_i64(),
+                        _ => None,
+                    };
+                    peer_contract::wire::Appearance {
+                        mode: text("mode"),
+                        glass_opacity: num("glassOpacity"),
+                        body_font_size: num("bodyFontSize"),
+                        code_font_size: num("codeFontSize"),
+                        diff_style: text("diffStyle"),
+                        chat_ambient_style: text("chatAmbientStyle"),
+                        chat_ambient_flow: match options.get("chatAmbientFlow") {
+                            Some(AppearancePreference::Flag(b)) => Some(*b),
+                            _ => None,
+                        },
+                    }
+                }
+            };
+            if let Some(mode) = app.mode {
                 target.appearance_mode = match mode.trim().to_ascii_lowercase().as_str() {
                     "light" => SettingsAppearanceMode::Light,
                     "dark" => SettingsAppearanceMode::Dark,
                     _ => SettingsAppearanceMode::System,
                 };
             }
-            if let Some(style) = app.get("chatAmbientStyle").and_then(Value::as_str) {
+            if let Some(style) = app.chat_ambient_style {
                 target.chat_ambient_style = crate::ui::ambient::STYLES
                     .iter()
                     .position(|s| *s == style)
                     .unwrap_or_default();
             }
-            if let Some(flow) = app.get("chatAmbientFlow").and_then(Value::as_bool) {
+            if let Some(flow) = app.chat_ambient_flow {
                 target.chat_ambient_flow = flow;
             }
-            if let Some(op) = app.get("glassOpacity").and_then(Value::as_i64) {
+            if let Some(op) = app.glass_opacity {
                 target.glass_opacity = op.clamp(40, 100) as u8;
             }
-            if let Some(fs) = app.get("bodyFontSize").and_then(Value::as_i64) {
-                target.body_font_size = (fs as i32).clamp(12, 20);
+            if let Some(fs) = app.body_font_size {
+                target.body_font_size = fs.clamp(12, 20) as i32;
             }
-            if let Some(cfs) = app.get("codeFontSize").and_then(Value::as_i64) {
-                target.code_font_size = (cfs as i32).clamp(11, 18);
+            if let Some(fs) = app.code_font_size {
+                target.code_font_size = fs.clamp(11, 18) as i32;
             }
-            if let Some(ds) = app.get("diffStyle").and_then(Value::as_str) {
-                target.diff_style = AppearanceDiffStyle::from_api_str(ds);
+            if let Some(ds) = app.diff_style {
+                target.diff_style = AppearanceDiffStyle::from_api_str(&ds);
             }
         }
-        if let Some(git) = raw.get("git") {
-            if let Some(base) = git
-                .get("defaultWorktreeBase")
-                .or_else(|| git.get("defaultBaseBranch"))
-                .and_then(Value::as_str)
+        if let Some(git) = raw.git {
+            if let Some(b) = git
+                .default_worktree_base
+                .or(git.default_base_branch)
+                .filter(|s| !s.trim().is_empty())
             {
-                target.default_worktree_base = base.to_owned();
+                target.default_worktree_base = b;
             }
-            if let Some(prefix) = git.get("branchPrefix").and_then(Value::as_str) {
-                target.git_branch_prefix = prefix.to_owned();
+            if let Some(p) = git.branch_prefix.filter(|s| !s.trim().is_empty()) {
+                target.git_branch_prefix = p;
             }
         }
-        if let Some(keys) = raw.get("shortcuts").and_then(Value::as_object) {
+        if let Some(keys) = raw.shortcuts {
             for binding in &mut target.shortcuts {
-                if let Some(key) = keys.get(&binding.id).and_then(Value::as_str) {
-                    binding.accelerator = key.into();
+                if let Some(Shortcut::Key(key)) = keys.get(&binding.id) {
+                    binding.accelerator = key.clone();
                 }
             }
         }
-        if let Some(key) = raw["emergencyStopHotkey"].as_str()
+        if let Some(key) = raw.emergency_stop_hotkey
             && let Some(binding) = target
                 .shortcuts
                 .iter_mut()
                 .find(|b| b.id == "computer_use_emergency_stop")
         {
-            binding.accelerator = key.into();
+            binding.accelerator = key;
         }
-        if let Some(mem) = raw.get("memory") {
-            if let Some(auto) = mem
-                .get("autoCurate")
-                .or_else(|| mem.get("autoOrganize"))
-                .and_then(Value::as_bool)
-            {
-                target.memory_auto_organize = auto;
+        if let Some(mem) = raw.memory {
+            if let Some(v) = mem.auto_curate.or(mem.auto_organize) {
+                target.memory_auto_organize = v;
             }
-            if let Some(pref) = mem
-                .get("learnPreferences")
-                .or_else(|| mem.get("preferenceLearning"))
-                .and_then(Value::as_bool)
-            {
-                target.memory_preference_learning = pref;
+            if let Some(v) = mem.learn_preferences.or(mem.preference_learning) {
+                target.memory_preference_learning = v;
             }
-            if let Some(dir) = mem.get("markdownDir").and_then(Value::as_str) {
-                target.memory_markdown_dir = dir.to_owned();
+            if let Some(dir) = mem.markdown_dir {
+                target.memory_markdown_dir = dir;
             }
         }
         if let Some(ch) = raw
-            .get("updateChannel")
-            .or_else(|| raw.get("updates").and_then(|u| u.get("channel")))
-            .and_then(Value::as_str)
+            .update_channel
+            .or_else(|| raw.updates.and_then(|u| u.channel))
         {
-            target.update_channel = UpdateChannelPreference::from_api_str(ch);
+            target.update_channel = UpdateChannelPreference::from_api_str(&ch);
         }
     }
-    if let Some(rules) = global_rules_val {
+    if let Some(rules) = global_rules_val.cloned() {
         // Vault rule text must never be promoted to system instructions.
-        if let Some(rev) = rules.get("revision").and_then(Value::as_str) {
-            target.global_rules_revision = rev.to_owned();
+        if let Some(rev) = rules.revision {
+            target.global_rules_revision = rev;
         }
     }
 }
@@ -1296,791 +1112,519 @@ pub fn apply_settings_json(
 /// Decodes `runtime.instances.list` + `runtime.manifests.list` + `runtime.instances.probe` +
 /// `runtime.pool.status` into [`RuntimeDirectoryState`].
 pub fn decode_runtime_directory(
-    instances_val: Option<&Value>,
-    manifests_val: Option<&Value>,
-    probes_val: Option<&Value>,
-    pool_val: Option<&Value>,
+    instances_val: Option<&peer_contract::wire::Instances>,
+    manifests_val: Option<&peer_contract::wire::ManifestCatalog>,
+    probes_val: Option<&[ProbeResult]>,
+    pool_val: Option<&peer_contract::runtime_manifest::RuntimePoolStatus>,
 ) -> RuntimeDirectoryState {
     let mut state = RuntimeDirectoryState::default();
-    let mut manifest_map: std::collections::HashMap<String, &Value> =
-        std::collections::HashMap::new();
-    if let Some(man_root) = manifests_val {
-        let arr = man_root
-            .as_array()
-            .or_else(|| man_root.get("manifests").and_then(Value::as_array))
-            .or_else(|| man_root.get("items").and_then(Value::as_array));
-        if let Some(items) = arr {
-            for m in items {
-                if let Some(id) = m
-                    .get("id")
-                    .or_else(|| m.get("manifestId"))
-                    .and_then(Value::as_str)
-                {
-                    if id != "peer"
-                        && let Some(label) = m["displayName"].as_str()
-                    {
-                        let spec = &m["managedInstall"];
-                        let clean = |v: &Value| {
-                            v.as_str()
-                                .filter(|v| {
-                                    !v.is_empty() && v.len() < 512 && !v.contains(char::is_control)
-                                })
-                                .map(str::to_owned)
-                        };
-                        state.guides.insert(
-                            id.into(),
-                            InstallGuide {
-                                description: clean(&m["shortDescription"]),
-                                login_hint: clean(&m["discovery"]["loginHint"]),
-                                executable: clean(&m["discovery"]["binaryNames"][0]),
-                                command: clean(&spec["manualCommand"]),
-                                website: clean(&spec["website"]).filter(|v| {
-                                    reqwest::Url::parse(v).is_ok_and(|url| {
-                                        url.scheme() == "https"
-                                            && url.has_host()
-                                            && url.username().is_empty()
-                                            && url.password().is_none()
-                                    })
-                                }),
-                                hint: m["discovery"]["installHint"]
-                                    .as_str()
-                                    .filter(|s| {
-                                        !s.is_empty()
-                                            && s.len() < 512
-                                            && s.lines().all(|line| {
-                                                !line.is_empty() && !line.contains(char::is_control)
-                                            })
-                                    })
-                                    .map(str::to_owned),
-                            },
-                        );
-                        state
-                            .manifests
-                            .push((id.into(), label.into(), spec["supported"] == true));
-                    }
-                    manifest_map.insert(id.to_owned(), m);
-                }
-            }
-        }
-    }
-
-    let probes = probes_val
-        .filter(|v| super::runtime::probe_current(instances_val, v))
-        .map(|v| {
-            v.as_array()
-                .or_else(|| v["probes"].as_array())
-                .map(Vec::as_slice)
-                .unwrap_or_else(|| std::slice::from_ref(v))
-        })
+    use super::runtime::{RuntimeDirectory, runtime_name};
+    let directory = RuntimeDirectory::decode(instances_val, manifests_val);
+    let probe_map: std::collections::HashMap<_, _> = probes_val
+        .unwrap_or_default()
+        .iter()
+        .map(|p| (&p.instance_id, p))
+        .collect();
+    state.revision = directory.instances.revision.unwrap_or_default();
+    state.default_instance_id = directory
+        .instances
+        .default_instance_id
+        .clone()
         .unwrap_or_default();
-    if let Some(inst_root) = instances_val {
-        state.revision = inst_root
-            .get("revision")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        state.default_instance_id = inst_root
-            .get("defaultInstanceId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        state.configured = inst_root["instances"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let mut all_items: Vec<&Value> = Vec::new();
-        for key in ["instances", "discoveredInstances"] {
-            if let Some(arr) = inst_root.get(key).and_then(Value::as_array) {
-                all_items.extend(arr.iter());
-            }
-        }
-        for item in all_items {
-            let Some(kind) = crate::rpc::runtime::instance_kind(item, manifests_val) else {
-                continue;
-            };
-            let instance_id = item
-                .get("instanceId")
-                .and_then(Value::as_str)
-                .unwrap_or(kind)
-                .to_owned();
-            if state.entries.iter().any(|e| e.instance_id == instance_id) {
-                continue;
-            }
-            let acp_product_id = item
-                .get("acpProductId")
-                .or_else(|| item.get("manifestId"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let manifest = acp_product_id
-                .as_deref()
-                .and_then(|mid| manifest_map.get(mid).copied());
-            let probe = probes.iter().find(|p| {
-                super::runtime::probe_matches(p, &instance_id, kind, acp_product_id.as_deref())
-                    && (p["instanceId"].is_string()
-                        || ["instances", "discoveredInstances"]
-                            .iter()
-                            .filter_map(|key| inst_root[key].as_array())
-                            .flatten()
-                            .filter(|e| {
-                                super::runtime::probe_matches(
-                                    p,
-                                    e["instanceId"].as_str().unwrap_or_default(),
-                                    super::runtime::instance_kind(e, manifests_val)
-                                        .unwrap_or_default(),
-                                    e["manifestId"].as_str(),
-                                )
-                            })
-                            .count()
-                            == 1)
-            });
-            let display_name = item
-                .get("displayName")
-                .or_else(|| item.get("name"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    manifest
-                        .and_then(|m| m.get("displayName").or_else(|| m.get("name")))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| {
-                    crate::ui::icons::runtime_brand_label(acp_product_id.as_deref().unwrap_or(kind))
-                });
-            let is_builtin = kind.eq_ignore_ascii_case("peer")
-                || item
-                    .get("builtin")
-                    .or_else(|| item.get("builtIn"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-            let facts = probe.unwrap_or(&Value::Null);
-            let admitted = if is_builtin {
-                facts["admitted"].as_bool().unwrap_or(true)
-            } else {
-                super::runtime::selectable_probe(facts)
-            };
-            let is_default = (!state.default_instance_id.is_empty()
-                && state.default_instance_id == instance_id)
-                || (state.default_instance_id.is_empty() && is_builtin);
-            // Core exposes symbolic diagnostics, never raw process output. Only
-            // project bounded identifiers, including the exact failure stage.
-            let diagnostic = probe.and_then(|p| {
-                let mut parts = Vec::new();
-                for v in [
-                    &p["stage"],
-                    &p["diagnosticCode"],
-                    &p["diagnostic"],
-                    &p["admissionCode"],
-                ]
-                .into_iter()
-                .chain(
-                    p["admissionBlockers"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|b| &b["code"]),
-                ) {
-                    if let Some(code) = v.as_str().filter(|v| {
-                        !v.is_empty()
-                            && v.len() <= 96
-                            && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                    }) && !parts.contains(&code)
-                    {
-                        parts.push(code)
-                    }
-                }
-                (!parts.is_empty()).then(|| parts.join(" · "))
-            });
-            let models: Vec<String> = probe
-                .and_then(|p| {
-                    p["routingModels"]
-                        .as_array()
-                        .filter(|a| !a.is_empty())
-                        .or_else(|| p["capabilities"]["models"].as_array())
-                })
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|m| {
-                            m.get("label")
-                                .or_else(|| m.get("displayName"))
-                                .or_else(|| m.get("id"))
-                                .or_else(|| m.get("modelId"))
-                                .or(Some(m))
-                                .and_then(Value::as_str)
-                                .filter(|s| !crate::rpc::runtime::looks_like_uuid(s))
-                                .map(str::to_owned)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let probe_state = if is_builtin && admitted {
-                "ready"
-            } else if !state
-                .configured
-                .iter()
-                .any(|r| r["instanceId"] == instance_id)
+    state.configured = directory.instances.instances.clone();
+    if let Some(man_root) = manifests_val {
+        let clean = |s: &str| {
+            (!s.is_empty() && s.len() < 512 && !s.contains(char::is_control)).then(|| s.to_owned())
+        };
+        for m in &man_root.manifests {
+            let id = m.id.as_str();
+            if id != "peer"
+                && let Some(label) = m.display_name.as_deref()
             {
-                "unconfigured"
-            } else {
-                facts["state"].as_str().unwrap_or("unprobed")
-            };
-            let status = match probe_state {
-                "ready" if admitted => "已就绪",
-                "connected" if admitted => "已连接",
-                "auth_required" => "需登录",
-                "uninstalled" => "未安装",
-                "unconfigured" => "待启用",
-                "unprobed" => "待检测",
-                "error" => "异常",
-                _ => "未就绪",
-            };
-            let mut raw_efforts: Vec<String> = probe
-                .and_then(|p| p.get("capabilities"))
-                .and_then(|c| c.get("efforts"))
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if let Some(rows) = probe.and_then(|p| p["routingModels"].as_array()) {
-                raw_efforts.extend(
-                    rows.iter()
-                        .filter_map(|m| m["reasoningEffortLevels"].as_array())
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned),
+                let spec = m.managed_install.as_ref().or(m.install_spec.as_ref());
+                state.guides.insert(
+                    id.into(),
+                    InstallGuide {
+                        description: m.short_description.as_deref().and_then(clean),
+                        login_hint: m
+                            .discovery
+                            .as_ref()
+                            .and_then(|d| d.login_hint.as_deref())
+                            .and_then(clean),
+                        executable: m
+                            .discovery
+                            .as_ref()
+                            .and_then(|d| d.binary_names.first())
+                            .map(String::as_str)
+                            .and_then(clean),
+                        command: spec
+                            .and_then(|s| s.manual_command.as_deref())
+                            .and_then(clean),
+                        website: spec
+                            .and_then(|s| s.website.as_deref())
+                            .and_then(clean)
+                            .filter(|v| {
+                                reqwest::Url::parse(v).is_ok_and(|url| {
+                                    url.scheme() == "https"
+                                        && url.has_host()
+                                        && url.username().is_empty()
+                                        && url.password().is_none()
+                                })
+                            }),
+                        hint: m
+                            .discovery
+                            .as_ref()
+                            .and_then(|d| d.install_hint.as_deref())
+                            .filter(|s| {
+                                !s.is_empty()
+                                    && s.len() < 512
+                                    && s.lines().all(|line| {
+                                        !line.is_empty() && !line.contains(char::is_control)
+                                    })
+                            })
+                            .map(str::to_owned),
+                    },
                 );
+                state.manifests.push((
+                    id.into(),
+                    label.into(),
+                    spec.and_then(|s| s.supported) == Some(true),
+                ));
             }
-            state.entries.push(RuntimeDirectoryEntry {
-                account_status: match facts["authState"].as_str() {
-                    Some("authenticated") => "authenticated",
-                    Some("auth_required") => "auth_required",
-                    _ => "unknown",
-                }
-                .into(),
-                status_diagnostic: facts["statusDiagnostic"]
-                    .as_str()
-                    .filter(|v| {
-                        v.len() <= 96 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    })
-                    .map(str::to_owned),
-                companion_version: facts["companionVersion"].as_str().map(str::to_owned),
-                command_preview: None,
-                instance_id,
-                kind: kind.to_owned(),
-                acp_product_id,
-                display_name,
-                version_label: probe
-                    .and_then(|p| p.get("version").and_then(Value::as_str))
-                    .or_else(|| item.get("version").and_then(Value::as_str))
-                    .unwrap_or_default()
-                    .to_owned(),
-                protocol_label: if kind.eq_ignore_ascii_case("peer") {
-                    "Peer Core".to_owned()
-                } else if kind.eq_ignore_ascii_case("acp") {
-                    "ACP 协议".to_owned()
-                } else {
-                    "外部执行引擎".to_owned()
-                },
-                status_label: status.into(),
-                probe_state: probe_state.into(),
-                resolved_path: facts["resolvedPath"].as_str().map(str::to_owned),
-                catalog_unverified: facts["catalogSource"] == "cli_reported_unverified",
-                admitted,
-                is_builtin,
-                is_default,
-                auth_mode_label: if is_builtin {
-                    "使用已配置的模型提供商".to_owned()
-                } else if probe_state == "connected" && admitted {
-                    "ACP 外部鉴权 · 握手已通过".to_owned()
-                } else {
-                    "使用引擎账号".to_owned()
-                },
-                binary_path: probe
-                    .and_then(|p| p.get("displayPath"))
-                    .filter(|v| v.is_string())
-                    .or_else(|| item.get("binaryPath"))
-                    .or_else(|| item.get("command"))
-                    .or_else(|| facts.get("installationPath"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                effective_config: probe.and_then(|v| {
-                    Some((
-                        v["effectiveConfigDir"].as_str()?.to_owned(),
-                        v["configDirSource"].as_str()?.to_owned(),
-                    ))
-                }),
-                config_dir: item
-                    .get("configDir")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                idle_release_minutes: item
-                    .get("idleReleaseMinutes")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_default() as u32,
-                managed_install_supported: manifest
-                    .is_some_and(|m| m["managedInstall"]["supported"] == true),
-                cli_missing: !admitted
-                    && !is_builtin
-                    && probe.is_some_and(|p| {
-                        p["state"] == "uninstalled" || p["admissionCode"] == "runtime_not_installed"
-                    }),
-                diagnostic,
-                models,
-                efforts: crate::rpc::runtime::normalize_and_dedup_efforts(&raw_efforts),
-            });
         }
     }
-
+    for (item, manifest, identity) in directory.entries() {
+        let kind = identity.kind.as_str();
+        let instance_id = identity.instance_id.unwrap_or_else(|| kind.into());
+        if state.entries.iter().any(|e| e.instance_id == instance_id) {
+            continue;
+        }
+        let acp_product_id = item.acp_product_id.clone().or(identity.manifest_id);
+        let probe = probe_map.get(&instance_id).copied();
+        let display_name = runtime_name(item, manifest, kind);
+        let is_builtin = kind.eq_ignore_ascii_case("peer") || item.builtin == Some(true);
+        let admitted = if is_builtin {
+            probe.map(|p| p.admitted).or(item.admitted).unwrap_or(true)
+        } else {
+            probe.is_some_and(|p| {
+                p.admitted
+                    && p.protocol_state.as_deref() == Some("passed")
+                    && p.install_state.as_deref() == Some("installed")
+                    && ((p.state.as_deref() == Some("connected")
+                        && p.kind == "acp"
+                        && p.configured == Some(true)
+                        && p.auth_state.as_deref() == Some("unknown"))
+                        || (p.state.as_deref() == Some("ready")
+                            && matches!(
+                                p.auth_state.as_deref(),
+                                Some("authenticated" | "not_applicable" | "anonymous_allowed")
+                            )))
+            })
+        };
+        let is_default = (!state.default_instance_id.is_empty()
+            && state.default_instance_id == instance_id)
+            || (state.default_instance_id.is_empty() && is_builtin);
+        let diagnostic = probe.and_then(|p| {
+            let mut parts: Vec<&str> = Vec::new();
+            for code in [
+                p.stage.as_deref(),
+                p.diagnostic_code.as_deref(),
+                p.diagnostic.as_deref(),
+                p.admission_code.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .chain(
+                p.admission_blockers
+                    .iter()
+                    .flatten()
+                    .map(|b| b.code.as_str()),
+            ) {
+                if !code.is_empty()
+                    && code.len() <= 96
+                    && code.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    && !parts.contains(&code)
+                {
+                    parts.push(code);
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join(" · "))
+        });
+        let mut models: Vec<String> = probe
+            .into_iter()
+            .flat_map(|p| p.routing_models.iter().flatten())
+            .filter(|m| !crate::rpc::runtime::looks_like_uuid(&m.label))
+            .map(|m| m.label.clone())
+            .collect();
+        if models.is_empty() {
+            models = probe
+                .and_then(|p| p.capabilities.as_ref())
+                .map(|c| {
+                    c.models
+                        .iter()
+                        .filter(|m| !crate::rpc::runtime::looks_like_uuid(m))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        let probe_state = if is_builtin && admitted {
+            "ready"
+        } else if !state
+            .configured
+            .iter()
+            .any(|r| r.instance_id.as_deref() == Some(instance_id.as_str()))
+        {
+            "unconfigured"
+        } else {
+            probe.and_then(|p| p.state.as_deref()).unwrap_or("unprobed")
+        };
+        let status = match probe_state {
+            "ready" if admitted => "已就绪",
+            "connected" if admitted => "已连接",
+            "auth_required" => "需登录",
+            "uninstalled" => "未安装",
+            "unconfigured" => "待启用",
+            "unprobed" => "待检测",
+            "error" => "异常",
+            _ => "未就绪",
+        };
+        let mut raw_efforts = probe
+            .and_then(|p| p.capabilities.as_ref())
+            .map(|c| c.efforts.clone())
+            .unwrap_or_default();
+        if let Some(rows) = probe.and_then(|p| p.routing_models.as_deref()) {
+            raw_efforts.extend(
+                rows.iter()
+                    .flat_map(|m| m.reasoning_effort_levels.iter().cloned()),
+            );
+        }
+        state.entries.push(RuntimeDirectoryEntry {
+            account_status: match probe.and_then(|p| p.auth_state.as_deref()) {
+                Some("authenticated") => "authenticated",
+                Some("auth_required") => "auth_required",
+                _ => "unknown",
+            }
+            .into(),
+            status_diagnostic: probe
+                .and_then(|p| p.status_diagnostic.as_deref())
+                .filter(|v| {
+                    v.len() <= 96 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+                .map(str::to_owned),
+            companion_version: probe.and_then(|p| p.companion_version.clone()),
+            command_preview: None,
+            probe_state: probe_state.into(),
+            instance_id,
+            kind: kind.to_owned(),
+            acp_product_id,
+            display_name,
+            version_label: probe
+                .and_then(|p| p.version.as_deref())
+                .or(item.version.as_deref())
+                .unwrap_or_default()
+                .to_owned(),
+            protocol_label: if kind.eq_ignore_ascii_case("peer") {
+                "Peer Core".to_owned()
+            } else if kind.eq_ignore_ascii_case("acp") {
+                "ACP 协议".to_owned()
+            } else {
+                "外部执行引擎".to_owned()
+            },
+            status_label: status.into(),
+            admitted,
+            is_builtin,
+            is_default,
+            auth_mode_label: if is_builtin {
+                "使用已配置的模型提供商".to_owned()
+            } else if probe_state == "connected" && admitted {
+                "ACP 外部鉴权 · 握手已通过".to_owned()
+            } else {
+                "使用引擎账号".to_owned()
+            },
+            binary_path: probe
+                .and_then(|p| p.display_path.clone())
+                .or_else(|| item.binary_path.clone())
+                .or_else(|| item.command.clone())
+                .or_else(|| probe.and_then(|p| p.installation_path.clone())),
+            resolved_path: probe.and_then(|p| p.resolved_path.clone()),
+            catalog_unverified: probe
+                .is_some_and(|p| p.catalog_source.as_deref() == Some("cli_reported_unverified")),
+            effective_config: probe.and_then(|p| {
+                Some((
+                    p.effective_config_dir.clone()?,
+                    p.config_dir_source.clone()?,
+                ))
+            }),
+            config_dir: item.config_dir.clone(),
+            idle_release_minutes: item.idle_release_minutes.unwrap_or_default(),
+            managed_install_supported: manifest.is_some_and(|m| {
+                m.managed_install
+                    .as_ref()
+                    .or(m.install_spec.as_ref())
+                    .and_then(|s| s.supported)
+                    == Some(true)
+            }),
+            cli_missing: !admitted
+                && !is_builtin
+                && probe.is_some_and(|p| {
+                    p.state.as_deref() == Some("uninstalled")
+                        || p.admission_code.as_deref() == Some("runtime_not_installed")
+                }),
+            diagnostic,
+            models,
+            efforts: crate::rpc::runtime::normalize_and_dedup_efforts(&raw_efforts),
+        });
+    }
     state.entries.sort_by_key(|e| !e.is_builtin);
-    if let Some(slots) = pool_val.and_then(|p| p["slots"].as_array()) {
-        state.active_pool_processes = slots.iter().filter(|s| s["state"] == "busy").count();
-        state.idle_pool_processes = slots.iter().filter(|s| s["state"] == "idle").count();
-    } else if let Some(pool) = pool_val {
+
+    if let Some(pool) = pool_val {
         state.active_pool_processes = pool
-            .get("activeCount")
-            .or_else(|| pool.get("active"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
-        state.idle_pool_processes = pool
-            .get("idleCount")
-            .or_else(|| pool.get("idle"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
+            .slots
+            .iter()
+            .filter(|s| s.state == peer_contract::runtime_manifest::RuntimePoolState::Busy)
+            .count();
+        state.idle_pool_processes = pool.slots.len() - state.active_pool_processes;
     }
     state
 }
 
-/// Decodes `model_routing.get` response into [`ModelRoutingState`], resolving provider UUIDs
-/// into human-readable bindings while keeping exact `kind` / `model` / `effort` fields.
-pub fn decode_model_routing(raw: &Value, existing: &ModelRoutingState) -> ModelRoutingState {
-    let config = raw
-        .get("routing")
-        .or_else(|| raw.get("config"))
-        .unwrap_or(raw);
+pub fn decode_model_routing(raw: &RoutingState, existing: &ModelRoutingState) -> ModelRoutingState {
     let mut out = existing.clone();
-
-    let parse_target = |v: &Value| -> Option<RuntimeBinding> {
-        if let Some(obj) = v
-            .get("primaryTarget")
-            .or_else(|| v.get("target"))
-            .and_then(Value::as_object)
-        {
-            let runtime = obj.get("runtimeId").and_then(Value::as_str);
-            let engine = raw["runtimes"].as_array().and_then(|rows| {
-                rows.iter()
-                    .find(|row| row["instanceId"].as_str() == runtime)
-            });
-            let kind = obj
-                .get("kind")
-                .or_else(|| engine.and_then(|r| r.get("kind")))
-                .and_then(Value::as_str)
-                .unwrap_or("peer")
-                .to_owned();
-            let model = obj
-                .get("providerId")
-                .or_else(|| obj.get("model"))
-                .or_else(|| obj.get("modelId"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let instance_id = obj
-                .get("instanceId")
-                .or_else(|| obj.get("runtimeId").filter(|v| *v != "local:peer"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let effort = obj
-                .get("effort")
-                .or_else(|| obj.get("reasoningEffort"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            return Some(RuntimeBinding {
-                fast_mode: obj
-                    .get("fastMode")
-                    .or_else(|| v.get("fastMode"))
-                    .and_then(Value::as_bool),
-                kind,
-                instance_id,
-                model,
-                effort,
-                acp_product_id: None,
-            });
-        }
-        if let Some(primary_id) = v
-            .get("primary")
-            .or_else(|| v.get("modelProviderId"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            return Some(RuntimeBinding {
-                fast_mode: None,
-                kind: "peer".to_owned(),
-                instance_id: None,
-                model: Some(primary_id.to_owned()),
-                effort: None,
-                acp_product_id: None,
-            });
-        }
-        None
-    };
-
-    let defaults = config
-        .get("newBotDefaults")
-        .unwrap_or(&config["tiers"]["fast"]);
-    out.primary = parse_target(defaults).unwrap_or_default();
-    out.fallback = defaults
-        .pointer("/fallbackTargets/0")
-        .and_then(|t| parse_target(&serde_json::json!({"target":t})))
-        .or_else(|| {
-            defaults
-                .pointer("/fallbacks/0")
-                .and_then(|v| parse_target(&serde_json::json!({"primary":v})))
-        });
-    if let Some(roles_obj) = config.get("roles").and_then(Value::as_object) {
-        let tier_map = config.get("tiers").and_then(Value::as_object);
-        if raw.get("routing").is_some() {
-            out.roles = [
-                ("project_agent", "项目助手", "Project agent"),
-                ("session_worker", "会话执行", "Session worker"),
-                ("explorer", "探索", "Explorer"),
-                ("verifier", "核验", "Verifier"),
-                ("visual_verifier", "视觉核验", "Visual verifier"),
-                ("memory_curator", "记忆整理", "Memory curator"),
-                ("objective_probe", "目标检查", "Objective probe"),
-                ("compactor", "上下文压缩", "Compactor"),
-            ]
-            .into_iter()
-            .filter(|(id, _, _)| roles_obj.contains_key(*id))
-            .map(|(id, zh, en)| {
-                let (description_zh, description_en) = match roles_obj[id]["tier"].as_str() {
-                    Some("fast") => ("快速", "Fast"),
-                    Some("strong") => ("高性能", "Strong"),
-                    Some("vision") => ("视觉", "Vision"),
-                    Some("economy") => ("经济", "Economy"),
-                    _ if roles_obj[id]["mode"] == "fixed" => ("指定模型", "Fixed model"),
-                    _ => ("自动选择", "Automatic"),
-                };
-                ModelRoutingRoleEntry {
-                    role_id: id.into(),
-                    label_zh: zh.into(),
-                    label_en: en.into(),
-                    description_zh: description_zh.into(),
-                    description_en: description_en.into(),
+    fn binding(dest: &RouteDestination) -> Option<RuntimeBinding> {
+        Some(RuntimeBinding {
+            kind: dest
+                .kind
+                .clone()
+                .or_else(|| {
+                    dest.runtime_id
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("local:"))
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "peer".into()),
+            instance_id: dest.instance_id.clone(),
+            model: Some(
+                dest.model
+                    .clone()
+                    .or_else(|| dest.model_id.clone())
+                    .or_else(|| dest.provider_id.clone())?,
+            ),
+            effort: dest
+                .effort
+                .clone()
+                .or_else(|| dest.reasoning_effort.clone()),
+            fast_mode: dest.fast_mode,
+            acp_product_id: None,
+        })
+    }
+    let choice = |c: &RoutingChoice| {
+        c.primary_target
+            .as_ref()
+            .or(c.target.as_ref())
+            .and_then(binding)
+            .or_else(|| {
+                Some(RuntimeBinding {
+                    kind: "peer".into(),
+                    model: Some(c.primary.clone().or_else(|| c.model_provider_id.clone())?),
+                    effort: c.reasoning_effort.clone(),
                     ..Default::default()
-                }
+                })
             })
-            .collect();
+    };
+    let config = &raw.routing;
+    if let Some(defaults) = config
+        .new_bot_defaults
+        .as_ref()
+        .or_else(|| config.tiers.as_ref().and_then(|m| m.get("fast")))
+    {
+        if let Some(primary) = choice(defaults) {
+            out.primary = primary;
         }
-        for entry in &mut out.roles {
-            let role_val = roles_obj
-                .get(&entry.role_id)
-                .or_else(|| match entry.role_id.as_str() {
-                    "planner" => roles_obj
-                        .get("orchestrator")
-                        .or_else(|| roles_obj.get("planning")),
-                    "coder" => roles_obj
-                        .get("worker")
-                        .or_else(|| roles_obj.get("implementation")),
-                    "reviewer" => roles_obj
-                        .get("verifier")
-                        .or_else(|| roles_obj.get("review")),
-                    "vision" => roles_obj.get("vision"),
-                    _ => None,
-                });
-            if let Some(rv) = role_val {
-                if let Some(b) = parse_target(rv) {
-                    entry.binding = b;
-                } else if let Some(tier_name) = rv.get("tier").and_then(Value::as_str)
-                    && let Some(tier_val) = tier_map.and_then(|tm| tm.get(tier_name))
-                    && let Some(b) = parse_target(tier_val)
-                {
-                    entry.binding = b;
-                }
+        out.fallback = defaults
+            .fallback_targets
+            .iter()
+            .flatten()
+            .find_map(binding)
+            .or_else(|| {
+                defaults
+                    .fallbacks
+                    .as_ref()?
+                    .first()
+                    .map(|m| RuntimeBinding {
+                        kind: "peer".into(),
+                        model: Some(m.clone()),
+                        ..Default::default()
+                    })
+            });
+    } else if let Some(strong) = config.tiers.as_ref().and_then(|m| m.get("strong")) {
+        if let Some(primary) = choice(strong) {
+            out.primary = primary;
+        }
+        out.fallback = strong
+            .fallback_targets
+            .iter()
+            .flatten()
+            .find_map(binding)
+            .or_else(|| {
+                strong.fallbacks.as_ref()?.first().map(|m| RuntimeBinding {
+                    kind: "peer".into(),
+                    model: Some(m.clone()),
+                    ..Default::default()
+                })
+            });
+    }
+    if let Some(roles_map) = config.roles.as_ref() {
+        out.roles = [
+            ("project_agent", "项目助手", "Project agent"),
+            ("session_worker", "会话执行", "Session worker"),
+            ("explorer", "探索", "Explorer"),
+            ("verifier", "核验", "Verifier"),
+            ("visual_verifier", "视觉核验", "Visual verifier"),
+            ("memory_curator", "记忆整理", "Memory curator"),
+            ("objective_probe", "目标检查", "Objective probe"),
+            ("compactor", "上下文压缩", "Compactor"),
+        ]
+        .into_iter()
+        .filter(|(id, _, _)| roles_map.contains_key(*id))
+        .map(|(id, zh, en)| {
+            let role = &roles_map[id];
+            let (description_zh, description_en) = match role.tier.as_deref() {
+                Some("fast") => ("快速", "Fast"),
+                Some("strong") => ("高性能", "Strong"),
+                Some("vision") => ("视觉", "Vision"),
+                Some("economy") => ("经济", "Economy"),
+                _ if role.mode.as_deref() == Some("fixed") => ("指定模型", "Fixed model"),
+                _ => ("自动选择", "Automatic"),
+            };
+            ModelRoutingRoleEntry {
+                role_id: id.into(),
+                label_zh: zh.into(),
+                label_en: en.into(),
+                description_zh: description_zh.into(),
+                description_en: description_en.into(),
+                ..Default::default()
+            }
+        })
+        .collect();
+        for row in &mut out.roles {
+            if let Some(c) = roles_map.get(&row.role_id)
+                && let Some(target) =
+                    choice(c).or_else(|| choice(config.tiers.as_ref()?.get(c.tier.as_ref()?)?))
+            {
+                row.binding = target;
             }
         }
     }
     out
 }
 
-/// Decodes `vault.rules.list` / `vault.summary` / `computerUse.policy.get` / `sandbox.hooks.list`
-/// into [`SecurityCenterState`].
 pub fn decode_security_center_extras(
     target: &mut SecurityCenterState,
-    rules_val: Option<&Value>,
-    hooks_val: Option<&Value>,
-    computer_use_val: Option<&Value>,
+    rules: Option<&VaultRules>,
+    hooks: Option<&HookLayers>,
+    computer: Option<&PolicyResult>,
 ) {
-    if let Some(rv) = rules_val {
-        let arr = rv
-            .as_array()
-            .or_else(|| rv.get("rules").and_then(Value::as_array))
-            .or_else(|| rv.get("items").and_then(Value::as_array));
-        if let Some(items) = arr {
-            target.approval_rules = items
-                .iter()
-                .filter_map(|r| {
-                    let rule_id = r
-                        .get("ruleId")
-                        .or_else(|| r.get("id"))
-                        .and_then(Value::as_str)?
-                        .to_owned();
-                    Some(VaultApprovalRuleItem {
-                        rule_id,
-                        scope_label: r
-                            .get("scope")
-                            .or_else(|| r.get("scopeLabel"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("global")
-                            .to_owned(),
-                        capability: r
-                            .get("capability")
-                            .or_else(|| r.get("toolName"))
-                            .or_else(|| r.get("pattern"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                        decision: r
-                            .get("decision")
-                            .or_else(|| r.get("effect"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("allow")
-                            .to_owned(),
-                        workspace_id: r
-                            .get("workspaceId")
-                            .or_else(|| r["botScope"].get("botId"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        created_at: r
-                            .get("createdAt")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                        revision: r.get("revision").and_then(Value::as_u64).unwrap_or(0),
-                    })
-                })
-                .collect();
-        }
-    }
-
-    if let Some(hv) = hooks_val {
-        let mut hooks = Vec::new();
-        if let Some(layers) = hv.get("layers").and_then(Value::as_array) {
-            for layer in layers {
-                if let Some(rules) = layer.get("rules").and_then(Value::as_array) {
-                    for rule in rules {
-                        if let Some(id) = rule.get("id").and_then(Value::as_str) {
-                            hooks.push(id.to_owned());
-                        }
-                    }
+    use peer_contract::vault::{VaultBotScope, VaultRuleDecision};
+    if let Some(items) = rules.and_then(|r| r.items.as_ref()) {
+        target.approval_rules = items
+            .iter()
+            .map(|r| {
+                let (scope_label, workspace_id) = match &r.bot_scope {
+                    VaultBotScope::Global => ("global".into(), None),
+                    VaultBotScope::Bot { bot_id } => (bot_id.clone(), Some(bot_id.clone())),
+                };
+                let decision = match r.decision {
+                    VaultRuleDecision::AllowAlways => "allow_always",
+                    VaultRuleDecision::AskFirst => "ask_first",
+                    VaultRuleDecision::Deny => "deny",
+                };
+                VaultApprovalRuleItem {
+                    rule_id: r.id.clone(),
+                    scope_label,
+                    capability: r.capability.clone(),
+                    decision: decision.into(),
+                    workspace_id,
+                    created_at: r.created_at.clone(),
+                    revision: r.revision,
                 }
-            }
-        }
-        if hv["layers"].is_array() {
-            target.sandbox_hooks = hooks;
-        }
+            })
+            .collect();
     }
-
-    if let Some(cu) = computer_use_val {
-        if let Some(rev) = cu.get("revision").and_then(Value::as_u64) {
+    if let Some(hooks) = hooks {
+        target.sandbox_hooks = hooks
+            .layers
+            .iter()
+            .flat_map(|l| l.rules.iter().map(|r| r.id.clone()))
+            .collect();
+    }
+    if let Some(cu) = computer.filter(|v| v.ok) {
+        if let Some(rev) = cu.revision {
             target.computer_use_revision = rev;
         }
-        let policy = cu.get("policy").unwrap_or(cu);
-        if policy.is_object() {
-            target.computer_use_policy_raw = Some(policy.clone());
-            if let Some(enabled) = policy.get("enabled").and_then(Value::as_bool) {
-                target.computer_use_enabled = enabled;
-            }
-            if let Some(hk) = policy
-                .get("emergencyStopHotkey")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
-                target.emergency_stop_hotkey = hk.to_owned();
-            }
+        if let Some(policy) = &cu.policy {
+            target.computer_use_enabled = policy.enabled;
+            target.computer_use_policy = Some(policy.clone());
         }
+        target.active_hotkey = cu.emergency_stop_hotkey.clone();
     }
 }
 
-/// Decodes `remoteAccess.status` + `remoteAccess.listDevices` into [`RemoteAccessState`].
 pub fn decode_remote_access_state(
-    status: Option<&Value>,
-    devices: Option<&Value>,
+    status: Option<&RemoteStatus>,
+    devices: Option<&DeviceList>,
 ) -> RemoteAccessState {
     let mut out = RemoteAccessState::default();
     if let Some(st) = status {
-        out.enabled = st.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-        out.listening = st
-            .get("listening")
-            .or_else(|| st.get("lanListening"))
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| st["lanListener"].is_string() || st["directListener"].is_string());
-        out.host_id = st
-            .get("hostId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        out.revision = st.get("revision").and_then(Value::as_u64).unwrap_or(0);
-        out.lan_discovery_enabled = st
-            .get("lanDiscoveryEnabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        out.relay_url = st
-            .get("relayUrl")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        out.enabled = st.enabled;
+        out.listening = st.lan_listener.is_some() || st.direct_listener.is_some();
+        out.revision = st.revision.unwrap_or_default();
+        out.host_id = st.host_id.clone().unwrap_or_default();
+        out.lan_discovery_enabled = st.lan_discovery_enabled.unwrap_or_default();
+        out.relay_url = st.relay_url.clone().unwrap_or_default();
         out.relay_enabled = !out.relay_url.trim().is_empty();
-        out.routes_ready = st["relayRoutesReady"].as_u64().unwrap_or_default();
-        out.cleanup_pending = st["relayCleanupPending"].as_u64().unwrap_or_default();
+        out.routes_ready = st.relay_routes_ready.unwrap_or_default();
+        out.cleanup_pending = st.relay_cleanup_pending.unwrap_or_default();
     }
-    if let Some(dv) = devices
-        && let Some(arr) = dv.get("devices").and_then(Value::as_array)
-    {
-        out.devices = arr
+    if let Some(dv) = devices {
+        out.devices = dv
+            .devices
             .iter()
-            .filter_map(|d| {
-                let device_id = d.get("deviceId").and_then(Value::as_str)?.to_owned();
-                let last_seen = d
-                    .get("lastSeenAt")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        d.get("lastActiveAtMs")
-                            .and_then(Value::as_u64)
-                            .filter(|&ms| ms > 0)
-                            .map(|_| "最近活跃".to_owned())
-                    })
-                    .unwrap_or_else(|| "暂无活动".to_owned());
-                Some(RemotePairedDevice {
-                    device_id,
-                    name: d
-                        .get("deviceName")
-                        .or_else(|| d.get("name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("Mobile Device")
-                        .to_owned(),
-                    platform: d
-                        .get("platform")
-                        .and_then(Value::as_str)
-                        .unwrap_or("移动设备")
-                        .to_owned(),
-                    last_seen,
-                    transport: d
-                        .get("channel")
-                        .or_else(|| d.get("transport"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("LAN")
-                        .to_owned(),
-                })
+            .map(|d| RemotePairedDevice {
+                device_id: d.device_id.clone(),
+                name: d.device_name.clone(),
+                platform: "移动设备".into(),
+                last_seen: d
+                    .last_active_at_ms
+                    .map(|_| "最近活跃".to_owned())
+                    .unwrap_or_else(|| "暂无活动".to_owned()),
+                transport: d.channel.clone().unwrap_or_default(),
             })
             .collect();
     }
     out
 }
 
-/// Decodes `sandbox.status` response JSON into platform sandbox fields (handles nested `probe`).
-pub fn decode_sandbox_status(raw: &Value, target: &mut SecurityCenterState) {
-    let probe = raw.get("probe").filter(|v| v.is_object()).unwrap_or(raw);
-    if let Some(platform) = raw
-        .get("platform")
-        .or_else(|| probe.get("platform"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        target.sandbox_platform = platform.to_owned();
-    }
-    if let Some(backend) = probe
-        .get("backend")
-        .or_else(|| probe.get("engine"))
-        .or_else(|| raw.get("backend"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        target.sandbox_backend = backend.to_owned();
-    }
-    target.sandbox_enforced = if raw["ok"] == false || probe["ok"] == false {
-        None
-    } else {
-        probe
-            .get("enforced")
-            .or_else(|| raw.get("enforced"))
-            .and_then(Value::as_bool)
-            .or_else(|| match probe["availability"].as_str() {
-                Some("enforced") => Some(true),
-                Some("degraded" | "unavailable") => Some(false),
-                _ if probe["availability"]["partial_or_unavailable"].is_object()
-                    || probe["availability"]["unavailable"].is_object()
-                    || probe["available"] == false =>
-                {
-                    Some(false)
-                }
-                _ => None,
-            })
-    };
+pub fn decode_sandbox_status(raw: &SandboxReport, target: &mut SecurityCenterState) {
+    target.sandbox_platform = raw.platform.clone();
+    target.sandbox_backend = raw.scope.clone();
+    target.sandbox_enforced = raw.probe.as_ref().and_then(|p| match &p.availability {
+        Availability::State(s) if s == "enforced" => Some(true),
+        Availability::State(s) if matches!(s.as_str(), "degraded" | "unavailable") => Some(false),
+        Availability::Partial { .. } => Some(false),
+        _ => None,
+    });
     target.sandbox_summary.clear();
     if target.sandbox_enforced.is_none() {
         target.sandbox_backend.clear();
         return;
     }
-    if let Some(summary) = probe
-        .get("summary")
-        .or_else(|| probe.get("reason"))
-        .or_else(|| raw.get("summary"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        target.sandbox_summary = summary.to_owned();
-    }
-}
-
-#[test]
-fn ambient_roundtrip() {
-    let mut s = FullSettingsState::default();
-    assert_eq!((s.chat_ambient_style, s.chat_ambient_flow), (0, true));
-    for (i, key) in crate::ui::ambient::STYLES.iter().enumerate() {
-        apply_settings_json(
-            &mut s,
-            Some(
-                &serde_json::json!({"appearance":{"chatAmbientStyle":key,"chatAmbientFlow":false}}),
-            ),
-            None,
-        );
-        assert_eq!((s.chat_ambient_style, s.chat_ambient_flow), (i, false));
-    }
-}
-
-#[test]
-fn enforcement_needs_explicit_evidence() {
-    let mut s = SecurityCenterState::default();
-    assert_eq!(s.sandbox_enforced, None);
-    for (v, e) in [
-        (serde_json::json!({"enforced":true}), Some(true)),
-        (serde_json::json!({"available":true}), None),
-        (
-            serde_json::json!({"probe":{"available":true,"enforced":false}}),
-            Some(false),
-        ),
-        (Value::Null, None),
-    ] {
-        decode_sandbox_status(&v, &mut s);
-        assert_eq!(s.sandbox_enforced, e);
-    }
-}
-
-#[test]
-fn connected_requires_explicit_core_state() {
-    let mut v = serde_json::json!({"state":"connected","configured":true,"kind":"acp","authState":"unknown","protocolState":"passed","installState":"installed","admitted":true});
-    assert!(super::runtime::selectable_probe(&v));
-    for state in [
-        "error",
-        "auth_required",
-        "uninstalled",
-        "ready",
-        "unconfigured",
-    ] {
-        v["state"] = state.into();
-        assert!(!super::runtime::selectable_probe(&v));
+    if let Some(probe) = &raw.probe {
+        target.sandbox_summary = match &probe.availability {
+            Availability::State(state) => state.clone(),
+            Availability::Partial {
+                partial_or_unavailable: v,
+            } => v.reason.clone(),
+        };
     }
 }

@@ -68,14 +68,16 @@ pub(crate) fn revoke_browser_grant(ctx: &ServerContext, params: Value) -> Result
 pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result<Value, RpcError> {
     if matches!(
         method,
-        "vault.rules.list" | "vault.rules.upsert" | "vault.rules.revoke"
+        peer_contract::registry::VAULT_RULES_LIST
+            | "vault.rules.upsert"
+            | peer_contract::registry::VAULT_RULES_REVOKE
     ) {
         return rules::handle(ctx, method, params);
     }
     let host = ctx.project_host.host();
     let vault = Vault::new(host.data_home());
     let (result, notification) = match method {
-        "vault.summary" => {
+        peer_contract::registry::VAULT_SUMMARY => {
             empty(&params)?;
             let global_rules = match vault.global_rules() {
                 Ok(rules) => json!({"revision": rules.revision}),
@@ -85,44 +87,78 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
                 Ok(templates) => templates,
                 Err(error) => return Ok(failure(error)),
             };
-            let memory_indexes = host.vault_memory_indexes().map_err(|_| RpcError::internal_error("Vault memory index unavailable"))?;
-            (Ok(json!({"ok": true, "globalRules": global_rules, "templates": templates, "memoryIndexes": memory_indexes, "approvalRules": rules::summary(host)})), None)
+            let memory_indexes = host
+                .vault_memory_indexes()
+                .map_err(|_| RpcError::internal_error("Vault memory index unavailable"))?;
+            (
+                Ok(
+                    json!({"ok": true, "globalRules": global_rules, "templates": templates, "memoryIndexes": memory_indexes, "approvalRules": rules::summary(host)}),
+                ),
+                None,
+            )
         }
-        "vault.global_rules.get" => {
+        peer_contract::registry::VAULT_GLOBAL_RULES_GET => {
             empty(&params)?;
             (vault.global_rules().map(|rules| json!({"ok": true, "revision": rules.revision, "content": rules.content})), None)
         }
-        "vault.global_rules.set" => match vault.set_global_rules(parameters(params)?) {
-            Ok((rules, changed)) => (
-                Ok(json!({"ok": true, "revision": rules.revision, "content": rules.content})),
-                changed.then(|| json!({"type": "global_rules", "scope": {"kind":"global"}, "revision": rules.revision})),
-            ),
-            Err(error) => (Err(error), None),
-        },
+        peer_contract::registry::VAULT_GLOBAL_RULES_SET => {
+            match vault.set_global_rules(parameters(params)?) {
+                Ok((rules, changed)) => (
+                    Ok(json!({"ok": true, "revision": rules.revision, "content": rules.content})),
+                    changed.then(|| peer_contract::events::VaultChanged {
+                        r#type: "global_rules".into(),
+                        scope: peer_contract::vault::VaultBotScope::Global,
+                        revision: peer_contract::events::WireRevision::Digest(rules.revision),
+                    }),
+                ),
+                Err(error) => (Err(error), None),
+            }
+        }
         "vault.templates.list" => {
-            let page: IndexPage = if params.is_null() { IndexPage::default() } else { parameters(params)? };
+            let page: IndexPage = if params.is_null() {
+                IndexPage::default()
+            } else {
+                parameters(params)?
+            };
             let templates = match vault.templates() {
                 Ok(templates) => templates,
                 Err(error) => return Ok(failure(error)),
             };
             let reply = match window(templates, &"vault.templates", &page) {
-                Ok(page) => json!({"ok":true,"items":page.items,"snapshotRevision":page.snapshot_revision,"nextCursor":page.next_cursor}),
+                Ok(page) => {
+                    json!({"ok":true,"items":page.items,"snapshotRevision":page.snapshot_revision,"nextCursor":page.next_cursor})
+                }
                 Err(error) => json!({"ok": false, "code": error.code}),
             };
             (Ok(reply), None)
         }
-        "vault.templates.get" => (vault.template(by_id(&params)?).map(|template| json!({"ok": true, "template": template})), None),
+        "vault.templates.get" => (
+            vault
+                .template(by_id(&params)?)
+                .map(|template| json!({"ok": true, "template": template})),
+            None,
+        ),
         "vault.templates.save" => match vault.save_template(parameters(params)?) {
             Ok((template, changed)) => (
                 Ok(json!({"ok": true, "template": template})),
-                changed.then(|| json!({"type": "template", "scope": {"kind":"global"}, "revision": template.summary.revision})),
+                changed.then(|| peer_contract::events::VaultChanged {
+                    r#type: "template".into(),
+                    scope: peer_contract::vault::VaultBotScope::Global,
+                    revision: peer_contract::events::WireRevision::Digest(
+                        template.summary.revision,
+                    ),
+                }),
             ),
             Err(error) => (Err(error), None),
         },
         "vault.templates.delete" => match vault.delete_template(parameters(params)?) {
             Ok((template, changed)) => (
                 Ok(json!({"ok": true, "template": template})),
-                changed.then(|| json!({"type": "template", "scope": {"kind":"global"}, "revision": template.revision})),
+                changed.then(|| peer_contract::events::VaultChanged {
+                    r#type: "template".into(),
+                    scope: peer_contract::vault::VaultBotScope::Global,
+                    revision: peer_contract::events::WireRevision::Digest(template.revision),
+                }),
             ),
             Err(error) => (Err(error), None),
         },

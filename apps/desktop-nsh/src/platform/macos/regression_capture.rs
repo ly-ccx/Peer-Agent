@@ -635,10 +635,10 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
         bot.profile.display_name = "磁盘清理大师".into();
         bot.preview = "请确认要清理的缓存".into();
         let c = s.conversations.get_mut(&bot.workspace_id).unwrap();
-        c.messages=crate::rpc::decode_read_conversation(&json!({"messages":[
+        c.messages=crate::rpc::decode_read_conversation(serde_json::from_value(json!({"ok":true,"messages":[
            {"id":"ask","kind":"user_input","createdAt":"2026-12-22T15:06:00Z","content":"帮我找出可以回收的旧开发缓存。"},
            {"id":"answer","kind":"agent_reply","createdAt":"2026-12-22T15:11:00Z","content":"找到三处旧缓存，共约 4.8 GB。请核对下面的清单。"}
-        ]})).messages.into();
+        ]})).unwrap()).messages.into();
         c.draft_quote = None;
         c.draft_attachments.clear();
         c.live_turn = None;
@@ -703,7 +703,7 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
             content: "请继续核对安装步骤。".into(),
             ..Default::default()
         });
-        crate::state::merge_bot_activity(s,crate::rpc::BotActivityNotification::from_params(&json!({"workspaceId":ws,"turnId":"live","replyTo":["next"],"runtime":{"kind":"acp","acpProductId":"antigravity_acp"},"phase":"thinking","revision":1})).unwrap());
+        crate::state::merge_bot_activity(s,crate::rpc::BotActivityNotification::from_params(&json!({"workspaceId":ws,"status":"active","activity":{"turnId":"live","conversationId":"","replyText":"","replyTo":["next"],"runtime":{"kind":"acp","acpProductId":"antigravity_acp"},"phase":"thinking","revision":1}})).unwrap());
         return;
     }
     if suite.starts_with("r29-matter-") {
@@ -751,13 +751,13 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
             "leg-check/comparison.html".into(),
             "girl_tank_90s_refined.mp4".into(),
         ];
-        d.activities = crate::rpc::decode_matter_events(&json!({"events":[
+        d.activities = crate::rpc::decode_matter_events(serde_json::from_value(json!({"ok":true,"events":[
          {"seq":3,"kind":"worktree_created","body":"已挂载工作树 fix/pose-leg-recovery","createdAt":"2026-12-22T07:19:00Z"},
-         {"seq":4,"kind":"progress","authorRole":"bot","createdAt":"2026-12-22T07:21:00Z","body":"根因已确认。后处理把左右脚成对可见写成了硬性条件，当右脚出框导致单侧脚踝置信度跌破 0.35 时，整组 6 个关键点都会被清空。已在隔离工作树拆分左右腿独立追踪，保留可见的膝盖与小腿骨架。正在渲染同帧对比，接下来会逐帧核对遮挡和恢复时的表现。"}]}));
+         {"seq":4,"kind":"progress","authorRole":"bot","createdAt":"2026-12-22T07:21:00Z","body":"根因已确认。后处理把左右脚成对可见写成了硬性条件，当右脚出框导致单侧脚踝置信度跌破 0.35 时，整组 6 个关键点都会被清空。已在隔离工作树拆分左右腿独立追踪，保留可见的膝盖与小腿骨架。正在渲染同帧对比，接下来会逐帧核对遮挡和恢复时的表现。"}]})).unwrap());
         if suite.ends_with("needsyou") {
-            d.decision_source = json!({"gateId":"pick","createdAt":"2026-12-22T07:25:00Z","questions":[
+            d.decision_source = serde_json::from_value(json!({"gateId":"pick","createdAt":"2026-12-22T07:25:00Z","questions":[
         {"questionId":"a","prompt":"单侧脚踝出框时，采用哪种呈现策略？","allowFreeText":false,"options":[{"id":"1","label":"保留可见膝盖和小腿，仅隐藏出框脚踝","recommended":true},{"id":"2","label":"用低透明度虚线外推估计位置"}]},
-        {"questionId":"b","prompt":"对比报告生成后，是否合入主工作区？","allowFreeText":false,"options":[{"id":"3","label":"先查看对比报告再决定","recommended":true},{"id":"4","label":"回归通过后合入"}]}]});
+        {"questionId":"b","prompt":"对比报告生成后，是否合入主工作区？","allowFreeText":false,"options":[{"id":"3","label":"先查看对比报告再决定","recommended":true},{"id":"4","label":"回归通过后合入"}]}]})).unwrap();
             d.open_gate = crate::rpc::matter::decode_gate(&d.decision_source, &d.matter_id);
         }
         return;
@@ -801,7 +801,7 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
                 ),
             );
             d.activities = crate::rpc::decode_matter_events(
-                &json!({"events":[{"seq":1,"kind":"matter_created","authorRole":"bot","body":"创建了此任务","createdAt":"2026-12-22T15:00:00Z"}]}),
+                serde_json::from_value(json!({"ok":true,"events":[{"seq":1,"kind":"matter_created","authorRole":"bot","body":"创建了此任务","createdAt":"2026-12-22T15:00:00Z"}]})).unwrap(),
             );
             if suite.starts_with("r38-") {
                 let ws = s.bots[1].workspace_id.clone();
@@ -814,13 +814,15 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
                     rows.push(json!({"kind":"agent_reply","id":"active","content":"上次检查时有一个临时目录已被清理。我会继续核对其余目录，单独列出未覆盖的位置。"}));
                 }
                 s.conversations.get_mut(&ws).unwrap().messages =
-                    crate::rpc::decode_read_conversation(&json!({"messages":rows}))
-                        .messages
-                        .into();
-                d.activities.extend(crate::rpc::decode_matter_events(&json!({"events":[
+                    crate::rpc::decode_read_conversation(
+                        serde_json::from_value(json!({"ok":true,"messages":rows})).unwrap(),
+                    )
+                    .messages
+                    .into();
+                d.activities.extend(crate::rpc::decode_matter_events(serde_json::from_value(json!({"ok":true,"events":[
                     {"seq":2,"kind":"run_started","authorRole":"host","body":"开始执行","artifactPath":"runs/r28-0/spec.md","payload":{"runId":"r28-0","sessionId":"r28-run","executionContract":{},"contractDigest":"fixture"},"createdAt":"2026-12-22T15:08:00Z"},
                     {"seq":3,"kind":"status_changed","actorKind":"host","payload":{"runId":"r28-0","previousState":"queued","previousHostStatus":"queued","from":"queued","to":"running","hostStatus":"running","state":"running"},"createdAt":"2026-12-22T15:08:01Z"}
-                ]})));
+                ]})).unwrap()));
                 d.runs[0].effort = Some("high".into());
                 earlier.state = "failed".into();
                 earlier.failure_code = Some("git_path_not_found".into());
@@ -1130,8 +1132,8 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
         c.live_turn = None;
         c.has_older = false;
         let projection = s.projections.entry(ws.clone()).or_default();
-        projection.archived_total = 65;
-        projection.logical_conversation_id = logical.clone();
+        projection.wire.archived_total = Some(65);
+        projection.wire.logical_conversation_id = logical.clone();
         projection.items=vec![serde_json::from_value(json!({"matterId":"review","title":"核对更新说明与安装包","presentation":{"phase":"running","tone":"active","badgeLabel":{"zh":"执行中","en":"Running"}}})).unwrap()];
     }
     match suite{
@@ -1152,7 +1154,7 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
         "tahoe-model-mismatch"=>{
             rows=vec![json!({"id":"original","role":"user","inputId":"image","content":"请帮我核对这张图里的界面细节。"}),
             json!({"kind":"system_card","id":"card","role":"assistant","card":"agent_unavailable","replyTo":["original"],"meta":{"diagnostic":{"failureStage":"frozen","causeCode":"MODEL_MISMATCH","diagnosticId":"sample","retryable":false}}})];
-            s.projections.get_mut(&ws).unwrap().attempts=vec![json!({"attemptId":"sample","inputId":"image","state":"failed","failure":{"failureStage":"frozen","causeCode":"MODEL_MISMATCH"}})];
+            s.projections.get_mut(&ws).unwrap().wire.attempts = vec![serde_json::from_value(json!({"attemptId":"sample","inputId":"image","state":"failed","version":1,"retryable":false,"actionIds":[],"failure":{"subject":{"kind":"attempt","attemptId":"sample"},"failureStage":"frozen","causeCode":"MODEL_MISMATCH","helperLookupSource":"none","helperExists":null,"helperExitKind":null,"retryable":false,"diagnosticId":"diag-1","userSafeMessage":"模型与绑定不匹配"}})).unwrap()];
         }
         "tahoe-motion-surfaces"|"tahoe-fast-mode-picker"|"tahoe-chat"|"tahoe-reply-gap"|"tahoe-workpanel-expanded"=>{
             rows.clear();
@@ -1172,15 +1174,15 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
             s.global_pinned=false;s.pin_order=vec![bot.roster_key()];
             s.bots[1].active_sessions.clear();s.bots[1].state=Default::default();
             rows=vec![json!({"id":"u","inputId":"input","role":"user","content":"好","createdAt":"2026-12-21T10:40:00Z"})];
-            let p=s.projections.entry(ws.clone()).or_default();p.logical_conversation_id=logical;
-            p.attempts=vec![json!({"inputId":"input","attemptId":"turn","state":"running","version":3})];c.live_turn=None;
+            let p=s.projections.entry(ws.clone()).or_default();p.wire.logical_conversation_id=logical;
+            p.wire.attempts=vec![serde_json::from_value(json!({"inputId":"input","attemptId":"turn","state":"running","version":3,"retryable":false,"actionIds":[]})).unwrap()];c.live_turn=None;
         }
         "effect-unknown-banner"=>{
             rows.push(json!({"id":"u2","inputId":"input","role":"user","content":"核对打包记录，完成后再更新说明。","createdAt":"2026-12-21T07:36:00Z"}));
             let p=s.projections.entry(ws.clone()).or_default();
-            p.logical_conversation_id=logical;
-            p.attempts=vec![json!({"inputId":"input","state":"effect_unknown","attemptId":"turn","createdAtMs":1797838560000u64,"version":4,"actionIds":["reconcile","confirm_skip_unknown"],"failure":{"subject":{"attemptId":"turn"},"failureStage":"codex_turn","causeCode":"STREAM_DISCONNECTED","durationMs":98311,"retryable":false}})];
-            p.actions=["reconcile","confirm_skip_unknown"].map(|kind|json!({"actionId":kind,"kind":kind,"subject":{"attemptId":"turn"},"enabled":true,"version":4})).to_vec();
+            p.wire.logical_conversation_id=logical;
+            p.wire.attempts=vec![serde_json::from_value(json!({"inputId":"input","state":"effect_unknown","attemptId":"turn","createdAtMs":1797838560000u64,"version":4,"retryable":false,"actionIds":["reconcile","confirm_skip_unknown"],"failure":{"subject":{"kind":"attempt","attemptId":"turn"},"failureStage":"codex_turn","causeCode":"STREAM_DISCONNECTED","helperLookupSource":"none","helperExists":null,"helperExitKind":null,"durationMs":98311,"retryable":false,"diagnosticId":"diag-1","userSafeMessage":"连接意外断开"}})).unwrap()];
+            p.wire.actions=["reconcile","confirm_skip_unknown"].map(|kind|serde_json::from_value(json!({"actionId":kind,"kind":kind,"subject":{"attemptId":"turn"},"enabled":true,"version":4,"display":{"zh":"","en":""},"target":"","priority":0})).unwrap()).to_vec();
             s.bots[1].state.running=0;s.bots[1].state.needs_you=1;
         }
         "send-and-images"|"composer-busy-queue"=>{
@@ -1203,7 +1205,7 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
             s.pin_order=vec![bot.roster_key()];
             s.bots[1].active_sessions=["paused","stopped","abandoned","cancelled","idle"].into_iter().map(|status|crate::rpc::BotListSession{title:format!("历史任务 {status}"),status:status.into(),..Default::default()}).collect();
             s.bots[1].active_session_total=5;
-            let p=s.projections.entry(ws.clone()).or_default();p.archived_total=65;p.items.clear();
+            let p=s.projections.entry(ws.clone()).or_default();p.wire.archived_total=Some(65);p.items.clear();
             s.fenced_checkouts.insert(ws.clone(),vec![json!({"worktreeId":"b45a0395","clearMode":"remove_directory","shortId":"b45a0395","branch":"PeerAgent/task/RC55-3c066846da11e47d","worktreePath":"goal-plans/worktrees/plan-matter-b45a0395","matterNumber":61,"matterId":"old-61","matterTitle":"核对交付目录","fenceCount":1,"legacyMissingProof":true,"directoryExists":true,"dirty":false,"aheadCount":0,"uncommittedCount":0,"canOwnerManualClear":true})]);
             if suite!="matter-detail-fenced-worktree" {
                 let extra=json!({"worktreeId":"ba648a86","shortId":"ba648a86","clearMode":"clear_record_only","directoryBlockedReason":"WORKTREE_IDENTITY_CHANGED","branch":"PeerAgent/task/task-0c05a0372cc54fda9652eaa40cbbd4f8","worktreePath":"goal-plans/worktrees/plan-matter-ba648a86","matterNumber":11,"matterId":"old-11","matterTitle":"回复详情：无子筛选分类时隐藏筛选栏","fenceCount":1,"legacyMissingProof":true,"directoryExists":true,"gitStateUnknown":true,"portScanUnavailable":false,"canOwnerManualClear":true});
@@ -1219,7 +1221,7 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
             s.bots[1].active_sessions.clear();
             s.bots[1].state=Default::default();
             let p=s.projections.entry(ws.clone()).or_default();
-            p.archived_total=65;
+            p.wire.archived_total=Some(65);
             p.items=vec![serde_json::from_value(json!({"matterId":"fresh","title":"核对交付目录和变更记录","presentation":{"phase":"running","tone":"active","badgeLabel":{"zh":"执行中","en":"Running"}}})).unwrap()];
             rows.push(json!({"id":"r","kind":"agent_reply","content":"已派发任务，正在核对交付目录和变更记录。"}));
         }
@@ -1292,26 +1294,28 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
         }
         _=>rows.push(json!({"id":"r","kind":"agent_reply","content":"已整理更新说明，三项检查均已完成。","directSteps":[{"toolCallId":"a","action":"read_file","status":"succeeded"},{"toolCallId":"b","action":"query_git","status":"succeeded"},{"toolCallId":"c","action":"write_file","status":"succeeded"}],"meta":{"runtimeKind":"codex","durationMs":10000,"runtimeContextUsage":{"used":95780,"size":258400},"usage":{"inputTokens":32000,"outputTokens":482,"cacheReadTokens":68000,"estimatedCost":"0.082","currency":"USD"}}})),
     }
-    c.messages = crate::rpc::decode_read_conversation(&json!({"messages":rows}))
-        .messages
-        .into();
+    c.messages = crate::rpc::decode_read_conversation(
+        serde_json::from_value(json!({"ok":true,"messages":rows})).unwrap(),
+    )
+    .messages
+    .into();
     if suite == "r25-timeline" {
         let origin = chrono::Utc::now().timestamp_millis() - 589300;
         c.messages[0].timestamp_label = "10:48".into();
         c.messages[1].timestamp_label = "10:57".into();
-        let a=crate::rpc::BotActivityNotification::from_params(&json!({"workspaceId":ws,"turnId":"a1","phase":"responding","revision":1,"startedAtMs":origin,
+        let a=crate::rpc::BotActivityNotification::from_params(&json!({"workspaceId":ws,"status":"active","activity":{"turnId":"a1","conversationId":"","phase":"responding","revision":1,"startedAtMs":origin,
       "modelSpans":[{"offsetMs":0,"durationMs":11500}],
       "segments":[{"id":"s1","name":"read_file","startedAtMs":origin+11500,"durationMs":800,"status":"succeeded"},
       {"id":"s2","name":"search_files","startedAtMs":origin+12300,"durationMs":800,"status":"succeeded"},
       {"id":"s3","name":"read_file","startedAtMs":origin+13100,"durationMs":800,"status":"succeeded"},
       {"id":"s4","name":"run_command","startedAtMs":origin+13900,"status":"running"}],
-      "replyTo":["u1"],"replyText":"安装包和命令行工具的版本一致。我正在核对签名和文件完整性，稍后会把检查结果列在这里。"})).unwrap();
+      "replyTo":["u1"],"replyText":"安装包和命令行工具的版本一致。我正在核对签名和文件完整性，稍后会把检查结果列在这里。"}})).unwrap();
         crate::state::merge_bot_activity(s, a);
         let rows = &mut s.conversations.get_mut(&ws).unwrap().messages;
         assert_eq!(rows[1].id, "live:a1");
         rows[1].timestamp_label = "10:49".into();
     } else if matches!(suite, "r23-chat" | "r23-process") {
-        let mut a=crate::rpc::BotActivityNotification::from_params(&json!({"workspaceId":ws,"turnId":"current","phase":"responding","revision":5,"elapsedMs":10300,"modelSpans":[{"offsetMs":0,"durationMs":2500},{"offsetMs":4500,"durationMs":1100}],"replyTo":["next"],"replyText":"正在核对正文与代码块的对比度。","runtimeContextUsage":{"used":97580,"size":1048576}})).unwrap();
+        let mut a=crate::rpc::BotActivityNotification::from_params(&json!({"workspaceId":ws,"status":"active","activity":{"turnId":"current","conversationId":"","phase":"responding","revision":5,"elapsedMs":10300,"modelSpans":[{"offsetMs":0,"durationMs":2500},{"offsetMs":4500,"durationMs":1100}],"replyTo":["next"],"replyText":"正在核对正文与代码块的对比度。","runtimeContextUsage":{"used":97580,"size":1048576}}})).unwrap();
         for (i, tool) in [
             "read_file",
             "search_files",
@@ -1348,10 +1352,10 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
         c.draft_attachments = draft.attachments;
         c.messages.remove(0);
         crate::state::merge_bot_activity(s, crate::rpc::BotActivityNotification::from_params(
-            &json!({"workspaceId":ws,"turnId":"active","phase":"responding","revision":1,"replyTo":["input-1"],"runtimeContextUsage":{"used":18000,"size":258400}})
+            &json!({"workspaceId":ws,"status":"active","activity":{"turnId":"active","conversationId":"","phase":"responding","revision":1,"replyText":"","replyTo":["input-1"],"runtimeContextUsage":{"used":18000,"size":258400}}})
         ).unwrap());
     } else if suite == "composer-live-telemetry" {
-        crate::state::merge_bot_activity(s,crate::rpc::BotActivityNotification::from_params(&json!({"workspaceId":ws,"turnId":"fresh","phase":"responding","revision":3,"elapsedMs":10000,"replyText":"正在核对下一组更新。","runtimeContextUsage":{"used":97580,"size":1048576},"usage":{"inputTokens":32000,"cacheReadTokens":68000,"outputTokens":482}})).unwrap());
+        crate::state::merge_bot_activity(s,crate::rpc::BotActivityNotification::from_params(&json!({"workspaceId":ws,"status":"active","activity":{"turnId":"fresh","conversationId":"","phase":"responding","revision":3,"elapsedMs":10000,"replyText":"正在核对下一组更新。","replyTo":[],"runtimeContextUsage":{"used":97580,"size":1048576},"usage":{"inputTokens":32000,"cacheReadTokens":68000,"outputTokens":482}}})).unwrap());
     }
 }
 
@@ -1394,7 +1398,7 @@ fn r26(s: &mut crate::state::RuntimeSnapshot, suite: &str) {
                 Some("~/.peer-agent/runtimes/managed/claude_code/latest/bin/claude.exe".into());
             e.effective_config = Some(("~/.claude".into(), "default".into()));
             e.version_label = "2.1.354".into();
-            dir.configured.push(serde_json::json!({"instanceId":e.instance_id,"manifestId":"claude_code","binaryPath":e.binary_path,"authMode":"byos","enabled":true}));
+            dir.configured.push(serde_json::from_value(serde_json::json!({"instanceId":e.instance_id,"manifestId":"claude_code","binaryPath":e.binary_path,"authMode":"byos","enabled":true})).unwrap());
             dir.entries.retain(|r| r.kind != "claude_code");
             dir.entries.insert(0, e);
         }
@@ -1553,7 +1557,7 @@ fn prepare_r28(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
             .map(|m| m.to_string())
             .collect();
             e.catalog_unverified = !ready;
-            d.configured.push(json!({"instanceId":id,"manifestId":id,"enabled":true,"authMode":"byos","binaryPath":e.binary_path}));
+            d.configured.push(serde_json::from_value(json!({"instanceId":id,"manifestId":id,"enabled":true,"authMode":"byos","binaryPath":e.binary_path})).unwrap());
             d.entries.insert(0, e);
         }
         return;
@@ -1610,14 +1614,14 @@ fn prepare_r28(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
             r.state = "completed".into()
         }
     }
-    let events = crate::rpc::matter::decode_matter_events(&json!({"events":[
+    let events = crate::rpc::matter::decode_matter_events(serde_json::from_value(json!({"ok":true,"events":[
     {"seq":1,"kind":"question","body":"发布说明需要覆盖哪些平台？","authorRole":"worker","blocking":true},
     {"seq":2,"kind":"reply","body":"请覆盖 macOS、Windows 和 Linux。","authorRole":"bot"},
     {"seq":3,"kind":"needs_you","body":"是否保留旧版本升级步骤？","authorRole":"bot"},
     {"seq":4,"kind":"decision_answered","body":"保留，并单列注意事项。","authorRole":"user"},
     {"seq":5,"kind":"submission","body":"第一轮检查已提交。","authorRole":"worker","artifactPath":"report.md"},
     {"seq":6,"kind":"revision_request","body":"补充第二轮核对","authorRole":"bot","payload":{"mustFix":["补充离线安装步骤"],"evidenceRefs":["README.md"]}}
-    ]}));
+    ]})).unwrap());
     s.matter_details.insert(
         "r28".into(),
         MatterDetailSnapshot {
@@ -1743,10 +1747,10 @@ fn prepare_decision(s: &mut crate::state::RuntimeSnapshot, suite: &str) {
     let cid = bot.effective_conversation_id();
     let t = s.conversations.get_mut(&ws).unwrap();
     t.logical_conversation_id = cid.clone();
-    t.messages=decode_read_conversation(&json!({"messages":[
+    t.messages=decode_read_conversation(serde_json::from_value(json!({"ok":true,"messages":[
         {"id":"ask","kind":"user_input","createdAt":"2026-12-22T15:06:00Z","content":"帮我盘点开发缓存和临时目录，先别删除文件。"},
         {"id":"update","kind":"agent_reply","createdAt":"2026-12-22T15:11:00Z","content":"已完成首轮盘点，发现三处旧构建目录。报告里还缺磁盘余量和临时目录的实际占用。"}
-    ]})).messages.into();
+    ]})).unwrap()).messages.into();
     let mut d = s.matter_details.remove("r28").unwrap();
     d.number = 1;
     d.title = "盘点本机开发缓存与临时目录".into();
@@ -1755,7 +1759,7 @@ fn prepare_decision(s: &mut crate::state::RuntimeSnapshot, suite: &str) {
     d.worktree_facts = None;
     d.status = if settled { "running" } else { "waiting" }.into();
     let p = s.projections.get_mut(&ws).unwrap();
-    p.logical_conversation_id = cid;
+    p.wire.logical_conversation_id = cid;
     p.items = vec![MatterProjectionItem {
         matter_id: "r28".into(),
         number: Some(1),
@@ -1780,8 +1784,7 @@ fn prepare_decision(s: &mut crate::state::RuntimeSnapshot, suite: &str) {
         }),
         ..Default::default()
     }];
-    p.actions =
-        vec![json!({"actionId":"a","kind":"decision_gate","version":1,"subject":{"gateId":"g"}})];
+    p.wire.actions = vec![serde_json::from_value(json!({"actionId":"a","kind":"decision_gate","version":1,"subject":{"gateId":"g"},"display":{"zh":"","en":""},"target":"","enabled":true,"priority":0})).unwrap()];
     p.items[0].action_ids = vec!["a".into()];
     let r = &mut d.runs[0];
     r.run_id = "5b39a5e7-f182-4210-8ddc-0ad0231717a6".into();
@@ -1792,17 +1795,17 @@ fn prepare_decision(s: &mut crate::state::RuntimeSnapshot, suite: &str) {
     r.summary = "已核对三处旧构建目录，尚未检查磁盘余量。".into();
     d.review_target = Some((
         r.route_key(&ws),
-        json!({"workspaceId":ws,"sessionId":r.session_id,"conversationId":r.worker_conversation_id,"resultId":"result","reviewRevision":1}),
+        serde_json::from_value(json!({"workspaceId":ws,"sessionId":r.session_id,"conversationId":r.worker_conversation_id,"resultId":"result","reviewRevision":1})).unwrap(),
     ));
     d.run_times.insert(
         r.run_id.clone(),
         ("2026-12-22T15:08:00Z".into(), "2026-12-22T15:11:00Z".into()),
     );
-    d.activities = crate::rpc::decode_matter_events(&json!({"events":[
+    d.activities = crate::rpc::decode_matter_events(serde_json::from_value(json!({"ok":true,"events":[
         {"seq":1,"kind":"run_started","authorRole":"host","body":"Run started.","runId":r.run_id,"artifactPath":"spec.md","createdAt":"2026-12-22T15:08:00Z"},
         {"seq":2,"kind":"status_changed","authorRole":"host","payload":{"runId":r.run_id,"from":"completed","to":"completed"}},
         {"seq":3,"kind":"run_settled","authorRole":"host","payload":{"runId":r.run_id,"ref":"result"}}
-    ]}));
+    ]})).unwrap());
     if suite.contains("scrolled") {
         for (i, body) in [
             "先排除正在使用的目录。",
@@ -1815,43 +1818,43 @@ fn prepare_decision(s: &mut crate::state::RuntimeSnapshot, suite: &str) {
         .iter()
         .enumerate()
         {
-            d.activities.extend(crate::rpc::decode_matter_events(&json!({"events":[{"seq":i+4,"kind":"comment","authorRole":if i%2==0{"user"}else{"worker"},"body":body,"createdAt":format!("2026-12-22T15:0{i}:00Z")}]})));
+            d.activities.extend(crate::rpc::decode_matter_events(serde_json::from_value(json!({"ok":true,"events":[{"seq":i+4,"kind":"comment","authorRole":if i%2==0{"user"}else{"worker"},"body":body,"createdAt":format!("2026-12-22T15:0{i}:00Z")}]})).unwrap()));
         }
     }
-    let src = json!({"gateId":"g","version":1,"status":"open","createdAt":"2026-12-22T15:12:00Z","contextMd":"只读查询容量并按大小排序，不修改或删除任何文件。","questions":[{"questionId":"q","prompt":"是否允许补测磁盘余量和 /tmp 实际占用？","allowFreeText":true,"options":[{"id":"yes","label":"允许补测，只查看、不清理","recommended":true},{"id":"no","label":"先停在这里"}]}]});
+    let src: peer_contract::responses::GateView = serde_json::from_value(json!({"gateId":"g","version":1,"status":"open","createdAt":"2026-12-22T15:12:00Z","contextMd":"只读查询容量并按大小排序，不修改或删除任何文件。","questions":[{"questionId":"q","prompt":"是否允许补测磁盘余量和 /tmp 实际占用？","allowFreeText":true,"options":[{"id":"yes","label":"允许补测，只查看、不清理","recommended":true},{"id":"no","label":"先停在这里"}]}]})).unwrap();
     if suite == "r37-privacy-skip-and-natural-settle" {
         // Render a projected fixture. No submission or settlement is performed by capture.
-        let source = json!({"gateId":"g","version":2,"status":"answered","createdAt":"2026-12-22T15:12:00Z","questions":[{"questionId":"lang","prompt":"先分析哪个主题？","options":[{"id":"cn","label":"磁盘容量"},{"id":"en","label":"构建耗时"}]}],"answers":[{"questionId":"lang","optionId":"cn"}],"ownerReplySummary":"主人在对话中回复：我选磁盘容量"});
+        let source: peer_contract::responses::GateView = serde_json::from_value(json!({"gateId":"g","version":2,"status":"answered","createdAt":"2026-12-22T15:12:00Z","questions":[{"questionId":"lang","prompt":"先分析哪个主题？","options":[{"id":"cn","label":"磁盘容量"},{"id":"en","label":"构建耗时"}]}],"answers":[{"questionId":"lang","optionId":"cn"}],"ownerReplySummary":"主人在对话中回复：我选磁盘容量"})).unwrap();
         d.open_gate = None;
         d.last_answered_gate = crate::rpc::matter::decode_gate(&source, "r28");
         d.decision_source = source;
-        p.actions.clear();
+        p.wire.actions.clear();
         p.items[0].action_ids.clear();
         bot.preview = "收到，先整理磁盘容量。".into();
-        t.messages=decode_read_conversation(&json!({"messages":[
+        t.messages=decode_read_conversation(serde_json::from_value(json!({"ok":true,"messages":[
             {"id":"ask","kind":"user_input","createdAt":"2026-12-22T15:06:00Z","content":"帮我盘点开发缓存和临时目录，先别删除文件。"},
             {"id":"update","kind":"agent_reply","createdAt":"2026-12-22T15:11:00Z","content":"已自动跳过系统隐私目录。\n\n先分析哪个主题？"},
             {"id":"choice","kind":"user_input","createdAt":"2026-12-22T15:13:00Z","content":"我选磁盘容量"},
             {"id":"follow","kind":"agent_reply","createdAt":"2026-12-22T15:14:00Z","content":"收到，先整理磁盘容量。"}
-        ]})).messages.into();
+        ]})).unwrap()).messages.into();
         crate::state::decisions::index::accept(s, d);
         return;
     }
     if suite == "r36-decision-settled-by-main-chat" {
         // Render a projected fixture. No submission or settlement is performed by capture.
-        let source = json!({"gateId":"g","version":2,"status":"answered","createdAt":"2026-12-22T15:12:00Z","questions":[{"questionId":"lang","prompt":"报告使用哪种语言？","options":[{"id":"cn","label":"中文"},{"id":"en","label":"英文"}]}],"answers":[{"questionId":"lang","optionId":"cn"}],"ownerReplySummary":"主人在对话中回复：#1 选中文"});
+        let source: peer_contract::responses::GateView = serde_json::from_value(json!({"gateId":"g","version":2,"status":"answered","createdAt":"2026-12-22T15:12:00Z","questions":[{"questionId":"lang","prompt":"报告使用哪种语言？","options":[{"id":"cn","label":"中文"},{"id":"en","label":"英文"}]}],"answers":[{"questionId":"lang","optionId":"cn"}],"ownerReplySummary":"主人在对话中回复：#1 选中文"})).unwrap();
         d.open_gate = None;
         d.last_answered_gate = crate::rpc::matter::decode_gate(&source, "r28");
         d.decision_source = source;
-        p.actions.clear();
+        p.wire.actions.clear();
         p.items[0].action_ids.clear();
         bot.preview = "收到，报告会用中文整理。".into();
-        t.messages=decode_read_conversation(&json!({"messages":[
+        t.messages=decode_read_conversation(serde_json::from_value(json!({"ok":true,"messages":[
             {"id":"ask","kind":"user_input","createdAt":"2026-12-22T15:06:00Z","content":"帮我盘点开发缓存和临时目录，先别删除文件。"},
             {"id":"update","kind":"agent_reply","createdAt":"2026-12-22T15:11:00Z","content":"已完成首轮盘点。报告使用哪种语言？"},
             {"id":"choice","kind":"user_input","createdAt":"2026-12-22T15:13:00Z","content":"#1 选中文"},
             {"id":"follow","kind":"agent_reply","createdAt":"2026-12-22T15:14:00Z","content":"收到，报告会用中文整理。"}
-        ]})).messages.into();
+        ]})).unwrap()).messages.into();
         crate::state::decisions::index::accept(s, d);
         return;
     }
@@ -1877,7 +1880,7 @@ fn prepare_decision(s: &mut crate::state::RuntimeSnapshot, suite: &str) {
         crate::state::decisions::committed(s, &req);
         s.matter_details.get_mut("r28").unwrap().decision_syncing = false;
         let p = s.projections.get_mut(&ws).unwrap();
-        p.actions.clear();
+        p.wire.actions.clear();
         p.items[0].action_ids.clear();
     }
 }
@@ -1927,7 +1930,9 @@ fn prepare_r41_scrubber(s: &mut crate::state::RuntimeSnapshot) {
             "createdAt": format!("2026-12-23T{hr:02}:{min:02}:12+08:00"),
         }));
     }
-    let decoded = crate::rpc::decode_read_conversation(&json!({"messages": rows}));
+    let decoded = crate::rpc::decode_read_conversation(
+        serde_json::from_value(json!({"ok":true,"messages": rows})).unwrap(),
+    );
     let thread = s.conversations.entry(ws).or_default();
     thread.messages = decoded.messages.into();
     thread.has_older = false;
@@ -2029,7 +2034,7 @@ fn prepare_r43_work_panel_single_status(s: &mut crate::state::RuntimeSnapshot) {
             archived: true,
             ..Default::default()
         });
-        proj.archived_total = 3;
+        proj.wire.archived_total = Some(3);
     }
     if let Some(conv) = s.conversations.get_mut(&ws) {
         conv.needs_you_banner = None;
@@ -2056,9 +2061,11 @@ fn prepare_r43_scrollbar_inset(s: &mut crate::state::RuntimeSnapshot) {
         }));
     }
     if let Some(conv) = s.conversations.get_mut(&ws) {
-        conv.messages = crate::rpc::decode_read_conversation(&json!({ "messages": rows }))
-            .messages
-            .into();
+        conv.messages = crate::rpc::decode_read_conversation(
+            serde_json::from_value(json!({"ok":true, "messages": rows })).unwrap(),
+        )
+        .messages
+        .into();
         conv.needs_you_banner = None;
         conv.decisions.clear();
         conv.live_turn = Some(crate::rpc::LiveTurnStreamState {
@@ -2104,10 +2111,8 @@ fn prepare_r42_needs_you(s: &mut crate::state::RuntimeSnapshot) {
         },
     ];
 
-    let mut proj = ProjectionSnapshot {
-        archived_total: 64,
-        ..Default::default()
-    };
+    let mut proj = ProjectionSnapshot::default();
+    proj.wire.archived_total = Some(64);
     proj.items.push(MatterProjectionItem {
         matter_id: "m-71".into(),
         number: Some(71),
@@ -2148,12 +2153,19 @@ fn prepare_r42_needs_you(s: &mut crate::state::RuntimeSnapshot) {
         elapsed_label: Some("18s".into()),
         ..Default::default()
     });
-    proj.actions.push(json!({
-        "actionId": "gate-71",
-        "kind": "decision_gate",
-        "version": 1,
-        "subject": { "gateId": "gate-71" }
-    }));
+    proj.wire.actions.push(
+        serde_json::from_value(json!({
+            "actionId": "gate-71",
+            "kind": "decision_gate",
+            "version": 1,
+            "subject": { "gateId": "gate-71" },
+            "display": { "zh": "", "en": "" },
+            "target": "",
+            "enabled": true,
+            "priority": 0
+        }))
+        .unwrap(),
+    );
     s.projections.insert(ws.clone(), proj);
 
     let gate = DecisionGateCardModel {
@@ -2185,7 +2197,8 @@ fn prepare_r42_needs_you(s: &mut crate::state::RuntimeSnapshot) {
         ..Default::default()
     };
 
-    let decoded = crate::rpc::decode_read_conversation(&json!({
+    let decoded = crate::rpc::decode_read_conversation(serde_json::from_value(json!({
+        "ok": true,
         "messages": [
             {
                 "id": "u-71",
@@ -2200,7 +2213,7 @@ fn prepare_r42_needs_you(s: &mut crate::state::RuntimeSnapshot) {
                 "content": "任务 #71「排查 #68 查看变更对比无法定位未提交改动」已结算，但已触发「连续 3 轮无实质进展」防空转熔断。本任务原因明细：第 1 轮提交了与上一轮完全相同的报告与证据，未产生新改动；第 2 轮提交了与上一轮完全相同的报告与证据，未产生新改动；第 3 轮提交了与上一轮完全相同的报告与证据，未产生新改动。已暂停自动派发下一步，并在该任务上挂起「需要你拍板」卡片：选择「继续自主推进（清零计数）」或引用本任务回复即可重置该任务计数并恢复推进。"
             }
         ]
-    }));
+    })).unwrap());
     let thread = s.conversations.entry(ws).or_default();
     thread.messages = decoded.messages.into();
     thread.has_older = false;
@@ -2298,10 +2311,10 @@ fn prepare_groups(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str
     } else {
         "已创建「切换闪屏会诊」，并请设计先说明复现条件。你可以在群里查看讨论，随时补充信息。"
     };
-    c.messages=crate::rpc::decode_read_conversation(&json!({"messages":[
+    c.messages=crate::rpc::decode_read_conversation(serde_json::from_value(json!({"ok":true,"messages":[
         {"id":"ask","kind":"user_input","createdAt":"2026-12-23T01:35:00Z","content":"让设计和客户端一起看看切换闪屏的问题，我想旁听。"},
         {"id":"reply","kind":"agent_reply","createdAt":"2026-12-23T01:35:12Z","content":answer}
-    ]})).messages.into();
+    ]})).unwrap()).messages.into();
     let opening = "请设计先说明闪屏的复现条件，再交给客户端定位。";
     let title = "切换闪屏会诊";
     s.groups.clear();
@@ -2316,11 +2329,11 @@ fn prepare_groups(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str
     let id = "grp-v020-train";
     let meta = json!({"id":id,"memberBotIds":members.iter().map(|m|m["botId"].clone()).collect::<Vec<_>>(),"title":title,"revision":1,"createdByBotId":a,"createdByName":names[0],"coordinatorBotId":a});
     s.groups.push(serde_json::from_value(json!({"meta":meta,"latestSeq":3,"botReceipt":{"actorBotId":a,"groupChatId":id,"status":"accepted","messageId":"opening","seq":2}})).unwrap());
-    let events=crate::rpc::decode_group_window(&json!({"ok":true,"latestSeq":3,"events":[
-        {"groupId":id,"seq":1,"eventId":"create","authorKind":"system","type":"member_changed","payload":{"meta":meta}},
-        {"groupId":id,"seq":2,"eventId":"opening","messageId":"opening","authorKind":"bot","authorBotId":a,"type":"bot_message","payload":{"authorName":names[0],"text":opening}},
-        {"groupId":id,"seq":3,"eventId":"reply","messageId":"reply","authorKind":"bot","authorBotId":b,"type":"bot_message","payload":{"authorName":names[1],"text":"深色模式下，从项目详情快速切回列表时，第一帧会短暂显示白底。请客户端检查背景色的应用时机。"}}
-    ]})).events;
+    let events=crate::rpc::decode_group_window(serde_json::from_value(json!({"ok":true,"latestSeq":3,"snapshotSeq":3,"events":[
+        {"groupId":id,"seq":1,"eventId":"create","authorKind":"system","type":"member_changed","at":"","payload":{"meta":meta}},
+        {"groupId":id,"seq":2,"eventId":"opening","messageId":"opening","authorKind":"bot","authorBotId":a,"type":"bot_message","at":"","payload":{"authorName":names[0],"text":opening}},
+        {"groupId":id,"seq":3,"eventId":"reply","messageId":"reply","authorKind":"bot","authorBotId":b,"type":"bot_message","at":"","payload":{"authorName":names[1],"text":"深色模式下，从项目详情快速切回列表时，第一帧会短暂显示白底。请客户端检查背景色的应用时机。"}}
+    ]})).unwrap()).events;
     s.group_threads.insert(
         id.into(),
         crate::state::GroupThreadState {

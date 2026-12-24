@@ -43,17 +43,17 @@ pub(super) fn identity(
     ws: &str,
     bot: &BotListItem,
     d: &MatterDetailSnapshot,
-    source: &Value,
+    source: &peer_contract::responses::GateView,
 ) -> String {
     operation(&json!([
         ws,
         bot.effective_bot_id(),
         bot.effective_conversation_id(),
         d.matter_id,
-        source["gateId"],
-        source["requestId"],
-        source["version"],
-        source["revision"]
+        source.gate_id,
+        source.request_id,
+        source.version,
+        source.revision
     ]))
 }
 
@@ -66,13 +66,9 @@ pub(crate) fn cards(d: &MatterDetailSnapshot) -> Vec<DecisionGateCardModel> {
         return d.last_answered_gate.clone().into_iter().collect();
     };
     let mut cards = Vec::new();
-    for q in d.decision_source["questions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
+    for q in d.decision_source.questions.as_deref().unwrap_or_default() {
         let mut src = d.decision_source.clone();
-        src["questions"] = json!([q]);
+        src.questions = Some(vec![q.clone()]);
         if let Some(mut card) = crate::rpc::matter::decode_gate(&src, &d.matter_id) {
             card.binding.clone_from(&g.binding);
             cards.push(card);
@@ -84,7 +80,7 @@ pub(crate) fn cards(d: &MatterDetailSnapshot) -> Vec<DecisionGateCardModel> {
     for card in &mut cards {
         card.number = d.number;
         if let Some(v) = d.decision_answers.get(&card.question_id) {
-            card.selected_option_id = v["optionId"].as_str().map(str::to_owned);
+            card.selected_option_id.clone_from(&v.option_id);
             card.answered_summary = label(card, v);
         }
         card.rejected = matches!(d.submission, Phase::Rejected);
@@ -98,12 +94,15 @@ pub(crate) fn cards(d: &MatterDetailSnapshot) -> Vec<DecisionGateCardModel> {
     }
     cards
 }
-pub(super) fn label(g: &DecisionGateCardModel, v: &Value) -> Option<String> {
+pub(super) fn label(
+    g: &DecisionGateCardModel,
+    v: &peer_contract::responses::GateAnswer,
+) -> Option<String> {
     g.options
         .iter()
-        .find(|o| v["optionId"] == o.id)
+        .find(|o| v.option_id.as_deref() == Some(o.id.as_str()))
         .map(|o| o.label.clone())
-        .or_else(|| v["text"].as_str().map(str::to_owned))
+        .or_else(|| v.text.clone())
 }
 
 pub(in crate::state) fn publish(s: &mut RuntimeSnapshot, ws: &str) {
@@ -204,10 +203,12 @@ fn gate_signature(p: &crate::rpc::ProjectionSnapshot) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for action in &p.actions {
-        if action["kind"] == "decision_gate" {
-            action["actionId"].as_str().hash(&mut hasher);
-            action["version"].as_i64().hash(&mut hasher);
-            action["subject"]["gateId"].as_str().hash(&mut hasher);
+        if action.kind == "decision_gate" {
+            action.action_id.hash(&mut hasher);
+            action.version.hash(&mut hasher);
+            if let peer_contract::projection::ActionSubject::Gate { gate_id } = &action.subject {
+                gate_id.hash(&mut hasher);
+            }
         }
     }
     for item in &p.items {
@@ -266,10 +267,10 @@ pub(in crate::state) async fn reconcile(
     }
     if changed.is_none() {
         for item in &p.items {
-            if p.actions.iter().any(|a| {
-                a["kind"] == "decision_gate"
-                    && item.action_ids.iter().any(|id| a["actionId"] == *id)
-            }) {
+            if p.actions
+                .iter()
+                .any(|a| a.kind == "decision_gate" && item.action_ids.contains(&a.action_id))
+            {
                 ids.insert(item.matter_id.clone());
             }
         }
@@ -283,39 +284,46 @@ pub(in crate::state) async fn reconcile(
     }
     let mut complete = true;
     if changed.is_none() {
-        let mut args =
-            json!({"workspaceId":ws,"version":1,"page":{"limit":100,"deliveredLimit":1}});
+        let mut args = peer_contract::params::ProjectMatterListParams {
+            workspace_id: Some(ws.to_owned()),
+            version: Some(1),
+            page: Some(peer_contract::params::MatterListPageParams {
+                limit: Some(100),
+                delivered_limit: Some(1),
+                needs_you_cursor: None,
+            }),
+        };
         let mut seen = std::collections::BTreeSet::new();
         loop {
             let Ok(page) = rpc
-                .inner()
-                .request("project.matter.list", args.clone())
+                .call::<peer_contract::registry::ProjectMatterList>(&args)
                 .await
             else {
                 complete = false;
                 break;
             };
-            let Some(rows) = page["needsYou"].as_array() else {
+            let Some(rows) = page.needs_you else {
                 complete = false;
                 break;
             };
             for row in rows {
-                if (row["pendingDecision"] == true
-                    || row["decisionQuestion"].is_string()
-                    || row["openGate"].is_object())
-                    && let Some(mid) = row["matterId"].as_str()
+                if row.pending_decision == Some(true)
+                    || row.decision_question.is_some()
+                    || row.open_gate.is_some()
                 {
-                    ids.insert(mid.to_owned());
+                    ids.insert(row.matter_id);
                 }
             }
-            let Some(next) = page["needsYouCursor"].as_str() else {
+            let Some(next) = page.needs_you_cursor else {
                 break;
             };
-            if !seen.insert(next.to_owned()) {
+            if !seen.insert(next.clone()) {
                 complete = false;
                 break;
             }
-            args["page"]["needsYouCursor"] = json!(next);
+            if let Some(p) = args.page.as_mut() {
+                p.needs_you_cursor = Some(next);
+            }
         }
     }
     let mut details = Vec::new();
@@ -397,6 +405,7 @@ impl Target {
 #[derive(Default)]
 pub(in crate::state) struct Dirty(std::collections::BTreeMap<Target, (u64, u8)>);
 impl Dirty {
+    #[cfg(test)]
     pub(in crate::state) fn mark(&mut self, s: &RuntimeSnapshot, ws: &str, mid: &str, rev: u64) {
         if let Some(key) = Target::current(s, ws, mid) {
             self.0

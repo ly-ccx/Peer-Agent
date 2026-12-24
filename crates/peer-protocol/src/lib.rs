@@ -8,6 +8,7 @@ pub mod model_routing;
 pub mod orchestration;
 pub mod ordered_delta;
 pub mod pages;
+pub use peer_contract::driver_ir;
 pub mod presence;
 pub mod prompt_skill;
 pub mod routine;

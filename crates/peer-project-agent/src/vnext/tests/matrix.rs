@@ -35,14 +35,14 @@ impl SessionTransport for Native {
             }),
             4 => emit(ProtocolError),
             _ => emit(match s.engine_id {
-                Engine::PeerCore => PeerCompleted,
+                Engine::Peer => PeerCompleted,
                 Engine::Codex => CodexCompleted {
                     error: self.bad == 8,
                 },
                 Engine::ClaudeCode => ClaudeResult {
                     success: self.bad != 8,
                 },
-                Engine::AcpOpenCode | Engine::AcpGemini => AcpStop {
+                Engine::Acp => AcpStop {
                     reason: "end_turn".into(),
                 },
             }),
@@ -71,11 +71,11 @@ fn r07_orthogonal_contracts_5_engines() {
     let patch = Ok("a".repeat(40));
     let mut combos = 0;
     for (engine, id) in [
-        (PeerCore, "peer"),
+        (Peer, "peer"),
         (Codex, "codex"),
         (ClaudeCode, "claude_code"),
-        (AcpOpenCode, "opencode"),
-        (AcpGemini, "gemini_cli"),
+        (Acp, "opencode"),
+        (Acp, "gemini_cli"),
     ] {
         let (_dir, mut k, l) = fixture(id);
         let result_id = k.settle_run(op("settle"), R, evidence()).unwrap();

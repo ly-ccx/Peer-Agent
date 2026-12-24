@@ -34,8 +34,17 @@ pub(super) async fn refresh(
         {
             return;
         }
-        let result=rpc.inner().request("remoteAccess.confirmPairing",json!({"pairingId":id,"confirmationId":cid,"fingerprint":fingerprint,"approve":approve})).await;
-        if !result.is_ok_and(|v| v["ok"] == true && v["confirmationId"] == cid) {
+        let result = rpc
+            .call::<peer_contract::registry::RemoteAccessConfirmPairing>(
+                &peer_contract::responses::ConfirmPairingParams {
+                    pairing_id: id.clone(),
+                    confirmation_id: cid.clone(),
+                    fingerprint: fingerprint.clone(),
+                    approve,
+                },
+            )
+            .await;
+        if !result.is_ok_and(|v| v.ok && v.confirmation_id.as_deref() == Some(cid.as_str())) {
             b.update_snapshot(|s| {
                 s.command_error = Some(
                     if s.locale.starts_with("zh") {
@@ -67,14 +76,13 @@ pub(super) async fn refresh(
             return;
         }
     }
-    let pending = rpc
-        .inner()
-        .request_with_timeout(
-            "remoteAccess.pendingConfirmations",
-            json!({}),
-            std::time::Duration::from_secs(2),
-        )
-        .await;
+    let pending = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        rpc.call::<peer_contract::registry::RemoteAccessPendingConfirmations>(
+            &peer_contract::wire::Empty {},
+        ),
+    )
+    .await;
     b.update_snapshot(|s| {
         let remote = &mut s.remote_access;
         let Some(p) = remote
@@ -87,15 +95,11 @@ pub(super) async fn refresh(
         let list = pending
             .as_ref()
             .ok()
-            .and_then(|v| v["pendingConfirmations"].as_array());
+            .and_then(|r| r.as_ref().ok())
+            .map(|v| v.pending_confirmations.as_slice());
         remote.unavailable = list.is_none();
-        let target = list.and_then(|rows| rows.iter().find(|r| r["pairingId"] == id));
-        remote.confirmation = target
-            .and_then(|r| r["confirmationId"].as_str())
-            .map(str::to_owned);
-        p.fingerprint_6digit = target
-            .and_then(|r| r["fingerprint"].as_str())
-            .unwrap_or_default()
-            .into();
+        let target = list.and_then(|rows| rows.iter().find(|r| r.pairing_id == id));
+        remote.confirmation = target.map(|r| r.confirmation_id.clone());
+        p.fingerprint_6digit = target.map(|r| r.fingerprint.clone()).unwrap_or_default();
     });
 }

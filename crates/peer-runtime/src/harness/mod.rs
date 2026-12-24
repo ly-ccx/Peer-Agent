@@ -84,7 +84,7 @@ pub use codex::{
 pub use driver::HarnessRuntime;
 use peer_protocol::runtime_harness::*;
 use std::{sync::LazyLock, time::Duration};
-pub use transcript::HarnessTranscript;
+pub use transcript::{HarnessTranscript, UsageReceipt};
 
 // The first process also pays for its interpreter or native CLI cold start.
 // A Python .par or a cold Node/uvx launch can spend several seconds before
@@ -533,5 +533,6 @@ wait
     }
 }
 
+pub mod turn;
 #[cfg(all(test, unix))]
 mod wire_tests;

@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use serde_json::Value;
+use peer_contract::responses::{InstalledServers, InstalledSkill, McpCapability};
 
 /// Active tab inside `CapabilityWorkbench` (strictly preserves ADR 136 Qoder Market!).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -78,196 +78,119 @@ pub struct CapabilityWorkbenchState {
     pub last_feedback: Option<String>,
 }
 
-/// Decodes `classic.skills.list` JSON into [`InstalledSkillItem`]s.
-pub fn decode_installed_skills(raw: &Value) -> Vec<InstalledSkillItem> {
-    let arr = raw
-        .as_array()
-        .or_else(|| raw.get("items").and_then(Value::as_array))
-        .or_else(|| raw.get("skills").and_then(Value::as_array));
-    let Some(items) = arr else {
-        return Vec::new();
-    };
-    items
-        .iter()
+pub fn decode_installed_skills(rows: &[InstalledSkill]) -> Vec<InstalledSkillItem> {
+    rows.iter()
         .filter_map(|s| {
             let skill_id = s
-                .get("skillId")
-                .or_else(|| s.get("id"))
-                .or_else(|| s.get("name"))
-                .and_then(Value::as_str)?
-                .to_owned();
-            let name = s
-                .get("name")
-                .or_else(|| s.get("title"))
-                .and_then(Value::as_str)
-                .unwrap_or(&skill_id)
-                .to_owned();
+                .skill_id
+                .clone()
+                .or_else(|| s.id.clone())
+                .or_else(|| s.name.clone())?;
+            let name = s.name.clone().unwrap_or_else(|| skill_id.clone());
             Some(InstalledSkillItem {
                 skill_id,
                 name,
                 summary: s
-                    .get("description")
-                    .or_else(|| s.get("whenToUse"))
-                    .or_else(|| s.get("summary"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                version: s
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .unwrap_or("1.0.0")
-                    .to_owned(),
+                    .description
+                    .clone()
+                    .or_else(|| s.when_to_use.clone())
+                    .or_else(|| s.summary.clone())
+                    .unwrap_or_default(),
+                version: s.version.clone().unwrap_or_default(),
                 source_label: s
-                    .get("source")
-                    .or_else(|| s.get("scope"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("local")
-                    .to_owned(),
-                scope_workspace_id: s
-                    .get("workspaceId")
-                    .or_else(|| s.get("workspacePath"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                enabled: s.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                    .source
+                    .clone()
+                    .or_else(|| s.scope.clone())
+                    .unwrap_or_default(),
+                scope_workspace_id: s.workspace_id.clone().or_else(|| s.workspace_path.clone()),
+                enabled: s.enabled.unwrap_or(true),
                 detail_markdown: s
-                    .get("body")
-                    .or_else(|| s.get("markdown"))
-                    .or_else(|| s.get("whenToUse"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                    .body
+                    .clone()
+                    .or_else(|| s.markdown.clone())
+                    .or_else(|| s.when_to_use.clone())
+                    .unwrap_or_default(),
             })
         })
         .collect()
 }
 
-/// Decodes `classic.mcp.listInstalled` + `listCapabilities` into [`McpServerRecord`]s
-/// (aligned 1:1 with `crates/peer-store/src/mcp_registry.rs:to_renderer_view`).
-pub fn decode_mcp_servers(installed_raw: &Value, caps_raw: Option<&Value>) -> Vec<McpServerRecord> {
-    let arr = installed_raw
-        .as_array()
-        .or_else(|| installed_raw.get("items").and_then(Value::as_array))
-        .or_else(|| installed_raw.get("servers").and_then(Value::as_array));
-    let Some(items) = arr else {
-        return Vec::new();
+pub fn decode_mcp_servers(
+    installed: &InstalledServers,
+    caps: Option<&[McpCapability]>,
+) -> Vec<McpServerRecord> {
+    let rows = match installed {
+        InstalledServers::Current(rows) | InstalledServers::Legacy { servers: rows } => rows,
     };
-    let cap_items = caps_raw.and_then(|v| {
-        v.as_array()
-            .or_else(|| v.get("items").and_then(Value::as_array))
-            .or_else(|| v.get("capabilities").and_then(Value::as_array))
-    });
-    items
-        .iter()
-        .filter_map(|s| {
-            let server_id = s
-                .get("id")
-                .or_else(|| s.get("mcpId"))
-                .or_else(|| s.get("serverId"))
-                .and_then(Value::as_str)?
-                .to_owned();
-            let name = s
-                .get("displayName")
-                .or_else(|| s.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or(&server_id)
-                .to_owned();
-            let mut tools = Vec::new();
-            // Inline tools embedded by `to_renderer_view`.
-            if let Some(inline_tools) = s.get("tools").and_then(Value::as_array) {
-                for t in inline_tools {
-                    if let Some(tname) = t
-                        .get("name")
-                        .or_else(|| t.get("toolName"))
-                        .and_then(Value::as_str)
-                    {
-                        tools.push(McpProjectedTool {
-                            name: tname.to_owned(),
-                            description: t
-                                .get("description")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned(),
-                            visible: t.get("visible").and_then(Value::as_bool).unwrap_or(true),
-                        });
-                    }
+    rows.iter()
+        .map(|s| {
+            let mut tools: Vec<_> = s
+                .tools
+                .iter()
+                .flatten()
+                .map(|t| McpProjectedTool {
+                    name: t.name.clone(),
+                    description: t.description.clone().unwrap_or_default(),
+                    visible: t.visible.unwrap_or(true),
+                })
+                .collect();
+            for cap in caps
+                .unwrap_or_default()
+                .iter()
+                .filter(|c| c.provider_id.as_ref() == Some(&s.id))
+            {
+                let name = cap
+                    .origin
+                    .as_ref()
+                    .and_then(|o| o.tool_name.as_ref())
+                    .unwrap_or(&cap.name);
+                if !tools.iter().any(|t| &t.name == name) {
+                    tools.push(McpProjectedTool {
+                        name: name.clone(),
+                        description: cap.description.clone().unwrap_or_default(),
+                        visible: true,
+                    })
                 }
             }
-            if let Some(caps) = cap_items {
-                for cap in caps {
-                    let matches_server = cap
-                        .get("serverId")
-                        .or_else(|| cap.get("mcpId"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|sid| sid == server_id);
-                    if matches_server {
-                        let tname = cap
-                            .get("toolName")
-                            .or_else(|| cap.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_owned();
-                        if !tools.iter().any(|existing| existing.name == tname) {
-                            tools.push(McpProjectedTool {
-                                name: tname,
-                                description: cap
-                                    .get("description")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned(),
-                                visible: cap
-                                    .get("visible")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(true),
-                            });
-                        }
-                    }
-                }
-            }
-            let auth_obj = s.get("auth");
-            let auth_mode = auth_obj
-                .and_then(|a| a.get("mode").and_then(Value::as_str))
-                .or_else(|| s.get("authMode").and_then(Value::as_str))
-                .unwrap_or("");
-            let health_obj = s.get("health");
-            let status_str = health_obj
-                .and_then(|h| h.get("status").and_then(Value::as_str))
-                .or_else(|| s.get("status").and_then(Value::as_str))
+            let status = s
+                .health
+                .as_ref()
+                .map(|h| h.status.as_str())
                 .unwrap_or("unknown");
-            let connected = s
-                .get("connected")
-                .and_then(Value::as_bool)
-                .unwrap_or(matches!(status_str, "healthy" | "ready" | "connected"));
-            Some(McpServerRecord {
-                server_id,
-                name,
-                transport: s
-                    .get("transport")
-                    .and_then(Value::as_str)
-                    .unwrap_or("stdio")
-                    .to_owned(),
+            McpServerRecord {
+                server_id: s.id.clone(),
+                name: s
+                    .display_name
+                    .clone()
+                    .or_else(|| s.name.clone())
+                    .unwrap_or_else(|| s.id.clone()),
+                transport: s.transport.clone().unwrap_or_else(|| "stdio".into()),
                 endpoint_or_command: s
-                    .get("urlPreview")
-                    .or_else(|| s.get("commandPreview"))
-                    .or_else(|| s.get("serverUrl"))
-                    .or_else(|| s.get("url"))
-                    .or_else(|| s.get("command"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                enabled: s.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                connected,
-                requires_oauth: auth_mode.contains("oauth"),
-                oauth_authorized: auth_obj
-                    .and_then(|a| a.get("configured").and_then(Value::as_bool))
-                    .or_else(|| s.get("oauthAuthorized").and_then(Value::as_bool))
-                    .unwrap_or(false),
-                last_status: health_obj
-                    .and_then(|h| h.get("message").and_then(Value::as_str))
+                    .url_preview
+                    .clone()
+                    .or_else(|| s.command_preview.clone())
+                    .or_else(|| s.server_url.clone())
+                    .unwrap_or_default(),
+                enabled: s.enabled.unwrap_or(true),
+                connected: matches!(status, "healthy" | "ready" | "connected"),
+                requires_oauth: s
+                    .auth
+                    .as_ref()
+                    .and_then(|a| a.mode.as_deref())
+                    .is_some_and(|m| m.contains("oauth")),
+                oauth_authorized: s
+                    .auth
+                    .as_ref()
+                    .and_then(|a| a.configured.or(a.has_credential))
+                    .unwrap_or_default(),
+                last_status: s
+                    .health
+                    .as_ref()
+                    .and_then(|h| h.message.clone())
                     .filter(|m| !m.trim().is_empty())
-                    .unwrap_or(status_str)
-                    .to_owned(),
+                    .unwrap_or_else(|| status.into()),
                 projected_tools: tools,
-            })
+            }
         })
         .collect()
 }

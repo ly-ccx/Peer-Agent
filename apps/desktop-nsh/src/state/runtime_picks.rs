@@ -203,11 +203,16 @@ mod tests {
     fn queued_thumbnail_survives_until_persisted_history_supersedes_it() {
         use crate::{rpc::decode_read_conversation, state::merge_conversation_page};
         let mut conversation = Default::default();
-        let page = |raw| decode_read_conversation(&raw);
+        let page = |mut v: serde_json::Value| {
+            if v.get("ok").is_none() {
+                v["ok"] = json!(true);
+            }
+            decode_read_conversation(serde_json::from_value(v).unwrap())
+        };
         merge_conversation_page(
             &mut conversation,
             page(
-                json!({"messages":[{"role":"user","inputId":"a","attachments":[{"kind":"image","dataUrl":"data:image/png;base64,AAAA"}]}]}),
+                json!({"messages":[{"id":"a","role":"user","inputId":"a","attachments":[{"id":"img1","name":"img.png","kind":"image","dataUrl":"data:image/png;base64,AAAA"}]}]}),
             ),
             false,
         );
@@ -220,7 +225,7 @@ mod tests {
         merge_conversation_page(
             &mut conversation,
             page(
-                json!({"messages":[{"role":"user","inputId":"a","attachments":[{"kind":"image","blobDigest":"saved","localPath":"/untrusted/path"}]}],"pendingInputs":[{"inputId":"a"}]}),
+                json!({"messages":[{"id":"persisted-a","role":"user","inputId":"a","attachments":[{"id":"img1","name":"img.png","kind":"image","blobDigest":"saved","localPath":"/untrusted/path"}]}],"pendingInputs":[{"inputId":"a"}]}),
             ),
             false,
         );

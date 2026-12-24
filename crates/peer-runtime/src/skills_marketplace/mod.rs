@@ -442,6 +442,7 @@ impl PreparedSkillPackage {
             .ok_or_else(|| "skill_install_unreadable".to_owned())?;
 
         let mut summary = installed.as_object().cloned().unwrap_or_default();
+        summary.insert("ok".into(), Value::Bool(true));
         summary.insert("id".into(), Value::String(self.skill_id.clone()));
         summary.insert(
             "installScope".into(),

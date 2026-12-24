@@ -73,6 +73,9 @@ impl<T: Clone> History<T> {
     pub fn retain_mut(&mut self, mut f: impl FnMut(&mut T) -> bool) {
         self.edit().retain_mut(|row| f(Arc::make_mut(row)))
     }
+    pub fn retain(&mut self, mut f: impl FnMut(&T) -> bool) {
+        self.edit().retain(|row| f(row.as_ref()))
+    }
     pub fn take_rows(&mut self) -> Vec<T> {
         Arc::unwrap_or_clone(std::mem::take(&mut self.rows))
             .into_iter()
@@ -150,9 +153,10 @@ fn snapshots_share_prior_payloads_across_live_revisions() {
 #[test]
 fn waiting_question_binds_to_turn_and_terminal_clears_stop() {
     use super::GroupThreadState;
-    let raw = serde_json::json!({"events":[{"type":"turn_state","groupId":"g","turnId":"a","seq":11,"payload":{"state":"waiting_input","question":{"text":"继续吗？","questionId":"q1"}}}]});
+    let raw = serde_json::json!({"ok":true,"snapshotSeq":11,"latestSeq":11,"events":[{"eventId":"e1","type":"turn_state","groupId":"g","turnId":"a","authorKind":"bot","at":"2026-12-24T00:00:00Z","seq":11,"payload":{"state":"waiting_input","question":{"text":"继续吗？","questionId":"q1"}}}]});
+    let window: peer_contract::wire::GroupWindow = serde_json::from_value(raw).unwrap();
     let mut thread = GroupThreadState {
-        events: crate::rpc::group::decode_group_window(&raw).events.into(),
+        events: crate::rpc::group::decode_group_window(window).events.into(),
         ..Default::default()
     };
     thread.reconcile_activity();

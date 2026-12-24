@@ -18,7 +18,7 @@
 //! - Cross-process safety: `PRAGMA data_version` detects external commits and
 //!   invalidates the cached read-model snapshot before serving reads.
 
-use super::{Error, MatterKernelV10, cutover, upgrade, version};
+use super::{Error, MatterKernelV10, upgrade, version};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -374,8 +374,7 @@ fn open_readonly_conn(path: &Path) -> std::result::Result<Connection, ActorError
          PRAGMA trusted_schema=OFF;",
     )
     .map_err(ActorError::from_sql)?;
-    conn.execute_batch(include_str!("compat.sql"))
-        .map_err(ActorError::from_sql)?;
+    super::apply_compat_schema(&conn).map_err(ActorError::from_sql)?;
     Ok(conn)
 }
 
@@ -383,7 +382,7 @@ fn open_writer_conn(data_home: &Path, path: &Path) -> std::result::Result<Connec
     // Run existing live header/schema admission once at actor startup.
     let kernel = MatterKernelV10::open_live(data_home).map_err(ActorError::from_kernel)?;
     drop(kernel);
-    let _guard = cutover::writer_guard(path.parent().ok_or_else(|| ActorError {
+    let _guard = super::acquire_live_guard(path.parent().ok_or_else(|| ActorError {
         kind: ActorErrorKind::Invalid,
         message: "missing_parent".into(),
     })?)
@@ -406,8 +405,7 @@ fn open_writer_conn(data_home: &Path, path: &Path) -> std::result::Result<Connec
          BEGIN SELECT RAISE(ABORT,'immutable_activity'); END;",
     )
     .map_err(ActorError::from_sql)?;
-    conn.execute_batch(include_str!("compat.sql"))
-        .map_err(ActorError::from_sql)?;
+    super::apply_compat_schema(&conn).map_err(ActorError::from_sql)?;
     Ok(conn)
 }
 

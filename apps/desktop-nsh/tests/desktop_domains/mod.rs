@@ -26,7 +26,7 @@ async fn desktop_daemon_surfaces() {
     let rpc = connect(home, &binary).await;
     let global = rpc.ensure_global_bot().await.unwrap().workspace_id;
     let global_policy = rpc.bot_memory(&global).await.unwrap();
-    assert_eq!(
+    assert!(
         rpc.project_memory_set_switches(
             &global,
             !global_policy.global_memory_enabled,
@@ -34,15 +34,15 @@ async fn desktop_daemon_surfaces() {
             &global_policy
         )
         .await
-        .unwrap()["ok"],
-        true
+        .unwrap()
+        .ok
     );
     let flipped = rpc.bot_memory(&global).await.unwrap();
     assert_ne!(
         flipped.global_memory_enabled,
         global_policy.global_memory_enabled
     );
-    assert_eq!(
+    assert!(
         rpc.project_memory_set_switches(
             &global,
             global_policy.global_memory_enabled,
@@ -50,8 +50,8 @@ async fn desktop_daemon_surfaces() {
             &flipped
         )
         .await
-        .unwrap()["ok"],
-        true
+        .unwrap()
+        .ok
     );
     let bridge = RuntimeBridge::updater_settings_bridge(rpc.clone());
     hydrate_wave4_domains_rpc(&rpc, &bridge).await;
@@ -63,31 +63,31 @@ async fn desktop_daemon_surfaces() {
     );
     assert!(!snap.security_state.computer_use_enabled);
     let st = rpc.remote_access_status().await.unwrap();
-    assert!(st["lanListener"].is_null() && st["directListener"].is_null());
-    assert_eq!(
-        rpc.remote_access_list_devices().await.unwrap()["devices"],
-        json!([])
+    assert!(st.lan_listener.is_none() && st.direct_listener.is_none());
+    assert!(
+        rpc.remote_access_list_devices()
+            .await
+            .unwrap()
+            .devices
+            .is_empty()
     );
-    let enabled=rpc.remote_access_set_config(json!({"expectedRevision":st["revision"],"enabled":true,"lanDiscoveryEnabled":false,"directEndpoints":["https://127.0.0.1/peer"],"directBindAddress":"127.0.0.1:0"})).await.unwrap();
-    assert!(enabled["directListener"].is_string());
+    let enabled=rpc.remote_access_set_config(json!({"expectedRevision":st.revision,"enabled":true,"lanDiscoveryEnabled":false,"directEndpoints":["https://127.0.0.1/peer"],"directBindAddress":"127.0.0.1:0"})).await.unwrap();
+    assert!(enabled.direct_listener.is_some());
     let offer = rpc.remote_access_create_pairing().await.unwrap();
-    assert!(offer["pairingId"].is_string());
-    let qr = peer_desktop_nsh::ui::qr::QrMatrix::encode(offer["uri"].as_str().unwrap()).unwrap();
+    assert!(!offer.pairing_id.is_empty());
+    let qr = peer_desktop_nsh::ui::qr::QrMatrix::encode(&offer.uri).unwrap();
     assert!(qr.dark_count() > 0);
+    assert!(!offer.uri.is_empty() && offer.ttl_ms > 0);
     assert!(
-        offer["uri"].as_str().is_some_and(|s| !s.is_empty())
-            && offer["ttlMs"].as_u64().unwrap() > 0
-    );
-    assert!(
-        rpc.remote_access_set_config(json!({"expectedRevision":st["revision"],"enabled":false}))
+        rpc.remote_access_set_config(json!({"expectedRevision":st.revision,"enabled":false}))
             .await
             .is_err()
     );
     let off = rpc
-        .remote_access_set_config(json!({"expectedRevision":enabled["revision"],"enabled":false}))
+        .remote_access_set_config(json!({"expectedRevision":enabled.revision,"enabled":false}))
         .await
         .unwrap();
-    assert!(off["directListener"].is_null() && off["enabled"] == false);
+    assert!(off.direct_listener.is_none() && !off.enabled);
     use peer_desktop_nsh::{state::AppCommand, state_wave4::handle_wave4_worker_command};
     let create = |folder_path: String| AppCommand::CreateOnboardingBot {
         display_name: "设计".into(),
@@ -143,7 +143,7 @@ async fn desktop_daemon_surfaces() {
         .rebind_folder(&ws, replacement.path().to_str().unwrap())
         .await
         .unwrap();
-    assert_eq!(changed["ok"], true, "{changed}");
+    assert!(changed.ok, "{changed:?}");
     use peer_desktop_nsh::rpc::WorkspaceAccessLevel;
     let (before, rev) = rpc.access_revision(&ws).await.unwrap();
     let level = if before == WorkspaceAccessLevel::AskBeforeLocal {
@@ -151,13 +151,14 @@ async fn desktop_daemon_surfaces() {
     } else {
         WorkspaceAccessLevel::AskBeforeLocal
     };
+    assert!(rpc.update_access_policy(&ws, level, rev).await.unwrap().ok);
     assert_eq!(
-        rpc.update_access_policy(&ws, level, rev).await.unwrap()["ok"],
-        true
-    );
-    assert_eq!(
-        rpc.update_access_policy(&ws, before, rev).await.unwrap()["code"],
-        "POLICY_CONFLICT"
+        rpc.update_access_policy(&ws, before, rev)
+            .await
+            .unwrap()
+            .code
+            .as_deref(),
+        Some("POLICY_CONFLICT")
     );
     assert_eq!(rpc.read_access_policy(&ws).await.unwrap(), level);
     let second_folder = TempDir::new().unwrap();
@@ -166,13 +167,13 @@ async fn desktop_daemon_surfaces() {
         .await
         .unwrap()
         .workspace_id;
-    assert_eq!(rpc.update_bot_profile(json!({"workspaceId":ws,"displayName":"设计师","avatarParts":{"shape":"star","color":"#6474e5","head":"crown","backdrop":true}})).await.unwrap()["ok"],true);
+    assert!(rpc.update_bot_profile(json!({"workspaceId":ws,"displayName":"设计师","avatarParts":{"shape":"star","color":"#6474e5","head":"crown","backdrop":true}})).await.unwrap().ok);
     let mem = rpc.bot_memory(&ws).await.unwrap();
-    assert_eq!(
+    assert!(
         rpc.project_memory_set_switches(&ws, mem.global_memory_enabled, false, &mem)
             .await
-            .unwrap()["ok"],
-        true
+            .unwrap()
+            .ok
     );
     let created = rpc
         .create_group_chat(&CreateGroupChatRequest {
@@ -236,7 +237,7 @@ async fn desktop_daemon_surfaces() {
         })
         .await
         .unwrap();
-    assert_eq!(sent["ok"], true, "{sent}");
+    assert!(sent.ok, "{sent:?}");
     let win = rpc
         .read_group_window(&meta.id, None, None, 30)
         .await
@@ -248,7 +249,7 @@ async fn desktop_daemon_surfaces() {
         "{win:?}"
     );
     let routine=rpc.routine_create(json!({"operationId":"create-daily","definition":{"name":"每日项目回顾","prompt":"汇总项目进展","targetKind":"bot","targetId":ws,"trigger":{"kind":"cron","expression":"0 9 * * *","timezone":"Asia/Shanghai"},"enabled":true,"outputMode":"chat_only","misfirePolicy":"skip_to_next"}})).await.unwrap();
-    assert_eq!(routine["ok"], true, "{routine}");
+    assert!(routine.ok, "{routine:?}");
     let mut item = decode_routines_list(&rpc.routines_list().await.unwrap()).remove(0);
     for flag in [false, true] {
         let result = rpc
@@ -260,7 +261,7 @@ async fn desktop_daemon_surfaces() {
             )
             .await
             .unwrap();
-        assert_eq!(result["ok"], true, "{result}");
+        assert!(result.ok, "{result:?}");
         item = decode_routines_list(&rpc.routines_list().await.unwrap()).remove(0);
         assert_ne!(item.paused, flag);
     }
@@ -269,8 +270,8 @@ async fn desktop_daemon_surfaces() {
     for flag in [true, false] {
         let response = rpc.mcp_set_enabled("local-demo", flag).await.unwrap();
         assert!(
-            response["id"] == "local-demo" && response["enabled"] == flag,
-            "{response}"
+            response.id == "local-demo" && response.enabled == Some(flag),
+            "{response:?}"
         );
         assert!(
             decode_mcp_servers(&rpc.mcp_list_installed().await.unwrap(), None)
@@ -281,12 +282,12 @@ async fn desktop_daemon_surfaces() {
     // Stored ZIP containing a single SKILL.md with name "review".
     let archive = "UEsDBBQAAAAAAAAAIQCG5X9rZgAAAGYAAAAIAAAAU0tJTEwubWQtLS0KbmFtZTogcmV2aWV3CmRlc2NyaXB0aW9uOiDmo4Dmn6Xlt6XkvZzljLrlhoXnmoTlj5jmm7TlubbmsYfmgLvlj5HnjrDjgIIKLS0tCumYheivu+W9k+WJjeWPmOabtOOAggpQSwECFAMUAAAAAAAAACEAhuV/a2YAAABmAAAACAAAAAAAAAAAAAAAgAEAAAAAU0tJTEwubWRQSwUGAAAAAAEAAQA2AAAAjAAAAAAA";
     let uploaded = rpc.upload_skill(archive.into(), None).await.unwrap();
-    assert!(uploaded["skillId"].is_string(), "{uploaded}");
+    assert!(uploaded.skill_id.is_some(), "{uploaded:?}");
     let skills = rpc.skills_list().await.unwrap();
     let skill = decode_installed_skills(&skills)
         .into_iter()
         .find(|s| s.name == "review")
-        .unwrap_or_else(|| panic!("{skills}"));
+        .unwrap_or_else(|| panic!("{skills:?}"));
     for flag in [false, true] {
         let list = rpc
             .skill_set_enabled(&skill.skill_id, None, flag)
@@ -296,7 +297,7 @@ async fn desktop_daemon_surfaces() {
             decode_installed_skills(&list)
                 .iter()
                 .any(|s| s.skill_id == skill.skill_id && s.enabled == flag),
-            "{list}"
+            "{list:?}"
         );
     }
     let selected = rpc
@@ -307,14 +308,13 @@ async fn desktop_daemon_surfaces() {
         .find(|b| !b.is_global())
         .unwrap();
     let pin_keys = vec![format!("bot:{global}"), selected.roster_key()];
-    let pins = json!(pin_keys);
     let widths = [274u16, 368];
-    for order in [pin_keys.clone(), pin_keys[..1].to_vec(), pin_keys] {
+    for order in [pin_keys.clone(), pin_keys[..1].to_vec(), pin_keys.clone()] {
         handle_wave4_worker_command(&rpc, &bridge, AppCommand::SavePins(order.clone())).await;
         assert_eq!(bridge.snapshot().pin_order, order);
         assert_eq!(
-            rpc.get_settings_raw().await.unwrap()["desktopRosterPins"],
-            json!(order)
+            rpc.get_settings_raw().await.unwrap().desktop_roster_pins,
+            Some(order)
         );
     }
     handle_wave4_worker_command(&rpc, &bridge, AppCommand::SaveColumns(widths)).await;
@@ -322,8 +322,8 @@ async fn desktop_daemon_surfaces() {
     rpc.shutdown_daemon().await.unwrap();
     let rpc = connect(home, &binary).await;
     let restored = rpc.get_settings_raw().await.unwrap();
-    assert_eq!(restored["desktopRosterPins"], pins);
-    assert_eq!(restored["desktopColumnWidths"], json!(widths));
+    assert_eq!(restored.desktop_roster_pins, Some(pin_keys));
+    assert_eq!(restored.desktop_column_widths, Some(widths));
     let bot = rpc
         .roster_with_paths(&[], Some(&ws))
         .await
@@ -340,7 +340,7 @@ async fn desktop_daemon_surfaces() {
         matches!(bot.profile.avatar,Some(BotAvatarModel::Generated{head:Some(ref h),..}) if h=="crown")
     );
     assert!(!rpc.bot_memory(&ws).await.unwrap().project_memory_enabled);
-    assert_eq!(rpc.remote_access_status().await.unwrap()["enabled"], false);
+    assert!(!rpc.remote_access_status().await.unwrap().enabled);
     if let (Some(app), Some(out)) = (
         std::env::var_os("PEER_SURFACES_APP"),
         std::env::var_os("PEER_SURFACES_OUT"),
@@ -367,26 +367,30 @@ async fn desktop_daemon_surfaces() {
         assert!(status.success());
     }
     assert_eq!(
-        rpc.uninstall_skill(&skill.skill_id, None).await.unwrap()["ok"],
-        true
+        rpc.uninstall_skill(&skill.skill_id, None).await.unwrap().ok,
+        Some(true)
     );
     assert!(decode_installed_skills(&rpc.skills_list().await.unwrap()).is_empty());
-    assert_eq!(
-        rpc.uninstall_server("local-demo").await.unwrap()["servers"],
-        json!([])
+    assert!(
+        rpc.uninstall_server("local-demo")
+            .await
+            .unwrap()
+            .servers
+            .unwrap_or_default()
+            .is_empty()
     );
     assert!(decode_mcp_servers(&rpc.mcp_list_installed().await.unwrap(), None).is_empty());
     let run = rpc
         .routine_run_now(&item.id, item.revision, "run-daily")
         .await
         .unwrap();
-    assert_eq!(run["ok"], true, "{run}");
+    assert!(run.ok, "{run:?}");
     let del = rpc
         .routine_delete(&item.id, item.revision, "remove-daily")
         .await
         .unwrap();
-    assert_eq!(del["ok"], true, "{del}");
-    assert_eq!(del["routine"]["archived"], true, "{del}");
+    assert!(del.ok, "{del:?}");
+    assert!(del.routine.as_ref().is_some_and(|r| r.archived), "{del:?}");
     assert!(decode_routines_list(&rpc.routines_list().await.unwrap()).is_empty());
     rpc.shutdown_daemon().await.unwrap();
 }

@@ -188,6 +188,7 @@ mod tests {
             let bytes = serde_json::to_vec(&body).unwrap();
             let fingerprint = format!("{:x}", Sha256::digest(&bytes));
             let request = PreparedRequest {
+                prefix_metrics: None,
                 owner: &model,
                 browser_images: None,
                 inherited_memory: false,

@@ -139,18 +139,16 @@ fn step(s: &Value, i: usize, running: bool) -> QuietStepItem {
         .collect::<Vec<_>>()
         .join("\n");
 
-    let mut trace = s["trace"].clone();
-    if !trace.is_object() {
-        trace = serde_json::json!({});
-    }
+    let mut trace: peer_contract::reply_trace::ReplyTraceTool =
+        serde_json::from_value(s["trace"].clone()).unwrap_or_default();
     if s["type"] == "thinking" {
-        trace["modelReasoning"] = true.into();
+        trace.model_reasoning = Some(true);
     }
     if denied || failed {
-        trace["errorSummary"] = status.into();
+        trace.error_summary = Some(status.to_owned());
     }
     if s["readOnly"] == true {
-        trace["readOnly"] = true.into();
+        trace.read_only = Some(true);
     }
     QuietStepItem {
         trace,
@@ -191,7 +189,10 @@ pub(super) fn message(m: &Value) -> crate::rpc::ConversationMessage {
         streaming: m["live"] == true,
         ..Default::default()
     };
-    msg.details.timing = crate::rpc::conversation::trace_timing::TraceTiming::read(m);
+    msg.details.timing =
+        serde_json::from_value::<crate::rpc::conversation::trace_timing::TimingInput>(m.clone())
+            .map(|input| crate::rpc::conversation::trace_timing::TraceTiming::read_input(&input))
+            .unwrap_or_default();
     msg.details.duration = m["durationMs"].as_u64();
     msg.details.timing.total = msg.details.timing.total.or(msg.details.duration);
     for (i, s) in m["segments"].as_array().into_iter().flatten().enumerate() {

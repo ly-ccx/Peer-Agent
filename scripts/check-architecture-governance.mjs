@@ -15,6 +15,42 @@ function readText(relativePath) {
   return readFileSync(path.join(repoRoot, relativePath), 'utf8');
 }
 
+function assertDriverBoundaries() {
+  const root = 'crates/peer-project-agent/src';
+  const catalog = 'packages/runtime-manifest/manifests';
+  const builtins = readdirSync(catalog).filter(file => file.endsWith('.json'))
+    .map(file => JSON.parse(readText(catalog + '/' + file)))
+    .filter(m => m.transport === 'acp_stdio');
+  const { agents } = JSON.parse(readText('packages/runtime-manifest/registry/acp-registry.json'));
+  const brands = [...builtins, ...agents].map(({ id }) =>
+    id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[_-]/g, '[_-]?')).join('|');
+  const brandBranch = new RegExp(`(?:\\bAcp(?:${brands})|["'](?:${brands})["'])`, 'i');
+  const scheduled = ['supervisor', 'orchestration'].flatMap(dir =>
+    collectFiles(root + '/' + dir, ['.rs']).map(file => path.relative(path.join(repoRoot, root), file)))
+    .filter(file => !/(?:^|[/_])tests?(?:[/.]|$)/.test(file));
+  for (const file of ['runner.rs', 'runner/context_build.rs', 'runner/native_loop.rs', 'runner/turn_commit.rs', 'runner/dispatch.rs', 'runner/driver_kernel.rs',
+    'runner/external_settlement.rs', 'vnext/engine.rs', 'scheduler.rs', 'supervisor.rs', ...scheduled]) {
+    const code = readText(root + '/' + file).split(/#\[cfg\(test\)\]\s+mod tests/)[0];
+    // Pagination keys and provider model heuristics do not select an executor.
+    const routing = code.replace(/(?:\.get\(|text\(p, )"cursor"\)|model_id\.contains\("gemini"\)/g, '');
+    if (brandBranch.test(routing) || /run_(codex|claude|acp)_turn\s*\(/.test(code)
+      || /\b(?:manifest_id|acp_product_id)\b[^;\n]*==\s*(?:Some\()?"/.test(code)) {
+      fail(file + ' must dispatch by protocol from RuntimeManifest');
+    }
+  }
+  for (const file of ['turn', 'acp', 'claude', 'codex']) {
+    const code = readText('crates/peer-runtime/src/harness/' + file + '.rs');
+    if (/finish_runtime_usage|accept_usage|settle_(?:claude_)?usage|MatterKernel|end_external_foreground|settle_(run|external_turn)|release_claim|finish_quiet_autonomous_turn|peer_store::matter/.test(code)) {
+      fail(file + ' transport cannot settle Matter or release claims');
+    }
+  }
+  const ir = readText('crates/peer-contract/src/driver_ir.rs').split('pub enum DriverEvent {')[1]?.split('\n}')[0] ?? '';
+  const variants = Array.from(ir.matchAll(/^    (\w+)\b/gm), m => m[1]);
+  if (variants.join() !== 'Started,ContentDelta,ToolCallRequested,ToolCallCompleted,UsageReported,ArtifactEmitted,Finished') {
+    fail('ADR 167 D7 requires exactly seven driver events');
+  }
+}
+
 function collectFiles(rootRelativePath, extensions) {
   const rootPath = path.join(repoRoot, rootRelativePath);
   if (!existsSync(rootPath)) return [];
@@ -36,6 +72,94 @@ function collectFiles(rootRelativePath, extensions) {
     }
   }
   return result;
+}
+
+// ADR 167 D8. Cover every new file below the five seams, including nested modules.
+// The four pre-existing larger files have independent frozen ceilings.
+const projectRoot = 'crates/peer-project-agent/src/';
+const facadeLimits = new Map([
+  ['runner', 1499], ['supervisor', 1499], ['host', 1199],
+  ['directory', 1199], ['matter/primitives', 1199],
+]);
+const existingLimits = new Map([
+  ['supervisor/worktree_lifecycle/tests.rs', 3525],
+  ['runner/external_control.rs', 5266], ['host/conversation_runtime.rs', 2970],
+  ['matter/primitives/supersession_tests.rs', 2850],
+]);
+const migrator = 'crates/peer-store/src/matter/v10/legacy_migrator/';
+const classic = 'crates/peer-core-rpc/src/classic_compat/';
+
+// Existing wire adapters, offline tools and writer fences cannot become
+// unbounded exceptions. Count aliases including grouped and renamed imports.
+const classicEdges = new Map([
+  ['runtime/src/usage_snapshot.rs', 1], ['core-rpc/src/lib.rs', 9],
+  ['core-rpc/src/settings_rpc.rs', 2], ['core-rpc/src/selection_rpc.rs', 1],
+  ['core-rpc/src/server.rs', 9], ['core-rpc/src/input_prediction_rpc.rs', 4],
+  ['core-rpc/src/model_routing_rpc.rs', 3],
+]);
+const migrationEdges = new Map([
+  ['project-agent/src/host/legacy_inputs.rs', 1], ['project-agent/src/runner/external_control.rs', 1],
+  ['project-agent/src/matter/legacy_cleanup_fixture.rs', 1], ['project-agent/src/vnext/offline.rs', 4],
+  ['core-rpc/src/lib.rs', 1], ['core-rpc/src/daemon.rs', 1], ['core-rpc/src/project_bot_read.rs', 1],
+  ['store/src/matter.rs', 1], ['store/src/coordination.rs', 2], ['store/src/matter/erasure.rs', 1],
+  ['store/src/matter/v10/maintenance.rs', 3], ['store/src/matter/v10/mod.rs', 10],
+  ['store/src/coordination_fence/storage.rs', 1],
+]);
+
+function assertWaveFour(file, source) {
+  if (file.startsWith(projectRoot)) {
+    const local = file.slice(projectRoot.length);
+    for (const [name, limit] of facadeLimits) {
+      const facade = local === name + '.rs';
+      if (!facade && !local.startsWith(name + '/')) continue;
+      const max = facade ? limit : existingLimits.get(local) ?? 1999;
+      const count = source.split('\n').length - Number(source.endsWith('\n'));
+      if (count > max) fail(file + ' D8 physical lines ' + count + ' > ' + max);
+      if (/\binclude\s*!/.test(source)) fail(file + ' D8 requires real Rust modules');
+    }
+  }
+  const code = source.replace(/\/\/[^\n]*/g, '');
+  if (!file.startsWith(migrator) && file !== 'crates/peer-store/src/matter/v10/mod.rs' &&
+      /\blegacy_migrator\b/.test(code)) fail(file + ' D8 private legacy_migrator dependency');
+  if (!file.startsWith(classic) && file !== 'crates/peer-core-rpc/src/lib.rs' &&
+      /\bclassic_compat\b/.test(code)) fail(file + ' D8 private classic_compat dependency');
+
+  // Freeze old imports through the public aliases too. Archive readers and
+  // offline tooling remain available. Do not admit new runtime write paths.
+  const core = file.replace(/^crates\/peer-[^/]+\/src\//, '');
+  const business = /^crates\/peer-(?:project-agent|runtime|core-rpc|store)\/src\//.test(file);
+  if (!business || /(?:^|[/_])tests?(?:[/.]|$)/.test(file)) return;
+  const key = file.slice('crates/peer-'.length);
+  const classicUses = /\bclassic(?:_(?!compat\b)\w+)?\s*::|\buse\s+[^;]*?(?:::\s*|[,{]\s*)classic(?:_\w+)?\s*(?:as\s+\w+)?\s*[,};]/g;
+  const migrationUses = /\b(?:(?:importer|cutover|shadow_verifier)\s*::|upgrade_v9_to_v10_candidate\s*\()|\buse\s+[^;]*?(?:::\s*|[,{]\s*)(?:importer|cutover|shadow_verifier|upgrade_v9_to_v10_candidate)\s*(?:as\s+\w+)?\s*[,};]/g;
+  if (!file.startsWith(classic) && (code.match(classicUses)?.length ?? 0) > (classicEdges.get(key) ?? 0)) {
+    fail(file + ' D8 Classic reverse dependency');
+  }
+  if (!file.startsWith(migrator) && (code.match(migrationUses)?.length ?? 0) > (migrationEdges.get(key) ?? 0)) {
+    fail(file + ' D8 migration reverse dependency');
+  }
+  if (/^(?:runner|host|supervisor|matter|vnext|project_host|harness|authority_events)(?:\/|\.rs$)/.test(core)) {
+    const compact = code.replace(/\s+/g, '');
+    const hundred = /from_millis\(100(?:u64)?\)/;
+    if (/(?:interval(?:_at)?|sleep(?:_until)?)\([^;]{0,140}from_millis\(100(?:u64)?\)/.test(compact) ||
+        (hundred.test(compact) && /(?:interval(?:_at)?|sleep)\(\w+\)/.test(compact) &&
+         /(?:let|const)\w+(?::[\w:]+)?=(?:[\w:]+::)?from_millis\(100\)/.test(compact))) {
+      fail(file + ' D8 100ms guard polling');
+    }
+  }
+}
+
+function assertWaveFourTree() {
+  for (const file of collectFiles('crates', ['.rs'])) {
+    const name = relative(file).split(path.sep).join('/');
+    assertWaveFour(name, readText(name));
+  }
+  for (const name of facadeLimits.keys()) {
+    if (!existsSync(path.join(repoRoot, projectRoot, name + '.rs'))) fail('D8 missing facade ' + name);
+  }
+  for (const name of [migrator + 'upgrade.rs', migrator + 'importer.rs', classic + 'routes.rs']) {
+    if (!existsSync(path.join(repoRoot, name))) fail('D8 missing quarantine entry ' + name);
+  }
 }
 
 function relative(filePath) {
@@ -270,10 +394,10 @@ function assertProviderAdaptersOwnProviderStreaming() {
     'crates/peer-runtime/src/model_config/crud.rs',
     'crates/peer-runtime/src/model_config/models_catalog.rs',
     'crates/peer-runtime/src/model_config/account_usage.rs',
-    'crates/peer-core-rpc/src/classic_llm.rs',
+    'crates/peer-core-rpc/src/classic_compat/classic_llm.rs',
     'crates/peer-core-rpc/src/llm_coordinator.rs',
     'crates/peer-runtime/src/mcp_manage.rs',
-    'crates/peer-core-rpc/src/classic_mcp.rs',
+    'crates/peer-core-rpc/src/classic_compat/classic_mcp.rs',
     'crates/peer-core-rpc/src/mcp_coordinator.rs',
   ]) {
     if (!existsSync(path.join(repoRoot, rustPath))) {
@@ -313,7 +437,7 @@ function assertDesktopConvergedOnRustCore() {
     'crates/peer-core-rpc/src/settings_rpc.rs',
     'crates/peer-core-rpc/src/workspace_rpc.rs',
     'crates/peer-core-rpc/src/model_routing_rpc.rs',
-    'crates/peer-core-rpc/src/classic_skills.rs',
+    'crates/peer-core-rpc/src/classic_compat/classic_skills.rs',
     'crates/peer-core-rpc/src/input_prediction_rpc.rs',
     'crates/peer-core-rpc/src/project_attachments_rpc.rs',
     'crates/peer-core-rpc/src/obligation_log.rs',
@@ -380,11 +504,11 @@ function assertPromptBaselineIsRecorded() {
   if (!settingsRpc.includes('record_prompt_snapshot')) {
     fail('settings_rpc.rs must record an instruction_change prompt baseline on systemInstructions updates.');
   }
-  const classicLlm = readText('crates/peer-core-rpc/src/classic_llm.rs');
+  const classicLlm = readText('crates/peer-core-rpc/src/classic_compat/classic_llm.rs');
   if (!classicLlm.includes('record_prompt_snapshot')) {
     fail('classic_llm.rs must record a model_switch prompt baseline on default provider changes.');
   }
-  const classicRpc = readText('crates/peer-core-rpc/src/classic.rs');
+  const classicRpc = readText('crates/peer-core-rpc/src/classic_compat/classic.rs');
   if (!classicRpc.includes('record_prompt_snapshot')) {
     fail('classic.rs handle_compact must record a manual_compact prompt baseline.');
   }
@@ -412,7 +536,7 @@ function assertContextAccountingPolicyIsCentralized() {
   if (!classicHost.includes('store.read_context_snapshot(') || /fn (?:estimate_context|estimate_pressure)/.test(classicHost)) {
     fail('TUI controller must consume ContextAccountingSnapshot instead of a host-local pressure estimator.');
   }
-  const classicConversationsRpc = readText('crates/peer-core-rpc/src/classic_conversations.rs');
+  const classicConversationsRpc = readText('crates/peer-core-rpc/src/classic_compat/classic_conversations.rs');
   for (const required of [
     'handle_context_restored',
     'read_context_snapshot',
@@ -455,7 +579,7 @@ function assertNoErrorSwallowingInAuthorityPaths() {
     'crates/peer-store/src/authority_events.rs',
     'crates/peer-store/src/authority_events/macos.rs',
     'crates/peer-store/src/lease.rs',
-    'crates/peer-store/src/matter/v10/compat.rs',
+    'crates/peer-store/src/matter/v10/legacy_migrator/compat.rs',
   ];
   for (const rel of guardedFiles) {
     const abs = path.join(repoRoot, rel);
@@ -484,6 +608,8 @@ if (scope === 'desktop-main' || scope === 'nsh-desktop') {
   assertAgentRules();
   assertArchitectureDocsStayLocal();
   assertElectronPermanentlyRetiredAndNshHardened();
+  assertDriverBoundaries();
+  assertWaveFourTree();
   assertNoStreamReplaceChannel();
   assertSystemContextProtocolContracts();
   assertProviderAdaptersOwnProviderStreaming();

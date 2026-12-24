@@ -428,7 +428,16 @@ pub async fn handle_update_global_preferences(
             }
             let _ = ctx
                 .peer
-                .notify("project.bot.globalPreferences.changed", json!(pref))
+                .emit::<peer_contract::registry::ProjectBotGlobalPreferencesChanged>(
+                    peer_contract::common::GlobalBotPreferences {
+                        ok: true,
+                        visible: pref.visible,
+                        pinned: pref.pinned,
+                        revision: Some(peer_contract::events::WireRevision::Digest(
+                            pref.revision.clone(),
+                        )),
+                    },
+                )
                 .await;
             Ok(
                 json!({ "ok": true, "visible": pref.visible, "pinned": pref.pinned, "revision": pref.revision }),
@@ -495,6 +504,7 @@ pub async fn handle_create(ctx: &ServerContext, params: Value) -> Result<Value, 
         }
     } else if let Some(ws_path) = params
         .get("workspacePath")
+        .or_else(|| params.get("folderPath"))
         .or_else(|| params.get("path"))
         .and_then(Value::as_str)
         .map(str::trim)
@@ -1434,11 +1444,14 @@ pub async fn handle_decide_obligation(
     };
     log_decide(ok, err_code, Some(&result));
 
-    ctx.project_host.emit_obligation_grants(json!({
-        "workspaceId": workspace_id,
-        "grantId": grant_id,
-        "decision": decision,
-    }));
+    ctx.project_host
+        .emit_obligation_grants(peer_contract::events::Grants {
+            workspace_id: workspace_id.to_owned(),
+            turn_id: None,
+            grant_id: Some(grant_id.into()),
+            decision: Some(decision.into()),
+            session_id: None,
+        });
     ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
     if ctx.project_host.is_enabled() {
         ctx.project_host.wake_workspace(workspace_id);
@@ -1519,10 +1532,14 @@ pub async fn handle_request_claim_closure(
             }),
         );
         if requested["ok"] == true {
-            ctx.project_host.emit_obligation_grants(json!({
-                "workspaceId": workspace_id,
-                "grantId": requested["grantId"],
-            }));
+            ctx.project_host
+                .emit_obligation_grants(peer_contract::events::Grants {
+                    workspace_id: workspace_id.to_owned(),
+                    turn_id: None,
+                    grant_id: requested["grantId"].as_str().map(str::to_owned),
+                    decision: None,
+                    session_id: None,
+                });
             ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
         }
         return Ok(requested);
@@ -1599,11 +1616,14 @@ pub async fn handle_request_claim_closure(
             "grantId": requested.get("grantId").cloned().unwrap_or(Value::Null),
         }),
     );
-    ctx.project_host.emit_obligation_grants(json!({
-        "workspaceId": workspace_id,
-        "grantId": requested["grantId"],
-        "sessionId": session_id,
-    }));
+    ctx.project_host
+        .emit_obligation_grants(peer_contract::events::Grants {
+            workspace_id: workspace_id.to_owned(),
+            turn_id: None,
+            grant_id: requested["grantId"].as_str().map(str::to_owned),
+            decision: None,
+            session_id: Some(session_id.into()),
+        });
     ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
     Ok(requested)
 }

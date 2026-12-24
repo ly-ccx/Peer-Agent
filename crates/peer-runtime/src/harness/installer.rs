@@ -59,33 +59,7 @@ impl HostTools {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InstallProgress {
-    pub operation_id: String,
-    pub manifest_id: String,
-    pub phase: InstallPhase,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub downloaded_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub total_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub percent: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InstallPhase {
-    Preparing,
-    Downloading,
-    Verifying,
-    Extracting,
-    InstallingPackage,
-    Done,
-    Failed,
-}
+pub use peer_protocol::runtime_manifest::{InstallPhase, InstallProgress};
 
 #[derive(Debug, Serialize)]
 #[serde(untagged)]

@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+use crate::rpc::types::BotPresentation;
+
 use nsh_core::{element::View, geometry::px, prelude::*};
 
 use crate::{

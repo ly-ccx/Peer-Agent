@@ -6,6 +6,25 @@ use peer_project_agent::{
 use peer_protocol::LocalAccessLevel;
 use peer_store::PolicyStore;
 
+// ADR 167 D4 rotates the isolation digest when the effective tool projection
+// changes. Check both the rotation and the exact remaining ADR 145 system text.
+pub(super) fn split_isolation_prefix(system: &str) -> (&str, &str) {
+    let (marker, text) = system.split_once('\n').unwrap();
+    let digest = marker
+        .strip_prefix("[peer:v1:")
+        .unwrap()
+        .strip_suffix(']')
+        .unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(
+        digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    assert!(!text.trim().is_empty());
+    (digest, text)
+}
+
 pub(super) fn assert_direct_tool_set(names: &[String]) {
     let mut expected = vec![
         "activate_skill_pack",
@@ -247,7 +266,11 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
         let stable = request_text_for_role(first, "system");
         let thread_system = request_text_for_role(second, "system");
         let syntax = "\n\nAvailable control syntax includes ";
-        let base = stable.split(syntax).next().unwrap();
+        let (main_digest, stable_body) = split_isolation_prefix(&stable);
+        let (matter_digest, thread_system) = split_isolation_prefix(&thread_system);
+        assert_ne!(first["tools"], second["tools"]);
+        assert_ne!(main_digest, matter_digest);
+        let base = stable_body.split(syntax).next().unwrap();
         assert!(thread_system.starts_with(base));
         assert!(!thread_system.contains("peer matter create"));
         for name in [
@@ -750,10 +773,15 @@ async fn adr145_long_mcp_inventory_projects_an_omitted_alias_on_demand() {
         TurnEndKind::ReplyCommitted { .. }
     ));
     let requests = mock.requests.lock().unwrap();
-    assert_eq!(
-        request_text_for_role(&requests[0], "system"),
-        request_text_for_role(&requests[1], "system")
-    );
+    let original = request_text_for_role(&requests[0], "system");
+    let activated = request_text_for_role(&requests[1], "system");
+    let (original_digest, original_body) = split_isolation_prefix(&original);
+    let (activated_digest, activated_body) = split_isolation_prefix(&activated);
+    assert_ne!(requests[0]["tools"], requests[1]["tools"]);
+    assert_ne!(original_digest, activated_digest);
+    assert_eq!(original_body, activated_body);
+    assert_eq!(requests[1]["tools"], requests[2]["tools"]);
+    assert_eq!(activated, request_text_for_role(&requests[2], "system"));
 }
 
 #[tokio::test]

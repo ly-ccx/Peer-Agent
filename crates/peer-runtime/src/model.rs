@@ -16,6 +16,8 @@ mod tool_results;
 pub(crate) use tool_results::ToolResultEncoding;
 mod count;
 pub(crate) mod grok;
+mod prompt;
+pub use prompt::{CompiledStaticPrefix, ModelPrompt, PromptScope};
 mod request;
 mod retry;
 pub use count::ProviderTokenCount;
@@ -58,6 +60,7 @@ pub struct PreparedRequest<'a> {
     pub(crate) inherited_memory: bool,
     owner: &'a NativeModel,
     browser_images: Option<browser_images::SendBinding>,
+    prefix_metrics: Option<prompt::PrefixMetrics>,
     body: Value,
     bytes: bytes::Bytes,
     fingerprint: String,
@@ -365,6 +368,29 @@ impl NativeModel {
         cancel: &CancellationToken,
         browser: Option<BrowserHistory<'_>>,
     ) -> Result<PreparedRequest<'a>, ModelError> {
+        self.prepare_prompt_history(
+            home,
+            conversation_id,
+            ModelPrompt::plain(context, tools),
+            history,
+            live,
+            cancel,
+            browser,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_prompt_history<'a>(
+        &'a self,
+        home: &std::path::Path,
+        conversation_id: &str,
+        prompt: ModelPrompt<'_>,
+        history: &Value,
+        live: &LiveHistory,
+        cancel: &CancellationToken,
+        browser: Option<BrowserHistory<'_>>,
+    ) -> Result<PreparedRequest<'a>, ModelError> {
         let sources = ToolResultEncoding::collect(history)?;
         let home_buf = home.to_path_buf();
         let conv = conversation_id.to_owned();
@@ -379,15 +405,9 @@ impl NativeModel {
             policy,
             history,
         });
-        self.prepare_with_browser(
-            context,
-            history,
-            tools,
-            live,
-            &encoding,
-            source.as_ref(),
-            &|| cancel.is_cancelled(),
-        )
+        self.prepare_with_browser(prompt, history, live, &encoding, source.as_ref(), &|| {
+            cancel.is_cancelled()
+        })
     }
     /// Run a model turn that materializes oversized tool results (> 6000 UTF-16 chars)
     /// into `<home>/conversations/<conversation_id>.tool-results/` before wire encoding,
@@ -433,15 +453,21 @@ impl NativeModel {
         live: &LiveHistory,
         encoding: &ToolResultEncoding,
     ) -> Result<PreparedRequest<'a>, ModelError> {
-        self.prepare_with_browser(context, history, tools, live, encoding, None, &|| false)
+        self.prepare_with_browser(
+            ModelPrompt::plain(context, tools),
+            history,
+            live,
+            encoding,
+            None,
+            &|| false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn prepare_with_browser<'a>(
         &'a self,
-        context: &str,
+        prompt: ModelPrompt<'_>,
         history: &Value,
-        tools: &Value,
         live: &LiveHistory,
         encoding: &ToolResultEncoding,
         source: Option<&browser_images::Source<'_>>,
@@ -452,10 +478,17 @@ impl NativeModel {
         live.ensure_browser_replay_allowed()?;
         live.apply(&self.binding, &mut messages);
         encoding.apply_lowered(&mut messages)?;
+        let canonical;
+        let tools = if prompt.stable_system().is_some() {
+            prompt.tools
+        } else {
+            canonical = prompt::canonical_tools(prompt.tools);
+            &canonical
+        };
         let input = wire::WireInput {
             model: &self.model,
-            system: context,
-            stable_system: None,
+            system: prompt.system,
+            stable_system: prompt.stable_system(),
             messages: &messages,
             tools: tools
                 .as_array()
@@ -463,14 +496,16 @@ impl NativeModel {
                 .map(Vec::as_slice),
             options: &self.generation,
         };
-        if let Some(source) = source {
-            let (body, binding) = source.encode(self.wire, &input, cancel)?;
-            let mut prepared = self.freeze(body)?;
-            prepared.browser_images = binding;
-            Ok(prepared)
+        let (mut body, binding) = if let Some(source) = source {
+            source.encode(self.wire, &input, cancel)?
         } else {
-            self.freeze(wire::encode_runtime(self.wire, &input)?)
-        }
+            (wire::encode_runtime(self.wire, &input)?, None)
+        };
+        let metrics = prompt.finish(self, &mut body)?;
+        let mut prepared = self.freeze(body)?;
+        prepared.browser_images = binding;
+        prepared.prefix_metrics = metrics;
+        Ok(prepared)
     }
     async fn request_builder(
         &self,
@@ -568,6 +603,9 @@ impl PreparedRequest<'_> {
                 .as_ref()
                 .map(|bound| bound.admit())
                 .transpose()?;
+            if let Some(metrics) = &self.prefix_metrics {
+                metrics.record();
+            }
             measurement.get_or_init(|| {
                 (
                     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,

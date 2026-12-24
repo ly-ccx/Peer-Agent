@@ -284,10 +284,10 @@ pub(super) fn prepare_actions(s: &mut crate::state::RuntimeSnapshot, dir: &Path)
     s.conversations.insert(ws,crate::state::ConversationThreadState{
         loaded:true,
         active_runtime:Some(RuntimeBinding{kind:"codex".into(),model:Some("gpt-6.3-astra".into()),effort:Some("high".into()),..Default::default()}),
-        messages:crate::rpc::decode_read_conversation(&json!({"messages":[{
+        messages:crate::rpc::decode_read_conversation(serde_json::from_value(json!({"ok":true,"messages":[{
             "id":"example","kind":"agent_reply","createdAt":"2026-12-21T07:16:22Z",
             "content":"我整理好了本次更新的发布说明，重点包括消息引用、代码复制和工作进度提示。",
             "meta":{"runtimeKind":"codex","modelId":"gpt-6.3-astra","effort":"high","durationMs":4193,"usage":{"inputTokens":1382,"outputTokens":137,"cacheReadTokens":512,"estimatedCost":"0.0082","currency":"USD"}}
-        }]})).messages.into(),..Default::default()
+        }]})).unwrap()).messages.into(),..Default::default()
     });
 }

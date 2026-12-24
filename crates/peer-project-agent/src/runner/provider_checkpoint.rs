@@ -363,7 +363,13 @@ mod tests {
         assert_eq!(requests.len(), offset + 2);
         let initial = requests[offset]["messages"].as_array().unwrap();
         let after_repeat = requests[offset + 1]["messages"].as_array().unwrap();
-        let result = after_repeat.last().unwrap()["content"].as_str().unwrap();
+        let tail = after_repeat.last().unwrap();
+        assert_eq!(tail["role"], "user");
+        let delta = tail["content"].as_str().unwrap();
+        assert!(delta.starts_with("<state-delta>") && delta.ends_with("</state-delta>"));
+        let output = &after_repeat[after_repeat.len() - 2];
+        assert_eq!(output["role"], "tool");
+        let result = output["content"].as_str().unwrap();
         let retry_path = turn_trace_path(home.path(), ws, &retried.turn_id).unwrap();
         assert!(!retry_path.exists());
         let retry_trace = read_turn(&retried.turn_id);

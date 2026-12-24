@@ -397,7 +397,7 @@ fn zero_remount_invariant() {
             for sec in 19..=28 {
                 cur.revision += 1;
                 if let Some(p) = cur.projections.get_mut(&ws) {
-                    p.snapshot_seq += 1;
+                    p.wire.snapshot_seq += 1;
                     for item in &mut p.items {
                         item.elapsed_label = Some(format!("{sec}s"));
                     }
@@ -525,7 +525,7 @@ fn shell_bot_switch_zero_glass_remount() {
         let mut proj = crate::rpc::ProjectionSnapshot::default();
         proj.items.push(crate::rpc::MatterProjectionItem {
             matter_id: format!("matter-{i:02}"),
-            number: Some((i + 1) as u32),
+            number: Some((i + 1) as u64),
             title: format!("后台任务 {i:02}"),
             ..Default::default()
         });

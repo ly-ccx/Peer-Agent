@@ -220,27 +220,55 @@ impl Forwarder {
                     }
                 };
                 let Some((act, status)) = next else { break };
-                let mut params = serde_json::json!({
-                    "workspaceId":act.workspace_id,
-                    "activity":act,
-                    "status":status,
-                });
-                if let Some((seq, base_len, text_delta)) = delta_meta {
-                    params["activity"]["seq"] = serde_json::json!(seq);
-                    params["activity"]["replyTextBaseLen"] = serde_json::json!(base_len);
-                    params["activity"]["textDelta"] = serde_json::json!(text_delta);
-                }
-                if let Ok(start) = chrono::DateTime::parse_from_rfc3339(&act.started_at) {
-                    let end = act
-                        .finished_at
-                        .as_deref()
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|t| t.timestamp_millis())
-                        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
-                    params["activity"]["elapsedMs"] =
-                        serde_json::json!((end - start.timestamp_millis()).max(0));
-                }
-                let _ = peer.notify("project.bot.activity", params).await;
+                // Only runtime trace segments enter through the legacy JSON seam.
+                let Some(segments) =
+                    crate::server::event_record(serde_json::Value::Array(act.segments))
+                else {
+                    continue;
+                };
+                let (seq, reply_text_base_len, text_delta) = match delta_meta {
+                    Some((seq, base_len, delta)) => (Some(seq), Some(base_len), Some(delta)),
+                    None => (None, None, None),
+                };
+                let elapsed_ms = chrono::DateTime::parse_from_rfc3339(&act.started_at)
+                    .ok()
+                    .map(|start| {
+                        let end = act
+                            .finished_at
+                            .as_deref()
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|t| t.timestamp_millis())
+                            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                        (end - start.timestamp_millis()).max(0)
+                    });
+                let activity = peer_contract::events::Activity {
+                    workspace_id: Some(act.workspace_id.clone()),
+                    conversation_id: act.conversation_id,
+                    turn_id: act.turn_id,
+                    work_id: act.work_id,
+                    revision: act.revision,
+                    started_at: Some(act.started_at),
+                    prior_work_trace: act.prior_work_trace,
+                    finished_at: act.finished_at,
+                    reply_to: act.reply_to,
+                    phase: act.phase,
+                    reply_text: act.reply_text,
+                    segments: Some(segments),
+                    model_spans: (!act.model_spans.is_empty()).then_some(act.model_spans),
+                    seq,
+                    reply_text_base_len,
+                    text_delta,
+                    elapsed_ms,
+                    ..Default::default()
+                };
+                let params = peer_contract::events::ActivityEnvelope {
+                    workspace_id: act.workspace_id,
+                    activity,
+                    status,
+                };
+                let _ = peer
+                    .emit::<peer_contract::registry::ProjectBotActivity>(params)
+                    .await;
                 if cancel.is_cancelled() {
                     return;
                 }

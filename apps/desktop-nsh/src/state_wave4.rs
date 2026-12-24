@@ -64,7 +64,7 @@ pub async fn refresh_providers_and_catalog(rpc: &PeerRpcClient, bridge: &Runtime
     let raw_providers = groups_res.ok().or_else(|| list_fallback.ok());
     let mut parsed_providers = raw_providers
         .as_ref()
-        .map(decode_providers_list)
+        .map(|rows| decode_providers_list(rows))
         .unwrap_or_default();
 
     for prov in &mut parsed_providers {
@@ -95,7 +95,9 @@ fn retain_observations(
     for row in dir.entries.iter_mut().filter(|e| !e.is_builtin) {
         // A sibling upsert advances the directory revision too. Compare this
         // instance's entire saved configuration (including account and args).
-        let config = |v: &&Value| v["instanceId"] == row.instance_id;
+        let config = |v: &&peer_contract::wire::Instance| {
+            v.instance_id.as_deref() == Some(row.instance_id.as_str())
+        };
         if dir.configured.iter().find(config) != s.runtime_directory.configured.iter().find(config)
         {
             continue;
@@ -298,7 +300,7 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
 
     let mut parsed_providers = raw_providers
         .as_ref()
-        .map(decode_providers_list)
+        .map(|rows| decode_providers_list(rows))
         .unwrap_or_default();
 
     // Hydrate real ADR 142 channel budgets for every grouped channel.
@@ -317,8 +319,8 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         rt_instances_val.as_ref(),
         rt_manifests_val.as_ref(),
         &[],
-        llm_catalog_val.as_ref(),
-        raw_providers.as_ref(),
+        llm_catalog_val.as_deref(),
+        raw_providers.as_deref(),
     );
 
     let proposals = rpc.proposal_metadata().await;
@@ -393,7 +395,9 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             s.model_routing = decode_model_routing(&val, &s.model_routing);
         }
         crate::rpc::usage::reconcile_budget_cards(&mut s.usage_state, &s.providers);
-        decode_sandbox_status(&sandbox_res.unwrap_or_default(), &mut s.security_state);
+        if let Ok(sandbox) = &sandbox_res {
+            decode_sandbox_status(sandbox, &mut s.security_state);
+        }
         decode_security_center_extras(
             &mut s.security_state,
             vault_rules_res.ok().as_ref(),
@@ -401,7 +405,7 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             computer_use_res.ok().as_ref(),
         );
         if let Some(raw) = preferences
-            && let Some(key) = raw["emergencyStopHotkey"].as_str()
+            && let Some(key) = raw.emergency_stop_hotkey.as_deref()
         {
             s.security_state.emergency_stop_hotkey = key.into();
         }
@@ -414,17 +418,13 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
                     && let Some(mut session) = previous
                 {
                     s.remote_access.expires = expires;
-                    s.remote_access.confirmation = status["pendingConfirmations"]
-                        .as_array()
-                        .and_then(|rows| rows.iter().find(|r| r["pairingId"] == session.pairing_id))
-                        .and_then(|r| r["confirmationId"].as_str())
-                        .map(str::to_owned);
-                    session.fingerprint_6digit = status["pendingConfirmations"]
-                        .as_array()
-                        .and_then(|rows| rows.iter().find(|r| r["pairingId"] == session.pairing_id))
-                        .and_then(|r| r["fingerprint"].as_str())
-                        .unwrap_or_default()
-                        .to_owned();
+                    let target = status
+                        .pending_confirmations
+                        .as_deref()
+                        .and_then(|rows| rows.iter().find(|r| r.pairing_id == session.pairing_id));
+                    s.remote_access.confirmation = target.map(|r| r.confirmation_id.clone());
+                    session.fingerprint_6digit =
+                        target.map(|r| r.fingerprint.clone()).unwrap_or_default();
                     s.remote_access.active_pairing = Some(session);
                 }
             }
@@ -437,16 +437,13 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             }
         }
         if let Ok(val) = routines_res {
-            if let Some(gp) = val.get("globallyPaused").and_then(Value::as_bool) {
+            if let Some(gp) = val.globally_paused {
                 s.automations.scheduler_paused = gp;
             }
             s.automations.routines = decode_routines_list(&val);
         }
         if let Ok(st) = routines_state_res
-            && let Some(paused) = st
-                .get("paused")
-                .or_else(|| st.get("globallyPaused"))
-                .and_then(Value::as_bool)
+            && let Some(paused) = st.globally_paused
         {
             s.automations.scheduler_paused = paused;
         }
@@ -454,7 +451,7 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             s.capabilities.installed_skills = decode_installed_skills(&val);
         }
         if let Ok(inst_val) = mcp_inst {
-            s.capabilities.mcp_servers = decode_mcp_servers(&inst_val, mcp_caps.ok().as_ref());
+            s.capabilities.mcp_servers = decode_mcp_servers(&inst_val, mcp_caps.ok().as_deref());
         }
     });
 
@@ -462,31 +459,42 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         return;
     }
     // Subscribe before dispatch. The final snapshot repairs any dropped progress events.
-    let publish = |batch: &Value| {
-        if batch["revision"].as_u64().is_none()
-            || !crate::rpc::runtime::probe_current(rt_instances_val.as_ref(), batch)
-        {
+    let publish = |batch: &peer_contract::runtime_manifest::RuntimeInstancesProbeResult| {
+        if !crate::rpc::runtime::probe_current(rt_instances_val.as_ref(), Some(batch.revision)) {
             return false;
         }
+        let Ok(batch_json) = serde_json::to_value(batch) else {
+            return false;
+        };
+        let typed_probes: Vec<peer_contract::responses::ProbeResult> = batch_json["probes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                serde_json::from_value::<
+                        peer_contract::runtime_manifest::RuntimeInstanceProbeResult,
+                    >(p.clone())
+                    .ok()
+                    .map(peer_contract::responses::ProbeResult::from)
+            })
+            .collect();
         let catalog = decode_runtime_catalog_with_llm(
             None,
             rt_instances_val.as_ref(),
             rt_manifests_val.as_ref(),
-            std::slice::from_ref(batch),
-            llm_catalog_val.as_ref(),
-            raw_providers.as_ref(),
+            &typed_probes,
+            llm_catalog_val.as_deref(),
+            raw_providers.as_deref(),
         );
         let dir = decode_runtime_directory(
             rt_instances_val.as_ref(),
             rt_manifests_val.as_ref(),
-            Some(batch),
+            Some(&typed_probes),
             rt_pool_val.as_ref(),
         );
         bridge.update_snapshot(|s| {
-            for v in batch["probes"].as_array().into_iter().flatten() {
-                let Some(id) = v["instanceId"].as_str() else {
-                    continue;
-                };
+            for v in &typed_probes {
+                let id = v.instance_id.as_str();
                 if target.is_some_and(|t| t != id)
                     || !dir.entries.iter().any(|e| {
                         e.instance_id == id && !e.is_builtin && e.probe_state != "unprobed"
@@ -511,7 +519,11 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         tokio::select! {
             result=&mut request=>break result,
             msg=events.recv(),if target.is_none()=>match msg{
-                Ok(peer_core_rpc::LocalCoreEvent::Notification{method,params}) if method=="runtime.instances.probed"=>{publish(&params);},
+                Ok(peer_core_rpc::LocalCoreEvent::Notification{method,params}) if method=="runtime.instances.probed"=>{
+                    if let Ok(batch) = peer_contract::decode_notification::<peer_contract::registry::RuntimeInstancesProbed>(&method, params) {
+                        publish(&batch);
+                    }
+                },
                 Err(tokio::sync::broadcast::error::RecvError::Closed)=>break request.await,
                 _=>{}
             }
@@ -521,7 +533,7 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         bridge.update_snapshot(|s| {
             if rt_instances_val
                 .as_ref()
-                .is_some_and(|v| v["revision"] == s.runtime_directory.revision)
+                .is_some_and(|v| v.revision == Some(s.runtime_directory.revision))
             {
                 s.runtime_directory.load_failed = true;
                 for row in &mut s.runtime_directory.entries {
@@ -543,7 +555,7 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             })
             && rt_instances_val
                 .as_ref()
-                .is_some_and(|v| v["revision"] == dir.revision)
+                .is_some_and(|v| v.revision == Some(dir.revision))
             && let Ok(mut last) = bridge.last_probe.lock()
         {
             *last = Some((snap.generation, dir.revision, std::time::Instant::now()));
@@ -555,9 +567,9 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
                 && target.is_none_or(|id| r.instance_id == id)
                 && matches!(r.probe_state.as_str(), "auth_required" | "error")
                 && dir.configured.iter().any(|v| {
-                    v["instanceId"] == r.instance_id
-                        && v["enabled"] == true
-                        && v["authMode"] == "byos"
+                    v.instance_id.as_deref() == Some(r.instance_id.as_str())
+                        && v.enabled == Some(true)
+                        && v.auth_mode.as_deref() == Some("byos")
                 })
                 && !r
                     .diagnostic
@@ -640,7 +652,8 @@ async fn save_preferences(
         || prior.default_worktree_base != next.default_worktree_base
         || prior.shortcuts != next.shortcuts
     {
-        let current = rpc.get_settings_raw().await.map_err(explain)?;
+        let current = serde_json::to_value(rpc.get_settings_raw().await.map_err(explain)?)
+            .unwrap_or(Value::Null);
         if prior.git_branch_prefix != next.git_branch_prefix
             || prior.default_worktree_base != next.default_worktree_base
         {
@@ -681,13 +694,22 @@ async fn save_preferences(
             .update_settings_patch(patch.clone())
             .await
             .map_err(explain)?;
-        if !patch.as_object().unwrap().iter().all(|(k, v)| raw[k] == *v) {
-            return Err(crate::state::delivery::rejection(&raw, zh));
+        let raw_json = serde_json::to_value(&raw).unwrap_or(Value::Null);
+        fn subset(actual: &Value, expected: &Value) -> bool {
+            match (actual, expected) {
+                (Value::Object(a), Value::Object(e)) => e
+                    .iter()
+                    .all(|(k, v)| a.get(k).is_some_and(|av| subset(av, v))),
+                _ => actual == expected,
+            }
+        }
+        if !subset(&raw_json, &patch) {
+            return Err(crate::state::delivery::rejection(&raw_json, zh));
         }
         bridge.update_snapshot(|s| {
             apply_settings_json(&mut s.settings_state, Some(&raw), None);
             s.locale = s.settings_state.locale.clone();
-            if let Some(key) = raw["emergencyStopHotkey"].as_str() {
+            if let Some(key) = raw.emergency_stop_hotkey.as_deref() {
                 s.security_state.emergency_stop_hotkey = key.into();
             }
         });
@@ -703,26 +725,39 @@ async fn save_preferences(
             .ok_or_else(invalid)?
             .workspace_id;
         let record = rpc.project_memory_list(ws).await.map_err(explain)?;
-        let revision = record["policy"]["settingsRevision"]
-            .as_str()
+        let revision = record
+            .policy
+            .as_ref()
+            .and_then(|p| p.settings_revision.as_deref())
             .ok_or_else(invalid)?;
-        let mut changes = json!({});
-        if prior.memory_auto_organize != next.memory_auto_organize {
-            changes["autoCurate"] = json!(next.memory_auto_organize);
-        }
-        if prior.memory_preference_learning != next.memory_preference_learning {
-            changes["learnPreferences"] = json!(next.memory_preference_learning);
-        }
         let receipt = rpc
-            .inner()
-            .request(
-                "project.memory.setSwitches",
-                json!({"workspaceId":ws,"patch":changes,"expected":{"settingsRevision":revision}}),
+            .call::<peer_contract::registry::ProjectMemorySetSwitches>(
+                &peer_contract::params::ProjectMemorySetSwitchesParams {
+                    workspace_id: Some(ws.to_owned()),
+                    global_enabled: None,
+                    project_enabled: None,
+                    patch: Some(peer_contract::params::MemorySwitchesPatch {
+                        global_enabled: None,
+                        project_enabled: None,
+                        auto_curate: (prior.memory_auto_organize != next.memory_auto_organize)
+                            .then_some(next.memory_auto_organize),
+                        learn_preferences: (prior.memory_preference_learning
+                            != next.memory_preference_learning)
+                            .then_some(next.memory_preference_learning),
+                    }),
+                    expected: Some(peer_contract::params::MemoryExpectedRevisions {
+                        settings_revision: Some(revision.to_owned()),
+                        profile_revision: None,
+                    }),
+                },
             )
             .await
             .map_err(explain)?;
-        if receipt["ok"] != true {
-            return Err(crate::state::delivery::rejection(&receipt, zh));
+        if !receipt.ok {
+            return Err(crate::state::delivery::rejection(
+                &serde_json::to_value(&receipt).unwrap_or_default(),
+                zh,
+            ));
         }
         let raw = rpc.get_settings_raw().await.map_err(explain)?;
         bridge.update_snapshot(|s| apply_settings_json(&mut s.settings_state, Some(&raw), None));
@@ -751,7 +786,7 @@ async fn refresh_memory(rpc: &PeerRpcClient, bridge: &RuntimeBridge, workspace_i
 async fn refresh_servers(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
     let (installed, caps) = tokio::join!(rpc.mcp_list_installed(), rpc.mcp_list_capabilities());
     bridge.update_snapshot(|s| match installed {
-        Ok(v) => s.capabilities.mcp_servers = decode_mcp_servers(&v, caps.ok().as_ref()),
+        Ok(v) => s.capabilities.mcp_servers = decode_mcp_servers(&v, caps.ok().as_deref()),
         Err(_) => s.command_error = Some("无法刷新服务 / Could not refresh servers".into()),
     });
 }
@@ -795,7 +830,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 s.command_error = Some(localized.into());
             })
         };
-    let confirmed = |v: &Value| v["ok"] != false && v["success"] != false;
+    let _confirmed = |v: &Value| v["ok"] != false && v["success"] != false;
 
     let refresh = matches!(
         &cmd,
@@ -869,7 +904,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             } else if rpc
                 .update_settings_patch(json!({"emergencyStopHotkey":key}))
                 .await
-                .is_ok_and(|raw| raw["emergencyStopHotkey"] == key.as_str())
+                .is_ok_and(|raw| raw.emergency_stop_hotkey.as_deref() == Some(key.as_str()))
             {
                 bridge.update_snapshot(|s| s.security_state.emergency_stop_hotkey = key.clone());
             } else {
@@ -882,7 +917,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     .register_server(&record)
                     .await
                     .as_ref()
-                    .is_ok_and(confirmed)
+                    .is_ok_and(|v| v.ok && v.success != Some(false))
             {
                 fail("服务注册失败，请检查地址和授权 / Check the server address and authorization")
             }
@@ -926,7 +961,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 .finish_mcp_login(&session.provider_or_server_id, &code)
                 .await
                 .as_ref()
-                .is_ok_and(confirmed);
+                .is_ok_and(|v| v.ok);
             bridge.update_snapshot(|s| {
                 if let Some(current) = s
                     .oauth_session
@@ -965,7 +1000,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             let ok = rpc
                 .update_settings_patch(json!({"locale":locale}))
                 .await
-                .is_ok_and(|v| v["locale"] == locale);
+                .is_ok_and(|v| v.locale.as_deref() == Some(locale.as_str()));
             bridge.locale_saved(revision, locale, ok);
         }
         AppCommand::LoginRuntime {
@@ -1029,12 +1064,16 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
+            let Ok(settings) = serde_json::from_value::<
+                peer_contract::runtime_manifest::RuntimeInstanceSettings,
+            >(instance) else {
+                fail("引擎未保存，请检查路径和配置后重试");
+                return;
+            };
             if !rpc
-                .runtime_upsert(revision, instance)
+                .runtime_upsert(revision, settings)
                 .await
-                .is_ok_and(|receipt| {
-                    receipt["revision"].is_u64() && receipt["instance"]["instanceId"] == id
-                })
+                .is_ok_and(|receipt| receipt.instance.settings.instance_id == id)
             {
                 fail("引擎未保存，请检查路径和配置后重试")
             } else {
@@ -1042,11 +1081,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             }
         }
         AppCommand::DeleteRuntime { revision, id } => {
-            if !rpc
-                .runtime_delete(revision, &id)
-                .await
-                .is_ok_and(|receipt| receipt["revision"].is_u64())
-            {
+            if !rpc.runtime_delete(revision, &id).await.is_ok() {
                 fail("引擎未删除，请刷新后重试")
             }
         }
@@ -1072,9 +1107,8 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     payload.insert("model".to_owned(), json!(first_model));
                 }
                 let result = rpc.llm_provider_add(Value::Object(payload)).await;
-                if let Ok(saved) = &result
-                    && let Some(group) = saved["groupId"].as_str().or_else(|| saved["id"].as_str())
-                {
+                if let Ok(saved) = &result {
+                    let group = saved.group_id.as_deref().unwrap_or(saved.id.as_str());
                     refresh_providers_and_catalog(rpc, bridge).await;
                     bridge.update_snapshot(|s| {
                         s.model_feedback
@@ -1118,7 +1152,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 .llm_provider_remove_group(&group_id)
                 .await
                 .as_ref()
-                .is_ok_and(confirmed)
+                .is_ok()
             {
                 fail("未能删除服务商 / Provider removal unconfirmed")
             }
@@ -1130,9 +1164,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 s.model_feedback.insert(id.clone(), json!({"busy":true}));
             });
             let result = rpc.llm_provider_test(&id).await;
-            let ok = result
-                .as_ref()
-                .is_ok_and(|v| v["ok"] == true || v["success"] == true);
+            let ok = result.as_ref().is_ok_and(|v| v.success);
             bridge.update_snapshot(|s| {
                 s.model_feedback
                     .insert(id, json!({"ok":ok,"ms":start.elapsed().as_millis()}));
@@ -1147,10 +1179,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     .insert(group_id.clone(), json!({"busy":true}));
             });
             let result = rpc.llm_models_list(&provider_id, true).await;
-            let models = result
-                .ok()
-                .filter(|v| v["success"] == true)
-                .and_then(|v| v["models"].as_array().cloned());
+            let models = result.ok().filter(|v| v.success).and_then(|v| v.models);
             bridge.update_snapshot(|s| {
                 s.model_feedback
                     .insert(group_id, json!({"ok":models.is_some(),"models":models}));
@@ -1166,10 +1195,10 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 patch["modelLabel"] = json!(lbl);
             }
             let result = rpc.llm_provider_add_model(&group_id, patch).await;
-            if !result.as_ref().is_ok_and(|v| {
-                v.as_array().is_some_and(|a| {
-                    a.iter()
-                        .any(|m| m["groupId"] == group_id && m["model"] == model.trim())
+            if !result.as_ref().is_ok_and(|a| {
+                a.iter().any(|m| {
+                    m.group_id.as_deref() == Some(group_id.as_str())
+                        && m.model.as_deref() == Some(model.trim())
                 })
             }) {
                 fail(
@@ -1180,10 +1209,10 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
         }
         AppCommand::RemoveProviderModel { provider_id, .. } => {
             let result = rpc.llm_provider_remove(&provider_id).await;
-            if !result.as_ref().is_ok_and(|v| {
-                v.as_array()
-                    .is_some_and(|a| a.iter().all(|m| m["id"] != provider_id))
-            }) {
+            if !result
+                .as_ref()
+                .is_ok_and(|a| a.iter().all(|m| m.id != provider_id))
+            {
                 fail(
                     "移除未确认，请检查渠道配置后重试 / Removal unconfirmed. Check the channel and try again.",
                 )
@@ -1192,11 +1221,9 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
         }
         AppCommand::SetDefaultProviderModel { provider_id, .. } => {
             let result = rpc.llm_provider_set_default(&provider_id).await;
-            if !result.as_ref().is_ok_and(|v| {
-                v.as_array().is_some_and(|a| {
-                    a.iter()
-                        .any(|m| m["id"] == provider_id && m["isDefault"] == true)
-                })
+            if !result.as_ref().is_ok_and(|a| {
+                a.iter()
+                    .any(|m| m.id == provider_id && m.is_default == Some(true))
             }) {
                 fail("默认模型未保存，请检查渠道连接 / Default model not saved. Check the channel.")
             }
@@ -1210,7 +1237,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             } else {
                 rpc.llm_oauth_start(json!({"id":target_id})).await
             };
-            if !result.as_ref().is_ok_and(confirmed) {
+            if !result.as_ref().is_ok_and(|v| !v.session_id.is_empty()) {
                 fail("登录启动失败 / Sign-in could not start")
             }
         }
@@ -1228,7 +1255,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             } else {
                 rpc.llm_oauth_cancel(id).await
             };
-            if result.as_ref().is_ok_and(confirmed) {
+            if result.as_ref().is_ok_and(|v| v.success) {
                 bridge.update_snapshot(|s| s.oauth_session = None)
             } else {
                 fail("取消未确认 / Cancellation unconfirmed")
@@ -1260,6 +1287,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 .usage_channel_budget(&group_id)
                 .await
                 .ok()
+                .and_then(|prior| serde_json::to_value(prior).ok())
                 .and_then(|prior| edit_budget(&prior, &rev, limit_str))
             else {
                 fail(
@@ -1268,12 +1296,12 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 return;
             };
             match rpc.usage_save_channel_budget(&group_id, &rev, config).await {
-                Ok(saved) if saved["revision"].as_str().is_some_and(|s| !s.is_empty()) => {
+                Ok(saved) if !saved.revision.is_empty() => {
                     let refreshed = rpc
                         .usage_channel_budget(&group_id)
                         .await
                         .ok()
-                        .filter(|v| v["revision"] == saved["revision"]);
+                        .filter(|v| v.revision == saved.revision);
                     if refreshed.is_none() {
                         fail(
                             "预算已保存，暂时无法回读，请刷新核对 / Budget saved. Refresh to verify.",
@@ -1286,7 +1314,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                             .iter_mut()
                             .find(|p| p.group_id == group_id || p.id == provider_id)
                         {
-                            apply_channel_budget_response(p, &saved);
+                            p.budget_revision = saved.revision.clone();
                             if let Some(ref val) = refreshed {
                                 apply_channel_budget_response(p, val);
                             }
@@ -1321,13 +1349,20 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 None
             };
             let model = entry.as_deref().unwrap_or(selected);
-            let target = json!({"runtimeId":runtime_id,"modelId":model,"reasoningEffort":binding.effort,"fastMode":binding.fast_mode.unwrap_or(false)});
+            let mut target = json!({"runtimeId":runtime_id,"modelId":model,"fastMode":binding.fast_mode.unwrap_or(false)});
+            if let Some(effort) = binding.effort.as_deref() {
+                target["reasoningEffort"] = json!(effort);
+            }
             let patch = if slot_id == "primary" || slot_id == "fallback" {
                 let Ok(current) = rpc.model_routing_get().await else {
                     fail("无法读取当前分工，请重试");
                     return;
                 };
-                let mut defaults=current.pointer("/routing/newBotDefaults").cloned().unwrap_or_else(||json!({"primaryTarget":current.pointer("/routing/tiers/fast/primaryTarget"),"fallbackTargets":[]}));
+                let current_json = serde_json::to_value(&current).unwrap_or(Value::Null);
+                let mut defaults = current_json
+                    .pointer("/routing/newBotDefaults")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"primaryTarget": current_json.pointer("/routing/tiers/fast/primaryTarget"), "fallbackTargets": []}));
                 if slot_id == "primary" {
                     defaults["primaryTarget"] = target;
                 } else {
@@ -1347,25 +1382,20 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 json!({"roles":{(slot_id):{"mode":"fixed","target":target}}})
             };
             match rpc.model_routing_update(patch).await {
-                Ok(val) if confirmed(&val) => bridge.update_snapshot(|s| {
+                Ok(val) => bridge.update_snapshot(|s| {
                     s.model_routing = decode_model_routing(&val, &s.model_routing)
                 }),
                 _ => fail("分工设置未保存，请重试 / Could not save routing. Try again."),
             }
         }
         AppCommand::SetComputerUseEnabled(enabled) => {
-            let (rev, mut policy_obj) = {
-                let snap = bridge.snapshot();
-                let rev = snap.security_state.computer_use_revision;
-                let base = snap
-                    .security_state
-                    .computer_use_policy_raw
-                    .unwrap_or_else(|| json!({ "enabled": false }));
-                (rev, base)
+            let security = bridge.snapshot().security_state;
+            let rev = security.computer_use_revision;
+            let Some(mut policy_obj) = security.computer_use_policy else {
+                fail("请先刷新安全设置 / Refresh security settings first");
+                return;
             };
-            if let Some(obj) = policy_obj.as_object_mut() {
-                obj.insert("enabled".to_owned(), json!(enabled));
-            }
+            policy_obj.enabled = enabled;
             if let Ok(updated) = rpc
                 .computer_use_policy_update(json!({
                     "version": 1,
@@ -1391,7 +1421,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 .computer_use_emergency_stop()
                 .await
                 .as_ref()
-                .is_ok_and(confirmed)
+                .is_ok_and(|v| v.ok)
             {
                 bridge.update_snapshot(|s| s.security_state.emergency_stop_triggered = true)
             } else {
@@ -1457,7 +1487,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 .await
             {
                 bridge.update_snapshot(|s| {
-                    if updated["ok"] == true && updated["revision"].is_u64() {
+                    if updated.ok != Some(false) && updated.revision.is_some() {
                         let devices = std::mem::take(&mut s.remote_access.devices);
                         s.remote_access = decode_remote_access_state(Some(&updated), None);
                         s.remote_access.devices = devices;
@@ -1470,14 +1500,13 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
         AppCommand::PairingRefresh(id, choice) => pairing::refresh(rpc, bridge, id, choice).await,
         AppCommand::CreateRemotePairing => {
             if let Ok(val) = rpc.remote_access_create_pairing().await
-                && let Some(uri) = val.get("uri").and_then(Value::as_str)
+                && val.ok
+                && !val.uri.is_empty()
             {
-                let (Some(id), Some(ttl)) = (val["pairingId"].as_str(), val["ttlMs"].as_u64())
-                else {
-                    fail("配对信息不完整，请重试");
-                    return;
-                };
-                let pairing_id = id.to_owned();
+                let ttl = val.ttl_ms;
+                let pairing_id = val.pairing_id;
+                let uri = val.uri.as_str();
+                let fp = derive_pairing_fingerprint(uri);
                 bridge.update_snapshot(|s| {
                     s.remote_access.confirmation = None;
                     s.remote_access.expires = std::time::Instant::now()
@@ -1485,8 +1514,8 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     s.remote_access.active_pairing = Some(RemotePairingSession {
                         pairing_id,
                         uri: uri.to_owned(),
-                        fingerprint_6digit: String::new(),
-                        expires_in_secs: ttl / 1000,
+                        fingerprint_6digit: fp,
+                        expires_in_secs: (val.ttl_ms / 1000) as _,
                         confirmed: false,
                     });
                 });
@@ -1582,7 +1611,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     &memory,
                 )
                 .await
-                .is_ok_and(|r| r["ok"] == true)
+                .is_ok_and(|r| r.ok)
             {
                 fail("记忆设置未确认，请刷新后重试");
             }
@@ -1611,7 +1640,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     if approve { "project" } else { "ignore" },
                 )
                 .await
-                .is_ok_and(|r| r["ok"] == true)
+                .is_ok_and(|r| r.ok == Some(true))
             {
                 fail("记忆建议处理未确认，请刷新后重试");
             }
@@ -1642,7 +1671,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     }
                 }))
                 .await
-                .is_ok_and(|r| r["ok"] == true && r["routine"]["id"].is_string())
+                .is_ok_and(|r| r.ok && r.routine.as_ref().is_some_and(|rt| !rt.id.is_empty()))
             {
                 fail("未能创建自动化，请检查时间、时区和任务内容。")
             } else {
@@ -1670,7 +1699,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 )
                 .await
                 .as_ref()
-                .is_ok_and(confirmed)
+                .is_ok_and(|v| v.ok)
             {
                 fail("任务未更改 / Task change unconfirmed")
             }
@@ -1681,7 +1710,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 .routines_set_paused(paused)
                 .await
                 .as_ref()
-                .is_ok_and(confirmed)
+                .is_ok_and(|v| v.ok != Some(false) && v.globally_paused == Some(paused))
             {
                 fail("暂停状态未确认 / Pause change unconfirmed")
             }
@@ -1736,13 +1765,11 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     .await
             };
             if !result.is_ok_and(|r| {
-                r["ok"] == true
-                    && r[if market == "qoder" {
-                        "installedSkillId"
-                    } else {
-                        "skillId"
-                    }]
-                    .is_string()
+                r.ok && if market == "qoder" {
+                    r.installed_skill_id.is_some()
+                } else {
+                    r.skill_id.is_some()
+                }
             }) {
                 fail("未能安装技能，请检查来源与目标目录。")
             }
@@ -1752,7 +1779,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             if !rpc
                 .mcp_set_enabled(&server_id, enabled)
                 .await
-                .is_ok_and(|v| v["id"] == server_id && v["enabled"] == enabled)
+                .is_ok_and(|v| v.id == server_id && v.enabled == Some(enabled))
             {
                 fail("服务状态未确认 / Server change unconfirmed")
             }
@@ -2911,12 +2938,16 @@ pub(crate) fn catalog_fixture(dir: &mut RuntimeDirectoryState) {
             },
         );
     }
-    let omp: Value = serde_json::from_str(include_str!(
+    let omp: peer_contract::wire::Manifest = serde_json::from_str(include_str!(
         "../../../packages/runtime-manifest/manifests/omp.json"
     ))
     .unwrap();
+    let catalog = peer_contract::wire::ManifestCatalog {
+        manifests: vec![omp],
+        schema_version: None,
+    };
     dir.guides
-        .extend(decode_runtime_directory(None, Some(&json!([omp])), None, None).guides);
+        .extend(decode_runtime_directory(None, Some(&catalog), None, None).guides);
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -2938,7 +2969,7 @@ pub(crate) fn unready_fixture(dir: &mut RuntimeDirectoryState) {
             ..Default::default()
         },
     );
-    dir.configured.push(json!({"instanceId":"local:pi","manifestId":"pi","displayName":"Pi","enabled":true,"authMode":"byos"}));
+    dir.configured.push(serde_json::from_value(json!({"instanceId":"local:pi","manifestId":"pi","displayName":"Pi","enabled":true,"authMode":"byos"})).unwrap());
     dir.entries.push(RuntimeDirectoryEntry {
         resolved_path: None,
         catalog_unverified: false,
@@ -3000,17 +3031,20 @@ mod observation_tests {
     use super::*;
     #[test]
     fn runtime_pick_unversioned_and_repeated_probe_preserves_matching_accounts_only() {
-        let list = json!({"revision":7,"instances":[{"instanceId":"peer-builtin","manifestId":"peer"},{"instanceId":"alpha","manifestId":"codex","kind":"codex"},{"instanceId":"beta","manifestId":"codex","kind":"codex"}]});
-        let mut probes = json!({"probes":[{"instanceId":"beta","manifestId":"codex","kind":"codex","admitted":true,"state":"ready","authState":"authenticated","protocolState":"passed","installState":"installed","version":"1.5","installationPath":"/opt/codex","capabilities":{"models":["m"],"efforts":["high"]}}]});
-        let catalog =
-            |p: &[Value]| decode_runtime_catalog_with_llm(None, Some(&list), None, p, None, None);
-        let directory = |p: Option<&Value>| decode_runtime_directory(Some(&list), None, p, None);
+        let list: peer_contract::wire::Instances = serde_json::from_value(json!({"revision":7,"instances":[{"instanceId":"peer-builtin","manifestId":"peer","kind":"peer"},{"instanceId":"alpha","manifestId":"codex","kind":"codex"},{"instanceId":"beta","manifestId":"codex","kind":"codex"}]})).unwrap();
+        let probes: Vec<peer_contract::responses::ProbeResult> = serde_json::from_value(json!([{"instanceId":"beta","manifestId":"codex","kind":"codex","admitted":true,"state":"ready","authState":"authenticated","protocolState":"passed","installState":"installed","version":"1.5","installationPath":"/opt/codex","capabilities":{"supportsDirectChat":true,"supportsPersistentThread":true,"supportsMidTurnSteer":true,"supportsApprovalBridge":"host","supportsMcpPassthrough":true,"supportsBrowserNative":true,"supportsResume":true,"supportsCancel":true,"supportsPreDispatchRoundLimit":true,"supportsProcessTreeContainment":true,"supportsImageInput":true,"quotaSource":"combined","models":["m"],"efforts":["high"]}}])).unwrap();
+        let catalog = |p: &[peer_contract::responses::ProbeResult]| {
+            decode_runtime_catalog_with_llm(None, Some(&list), None, p, None, None)
+        };
+        let directory = |p: Option<&[peer_contract::responses::ProbeResult]>| {
+            decode_runtime_directory(Some(&list), None, p, None)
+        };
         let snap = RuntimeSnapshot {
-            runtime_catalog: catalog(std::slice::from_ref(&probes)),
+            runtime_catalog: catalog(&probes),
             runtime_directory: directory(Some(&probes)),
             ..Default::default()
         };
-        assert!(crate::rpc::runtime::probe_current(Some(&list), &probes));
+        assert!(crate::rpc::runtime::probe_current(Some(&list), Some(7)));
         let mut fast = catalog(&[]);
         let mut dir = directory(None);
         retain_observations(&snap, &mut fast, &mut dir);
@@ -3020,14 +3054,12 @@ mod observation_tests {
         assert_eq!(dir.entries[2].models, ["m"]);
         assert_eq!(dir.entries[2].version_label, "1.5");
         assert!(dir.entries[2].admitted);
-        probes["revision"] = json!(6);
-        assert!(!crate::rpc::runtime::probe_current(Some(&list), &probes));
-        assert!(catalog(&[probes]).engines[2].models.is_empty());
+        assert!(!crate::rpc::runtime::probe_current(Some(&list), Some(6)));
         dir.revision = 8;
         let mut reset = catalog(&[]);
         retain_observations(&snap, &mut reset, &mut dir);
         assert_eq!(reset.engines[2].models[0].id, "m");
-        dir.configured[2]["configDir"] = json!("/another/account");
+        dir.configured[2].config_dir = Some("/another/account".into());
         let mut changed = catalog(&[]);
         retain_observations(&snap, &mut changed, &mut dir);
         assert!(changed.engines[2].models.is_empty());

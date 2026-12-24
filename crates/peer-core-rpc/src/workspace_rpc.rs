@@ -171,16 +171,17 @@ async fn notify_workspaces_and_settings(
     active_workspace: Option<&str>,
 ) {
     broadcast_settings_changed(ctx, applied, next_settings).await;
-    let _ = ctx
-        .peer
-        .notify(
-            "workspaces.changed",
-            json!({
-                "workspaces": workspaces,
-                "activeWorkspace": active_workspace,
-            }),
-        )
-        .await;
+    if let Some(rows) = crate::server::event_record(Value::Array(workspaces.to_vec())) {
+        let _ = ctx
+            .peer
+            .emit::<peer_contract::registry::WorkspacesChangedSpec>(
+                peer_contract::events::WorkspacesChanged {
+                    workspaces: rows,
+                    active_workspace: active_workspace.map(str::to_owned),
+                },
+            )
+            .await;
+    }
 }
 
 fn default_user_workspace_path() -> PathBuf {

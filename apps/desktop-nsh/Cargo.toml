@@ -9,6 +9,7 @@ rust-version = "1.97"
 publish = false
 
 [dependencies]
+peer-contract = { path = "../../crates/peer-contract" }
 rust_decimal = { version = "1.43", default-features = false }
 base64 = "=0.22.1"
 sha2 = "=0.10.9"

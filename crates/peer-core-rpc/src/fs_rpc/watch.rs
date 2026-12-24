@@ -1,7 +1,7 @@
 use crate::server::RpcPeer;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use peer_runtime::CancellationToken;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -155,13 +155,16 @@ fn spawn_dir_watch(
 
     runtime.spawn(async move {
         let emit = |peer: &RpcPeer, dir: &str, sender: &Option<Value>| {
-            let mut payload = json!({ "dirPath": dir });
-            if let Some(sid) = sender {
-                payload["senderId"] = sid.clone();
-            }
+            let payload = peer_contract::events::DirectoryChanged {
+                dir_path: dir.into(),
+                sender_id: sender.clone().and_then(crate::server::event_record),
+                workspace_id: None,
+            };
             let peer = peer.clone();
             async move {
-                let _ = peer.notify("fs.dir_changed", payload).await;
+                let _ = peer
+                    .emit::<peer_contract::registry::FsDirChanged>(payload)
+                    .await;
             }
         };
 

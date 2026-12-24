@@ -218,6 +218,7 @@ fn normalize_user_upload_with_bytes(
     };
     let size_u64 = obj
         .get("size")
+        .or_else(|| obj.get("sizeBytes"))
         .and_then(Value::as_u64)
         .filter(|s| *s <= (u64::MAX / 2))
         .ok_or_else(|| ProjectError::new("INVALID_ATTACHMENT", "attachment size is invalid"))?;
@@ -448,6 +449,7 @@ fn normalize_persisted_upload(item: &Value) -> Result<Value, ProjectError> {
     {
         let size = obj
             .get("size")
+            .or_else(|| obj.get("sizeBytes"))
             .and_then(Value::as_u64)
             .filter(|s| *s <= MAX_IMAGE_ATTACHMENT_BYTES as u64)
             .ok_or_else(|| ProjectError::new("INVALID_ATTACHMENT", "attachment size is invalid"))?

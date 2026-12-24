@@ -490,13 +490,17 @@ pub fn bot_conversation_view(
                 Some(crate::rpc::BotAvatarModel::Generated { color, .. }) if color.len() == 7 => {
                     color
                 }
-                _ => bot.avatar_spec().theme.color_key(),
+                _ => {
+                    use crate::rpc::types::BotPresentation;
+                    bot.avatar_spec().theme.color_key()
+                }
             },
             empty,
             busy,
         ))
         .when(empty, |v| v.justify_center().pt(px(48.)))
         .child(if empty {
+            use crate::rpc::types::BotPresentation;
             let p = theme.get().palette();
             view()
                 .items_center()

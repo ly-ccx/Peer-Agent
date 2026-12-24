@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+use crate::rpc::types::BotPresentation;
+
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,

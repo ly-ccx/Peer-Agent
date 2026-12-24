@@ -57,7 +57,10 @@ pub(crate) fn start(rpc: PeerRpcClient, bridge: Arc<RuntimeBridge>, force: bool)
                 let id = provider.as_ref().map(|p| p.group_id.as_str());
                 let mut raw = rpc.usage_official(id, force).await;
                 for _ in 0..20 {
-                    if !raw.as_ref().is_ok_and(|v| v["refreshInProgress"] == true) {
+                    if !raw
+                        .as_ref()
+                        .is_ok_and(|v| v.refresh_in_progress == Some(true))
+                    {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -75,7 +78,7 @@ pub(crate) fn start(rpc: PeerRpcClient, bridge: Arc<RuntimeBridge>, force: bool)
                 error = true;
                 continue;
             };
-            error |= raw["refreshInProgress"] == true;
+            error |= raw.refresh_in_progress == Some(true);
             bridge.update_snapshot(|s| {
                 if current()
                     && provider.as_ref().is_none_or(|p| {

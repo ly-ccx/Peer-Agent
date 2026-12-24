@@ -29,14 +29,14 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
     let entry: (Lane, Handler) = match method {
         "workspace.botTeams.get" => (Interactive, crate::workspace::bot_teams),
         "workspace.botTeams.update" => (Write, crate::workspace::update_bot_teams),
-        "vault.summary" => (Background, |ctx, params| {
-            crate::vault::handle(ctx, "vault.summary", params)
+        peer_contract::registry::VAULT_SUMMARY => (Background, |ctx, params| {
+            crate::vault::handle(ctx, peer_contract::registry::VAULT_SUMMARY, params)
         }),
-        "vault.global_rules.get" => (Interactive, |ctx, params| {
-            crate::vault::handle(ctx, "vault.global_rules.get", params)
+        peer_contract::registry::VAULT_GLOBAL_RULES_GET => (Interactive, |ctx, params| {
+            crate::vault::handle(ctx, peer_contract::registry::VAULT_GLOBAL_RULES_GET, params)
         }),
-        "vault.global_rules.set" => (Write, |ctx, params| {
-            crate::vault::handle(ctx, "vault.global_rules.set", params)
+        peer_contract::registry::VAULT_GLOBAL_RULES_SET => (Write, |ctx, params| {
+            crate::vault::handle(ctx, peer_contract::registry::VAULT_GLOBAL_RULES_SET, params)
         }),
         "vault.templates.list" => (Background, |ctx, params| {
             crate::vault::handle(ctx, "vault.templates.list", params)
@@ -50,24 +50,28 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "vault.templates.delete" => (Write, |ctx, params| {
             crate::vault::handle(ctx, "vault.templates.delete", params)
         }),
-        "vault.rules.list" => (Background, |ctx, params| {
-            crate::vault::handle(ctx, "vault.rules.list", params)
+        peer_contract::registry::VAULT_RULES_LIST => (Background, |ctx, params| {
+            crate::vault::handle(ctx, peer_contract::registry::VAULT_RULES_LIST, params)
         }),
         "vault.rules.upsert" => (Write, |ctx, params| {
             crate::vault::handle(ctx, "vault.rules.upsert", params)
         }),
         "vault.browserGrants.revoke" => (Write, crate::vault::revoke_browser_grant),
-        "vault.rules.revoke" => (Write, |ctx, params| {
-            crate::vault::handle(ctx, "vault.rules.revoke", params)
+        peer_contract::registry::VAULT_RULES_REVOKE => (Write, |ctx, params| {
+            crate::vault::handle(ctx, peer_contract::registry::VAULT_RULES_REVOKE, params)
         }),
         "project.worktree.listFencedCleanupCandidates" => (Background, |ctx, p| {
             crate::project_worktree::handle(ctx, p, false)
         }),
         "presence.snapshot" => (Background, crate::project_host::presence::snapshot),
         "presence.markRead" => (Write, crate::project_host::presence::mark_read),
-        "page.list" => (Background, |ctx, params| pages::handle(ctx, "list", params)),
-        "page.get" => (Interactive, |ctx, params| pages::handle(ctx, "get", params)),
-        "page.revisions" => (Background, |ctx, params| {
+        peer_contract::registry::PAGE_LIST => {
+            (Background, |ctx, params| pages::handle(ctx, "list", params))
+        }
+        peer_contract::registry::PAGE_GET => {
+            (Interactive, |ctx, params| pages::handle(ctx, "get", params))
+        }
+        peer_contract::registry::PAGE_REVISIONS => (Background, |ctx, params| {
             pages::handle(ctx, "revisions", params)
         }),
         "page.create" => (Write, |ctx, params| pages::handle(ctx, "create", params)),
@@ -107,8 +111,10 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.bot.reconcileEffectUnknown" => (Write, |ctx, p| {
             crate::vnext_projection::live::action(ctx, p, "reconcile")
         }),
-        "project.bot.readProjectionV1" => (Interactive, crate::vnext_projection::live::read),
-        "project.bot.readConversation" => {
+        peer_contract::registry::PROJECT_BOT_READ_PROJECTION_V1 => {
+            (Interactive, crate::vnext_projection::live::read)
+        }
+        peer_contract::registry::PROJECT_BOT_READ_CONVERSATION => {
             let interactive_view =
                 matches!(params["view"].as_str(), Some("interactions" | "cards"));
             let latest = interactive_view
@@ -122,9 +128,13 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         }
         "project.bot.hostStatus" => (Interactive, project_bot_live::handle_host_status),
         "project.bot.readInputDraft" => (Interactive, project_bot_ops::handle_bot_read_input_draft),
-        "project.access.read" => (Interactive, project_bot::handle_access_read),
+        peer_contract::registry::PROJECT_ACCESS_READ => {
+            (Interactive, project_bot::handle_access_read)
+        }
         "project.objectives.list" => (Interactive, project::handle_objectives_list),
-        "project.bot.list" => (Background, project_bot_read::handle_bot_list),
+        peer_contract::registry::PROJECT_BOT_LIST => {
+            (Background, project_bot_read::handle_bot_list)
+        }
         "project.bot.listAttention" => (Background, project_bot_read::handle_bot_list_attention),
         "project.bot.getSession" => (Background, project_bot_read::handle_bot_get_session),
         "project.bot.listApprovals" => (Background, project_bot::handle_bot_list_approvals),
@@ -132,8 +142,12 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.spec_write" => (Write, |ctx, p| {
             crate::control::handle(ctx, "project.matter.spec_write", p)
         }),
-        "project.worktree.handoff_resolve" => (Write, |ctx, p| {
-            crate::control::handle(ctx, "project.worktree.handoff_resolve", p)
+        peer_contract::registry::PROJECT_WORKTREE_HANDOFF_RESOLVE => (Write, |ctx, p| {
+            crate::control::handle(
+                ctx,
+                peer_contract::registry::PROJECT_WORKTREE_HANDOFF_RESOLVE,
+                p,
+            )
         }),
         "bus.host_lease_request" => (Write, |ctx, p| {
             crate::control::handle(ctx, "bus.host_lease_request", p)
@@ -215,13 +229,15 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
             crate::control::handle(ctx, "bus.inbox", p)
         }),
         "bus.reply" => (Write, |ctx, p| crate::control::handle(ctx, "bus.reply", p)),
-        "project.bot.search" => (Background, crate::control::search::handle),
+        peer_contract::registry::PROJECT_BOT_SEARCH => (Background, crate::control::search::handle),
         "project.bot.diagnostics" => (Background, project_bot_ops::handle_bot_diagnostics),
         "project.bot.readEvidence" => (Background, project_bot_ops::handle_bot_read_evidence),
         "project.session.coordination_log" => {
             (Background, project_bot_read::handle_coordination_log)
         }
-        "project.profile.readAvatar" => (Background, project_bot::handle_profile_read_avatar),
+        peer_contract::registry::PROJECT_PROFILE_READ_AVATAR => {
+            (Background, project_bot::handle_profile_read_avatar)
+        }
         "project.profile.readUnknownOutcomePolicy" => (
             Background,
             project::handle_profile_read_unknown_outcome_policy,
@@ -235,7 +251,7 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "memory.candidates.list" => (Background, |ctx, params| {
             project::handle_memory_governance_action(ctx, params, "list")
         }),
-        "memory.candidates.resolve" => (Background, |ctx, params| {
+        peer_contract::registry::MEMORY_CANDIDATES_RESOLVE => (Background, |ctx, params| {
             project::handle_memory_governance_action(ctx, params, "resolve")
         }),
         "memory.propose.undo" => (Background, |ctx, params| {
@@ -249,9 +265,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         }),
         "project.memory.policy" => (Background, project::handle_memory_policy),
         "project.memory.governanceStatus" => (Background, project::handle_memory_governance_status),
-        "project.memory.list" => (Background, project::handle_memory_list),
+        peer_contract::registry::PROJECT_MEMORY_LIST => (Background, project::handle_memory_list),
         "project.memory.export" => (Background, project::handle_memory_export),
-        "project.inline_canvas.read" => (
+        peer_contract::registry::PROJECT_INLINE_CANVAS_READ => (
             Interactive,
             crate::project_attachments_rpc::handle_inline_canvas_read,
         ),
@@ -263,25 +279,25 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
             Write,
             crate::project_attachments_rpc::handle_attachments_ingest_path,
         ),
-        "project.matter.list" => (Background, |ctx, params| {
+        peer_contract::registry::PROJECT_MATTER_LIST => (Background, |ctx, params| {
             project_matter::handle(ctx, "list", params)
         }),
-        "project.matter.get" => (Background, |ctx, params| {
+        peer_contract::registry::PROJECT_MATTER_GET => (Background, |ctx, params| {
             project_matter::handle(ctx, "get", params)
         }),
-        "project.matter.read_artifact" => (Background, |ctx, params| {
+        peer_contract::registry::PROJECT_MATTER_READ_ARTIFACT => (Background, |ctx, params| {
             project_matter::handle(ctx, "read_artifact", params)
         }),
-        "project.matter.events" => (Background, |ctx, params| {
+        peer_contract::registry::PROJECT_MATTER_EVENTS => (Background, |ctx, params| {
             project_matter::handle(ctx, "events", params)
         }),
         "project.matter.resolve_deliverable" => (Background, |ctx, params| {
             project_matter::handle(ctx, "resolve_deliverable", params)
         }),
-        "project.matter.export_markdown" => (Background, |ctx, params| {
+        peer_contract::registry::PROJECT_MATTER_EXPORT_MARKDOWN => (Background, |ctx, params| {
             project_matter::handle(ctx, "export_markdown", params)
         }),
-        "project.conversation.setRuntime" => {
+        peer_contract::registry::PROJECT_CONVERSATION_SET_RUNTIME => {
             (Write, project_bot_live::handle_set_conversation_runtime)
         }
         "project.conversation.handoff.preview" => (
@@ -291,14 +307,26 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.conversation.handoff.commit" => {
             (Write, project_bot_live::handle_conversation_handoff_commit)
         }
-        "project.bot.newConversation" => (Write, project_bot_live::handle_new_conversation),
-        "project.bot.markRead" => (Write, project_bot::handle_bot_mark_read),
-        "project.bot.actHandoffCard" => (Write, project_bot_live::handle_handoff_card),
-        "project.bot.submitInput" => (Write, project_bot_live::handle_submit_input),
+        peer_contract::registry::PROJECT_BOT_NEW_CONVERSATION => {
+            (Write, project_bot_live::handle_new_conversation)
+        }
+        peer_contract::registry::PROJECT_BOT_MARK_READ => {
+            (Write, project_bot::handle_bot_mark_read)
+        }
+        peer_contract::registry::PROJECT_BOT_ACT_HANDOFF_CARD => {
+            (Write, project_bot_live::handle_handoff_card)
+        }
+        peer_contract::registry::PROJECT_BOT_SUBMIT_INPUT => {
+            (Write, project_bot_live::handle_submit_input)
+        }
         "project.bot.continueHistory" => (Write, project_bot_ops::handle_bot_continue_history),
         "project.bot.writeInputDraft" => (Write, project_bot_ops::handle_bot_write_input_draft),
-        "project.access.update" => (Write, project_bot::handle_access_update),
-        "project.profile.update" => (Write, project_bot::handle_profile_update),
+        peer_contract::registry::PROJECT_ACCESS_UPDATE => {
+            (Write, project_bot::handle_access_update)
+        }
+        peer_contract::registry::PROJECT_PROFILE_UPDATE => {
+            (Write, project_bot::handle_profile_update)
+        }
         "project.profile.setUnknownOutcomePolicy" => {
             (Write, project::handle_profile_set_unknown_outcome_policy)
         }
@@ -323,13 +351,13 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.comment" => (Write, |ctx, params| {
             project_matter::handle(ctx, "comment", params)
         }),
-        "project.matter.request_revision" => (Write, |ctx, params| {
+        peer_contract::registry::PROJECT_MATTER_REQUEST_REVISION => (Write, |ctx, params| {
             project_matter::handle(ctx, "request_revision", params)
         }),
-        "project.matter.answer_decision" => (Write, |ctx, params| {
+        peer_contract::registry::PROJECT_MATTER_ANSWER_DECISION => (Write, |ctx, params| {
             project_matter::handle(ctx, "answer_decision", params)
         }),
-        "project.matter.reopen" => (Write, |ctx, params| {
+        peer_contract::registry::PROJECT_MATTER_REOPEN => (Write, |ctx, params| {
             project_matter::handle(ctx, "reopen", params)
         }),
         "project.matter.cancel" => (Write, |ctx, params| {
@@ -341,7 +369,7 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.link_external" => (Write, |ctx, params| {
             project_matter::handle(ctx, "link_external", params)
         }),
-        "project.matter.close_preview" => (Write, |ctx, params| {
+        peer_contract::registry::PROJECT_MATTER_CLOSE_PREVIEW => (Write, |ctx, params| {
             project_matter::handle(ctx, "close_preview", params)
         }),
         "project.matter.read_isolated_output" => (Write, |ctx, params| {
@@ -353,16 +381,16 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.handoff_runtime_preview" => (Write, |ctx, params| {
             project_matter::handle(ctx, "handoff_runtime_preview", params)
         }),
-        "project.matter.close" => (Write, |ctx, params| {
+        peer_contract::registry::PROJECT_MATTER_CLOSE => (Write, |ctx, params| {
             project_matter::handle(ctx, "close", params)
         }),
-        "project.matter.retry_finalization" => (Write, |ctx, params| {
+        peer_contract::registry::PROJECT_MATTER_RETRY_FINALIZATION => (Write, |ctx, params| {
             project_matter::handle(ctx, "retry_finalization", params)
         }),
-        "project.matter.force_close" => (Write, |ctx, params| {
+        peer_contract::registry::PROJECT_MATTER_FORCE_CLOSE => (Write, |ctx, params| {
             project_matter::handle(ctx, "force_close", params)
         }),
-        "project.matter.handoff_runtime" => (Write, |ctx, params| {
+        peer_contract::registry::PROJECT_MATTER_HANDOFF_RUNTIME => (Write, |ctx, params| {
             project_matter::handle(ctx, "handoff_runtime", params)
         }),
         "project.matter.claim_session" => (Write, |ctx, params| {
@@ -632,8 +660,8 @@ impl Drop for PresenceFlightGuard<'_> {
 fn read_key(home: &Path, method: &Arc<str>, params: &Value) -> Option<ReadKey> {
     if !matches!(
         method.as_ref(),
-        "project.bot.get" | "project.bot.readConversation"
-    ) || method.as_ref() == "project.bot.readConversation"
+        "project.bot.get" | peer_contract::registry::PROJECT_BOT_READ_CONVERSATION
+    ) || method.as_ref() == peer_contract::registry::PROJECT_BOT_READ_CONVERSATION
         && (params["view"] != "interactions" || !params["matterId"].is_null())
     {
         return None;
@@ -645,7 +673,9 @@ fn read_key(home: &Path, method: &Arc<str>, params: &Value) -> Option<ReadKey> {
         .read(workspace)
         .filter(|p| p.is_active())?;
     // The physical conversation mtimes cannot validate a logical timeline snapshot.
-    if profile.registration_id.is_some() && method.as_ref() == "project.bot.readConversation" {
+    if profile.registration_id.is_some()
+        && method.as_ref() == peer_contract::registry::PROJECT_BOT_READ_CONVERSATION
+    {
         return None;
     }
     let cid = profile.agent_conversation_id.as_deref()?;

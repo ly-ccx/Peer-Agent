@@ -78,8 +78,16 @@ pub(super) fn encode(i: &WireInput<'_>) -> Result<Value, ModelError> {
     if let Some(n) = token_limit(i.options.max_output_tokens) {
         body["generationConfig"] = json!({"maxOutputTokens":token_json(n)});
     }
-    if !system.is_empty() {
+    // A future scoped cachedContent resource must replace inline instructions.
+    // No model option or untrusted history field can supply this handle today.
+    apply_system(&mut body, &system, None);
+    Ok(body)
+}
+
+fn apply_system(body: &mut Value, system: &[String], cached_content: Option<&str>) {
+    if let Some(resource) = cached_content {
+        body["cachedContent"] = json!(resource);
+    } else if !system.is_empty() {
         body["systemInstruction"] = json!({"parts":[{"text":system.join("\n\n")}]});
     }
-    Ok(body)
 }

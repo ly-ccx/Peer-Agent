@@ -607,8 +607,8 @@ fn adr155_mobile_qr_pairing_default_off_vector_qr_fingerprint_and_device_revocat
     fn ConfirmedRemoteRoot() -> impl IntoElement {
         let mut confirmed = wave4_snapshot();
         confirmed.remote_access = peer_desktop_nsh::rpc::decode_remote_access_state(
-            Some(&serde_json::json!({"enabled":true})),
-            Some(&serde_json::json!({"devices":[]})),
+            Some(&serde_json::from_value(serde_json::json!({"enabled":true})).unwrap()),
+            Some(&serde_json::from_value(serde_json::json!({"devices":[]})).unwrap()),
         );
         peer_shell(ShellProps {
             initial_theme: FrostTheme::Obsidian,
@@ -1086,7 +1086,8 @@ async fn real_peer_native_stdio_wave4_settings_providers_usage_skills_mcp_automa
         .update_settings_patch(serde_json::json!({ "locale": "en-US" }))
         .await
         .expect("settings.update against real peer-native");
-    assert!(updated.is_object() || updated.is_boolean());
+    assert!(serde_json::json!(&updated).is_object() || serde_json::json!(&updated).is_boolean());
+    assert_eq!(updated.locale.as_deref(), Some("en-US"));
 
     let after_settings = client
         .get_settings()
@@ -1103,87 +1104,108 @@ async fn real_peer_native_stdio_wave4_settings_providers_usage_skills_mcp_automa
         .runtime_manifests_list()
         .await
         .expect("runtime.manifests.list against real peer-native");
-    assert!(manifests.is_object() || manifests.is_array());
+    assert!(serde_json::json!(&manifests).is_object() || serde_json::json!(&manifests).is_array());
+    assert!(manifests.manifests.iter().any(|m| m.id == "peer"));
     let instances = client
         .runtime_instances_list()
         .await
         .expect("runtime.instances.list against real peer-native");
-    assert!(instances.is_object() || instances.is_array());
+    assert!(serde_json::json!(&instances).is_object() || serde_json::json!(&instances).is_array());
+    assert!(instances.revision.is_some());
+    assert!(
+        instances
+            .instances
+            .iter()
+            .any(|i| i.manifest_id.as_deref() == Some("peer"))
+    );
 
     // 3. classic.llm.providers.list + model_routing.get
     let providers = client
         .llm_providers_list()
         .await
         .expect("classic.llm.providers.list against real peer-native");
-    assert!(providers.is_object() || providers.is_array());
+    assert!(serde_json::json!(&providers).is_object() || serde_json::json!(&providers).is_array());
     let routing = client
         .model_routing_get()
         .await
         .expect("model_routing.get against real peer-native");
-    assert!(routing.is_object());
+    assert!(serde_json::json!(&routing).is_object());
+    assert!(
+        routing
+            .routing
+            .roles
+            .as_ref()
+            .is_some_and(|roles| roles.contains_key("project_agent"))
+    );
 
     // 4. usage.snapshot + classic.usage.stats
     let usage_snap = client
         .usage_snapshot()
         .await
         .expect("usage.snapshot against real peer-native");
-    assert!(usage_snap.is_object());
+    assert!(serde_json::json!(&usage_snap).is_object());
+    assert!(usage_snap.schema_version.is_some() && usage_snap.l2.is_some());
     let usage_stats = client
         .usage_stats()
         .await
         .expect("classic.usage.stats against real peer-native");
-    assert!(usage_stats.is_object());
+    assert!(serde_json::json!(&usage_stats).is_object());
+    assert!(usage_stats.totals.is_some() && usage_stats.generated_at.is_some());
 
     // 5. classic.skills.list + classic.mcp.listInstalled
     let skills = client
         .skills_list()
         .await
         .expect("classic.skills.list against real peer-native");
-    assert!(skills.is_object() || skills.is_array());
+    assert!(serde_json::json!(&skills).is_object() || serde_json::json!(&skills).is_array());
     let mcps = client
         .mcp_list_installed()
         .await
         .expect("classic.mcp.listInstalled against real peer-native");
-    assert!(mcps.is_object() || mcps.is_array());
+    assert!(serde_json::json!(&mcps).is_object() || serde_json::json!(&mcps).is_array());
 
     // 6. routine.list (Automations)
     let routines = client
         .routines_list()
         .await
         .expect("routine.list against real peer-native");
-    assert!(routines.is_object() || routines.is_array());
+    assert!(serde_json::json!(&routines).is_object() || serde_json::json!(&routines).is_array());
+    assert_eq!(routines.ok, Some(true));
+    assert!(routines.snapshot_revision.is_some());
 
     // 7. Security / Sandbox / Vault / ComputerUse / ADR 155 Remote Access / Diagnostics
     let sandbox = client
         .sandbox_status()
         .await
         .expect("sandbox.status against real peer-native");
-    assert!(sandbox.is_object());
+    assert!(serde_json::json!(&sandbox).is_object());
+    assert!(!sandbox.platform.is_empty() && !sandbox.scope.is_empty());
     let vault = client
         .vault_summary()
         .await
         .expect("vault.summary against real peer-native");
-    assert!(vault.is_object());
+    assert!(serde_json::json!(&vault).is_object());
+    assert!(vault.ok && vault.approval_rules.is_some());
     let cu_policy = client
         .computer_use_policy_get()
         .await
         .expect("computerUse.policy.get against real peer-native");
-    assert!(cu_policy.is_object());
+    assert!(serde_json::json!(&cu_policy).is_object());
     let remote_status = client
         .remote_access_status()
         .await
         .expect("remoteAccess.status against real peer-native");
-    assert!(remote_status.is_object());
-    assert_eq!(
-        remote_status.get("enabled").and_then(|v| v.as_bool()),
-        Some(false),
+    assert!(serde_json::json!(&remote_status).is_object());
+    assert!(
+        !remote_status.enabled,
         "real peer-native ADR 155 remoteAccess MUST default to OFF"
     );
     let diag = client
         .developer_diagnostics()
         .await
         .expect("developer_settings.diagnostics against real peer-native");
-    assert!(diag.is_object());
+    assert!(serde_json::json!(&diag).is_object());
+    assert!(!diag.server_version.is_empty());
 
     let _ = client.shutdown(true).await;
     let _ = std::fs::remove_dir_all(&isolated_home);

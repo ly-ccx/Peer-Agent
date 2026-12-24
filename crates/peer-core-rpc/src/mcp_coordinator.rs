@@ -2,12 +2,13 @@
 //! (`classic.mcp.oauth_start`, `classic.mcp.oauth_finish`, `classic.mcp.oauth_cancel`).
 
 use crate::{protocol::RpcError, server::PeerHub};
+use peer_contract::events::{McpCompletion, OAuthEvent};
 use peer_runtime::{
     CancellationToken, mcp_manage,
     mcp_oauth::{self, DeferredManualOAuth},
     model_config::connectivity::sanitize_diagnostic_detail,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -134,19 +135,17 @@ impl McpCoordinator {
             });
         }
 
-        let prompt_payload = json!({
-            "sessionId": session_id,
-            "serverId": trimmed,
-            "flow": "pkce",
-            "authorizationUrl": authorization_url,
-            "state": state,
-        });
-
-        // Broadcast shell-agnostic OAuth prompt notification (ADR 165 §3.1).
+        let prompt = OAuthEvent {
+            session_id: session_id.clone(),
+            server_id: Some(trimmed.clone()),
+            flow: Some("pkce".into()),
+            authorization_url: Some(authorization_url.clone()),
+            state: Some(state.clone()),
+            ..Default::default()
+        };
         let _ = hub
-            .broadcast_notification("mcp.oauth.prompt", prompt_payload.clone())
+            .emit::<peer_contract::registry::McpOauthPrompt>(prompt)
             .await;
-
         let active_slot = Arc::clone(&self.active_oauth);
         let deferred_slot = Arc::clone(&self.deferred_manual);
         let task_session_id = session_id.clone();
@@ -174,13 +173,7 @@ impl McpCoordinator {
                     let probe = mcp_manage::refresh_manifest(&home, &task_server_id, &cancel)
                         .await
                         .unwrap_or_else(|_| json!({ "ok": true, "success": true }));
-                    let mut completed = probe.as_object().cloned().unwrap_or_default();
-                    completed.insert("sessionId".into(), json!(task_session_id));
-                    completed.insert("serverId".into(), json!(task_server_id));
-                    completed.insert("oauth".into(), json!("connected"));
-                    let _ = task_hub
-                        .broadcast_notification("mcp.oauth.completed", Value::Object(completed))
-                        .await;
+                    emit_completion(&task_hub, task_session_id, task_server_id, probe).await;
                     if let Ok(mut slot) = task_reply.lock()
                         && let Some(tx) = slot.take()
                     {
@@ -198,13 +191,15 @@ impl McpCoordinator {
                         });
                     }
                     let safe_message = sanitize_oauth_error(code);
-                    let mut failed = Map::new();
-                    failed.insert("sessionId".into(), json!(task_session_id));
-                    failed.insert("serverId".into(), json!(task_server_id));
-                    failed.insert("code".into(), json!(code));
-                    failed.insert("message".into(), json!(safe_message));
+                    let failed = OAuthEvent {
+                        session_id: task_session_id,
+                        server_id: Some(task_server_id),
+                        code: Some(code.into()),
+                        message: Some(safe_message),
+                        ..Default::default()
+                    };
                     let _ = task_hub
-                        .broadcast_notification("mcp.oauth.failed", Value::Object(failed))
+                        .emit::<peer_contract::registry::McpOauthFailed>(failed)
                         .await;
                     if let Ok(mut slot) = task_reply.lock()
                         && let Some(tx) = slot.take()
@@ -303,14 +298,7 @@ impl McpCoordinator {
         let probe = mcp_manage::refresh_manifest(&home, &trimmed_server, &cancel)
             .await
             .unwrap_or_else(|_| json!({ "ok": true, "success": true }));
-        let mut completed = probe.as_object().cloned().unwrap_or_default();
-        completed.insert("sessionId".into(), json!(entry.session_id));
-        completed.insert("serverId".into(), json!(trimmed_server));
-        completed.insert("oauth".into(), json!("connected"));
-        let _ = hub
-            .broadcast_notification("mcp.oauth.completed", Value::Object(completed))
-            .await;
-
+        emit_completion(&hub, entry.session_id, trimmed_server.to_owned(), probe).await;
         Ok(json!({ "ok": true }))
     }
 }
@@ -336,5 +324,31 @@ fn map_oauth_error(code: &str) -> RpcError {
         | "mcp_oauth_code_required"
         | "mcp_oauth_session_not_found" => RpcError::invalid_params(safe),
         _ => RpcError::internal_error(safe),
+    }
+}
+
+async fn emit_completion(hub: &PeerHub, session_id: String, server_id: String, probe: Value) {
+    if let Some(p) = crate::server::event_record::<peer_contract::responses::McpConnection>(probe) {
+        let event = McpCompletion {
+            session_id,
+            server_id,
+            oauth: "connected".into(),
+            ok: p.ok,
+            success: p.success,
+            state: p.state,
+            tool_count: p.tool_count,
+            tools_count: p.tools_count,
+            resources_count: p.resources_count,
+            prompts_count: p.prompts_count,
+            manifest: p.manifest,
+            view: p.view,
+            health: p.health,
+            auth: p.auth,
+            message: p.message,
+            errors: p.errors,
+        };
+        let _ = hub
+            .emit::<peer_contract::registry::McpOauthCompleted>(event)
+            .await;
     }
 }

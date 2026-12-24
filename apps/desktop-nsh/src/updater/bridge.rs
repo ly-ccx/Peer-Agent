@@ -55,12 +55,12 @@ pub(crate) fn start(
                 && !client
                     .update_settings_patch(patch.clone())
                     .await
-                    .is_ok_and(|raw| {
-                        patch
-                            .as_object()
-                            .unwrap()
-                            .iter()
-                            .all(|(k, v)| raw.get(k) == Some(v))
+                    .is_ok_and(|raw| match &cmd {
+                        AppCommand::SetUpdateChannel(c) => {
+                            raw.update_channel.as_deref() == Some(c.as_api_str())
+                        }
+                        AppCommand::SetUpdateAutoCheck(b) => raw.update_auto_check == Some(*b),
+                        _ => false,
                     })
             {
                 bridge.update_snapshot(|s| {

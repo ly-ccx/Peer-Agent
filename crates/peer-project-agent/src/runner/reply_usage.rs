@@ -33,7 +33,7 @@ pub(super) fn summary(turn: &RuntimeTurnUsage) -> Value {
 
 pub(super) fn external(
     f: &peer_protocol::runtime_harness::RuntimeFrozenIdentity,
-    content: &super::codex::TurnContent,
+    content: &super::external_settlement::TurnContent,
     at: &str,
 ) -> Value {
     let mut fields = content

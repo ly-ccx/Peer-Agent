@@ -84,6 +84,28 @@ fn mark_message(m: &mut Value) -> bool {
     }
     false
 }
+// Live requests can carry a stable prefix alone or a separate, uncached
+// system note. Keep the historical shared TS fixture dialect in encode().
+pub(super) fn encode_live(i: &WireInput<'_>) -> Result<Value, ModelError> {
+    let Some(stable) = i.stable_system.filter(|s| !s.trim().is_empty()) else {
+        return encode(i);
+    };
+    let mut body = encode(&WireInput {
+        system: stable,
+        ..*i
+    })?;
+    if !i.system.trim().is_empty() && i.system != stable {
+        if body["system"].is_string() {
+            body["system"] = json!([{"type":"text","text":stable}]);
+        }
+        body["system"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"text","text":i.system}));
+    }
+    Ok(body)
+}
+
 pub(super) fn encode(i: &WireInput<'_>) -> Result<Value, ModelError> {
     let o = i.options;
     let mut messages = history(i.messages)?;
@@ -106,6 +128,7 @@ pub(super) fn encode(i: &WireInput<'_>) -> Result<Value, ModelError> {
         m["content"] = anthropic_content(&m["content"])?;
     }
     let mut system = if let Some(stable) = i.stable_system.filter(|s| !s.is_empty())
+        && stable != i.system
         && !i.system.trim().is_empty()
     {
         json!([{"type":"text","text":stable},{"type":"text","text":i.system}])

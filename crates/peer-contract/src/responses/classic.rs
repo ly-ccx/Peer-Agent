@@ -1,0 +1,68 @@
+use super::*;
+
+records! {
+    ConversationMeta {id:String} [title:String,workspace_path:String,status:String,created_at:String,updated_at:String,message_count:u64,role:String,automation_create_context:ProposalContext,active_proposal:RoutineProposal,metadata:ProposalMetadata]
+    ProposalMetadata {} [automation_create_context:ProposalContext,active_proposal:RoutineProposal]
+    ProposalContext {} [schema_version:u64,status:String,active_proposal:RoutineProposal,last_settled_proposal:RoutineProposal,rejected_fingerprints:Vec<String>]
+    Provider {id:String} [account_usage_revision:WireRevision,long_context_input_threshold:u64,long_context_input_price:Number,long_context_cache_read_price:Number,long_context_output_price:Number,custom_headers_invalid:bool,last_checked_at:TimeStamp,last_success_at:TimeStamp,last_error_category:String,model_options:Vec<ModelOption>,model_option_values:BTreeMap<String,OptionValue>,group_id:String,name:String,display_name:String,provider:String,channel_id:String,service_template_id:String,auth_method:String,wire_override:String,resolved_wire:String,kind:String,protocol:String,base_url:String,api_key_configured:bool,api_key_masked:String,oauth_status:LoginStatus,oauth_configured:bool,oauth_expires:TimeStamp,oauth_account_id:String,model:String,model_label:String,models:Vec<ModelInfo>,model_count:u64,context_window:u64,max_output_tokens:u64,supports_vision:bool,supports_reasoning:bool,supports_prompt_caching:bool,reasoning_effort_levels:Vec<String>,reasoning_effort_values:Vec<String>,reasoning_default_effort:String,reasoning_param_style:String,reasoning_effort_map:BTreeMap<String,String>,custom_headers:BTreeMap<String,String>,enabled:bool,is_default:bool,connection_state:String,last_diagnostic:String,created_at:TimeStamp,updated_at:TimeStamp,spend_budget:SpendConfig,config_version:u64,metadata_source:String,pricing_source:String,metadata_synced_at:TimeStamp,currency:String,input_price:Number,output_price:Number,cache_read_price:Number,cache_write_price:Number]
+    ModelOption {id:String,kind:String,choices:Vec<ModelChoice>} [label:String,description:String,default:OptionValue]
+    NamedChoice {} [label:String,value:OptionValue,id:String,description:String]
+    ModelInfo {id:String} [label:String,name:String,model:String,model_id:String,provider_id:String,context_window:u64,max_output_tokens:u64,supports_vision:bool,supports_reasoning:bool,reasoning_effort_levels:Vec<String>,reasoning_effort_values:Vec<String>,default_reasoning_effort:String,created:TimeStamp,input_price:Number,output_price:Number,cache_read_price:Number,cache_write_price:Number,currency:String,metadata_source:String,pricing_source:String]
+    ProviderTest {success:bool} [latency_ms:u64,error:String,error_category:String,retry_after_ms:u64]
+    ModelsResult {success:bool} [models:Vec<ModelInfo>,error:String,model_provider_id:String,source:String]
+    OAuthCancelResult {success:bool} []
+    McpFinish {ok:bool} [success:bool]
+    McpConnection {ok:bool} [state:String,success:bool,tool_count:u64,view:McpServer,manifest:McpManifest,health:McpHealth,tools_count:u64,resources_count:u64,prompts_count:u64,errors:Vec<McpError>,message:String,auth:McpAuth]
+    McpServer {id:String} [mcp_id:String,name:String,display_name:String,reported_name:String,reported_title:String,reported_version:String,enabled:bool,transport:String,command_preview:String,url_preview:String,server_url:String,auth:McpAuth,tools_count:u64,visible_tools_count:u64,resources_count:u64,prompts_count:u64,tools:Vec<McpTool>,resources:Vec<McpResource>,prompts:Vec<McpPrompt>,health:McpHealth,manifest_updated_at:TimeStamp,last_error:String,policy:McpPolicy,created_at:TimeStamp,updated_at:TimeStamp]
+    McpError {kind:String,message:String} [code:String]
+    McpAuth {} [message:String,configured:bool,mode:String,header_name:String,env_name:String,has_credential:bool,kind:String,r#type:String]
+    McpTool {name:String} [description:String,visible:bool,input_schema:crate::RawVendorPayload]
+    McpResource {uri:String} [name:String,description:String,mime_type:String]
+    McpPrompt {name:String} [description:String,arguments:Vec<McpArgument>]
+    McpArgument {name:String} [description:String,required:bool]
+    McpHealth {status:String} [checked_at:TimeStamp,message:String]
+    McpPolicy {} [trusted:bool,require_permission:bool,visible_by_default:bool,max_risk_level:String]
+    McpManifest {} [server_info:McpServerInfo,health:McpHealth,errors:Vec<McpError>,name:String,version:String,title:String,tools:Vec<McpTool>,resources:Vec<McpResource>,prompts:Vec<McpPrompt>]
+    McpServerInfo {} [name:String,title:String,version:String]
+    McpCapability {capability_id:String,name:String} [display_name:String,description:String,source:String,locality:String,health:String,provider_id:String,provider_label:String,risk_level:String,data_level:String,input_schema:crate::RawVendorPayload,permission_policy:McpPermission,runtime:McpExecutor,origin:McpOrigin]
+    McpPermission {kind:String} [required:bool]
+    McpExecutor {executor:String} [executor_capability_id:String]
+    McpOrigin {} [provider_id:String,transport:String,tool_name:String,auth_mode:String,has_credential:bool]
+    InstalledSkill {} [when_to_use:String,body:String,markdown:String,workspace_id:String,summary:String,id:String,skill_id:String,name:String,display_name:String,version:String,description:String,enabled:bool,scope:String,source:String,path:String,source_path:String,workspace_path:String,installed_at:TimeStamp,updated_at:TimeStamp]
+    SkillPage {items:Vec<MarketSkill>} [page:u64,current_page:u64,next_page:u64,last_page:u64,page_size:u64,total:u64,total_size:u64,sync:CatalogSync]
+    CatalogSync {} [status:String,total:u64,indexed:u64,updated_at:TimeStamp,error:String,skipped:u64,skipped_reasons:BTreeMap<String,u64>]
+    MarketSkill {} [skill_id:String,id:String,name:String,display_name:String,title:String,slug:String,namespace:String,version:String,author:String,owner_name:String,description:String,summary:String,category:String,marketplace:String,download_url:String,install_count:u64,downloads:u64,source:String,tags:Vec<String>]
+    SkillInstallation {ok:bool} [installed_skill_id:String,skill_id:String,scope:String,error:String,partial:bool,succeeded_count:u64,failed_count:u64,results:Vec<SkillDestination>]
+    SkillDestination {ok:bool} [installed_skill_id:String,scope:String,error:String,target_id:String,bot_id:String,path:String]
+    SpendConfig {} [enabled:bool,monthly_limit_usd:String,reset_timezone:String,warn_thresholds:[f64;2],policy:String,shared_project_key:String,anchor:SpendAnchor]
+    SpendAnchor {period_key:String,amount_usd:String,captured_at_utc:String,source:String} [monthly_limit_usd:String,project_label:String]
+    BudgetView {revision:String,period_key:String} [config:SpendConfig,local_budget:LocalBudget]
+    LocalBudget {group_id:String,period_key:String} [reset_timezone:String,window_start_utc:String,window_end_utc:String,next_reset_at_utc:String,effective_limit_usd:String,limit_source:String,estimated_spend_usd:String,local_delta_spend_usd:String,anchor:SpendAnchor,anchor_active:bool,anchor_expired:bool,source_kind:String,scope_label:String,coverage:String,unpriced_request_count:u64,truncated:bool,percent_used:f64,alert_level:String,pricing_note:String]
+    BudgetSaved {revision:String} []
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LoginStatus {
+    Name(String),
+    Info {
+        status: String,
+        #[serde(rename = "accountId", skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
+        #[serde(rename = "expiresAt", skip_serializing_if = "Option::is_none")]
+        expires_at: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OptionValue {
+    Text(String),
+    Number(Number),
+    Flag(bool),
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ModelChoice {
+    Scalar(OptionValue),
+    Named(NamedChoice),
+}

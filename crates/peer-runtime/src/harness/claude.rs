@@ -304,6 +304,9 @@ impl ClaudeStreamJsonDriver {
         .await
     }
 
+    pub(super) fn process_id(&self) -> u32 {
+        self.cli.pid()
+    }
     pub fn session_id(&self) -> &str {
         &self.session
     }
@@ -1458,14 +1461,18 @@ impl ClaudeStreamJsonDriver {
                 .as_f64()
                 .filter(|v| v.is_finite() && *v >= 0.0);
             self.observed_reference = reference;
-            transcript.settle_claude_usage(
-                identity,
+            let mut actual = identity.clone();
+            actual.model.clone_from(&self.model);
+            transcript.report_usage(
+                &actual,
                 &self.session,
-                event_id,
-                self.messages.len() as u64,
-                amounts,
+                Some(event_id),
+                peer_protocol::RuntimeTurnUsage {
+                    provider_request_count: self.messages.len() as u64,
+                    amounts,
+                    request_breakdown: Vec::new(),
+                },
                 reference,
-                self.model.as_deref(),
             )?;
         }
         if !success {
@@ -1548,26 +1555,14 @@ fn claude_usage(usage: &Value) -> Result<UsageAmounts, &'static str> {
             required(key)
         }
     };
-    let input_tokens = required("input_tokens")?;
-    let output_tokens = required("output_tokens")?;
-    let cache_read_tokens = optional("cache_read_input_tokens")?;
-    let cache_write_tokens = optional("cache_creation_input_tokens")?;
-    let total_tokens = [
-        input_tokens,
-        output_tokens,
-        cache_read_tokens,
-        cache_write_tokens,
-    ]
-    .into_iter()
-    .try_fold(0u64, u64::checked_add)
-    .ok_or("runtime_invalid_usage")?;
-    Ok(UsageAmounts {
-        input_tokens,
-        output_tokens,
-        cache_read_tokens,
-        cache_write_tokens,
-        total_tokens,
-    })
+    super::turn::amounts(
+        peer_protocol::driver_ir::UsageAccountingMode::SeparateCache,
+        required("input_tokens")?,
+        required("output_tokens")?,
+        optional("cache_read_input_tokens")?,
+        optional("cache_creation_input_tokens")?,
+    )
+    .ok_or("runtime_invalid_usage")
 }
 
 fn clip_str(text: &str, max_bytes: usize) -> &str {

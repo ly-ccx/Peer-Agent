@@ -12,6 +12,14 @@ fn encode_with_limit(wire: Wire, input: &WireInput<'_>, limit: usize) -> Result<
         }
         return super::environment::encode(input);
     }
+    if wire == Wire::Anthropic {
+        let mut body = anthropic::encode_live(input)?;
+        if input.options.fast_mode {
+            body["speed"] = json!("fast");
+        }
+        check_limit_with(&body, limit)?;
+        return Ok(body);
+    }
     let mut body = super::encode_with_limit(wire, input, limit)?;
     if wire == Wire::Chat
         && input

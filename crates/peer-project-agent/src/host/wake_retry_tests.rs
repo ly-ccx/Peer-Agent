@@ -156,10 +156,14 @@ async fn retry_persisted_wake(mode: Checkpoint) {
         );
         if compatible {
             assert_eq!(
-                messages[messages.len() - 2]["tool_calls"],
+                messages[messages.len() - 3]["tool_calls"],
                 pair[0]["tool_calls"]
             );
-            assert_eq!(messages.last().unwrap(), &pair[1]);
+            assert_eq!(&messages[messages.len() - 2], &pair[1]);
+            let tail = messages.last().unwrap();
+            assert_eq!(tail["role"], "user");
+            let text = tail["content"].as_str().unwrap();
+            assert!(text.starts_with("<state-delta>") && text.ends_with("</state-delta>"));
         }
     }
     let failed_turn = read(&failed.turn_id);

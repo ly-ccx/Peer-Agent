@@ -1,6 +1,5 @@
 //! Notifications refresh facts only. Only a foreground command selects a group.
 use super::*;
-use serde_json::json;
 pub(super) fn merge(s: &mut RuntimeSnapshot, rows: Vec<GroupChatView>) {
     for row in rows {
         let id = &row.meta.id;
@@ -29,20 +28,27 @@ pub(super) async fn refresh(
 ) -> bool {
     let generation = b.snapshot().generation;
     let current = rpc
-        .inner()
-        .request("group.chat.get", json!({"groupChatId":id}))
+        .call::<peer_contract::registry::GroupChatGet>(&peer_contract::responses::GroupGetParams {
+            group_chat_id: id.to_owned(),
+        })
         .await;
     let Ok(raw) = current else { return false };
-    if raw["ok"] != true {
+    if !raw.ok {
         return false;
     }
-    let Ok(row) = serde_json::from_value::<GroupChatView>(raw.clone()) else {
-        return false;
+    let effective_members = raw.effective_members.unwrap_or_default();
+    let row = GroupChatView {
+        meta: raw.meta.unwrap_or_default(),
+        latest_seq: raw.latest_seq.unwrap_or_default(),
+        preview: raw.preview.unwrap_or_default(),
+        unread: raw.unread.unwrap_or_default(),
+        bot_receipt: raw.bot_receipt,
     };
     if row.meta.id != id || row.meta.revision == 0 {
         return false;
     }
     let mut allowed = false;
+    let raw_latest_seq = row.latest_seq;
     b.update_snapshot(|s| {
         if s.generation != generation {
             return;
@@ -58,10 +64,7 @@ pub(super) async fn refresh(
             return;
         }
         allowed = open.is_none_or(|ws| {
-            row.receipt_for(ws)
-                && raw["effectiveMembers"]
-                    .as_array()
-                    .is_some_and(|m| m.iter().any(|p| p["botId"] == ws))
+            row.receipt_for(ws) && effective_members.iter().any(|p| p.bot_id == ws)
         });
         merge(s, vec![row]);
     });
@@ -99,7 +102,7 @@ pub(super) async fn refresh(
                 thread.latest_seq = win.latest_seq;
                 thread.reconcile_activity();
             });
-        } else if raw["latestSeq"].as_u64().is_some_and(|n| n > latest) {
+        } else if raw_latest_seq > latest {
             hydrate_group_window(rpc, b, id, None).await;
         }
     }
@@ -107,6 +110,7 @@ pub(super) async fn refresh(
 }
 #[test]
 fn ordered_group_changes_do_not_overwrite_newer_receipts() {
+    use serde_json::json;
     let mut s = RuntimeSnapshot::default();
     let g = |seq| {
         serde_json::from_value(json!({"meta":{"id":"g","memberBotIds":["a","b"],"revision":1},"latestSeq":seq,

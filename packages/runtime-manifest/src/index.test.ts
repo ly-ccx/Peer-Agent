@@ -77,7 +77,7 @@ test('the declarative catalog is closed, coherent, and embedded in Rust', () => 
   const rust = readFileSync(new URL('../../../crates/peer-runtime/src/manifest/mod.rs', import.meta.url), 'utf8');
   const registrations = rust.match(/const MANIFESTS:[^=]*= manifests!\(([\s\S]*?)\);/)?.[1] ?? '';
   assert.deepEqual(Array.from(registrations.matchAll(/"([a-z0-9_]+)"/g), match => match[1]).sort(), handwritten);
-  const protocol = readFileSync(new URL('../../../crates/peer-protocol/src/runtime_manifest.rs', import.meta.url), 'utf8');
+  const protocol = readFileSync(new URL('../../../crates/peer-contract/src/runtime_manifest.rs', import.meta.url), 'utf8');
   assert.match(protocol, new RegExp(`pub const IDLE_RELEASE_MINUTES: u32 = ${IDLE_RELEASE_MINUTES};`));
   for (const manifest of manifests) {
     assert.ok(!/--(?:dangerously|yolo|no-sandbox|skip-permissions)/i.test(JSON.stringify(manifest)), manifest.id);

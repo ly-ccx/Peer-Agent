@@ -1,12 +1,14 @@
 //! Typed Wave 4 four-layer unified usage, multi-window quota cards (Codex single-window
 //! independent reset, GLM 5h+weekly dual dimensions, Grok weekly cycle), daily cost/token
-//! activity series, attribution, heatmap, and ADR 142 offline USD/CNY reference catalog.
+//! activity series, attribution, heatmap, and ADR 153 original-currency totals.
 
 #![forbid(unsafe_code)]
 
 pub mod activity;
+use peer_contract::wire::{Channel, DailyUsage, Money, UsageRow, UsageSnapshot, UsageStats};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::Number;
+use std::collections::BTreeMap;
 
 use crate::ui::theme::StatusTone;
 
@@ -77,6 +79,7 @@ impl QuotaChannelCard {
             || self.balance_display.is_some()
             || !self.windows.is_empty()
     }
+
     /// Tightest remaining percentage across all windows (used for tightest-first sorting).
     pub fn tightest_remaining_pct(&self) -> u8 {
         self.windows
@@ -136,20 +139,40 @@ pub struct UsageHeatmapCell {
 /// ADR 153. Keep charged amounts in their original currencies. Legacy USD
 /// fields are a fallback only when Core did not send per-currency amounts.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct NativeCosts(pub std::collections::BTreeMap<String, u64>);
+pub struct NativeCosts(pub BTreeMap<String, u64>);
+
+pub(super) fn money_f64(m: &Money) -> Option<f64> {
+    match m {
+        Money::Decimal(s) => s.parse::<f64>().ok(),
+        Money::Numeric(n) => n.as_f64(),
+    }
+    .filter(|v| v.is_finite())
+}
+
+fn money_text(m: &Money) -> String {
+    match m {
+        Money::Decimal(s) => s.clone(),
+        Money::Numeric(n) => n.to_string(),
+    }
+}
+
 impl NativeCosts {
     pub fn usd(cents: u64) -> Self {
         Self([("USD".into(), cents)].into())
     }
-    fn read(row: &Value) -> Self {
-        let mut items = std::collections::BTreeMap::new();
-        if let Some(costs) = row["costByCurrency"].as_object().filter(|m| !m.is_empty()) {
+
+    pub(super) fn from_map(
+        costs: Option<&BTreeMap<String, Money>>,
+        missing_prices: Option<u64>,
+        fallback_usd: Option<u64>,
+    ) -> Self {
+        let mut items = BTreeMap::new();
+        if let Some(costs) = costs.filter(|m| !m.is_empty()) {
             for (code, v) in costs {
                 if code.len() == 3
                     && code.bytes().all(|c| c.is_ascii_uppercase())
-                    && let Some(price) = v.as_f64().filter(|v| {
-                        *v >= 0.
-                            && (*v != 0. || row["missingPrices"].as_u64().unwrap_or_default() == 0)
+                    && let Some(price) = money_f64(v).filter(|v| {
+                        *v >= 0. && (*v != 0. || missing_prices.unwrap_or_default() == 0)
                     })
                 {
                     items.insert(code.clone(), (price * 100.).round() as u64);
@@ -157,8 +180,17 @@ impl NativeCosts {
             }
             return Self(items);
         }
-        activity::amount(row).map(Self::usd).unwrap_or_default()
+        fallback_usd.map(Self::usd).unwrap_or_default()
     }
+
+    fn read_row(row: &UsageRow) -> Self {
+        Self::from_map(
+            row.cost_by_currency.as_ref(),
+            row.missing_prices,
+            activity::amount_row(row),
+        )
+    }
+
     pub fn single(&self) -> u64 {
         if self.0.len() == 1 {
             self.0.values().next().copied().unwrap_or_default()
@@ -166,6 +198,7 @@ impl NativeCosts {
             0
         }
     }
+
     pub fn label(&self) -> String {
         if self.0.is_empty() {
             return "—".into();
@@ -185,21 +218,6 @@ impl NativeCosts {
             .join(" + ")
     }
 }
-#[test]
-fn original_currency_totals() {
-    use serde_json::json;
-    for (v, expected) in [
-        (json!({"USD":12.4}), "$12.40"),
-        (json!({"CNY":18.5}), "¥18.50"),
-        (json!({"USD":12.4,"CNY":18.5}), "$12.40 + ¥18.50"),
-    ] {
-        assert_eq!(
-            NativeCosts::read(&json!({"costByCurrency":v,"estimatedCostUsd":12.4})).label(),
-            expected
-        );
-    }
-    assert_eq!(NativeCosts::default().label(), "—");
-}
 
 /// Complete unified usage & quota snapshot rendered by both `UsageQuotaModal` and `Settings -> Usage`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -217,7 +235,6 @@ pub struct UnifiedUsageState {
     pub engines: Vec<String>,
     pub total_calls: u32,
     pub cache_hit_rate_pct: u8,
-
     pub data_source_note: String,
 }
 
@@ -232,294 +249,265 @@ pub fn format_compact_tokens(tokens: u64) -> String {
     }
 }
 
-/// Reads a JSON number that may be encoded as either an integer (`u64`) or floating-point
-/// (`f64`, e.g. SQLite/JS numeric totals emitted by `classic.usage.stats` / `classic.usage.daily`).
-fn json_as_u64(val: &Value) -> Option<u64> {
-    val.as_u64()
-        .or_else(|| val.as_i64().map(|n| n.max(0) as u64))
-        .or_else(|| val.as_f64().map(|f| f.round().max(0.0) as u64))
+pub(super) fn count(num: Option<&Number>) -> Option<u64> {
+    let n = num?;
+    n.as_u64()
+        .or_else(|| n.as_f64().filter(|v| *v >= 0.0).map(|v| v.round() as u64))
 }
 
-/// Decodes `usage.snapshot` / `classic.usage.stats` / `classic.usage.daily` payloads defensively,
-/// aligned 1:1 with `crates/peer-runtime/src/usage_snapshot.rs` and `crates/peer-store/src/usage_queries.rs`.
-pub fn merge_usage_snapshot(
-    target: &mut UnifiedUsageState,
-    snapshot_val: Option<&Value>,
-    stats_val: Option<&Value>,
-    daily_val: Option<&Value>,
-) {
-    if let Some(st) = stats_val {
-        let totals = st.get("totals").filter(|v| v.is_object()).unwrap_or(st);
-        if let Some(t) = totals
-            .get("totalTokens")
-            .or_else(|| totals.get("tokens"))
-            .and_then(json_as_u64)
-        {
-            target.total_tokens = t;
-        }
-        if let Some(calls) = totals
-            .get("requestCount")
-            .or_else(|| totals.get("totalCalls"))
-            .or_else(|| totals.get("calls"))
-            .or_else(|| totals.get("conversationCount"))
-            .and_then(json_as_u64)
-        {
-            target.total_calls = calls as u32;
-        }
-        target.total_cost = NativeCosts::read(totals);
-        target.priced = !target.total_cost.0.is_empty();
-        let input_tokens = totals.get("inputTokens").and_then(json_as_u64).unwrap_or(0);
-        let cache_read = totals
-            .get("cacheReadTokens")
-            .and_then(json_as_u64)
-            .unwrap_or(0);
-        let denom = input_tokens.saturating_add(cache_read);
-        if let Some(pct) = cache_read.saturating_mul(100).checked_div(denom) {
-            target.cache_hit_rate_pct = pct.min(100) as u8;
-        }
+fn normalized_usage(row: &UsageRow) -> peer_contract::NormalizedTokenUsage {
+    use peer_contract::{AccountingMode, NormalizedTokenUsage};
+    let accounting_mode = row
+        .accounting_mode
+        .unwrap_or(if row.cached_input_tokens.is_some() {
+            AccountingMode::IncludesCache
+        } else {
+            AccountingMode::ExcludesCache
+        });
+    NormalizedTokenUsage {
+        input_tokens: count(row.input_tokens.as_ref()),
+        output_tokens: count(row.output_tokens.as_ref()),
+        cache_write_tokens: count(row.cache_write_tokens.as_ref()),
+        cache_read_tokens: count(
+            row.cache_read_tokens
+                .as_ref()
+                .or(row.cached_read_tokens.as_ref())
+                .or(row.cached_input_tokens.as_ref()),
+        ),
+        accounting_mode,
+    }
+}
 
-        // Decode real attribution rows from `byModel` (fallback `byProvider`).
-        let mut attr_rows = Vec::new();
-        if let Some(by_model) = st.get("byModel").and_then(Value::as_array) {
-            let total_denom = target.total_tokens.max(1);
-            for row in by_model {
-                let model_name = row
-                    .get("model")
-                    .or_else(|| row.get("label"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                if model_name.is_empty() {
-                    continue;
-                }
-                let provider_sub = row
-                    .get("providerName")
-                    .or_else(|| row.get("provider"))
-                    .or_else(|| row.get("channelId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let tokens = row
-                    .get("totalTokens")
-                    .or_else(|| row.get("tokens"))
-                    .and_then(json_as_u64)
-                    .unwrap_or(0);
-                let cost = NativeCosts::read(row);
-                attr_rows.push(UsageAttributionRow {
-                    label: model_name.to_owned(),
-                    sub_label: provider_sub,
-                    tokens,
-                    priced: !cost.0.is_empty(),
-                    cost,
-                    share_pct: ((tokens.saturating_mul(100)) / total_denom).min(100) as u8,
-                });
+fn total_tokens(row: &UsageRow) -> Option<u64> {
+    count(row.total_tokens.as_ref().or(row.tokens.as_ref()))
+}
+
+fn calls(row: &UsageRow) -> Option<u32> {
+    count(
+        row.request_count
+            .as_ref()
+            .or(row.provider_request_count.as_ref())
+            .or(row.total_calls.as_ref())
+            .or(row.calls.as_ref())
+            .or(row.conversation_count.as_ref()),
+    )
+    .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+fn vendor_amounts(ch: &Channel) -> Option<String> {
+    let mut labels = Vec::new();
+    for (entries, title) in [(&ch.balances, "余额"), (&ch.spend, "已用")] {
+        for entry in entries.iter().flatten() {
+            if let Some(n) = &entry.total {
+                labels.push(format!(
+                    "{} {} {}",
+                    title,
+                    entry.currency.as_deref().unwrap_or(""),
+                    money_text(n)
+                ));
             }
         }
-        if st["byModel"].is_array() {
-            target.attribution = attr_rows;
+    }
+    (!labels.is_empty()).then(|| labels.join(" · "))
+}
+
+pub fn merge_usage_snapshot(
+    target: &mut UnifiedUsageState,
+    snapshot_val: Option<&UsageSnapshot>,
+    stats_val: Option<&UsageStats>,
+    daily_val: Option<&DailyUsage>,
+) {
+    if let Some(stats) = stats_val
+        && let Some(totals) = &stats.totals
+    {
+        if let Some(t) = total_tokens(totals) {
+            target.total_tokens = t;
+        }
+        if let Some(n) = calls(totals) {
+            target.total_calls = n;
+        }
+        target.total_cost = NativeCosts::read_row(totals);
+        target.priced = !target.total_cost.0.is_empty();
+        let usage = normalized_usage(totals);
+        target.cache_hit_rate_pct = usage
+            .cache_read_tokens
+            .zip(usage.uncached_input())
+            .and_then(|(cached, input)| {
+                (u128::from(cached) * 100)
+                    .checked_div(u128::from(input) + u128::from(cached))
+                    .map(|v| v as u8)
+            })
+            .unwrap_or_default();
+        if let Some(by_model) = &stats.by_model {
+            let total_denom = target.total_tokens.max(1);
+            target.attribution = by_model
+                .iter()
+                .filter_map(|row| {
+                    let label = row
+                        .model
+                        .as_deref()
+                        .or(row.label.as_deref())?
+                        .trim()
+                        .to_owned();
+                    if label.is_empty() {
+                        return None;
+                    }
+                    let tokens = total_tokens(row).unwrap_or_default();
+                    let cost = NativeCosts::read_row(row);
+                    Some(UsageAttributionRow {
+                        label,
+                        sub_label: row
+                            .provider_name
+                            .clone()
+                            .or_else(|| row.provider.clone())
+                            .or_else(|| row.channel_id.clone())
+                            .unwrap_or_default(),
+                        tokens,
+                        priced: !cost.0.is_empty(),
+                        cost,
+                        share_pct: (tokens.saturating_mul(100) / total_denom).min(100) as u8,
+                    })
+                })
+                .collect();
         }
     }
 
-    if let Some(snap) = snapshot_val {
-        // Real `usage.snapshot` exposes top-level `quotaChannels` (fallback legacy `l2.channels`).
-
-        let quota_arr = snap
-            .get("quotaChannels")
-            .and_then(Value::as_array)
-            .or_else(|| {
-                snap.get("l2")
-                    .or_else(|| snap.get("quota"))
-                    .and_then(|l2| l2.get("channels"))
-                    .and_then(Value::as_array)
-            });
-        if let Some(arr) = quota_arr {
-            let mut parsed = Vec::new();
-            for ch in arr {
-                let id = ch
-                    .get("id")
-                    .or_else(|| ch.get("channelId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("channel")
-                    .to_owned();
-                let name = ch
-                    .get("displayName")
-                    .or_else(|| ch.get("name"))
-                    .or_else(|| ch.get("channelName"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(&id)
-                    .to_owned();
-                let mut windows = Vec::new();
-                if let Some(w_arr) = ch.get("windows").and_then(Value::as_array) {
-                    for w in w_arr {
-                        let rem = w
-                            .get("remainingPct")
-                            .or_else(|| w.get("remainingPercent"))
-                            .and_then(json_as_u64)
-                            .map(|n| n.min(100) as u8)
-                            .or_else(|| {
-                                w.get("usedPercent")
-                                    .and_then(json_as_u64)
-                                    .map(|u| 100u8.saturating_sub(u.min(100) as u8))
-                            });
-                        windows.push(QuotaWindowItem {
-                            id: w
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("window")
-                                .to_owned(),
-                            label: w
-                                .get("label")
-                                .or_else(|| w.get("id"))
-                                .or_else(|| w.get("window"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("窗口")
-                                .to_owned(),
-                            window_kind: w
-                                .get("kind")
-                                .or_else(|| w.get("window"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("rolling")
-                                .to_owned(),
-                            remaining_pct: rem,
-                            reset_countdown: w
-                                .get("resetCountdown")
-                                .or_else(|| w.get("resetsAt"))
-                                .or_else(|| w.get("resetAt"))
-                                .and_then(Value::as_str)
-                                .map(crate::local_time::date_time)
-                                .unwrap_or_default(),
-                            reset_at_iso: w
-                                .get("resetsAt")
-                                .or_else(|| w.get("resetAt"))
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            detail_note: w
-                                .get("detail")
-                                .or_else(|| w.get("note"))
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            health: QuotaHealth::from_remaining_pct(rem),
-                            is_bottleneck: false,
-                        });
-                    }
-                }
-                let min_rem = windows
-                    .iter()
-                    .filter_map(|w| w.remaining_pct)
-                    .min()
-                    .or_else(|| {
-                        ch.get("effectiveAvailabilityPercent")
-                            .and_then(json_as_u64)
-                            .map(|n| n.min(100) as u8)
-                    });
-                if let Some(min_val) = min_rem {
-                    for w in &mut windows {
-                        if w.remaining_pct == Some(min_val) {
-                            w.is_bottleneck = true;
-                            break;
-                        }
-                    }
-                }
-                let health = QuotaHealth::from_remaining_pct(min_rem);
-                parsed.push(QuotaChannelCard {
-                    id: id.clone(),
-                    name,
-                    channel_id: ch
-                        .get("channelId")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&id)
-                        .to_owned(),
-                    runtime_kind: ch
-                        .get("runtime")
-                        .or_else(|| ch.get("runtimeKind"))
+    if let Some(snap) = snapshot_val
+        && let Some(channels) = snap.quota_channels.as_ref().or_else(|| {
+            snap.l2
+                .as_ref()
+                .and_then(|l| match l {
+                    peer_contract::wire::LocalUsage::Legacy(q) => q.channels.as_ref(),
+                    peer_contract::wire::LocalUsage::Layers(_) => None,
+                })
+                .or_else(|| snap.quota.as_ref().and_then(|q| q.channels.as_ref()))
+        })
+    {
+        let mut parsed = Vec::new();
+        for ch in channels {
+            let id = ch
+                .id
+                .clone()
+                .or_else(|| ch.channel_id.clone())
+                .unwrap_or_else(|| "channel".into());
+            let name = ch
+                .display_name
+                .clone()
+                .or_else(|| ch.name.clone())
+                .or_else(|| ch.channel_name.clone())
+                .unwrap_or_else(|| id.clone());
+            let mut windows: Vec<QuotaWindowItem> = ch
+                .windows
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|w| {
+                    let rem = count(w.remaining_pct.as_ref().or(w.remaining_percent.as_ref()))
+                        .map(|n| n.min(100) as u8)
                         .or_else(|| {
-                            ch.get("channelId")
-                                .filter(|_| ch["sourceKind"] == "runtime")
-                        })
-                        .and_then(Value::as_str)
-                        .unwrap_or("peer")
-                        .replace("claude-code", "claude_code"),
-                    plan_tier: ch
-                        .get("planTier")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    freshness: ch
-                        .get("freshness")
-                        .and_then(Value::as_str)
-                        .unwrap_or("fresh")
-                        .to_owned(),
-                    effective_availability_pct: min_rem,
-                    balance_display: ch
-                        .get("balanceDisplay")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .or_else(|| vendor_amounts(ch)),
-                    currency: ch
-                        .get("currency")
-                        .and_then(Value::as_str)
-                        .unwrap_or("USD")
-                        .to_owned(),
-                    health,
-                    summary_line: ch
-                        .get("summary")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    windows,
+                            count(w.used_percent.as_ref())
+                                .map(|u| 100u8.saturating_sub(u.min(100) as u8))
+                        });
+                    let reset_at_iso = w.resets_at.clone().or_else(|| w.reset_at.clone());
+                    QuotaWindowItem {
+                        id: w.id.clone().unwrap_or_else(|| "window".into()),
+                        label: w
+                            .label
+                            .clone()
+                            .or_else(|| w.id.clone())
+                            .or_else(|| w.window.clone())
+                            .unwrap_or_else(|| "窗口".into()),
+                        window_kind: w
+                            .kind
+                            .clone()
+                            .or_else(|| w.window.clone())
+                            .unwrap_or_else(|| "rolling".into()),
+                        remaining_pct: rem,
+                        reset_countdown: w
+                            .reset_countdown
+                            .clone()
+                            .or_else(|| reset_at_iso.clone())
+                            .map(|s| crate::local_time::date_time(&s))
+                            .unwrap_or_default(),
+                        reset_at_iso,
+                        detail_note: w.detail.clone().or_else(|| w.note.clone()),
+                        health: QuotaHealth::from_remaining_pct(rem),
+                        is_bottleneck: false,
+                    }
+                })
+                .collect();
+            let min_rem = windows
+                .iter()
+                .filter_map(|w| w.remaining_pct)
+                .min()
+                .or_else(|| {
+                    count(ch.effective_availability_percent.as_ref()).map(|n| n.min(100) as u8)
                 });
+            if let Some(n) = min_rem
+                && let Some(w) = windows.iter_mut().find(|w| w.remaining_pct == Some(n))
+            {
+                w.is_bottleneck = true;
             }
-            sort_quota_channels(&mut parsed);
-            // A ledger snapshot is not authoritative about other quota scopes.
-            for card in parsed {
-                merge_card(target, card);
-            }
-            sort_quota_channels(&mut target.channels);
+            let runtime_kind = ch
+                .runtime
+                .as_deref()
+                .or(ch.runtime_kind.as_deref())
+                .or_else(|| {
+                    ch.channel_id
+                        .as_deref()
+                        .filter(|_| ch.source_kind.as_deref() == Some("runtime"))
+                })
+                .unwrap_or("peer")
+                .replace("claude-code", "claude_code");
+            parsed.push(QuotaChannelCard {
+                id: id.clone(),
+                name,
+                channel_id: ch.channel_id.clone().unwrap_or(id),
+                runtime_kind,
+                plan_tier: ch.plan_tier.clone(),
+                freshness: ch.freshness.clone().unwrap_or_else(|| "fresh".into()),
+                effective_availability_pct: min_rem,
+                balance_display: ch.balance_display.clone().or_else(|| vendor_amounts(ch)),
+                currency: ch.currency.clone().unwrap_or_else(|| "USD".into()),
+                health: QuotaHealth::from_remaining_pct(min_rem),
+                summary_line: ch.summary.clone().unwrap_or_default(),
+                windows,
+            });
         }
+        sort_quota_channels(&mut parsed);
+        for card in parsed {
+            merge_card(target, card);
+        }
+        sort_quota_channels(&mut target.channels);
     }
 
     if let Some(daily) = daily_val
-        && let Some(arr) = daily
-            .get("days")
-            .or_else(|| daily.get("items"))
-            .and_then(Value::as_array)
-        && !arr.is_empty()
+        && let Some(arr) = match daily {
+            DailyUsage::Rows(rows) => Some(rows.as_slice()),
+            DailyUsage::Window(win) => win.days.as_deref().or(win.items.as_deref()),
+        }
     {
         let points: Vec<DailyActivityPoint> = arr
             .iter()
             .filter_map(|d| {
-                let date = d.get("date").and_then(Value::as_str)?.to_owned();
+                let date = d.date.clone().or_else(|| d.period.clone())?;
                 let short_label = date.get(5..).unwrap_or(&date).to_owned();
-                let tokens = d
-                    .get("totalTokens")
-                    .or_else(|| d.get("tokens"))
-                    .and_then(json_as_u64)
-                    .unwrap_or(0);
-                let cost = NativeCosts::read(d);
-                let calls = d
-                    .get("requestCount")
-                    .or_else(|| d.get("calls"))
-                    .and_then(json_as_u64)
-                    .unwrap_or(0) as u32;
+                let usage = normalized_usage(d);
+                let cost = NativeCosts::read_row(d);
                 Some(DailyActivityPoint {
                     date,
                     short_label,
-                    total_tokens: tokens,
-                    input_tokens: d.get("inputTokens").and_then(json_as_u64).unwrap_or(0),
-                    output_tokens: d.get("outputTokens").and_then(json_as_u64).unwrap_or(0),
-                    cache_read_tokens: d.get("cacheReadTokens").and_then(json_as_u64).unwrap_or(0),
+                    total_tokens: total_tokens(d).unwrap_or_default(),
+                    input_tokens: usage.input_tokens.unwrap_or_default(),
+                    output_tokens: usage.output_tokens.unwrap_or_default(),
+                    cache_read_tokens: usage.cache_read_tokens.unwrap_or_default(),
                     priced: !cost.0.is_empty(),
                     cost,
-                    calls,
-                    runtime_kind: d
-                        .get("runtime")
-                        .and_then(Value::as_str)
-                        .unwrap_or("peer")
-                        .to_owned(),
+                    calls: calls(d).unwrap_or_default(),
+                    runtime_kind: d.runtime.clone().unwrap_or_else(|| "peer".into()),
                 })
             })
             .collect();
-
-        // Derive heatmap cells from daily points if not already populated.
         let max_calls = points.iter().map(|p| p.calls).max().unwrap_or(1).max(1);
         target.heatmap = points
             .iter()
@@ -537,7 +525,7 @@ pub fn merge_usage_snapshot(
             })
             .collect();
         if target.total_calls == 0 {
-            target.total_calls = points.iter().map(|p| p.calls).sum();
+            target.total_calls = points.iter().map(|p| p.calls).fold(0, u32::saturating_add);
         }
         target.daily_points = points;
     }
@@ -617,8 +605,6 @@ pub fn reconcile_budget_cards(
     sort_quota_channels(&mut target.channels);
 }
 
-// An incomplete reply cannot invalidate an already displayed reading.
-// Match both provider and account. Never carry numbers to another channel.
 fn merge_card(target: &mut UnifiedUsageState, card: QuotaChannelCard) {
     if let Some(old) = target
         .channels
@@ -632,13 +618,13 @@ fn merge_card(target: &mut UnifiedUsageState, card: QuotaChannelCard) {
         }
         *old = card;
     } else {
-        target.channels.push(card)
+        target.channels.push(card);
     }
 }
 
 pub fn add_official_cards(
     target: &mut UnifiedUsageState,
-    raw: &Value,
+    raw: &UsageSnapshot,
     provider: Option<&super::LlmProviderRecord>,
 ) {
     let mut incoming = UnifiedUsageState::default();
@@ -681,15 +667,16 @@ pub fn add_official_cards(
 /// An enabled engine without a quota projection is explicitly unavailable.
 pub(crate) fn apply_runtime_quotas(
     target: &mut UnifiedUsageState,
-    raw: &Value,
-    instances: &[Value],
+    raw: &UsageSnapshot,
+    instances: &[peer_contract::wire::Instance],
 ) {
     let mut update = UnifiedUsageState::default();
     add_official_cards(&mut update, raw, None);
-    for instance in instances.iter().filter(|v| v["enabled"] != false) {
-        let channel = match instance["acpProductId"]
-            .as_str()
-            .or_else(|| instance["manifestId"].as_str())
+    for instance in instances.iter().filter(|v| v.enabled != Some(false)) {
+        let channel = match instance
+            .acp_product_id
+            .as_deref()
+            .or(instance.manifest_id.as_deref())
         {
             Some(id)
                 if matches!(
@@ -708,14 +695,31 @@ pub(crate) fn apply_runtime_quotas(
         }) {
             continue;
         }
-        add_official_cards(
-            &mut update,
-            &serde_json::json!({"quotaChannels":[{"channelId":channel,"sourceKind":"runtime","freshness":"unavailable","windows":[]}]}),
-            None,
-        );
+        let unavailable = UsageSnapshot {
+            quota_channels: Some(vec![Channel {
+                id: None,
+                channel_id: Some(channel.into()),
+                source_kind: Some("runtime".into()),
+                display_name: None,
+                name: None,
+                channel_name: None,
+                runtime: None,
+                runtime_kind: None,
+                plan_tier: None,
+                freshness: Some("unavailable".into()),
+                balance_display: None,
+                balances: None,
+                spend: None,
+                currency: None,
+                summary: None,
+                windows: Some(Vec::new()),
+                effective_availability_percent: None,
+            }]),
+            ..Default::default()
+        };
+        add_official_cards(&mut update, &unavailable, None);
     }
-    // Only remove identities that a completed directory probe actually retired.
-    if raw["refreshInProgress"] != true && raw["quotaChannels"].is_array() {
+    if raw.refresh_in_progress != Some(true) && raw.quota_channels.is_some() {
         target.channels.retain(|c| {
             c.runtime_kind == "peer" || update.channels.iter().any(|new| new.id == c.id)
         });
@@ -724,26 +728,6 @@ pub(crate) fn apply_runtime_quotas(
         merge_card(target, card);
     }
     sort_quota_channels(&mut target.channels);
-}
-
-fn vendor_amounts(ch: &Value) -> Option<String> {
-    let mut labels = Vec::new();
-    for (key, title) in [("balances", "余额"), ("spend", "已用")] {
-        for entry in ch[key].as_array().into_iter().flatten() {
-            let n = &entry["total"];
-            if n.is_number() || n.is_string() {
-                labels.push(format!(
-                    "{} {} {}",
-                    title,
-                    entry["currency"].as_str().unwrap_or(""),
-                    n.as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| n.to_string())
-                ));
-            }
-        }
-    }
-    (!labels.is_empty()).then(|| labels.join(" · "))
 }
 
 impl UnifiedUsageState {
@@ -787,105 +771,6 @@ impl UnifiedUsageState {
     }
 }
 
-#[test]
-fn official_windows_are_scoped_and_budgets_survive_refresh() {
-    let mut usage = UnifiedUsageState::default();
-    let provider = super::LlmProviderRecord {
-        group_id: "glm-account".into(),
-        channel_id: "glm".into(),
-        monthly_budget_limit: Some("50".into()),
-        budget_percent_used: Some(40),
-        ..Default::default()
-    };
-    let raw = serde_json::json!({"quotaChannels":[{"channelId":"glm","sourceKind":"provider","windows":[{"id":"5h","remainingPercent":22},{"id":"week","remainingPercent":50}]}]});
-    add_official_cards(&mut usage, &raw, Some(&provider));
-    reconcile_budget_cards(&mut usage, &[provider]);
-    assert_eq!(usage.channels[0].windows.len(), 3);
-    assert_eq!(usage.channels[0].effective_availability_pct, Some(22));
-    add_official_cards(
-        &mut usage,
-        &serde_json::json!({"quotaChannels":[{"channelId":"claude-code","sourceKind":"runtime","windows":[{"id":"weekly","remainingPercent":27}]}]}),
-        None,
-    );
-    assert_eq!(
-        usage.period(7, "claude_code").channels[0].windows[0].remaining_pct,
-        Some(27)
-    );
-}
-
-#[test]
-fn cold_runtime_probe_survives_late_ledger_and_provider_responses() {
-    use serde_json::json;
-    let mut state = UnifiedUsageState::default();
-    let configured = [
-        json!({"manifestId":"cursor"}),
-        json!({"manifestId":"claude_code","enabled":false}),
-    ];
-    apply_runtime_quotas(
-        &mut state,
-        &json!({"quotaChannels":[
-            {"channelId":"antigravity","sourceKind":"runtime","windows":[{"remainingPercent":41}]},
-            {"channelId":"codex","sourceKind":"runtime","windows":[{"remainingPercent":63}]}
-        ]}),
-        &configured,
-    );
-    let provider = super::LlmProviderRecord {
-        group_id: "one".into(),
-        channel_id: "glm".into(),
-        ..Default::default()
-    };
-    reconcile_budget_cards(&mut state, &[provider]);
-    merge_usage_snapshot(
-        &mut state,
-        Some(&json!({"quotaChannels":[]})),
-        None,
-        Some(&json!({"days":[{"date":"2026-12-21","requestCount":7}]})),
-    );
-    assert_eq!(state.channels.len(), 4);
-    assert_eq!(
-        state.period(7, "codex").channels[0].effective_availability_pct,
-        Some(63)
-    );
-    assert_eq!(
-        state.period(7, "antigravity").channels[0].name,
-        "Antigravity"
-    );
-    assert_eq!(
-        state.period(7, "cursor").channels[0].freshness,
-        "unavailable"
-    );
-    let mut q = activity::ActivityQuery {
-        window: Some("7d"),
-        ..Default::default()
-    };
-    assert_eq!(
-        activity::project(&state, &json!({}), &q, "byChannel").total_calls,
-        7
-    );
-    q.engine = Some("codex".into());
-    assert_eq!(
-        activity::project(&state, &json!({}), &q, "byChannel").total_calls,
-        0
-    );
-}
-
-#[test]
-fn warm_runtime_reading_survives_empty_probe_until_fresh_or_disabled() {
-    use serde_json::json;
-    let mut state = UnifiedUsageState::default();
-    let configured = [json!({"manifestId":"cursor"})];
-    let quota = |pct: u8| json!({"quotaChannels":[{"channelId":"cursor","sourceKind":"runtime","windows":[{"id":"weekly","remainingPercent":pct}]}]});
-    apply_runtime_quotas(&mut state, &quota(41), &configured);
-    state.quota_loading = true;
-    apply_runtime_quotas(&mut state, &json!({"quotaChannels":[]}), &configured);
-    assert_eq!(state.channels[0].windows[0].remaining_pct, Some(41));
-    assert_eq!(state.channels[0].freshness, "stale");
-    apply_runtime_quotas(&mut state, &quota(72), &configured);
-    assert_eq!(state.channels[0].windows[0].remaining_pct, Some(72));
-    apply_runtime_quotas(&mut state, &json!({"quotaChannels":[]}), &[]);
-    assert!(state.channels.is_empty());
-}
-
 pub(crate) fn window_label(label: &str, zh: bool) -> String {
     if !zh {
         return label.into();
@@ -906,14 +791,133 @@ pub(crate) fn window_label(label: &str, zh: bool) -> String {
     }
     .to_owned()
 }
-#[test]
-fn localized_windows() {
-    for key in ["credit_5h", "5h", "five_hour"] {
-        assert_eq!(window_label(key, true), "5 小时")
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn original_currency_totals() {
+        for (v, expected) in [
+            (json!({"USD":12.4}), "$12.40"),
+            (json!({"CNY":18.5}), "¥18.50"),
+            (json!({"USD":12.4,"CNY":18.5}), "$12.40 + ¥18.50"),
+        ] {
+            let row: UsageRow =
+                serde_json::from_value(json!({"costByCurrency":v,"estimatedCostUsd":12.4}))
+                    .unwrap();
+            assert_eq!(NativeCosts::read_row(&row).label(), expected);
+        }
+        assert_eq!(NativeCosts::default().label(), "—");
     }
-    for key in ["credit_weekly", "weekly", "7d"] {
-        assert_eq!(window_label(key, true), "每周")
+
+    #[test]
+    fn official_windows_are_scoped_and_budgets_survive_refresh() {
+        let mut usage = UnifiedUsageState::default();
+        let provider = super::super::LlmProviderRecord {
+            group_id: "glm-account".into(),
+            channel_id: "glm".into(),
+            monthly_budget_limit: Some("50".into()),
+            budget_percent_used: Some(40),
+            ..Default::default()
+        };
+        let raw: UsageSnapshot = serde_json::from_value(json!({"quotaChannels":[{"channelId":"glm","sourceKind":"provider","windows":[{"id":"5h","remainingPercent":22},{"id":"week","remainingPercent":50}]}]})).unwrap();
+        add_official_cards(&mut usage, &raw, Some(&provider));
+        reconcile_budget_cards(&mut usage, &[provider]);
+        assert_eq!(usage.channels[0].windows.len(), 3);
+        assert_eq!(usage.channels[0].effective_availability_pct, Some(22));
+        let claude: UsageSnapshot = serde_json::from_value(json!({"quotaChannels":[{"channelId":"claude-code","sourceKind":"runtime","windows":[{"id":"weekly","remainingPercent":27}]}]})).unwrap();
+        add_official_cards(&mut usage, &claude, None);
+        assert_eq!(
+            usage.period(7, "claude_code").channels[0].windows[0].remaining_pct,
+            Some(27)
+        );
     }
-    assert_eq!(window_label("daily", true), "每日");
-    assert_eq!(window_label("30d", true), "每月");
+
+    #[test]
+    fn cold_runtime_probe_survives_late_ledger_and_provider_responses() {
+        let mut state = UnifiedUsageState::default();
+        let configured: Vec<peer_contract::wire::Instance> = serde_json::from_value(json!([
+            {"manifestId":"cursor"},
+            {"manifestId":"claude_code","enabled":false}
+        ]))
+        .unwrap();
+        let raw: UsageSnapshot = serde_json::from_value(json!({"quotaChannels":[
+            {"channelId":"antigravity","sourceKind":"runtime","windows":[{"remainingPercent":41}]},
+            {"channelId":"codex","sourceKind":"runtime","windows":[{"remainingPercent":63}]}
+        ]}))
+        .unwrap();
+        apply_runtime_quotas(&mut state, &raw, &configured);
+        let provider = super::super::LlmProviderRecord {
+            group_id: "one".into(),
+            channel_id: "glm".into(),
+            ..Default::default()
+        };
+        reconcile_budget_cards(&mut state, &[provider]);
+        let empty_snap: UsageSnapshot =
+            serde_json::from_value(json!({"quotaChannels":[]})).unwrap();
+        let daily: DailyUsage =
+            serde_json::from_value(json!({"days":[{"date":"2026-12-21","requestCount":7}]}))
+                .unwrap();
+        merge_usage_snapshot(&mut state, Some(&empty_snap), None, Some(&daily));
+        assert_eq!(state.channels.len(), 4);
+        assert_eq!(
+            state.period(7, "codex").channels[0].effective_availability_pct,
+            Some(63)
+        );
+        assert_eq!(
+            state.period(7, "antigravity").channels[0].name,
+            "Antigravity"
+        );
+        assert_eq!(
+            state.period(7, "cursor").channels[0].freshness,
+            "unavailable"
+        );
+        let mut q = activity::ActivityQuery {
+            window: Some("7d"),
+            ..Default::default()
+        };
+        assert_eq!(
+            activity::project(&state, &UsageSnapshot::default(), &q, "byChannel").total_calls,
+            7
+        );
+        q.engine = Some("codex".into());
+        assert_eq!(
+            activity::project(&state, &UsageSnapshot::default(), &q, "byChannel").total_calls,
+            0
+        );
+    }
+
+    #[test]
+    fn warm_runtime_reading_survives_empty_probe_until_fresh_or_disabled() {
+        let mut state = UnifiedUsageState::default();
+        let configured: Vec<peer_contract::wire::Instance> =
+            serde_json::from_value(json!([{"manifestId":"cursor"}])).unwrap();
+        let quota = |pct: u8| -> UsageSnapshot {
+            serde_json::from_value(json!({"quotaChannels":[{"channelId":"cursor","sourceKind":"runtime","windows":[{"id":"weekly","remainingPercent":pct}]}]})).unwrap()
+        };
+        let empty: UsageSnapshot = serde_json::from_value(json!({"quotaChannels":[]})).unwrap();
+        apply_runtime_quotas(&mut state, &quota(41), &configured);
+        state.quota_loading = true;
+        apply_runtime_quotas(&mut state, &empty, &configured);
+        assert_eq!(state.channels[0].windows[0].remaining_pct, Some(41));
+        assert_eq!(state.channels[0].freshness, "stale");
+        apply_runtime_quotas(&mut state, &quota(72), &configured);
+        assert_eq!(state.channels[0].windows[0].remaining_pct, Some(72));
+        apply_runtime_quotas(&mut state, &empty, &[]);
+        assert!(state.channels.is_empty());
+    }
+
+    #[test]
+    fn localized_windows() {
+        for key in ["credit_5h", "5h", "five_hour"] {
+            assert_eq!(window_label(key, true), "5 小时");
+        }
+        for key in ["credit_weekly", "weekly", "7d"] {
+            assert_eq!(window_label(key, true), "每周");
+        }
+        assert_eq!(window_label("daily", true), "每日");
+        assert_eq!(window_label("30d", true), "每月");
+    }
 }

@@ -282,7 +282,7 @@ impl RemoteAccess {
             });
         }
         let result = core
-            .remote_project_operation("project.bot.submitInput", params)
+            .remote_project_operation(peer_contract::registry::PROJECT_BOT_SUBMIT_INPUT, params)
             .await
             .map_err(core_error)?;
         if result["ok"] == true

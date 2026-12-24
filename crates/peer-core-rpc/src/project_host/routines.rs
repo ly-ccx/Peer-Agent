@@ -46,11 +46,18 @@ pub(super) fn bind_speaker(home: &Path, conversation: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn notification() -> Option<Value> {
+pub(super) fn notification() -> Option<peer_contract::events::RoutineNotice> {
     CURRENT_ROUTINE
         .try_with(|active| {
             let run = active.run.borrow();
-            json!({"routineId":run.routine_id,"revision":run.definition_revision})
+            peer_contract::events::RoutineNotice {
+                r#type: None,
+                routine_id: Some(run.routine_id.clone()),
+                revision: Some(run.definition_revision),
+                globally_paused: None,
+                run_id: None,
+                status: None,
+            }
         })
         .ok()
 }
@@ -134,9 +141,15 @@ impl ProjectHostRuntime {
             let peer = peer.clone();
             spawner.spawn_send(async move {
                 let _ = peer
-                    .notify(
-                        "routine.changed",
-                        json!({"routineId":id,"revision":revision}),
+                    .emit::<peer_contract::registry::RoutineChanged>(
+                        peer_contract::events::RoutineNotice {
+                            r#type: None,
+                            routine_id: Some(id),
+                            revision: Some(revision),
+                            globally_paused: None,
+                            run_id: None,
+                            status: None,
+                        },
                     )
                     .await;
             });
@@ -167,9 +180,15 @@ impl ProjectHostRuntime {
                         for (id, revision) in batch.changed {
                             let _ = runtime
                                 .peer
-                                .notify(
-                                    "routine.changed",
-                                    json!({"routineId":id,"revision":revision}),
+                                .emit::<peer_contract::registry::RoutineChanged>(
+                                    peer_contract::events::RoutineNotice {
+                                        r#type: None,
+                                        routine_id: Some(id),
+                                        revision: Some(revision),
+                                        globally_paused: None,
+                                        run_id: None,
+                                        status: None,
+                                    },
                                 )
                                 .await;
                         }
@@ -579,10 +598,14 @@ impl ProjectHostRuntime {
         };
         let _ = self
             .peer
-            .notify(
-                "routine.changed",
-                json!({"routineId":routine.id,"revision":routine.revision}),
-            )
+            .emit::<peer_contract::registry::RoutineChanged>(peer_contract::events::RoutineNotice {
+                r#type: None,
+                routine_id: Some(routine.id),
+                revision: Some(routine.revision),
+                globally_paused: None,
+                run_id: None,
+                status: None,
+            })
             .await;
         true
     }

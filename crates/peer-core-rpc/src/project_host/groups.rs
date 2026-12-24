@@ -77,12 +77,19 @@ pub(super) fn observe_approval(home: &Path, approval: &Value, settling: bool) ->
     }).unwrap_or(true)
 }
 
-pub(super) fn notification(home: &Path) -> Option<Value> {
-    CURRENT_GROUP.try_with(|active| {
-        let id = &active.turn.group_id;
-        let group = GroupChatOrchestrator::new(home).get(id).ok()?;
-        Some(json!({"groupChatId":id,"revision":group.meta.revision,"latestSeq":group.latest_seq}))
-    }).ok().flatten()
+pub(super) fn notification(home: &Path) -> Option<peer_contract::GroupChanged> {
+    CURRENT_GROUP
+        .try_with(|active| {
+            let id = &active.turn.group_id;
+            let group = GroupChatOrchestrator::new(home).get(id).ok()?;
+            Some(peer_contract::GroupChanged {
+                group_chat_id: id.to_string(),
+                revision: Some(group.meta.revision),
+                latest_seq: Some(group.latest_seq),
+            })
+        })
+        .ok()
+        .flatten()
 }
 
 #[derive(Deserialize)]
@@ -219,11 +226,11 @@ impl ProjectHostRuntime {
         if let Ok(group) = GroupChatOrchestrator::new(&self.data_home).get(id) {
             let _ = self
                 .peer
-                .notify(
-                    "group.chat.changed",
-                    json!({"groupChatId":id,
-                "revision":group.meta.revision,"latestSeq":group.latest_seq}),
-                )
+                .emit::<peer_contract::registry::GroupChatChanged>(peer_contract::GroupChanged {
+                    group_chat_id: id.to_string(),
+                    revision: Some(group.meta.revision),
+                    latest_seq: Some(group.latest_seq),
+                })
                 .await;
         }
     }

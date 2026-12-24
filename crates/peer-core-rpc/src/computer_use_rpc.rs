@@ -32,10 +32,10 @@ const MAX_POLICY_BYTES: u64 = 8 * 1024 * 1024;
 const STOP_HOTKEY: &str = "CommandOrControl+Shift+.";
 
 const METHODS: [&str; 5] = [
-    "computerUse.policy.get",
-    "computerUse.policy.update",
+    peer_contract::registry::COMPUTER_USE_POLICY_GET,
+    peer_contract::registry::COMPUTER_USE_POLICY_UPDATE,
     "computerUse.preflight",
-    "computerUse.emergencyStop",
+    peer_contract::registry::COMPUTER_USE_EMERGENCY_STOP,
     "computerUse.action.execute",
 ];
 
@@ -131,14 +131,14 @@ impl ComputerUseService {
         disconnected: &peer_runtime::CancellationToken,
     ) -> Result<Value, RpcError> {
         match method {
-            "computerUse.policy.get" => {
+            peer_contract::registry::COMPUTER_USE_POLICY_GET => {
                 version(decode::<Versioned>(params)?.version)?;
                 Ok(self
                     .policy
                     .read()
                     .map_or_else(|_| storage_error(), |saved| self.snapshot(saved)))
             }
-            "computerUse.policy.update" => {
+            peer_contract::registry::COMPUTER_USE_POLICY_UPDATE => {
                 let request: UpdatePolicy = decode(params)?;
                 version(request.version)?;
                 Ok(self
@@ -159,7 +159,7 @@ impl ComputerUseService {
                     Err(reason) => refused(reason),
                 })
             }
-            "computerUse.emergencyStop" => {
+            peer_contract::registry::COMPUTER_USE_EMERGENCY_STOP => {
                 let start = Instant::now();
                 version(decode::<Versioned>(params)?.version)?;
                 let (generation, quiesced) = if let Some(runtime) = &self.runtime {

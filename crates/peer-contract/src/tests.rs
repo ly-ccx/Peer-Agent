@@ -1,0 +1,748 @@
+use super::*;
+use serde_json::{Value, json};
+
+#[test]
+fn projection_preserves_all_wire_fields_and_unsigned_totals() {
+    for total in [5_000_000_000, u64::MAX] {
+        let payload = json!({"schemaVersion":1,"generation":3,"snapshotSeq":88,"logicalConversationId":"l","segmentNo":2,"sourceWatermarks":{"rail":6},"items":[],"attempts":[],"rail":[],"actions":[],"tombstones":["attempt:a"],"nextCursor":"next","resetRequired":true,"archivedTotal":total,"hasMoreArchived":true,"nextArchivedCursor":"old"});
+        let p: projection::ReadProjectionV1Response =
+            serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(p.archived_total, Some(total));
+        assert_eq!(payload.as_object().unwrap().len(), 16);
+        assert_eq!(json!(p), payload);
+    }
+    let request = json!({"workspaceId":"w","botId":"b","logicalConversationId":"l","locale":"en","limit":512,"cursor":"ordered:v1:1","afterSeq":5});
+    assert_eq!(
+        json!(
+            serde_json::from_value::<projection::ReadProjectionV1Request>(request.clone()).unwrap()
+        ),
+        request
+    );
+}
+#[test]
+fn attachment_and_runtime_identity() {
+    for key in ["size", "sizeBytes"] {
+        let a: wire::Attachment =
+            serde_json::from_value(json!({"id":"a","name":"attachment",key:123})).unwrap();
+        assert_eq!(json!(a)["sizeBytes"], 123);
+        assert!(json!(a).get("size").is_none());
+    }
+    let unknown: wire::Attachment =
+        serde_json::from_value(json!({"id":"a","name":"attachment"})).unwrap();
+    assert_eq!(unknown.size_bytes.0, None);
+    assert!(json!(unknown).get("sizeBytes").is_none());
+    let identity: RuntimeIdentity = serde_json::from_value(
+        json!({"manifestId":"opencode","runtimeKind":"acp","instanceId":"local_2"}),
+    )
+    .unwrap();
+    assert_eq!(identity.kind, "acp");
+    assert_eq!(identity.manifest_id.as_deref(), Some("opencode"));
+    assert_eq!(identity.instance_id.as_deref(), Some("local_2"));
+    assert!(serde_json::from_value::<RuntimeIdentity>(json!({"manifestId":"acp"})).is_err());
+}
+#[test]
+fn lifecycle_and_accounting_are_not_inferred_from_display() {
+    use EntityLifecycle::*;
+    assert_eq!(
+        ["working", "running", "active", "in_progress", "queued", ""].map(EntityLifecycle::from),
+        [Working, Running, Active, InProgress, Queued, Unknown]
+    );
+    assert_eq!(Queued.occupies_attempt_slot(), Some(false));
+    assert_eq!(Working.occupies_attempt_slot(), None);
+    assert_eq!(Running.occupies_attempt_slot(), Some(true));
+    for key in ["cachedInputTokens", "cacheReadTokens", "cachedReadTokens"] {
+        let mut usage:NormalizedTokenUsage=serde_json::from_value(json!({"inputTokens":120,key:90,"cacheWriteTokens":10,"accountingMode":"includesCache"})).unwrap();
+        assert_eq!(usage.uncached_input(), Some(20));
+        usage.input_tokens = Some(20);
+        assert_eq!(usage.uncached_input(), None);
+        usage.accounting_mode = AccountingMode::ExcludesCache;
+        assert_eq!(usage.uncached_input(), Some(20));
+    }
+    let absent: NormalizedTokenUsage = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(
+        (absent.cache_read_tokens, absent.cache_write_tokens),
+        (None, None)
+    );
+}
+#[test]
+fn group_versions() {
+    assert!(
+        serde_json::from_value::<wire::GroupWindow>(json!({"ok":true,"events":[],"latestSeq":7}))
+            .is_err()
+    );
+    for rev in [
+        ExpectedRevision::Omitted,
+        ExpectedRevision::Null,
+        ExpectedRevision::Revision(1),
+        ExpectedRevision::Revision(2),
+    ] {
+        let req = GroupBoundary {
+            group_chat_id: "g".into(),
+            operation_id: "op".into(),
+            expected_revision: rev,
+        };
+        let wire = json!(req);
+        assert_eq!(wire.get("expectedRevision").is_none(), rev.omitted());
+        assert_eq!(serde_json::from_value::<GroupBoundary>(wire).unwrap(), req);
+    }
+    let notice: GroupChanged = serde_json::from_value(json!({"groupId":"g"})).unwrap();
+    assert_eq!(json!(notice), json!({"groupChatId":"g"}));
+}
+
+fn example(name: &str) -> Value {
+    // Minimal, non-secret examples, canonicalized by the serializer. Check key casing
+    // and that canonical serialization remains stable on a second wire crossing.
+    match name {
+        "Vec<ConversationMeta>" => json!([{"id":"c","title":"Conversation"}]),
+        "Vec<Provider>" => json!([{"id":"model","model":"test","groupId":"g"}]),
+        "Vec<crate::model_catalog::ModelCatalogEntry>" => {
+            json!([{"providerId":"g","modelId":"m","displayName":"Model","supportsTools":true,"supportsFastMode":false,"supportedReasoningEfforts":["auto"],"defaultReasoningEffort":"auto","available":true}])
+        }
+        "Vec<McpCapability>" => {
+            json!([{"capabilityId":"test","name":"demo","inputSchema":{"type":"object"}}])
+        }
+        "InstalledServers" => {
+            json!([{"id":"m","tools":[{"name":"scan","inputSchema":{"type":"object"}}]}])
+        }
+        "Vec<InstalledSkill>" => json!([{"id":"skill","enabled":true}]),
+        "Option<OAuthEvent>" => json!(null),
+        "ProviderTest" => json!({"success":true,"latencyMs":20}),
+        "ModelsResult" => json!({"success":true,"models":[{"id":"model"}]}),
+        "Provider" => json!({"id":"p","authMethod":"api_key"}),
+        "McpConnection" => json!({"ok":true,"state":"connected","success":true,"view":{"id":"m"}}),
+        "McpServer" => json!({"id":"m","enabled":true}),
+        "SkillPage" => json!({"items":[{"name":"Test"}],"total":1}),
+        "BudgetView" => {
+            json!({"revision":"r","periodKey":"2026-12","config":{"monthlyLimitUsd":"20"}})
+        }
+        "BudgetSaved" => json!({"revision":"r"}),
+        "EmergencyStopped" => {
+            json!({"ok":true,"stopGeneration":4,"quiesced":true,"elapsedMs":1.25,"budgetMet":true})
+        }
+        "DeveloperDiagnostics" => {
+            json!({"dataHome":"test","serverVersion":"1","classicCore":{"enabled":true,"active":true}})
+        }
+        "RoutingState" => {
+            json!({"routing":{"tiers":{},"roles":{"project_agent":{"mode":"tier","tier":"fast"},"session_worker":{"mode":"tier","tier":"strong"},"explorer":{"mode":"tier","tier":"economy"},"verifier":{"mode":"tier","tier":"strong"},"visual_verifier":{"mode":"tier","tier":"vision"},"memory_curator":{"mode":"tier","tier":"economy"},"objective_probe":{"mode":"tier","tier":"economy"},"compactor":{"mode":"tier","tier":"economy"}},"verifierPreferDifferentFamily":true},"providers":[],"singleModel":true,"runtimes":[{"instanceId":"local:peer","manifestId":"peer","displayName":"Peer Core","kind":"peer","ready":false,"subtitle":"Peer","models":[]},{"instanceId":"codex-default","manifestId":"codex","displayName":"Codex CLI","kind":"codex","ready":false,"probing":true,"subtitle":"OpenAI Codex CLI","supportsWorker":true,"supportsDirect":true,"models":[{"id":"default","label":"Engine default","family":"openai","supportsVision":false}]},{"instanceId":"opencode-default","manifestId":"opencode","displayName":"OpenCode","kind":"acp","ready":false,"probing":true,"subtitle":"OpenCode ACP agent","supportsWorker":true,"supportsDirect":true,"models":[{"id":"default","label":"Engine default","family":"opencode","supportsVision":false}]},{"instanceId":"cursor-agent-default","manifestId":"cursor_agent","displayName":"Cursor Agent","kind":"acp","ready":false,"probing":true,"subtitle":"Cursor CLI ACP agent","supportsWorker":true,"supportsDirect":true,"models":[{"id":"default","label":"Engine default","family":"cursor_agent","supportsVision":false}]},{"instanceId":"antigravity-acp-default","manifestId":"antigravity_acp","displayName":"Google Antigravity","kind":"acp","ready":false,"probing":true,"subtitle":"Google’s AI coding agent","supportsWorker":true,"supportsDirect":true,"models":[{"id":"default","label":"Engine default","family":"antigravity_acp","supportsVision":false}]}]})
+        }
+        "SessionLocale" => json!({"locale":"en-US","sessionId":"s"}),
+        "BotSearch" => json!({"ok":true,"items":[],"hits":[{"messageId":"m"}]}),
+        "RemoteStatus" => json!({"ok":true,"enabled":true,"revision":1,"hostId":"h"}),
+        "PairingOffer" => {
+            json!({"ok":true,"pairingId":"p","expiresAtMs":5000,"ttlMs":50,"candidateEndpoints":[],"uri":"test","qr":"test"})
+        }
+        "DeviceList" => json!({"ok":true,"revision":1,"hostId":"h","devices":[]}),
+        "DeviceRevoked" => {
+            json!({"ok":true,"deviceId":"d","revoked":true,"relayCleanupPending":false})
+        }
+        "RoutinePage" => json!({"items":[],"snapshotRevision":"v"}),
+        "RoutineState" => {
+            json!({"globallyPaused":false,"activeRunIds":[],"activeCount":0,"recentRuns":[],"updatedAt":"2026-12-21T14:05:33.300072+00:00","ok":true})
+        }
+        "crate::runtime_manifest::RuntimeInstancesProbeResult" => json!({"revision":1,"probes":[]}),
+        "crate::runtime_manifest::RuntimeInstanceMutationResult" => {
+            json!({"revision":1,"defaultInstanceId":"i","defaultChanged":true})
+        }
+        "crate::runtime_manifest::RuntimeInstanceUpsertResult" => {
+            json!({"revision":2,"defaultInstanceId":"peer","instance":{"instanceId":"i","manifestId":"codex","displayName":"Codex","enabled":true,"authMode":"byos","idleReleaseMinutes":5,"builtin":false,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}})
+        }
+        "crate::runtime_manifest::RuntimePoolReleaseResult" => {
+            json!({"releasedCount":1,"skippedBusyCount":0})
+        }
+        "crate::runtime_manifest::RuntimePoolStatus" => json!({"slots":[]}),
+        "ProbeResult" => {
+            json!({"kind":"peer","instanceId":"local:peer","version":"0.2.0-rc.1","protocol":"peer","capabilities":{"supportsDirectChat":true,"supportsPersistentThread":true,"supportsMidTurnSteer":true,"supportsApprovalBridge":"host","supportsMcpPassthrough":true,"supportsBrowserNative":true,"supportsResume":true,"supportsCancel":true,"supportsPreDispatchRoundLimit":true,"supportsProcessTreeContainment":true,"supportsImageInput":true,"quotaSource":"combined","models":[],"efforts":[]},"diagnostic":null,"admissionBlockers":[],"admitted":true})
+        }
+        "HookLayers" => {
+            json!({"revision":1,"source":"built_in_policy","layers":[{"source":"global_read_only","rules":[{"phase":"pre_dispatch","id":"dispatch_identity"},{"phase":"pre_tool_use","id":"sensitive_path_protection"},{"phase":"pre_tool_use","id":"destructive_command"},{"phase":"post_tool_use","id":"settled_output_scan"},{"phase":"pre_commit","id":"commit_gate_and_scan"},{"phase":"pre_handoff","id":"handoff_scan"}]},{"source":"workspace_reviewed","rules":[]},{"source":"bot_policy","rules":[]}]})
+        }
+        "SandboxReport" => {
+            json!({"platform":"macos","scope":"platform_probe","probe":{"availability":{"partial_or_unavailable":{"reason":"seatbelt_single_process_only"}},"passed":["writable_roots","outside_write","symlink_write","sensitive_read","environment","direct_network","fork_denied","timeout","cancel"],"cancel_stop_micros":900},"managedShell":{"available":false,"denialReason":"runtime_sandbox_unavailable"},"claudeShell":{"enabled":false,"denialReason":"runtime_sandbox_unavailable","checks":{"permissionTier":{"verified":true,"denialReason":null},"kernelSandbox":{"verified":false,"denialReason":"runtime_sandbox_unavailable"},"worktree":{"verified":false,"denialReason":"runtime_scope_unverified"},"privatePreToolUse":{"verified":false,"denialReason":"runtime_private_hook_unavailable"},"egress":{"verified":false,"denialReason":"runtime_egress_unverified"},"gatewayAndLaunchTicket":{"verified":false,"credentialIsolation":{"verified":false,"denialReason":"runtime_gateway_isolation_unverified"},"singleUseLaunchTicket":{"verified":false,"denialReason":"runtime_shell_entry_unverified"}}}}})
+        }
+        "WorkspaceDirectory" => json!({"workspaces":[{"id":"w","path":"sample"}]}),
+        "VaultChanged" => json!({"type":"rule","scope":{"kind":"global"},"revision":4}),
+        "UserSettings" => {
+            json!({"locale":"en-US","schemaVersion":3,"projectAgent":{"shell":"bots"},"appearance":{"mode":"light"}})
+        }
+        "SettingsChanged" => {
+            json!({"partial":{"appearance":{"mode":"light"}},"settings":{"locale":"en-US","schemaVersion":3,"projectAgent":{"shell":"bots"},"appearance":{"mode":"light"}},"mirror":{"appearance":{"mode":"light"},"locale":"en-US","shortcuts":{}}})
+        }
+        "GlobalBotPreferences" => json!({"visible":true,"pinned":false,"revision":"digest"}),
+        "McpCompletion" => {
+            json!({"sessionId":"s","serverId":"m","ok":true,"oauth":"connected","toolsCount":2,"state":"connected"})
+        }
+        "OAuthEvent" => {
+            json!({"sessionId":"s","authorizationUrl":"https://example.invalid","authMethod":"oauth","flow":"pkce","provider":{"id":"p","oauthStatus":{"status":"connected","accountId":"account"}}})
+        }
+        "GitStatus" => json!({"kind":"not-git","isGitRepo":false,"observedAt":"time"}),
+        "RoutineNotice" => json!({"routineId":"r","revision":2}),
+        "crate::runtime_manifest::InstallProgress" => {
+            json!({"manifestId":"codex","operationId":"o","phase":"downloading","percent":40})
+        }
+        "GoalChanged" => {
+            json!({"type":"goalRunner:streamStarted","planId":"p","startedAt":5,"turnNumber":2})
+        }
+        "GroupChanged" => json!({"groupChatId":"g","latestSeq":4,"revision":2}),
+        "TextDelta" => {
+            json!({"streamId":"s","content":"part","conversationId":"c","streamRevision":4,"resetPreview":true})
+        }
+        "StreamError" => {
+            json!({"streamId":"s","error":"limit","streamFailure":{"code":"429","retryAfterMs":10}})
+        }
+        "ToolCall" => {
+            json!({"streamId":"s","toolCallId":"t","displayName":"test","tool":"test","startedAtMs":1,"args":{"sample":true}})
+        }
+        "ToolResult" => {
+            json!({"streamId":"s","toolCallId":"t","endedAtMs":4,"result":"done","evidenceRefs":["e"]})
+        }
+        "StreamDone" => {
+            json!({"streamId":"s","reason":"stop","usage":{"inputTokens":3,"outputTokens":1}})
+        }
+        "PolicyResult" => json!({"ok":true,"revision":1,"policy":{"enabled":true}}),
+        "MemoryList" => {
+            json!({"ok":true,"items":[],"memoryEnabled":true,"policy":{"workspaceId":"global","settingsRevision":"missing","profileRevision":"missing","policyEpoch":3,"globalEnabled":true,"projectEnabled":true,"rawAutoCurate":true,"rawLearnPreferences":true,"useMemory":true,"collectEpisodes":true,"autoCurate":true,"learnPreferences":true,"reasonCodes":[],"rootStatus":{"status":"legacy","readOnly":false}}})
+        }
+        "VaultOverview" => {
+            json!({"ok":true,"globalRules":{"revision":"missing"},"templates":[],"memoryIndexes":[],"approvalRules":{"active":0,"revoked":0}})
+        }
+        "ActivityEnvelope" => {
+            json!({"workspaceId":"w","status":"working","activity":{"workspaceId":"w","turnId":"t","conversationId":"c","revision":2,"startedAt":"t","phase":"running","replyText":"reply","replyTo":[],"segments":[{"toolName":"read","status":"done","input":{"text":"reviewed.txt","redacted":false,"truncated":false}}],"modelSpans":[{"startedAtMs":2,"durationMs":3}]}})
+        }
+
+        "ClassicLlmProvidersAddParams" => {
+            json!({"name":"x","baseUrl":"url","provider":"p","channelId":"c","authMethod":"key"})
+        }
+        "ClassicLlmProvidersUpdateParams" => {
+            json!({"id":"id","patch":{"name":"x","baseUrl":"url"}})
+        }
+        "ClassicLlmProvidersAddModelParams" => json!({"groupId":"g","patch":{"model":"m"}}),
+        "ClassicUsageSaveChannelBudgetParams" => {
+            json!({"groupId":"g","revision":"r","config":{"enabled":true,"monthlyLimitUsd":"1.00"}})
+        }
+        "ComputerUsePolicyUpdateParams" => {
+            json!({"version":1,"expectedRevision":1,"policy":{"enabled":true,"allowed_apps":[],"bot_apps":{}}})
+        }
+        "RemoteAccessSetConfigParams" => {
+            json!({"enabled":false,"expectedRevision":1,"lanDiscoveryEnabled":false,"relayUrl":null})
+        }
+        "RoutineCreateParams" => {
+            json!({"operationId":"op","definition":{"name":"name","prompt":"p","targetKind":"bot","targetId":"id","trigger":{"kind":"cron","expression":"* * * * *","timezone":"UTC"},"enabled":true,"outputMode":"chat_only","misfirePolicy":"skip_to_next"}})
+        }
+        "ModelRoutingUpdateParams" => {
+            json!({"tiers":{"strong":{"primary":"m","primaryTarget":{"kind":"peer","providerId":"p"},"fallbacks":[]}}})
+        }
+        "ProjectProfileUpdateParams" => {
+            json!({"workspaceId":"w","displayName":"name","avatarParts":{"shape":"s","color":"c","backdrop":false}})
+        }
+        "ProjectMatterEventsParams" => {
+            json!({"workspaceId":"w","matterId":"m","version":1,"afterSeq":-1,"limit":40})
+        }
+        "VaultGlobalRulesSetParams" => json!({"content":"rules","expectedRevision":"rev"}),
+        "InteractiveResultsReadStateParams" => {
+            json!({"reference":{"owner":{"workspaceId":"w","conversationId":"c"},"contentVersion":"ver","resultId":"id"}})
+        }
+        "FileRequestPreviewParams" => {
+            json!({"senderId":"s","conversationId":"c","reference":{"workspaceId":"w","path":"a","kind":"file"}})
+        }
+        "FileReadParams" => {
+            json!({"senderId":"s","documentReference":{"workspaceId":"w","path":"a","kind":"file"},"previewToken":null})
+        }
+        "SettingsUpdateParams" => {
+            json!({"appearance":{"bodyFontSize":13,"mode":"light","glassOpacity":98},"locale":"zh-CN"})
+        }
+        "ResourceEditOpenParams" => {
+            json!({"senderId":"s","senderRole":"main","request":{"requestId":"q","source":{"kind":"document","reference":{"workspaceId":"w","path":"a","expectedObservation":{"resourceId":"r","contentVersion":"v"}},"observed":{"resourceId":"r","contentVersion":"v"}}}})
+        }
+        "ResourceEditListParams" => {
+            json!({"senderId":"s","senderRole":"main","request":{"workspaceId":"w"}})
+        }
+        "ResourceEditAcquireParams" => {
+            json!({"senderId":"s","senderRole":"main","request":{"handle":{"viewId":"v","windowId":"w","generation":1,"draftId":"d"}}})
+        }
+        "ResourceEditCloseParams" => {
+            json!({"senderId":"s","senderRole":"main","request":{"handle":{"viewId":"v","windowId":"w","generation":1,"draftId":"d"}}})
+        }
+        "ResourceEditSaveParams" => {
+            json!({"senderId":"s","senderRole":"main","request":{"handle":{"viewId":"v","windowId":"w","generation":1,"draftId":"d"},"revision":2,"writer":{"viewId":"v","windowId":"w","generation":"g","token":"t","lease":1},"text":"a"}})
+        }
+        "ResourceEditSubmitParams" => {
+            json!({"senderId":"s","senderRole":"main","request":{"handle":{"viewId":"v","windowId":"w","generation":1,"draftId":"d"},"revision":2,"writer":{"viewId":"v","windowId":"w","generation":"g","token":"t","lease":1},"requestId":"q"}})
+        }
+        "ResourceEditDiscardParams" => {
+            json!({"senderId":"s","senderRole":"main","request":{"handle":{"viewId":"v","windowId":"w","generation":1,"draftId":"d"},"revision":2,"writer":{"viewId":"v","windowId":"w","generation":"g","token":"t","lease":1}}})
+        }
+        "ReadProjectionV1Request" => {
+            json!({"workspaceId":"w","botId":"b","logicalConversationId":"l","locale":"en","limit":20})
+        }
+        "ProjectionRead" => json!(projection::ReadProjectionV1Response::default()),
+        "ProjectionDeltaNotification" => json!(ProjectionDeltaNotification {
+            workspace_id: "w".into(),
+            projection: Default::default(),
+            positions: Default::default(),
+            messages: vec![]
+        }),
+        "crate::pages::PageUpdated" => json!({"pageId":"p","revision":2,"reason":"updated"}),
+        "crate::presence::PresenceChanged" => {
+            json!({"entityId":"b","serverGeneration":"s","entityKind":"bot","revision":2,"state":"idle"})
+        }
+        "ClassicChange" => {
+            json!({"conversationId":"l","changeType":"created","revision":"r","writerPid":2,"changedAt":"t"})
+        }
+        "PermissionRequest" => json!({"streamId":"s","call":{"tool":"read"}}),
+        "RuntimeCatalog" => {
+            json!({"schemaVersion":1,"kinds":["peer"],"instances":[{"kind":"peer","instanceId":"local:peer","default":true}]})
+        }
+        "SetConversationRuntimeRequest" => {
+            json!({"workspaceId":"w","runtimeBinding":{"kind":"peer"}})
+        }
+        "InputPredictionRequest" => {
+            json!({"workspaceId":"w","conversationId":"c","requestId":"r","composerInstanceId":"a","surface":"desktop","mode":"continuation","draftVersion":1,"draftText":"t","selectionStart":1,"selectionEnd":1})
+        }
+        "Versioned<MatterQuery>" => {
+            json!({"workspaceId":"w","matterId":"m","version":1,"page":{"activityLimit":5,"runLimit":3}})
+        }
+        "Versioned<MatterReadArtifactRequest>" => {
+            json!({"workspaceId":"w","matterId":"m","version":1,"relativePath":"spec.md","offset":0,"maxBytes":80})
+        }
+        "Versioned<MatterCloseRequest>" => {
+            json!({"workspaceId":"w","matterId":"m","version":1,"revision":3,"operationId":"o"})
+        }
+        "Versioned<ForceClose>" => {
+            json!({"workspaceId":"w","matterId":"m","version":1,"revision":3,"operationId":"o","force":true,"forceReason":"r","reconcileUnknown":false})
+        }
+        "Versioned<MatterRequestRevisionRequest>" => {
+            json!({"workspaceId":"w","matterId":"m","version":1,"expectedRevision":3,"operationId":"o","body":"b","mustFix":["a"]})
+        }
+        "Versioned<MatterHandoffRuntimeRequest>" => {
+            json!({"workspaceId":"w","matterId":"m","version":1,"operationId":"o","targetRuntime":{"kind":"peer"},"instruction":"x"})
+        }
+        "ProjectMatterAnswerDecisionParams" => {
+            json!({"answers":[{"questionId":"q","text":"answer"}]})
+        }
+        "DailyUsage" => {
+            json!({"days":[{"date":"2026-12-21","totalTokens":43.0}],"totals":{"dayCount":30,"activeDayCount":1,"maxTokens":43.0,"pricedRequestCount":2}})
+        }
+        "UsageSnapshot" => {
+            json!({"schemaVersion":1,"l2":[{"source":"local","observation":{"source":"ledger","page":{"totals":{"observations":1}}}}]})
+        }
+        "AccessLevel" => {
+            json!({"ok":true,"policy":{"workspaceId":"w","conversationId":"c","revision":1,"accessLevel":"ask_before_local","updatedAt":"now","source":"new_bot"},"inherited":false,"botName":"Peer"})
+        }
+        "MatterView" => {
+            json!({"ok":true,"version":1,"matter":{"matterId":"m","doneMeans":[{"id":"matter","text":"read back","status":"open"}],"origin":{"kind":"explicit_user","ref":"c"},"deliveryHistory":[],"specArtifact":{"kind":"spec","runId":"r","relativePath":"spec.md","bytes":7,"sha256":"digest"}},"runs":[{"runId":"r","executionContract":{"schemaVersion":2,"taskKind":"research","execution_mode":"read_only_research","read_only":true,"kind":"research","isolation":"none","capability_ceiling":[],"grant_origin":"dispatch:test"}}]})
+        }
+        "MatterList" => {
+            json!({"ok":true,"version":1,"workspaceId":"w","activeCount":0,"cancelledCount":0,"needsYou":[],"active":[],"delivered":[],"cancelled":[]})
+        }
+        "BotMutationResponse" => {
+            json!({"ok":true,"workspaceId":"w","created":true,"profile":{"workspaceId":"w","kind":"global","displayName":"Peer","agentConversationId":"c"}})
+        }
+        "UsageStats" => json!({"totals":{}}),
+        "StreamUsage" => json!({"streamId":"s","usage":{}}),
+        "Vec<WorkspaceRecord>" => json!([]),
+        "ActiveStreams" => {
+            json!({"conversationIds":["c"],"streams":[{"streamId":"s","conversationId":"c","startedAt":7}]})
+        }
+        "AuditEvent" => json!({"seq":3,"at":34,"kind":"created","subject":"w","bot":"b"}),
+        "BotChanged" => json!({"workspaceIds":["w"],"memoryPolicyChanged":true}),
+        "Compaction" => {
+            json!({"streamId":"s","conversationId":"c","stage":"done","beforeTokens":4,"afterTokens":2})
+        }
+        "ConversationChanged" => json!({"workspaceId":"w","conversationId":"c"}),
+        "DirectoryChanged" => json!({"dirPath":"sample","senderId":1,"workspaceId":"w"}),
+        "EditChanged" => {
+            json!({"workspaceId":"w","senderIds":["s",2],"kind":"saved","draftId":"d","revision":1})
+        }
+        "Grants" => json!({"workspaceId":"w","grantId":"g","decision":"revoke"}),
+        "HostNotification" => {
+            json!({"title":"Attention","body":"Review","id":"n","routePayload":{"kind":"chat","source":"bot","workspaceId":"w","conversationId":"c"}})
+        }
+        "MatterChanged" => json!({"workspaceId":"w","matterId":"m","revision":2}),
+        "PermissionSettled" => {
+            json!({"streamId":"s","toolCallIds":["t"],"granted":false,"reason":"cancelled"})
+        }
+        "ProvidersChanged" => json!({"reason":"updated","providerId":"p","updated":1}),
+        "Refreshed" => json!({"providerId":"p","refreshed":1}),
+        "Revision" => json!({"revision":4}),
+        "RuntimeEventPayload" => {
+            json!({"type":"contextAccounting","sessionId":"s","snapshot":{"model":"test","inputTokens":45}})
+        }
+        "StreamIdentity" => {
+            json!({"streamId":"s","conversationId":"c","streamRevision":5,"error":"cancelled"})
+        }
+        "TaskChanged" => {
+            json!({"reason":"updated","changedAt":"now","workspaceId":"w","taskId":"t"})
+        }
+        "WorkspacesChanged" => {
+            json!({"workspaces":[{"id":"w","path":"sample"}],"activeWorkspace":"w"})
+        }
+        "ApprovalDecision" => json!({"ok":true,"decision":"allow","resumed":true}),
+        "ArtifactRead" => {
+            json!({"ok":true,"version":1,"matterId":"m","sha256":"hash","text":"spec","totalBytes":4,"offset":0})
+        }
+        "BotListResponse" => json!({"ok":true,"items":[]}),
+        "BotRead" => json!({"ok":true,"changed":true,"messageId":"m"}),
+        "BotRetried" => json!({"ok":true,"turnId":"t","inputId":"i"}),
+        "BotSessionCancelled" => {
+            json!({"ok":true,"session":{"sessionId":"s","status":"cancelled"}})
+        }
+        "BotStopped" => json!({"ok":true,"turnId":"t","cancelled":true}),
+        "BranchList" => json!({"ok":true,"localBranches":[{"name":"main"}]}),
+        "ConversationCreated" => {
+            json!({"ok":true,"workspaceId":"w","conversationId":"c","logicalConversationId":"l"})
+        }
+        "ConversationPage" => {
+            json!({"ok":true,"messages":[{"id":"m","content":"sample","role":"assistant"}]})
+        }
+        "CorePingResult" => json!({"ok":true,"hostProbe":{"ok":true,"surface":"desktop"}}),
+        "DefaultBase" => json!({"ok":true,"baseRef":"main"}),
+        "Directory" => json!({"ok":true,"entries":[{"name":"file","isDir":false}]}),
+        "EditAcquired" => {
+            json!({"ok":true,"writer":{"viewId":"v","windowId":"w","generation":1,"token":"test","lease":1}})
+        }
+        "EditClosed" => json!({"ok":true}),
+        "EditDiscarded" => json!({"ok":false,"code":"CONFLICT"}),
+        "EditList" => json!({"ok":true,"drafts":[{"id":"d","revision":2,"text":"sample"}]}),
+        "EditOpen" => {
+            json!({"ok":true,"handle":{"viewId":"v","windowId":"w","generation":1,"draftId":"d"}})
+        }
+        "EditSaved" => {
+            json!({"ok":true,"saved":{"draftId":"d","revision":1,"updatedAt":"now","textVersion":"v"}})
+        }
+        "EditSubmitted" => {
+            json!({"ok":true,"live":true,"hasActualResult":false,"permissionElsewhere":true})
+        }
+        "FileContent" => {
+            json!({"ok":true,"content":"text","identity":{"resourceId":"r","contentVersion":"v"}})
+        }
+        "GitDiffResult" => json!({"ok":true,"status":"ok","diffText":"diff","untracked":["a"]}),
+        "GitOverview" => {
+            json!({"ok":true,"repos":[{"repoKey":"repo","branch":"main","ahead":1}],"defaultBases":{"repo":"main"}})
+        }
+        "GlobalRules" => json!({"ok":true,"content":"rules","revision":"digest"}),
+        "GlobalRulesSaved" => json!({"ok":true,"revision":"digest"}),
+        "GroupCancelled" => json!({"ok":true,"turnId":"t","cancelPending":true}),
+        "GroupChatListResponse" => json!({"ok":true,"items":[],"snapshotRevision":"s"}),
+        "GroupMutationResponse" => json!({"ok":true,"meta":{"id":"g","title":"chat"}}),
+        "GroupSent" => json!({"ok":true,"inputId":"i","seq":1}),
+        "GroupWindow" => json!({"ok":true,"events":[],"snapshotSeq":4,"latestSeq":4}),
+        "HandoffAction" => json!({"ok":true,"handled":true,"promoted":true}),
+        "InstallOutcome" => json!({"ok":true,"manifestId":"test","installedVersion":"1"}),
+        "Instances" => {
+            json!({"revision":1,"instances":[{"instanceId":"i","manifestId":"m","enabled":true}]})
+        }
+        "InteractiveRead" => {
+            json!({"ok":true,"state":{"revision":2,"fields":{"name":"test","active":true}}})
+        }
+        "ManifestCatalog" => {
+            json!({"manifests":[{"id":"m","displayName":"Test","transport":"acp_stdio"}]})
+        }
+        "MarkdownExport" => json!({"ok":true,"markdown":"sample"}),
+        "MatterChanges" => {
+            json!({"ok":true,"matterId":"m","events":[{"eventId":"e","payload":{"runId":"r","sessionId":"s"},"kind":"run_started","seq":3}]})
+        }
+        "MatterMutation" => {
+            json!({"ok":true,"matterId":"m","eventId":"e","revision":2,"deduped":false})
+        }
+        "MatterPreview" => json!({"ok":true,"closingBlockers":[],"revision":3}),
+        "McpFinish" => json!({"ok":true,"success":true}),
+        "MemoryResolution" => json!({"ok":true,"mutationId":"u","revision":"digest"}),
+        "MemorySwitches" => json!({"ok":true,"policy":{"workspaceId":"w","globalEnabled":true}}),
+        "OAuthCancelResult" => json!({"success":true}),
+        "ObligationDecision" => json!({"ok":true,"grantId":"g","decision":"allow"}),
+        "PageContent" => json!({"ok":true,"content":"sample"}),
+        "PageHistory" => json!({"ok":true,"items":[],"snapshotRevision":"digest"}),
+        "PageIndex" => json!({"ok":true,"pages":[{"id":"p","title":"sample"}]}),
+        "Prediction" => json!({"status":"ready","candidate":{"kind":"suffix","text":"sample"}}),
+        "PredictionCancelled" => json!({"ok":true,"cancelled":true,"requestId":"r"}),
+        "PreviewResult" => json!({"ok":true,"status":"ready","token":"t"}),
+        "ProfileUpdated" => json!({"ok":true,"profile":{"displayName":"Peer","kind":"global"}}),
+        "ProposalAction" => {
+            json!({"ok":true,"receipt":{"schemaVersion":1,"proposalId":"p","fingerprint":"digest","automationId":"r","automationName":"run","definitionVersion":2,"lifecycleStatus":"active"}})
+        }
+        "ReadAvatarResponse" => json!({"ok":true,"dataUrl":"data:test"}),
+        "ReadInlineCanvasResponse" => json!({"ok":true,"html":"<p>sample</p>"}),
+        "RoutineLaunch" => json!({"ok":true,"runId":"r","status":"started"}),
+        "RoutineMutation" => json!({"ok":true,"replayed":true}),
+        "RuleRevocation" => json!({"ok":true,"revision":2}),
+        "RuntimeSelected" => json!({"ok":true,"runtimeBinding":{"kind":"peer","instanceId":"i"}}),
+        "SkillInstallation" => json!({"ok":true,"installedSkillId":"s","scope":"global"}),
+        "SubmitInputResponse" => json!({"ok":true,"inputId":"i","turnId":"t"}),
+        "VaultRules" => json!({"ok":true,"items":[],"snapshotRevision":"v"}),
+        "WorktreeResolution" => {
+            json!({"ok":true,"matterId":"m","action":"keep","cleanupWorktree":false})
+        }
+        "ClassicConversationsListParams" => json!({"includeMessageCount":true}),
+        "Empty" => json!({}),
+        "ClassicLlmModelsListParams" => json!({"force":true,"id":"sample"}),
+        "ClassicLlmOauthCancelParams" => json!({"sessionId":"s"}),
+        "ClassicLlmOauthStartParams" => json!({"id":"sample"}),
+        "ClassicLlmProvidersRemoveParams" => json!({"id":"sample"}),
+        "ClassicLlmProvidersRemoveGroupParams" => json!({"groupId":"g"}),
+        "ClassicLlmProvidersSetDefaultParams" => json!({"id":"sample"}),
+        "ClassicLlmProvidersTestParams" => json!({"id":"sample"}),
+        "ClassicMcpConnectAndRegisterParams" => {
+            json!({"serverName":"sample","serverUrl":"https://example.invalid"})
+        }
+        "ClassicMcpOauthCancelParams" => json!({"sessionId":"s"}),
+        "ClassicMcpOauthFinishParams" => json!({"authorizationCode":"sample","serverId":"sample"}),
+        "ClassicMcpOauthStartParams" => json!({"serverId":"sample"}),
+        "ClassicMcpRefreshManifestParams" => json!({"serverId":"sample"}),
+        "ClassicMcpSetEnabledParams" => json!({"enabled":true,"serverId":"sample"}),
+        "ClassicSkillsListParams" => json!({}),
+        "ClassicSkillsDisableParams" => json!({"skillId":"sample"}),
+        "ClassicSkillsEnableParams" => json!({"skillId":"sample"}),
+        "ClassicSkillsQoderInstallParams" => json!({"slug":"sample","workspaceId":"w"}),
+        "ClassicSkillsQoderQueryParams" => json!({"page":1,"query":"sample"}),
+        "ClassicSkillsSkillhubInstallParams" => json!({"slug":"sample","workspaceId":"w"}),
+        "ClassicSkillsSkillhubQueryParams" => json!({"page":1,"query":"sample"}),
+        "ClassicUsageChannelBudgetParams" => json!({"groupId":"g"}),
+        "ClassicUsageStatsParams" => json!({"forceRefresh":false}),
+        "ClassicUsageDailyParams" => json!({"range":"30d"}),
+        "UsageSnapshotQueryParams" => {
+            json!({"window":"30d","includeDaily":true,"includeActivity":true})
+        }
+        "ComputerUseEmergencyStopParams" => json!({"version":1}),
+        "ComputerUsePolicyGetParams" => json!({"version":1}),
+        "Ping" => json!({"probeHost":true}),
+        "FsReadDirParams" => json!({"absPath":"sample","workspaceRoot":"sample"}),
+        "GitDiffParams" => {
+            json!({"comparison":"working_tree","relPath":"sample","workspaceRoot":"sample"})
+        }
+        "GitDiffRangeParams" => {
+            json!({"fromRef":"sample","toRef":"sample","workspaceRoot":"sample"})
+        }
+        "ArchiveGroupChatRequest" => {
+            json!({"groupChatId":"sample","operationId":"sample","expectedRevision":1})
+        }
+        "CancelGroupTurnRequest" => {
+            json!({"groupChatId":"sample","turnId":"sample","scope":"sample"})
+        }
+        "CreateGroupChatRequest" => {
+            json!({"operationId":"sample","title":"sample","memberBotIds":[]})
+        }
+        "SendGroupChatRequest" => {
+            json!({"groupChatId":"sample","operationId":"sample","inputId":"sample","text":"sample","onBusy":"sample"})
+        }
+        "UpdateGroupChatRequest" => {
+            json!({"groupChatId":"sample","operationId":"sample","expectedRevision":1,"patch":{}})
+        }
+        "GroupWindowRequest" => json!({"groupChatId":"sample","limit":1}),
+        "InputPredictionCancelParams" => json!({"composerInstanceId":"sample"}),
+        "LocaleSetParams" => json!({"locale":"en-US"}),
+        "MemoryCandidatesResolveParams" => {
+            json!({"action":"accept","candidateId":"sample","workspaceId":"w"})
+        }
+        "PageGetParams" => json!({"pageId":"sample","revision":1}),
+        "PageListParams" => json!({"ownerBotId":"sample"}),
+        "PageRevisionsParams" => json!({"pageId":"sample"}),
+        "Workspace" => json!({"workspaceId":"sample"}),
+        "ProjectAccessUpdateParams" => json!({"accessLevel":"ask_before_local","workspaceId":"w"}),
+        "ProjectBotActHandoffCardParams" => {
+            json!({"action":"accept","handoffId":"sample","workspaceId":"w"})
+        }
+        "ProjectBotCancelSessionParams" => {
+            json!({"reason":"sample","sessionId":"s","workspaceId":"w"})
+        }
+        "CreateBot" => json!({"kind":"sample","displayName":"sample"}),
+        "DecideApprovalRequest" => {
+            json!({"workspaceId":"sample","approvalId":"sample","decision":"sample"})
+        }
+        "DecideObligationRequest" => {
+            json!({"workspaceId":"sample","grantId":"sample","decision":"sample"})
+        }
+        "ProjectBotGlobalPreferencesUpdateParams" => json!({"pinned":true,"visible":true}),
+        "ProjectBotMarkReadParams" => json!({"workspaceId":"w"}),
+        "ProjectBotNewConversationParams" => json!({"workspaceId":"w"}),
+        "ReadConversationRequest" => json!({"workspaceId":"sample"}),
+        "ProjectBotRetryParams" => json!({"turnId":"sample","workspaceId":"w"}),
+        "ProjectBotSearchParams" => json!({"query":"sample","workspaceId":"w"}),
+        "ProjectBotStopResponseParams" => json!({"turnId":"sample","workspaceId":"w"}),
+        "SubmitInputRequest" => {
+            json!({"workspaceId":"sample","inputId":"sample","surface":"sample","text":"sample"})
+        }
+        "ProjectGitBranchesParams" => json!({"repoKey":"sample","workspaceId":"w"}),
+        "ProjectGitOverviewParams" => json!({"workspaceId":"w"}),
+        "ProjectGitSetDefaultBaseParams" => {
+            json!({"baseRef":"main","repoKey":"sample","workspaceId":"w"})
+        }
+        "ProjectGitStatusParams" => json!({"workspaceId":"w"}),
+        "ReadInlineCanvasRequest" => json!({"workspaceId":"sample","file":"sample"}),
+        "ProjectMatterClosePreviewParams" => json!({"matterId":"m","version":1,"workspaceId":"w"}),
+        "ProjectMatterExportMarkdownParams" => {
+            json!({"matterId":"m","version":1,"workspaceId":"w"})
+        }
+        "ProjectMatterListParams" => json!({"version":1,"workspaceId":"w"}),
+        "ProjectMatterReopenParams" => {
+            json!({"briefRevision":1,"matterId":"m","operationId":"sample","reason":"sample","revision":1,"version":1,"workspaceId":"w"})
+        }
+        "ProjectMatterRetryFinalizationParams" => {
+            json!({"matterId":"m","operationId":"sample","version":1,"workspaceId":"w"})
+        }
+        "ProjectMemoryListParams" => json!({"workspaceId":"w"}),
+        "ProjectMemorySetSwitchesParams" => {
+            json!({"globalEnabled":true,"projectEnabled":true,"workspaceId":"w"})
+        }
+        "ProjectWorktreeHandoffResolveParams" => {
+            json!({"action":"sample","matterId":"sample","operationId":"sample","workspaceId":"sample"})
+        }
+        "RemoteAccessRevokeDeviceParams" => json!({"deviceId":"sample"}),
+        "RoutineDeleteParams" => {
+            json!({"expectedRevision":1,"operationId":"sample","routineId":"sample"})
+        }
+        "RoutineProposalActParams" => {
+            json!({"action":"sample","conversationId":"sample","proposalId":"sample","fingerprint":"sample"})
+        }
+        "RoutineRunNowParams" => {
+            json!({"expectedRevision":1,"operationId":"sample","routineId":"sample"})
+        }
+        "RoutineSetRuntimePausedParams" => json!({"paused":true}),
+        "RoutineToggleParams" => {
+            json!({"enabled":true,"expectedRevision":1,"operationId":"sample","routineId":"sample"})
+        }
+        "RuntimeInstallParams" => json!({"manifestId":"m"}),
+        "RuntimeInstancesProbeParams" => json!({"all":true}),
+        "RuntimeInstancesSetDefaultParams" => json!({"expectedRevision":1,"instanceId":"i"}),
+        "RuntimePoolReleaseParams" => json!({"all":true}),
+        "RuntimeProbeParams" => json!({"kind":"peer"}),
+        "VaultRulesRevokeParams" => {
+            json!({"expectedRevision":1,"operationId":"sample","ruleId":"sample"})
+        }
+        "IngestAttachmentParams" => json!({"workspaceId":"w","path":"sample.txt"}),
+        "IngestAttachmentResult" => json!({"ok":true}),
+        "ClassicChatReattachParams" => json!({"conversationId":"c"}),
+        "Option<ClassicChatReattachResult>" => {
+            json!({"conversationId":"c","streamId":"worker-1","isStreaming":true})
+        }
+        "ClassicConversationGetParams" => json!({"id":"c","limit":48}),
+        "Option<ClassicConversationWindow>" => {
+            json!({"meta":{"id":"c"},"window":[],"hasMore":false})
+        }
+        "UninstallMcpParams" => json!({"serverId":"m"}),
+        "UninstallMcpResult" => json!({"ok":true}),
+        "UninstallSkillParams" => json!({"skillId":"s"}),
+        "UninstallSkillResult" => json!({"ok":true}),
+        "UploadSkillZipParams" => json!({"zipBase64":"UEs=","scope":"global"}),
+        "GroupBoundary" => json!({"groupChatId":"g","operationId":"op"}),
+        "MemoryCandidatesResult" => json!({"ok":true,"items":[]}),
+        "BotDetailResult" => json!({"ok":true,"path":"/tmp"}),
+        "GetSessionParams" => json!({"sessionId":"s"}),
+        "BotSessionDetailResult" => json!({"ok":true}),
+        "BotHostConfigureParams" => json!({"enabled":true}),
+        "BotHostStatusResult" => json!({"enabled":true,"ok":true}),
+        "ReadInputImageParams" => {
+            json!({"workspaceId":"w","blobDigest":"abc","mimeType":"image/png"})
+        }
+        "ReadInputImageResult" => json!({"ok":true}),
+        "RebindFolderParams" => json!({"workspaceId":"w","workspacePath":"/tmp"}),
+        "RebindFolderResult" => json!({"ok":true}),
+        "RequestClaimClosureParams" => json!({"workspaceId":"w","sessionId":"s"}),
+        "ClaimClosureResult" => json!({"ok":true}),
+        "FencedCheckoutsResult" => json!({"ok":true,"candidates":[]}),
+        "OwnerRemoveCheckoutParams" => {
+            json!({"workspaceId":"w","worktreeId":"wt","ownerConfirmedNoLiveProcess":true,"allowDirty":false,"removeDirectory":true})
+        }
+        "OwnerCheckoutResult" => json!({"ok":true}),
+        "RoutineRunsParams" => json!({"routineId":"r","limit":10}),
+        "RoutineRunsResult" => json!({"ok":true,"items":[]}),
+        "crate::runtime_manifest::RuntimeInstanceMutationInput" => {
+            json!({"expectedRevision":1,"instanceId":"i"})
+        }
+        "crate::runtime_manifest::RuntimeInstanceUpsertInput" => {
+            json!({"expectedRevision":1,"instance":{"instanceId":"i","manifestId":"codex","displayName":"Codex","enabled":true,"authMode":"byos","idleReleaseMinutes":5}})
+        }
+        "VaultRulesListParams" => json!({}),
+        "LoginPlanParams" => json!({"instanceId":"i","expectedRevision":1}),
+        "LoginPlanResult" => {
+            json!({"instanceId":"i","manifestId":"codex","revision":1,"program":"/usr/bin/codex","args":["auth"],"env":{}})
+        }
+        "OpenLoginTerminalResult" => json!({"opened":true,"revision":2,"requiresReprobe":true}),
+        "MemoryForgetParams" => json!({"workspaceId":"w","id":"m"}),
+        "ConfirmPairingParams" => {
+            json!({"pairingId":"p","confirmationId":"c","fingerprint":"123456","approve":true})
+        }
+        "ConfirmPairingResult" => json!({"ok":true,"confirmationId":"c"}),
+        "PendingConfirmationsResult" => json!({"pendingConfirmations":[]}),
+        "GroupGetParams" => json!({"groupChatId":"g"}),
+        "GroupGetResult" => json!({"ok":true,"latestSeq":1}),
+        "RosterViewResult" => json!({"ok":true,"workspaceId":"w","revision":1,"items":[]}),
+        "RosterPatchParams" => json!({"workspaceId":"w","expectedRevision":1,"items":[]}),
+        "RosterPatchResult" => json!({"ok":true,"changed":true,"replayed":false}),
+        "ListApprovalsParams" => json!({"workspaceId":"w"}),
+        "ListApprovalsResult" => json!({"ok":true,"approvals":[]}),
+        "ListObligationGrantsParams" => json!({"workspaceId":"w"}),
+        "ListObligationGrantsResult" => json!({"ok":true,"grants":[]}),
+        "BotHostStatusParams" => json!({"workspaceId":"w"}),
+        "BotHostStatusFullResult" => json!({"enabled":true,"ok":true}),
+        "ProjectionActionParams" => {
+            json!({"workspaceId":"w","botId":"b","logicalConversationId":"l","operationId":"op","actionId":"act","expectedVersion":1})
+        }
+        "ProjectionActionResult" => json!({"status":"committed"}),
+        "VerifySessionParams" => {
+            json!({"workspaceId":"w","sessionId":"s","operationId":"op","expectedVersion":1,"expectedResultId":"r"})
+        }
+        "VerifySessionResult" => json!({"ok":true}),
+        "MatterCommentParams" => {
+            json!({"workspaceId":"w","matterId":"m","operationId":"op","version":1,"body":"note"})
+        }
+        "CoordinationLogParams" => json!({"workspaceId":"w"}),
+        "CoordinationLogResult" => json!({"ok":true,"items":[]}),
+        "SubmitCoordinationDecisionParams" => {
+            json!({"workspaceId":"w","requestId":"r","expectedRevision":1,"actionKind":"answer","actorRef":"user:desktop","inputId":"in"})
+        }
+        "SubmitCoordinationDecisionResult" => json!({"ok":true}),
+        "DocumentRefLookupParams" => {
+            json!({"reference":{"workspaceId":"w","kind":"file","path":"a"}})
+        }
+        "ResolveDocumentResult" => json!({"ok":true,"target":"/tmp/a","root":"/tmp"}),
+        "ReadImageDataUrlResult" => json!({"ok":true,"dataUrl":"data:image/png;base64,AA=="}),
+        _ => panic!("Missing fixture for {name}"),
+    }
+}
+
+pub fn check<T: Serialize + DeserializeOwned>(name: &str) -> Value {
+    let fixture = example(name);
+    let typed =
+        serde_json::from_value::<T>(fixture.clone()).unwrap_or_else(|err| panic!("{name}: {err}"));
+    let bytes = serde_json::to_vec(&typed).unwrap();
+    let canonical: Value = serde_json::from_slice(&bytes).unwrap();
+    fn retained(path: &str, input: &Value, output: &Value) {
+        match (input, output) {
+            (Value::Object(before), Value::Object(after)) => {
+                for (k, v) in before {
+                    // A nullable optional field can canonicalize null to absence.
+                    if v.is_null() && !after.contains_key(k) {
+                        continue;
+                    }
+                    retained(&format!("{path}.{k}"), v, &after[k]);
+                }
+            }
+            (Value::Array(before), Value::Array(after)) => {
+                assert_eq!(before.len(), after.len(), "{path}");
+                for (i, (v, w)) in before.iter().zip(after).enumerate() {
+                    retained(&format!("{path}[{i}]"), v, w);
+                }
+            }
+            _ => assert_eq!(input, output, "{path}"),
+        }
+    }
+    retained(name, &fixture, &canonical);
+    if let Value::Object(obj) = &canonical {
+        assert!(obj.keys().all(|k| !k.contains('_')), "{name}");
+    }
+    assert_eq!(
+        canonical,
+        json!(serde_json::from_value::<T>(canonical.clone()).unwrap()),
+        "{name}"
+    );
+    canonical
+}
+
+pub fn event<N: NotificationSpec>(name: &str) {
+    let canonical = check::<N::Payload>(name);
+    let encoded = serde_json::to_vec(&canonical).unwrap();
+    let input = serde_json::from_slice(&encoded).unwrap();
+    let decoded = decode_notification::<N>(N::METHOD, input).unwrap();
+    assert_eq!(canonical, json!(decoded), "{}", N::METHOD);
+    assert!(decode_notification::<N>("invalid", canonical).is_err());
+}

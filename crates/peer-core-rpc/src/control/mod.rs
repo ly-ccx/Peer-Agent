@@ -25,7 +25,7 @@ pub(crate) fn local_only(method: &str) -> bool {
             | "bus.inbox"
             | "bus.reply"
             | "project.matter.spec_write"
-            | "project.worktree.handoff_resolve"
+            | peer_contract::registry::PROJECT_WORKTREE_HANDOFF_RESOLVE
             | "bus.host_lease_request"
             | "bus.host_lease_release"
             | "bus.host_lease_status"
@@ -33,7 +33,7 @@ pub(crate) fn local_only(method: &str) -> bool {
             | "project.matter.ask_gate"
             | "project.matter.answer_gate"
             | "project.memory.export"
-            | "project.inline_canvas.read"
+            | peer_contract::registry::PROJECT_INLINE_CANVAS_READ
             | "project.bot.read_input_image"
             | "attachments.ingest_path"
     ) || [

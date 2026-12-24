@@ -39,8 +39,13 @@ impl EngineEditor {
             (installing,s.probing_instance.as_ref()==Some(&id))
         })).unwrap_or_default();
         let probing = manual_probe || entry.probe_state == "probing";
-        let saved = dir.configured.iter().find(|r| r["instanceId"] == id);
-        let row = saved.cloned().unwrap_or_else(|| discovered(entry));
+        let saved = dir
+            .configured
+            .iter()
+            .find(|r| r.instance_id.as_deref() == Some(id.as_str()));
+        let row = saved
+            .and_then(|r| serde_json::to_value(r).ok())
+            .unwrap_or_else(|| discovered(entry));
         let edit: Rc<dyn Fn()> = Rc::new(move || {
             custom_name.set(row["displayName"].as_str().unwrap_or_default().into());
             custom_cmd.set(row["binaryPath"].as_str().unwrap_or_default().into());
@@ -114,7 +119,7 @@ impl EngineEditor {
         if entry.admitted
             && !entry.is_builtin
             && guide.login_hint.is_some()
-            && saved.is_some_and(|r| r["authMode"] == "byos")
+            && saved.is_some_and(|r| r.auth_mode.as_deref() == Some("byos"))
             && let Some(b) = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
         {
             let copy = b.clone();
@@ -175,7 +180,7 @@ impl EngineEditor {
         }
         let name = entry.display_name.clone();
         let managed = saved
-            .and_then(|row| row["binaryPath"].as_str())
+            .and_then(|row| row.binary_path.as_deref())
             .is_some_and(|p| {
                 p.replace('\\', "/")
                     .contains(&format!("/runtimes/managed/{manifest}/"))

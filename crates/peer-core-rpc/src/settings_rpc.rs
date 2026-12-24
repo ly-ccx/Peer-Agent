@@ -925,15 +925,21 @@ pub(crate) async fn broadcast_settings_changed(
     settings: &Value,
 ) {
     let mirror = build_sync_mirror(settings);
+    let (Some(settings), Some(partial), Some(mirror)) = (
+        crate::server::event_record(settings.clone()),
+        crate::server::event_record(Value::Object(partial)),
+        crate::server::event_record(mirror),
+    ) else {
+        return;
+    };
     let _ = ctx
         .peer
-        .notify(
-            "settings.changed",
-            json!({
-                "partial": Value::Object(partial),
-                "settings": settings,
-                "mirror": mirror,
-            }),
+        .emit::<peer_contract::registry::SettingsChangedSpec>(
+            peer_contract::events::SettingsChanged {
+                settings,
+                partial,
+                mirror: Some(mirror),
+            },
         )
         .await;
 }
@@ -1468,16 +1474,21 @@ pub(crate) async fn handle_settings_import(
             ctx.session().set_locale(locale_str);
         }
         broadcast_settings_changed(ctx, Map::new(), &next).await;
-        let _ = ctx
-            .peer
-            .notify(
-                "workspaces.changed",
-                json!({
-                    "workspaces": next.get("workspaces").cloned().unwrap_or_else(|| json!([])),
-                    "activeWorkspace": next.get("activeWorkspace").cloned().unwrap_or(Value::Null),
-                }),
-            )
-            .await;
+        if let Some(rows) = crate::server::event_record(
+            next.get("workspaces")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(vec![])),
+        ) {
+            let _ = ctx
+                .peer
+                .emit::<peer_contract::registry::WorkspacesChangedSpec>(
+                    peer_contract::events::WorkspacesChanged {
+                        workspaces: rows,
+                        active_workspace: next["activeWorkspace"].as_str().map(str::to_owned),
+                    },
+                )
+                .await;
+        }
     }
 
     Ok(outcome)

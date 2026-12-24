@@ -9,7 +9,7 @@ pub(crate) async fn handle(method: &str, params: Value) -> Result<Value, RpcErro
         ));
     }
     match method {
-        "sandbox.status" => {
+        peer_contract::registry::SANDBOX_STATUS => {
             let tier = match params.get("permissionTier") {
                 None => RuntimePermissionTranslator::Ask,
                 Some(Value::String(tier))
@@ -24,7 +24,7 @@ pub(crate) async fn handle(method: &str, params: Value) -> Result<Value, RpcErro
             };
             Ok(RuntimeSandboxFacade::status(tier).await)
         }
-        "sandbox.hooks.list" => Ok(RuntimeSandboxFacade::hooks()),
+        peer_contract::registry::SANDBOX_HOOKS_LIST => Ok(RuntimeSandboxFacade::hooks()),
         _ => Err(RpcError::method_not_found(method)),
     }
 }

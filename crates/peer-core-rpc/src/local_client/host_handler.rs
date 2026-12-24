@@ -347,7 +347,7 @@ impl DefaultReverseHostHandler {
             methods.push("host.openExternal".to_owned());
         }
         if self.notification_show.is_some() {
-            methods.push("host.notification.show".to_owned());
+            methods.push(peer_contract::registry::HOST_NOTIFICATION_SHOW.to_owned());
         }
         if self.browser_handler.is_some() {
             methods.push("host.browser.*".to_owned());
@@ -405,10 +405,12 @@ impl ReverseHostHandler for DefaultReverseHostHandler {
             });
         }
 
-        if method == "host.notification.show" {
+        if method == peer_contract::registry::HOST_NOTIFICATION_SHOW {
             let Some(handler) = self.notification_show.clone() else {
                 return Box::pin(async {
-                    Err(RpcError::method_not_found("host.notification.show"))
+                    Err(RpcError::method_not_found(
+                        peer_contract::registry::HOST_NOTIFICATION_SHOW,
+                    ))
                 });
             };
             let Some(event) = HostNotificationEvent::from_notification(method, &params) else {
@@ -492,7 +494,10 @@ pub struct HostLeaseEvent {
 
 impl HostLeaseEvent {
     pub fn from_notification(method: &str, params: &Value) -> Option<Self> {
-        if !matches!(method, "lease.changed" | "host.lease" | "host.yield") {
+        if !matches!(
+            method,
+            peer_contract::registry::LEASE_CHANGED | "host.lease" | "host.yield"
+        ) {
             return None;
         }
         let kind = params
@@ -533,8 +538,8 @@ impl OAuthPromptEvent {
     /// Attempts to decode an OAuth prompt notification emitted by Peer Core.
     pub fn from_notification(method: &str, params: &Value) -> Option<Self> {
         let domain = match method {
-            "llm.oauth.prompt" => "llm",
-            "mcp.oauth.prompt" => "mcp",
+            peer_contract::registry::LLM_OAUTH_PROMPT => "llm",
+            peer_contract::registry::MCP_OAUTH_PROMPT => "mcp",
             "oauth.prompt" => "oauth",
             _ => return None,
         };
@@ -594,7 +599,7 @@ pub struct HostNotificationEvent {
 impl HostNotificationEvent {
     /// Attempts to decode a `host.notification.show` notification emitted by Peer Core.
     pub fn from_notification(method: &str, params: &Value) -> Option<Self> {
-        if method != "host.notification.show" {
+        if method != peer_contract::registry::HOST_NOTIFICATION_SHOW {
             return None;
         }
         let obj = params.as_object()?;

@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+use crate::rpc::types::{BotPresentation, SessionPresentation};
+
 use std::{collections::HashSet, rc::Rc};
 
 use nsh_core::{

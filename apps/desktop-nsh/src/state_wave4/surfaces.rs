@@ -34,7 +34,7 @@ pub(super) async fn skills(rpc: &PeerRpcClient, b: &RuntimeBridge) {
         }
     }
     match rpc.domain_skills(&paths).await {
-        Ok(v) if v.is_array() || v["items"].is_array() => {
+        Ok(v) => {
             b.update_snapshot(|s| s.capabilities.installed_skills = decode_installed_skills(&v))
         }
         _ => b.update_snapshot(|s| {
@@ -48,10 +48,6 @@ pub(crate) async fn refresh_automations(rpc: &PeerRpcClient, b: &RuntimeBridge) 
         b.update_snapshot(|s| s.command_error = Some("无法读取自动化列表".into()));
         return;
     };
-    if !v["items"].is_array() {
-        b.update_snapshot(|s| s.command_error = Some("自动化列表暂不可用".into()));
-        return;
-    }
     let mut routines = decode_routines_list(&v);
     let snap = b.snapshot();
     for item in &mut routines {
@@ -73,8 +69,8 @@ pub(crate) async fn refresh_automations(rpc: &PeerRpcClient, b: &RuntimeBridge) 
         if let Ok(rows) = proposals {
             s.automations.proposals = crate::rpc::automations::active_proposals(&rows);
         }
-        if let Some(v) = v["globallyPaused"].as_bool() {
-            s.automations.scheduler_paused = v;
+        if let Some(paused) = v.globally_paused {
+            s.automations.scheduler_paused = paused;
         }
     });
     let mut runs = Vec::new();
@@ -83,19 +79,19 @@ pub(crate) async fn refresh_automations(rpc: &PeerRpcClient, b: &RuntimeBridge) 
             b.update_snapshot(|s| s.command_error = Some("运行记录刷新失败，请重试。".into()));
             return;
         };
-        let Some(rows) = v["items"].as_array() else {
+        let Some(rows) = v.items.as_deref() else {
             b.update_snapshot(|s| s.command_error = Some("运行记录暂不可用，请重试。".into()));
             return;
         };
         {
             for run in rows {
-                let status = run["status"].as_str().unwrap_or_default();
+                let status = run.status.as_str();
                 runs.push(AutomationRunRecord {
-                    run_id: run["id"].as_str().unwrap_or_default().into(),
+                    run_id: run.id.clone(),
                     routine_id: item.id.clone(),
                     routine_title: item.title.clone(),
                     status: status.into(),
-                    started_at: run["scheduledFor"].as_str().unwrap_or_default().into(),
+                    started_at: run.scheduled_for.clone(),
                     duration_label: match status {
                         "queued" => "已排队",
                         "preparing" => "准备中",
@@ -111,7 +107,7 @@ pub(crate) async fn refresh_automations(rpc: &PeerRpcClient, b: &RuntimeBridge) 
                         _ => "等待处理",
                     }
                     .into(),
-                    summary: run["summary"].as_str().unwrap_or_default().into(),
+                    summary: run.summary.clone().unwrap_or_default(),
                 })
             }
         }
@@ -128,37 +124,38 @@ async fn market(rpc: PeerRpcClient, b: Arc<RuntimeBridge>, qoder: bool) {
     } else {
         rpc.skills_skillhub_query("", 1).await
     };
-    let rows = result.as_ref().ok().and_then(|v| v["items"].as_array());
+    let rows = result.as_ref().ok().map(|v| v.items.as_slice());
     let items = rows
         .into_iter()
         .flatten()
         .filter_map(|r| {
             let slug = if qoder {
-                r["skillId"].as_str()?.into()
+                r.skill_id.clone()?
             } else {
                 json!([
-                    r["namespace"].as_str()?,
-                    r["slug"].as_str()?,
-                    r["version"].as_str()?
+                    r.namespace.as_deref()?,
+                    r.slug.as_deref()?,
+                    r.version.as_deref()?
                 ])
                 .to_string()
             };
-            let desc = r["description"].as_str().unwrap_or_default();
+            let desc = r.description.as_deref().unwrap_or_default();
             Some(MarketplaceSkillItem {
                 slug,
-                name: r["name"].as_str()?.into(),
+                name: r.name.clone().unwrap_or_default(),
                 summary: desc.into(),
                 detail_markdown: desc.into(),
-                author: r[if qoder { "author" } else { "ownerName" }]
-                    .as_str()
-                    .unwrap_or_default()
-                    .into(),
+                author: if qoder {
+                    r.author.as_deref()
+                } else {
+                    r.owner_name.as_deref()
+                }
+                .unwrap_or_default()
+                .into(),
                 market_source: if qoder { "Qoder" } else { "SkillHub" }.into(),
                 downloads_label: format!(
                     "{} 次安装",
-                    r[if qoder { "installCount" } else { "downloads" }]
-                        .as_u64()
-                        .unwrap_or_default()
+                    if qoder { r.install_count } else { r.downloads }.unwrap_or_default()
                 ),
                 ..Default::default()
             })
@@ -224,7 +221,7 @@ pub(super) async fn handle(rpc: &PeerRpcClient, b: &Arc<RuntimeBridge>, cmd: &Ap
                     || rpc
                         .update_bot_profile(json!({"workspaceId":id,"avatarParts":parts}))
                         .await
-                        .is_ok_and(|v| v["ok"] == true);
+                        .is_ok_and(|v| v.ok);
                 if reload(rpc, b, &id).await {
                     b.send_ui_command(AppCommand::SetOnboardingModalOpen(false));
                     b.send_ui_command(AppCommand::SelectWorkspace(id.clone()));
@@ -247,12 +244,7 @@ pub(super) async fn handle(rpc: &PeerRpcClient, b: &Arc<RuntimeBridge>, cmd: &Ap
             }
         }
         AppCommand::RebindFolder(id, path) => {
-            if rpc
-                .rebind_folder(id, path)
-                .await
-                .is_ok_and(|v| v["ok"] == true)
-                && reload(rpc, b, id).await
-            {
+            if rpc.rebind_folder(id, path).await.is_ok_and(|v| v.ok) && reload(rpc, b, id).await {
                 b.update_snapshot(|s| {
                     s.workbench_workspaces.remove(id);
                 });
@@ -266,7 +258,7 @@ pub(super) async fn handle(rpc: &PeerRpcClient, b: &Arc<RuntimeBridge>, cmd: &Ap
             let done = rpc
                 .routine_delete(id, *rev, &next_operation_id("delete"))
                 .await
-                .is_ok_and(|v| v["ok"] == true && v["routine"]["archived"] == true);
+                .is_ok_and(|v| v.ok && v.routine.is_some_and(|r| r.archived));
             refresh_automations(rpc, b).await;
             done.then_some(()).ok_or("删除未确认，请核对最新任务状态。")
         }
@@ -274,17 +266,16 @@ pub(super) async fn handle(rpc: &PeerRpcClient, b: &Arc<RuntimeBridge>, cmd: &Ap
             let done = rpc
                 .uninstall_skill(id, path.as_deref())
                 .await
-                .is_ok_and(|v| v["ok"] == true);
+                .is_ok_and(|v| v.ok == Some(true));
             skills(rpc, b).await;
             done.then_some(())
                 .ok_or("卸载未确认，请检查技能是否由项目管理。")
         }
         AppCommand::UninstallServer(id) => {
-            let done = rpc.uninstall_server(id).await.is_ok_and(|v| {
-                v["servers"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().all(|r| r["id"] != *id))
-            });
+            let done = rpc
+                .uninstall_server(id)
+                .await
+                .is_ok_and(|v| v.servers.is_some_and(|a| a.iter().all(|r| r.id != *id)));
             refresh_servers(rpc, b).await;
             done.then_some(()).ok_or("服务卸载未确认，请刷新后重试。")
         }
@@ -304,17 +295,23 @@ pub(super) async fn handle(rpc: &PeerRpcClient, b: &Arc<RuntimeBridge>, cmd: &Ap
             let done = rpc
                 .upload_skill(bytes.clone(), path.clone())
                 .await
-                .is_ok_and(|v| v["skillId"].is_string());
+                .is_ok_and(|v| v.skill_id.is_some());
             skills(rpc, b).await;
             done.then_some(())
                 .ok_or("导入失败，请检查技能包和目标目录。")
         }
         AppCommand::ForgetMemory(ws, id) => {
             let done = rpc
-                .inner()
-                .request("project.memory.forget", json!({"workspaceId":ws,"id":id}))
+                .call::<peer_contract::registry::ProjectMemoryForget>(
+                    &peer_contract::responses::MemoryForgetParams {
+                        workspace_id: ws.clone(),
+                        id: id.clone(),
+                        reason: None,
+                        explicit_governance: None,
+                    },
+                )
                 .await
-                .is_ok_and(|v| v["ok"] == true);
+                .is_ok_and(|v| v.ok == Some(true));
             refresh_memory(rpc, b, ws.clone()).await;
             done.then_some(()).ok_or("未能移除记忆，请刷新后重试。")
         }

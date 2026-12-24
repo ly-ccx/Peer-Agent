@@ -2,6 +2,7 @@
 //! silent refresh and `models.dev` pricing backfill) and interactive OAuth sessions
 //! (ChatGPT PKCE + Grok Device Flow).
 use crate::{protocol::RpcError, server::PeerHub};
+use peer_contract::events::{OAuthEvent, TimeStamp};
 use peer_runtime::{
     CancellationToken, model_auth,
     model_config::{catalog_data, connectivity, crud, models_catalog},
@@ -37,7 +38,7 @@ impl Drop for ResetFlagGuard {
 struct ActiveOAuthSession {
     session_id: String,
     cancel: CancellationToken,
-    prompt: Option<Value>,
+    prompt: Option<OAuthEvent>,
     done: Arc<Notify>,
 }
 
@@ -143,22 +144,23 @@ impl LlmCoordinator {
                 let count = refreshed_ids.len();
                 for provider_id in &refreshed_ids {
                     let _ = hub
-                        .broadcast_notification(
-                            "llm.oauth.refreshed",
-                            json!({
-                                "providerId": provider_id,
-                                "refreshed": count,
-                            }),
+                        .emit::<peer_contract::registry::LlmOauthRefreshed>(
+                            peer_contract::events::Refreshed {
+                                provider_id: provider_id.to_string(),
+                                refreshed: count,
+                            },
                         )
                         .await;
                 }
                 let _ = hub
-                    .broadcast_notification(
-                        "llm.providers.changed",
-                        json!({
-                            "reason": "oauth_refreshed",
-                            "refreshed": count,
-                        }),
+                    .emit::<peer_contract::registry::LlmProvidersChanged>(
+                        peer_contract::events::ProvidersChanged {
+                            reason: "oauth_refreshed".into(),
+                            id: None,
+                            provider_id: None,
+                            updated: None,
+                            refreshed: Some(count),
+                        },
                     )
                     .await;
             }
@@ -190,12 +192,14 @@ impl LlmCoordinator {
                 && result.get("updated").and_then(Value::as_u64).unwrap_or(0) > 0
             {
                 let _ = hub
-                    .broadcast_notification(
-                        "llm.providers.changed",
-                        json!({
-                            "reason": "pricing_backfill",
-                            "updated": result["updated"],
-                        }),
+                    .emit::<peer_contract::registry::LlmProvidersChanged>(
+                        peer_contract::events::ProvidersChanged {
+                            reason: "pricing_backfill".into(),
+                            id: None,
+                            provider_id: None,
+                            updated: result["updated"].as_u64(),
+                            refreshed: None,
+                        },
                     )
                     .await;
             }
@@ -207,6 +211,7 @@ impl LlmCoordinator {
             .lock()
             .ok()
             .and_then(|guard| guard.as_ref().and_then(|s| s.prompt.clone()))
+            .map(|p| json!(p))
             .unwrap_or(Value::Null)
     }
 
@@ -344,7 +349,7 @@ impl LlmCoordinator {
             });
         }
 
-        let (prompt_tx, prompt_rx) = oneshot::channel::<Result<Value, String>>();
+        let (prompt_tx, prompt_rx) = oneshot::channel::<Result<OAuthEvent, String>>();
         let active_slot = Arc::clone(&self.active_oauth);
         let task_session_id = session_id.clone();
         let task_provider_id = existing_id.clone();
@@ -372,21 +377,16 @@ impl LlmCoordinator {
                 &task_auth,
                 &cancel,
                 move |prompt| {
-                    let mut payload = Map::new();
-                    payload.insert("sessionId".into(), json!(present_session));
-                    if let Some(ref pid) = present_provider {
-                        payload.insert("providerId".into(), json!(pid));
-                    }
-                    payload.insert("authMethod".into(), json!(present_auth));
-                    payload.insert("flow".into(), json!(flow));
-                    payload.insert("authorizationUrl".into(), json!(prompt.authorization_url));
-                    if let Some(ref code) = prompt.user_code {
-                        payload.insert("userCode".into(), json!(code));
-                    }
-                    if let Some(ref exp) = prompt.expires_at {
-                        payload.insert("expiresAt".into(), json!(exp));
-                    }
-                    let val = Value::Object(payload);
+                    let val = OAuthEvent {
+                        session_id: present_session.clone(),
+                        provider_id: present_provider.clone(),
+                        auth_method: Some(present_auth.clone()),
+                        flow: Some(flow.into()),
+                        authorization_url: Some(prompt.authorization_url.clone()),
+                        user_code: prompt.user_code.clone(),
+                        expires_at: prompt.expires_at.clone().map(TimeStamp::Iso),
+                        ..Default::default()
+                    };
                     if let Ok(mut guard) = present_slot.lock()
                         && let Some(active) = guard.as_mut()
                         && active.session_id == present_session
@@ -402,14 +402,15 @@ impl LlmCoordinator {
                 },
                 move || {
                     let hub = Arc::clone(&auth_hub);
-                    let payload = json!({
-                        "sessionId": auth_session,
-                        "providerId": auth_provider,
-                        "authMethod": auth_method_cb,
-                    });
+                    let event = OAuthEvent {
+                        session_id: auth_session.clone(),
+                        provider_id: auth_provider.clone(),
+                        auth_method: Some(auth_method_cb.clone()),
+                        ..Default::default()
+                    };
                     tokio::spawn(async move {
                         let _ = hub
-                            .broadcast_notification("llm.oauth.authorized", payload)
+                            .emit::<peer_contract::registry::LlmOauthAuthorized>(event)
                             .await;
                     });
                 },
@@ -434,23 +435,29 @@ impl LlmCoordinator {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
-                    let mut completed = Map::new();
-                    completed.insert("sessionId".into(), json!(task_session_id));
-                    completed.insert("providerId".into(), json!(provider_id));
-                    completed.insert("provider".into(), result.provider);
-                    if let Some(models) = result.models {
-                        completed.insert("models".into(), Value::Array(models));
+                    if let Some(provider) = crate::server::event_record(result.provider) {
+                        let event = OAuthEvent {
+                            session_id: task_session_id,
+                            provider_id: Some(provider_id.clone()),
+                            provider: Some(provider),
+                            models: result
+                                .models
+                                .and_then(|m| crate::server::event_record(Value::Array(m))),
+                            ..Default::default()
+                        };
+                        let _ = task_hub
+                            .emit::<peer_contract::registry::LlmOauthCompleted>(event)
+                            .await;
                     }
                     let _ = task_hub
-                        .broadcast_notification("llm.oauth.completed", Value::Object(completed))
-                        .await;
-                    let _ = task_hub
-                        .broadcast_notification(
-                            "llm.providers.changed",
-                            json!({
-                                "reason": "oauth_completed",
-                                "providerId": provider_id,
-                            }),
+                        .emit::<peer_contract::registry::LlmProvidersChanged>(
+                            peer_contract::events::ProvidersChanged {
+                                reason: "oauth_completed".into(),
+                                id: None,
+                                provider_id: Some(provider_id.to_string()),
+                                updated: None,
+                                refreshed: None,
+                            },
                         )
                         .await;
                 }
@@ -462,15 +469,15 @@ impl LlmCoordinator {
                     {
                         let _ = tx.send(Err(safe_message.clone()));
                     }
-                    let mut failed = Map::new();
-                    failed.insert("sessionId".into(), json!(task_session_id));
-                    if let Some(ref pid) = task_provider_id {
-                        failed.insert("providerId".into(), json!(pid));
-                    }
-                    failed.insert("code".into(), json!(code));
-                    failed.insert("message".into(), json!(safe_message));
+                    let event = OAuthEvent {
+                        session_id: task_session_id,
+                        provider_id: task_provider_id,
+                        code: Some(code),
+                        message: Some(safe_message),
+                        ..Default::default()
+                    };
                     let _ = task_hub
-                        .broadcast_notification("llm.oauth.failed", Value::Object(failed))
+                        .emit::<peer_contract::registry::LlmOauthFailed>(event)
                         .await;
                 }
             }
@@ -478,10 +485,11 @@ impl LlmCoordinator {
 
         match prompt_rx.await {
             Ok(Ok(prompt_payload)) => {
+                let response = json!(prompt_payload);
                 let _ = hub
-                    .broadcast_notification("llm.oauth.prompt", prompt_payload.clone())
+                    .emit::<peer_contract::registry::LlmOauthPrompt>(prompt_payload)
                     .await;
-                Ok(prompt_payload)
+                Ok(response)
             }
             Ok(Err(err)) => Err(RpcError::internal_error(err)),
             Err(_) => Err(RpcError::internal_error("oauth_login_failed")),

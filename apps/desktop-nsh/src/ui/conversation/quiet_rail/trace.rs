@@ -26,9 +26,8 @@ fn canonical(s: &QuietStepItem) -> String {
     if name.contains('/') && !name.contains(' ') {
         return name.into();
     }
-    let recorded = s.trace["verb"]
-        .as_str()
-        .filter(|v| !matches!(*v, "" | "mcp" | "tool" | "acp.tool"));
+    let recorded =
+        Some(s.trace.verb.as_str()).filter(|v| !matches!(*v, "" | "mcp" | "tool" | "acp.tool"));
     let key = recorded.unwrap_or(name);
     let raw = key
         .strip_prefix("acp.")
@@ -116,10 +115,10 @@ fn target(raw: &str) -> String {
 }
 fn summary_target(s: &QuietStepItem) -> String {
     [
-        s.trace["commandPreview"].as_str(),
-        s.trace["targetSummary"].as_str(),
+        s.trace.command_preview.as_deref(),
+        s.trace.target_summary.as_deref(),
         Some(&s.args_summary),
-        s.trace["errorSummary"].as_str(),
+        s.trace.error_summary.as_deref(),
         Some(&s.result_summary),
     ]
     .into_iter()
@@ -268,8 +267,10 @@ fn entry(
     let tool = s.tool_name.clone();
     let args = sanitize_visible_prose(&s.args_summary);
     let result = sanitize_visible_prose(&s.result_summary);
-    let error = s.trace["errorSummary"]
-        .as_str()
+    let error = s
+        .trace
+        .error_summary
+        .as_deref()
         .map(sanitize_visible_prose)
         .unwrap_or_default();
     view()
@@ -609,7 +610,7 @@ pub(super) fn body(
             if matches_filter(s, f)
                 && (term.is_empty()
                     || format!(
-                        "{} {} {} {} {}",
+                        "{} {} {} {} {:?}",
                         verb(s),
                         s.tool_name,
                         s.args_summary,
@@ -931,7 +932,7 @@ mod waterfall {
                 .iter()
                 .map(|s| {
                     let mut t = clock.tools.get(&s.id).copied().unwrap_or_default();
-                    if s.trace["modelReasoning"] == true {
+                    if s.trace.model_reasoning == Some(true) {
                         return Default::default();
                     }
                     t.duration = t.duration.or(s.duration_ms);
@@ -1192,9 +1193,9 @@ mod waterfall {
         use serde_json::json;
         #[test]
         fn measured_overlap_gaps_history_and_live() {
-            let clock = TraceTiming::read(
-                &json!({"meta":{"diagnosticTiming":{"startedAt":"1970-01-01T00:00:01Z"},"traceSummary":{"totalDurationMs":1000}},"rounds":[{"toolCalls":[{"toolCallId":"a","startedAtMs":1200,"endedAtMs":1400},{"toolCallId":"b","offsetMs":300,"durationMs":250}]}]}),
-            );
+            let input: crate::rpc::conversation::trace_timing::TimingInput =
+                serde_json::from_value(json!({"meta":{"diagnosticTiming":{"startedAt":"1970-01-01T00:00:01Z"},"traceSummary":{"totalDurationMs":1000}},"rounds":[{"toolCalls":[{"toolCallId":"a","startedAtMs":1200,"endedAtMs":1400},{"toolCallId":"b","offsetMs":300,"durationMs":250}]}]})).unwrap();
+            let clock = TraceTiming::read_input(&input);
             let steps = ["a", "b"].map(|s| QuietStepItem {
                 id: s.into(),
                 ..Default::default()
@@ -1207,7 +1208,7 @@ mod waterfall {
                 (200, 550, 1000)
             );
             assert!(c.waiting && !c.estimated);
-            let act=crate::rpc::BotActivityNotification::from_params(&json!({"workspaceId":"ws","turnId":"t","phase":"running","revision":2,"startedAtMs":1000,"modelSpans":[{"startedAtMs":1000,"endedAtMs":1150}],"segments":[{"id":"a","name":"File foo","startedAtMs":1200,"status":"running"}]})).unwrap();
+            let act=crate::rpc::BotActivityNotification::from_params(&json!({"workspaceId":"ws","status":"active","activity":{"turnId":"t","conversationId":"","phase":"running","revision":2,"replyText":"","replyTo":[],"startedAtMs":1000,"modelSpans":[{"startedAtMs":1000,"endedAtMs":1150,"durationMs":150}],"segments":[{"id":"a","name":"File foo","startedAtMs":1200,"status":"running"}]}})).unwrap();
             let c = chart(&act.timing, &act.steps, true, 2000).unwrap();
             assert_eq!(c.tools[0].range(c.total), (0.2, 0.8));
             assert_eq!(c.model[0].end, 150);

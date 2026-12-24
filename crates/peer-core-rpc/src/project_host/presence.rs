@@ -333,7 +333,7 @@ impl ProjectHostRuntime {
                 }
                 let (notifications, deadline) = runtime.presence.notifications(Instant::now());
                 for update in notifications {
-                    let _ = runtime.peer.notify("presence.changed", json!(update)).await;
+                    let _ = runtime.peer.emit::<peer_contract::registry::PresenceChanged>(update).await;
                 }
                 tokio::select! {
                     biased;
@@ -350,10 +350,11 @@ impl ProjectHostRuntime {
 
     pub(crate) fn invalidate_presence(&self, method: &str, params: &Value) {
         match method {
-            "group.chat.changed" => self
+            peer_contract::registry::GROUP_CHAT_CHANGED => self
                 .presence
                 .invalidate(params["groupChatId"].as_str().map(str::to_owned)),
-            "project.bot.changed" | "project.bot.conversationChanged" => {
+            peer_contract::registry::PROJECT_BOT_CHANGED
+            | peer_contract::registry::PROJECT_BOT_CONVERSATION_CHANGED => {
                 let ids = params["workspaceIds"]
                     .as_array()
                     .into_iter()
@@ -371,7 +372,7 @@ impl ProjectHostRuntime {
                     self.presence.defer(ids);
                 }
             }
-            "project.bot.activity" => {
+            peer_contract::registry::PROJECT_BOT_ACTIVITY => {
                 let id = params["workspaceId"].as_str().map(str::to_owned);
                 if params["activity"]["finishedAt"].is_string()
                     || matches!(
@@ -393,7 +394,7 @@ impl ProjectHostRuntime {
                     self.presence.defer(id);
                 }
             }
-            "project.matter.changed" => {
+            peer_contract::registry::PROJECT_MATTER_CHANGED => {
                 if let Some(workspace) = params["workspaceId"].as_str() {
                     if let Some(id) = params["matterId"].as_str()
                         && let Ok(mut queue) = self.presence.queue.lock()
@@ -415,12 +416,14 @@ impl ProjectHostRuntime {
                     }
                 }
             }
-            "project.bot.globalPreferences.changed" => self.presence.invalidate(
-                self.active_profiles()
-                    .into_iter()
-                    .filter(BotProfile::is_global)
-                    .map(|profile| profile.workspace_id),
-            ),
+            peer_contract::registry::PROJECT_BOT_GLOBAL_PREFERENCES_CHANGED => {
+                self.presence.invalidate(
+                    self.active_profiles()
+                        .into_iter()
+                        .filter(BotProfile::is_global)
+                        .map(|profile| profile.workspace_id),
+                )
+            }
             _ => (),
         }
     }

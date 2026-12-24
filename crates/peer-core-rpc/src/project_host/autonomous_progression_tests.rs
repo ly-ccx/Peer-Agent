@@ -231,20 +231,42 @@ fn is_main_bot_request(req: &Value) -> bool {
         .any(|t| t == "matter_dispatch")
 }
 
+// Dispatch the scripted model on the last actual input or result. Chat
+// carries the host delta in its own user message after a complete tool batch.
+fn last_payload(req: &Value) -> &Value {
+    let messages = req["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    if last["role"] == "user"
+        && last["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("<state-delta>"))
+    {
+        assert!(
+            last["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("</state-delta>")
+        );
+        let result = &messages[messages.len() - 2];
+        assert_eq!(result["role"], "tool");
+        return result;
+    }
+    last
+}
+
 fn last_message_text(req: &Value) -> String {
-    req["messages"]
-        .as_array()
-        .and_then(|arr| arr.last())
-        .and_then(|m| m["content"].as_str())
+    last_payload(req)["content"]
+        .as_str()
         .unwrap_or_default()
+        .split("\n\n<state-delta>")
+        .next()
+        .unwrap()
         .to_owned()
 }
 
 fn last_message_role(req: &Value) -> String {
-    req["messages"]
-        .as_array()
-        .and_then(|arr| arr.last())
-        .and_then(|m| m["role"].as_str())
+    last_payload(req)["role"]
+        .as_str()
         .unwrap_or_default()
         .to_owned()
 }

@@ -58,7 +58,7 @@ pub(crate) fn attach(ctx: &ServerContext, items: &mut [BotListItem]) -> Result<(
 }
 
 pub(crate) fn read(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
-    let q: ReadProjectionV1Request = serde_json::from_value(params)
+    let q: <peer_contract::registry::ProjectBotReadProjectionV1 as peer_contract::RpcEndpoint>::Request = serde_json::from_value(params)
         .map_err(|_| RpcError::invalid_params("Invalid projection request"))?;
     if !is_valid_workspace_id(&q.workspace_id)
         || q.locale.trim().is_empty()
@@ -66,6 +66,12 @@ pub(crate) fn read(ctx: &ServerContext, params: Value) -> Result<Value, RpcError
     {
         return Err(RpcError::invalid_params("Invalid projection request"));
     }
+    super::ordered::read(ctx, q)
+}
+pub(super) fn snapshot(
+    ctx: &ServerContext,
+    q: &ReadProjectionV1Request,
+) -> Result<ReadProjectionV1Response, RpcError> {
     authorized(
         ctx,
         &q.workspace_id,
@@ -87,7 +93,7 @@ pub(crate) fn read(ctx: &ServerContext, params: Value) -> Result<Value, RpcError
                         q.limit as usize
                     },
                 )
-                .and_then(|feeds| projection::read(k, main, &q, feeds))
+                .and_then(|feeds| projection::read(k, main, q, feeds))
                 .map_err(|e| match e {
                     VNextError::PermissionDenied => denied(),
                     VNextError::Incompatible => RpcError {
@@ -97,7 +103,7 @@ pub(crate) fn read(ctx: &ServerContext, params: Value) -> Result<Value, RpcError
                     },
                     _ => RpcError::internal_error("Projection unavailable"),
                 })?;
-            Ok(json!(result))
+            Ok(result)
         },
     )
 }
@@ -109,13 +115,13 @@ fn denied() -> RpcError {
         data: Some(json!({"code":"PermissionDenied"})),
     }
 }
-fn authorized(
+fn authorized<T>(
     ctx: &ServerContext,
     workspace: &str,
     bot_id: &str,
     logical: &str,
-    call: impl FnOnce(&mut MatterKernelV10, Main<'_>) -> Result<Value, RpcError>,
-) -> Result<Value, RpcError> {
+    call: impl FnOnce(&mut MatterKernelV10, Main<'_>) -> Result<T, RpcError>,
+) -> Result<T, RpcError> {
     if !is_valid_workspace_id(workspace) {
         return Err(RpcError::invalid_params("Invalid workspace"));
     }

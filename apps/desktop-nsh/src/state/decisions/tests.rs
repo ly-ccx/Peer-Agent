@@ -26,14 +26,16 @@ fn closed_unknown_and_coordination_have_no_answer_authority() {
             DecisionGateStatus::Open,
         ),
     ] {
-        assert_eq!(decode_gate(&raw, "m").unwrap().status, state);
+        let gate: peer_contract::responses::GateView = serde_json::from_value(raw).unwrap();
+        assert_eq!(decode_gate(&gate, "m").unwrap().status, state);
     }
     for raw in [
         json!({"kind":"needs_you","authorRole":"parent_bot"}),
         json!({"requestId":"r","linkedCoordinationRequestId":"coord"}),
         json!({"approvalId":"a"}),
     ] {
-        assert!(decode_gate(&raw, "m").is_none())
+        let gate: peer_contract::responses::GateView = serde_json::from_value(raw).unwrap();
+        assert!(decode_gate(&gate, "m").is_none())
     }
 }
 
@@ -203,7 +205,21 @@ async fn r35_real_core_cold_gate_and_legacy_without_opening_right_panel() {
         }
         assert!(dirty.pending());
         dirty.drain_one(&other, &observer).await;
-        assert!(!dirty.pending());
+        assert!(
+            !dirty.pending(),
+            "legacy={legacy} bridge_err={:?} obs_detail={:?} obs_proj_seq={:?}",
+            bridge.snapshot().command_error,
+            observer
+                .snapshot()
+                .matter_details
+                .get(mid)
+                .map(|d| (d.revision, d.open_gate.is_some())),
+            observer
+                .snapshot()
+                .projections
+                .get(&ws)
+                .map(|p| p.wire.snapshot_seq)
+        );
         observer_task.abort();
         let updated = observer.snapshot();
         assert!(!updated.matter_details[mid].decision_only);

@@ -678,7 +678,7 @@ fn draft_and_route_are_separate_for_each_worker_epoch() {
         ..Default::default()
     };
     let (method, v) = draft
-        .request("w", "m", 0, &json!({"requestId":"decision","revision":2}))
+        .build_request("w", "m", 0, &json!({"requestId":"decision","revision":2}))
         .unwrap();
     assert_eq!(method, "project.session.submit_coordination_decision");
     assert_eq!(v["expectedRevision"], 2);

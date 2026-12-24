@@ -4,96 +4,47 @@
 
 #![forbid(unsafe_code)]
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 pub(crate) mod trace_timing;
 use trace_timing::TraceTiming;
 
 use crate::rpc::RuntimeBinding;
+pub use peer_contract::conversation::{
+    AnswerDecisionRequest, ApprovalDecisionState, AttachmentKind, ComposerAttachmentPayload,
+    ConversationRole, DecideApprovalRequest, DecideObligationRequest, DecisionGateCardModel,
+    DecisionGateOption, DecisionGateStatus, DeliveryReceiptState, FailureCardModel,
+    HandoffCardModel, MatterAnchorModel, NeedsYouBanner, QuietStepStatus, QuoteReference,
+    ReadConversationRequest, ReadInlineCanvasRequest, ReadInlineCanvasResponse, SubmitInputRequest,
+    SubmitInputResponse, ToolApprovalCardModel,
+};
+pub use peer_contract::events::DeliveryBlockerWire as DeliveryBlocker;
+pub use peer_contract::reply_trace::ReplyTraceTool as ToolTrace;
+use peer_contract::{
+    events::{
+        Activity, ActivityRuntimeBinding, ActivityRuntimeIdentity, Segment, UsageTelemetryWire,
+    },
+    wire::{ConversationPage, Interaction, Quote},
+};
+use serde::{Deserialize, Serialize};
 
-/// Request payload for `project.bot.readConversation`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReadConversationRequest {
-    pub workspace_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub conversation_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub before: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub view: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_quiet_feed: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub delta_cursor: Option<String>,
+pub trait QuietStepStatusExt {
+    fn from_status(status: &str) -> QuietStepStatus;
 }
 
-/// Outbound attachment entry accepted by `project.bot.submitInput`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComposerAttachmentPayload {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub mime_type: String,
-    #[serde(default, rename = "size", alias = "sizeBytes")]
-    pub size_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blob_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub draft_blob_digest: Option<String>,
-    #[serde(default)]
-    pub kind: AttachmentKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data_url: Option<String>,
+impl QuietStepStatusExt for QuietStepStatus {
+    fn from_status(status: &str) -> QuietStepStatus {
+        use crate::ui::theme::StatusTone;
+        match StatusTone::from_status(status) {
+            StatusTone::Running => QuietStepStatus::Running,
+            StatusTone::Success => QuietStepStatus::Done,
+            StatusTone::Warning => QuietStepStatus::Warning,
+            StatusTone::Error => QuietStepStatus::Failed,
+            StatusTone::Idle => QuietStepStatus::Idle,
+        }
+    }
 }
 
-/// Logical category of an attachment chip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AttachmentKind {
-    #[default]
-    File,
-    Text,
-    Image,
-    Folder,
-    Unsupported,
-}
-
-/// Quoted message metadata shown in `UserBubble` and Composer `QuoteChip`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QuoteReference {
-    pub message_id: String,
-    pub sender_name: String,
-    pub excerpt: String,
-}
-
-/// Honest delivery receipt status for a human message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeliveryReceiptState {
-    #[default]
-    Replied,
-    Sending,
-    Queued,
-    Responding,
-    Received,
-    Uncertain,
-    Stopped,
-    WaitingForTurn,
-    Held,
-    ModelUnavailable,
-    Blocked,
-    NeedsRecovery,
+pub fn step_status_from_str(status: &str) -> QuietStepStatus {
+    QuietStepStatus::from_status(status)
 }
 
 /// Background tool/step entry rendered inside the ADR 162 quiet orchestration rail.
@@ -101,7 +52,7 @@ pub enum DeliveryReceiptState {
 #[serde(rename_all = "camelCase")]
 pub struct QuietStepItem {
     #[serde(default)]
-    pub trace: Value,
+    pub trace: ToolTrace,
     #[serde(default)]
     pub id: String,
     #[serde(default)]
@@ -116,170 +67,6 @@ pub struct QuietStepItem {
     pub duration_ms: Option<u64>,
 }
 
-/// Status of an individual quiet-rail background step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QuietStepStatus {
-    #[default]
-    Idle,
-    Running,
-    Done,
-    Warning,
-    Failed,
-}
-
-impl QuietStepStatus {
-    pub fn from_status(status: &str) -> Self {
-        use crate::ui::theme::StatusTone;
-        match StatusTone::from_status(status) {
-            StatusTone::Running => Self::Running,
-            StatusTone::Success => Self::Done,
-            StatusTone::Warning => Self::Warning,
-            StatusTone::Error => Self::Failed,
-            StatusTone::Idle => Self::Idle,
-        }
-    }
-}
-
-/// Single option inside a 「需要你拍板」 decision gate card.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DecisionGateOption {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub recommended: bool,
-}
-
-/// Resolution status of a decision gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DecisionGateStatus {
-    #[default]
-    Open,
-    Answered,
-    Cancelled,
-    Expired,
-    Unknown,
-    Pending,
-    UnknownPending,
-    Staged,
-}
-
-/// Native 「需要你拍板」 decision gate card model.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DecisionGateCardModel {
-    #[serde(skip)]
-    pub binding: String,
-    #[serde(skip)]
-    pub number: u32,
-    #[serde(skip)]
-    pub created_at: String,
-    #[serde(skip)]
-    pub source_turn: Option<String>,
-    pub gate_id: String,
-    pub matter_id: String,
-    #[serde(default)]
-    pub question_id: String,
-    pub prompt: String,
-    #[serde(default)]
-    pub context_md: Option<String>,
-    #[serde(default)]
-    pub options: Vec<DecisionGateOption>,
-    #[serde(default = "default_true")]
-    pub allow_free_text: bool,
-    #[serde(default)]
-    pub status: DecisionGateStatus,
-    #[serde(default)]
-    pub answered_summary: Option<String>,
-    #[serde(default)]
-    pub answered_time: Option<String>,
-    #[serde(skip)]
-    pub selected_option_id: Option<String>,
-    #[serde(skip)]
-    pub rejected: bool,
-}
-
-impl DecisionGateCardModel {
-    pub fn row_id(&self) -> String {
-        format!(
-            "decision:{}:{}:{}",
-            self.matter_id, self.gate_id, self.question_id
-        )
-    }
-}
-
-/// Approval resolution state for tool/obligation authorization cards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalDecisionState {
-    #[default]
-    Pending,
-    ApprovedOnce,
-    ApprovedSession,
-    Denied,
-}
-
-/// Direct tool approval or obligation grant card model.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToolApprovalCardModel {
-    pub approval_id: String,
-    #[serde(default)]
-    pub is_obligation: bool,
-    pub action_title: String,
-    pub target_summary: String,
-    #[serde(default)]
-    pub capability_id: String,
-    #[serde(default)]
-    pub state: ApprovalDecisionState,
-}
-
-/// Embedded Matter anchor card inside main chat (ADR 163).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MatterAnchorModel {
-    pub matter_id: String,
-    #[serde(default)]
-    pub number: Option<u32>,
-    pub title: String,
-    pub status_label: String,
-    #[serde(default)]
-    pub tone: String,
-    #[serde(default)]
-    pub duration_label: String,
-}
-
-/// Handoff card model inside main chat.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HandoffCardModel {
-    pub handoff_id: String,
-    pub title: String,
-    pub summary: String,
-    pub branch_name: Option<String>,
-    #[serde(default)]
-    pub resolved: bool,
-    #[serde(default)]
-    pub resolved_label: Option<String>,
-}
-
-/// In-place turn failure card model with redacted diagnostics (ADR 163).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FailureCardModel {
-    pub turn_id: String,
-    pub friendly_message: String,
-    pub stage_label: String,
-    pub cause_code: String,
-    pub diagnostic_id: String,
-    #[serde(default)]
-    pub duration_label: Option<String>,
-    #[serde(default = "default_true")]
-    pub retryable: bool,
-}
-
 /// Structured interactive card embedded under a Bot reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -289,16 +76,6 @@ pub enum ConversationCard {
     MatterAnchor(MatterAnchorModel),
     Handoff(HandoffCardModel),
     Failure(FailureCardModel),
-}
-
-/// Role of a message row inside a single-Bot conversation timeline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConversationRole {
-    User,
-    #[default]
-    Assistant,
-    System,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -331,77 +108,103 @@ pub struct ReplyDetails {
     pub cost_source: Option<String>,
     pub cost_unavailable_reason: Option<String>,
 }
+
+fn format_cost(usage: &UsageTelemetryWire) -> Option<String> {
+    usage
+        .estimated_cost
+        .as_deref()
+        .zip(usage.currency.as_deref())
+        .filter(|(a, c)| {
+            a.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.)
+                && c.len() == 3
+                && c.bytes().all(|b| b.is_ascii_uppercase())
+        })
+        .map(|(a, c)| format!("{c} {a}"))
+        .or_else(|| {
+            usage
+                .estimated_cost_usd
+                .as_ref()
+                .map(|n| format!("USD {n}"))
+        })
+}
+
 impl ReplyDetails {
-    fn decode(row: &Value) -> Self {
-        let meta = &row["meta"];
-        let usage = &meta["usage"];
-        let context = &meta["runtimeContextUsage"];
-        let timing = &meta["diagnosticTiming"];
-        let date = row.get("createdAt").unwrap_or(&row["at"]);
-        let date = crate::local_time::instant(date.as_str().unwrap_or(&date.to_string()));
-        let duration = timing["durationMs"]
-            .as_u64()
-            .or_else(|| meta["durationMs"].as_u64())
-            .or_else(|| row["durationMs"].as_u64())
+    fn from_telemetry(
+        context: Option<&peer_contract::events::ContextUsageWire>,
+        usage: Option<&UsageTelemetryWire>,
+        duration: Option<u64>,
+    ) -> Self {
+        Self {
+            duration,
+            context_used: context.and_then(|c| c.used),
+            context_read: context.and_then(|c| {
+                c.cache_read_tokens
+                    .or(c.cached_read_tokens)
+                    .or(c.cached_input_tokens)
+            }),
+            context_input: context.and_then(|c| c.input_tokens),
+            context_output: context.and_then(|c| c.output_tokens),
+            context_size: context.and_then(|c| c.size).filter(|v| *v > 0),
+            input: usage.and_then(|u| u.input_tokens),
+            output: usage.and_then(|u| u.output_tokens),
+            read: usage.and_then(|u| {
+                u.cache_read_tokens
+                    .or(u.cached_read_tokens)
+                    .or(u.cached_input_tokens)
+            }),
+            write: usage.and_then(|u| u.cache_write_tokens.or(u.cached_write_tokens)),
+            cost: usage.and_then(format_cost),
+            cost_source: usage.and_then(|u| u.cost_source.clone()),
+            cost_unavailable_reason: usage.and_then(|u| u.cost_unavailable_reason.clone()),
+            ..Default::default()
+        }
+    }
+
+    fn decode_interaction(row: &Interaction) -> Self {
+        let meta = row.meta.as_ref();
+        let usage = meta.and_then(|m| m.usage.as_ref());
+        let context = meta.and_then(|m| m.runtime_context_usage.as_ref());
+        let timing_meta = meta.and_then(|m| m.diagnostic_timing.as_ref());
+        let date = row
+            .created_at
+            .as_deref()
+            .or(row.at.as_deref())
+            .and_then(crate::local_time::instant);
+        let duration = timing_meta
+            .and_then(|t| t.duration_ms)
+            .or_else(|| meta.and_then(|m| m.duration_ms))
+            .or(row.duration_ms)
             .or_else(|| {
-                let start = crate::local_time::instant(timing["startedAt"].as_str()?)?;
+                let start = crate::local_time::instant(timing_meta?.started_at.as_deref()?)?;
                 (date? - start).num_milliseconds().try_into().ok()
             });
-        let cost = usage["estimatedCost"]
-            .as_str()
-            .zip(usage["currency"].as_str())
-            .filter(|(a, c)| {
-                a.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.)
-                    && c.len() == 3
-                    && c.bytes().all(|b| b.is_ascii_uppercase())
-            })
-            .map(|(a, c)| format!("{c} {a}"))
+        let mut details = Self::from_telemetry(context, usage, duration);
+        details.created_ms = date.map(|d| d.timestamp_millis());
+        details.timing = TraceTiming::read_interaction(row);
+        details.model = meta
+            .and_then(|m| m.model_label.as_deref())
+            .filter(|s| !s.is_empty())
+            .or_else(|| meta.and_then(|m| m.model_id.as_deref()))
             .or_else(|| {
-                usage["estimatedCostUsd"]
-                    .as_f64()
-                    .map(|n| format!("USD {n}"))
-            });
-        Self {
-            created_ms: date.map(|d| d.timestamp_millis()),
-            timing: TraceTiming::read(row),
-            model: meta["modelLabel"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| meta["modelId"].as_str())
-                .or_else(|| row["runtimeIdentity"]["model"].as_str())
-                .map(str::to_owned),
-            effort: meta["effort"]
-                .as_str()
-                .or_else(|| row["runtimeIdentity"]["effort"].as_str())
-                .map(str::to_owned),
-            live_start_ms: None,
-            duration,
-            time: date.map(|d| {
-                d.with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d %H:%M:%S")
-                    .to_string()
-            }),
-            context_used: context["used"].as_u64(),
-            context_read: context["cacheReadTokens"]
-                .as_u64()
-                .or_else(|| context["cachedReadTokens"].as_u64())
-                .or_else(|| context["cachedInputTokens"].as_u64()),
-            context_input: context["inputTokens"].as_u64(),
-            context_output: context["outputTokens"].as_u64(),
-            context_size: context["size"].as_u64().filter(|v| *v > 0),
-            input: usage["inputTokens"].as_u64(),
-            output: usage["outputTokens"].as_u64(),
-            read: usage["cacheReadTokens"]
-                .as_u64()
-                .or_else(|| usage["cachedReadTokens"].as_u64())
-                .or_else(|| usage["cachedInputTokens"].as_u64()),
-            write: usage["cacheWriteTokens"]
-                .as_u64()
-                .or_else(|| usage["cachedWriteTokens"].as_u64()),
-            cost,
-            cost_source: usage["costSource"].as_str().map(str::to_owned),
-            cost_unavailable_reason: usage["costUnavailableReason"].as_str().map(str::to_owned),
-        }
+                row.runtime_identity
+                    .as_ref()
+                    .and_then(|r| r.model.as_deref())
+            })
+            .map(str::to_owned);
+        details.effort = meta
+            .and_then(|m| m.effort.as_deref())
+            .or_else(|| {
+                row.runtime_identity
+                    .as_ref()
+                    .and_then(|r| r.effort.as_deref())
+            })
+            .map(str::to_owned);
+        details.time = date.map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        });
+        details
     }
 }
 
@@ -422,7 +225,6 @@ pub struct ConversationMessage {
     pub content: String,
     #[serde(default)]
     pub timestamp_label: String,
-    /// Optional natural timeline divider shown immediately above this row (ADR 164).
     #[serde(default)]
     pub time_divider: Option<String>,
     #[serde(default)]
@@ -439,25 +241,24 @@ pub struct ConversationMessage {
     pub cards: Vec<ConversationCard>,
     #[serde(default)]
     pub streaming: bool,
-    /// Optional runtime badge override captured when the turn ran.
     #[serde(default)]
     pub runtime_kind: Option<String>,
     #[serde(default)]
     pub runtime_manifest_id: Option<String>,
-    /// Dangling reply target cleaned per PR #775 when absent from visible timeline.
     #[serde(default)]
     pub reply_to: Vec<String>,
 }
 
-/// Bottom single-line blocked Matter notice above the Composer (ADR 163).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NeedsYouBanner {
-    pub matter_id: String,
-    pub action_id: String,
-    pub summary: String,
-    #[serde(default)]
-    pub focus_decision: bool,
+impl ConversationMessage {
+    pub(crate) fn render_key(&self) -> (bool, &str) {
+        if self.role == ConversationRole::User
+            && let Some(id) = self.input_id.as_deref().filter(|id| !id.is_empty())
+        {
+            (true, id)
+        } else {
+            (false, &self.id)
+        }
+    }
 }
 
 /// Live streaming turn state maintained for seamless reattach across Bot switches.
@@ -479,14 +280,10 @@ pub struct LiveTurnStreamState {
 }
 
 impl LiveTurnStreamState {
-    /// Returns true once real live streaming text characters have started arriving,
-    /// which automatically hides the bottom 「已接收 X 字」 placeholder counter.
     pub fn has_live_text(&self) -> bool {
         !self.reply_text.trim().is_empty()
     }
 
-    /// Returns the placeholder character count only while streaming has NOT yet
-    /// started outputting real visible reply text.
     pub fn visible_placeholder_chars(&self) -> Option<usize> {
         if self.finished || self.has_live_text() || self.received_placeholder_chars == 0 {
             None
@@ -499,7 +296,7 @@ impl LiveTurnStreamState {
 /// Decoded response from `project.bot.readConversation`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReadConversationResponse {
-    pub delivery_blocker: Option<Value>,
+    pub delivery_blocker: Option<DeliveryBlocker>,
     pub pending_input_ids: Vec<String>,
     pub ok: bool,
     pub logical_conversation_id: Option<String>,
@@ -509,102 +306,6 @@ pub struct ReadConversationResponse {
     pub next_before: Option<String>,
     pub messages: Vec<ConversationMessage>,
     pub active_runtime: Option<RuntimeBinding>,
-}
-
-/// Request payload for `project.bot.submitInput`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubmitInputRequest {
-    pub workspace_id: String,
-    pub input_id: String,
-    pub surface: String,
-    pub text: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub quote_refs: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<ComposerAttachmentPayload>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub runtime_override: Option<RuntimeBinding>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub answer_to: Option<String>,
-}
-
-/// Response from `project.bot.submitInput`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubmitInputResponse {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default)]
-    pub input_id: Option<String>,
-    #[serde(default)]
-    pub turn_id: Option<String>,
-    #[serde(default)]
-    pub status: Option<String>,
-    #[serde(default)]
-    pub code: Option<String>,
-    #[serde(default)]
-    pub message: Option<String>,
-}
-
-/// Request for `project.bot.decideApproval`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DecideApprovalRequest {
-    pub workspace_id: String,
-    pub approval_id: String,
-    /// `"allow_once"`, `"allow_always"`, `"deny"`, or `"cancel"`.
-    pub decision: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration: Option<String>,
-}
-
-/// Request for `project.bot.decideObligation`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DecideObligationRequest {
-    pub workspace_id: String,
-    pub grant_id: String,
-    /// `"confirm"` or `"revoke"`.
-    pub decision: String,
-}
-
-/// Request for `project.matter.answer_decision` / `project.bot.answerDecisionGate`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AnswerDecisionRequest {
-    #[serde(skip)]
-    pub binding: String,
-    pub workspace_id: String,
-    pub matter_id: String,
-    pub gate_id: String,
-    pub question_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub option_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-}
-
-/// Request for `project.inline_canvas.read`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReadInlineCanvasRequest {
-    pub workspace_id: String,
-    pub file: String,
-}
-
-/// Response from `project.inline_canvas.read`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReadInlineCanvasResponse {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default)]
-    pub html: Option<String>,
-    #[serde(default)]
-    pub content: Option<String>,
-    #[serde(default)]
-    pub code: Option<String>,
 }
 
 /// Decoded `project.bot.activity` push notification from Peer Core.
@@ -627,144 +328,105 @@ pub struct BotActivityNotification {
     pub steps: Vec<QuietStepItem>,
 }
 
-fn preview_text(v: &Value) -> Option<String> {
-    let value = v["text"].as_str()?.trim();
+fn preview_text(v: Option<&peer_contract::events::ToolPreview>) -> Option<String> {
+    let v = v?;
+    let value = v.text.as_deref()?.trim();
     if value.is_empty() {
         return None;
     }
     let mut text = value.to_owned();
-    if v["truncated"] == true {
-        text.push('…')
+    if v.truncated == Some(true) {
+        text.push('…');
     }
     Some(text)
 }
-pub(crate) fn process_steps(act: &Value) -> Vec<QuietStepItem> {
-    act.get("segments")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .enumerate()
-                .filter_map(|(idx, seg)| {
-                    let tool_name = seg
-                        .get("toolName")
-                        .or_else(|| seg.get("name"))
-                        .or_else(|| seg.get("label"))
-                        .and_then(Value::as_str)?;
-                    if matches!(tool_name, "post_reply" | "reasoning" | "thinking") {
-                        return None;
-                    }
-                    let args_summary = preview_text(&seg["input"]).unwrap_or_else(|| {
-                        seg.get("argsSummary")
-                            .or_else(|| seg.get("summary"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned()
-                    });
-                    let result_summary = preview_text(&seg["result"]).unwrap_or_else(|| {
-                        seg.get("resultSummary")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned()
-                    });
-                    let status =
-                        QuietStepStatus::from_status(seg["status"].as_str().unwrap_or_default());
-                    Some(QuietStepItem {
-                        trace: seg["trace"].clone(),
-                        id: seg
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("step-{idx}")),
-                        tool_name: tool_name.to_owned(),
-                        args_summary,
-                        result_summary,
-                        status,
-                        duration_ms: seg.get("durationMs").and_then(Value::as_u64),
-                    })
-                })
-                .collect()
-        })
+
+pub(crate) fn process_steps(segments: Option<&[Segment]>) -> Vec<QuietStepItem> {
+    segments
         .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, seg)| {
+            let tool_name = seg
+                .tool_name
+                .as_deref()
+                .or(seg.name.as_deref())
+                .or(seg.label.as_deref())?;
+            if matches!(tool_name, "post_reply" | "reasoning" | "thinking") {
+                return None;
+            }
+            let args_summary = preview_text(seg.input.as_ref()).unwrap_or_else(|| {
+                seg.args_summary
+                    .as_deref()
+                    .or(seg.summary.as_deref())
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+            let result_summary = preview_text(seg.result.as_ref())
+                .unwrap_or_else(|| seg.result_summary.clone().unwrap_or_default());
+            let status = step_status_from_str(seg.status.as_deref().unwrap_or_default());
+            Some(QuietStepItem {
+                trace: seg.trace.clone().unwrap_or_default(),
+                id: seg.id.clone().unwrap_or_else(|| format!("step-{idx}")),
+                tool_name: tool_name.to_owned(),
+                args_summary,
+                result_summary,
+                status,
+                duration_ms: seg.duration_ms,
+            })
+        })
+        .collect()
 }
 
-/// Engine identity is optional on deltas, and distinct from the model vendor.
-pub(crate) fn reported_runtime(act: &Value) -> Option<RuntimeBinding> {
-    let identity = &act["runtimeIdentity"];
-    let runtime = act
-        .get("runtime")
-        .or_else(|| act.get("runtimeBinding"))
-        .unwrap_or(&act["meta"]);
-    let first = |values: &[&Value]| {
-        values
+pub(crate) fn reported_runtime_fields(
+    identity: Option<&ActivityRuntimeIdentity>,
+    runtime: Option<&ActivityRuntimeBinding>,
+    runtime_kind: Option<&str>,
+    acp_product_id: Option<&str>,
+    manifest_id: Option<&str>,
+    runtime_instance_id: Option<&str>,
+) -> Option<RuntimeBinding> {
+    let first = |items: &[Option<&str>]| {
+        items
             .iter()
-            .filter_map(|v| v.as_str())
+            .copied()
+            .flatten()
             .find(|v| !v.trim().is_empty())
             .map(str::to_owned)
     };
     let product = first(&[
-        &identity["acpProductId"],
-        &identity["manifestId"],
-        &runtime["acpProductId"],
-        &runtime["manifestId"],
-        &act["acpProductId"],
-        &act["manifestId"],
+        identity.and_then(|i| i.acp_product_id.as_deref()),
+        identity.and_then(|i| i.manifest_id.as_deref()),
+        runtime.and_then(|r| r.acp_product_id.as_deref()),
+        runtime.and_then(|r| r.manifest_id.as_deref()),
+        acp_product_id,
+        manifest_id,
     ]);
     let kind = first(&[
-        &identity["runRuntimeKind"],
-        &runtime["kind"],
-        &runtime["runtimeKind"],
-        &act["runtimeKind"],
-        runtime,
+        identity.and_then(|i| i.run_runtime_kind.as_deref()),
+        runtime.and_then(|r| r.kind.as_deref()),
+        runtime.and_then(|r| r.runtime_kind.as_deref()),
+        runtime_kind,
     ])
-    .or_else(|| product.as_ref().map(|_| "acp".to_string()))?;
+    .or_else(|| product.as_ref().map(|_| "acp".to_owned()))?;
     Some(RuntimeBinding {
         kind,
         acp_product_id: product,
         instance_id: first(&[
-            &identity["runtimeInstanceId"],
-            &runtime["instanceId"],
-            &act["runtimeInstanceId"],
+            identity.and_then(|i| i.runtime_instance_id.as_deref()),
+            runtime.and_then(|r| r.instance_id.as_deref()),
+            runtime_instance_id,
         ]),
         ..Default::default()
     })
 }
+
 impl BotActivityNotification {
-    pub fn from_params(params: &Value) -> Option<Self> {
-        let act = params.get("activity").unwrap_or(params);
-        let workspace_id = act
-            .get("workspaceId")
-            .or_else(|| params.get("workspaceId"))
-            .and_then(Value::as_str)?
-            .to_owned();
-        let turn_id = act.get("turnId").and_then(Value::as_str)?.to_owned();
-        let conversation_id = act
-            .get("conversationId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let revision = act.get("revision").and_then(Value::as_u64).unwrap_or(0);
-        let seq = act.get("seq").and_then(Value::as_u64);
-        let text_delta = act
-            .get("textDelta")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let reply_text_base_len = act
-            .get("replyTextBaseLen")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize);
-        let phase = act
-            .get("phase")
-            .and_then(Value::as_str)
-            .unwrap_or("thinking")
-            .to_owned();
-        let reply_text = act
-            .get("replyText")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let finished = act.get("finishedAt").is_some_and(|v| !v.is_null())
+    pub fn from_envelope(envelope: peer_contract::events::ActivityEnvelope) -> Self {
+        let act: Activity = envelope.activity;
+        let finished = act.finished_at.is_some()
             || matches!(
-                phase.as_str(),
+                act.phase.as_str(),
                 "done"
                     | "completed"
                     | "turnCompleted"
@@ -774,417 +436,109 @@ impl BotActivityNotification {
                     | "cancelled"
                     | "canceled"
             );
-        let reply_to = act
-            .get("replyTo")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let steps = process_steps(act);
-        let has_usage = act["runtimeContextUsage"].is_object()
-            || act["usage"].is_object()
-            || act["reportedUsage"].is_object();
+        let has_usage = act.runtime_context_usage.is_some()
+            || act.usage.is_some()
+            || act.reported_usage.is_some();
         let telemetry = has_usage.then(|| {
-            let start = act["startedAtMs"].as_i64().or_else(|| {
-                crate::local_time::instant(act["startedAt"].as_str()?).map(|v|v.timestamp_millis())
+            let start = act.started_at_ms.or_else(|| {
+                crate::local_time::instant(act.started_at.as_deref()?).map(|v| v.timestamp_millis())
             });
-            let now=chrono::Utc::now().timestamp_millis();
-            let end=act["finishedAt"].as_str().and_then(crate::local_time::instant).map_or(now,|v|v.timestamp_millis());
-            let elapsed=act["elapsedMs"].as_u64().or_else(||end.checked_sub(start?)?.try_into().ok());
-            let mut details = ReplyDetails::decode(&serde_json::json!({"meta":{
-                "runtimeContextUsage":act["runtimeContextUsage"],"usage":act.get("reportedUsage").unwrap_or(&act["usage"]),"durationMs":elapsed
-            }}));
+            let now = chrono::Utc::now().timestamp_millis();
+            let end = act
+                .finished_at
+                .as_deref()
+                .and_then(crate::local_time::instant)
+                .map_or(now, |v| v.timestamp_millis());
+            let elapsed = act
+                .elapsed_ms
+                .and_then(|n| u64::try_from(n).ok())
+                .or_else(|| end.checked_sub(start?)?.try_into().ok());
+            let mut details = ReplyDetails::from_telemetry(
+                act.runtime_context_usage.as_ref(),
+                act.reported_usage.as_ref().or(act.usage.as_ref()),
+                elapsed,
+            );
             if !finished {
-                details.live_start_ms=start.or_else(|| (elapsed==Some(0)).then_some(now));
+                details.live_start_ms = start.or_else(|| (elapsed == Some(0)).then_some(now));
             }
             details
         });
-        Some(Self {
-            runtime: reported_runtime(act).or_else(|| reported_runtime(params)),
-            timing: TraceTiming::read(act),
+        let steps = process_steps(act.segments.as_deref());
+        let runtime = reported_runtime_fields(
+            act.runtime_identity.as_ref(),
+            act.runtime.as_ref().or(act.runtime_binding.as_ref()),
+            act.runtime_kind.as_deref(),
+            act.acp_product_id.as_deref(),
+            act.manifest_id.as_deref(),
+            act.runtime_instance_id.as_deref(),
+        );
+        let timing = TraceTiming::read_activity(&act);
+        Self {
+            runtime,
+            timing,
             telemetry,
-            workspace_id,
-            conversation_id,
-            turn_id,
-            revision,
-            seq,
-            text_delta,
-            reply_text_base_len,
-            phase,
-            reply_text,
+            workspace_id: envelope.workspace_id,
+            conversation_id: act.conversation_id,
+            turn_id: act.turn_id,
+            revision: act.revision,
+            seq: act.seq,
+            text_delta: act.text_delta,
+            reply_text_base_len: act.reply_text_base_len,
+            phase: act.phase,
+            reply_text: act.reply_text,
             finished,
-            reply_to,
+            reply_to: act.reply_to,
             steps,
-        })
+        }
+    }
+
+    pub fn from_params(params: &serde_json::Value) -> Option<Self> {
+        let envelope =
+            peer_contract::decode_notification::<peer_contract::registry::ProjectBotActivity>(
+                peer_contract::registry::PROJECT_BOT_ACTIVITY,
+                params.clone(),
+            )
+            .ok()?;
+        Some(Self::from_envelope(envelope))
     }
 }
 
-/// Decodes `project.bot.readConversation` JSON tolerantly across both rich
-/// interaction envelopes and legacy raw message arrays.
-pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
-    let ok = raw.get("ok").and_then(Value::as_bool).unwrap_or(true);
-    let logical_conversation_id = raw
-        .get("logicalConversationId")
-        .or_else(|| raw.get("conversationId"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let source_version = raw
-        .get("sourceVersion")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let delta_cursor = raw
-        .get("deltaCursor")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let next_before = raw
-        .get("nextCursor")
-        .or_else(|| raw.get("nextBefore"))
-        .or_else(|| raw.get("before"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned);
-    let has_older = raw
-        .get("hasMore")
-        .or_else(|| raw.get("hasOlder"))
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| next_before.is_some());
-    let active_runtime = raw
-        .get("threadRuntime")
-        .and_then(|tr| {
-            tr.get("runtimeCandidate")
-                .filter(|v| v.is_object())
-                .or_else(|| tr.get("runtimeBinding").filter(|v| v.is_object()))
-                .or_else(|| tr.get("lockedRuntime").filter(|v| v.is_object()))
-                .or(Some(tr))
-        })
-        .and_then(|v| serde_json::from_value::<RuntimeBinding>(v.clone()).ok())
-        .filter(|b| !b.kind.trim().is_empty());
-
-    let raw_items = raw
-        .get("messages")
-        .or_else(|| raw.get("items"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut messages = Vec::with_capacity(raw_items.len());
-    for (idx, item) in raw_items.iter().enumerate() {
-        let kind_str = item.get("kind").and_then(Value::as_str).unwrap_or("");
-        let role_str = item.get("role").and_then(Value::as_str).unwrap_or("");
-        // Skip purely empty `agent_turn` narration wrappers that have no body text and no cards.
-        let mut content = item
-            .get("content")
-            .or_else(|| item.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let failure = item["cards"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|c| c["kind"] == "agent_unavailable");
-        let unavailable = item["card"] == "agent_unavailable" || failure.is_some();
-        if !unavailable && kind_str == "agent_turn" && content.trim().is_empty() {
-            let has_updates = item
-                .get("publicUpdates")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| !arr.is_empty());
-            if !has_updates {
-                continue;
-            }
-            if let Some(arr) = item.get("publicUpdates").and_then(Value::as_array) {
-                content = arr
-                    .iter()
-                    .filter_map(|u| {
-                        u.get("text")
-                            .or_else(|| u.get("summary"))
-                            .and_then(Value::as_str)
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-            }
-            if content.trim().is_empty() {
-                continue;
-            }
-        }
-        let id = item
-            .get("id")
-            .or_else(|| item.get("messageId"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("msg-{idx}"));
-        let role = if unavailable {
-            ConversationRole::Assistant
-        } else if matches!(kind_str, "user" | "user_input" | "user_message") || role_str == "user" {
-            ConversationRole::User
-        } else if matches!(kind_str, "system" | "system_card" | "context_boundary")
-            || role_str == "system"
-        {
-            ConversationRole::System
-        } else {
-            ConversationRole::Assistant
-        };
-        let timestamp_label = item
-            .get("createdAt")
-            .or_else(|| item.get("at"))
-            .map(crate::local_time::value)
-            .unwrap_or_default();
-        let turn_id = item
-            .get("turnId")
-            .or_else(|| failure?.get("refs")?.get("turnId"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let input_id = item
-            .get("inputId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let reply_to: Vec<String> = item
-            .get("replyTo")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let quote = item
-            .get("quoteRefs")
-            .and_then(Value::as_array)
-            .and_then(|q| {
-                let first = q.first()?;
-                if let Some(target_id) = first.as_str() {
-                    let excerpt = q
-                        .get(1)
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    if excerpt.is_empty() {
-                        None
-                    } else {
-                        Some(QuoteReference {
-                            message_id: target_id.to_owned(),
-                            sender_name: String::new(),
-                            excerpt,
-                        })
-                    }
-                } else if let Some(obj) = first.as_object() {
-                    let target_id = obj
-                        .get("messageId")
-                        .or_else(|| obj.get("id"))
-                        .and_then(Value::as_str)?
-                        .to_owned();
-                    let excerpt = obj
-                        .get("excerpt")
-                        .or_else(|| obj.get("text"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    if excerpt.is_empty() {
-                        None
-                    } else {
-                        Some(QuoteReference {
-                            message_id: target_id,
-                            sender_name: obj
-                                .get("senderName")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned(),
-                            excerpt,
-                        })
-                    }
-                } else {
-                    None
-                }
-            });
-        let attachments = item
-            .get("attachments")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .enumerate()
-                    .map(|(a_idx, a)| {
-                        let kind = match a.get("kind").and_then(Value::as_str).unwrap_or("file") {
-                            "text" => AttachmentKind::Text,
-                            "image" => AttachmentKind::Image,
-                            "folder" | "directory" => AttachmentKind::Folder,
-                            "file" => AttachmentKind::File,
-                            _ => AttachmentKind::Unsupported,
-                        };
-                        ComposerAttachmentPayload {
-                            id: a
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| format!("att-{idx}-{a_idx}")),
-                            kind,
-                            name: a
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("附件")
-                                .to_owned(),
-                            mime_type: a
-                                .get("mimeType")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned(),
-                            size_bytes: a
-                                .get("size")
-                                .or_else(|| a.get("sizeBytes"))
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                            text: a["text"].as_str().map(str::to_owned),
-                            blob_digest: a["blobDigest"].as_str().map(str::to_owned),
-                            draft_blob_digest: a["draftBlobDigest"].as_str().map(str::to_owned),
-                            // A history record is never authority to open a local path.
-                            local_path: None,
-                            data_url: a.get("dataUrl").and_then(Value::as_str).map(str::to_owned),
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let pending = item["pending"].as_str().or_else(|| item["state"].as_str());
-        let delivery_state = match pending {
-            Some("sending") => DeliveryReceiptState::Sending,
-            Some("received" | "queued") => DeliveryReceiptState::Queued,
-            Some("effect_unknown" | "unknown_effect") => DeliveryReceiptState::Uncertain,
-            Some(
-                "unknown" | "failed" | "rejected" | "needs_recovery" | "suspended" | "parked"
-                | "paused",
-            ) => DeliveryReceiptState::NeedsRecovery,
-            _ if role == ConversationRole::User && input_id.is_some() => {
-                DeliveryReceiptState::Received
-            }
-            _ => DeliveryReceiptState::Replied,
-        };
-        let mut cards = Vec::new();
-        if role == ConversationRole::User && delivery_state == DeliveryReceiptState::NeedsRecovery {
-            let diag = &item["failure"];
-            let code = diag["causeCode"]
-                .as_str()
-                .or_else(|| item["errorCode"].as_str())
-                .unwrap_or("UNKNOWN");
-            let stage = if matches!(pending, Some("paused" | "suspended" | "parked")) {
-                "paused"
-            } else if pending == Some("rejected") {
-                "submit"
-            } else {
-                diag["failureStage"].as_str().unwrap_or_default()
-            };
-            cards.push(ConversationCard::Failure(FailureCardModel {
-                cause_code: code.into(),
-                stage_label: stage.into(),
-                friendly_message: diag["userSafeMessage"].as_str().unwrap_or_default().into(),
-                retryable: false,
-                ..Default::default()
-            }));
-        }
-        if unavailable {
-            let meta = item
-                .get("meta")
-                .or_else(|| failure?.get("meta"))
-                .unwrap_or(&Value::Null);
-            let diag = &meta["diagnostic"];
-            let code = diag["causeCode"]
-                .as_str()
-                .or_else(|| meta["errorCode"].as_str())
-                .unwrap_or("UNKNOWN");
-            let image = messages.iter().any(|m: &ConversationMessage| {
-                reply_to.contains(&m.id)
-                    && m.attachments
-                        .iter()
-                        .any(|a| a.kind == AttachmentKind::Image)
-            });
-            let friendly = match code {
-                "MODEL_MISMATCH" => "当前引擎绑定或凭据可能已变化，请核对引擎与模型后重新发送。",
-                "config_lock_busy" => "模型配置暂被占用，消息已保存。",
-                "model_auth_rejected" | "OAUTH_FAILED" => {
-                    "模型服务拒绝了身份验证，请检查账号或密钥。"
-                }
-                "model_http_rejected" if image => {
-                    "模型拒绝了请求，请检查图片格式或切换到支持图片的模型。"
-                }
-                "model_http_rejected" => "模型服务拒绝了请求，请检查模型与输入。",
-                "runtime_protocol_timeout" | "model_timeout" => "等待回复超时，请检查网络后重试。",
-                "UNKNOWN" if image => "未能生成回复，请确认模型支持图片，或移除图片后再试。",
-                "UNKNOWN" => "未能生成回复，请检查模型连接和账号后重试。",
-                _ => diag["userSafeMessage"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("暂时无法回复，请检查当前引擎。"),
-            };
-            let retryable = code != "MODEL_MISMATCH"
-                && diag["retryable"] != false
-                && item["cards"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|card| card["actions"].as_array().into_iter().flatten())
-                    .any(|action| {
-                        action["id"] == "retry"
-                            && action["payload"]["turnId"].as_str() == turn_id.as_deref()
-                            && turn_id.as_deref().is_some_and(|t| !t.trim().is_empty())
-                    });
-            cards.push(ConversationCard::Failure(FailureCardModel {
-                turn_id: turn_id.clone().unwrap_or_default(),
-                friendly_message: friendly.into(),
-                stage_label: diag["failureStage"].as_str().unwrap_or_default().into(),
-                cause_code: code.into(),
-                diagnostic_id: diag["diagnosticId"].as_str().unwrap_or_default().into(),
-                retryable,
-                duration_label: None,
-            }));
-            content.clear();
-        }
-        messages.push(ConversationMessage {
-            id,
-            turn_id,
-            input_id,
-            role,
-            content,
-            timestamp_label,
-            time_divider: None,
-            quote,
-            attachments,
-            delivery_state,
-            quiet_steps: item["directSteps"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|step| {
-                    Some(QuietStepItem {
-                        trace: step["trace"].clone(),
-                        id: step["toolCallId"].as_str()?.to_owned(),
-                        tool_name: step["action"].as_str()?.into(),
-                        status: match QuietStepStatus::from_status(step["status"].as_str()?) {
-                            QuietStepStatus::Running => QuietStepStatus::Idle,
-                            status => status,
-                        },
-                        args_summary: step["target"].as_str().unwrap_or_default().into(),
-                        result_summary: step["resultSummary"].as_str().unwrap_or_default().into(),
-                        duration_ms: step["durationMs"].as_u64(),
+pub fn decode_read_conversation(page: ConversationPage) -> ReadConversationResponse {
+    let next_before = page
+        .next_cursor
+        .or(page.next_before)
+        .or(page.before)
+        .filter(|x| !x.is_empty());
+    let active_runtime = page
+        .thread_runtime
+        .and_then(|t| {
+            t.runtime_candidate
+                .or(t.runtime_binding)
+                .or(t.locked_runtime)
+                .or_else(|| {
+                    Some(RuntimeBinding {
+                        kind: t.kind?,
+                        model: t.model,
+                        effort: t.effort,
+                        instance_id: t.instance_id,
+                        acp_product_id: t.acp_product_id,
+                        fast_mode: None,
                     })
                 })
-                .collect(),
-            quiet_elapsed_label: None,
-            cards,
-            streaming: false,
-            details: ReplyDetails::decode(item),
-            runtime_kind: item["meta"]["runtimeKind"]
-                .as_str()
-                .or_else(|| item["runtimeIdentity"]["runRuntimeKind"].as_str())
-                .map(str::to_owned),
-            runtime_manifest_id: reported_runtime(item).and_then(|r| r.acp_product_id),
-            reply_to,
-        });
+        })
+        .filter(|b| !b.kind.trim().is_empty());
+    let mut messages = Vec::new();
+    for (idx, item) in page
+        .messages
+        .or(page.items)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(msg) = message(idx, item, &messages) {
+            messages.push(msg);
+        }
     }
-
-    // The terminal card references the persisted message id, not the client input id.
     let mut receipts = std::collections::HashMap::new();
     for reply in messages
         .iter()
@@ -1214,19 +568,22 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
             user.delivery_state = *state;
         }
     }
-    for input in raw["pendingInputs"].as_array().into_iter().flatten() {
-        let Some(id) = input["inputId"].as_str() else {
-            continue;
-        };
-        let delivery_state = match &raw["deliveryBlocker"] {
-            b if b["heldByOtherHost"] == true => DeliveryReceiptState::Held,
-            b if b["stage"] == "model" => DeliveryReceiptState::ModelUnavailable,
-            b if b.is_object() => DeliveryReceiptState::Blocked,
-            _ => DeliveryReceiptState::Queued,
+    let blocker = page.delivery_blocker.clone();
+    let mut pending_input_ids = Vec::new();
+    for input in page.pending_inputs.unwrap_or_default() {
+        let id = input.input_id;
+        pending_input_ids.push(id.clone());
+        let delivery_state = match blocker.as_ref() {
+            Some(b) if b.held_by_other_host == Some(true) => DeliveryReceiptState::Held,
+            Some(b) if b.stage.as_deref() == Some("model") => {
+                DeliveryReceiptState::ModelUnavailable
+            }
+            Some(_) => DeliveryReceiptState::Blocked,
+            None => DeliveryReceiptState::Queued,
         };
         if let Some(existing) = messages
             .iter_mut()
-            .find(|m| m.input_id.as_deref() == Some(id) || m.id == id)
+            .find(|m| m.input_id.as_deref() == Some(id.as_str()) || m.id == id)
         {
             if matches!(
                 existing.delivery_state,
@@ -1236,38 +593,301 @@ pub fn decode_read_conversation(raw: &Value) -> ReadConversationResponse {
             }
             continue;
         }
+        let timestamp_label = input
+            .created_at
+            .map(|t| match t {
+                peer_contract::events::TimeStamp::Iso(s) => crate::local_time::display(&s),
+                peer_contract::events::TimeStamp::Epoch(n) => {
+                    crate::local_time::display(&n.to_string())
+                }
+            })
+            .unwrap_or_default();
         messages.push(ConversationMessage {
-            id: id.to_owned(),
-            input_id: Some(id.to_owned()),
+            id: id.clone(),
+            input_id: Some(id),
             role: ConversationRole::User,
-            content: input["text"].as_str().unwrap_or_default().into(),
-            timestamp_label: crate::local_time::value(&input["createdAt"]),
+            content: input.text.unwrap_or_default(),
+            timestamp_label,
             delivery_state,
             ..Default::default()
         });
     }
-    // PR #775 rule: strip dangling replyTo IDs not present in the timeline.
     prune_dangling_reply_refs(&mut messages);
-
     ReadConversationResponse {
-        delivery_blocker: raw["deliveryBlocker"]
-            .is_object()
-            .then(|| raw["deliveryBlocker"].clone()),
-        pending_input_ids: raw["pendingInputs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|i| i["inputId"].as_str().map(str::to_owned))
-            .collect(),
-        ok,
-        logical_conversation_id,
-        source_version,
-        delta_cursor,
-        has_older,
+        delivery_blocker: blocker,
+        pending_input_ids,
+        ok: page.ok,
+        logical_conversation_id: page.logical_conversation_id.or(page.conversation_id),
+        source_version: page.source_version,
+        delta_cursor: page.delta_cursor,
+        has_older: page
+            .has_more
+            .or(page.has_older)
+            .unwrap_or(next_before.is_some()),
         next_before,
         messages,
         active_runtime,
     }
+}
+
+pub(crate) fn message(
+    idx: usize,
+    item: Interaction,
+    prior: &[ConversationMessage],
+) -> Option<ConversationMessage> {
+    let kind = item.kind.as_deref().unwrap_or_default();
+    let failure_card = item
+        .cards
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find(|c| c.kind.as_deref() == Some("agent_unavailable"));
+    let unavailable = item.card.as_deref() == Some("agent_unavailable") || failure_card.is_some();
+    let mut content = item
+        .content
+        .clone()
+        .or_else(|| item.text.clone())
+        .unwrap_or_default();
+    if !unavailable && kind == "agent_turn" && content.trim().is_empty() {
+        content = item
+            .public_updates
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|u| u.text.as_deref().or(u.summary.as_deref()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if content.trim().is_empty() {
+            return None;
+        }
+    }
+    let role = if unavailable {
+        ConversationRole::Assistant
+    } else {
+        match (kind, item.role.as_deref()) {
+            ("user" | "user_input" | "user_message", _) | (_, Some("user")) => {
+                ConversationRole::User
+            }
+            ("system" | "system_card" | "context_boundary", _) | (_, Some("system")) => {
+                ConversationRole::System
+            }
+            _ => ConversationRole::Assistant,
+        }
+    };
+    let turn_id = item
+        .turn_id
+        .clone()
+        .or_else(|| failure_card.and_then(|c| c.refs.as_ref()?.turn_id.clone()));
+    let input_id = item.input_id.clone();
+    let reply_to = item.reply_to.clone().unwrap_or_default();
+    let quote = item
+        .quote_refs
+        .as_ref()
+        .and_then(|q| {
+            let mut iter = q.iter();
+            match iter.next()? {
+                Quote::Id(message_id) => match iter.next()? {
+                    Quote::Id(excerpt) => Some(QuoteReference {
+                        message_id: message_id.clone(),
+                        excerpt: excerpt.clone(),
+                        sender_name: String::new(),
+                    }),
+                    _ => None,
+                },
+                Quote::Object(o) => Some(QuoteReference {
+                    message_id: o.message_id.clone().or_else(|| o.id.clone())?,
+                    excerpt: o.excerpt.clone().or_else(|| o.text.clone())?,
+                    sender_name: o.sender_name.clone().unwrap_or_default(),
+                }),
+            }
+        })
+        .filter(|q| !q.excerpt.is_empty());
+    let attachments: Vec<ComposerAttachmentPayload> = item
+        .attachments
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|a| ComposerAttachmentPayload {
+            id: a.id.clone(),
+            name: a.name.clone(),
+            mime_type: a.mime_type.clone().unwrap_or_default(),
+            size_bytes: a.size_bytes,
+            text: a.text.clone(),
+            blob_digest: a.blob_digest.clone(),
+            draft_blob_digest: a.draft_blob_digest.clone(),
+            kind: match a.kind.as_deref().unwrap_or("file") {
+                "text" => AttachmentKind::Text,
+                "image" => AttachmentKind::Image,
+                "folder" | "directory" => AttachmentKind::Folder,
+                "file" => AttachmentKind::File,
+                _ => AttachmentKind::Unsupported,
+            },
+            // A history record is never authority to open a local path.
+            local_path: None,
+            data_url: a.data_url.clone(),
+        })
+        .collect();
+    let pending = item.pending.as_deref().or(item.state.as_deref());
+    let delivery_state = match pending {
+        Some("sending") => DeliveryReceiptState::Sending,
+        Some("received" | "queued") => DeliveryReceiptState::Queued,
+        Some("effect_unknown" | "unknown_effect") => DeliveryReceiptState::Uncertain,
+        Some(
+            "unknown" | "failed" | "rejected" | "needs_recovery" | "suspended" | "parked"
+            | "paused",
+        ) => DeliveryReceiptState::NeedsRecovery,
+        _ if role == ConversationRole::User && input_id.is_some() => DeliveryReceiptState::Received,
+        _ => DeliveryReceiptState::Replied,
+    };
+    let mut cards = Vec::new();
+    if role == ConversationRole::User && delivery_state == DeliveryReceiptState::NeedsRecovery {
+        let diag = item.failure.as_ref();
+        let code = diag
+            .and_then(|d| d.cause_code.as_deref())
+            .or(item.error_code.as_deref())
+            .unwrap_or("UNKNOWN");
+        let stage = if matches!(pending, Some("paused" | "suspended" | "parked")) {
+            "paused"
+        } else if pending == Some("rejected") {
+            "submit"
+        } else {
+            diag.and_then(|d| d.failure_stage.as_deref())
+                .unwrap_or_default()
+        };
+        cards.push(ConversationCard::Failure(FailureCardModel {
+            cause_code: code.into(),
+            stage_label: stage.into(),
+            friendly_message: diag
+                .and_then(|d| d.user_safe_message.clone())
+                .unwrap_or_default(),
+            retryable: false,
+            ..Default::default()
+        }));
+    }
+    if unavailable {
+        let meta = item
+            .meta
+            .as_ref()
+            .or_else(|| failure_card.and_then(|c| c.meta.as_ref()));
+        let diag = meta.and_then(|m| m.diagnostic.as_ref());
+        let code = diag
+            .and_then(|d| d.cause_code.as_deref())
+            .or_else(|| meta.and_then(|m| m.error_code.as_deref()))
+            .unwrap_or("UNKNOWN");
+        let image = prior.iter().any(|m| {
+            reply_to.contains(&m.id)
+                && m.attachments
+                    .iter()
+                    .any(|a| a.kind == AttachmentKind::Image)
+        });
+        let friendly = match code {
+            "MODEL_MISMATCH" => "当前引擎绑定或凭据可能已变化，请核对引擎与模型后重新发送。",
+            "config_lock_busy" => "模型配置暂被占用，消息已保存。",
+            "model_auth_rejected" | "OAUTH_FAILED" => "模型服务拒绝了身份验证，请检查账号或密钥。",
+            "model_http_rejected" if image => {
+                "模型拒绝了请求，请检查图片格式或切换到支持图片的模型。"
+            }
+            "model_http_rejected" => "模型服务拒绝了请求，请检查模型与输入。",
+            "runtime_protocol_timeout" | "model_timeout" => "等待回复超时，请检查网络后重试。",
+            "UNKNOWN" if image => "未能生成回复，请确认模型支持图片，或移除图片后再试。",
+            "UNKNOWN" => "未能生成回复，请检查模型连接和账号后重试。",
+            _ => diag
+                .and_then(|d| d.user_safe_message.as_deref())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("暂时无法回复，请检查当前引擎。"),
+        };
+        let retryable = code != "MODEL_MISMATCH"
+            && diag.and_then(|d| d.retryable) != Some(false)
+            && item
+                .cards
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .flat_map(|c| c.actions.as_deref().unwrap_or_default())
+                .any(|a| {
+                    a.id.as_deref() == Some("retry")
+                        && a.payload.as_ref().and_then(|p| p.turn_id.as_deref())
+                            == turn_id.as_deref()
+                        && turn_id.as_deref().is_some_and(|t| !t.trim().is_empty())
+                });
+        cards.push(ConversationCard::Failure(FailureCardModel {
+            turn_id: turn_id.clone().unwrap_or_default(),
+            friendly_message: friendly.into(),
+            stage_label: diag
+                .and_then(|d| d.failure_stage.clone())
+                .unwrap_or_default(),
+            cause_code: code.into(),
+            diagnostic_id: diag
+                .and_then(|d| d.diagnostic_id.clone())
+                .unwrap_or_default(),
+            retryable,
+            duration_label: None,
+        }));
+        content.clear();
+    }
+    let quiet_steps = item
+        .direct_steps
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|step| {
+            let status = match step_status_from_str(step.status.as_deref()?) {
+                QuietStepStatus::Running => QuietStepStatus::Idle,
+                other => other,
+            };
+            Some(QuietStepItem {
+                trace: step.trace.clone().unwrap_or_default(),
+                id: step.tool_call_id.clone()?,
+                tool_name: step.action.clone()?,
+                status,
+                args_summary: step.target.clone().unwrap_or_default(),
+                result_summary: step.result_summary.clone().unwrap_or_default(),
+                duration_ms: step.duration_ms,
+            })
+        })
+        .collect();
+    let details = ReplyDetails::decode_interaction(&item);
+    let runtime_kind = item
+        .meta
+        .as_ref()
+        .and_then(|m| m.runtime_kind.clone())
+        .or_else(|| {
+            item.runtime_identity
+                .as_ref()
+                .and_then(|r| r.run_runtime_kind.clone())
+        });
+    let runtime_manifest_id =
+        reported_runtime_fields(item.runtime_identity.as_ref(), None, None, None, None, None)
+            .and_then(|r| r.acp_product_id);
+    let timestamp_label = item
+        .created_at
+        .as_deref()
+        .or(item.at.as_deref())
+        .map(crate::local_time::display)
+        .unwrap_or_default();
+    Some(ConversationMessage {
+        details,
+        id: item
+            .id
+            .or(item.message_id)
+            .unwrap_or_else(|| format!("msg-{idx}")),
+        turn_id,
+        input_id,
+        role,
+        content,
+        timestamp_label,
+        time_divider: None,
+        quote,
+        attachments,
+        delivery_state,
+        quiet_steps,
+        quiet_elapsed_label: None,
+        cards,
+        streaming: false,
+        runtime_kind,
+        runtime_manifest_id,
+        reply_to,
+    })
 }
 
 /// Strips any `reply_to` entries pointing to message IDs that do not exist in
@@ -1282,21 +902,5 @@ pub fn prune_dangling_reply_refs(messages: &mut [ConversationMessage]) {
         valid.into_iter().map(str::to_owned).collect();
     for msg in messages.iter_mut() {
         msg.reply_to.retain(|id| valid_owned.contains(id));
-    }
-}
-
-fn default_true() -> bool {
-    true
-}
-
-impl ConversationMessage {
-    pub(crate) fn render_key(&self) -> (bool, &str) {
-        if self.role == ConversationRole::User
-            && let Some(id) = self.input_id.as_deref().filter(|id| !id.is_empty())
-        {
-            (true, id)
-        } else {
-            (false, &self.id)
-        }
     }
 }

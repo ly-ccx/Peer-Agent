@@ -39,7 +39,6 @@ pub use handoff::HandoffQueue;
 mod gates;
 pub use foreground::{ForegroundHead, FrozenRuntime};
 pub use gates::{GateLease, HealedWorkerGate, StrandedGateHealReport, StrandedMainBotGate};
-mod compat;
 mod effects;
 mod preparation;
 mod progress;
@@ -49,12 +48,14 @@ pub use repair::RepairCard;
 mod waits;
 pub(super) use waits::suppress_wait_notices;
 pub use waits::{WaitLedger, WaitTransaction};
-mod bindings;
 mod continuation;
-mod legacy_resource;
+mod legacy_migrator;
 mod mailbox;
 mod maintenance;
-pub use legacy_resource::LegacyResource;
+use legacy_migrator::upgrade;
+pub use legacy_migrator::{
+    LegacyResource, alias_proof, cutover, importer, legacy_archive, legacy_window, shadow_verifier,
+};
 mod memory;
 pub use memory::MemoryDelivery;
 mod results;
@@ -66,7 +67,6 @@ pub use termination::{HostTermination, TerminationKind};
 pub use transport::{GateTransport, InputTransport, TaskTransport, TransportClaim};
 #[cfg(test)]
 mod tests;
-mod upgrade;
 mod v10_timeline;
 pub use attempts::*;
 pub use mailbox::*;
@@ -74,6 +74,18 @@ pub use maintenance::{MaintenanceWriter, UnknownWorktreeCandidate, WorktreeCard}
 pub use results::*;
 pub use upgrade::upgrade_v9_to_v10_candidate;
 pub use v10_timeline::deterministic_message_id;
+
+pub(super) fn acquire_live_guard(root: &Path) -> Result<std::fs::File> {
+    cutover::writer_guard(root)
+}
+
+pub(super) fn require_live_header(path: &Path) -> Result<()> {
+    cutover::require_live_header(path)
+}
+
+pub(super) fn apply_compat_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(include_str!("legacy_migrator/compat.sql"))
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -224,7 +236,7 @@ impl MatterKernelV10 {
             let admitted = super::MatterStore::new(data_home)
                 .admitted_path()
                 .map_err(|_| Error::Invalid)?;
-            cutover::require_live_header(&admitted)?;
+            require_live_header(&admitted)?;
         } else {
             let _initializing = INITIALIZING.write().map_err(|_| Error::Fenced)?;
             if !path.try_exists()? {
@@ -242,11 +254,11 @@ impl MatterKernelV10 {
                 exclusive.finish_initialization()?;
             }
         }
-        let guard = cutover::writer_guard(root)?;
+        let guard = acquire_live_guard(root)?;
         super::MatterStore::new(data_home)
             .admitted_path()
             .map_err(|_| Error::Invalid)?;
-        cutover::require_live_header(&path)?;
+        require_live_header(&path)?;
         let db = upgrade::connect(&path)?;
         upgrade::validate_live(&db, &path)?;
         Self::protected(root, db, guard)
@@ -323,8 +335,8 @@ impl MatterKernelV10 {
         let admitted = super::MatterStore::new(data_home)
             .admitted_path()
             .map_err(|_| Error::Invalid)?;
-        cutover::require_live_header(&admitted)?;
-        let guard = cutover::writer_guard(root)?;
+        require_live_header(&admitted)?;
+        let guard = acquire_live_guard(root)?;
         let db = rusqlite::Connection::open_with_flags(
             &admitted,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -714,19 +726,11 @@ impl MatterKernelV10 {
 }
 
 mod breakers;
-pub mod legacy_window;
 mod projection;
 mod scheduler;
 pub use breakers::*;
 pub use projection::*;
 pub use scheduler::*;
-pub mod alias_proof;
-pub mod cutover;
-pub mod importer;
-pub mod legacy_archive;
-pub mod shadow_verifier;
-#[cfg(test)]
-mod wave3_tests;
 
 #[cfg(test)]
 mod r43_obligation_tests {

@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+peer-contract = { path = "../peer-contract" }
 base64 = "0.22"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.3"

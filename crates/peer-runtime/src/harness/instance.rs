@@ -111,12 +111,7 @@ impl FrozenRuntimeInstance {
     }
 
     pub fn kind(&self) -> RuntimeKind {
-        match self.manifest().transport {
-            RuntimeTransport::PeerNative => RuntimeKind::Peer,
-            RuntimeTransport::CodexAppServer => RuntimeKind::Codex,
-            RuntimeTransport::ClaudeStreamJson => RuntimeKind::ClaudeCode,
-            RuntimeTransport::AcpStdio => RuntimeKind::Acp,
-        }
+        self.manifest().kind()
     }
 }
 

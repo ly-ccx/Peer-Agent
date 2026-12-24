@@ -238,7 +238,7 @@ fn revoke_image(
 pub(super) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result<Value, RpcError> {
     let host = ctx.project_host.host();
     let store = PolicyStore::new(host.data_home());
-    if method == "vault.rules.list" {
+    if method == peer_contract::registry::VAULT_RULES_LIST {
         let query: ListRules = if params.is_null() {
             ListRules::default()
         } else {
@@ -304,7 +304,7 @@ pub(super) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
             root(host, &request)
                 .and_then(|root| store.upsert_vault_rule(request, root.as_deref(), &at))
         }
-        "vault.rules.revoke" => {
+        peer_contract::registry::VAULT_RULES_REVOKE => {
             let request: RevokeVaultRule = parameters(params)?;
             if request.rule_id.starts_with("image-") {
                 revoke_image(host, request, &at)
@@ -317,9 +317,12 @@ pub(super) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
     Ok(match changed {
         Ok((rule, broadcast)) => {
             if broadcast {
-                ctx.project_host.emit_vault_changed(
-                    json!({"type":"rule","scope":rule.bot_scope,"revision":rule.revision}),
-                );
+                ctx.project_host
+                    .emit_vault_changed(peer_contract::events::VaultChanged {
+                        r#type: "rule".into(),
+                        scope: rule.bot_scope.clone(),
+                        revision: peer_contract::events::WireRevision::Counter(rule.revision),
+                    });
             }
             json!({"ok":true,"rule":rule})
         }

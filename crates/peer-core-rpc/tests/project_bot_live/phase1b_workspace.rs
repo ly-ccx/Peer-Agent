@@ -1994,7 +1994,9 @@ async fn adr152_g05_bot_creates_once_routines_and_delivers_only_nonquiet_result(
         "NO_REPLY",
         "Do not instruct the user to create LaunchAgents or edit crontab",
     ] {
-        assert!(prompt.contains(snippet), "{prompt}");
+        // General quiet-turn behavior is stable. Scheduling advice is per-turn.
+        assert_eq!(prompt.contains(snippet), snippet == "NO_REPLY");
+        assert!(turn_overlay(first).contains(snippet), "missing {snippet}");
     }
     let assert_delivery = || {
         let history = peer_project_agent::BotDirectory::new(home.path())

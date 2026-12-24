@@ -368,7 +368,15 @@ pub fn task_workspace_card(
         let key = run.review_key(&ws);
         let operation = crate::ui::shell::next_op_id("verify");
         bar = bar.child(dynamic(move || {
-            let Some(params) = key.review(&session.get(), &operation) else {
+            let Ok(session_view) = serde_json::from_value::<
+                peer_contract::responses::WorkerSessionView,
+            >(session.get()) else {
+                return view();
+            };
+            let Some(params) = key
+                .review_params(&session_view, &operation)
+                .and_then(|p| serde_json::to_value(p).ok())
+            else {
                 return view();
             };
             let bridge = b.clone();

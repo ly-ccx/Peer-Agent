@@ -1019,6 +1019,54 @@ async fn yielded_response_resumes_automatically_and_original_turn_id_stops_it() 
     mock.abort();
 }
 
+// ADR 167 D2. Assert the actual Chat wire boundary before the scripted
+// provider matches the original user text. A standalone delta is legal only
+// after a tool result. No earlier message may carry this turn's overlay.
+fn turn_overlay(body: &Value) -> &str {
+    let rows = body["messages"].as_array().unwrap();
+    let last = rows.last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert_eq!(
+        body["messages"]
+            .to_string()
+            .matches("<state-delta>")
+            .count(),
+        1
+    );
+    let (input, overlay) = last["content"]
+        .as_str()
+        .unwrap()
+        .split_once("<state-delta>\n")
+        .unwrap();
+    if input.is_empty() {
+        assert_eq!(rows[rows.len() - 2]["role"], "tool");
+    } else {
+        assert!(input.ends_with("\n\n"));
+    }
+    overlay.strip_suffix("\n</state-delta>").unwrap()
+}
+
+fn original_user_inputs(body: &Value) -> Vec<&str> {
+    turn_overlay(body);
+    let rows = body["messages"].as_array().unwrap();
+    rows.iter()
+        .enumerate()
+        .filter_map(|(i, message)| {
+            if message["role"] != "user" {
+                return None;
+            }
+            let text = message["content"].as_str().unwrap();
+            if i + 1 < rows.len() {
+                return Some(text);
+            }
+            if text.starts_with("<state-delta>") {
+                return None;
+            }
+            Some(text.split_once("\n\n<state-delta>").unwrap().0)
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn queued_followups_run_after_failed_or_stopped_head_without_heartbeat() {
     for stop in [false, true] {
@@ -1032,12 +1080,9 @@ async fn queued_followups_run_after_failed_or_stopped_head_without_heartbeat() {
             let user_messages = |request: String| {
                 let body: Value =
                     serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
-                body["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|message| message["role"] == "user")
-                    .filter_map(|message| message["content"].as_str().map(str::to_owned))
+                original_user_inputs(&body)
+                    .into_iter()
+                    .map(str::to_owned)
                     .collect::<Vec<_>>()
             };
             let (mut first, _) = listener.accept().await.unwrap();
@@ -4487,7 +4532,11 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
         assert!(!system.contains("peer matter create"));
         assert!(!system.contains("Shared handbook topic"));
     }
-    assert!(systems[0].contains("Shared handbook topic"));
+    assert!(!systems[0].contains("Shared handbook topic"));
+    assert!(turn_overlay(&rows[0]).contains("Shared handbook topic"));
+    for row in &rows[1..] {
+        assert!(!turn_overlay(row).contains("Shared handbook topic"));
+    }
     let requests: Vec<_> = rows.iter().map(Value::to_string).collect();
     assert!(requests.iter().all(|request| {
         !request.contains("A shared managed index marker.")

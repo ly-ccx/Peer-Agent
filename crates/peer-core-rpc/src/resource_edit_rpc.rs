@@ -471,21 +471,21 @@ impl ResourceEditService {
     pub(crate) fn handles(method: &str) -> bool {
         matches!(
             method,
-            "resource_edit.open"
+            peer_contract::registry::RESOURCE_EDIT_OPEN
                 | "resource_edit.resume"
                 | "resource_edit.cancel_open"
                 | "resource_edit.read"
-                | "resource_edit.acquire"
-                | "resource_edit.save"
-                | "resource_edit.discard"
-                | "resource_edit.close"
-                | "resource_edit.list"
+                | peer_contract::registry::RESOURCE_EDIT_ACQUIRE
+                | peer_contract::registry::RESOURCE_EDIT_SAVE
+                | peer_contract::registry::RESOURCE_EDIT_DISCARD
+                | peer_contract::registry::RESOURCE_EDIT_CLOSE
+                | peer_contract::registry::RESOURCE_EDIT_LIST
                 | "resource_edit.history"
                 | "resource_edit.snapshot"
                 | "resource_edit.cleanup"
                 | "resource_edit.archive"
                 | "resource_edit.clear_delivery"
-                | "resource_edit.submit"
+                | peer_contract::registry::RESOURCE_EDIT_SUBMIT
                 | "resource_edit.continue_submission"
                 | "resource_edit.operation_status"
                 | "resource_edit.reconcile_submission"
@@ -497,7 +497,7 @@ impl ResourceEditService {
         )
     }
 
-    fn emit_changed(&self, workspace_id: &str, notice: Value) {
+    fn emit_changed(&self, workspace_id: &str, notice: peer_contract::events::EditChanged) {
         let recipients: Vec<(RpcPeer, Vec<String>)> = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut by_client: HashMap<u64, (RpcPeer, HashSet<String>)> = HashMap::new();
@@ -522,12 +522,15 @@ impl ResourceEditService {
         };
         for (peer, sender_ids) in recipients {
             let mut payload = notice.clone();
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert("workspaceId".into(), json!(workspace_id));
-                obj.insert("senderIds".into(), json!(sender_ids));
-            }
+            payload.workspace_id = workspace_id.to_owned();
+            payload.sender_ids = sender_ids
+                .into_iter()
+                .map(peer_contract::events::Sender::Name)
+                .collect();
             rt.spawn(async move {
-                let _ = peer.notify("resource_edit.changed", payload).await;
+                let _ = peer
+                    .emit::<peer_contract::registry::ResourceEditChanged>(payload)
+                    .await;
             });
         }
     }
@@ -557,7 +560,14 @@ impl ResourceEditService {
                 .collect();
             for vid in view_ids {
                 if let Some((ws, did, true)) = self.retire_view_locked(&mut inner, &vid) {
-                    notices.push((ws, json!({ "kind": "writer", "draftId": did })));
+                    notices.push((
+                        ws,
+                        peer_contract::events::EditChanged {
+                            kind: Some("writer".into()),
+                            draft_id: Some(did.clone()),
+                            ..Default::default()
+                        },
+                    ));
                 }
             }
             inner.open_requests.retain(|(s, _), req| {
@@ -605,7 +615,14 @@ impl ResourceEditService {
                 .collect();
             for vid in view_ids {
                 if let Some((ws, did, true)) = self.retire_view_locked(&mut inner, &vid) {
-                    notices.push((ws, json!({ "kind": "writer", "draftId": did })));
+                    notices.push((
+                        ws,
+                        peer_contract::events::EditChanged {
+                            kind: Some("writer".into()),
+                            draft_id: Some(did.clone()),
+                            ..Default::default()
+                        },
+                    ));
                 }
             }
             inner.open_requests.retain(|(s, _), req| {
@@ -898,7 +915,12 @@ impl ResourceEditService {
             let out = res.operation.unwrap_or_else(|| op.clone());
             self.emit_changed(
                 ws,
-                json!({ "kind": "operation", "draftId": out.draft_id, "requestId": out.request_id }),
+                peer_contract::events::EditChanged {
+                    kind: Some("operation".into()),
+                    draft_id: Some(out.draft_id.clone()),
+                    request_id: Some(out.request_id.clone()),
+                    ..Default::default()
+                },
             );
             return Ok(out);
         };
@@ -912,7 +934,12 @@ impl ResourceEditService {
         let out = res.operation.unwrap_or_else(|| op.clone());
         self.emit_changed(
             ws,
-            json!({ "kind": "operation", "draftId": out.draft_id, "requestId": out.request_id }),
+            peer_contract::events::EditChanged {
+                kind: Some("operation".into()),
+                draft_id: Some(out.draft_id.clone()),
+                request_id: Some(out.request_id.clone()),
+                ..Default::default()
+            },
         );
         Ok(out)
     }
@@ -967,7 +994,12 @@ impl ResourceEditService {
         }
         self.emit_changed(
             &ws,
-            json!({ "kind": "operation", "draftId": running_op.draft_id, "requestId": running_op.request_id }),
+            peer_contract::events::EditChanged {
+                kind: Some("operation".into()),
+                draft_id: Some(running_op.draft_id.clone()),
+                request_id: Some(running_op.request_id.clone()),
+                ..Default::default()
+            },
         );
 
         let svc = Arc::clone(self);
@@ -1051,7 +1083,12 @@ impl ResourceEditService {
                 }
                 svc.emit_changed(
                     &ws_inner,
-                    json!({ "kind": "operation", "draftId": running_op.draft_id, "requestId": req_id_inner }),
+                    peer_contract::events::EditChanged {
+                        kind: Some("operation".into()),
+                        draft_id: Some(running_op.draft_id.clone()),
+                        request_id: Some(req_id_inner.clone()),
+                        ..Default::default()
+                    },
                 );
 
                 let decision = tokio::select! {
@@ -1164,7 +1201,12 @@ impl ResourceEditService {
             }
             svc.emit_changed(
                 &ws_inner,
-                json!({ "kind": "operation", "draftId": running_op.draft_id, "requestId": req_id_inner }),
+                peer_contract::events::EditChanged {
+                    kind: Some("operation".into()),
+                    draft_id: Some(running_op.draft_id.clone()),
+                    request_id: Some(req_id_inner.clone()),
+                    ..Default::default()
+                },
             );
         });
 
@@ -1197,7 +1239,7 @@ impl ResourceEditService {
 
         if matches!(
             method,
-            "resource_edit.submit" | "resource_edit.continue_submission"
+            peer_contract::registry::RESOURCE_EDIT_SUBMIT | "resource_edit.continue_submission"
         ) {
             return Ok(self
                 .handle_submit_or_continue(ctx, &caller, method, req)
@@ -1221,7 +1263,7 @@ impl ResourceEditService {
         method: &str,
         req: Value,
     ) -> Value {
-        if method == "resource_edit.submit" {
+        if method == peer_contract::registry::RESOURCE_EDIT_SUBMIT {
             if !check_allowed_keys(&req, &["handle", "writer", "revision", "requestId"]) {
                 return fail("RESOURCE_EDIT_INVALID_REQUEST");
             }
@@ -1329,15 +1371,15 @@ impl ResourceEditService {
         req: Value,
     ) -> Value {
         match method {
-            "resource_edit.open" => self.handle_open(ctx, caller, req),
+            peer_contract::registry::RESOURCE_EDIT_OPEN => self.handle_open(ctx, caller, req),
             "resource_edit.resume" => self.handle_resume(ctx, caller, req),
             "resource_edit.cancel_open" => self.handle_cancel_open(caller, req),
             "resource_edit.read" => self.handle_read(ctx, caller, req),
-            "resource_edit.acquire" => self.handle_acquire(ctx, caller, req),
-            "resource_edit.save" => self.handle_save(ctx, caller, req),
-            "resource_edit.discard" => self.handle_discard(ctx, caller, req),
-            "resource_edit.close" => self.handle_close(ctx, caller, req),
-            "resource_edit.list" => self.handle_list(ctx, caller, req),
+            peer_contract::registry::RESOURCE_EDIT_ACQUIRE => self.handle_acquire(ctx, caller, req),
+            peer_contract::registry::RESOURCE_EDIT_SAVE => self.handle_save(ctx, caller, req),
+            peer_contract::registry::RESOURCE_EDIT_DISCARD => self.handle_discard(ctx, caller, req),
+            peer_contract::registry::RESOURCE_EDIT_CLOSE => self.handle_close(ctx, caller, req),
+            peer_contract::registry::RESOURCE_EDIT_LIST => self.handle_list(ctx, caller, req),
             "resource_edit.history" => self.handle_history(ctx, caller, req),
             "resource_edit.snapshot" => self.handle_snapshot(ctx, caller, req),
             "resource_edit.cleanup" => self.handle_cleanup(ctx, caller, req),
@@ -1668,7 +1710,14 @@ impl ResourceEditService {
             }
         }
         if let Some((ws, did)) = notice {
-            self.emit_changed(&ws, json!({ "kind": "writer", "draftId": did }));
+            self.emit_changed(
+                &ws,
+                peer_contract::events::EditChanged {
+                    kind: Some("writer".into()),
+                    draft_id: Some(did.clone()),
+                    ..Default::default()
+                },
+            );
         }
         json!({ "ok": true })
     }
@@ -1742,11 +1791,12 @@ impl ResourceEditService {
         }
         self.emit_changed(
             &ws,
-            json!({
-                "kind": "writer",
-                "draftId": rec.handle.draft_id,
-                "writerViewId": rec.handle.view_id,
-            }),
+            peer_contract::events::EditChanged {
+                kind: Some("writer".into()),
+                draft_id: Some(rec.handle.draft_id.clone()),
+                writer_view_id: Some(rec.handle.view_id.clone()),
+                ..Default::default()
+            },
         );
         json!({
             "ok": true,
@@ -1798,11 +1848,12 @@ impl ResourceEditService {
         };
         self.emit_changed(
             &ws,
-            json!({
-                "kind": "saved",
-                "draftId": draft.id,
-                "revision": draft.revision,
-            }),
+            peer_contract::events::EditChanged {
+                kind: Some("saved".into()),
+                draft_id: Some(draft.id.clone()),
+                revision: Some(draft.revision),
+                ..Default::default()
+            },
         );
         json!({
             "ok": true,
@@ -1844,7 +1895,14 @@ impl ResourceEditService {
         ) {
             return fail(code);
         }
-        self.emit_changed(&ws, json!({ "kind": "discarded", "draftId": draft_id }));
+        self.emit_changed(
+            &ws,
+            peer_contract::events::EditChanged {
+                kind: Some("discarded".into()),
+                draft_id: Some(draft_id.clone()),
+                ..Default::default()
+            },
+        );
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let matching: Vec<String> = inner
@@ -1877,7 +1935,14 @@ impl ResourceEditService {
             self.retire_view_locked(&mut inner, &rec.handle.view_id)
         };
         if let Some((ws, did, true)) = notice {
-            self.emit_changed(&ws, json!({ "kind": "writer", "draftId": did }));
+            self.emit_changed(
+                &ws,
+                peer_contract::events::EditChanged {
+                    kind: Some("writer".into()),
+                    draft_id: Some(did.clone()),
+                    ..Default::default()
+                },
+            );
         }
         json!({ "ok": true })
     }
@@ -2070,7 +2135,13 @@ impl ResourceEditService {
         }
         match self.storage.cleanup(&ws, &req_ids) {
             Ok(removed_bytes) => {
-                self.emit_changed(&ws, json!({ "kind": "history" }));
+                self.emit_changed(
+                    &ws,
+                    peer_contract::events::EditChanged {
+                        kind: Some("history".into()),
+                        ..Default::default()
+                    },
+                );
                 json!({ "ok": true, "removedBytes": removed_bytes })
             }
             Err(code) => fail(code),
@@ -2110,7 +2181,13 @@ impl ResourceEditService {
             },
         ) {
             Ok(_) => {
-                self.emit_changed(&ws, json!({ "kind": "history" }));
+                self.emit_changed(
+                    &ws,
+                    peer_contract::events::EditChanged {
+                        kind: Some("history".into()),
+                        ..Default::default()
+                    },
+                );
                 json!({ "ok": true })
             }
             Err(code) => fail(code),
@@ -2143,7 +2220,13 @@ impl ResourceEditService {
         }
         match self.storage.clear_delivery(&ws, id) {
             Ok((_, removed_bytes)) => {
-                self.emit_changed(&ws, json!({ "kind": "history" }));
+                self.emit_changed(
+                    &ws,
+                    peer_contract::events::EditChanged {
+                        kind: Some("history".into()),
+                        ..Default::default()
+                    },
+                );
                 json!({ "ok": true, "removedBytes": removed_bytes })
             }
             Err(code) => fail(code),
@@ -2246,7 +2329,12 @@ impl ResourceEditService {
             latest = next;
             self.emit_changed(
                 ws,
-                json!({ "kind": "operation", "draftId": latest.draft_id, "requestId": latest.request_id }),
+                peer_contract::events::EditChanged {
+                    kind: Some("operation".into()),
+                    draft_id: Some(latest.draft_id.clone()),
+                    request_id: Some(latest.request_id.clone()),
+                    ..Default::default()
+                },
             );
         }
 
@@ -2308,7 +2396,12 @@ impl ResourceEditService {
                     let next = res.operation.unwrap_or(op);
                     self.emit_changed(
                         &ws,
-                        json!({ "kind": "operation", "draftId": next.draft_id, "requestId": next.request_id }),
+                        peer_contract::events::EditChanged {
+                            kind: Some("operation".into()),
+                            draft_id: Some(next.draft_id.clone()),
+                            request_id: Some(next.request_id.clone()),
+                            ..Default::default()
+                        },
                     );
                     return self.query_operation_status(&rec, &next);
                 }

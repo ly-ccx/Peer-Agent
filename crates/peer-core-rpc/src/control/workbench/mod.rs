@@ -10,7 +10,7 @@ pub(super) fn handle(ctx: &ServerContext, method: &str, p: Value) -> Result<Valu
                 &["matterId", "operationId", "spec_body", "expected_revision"],
                 true,
             )),
-            "project.worktree.handoff_resolve" => Some((
+            peer_contract::registry::PROJECT_WORKTREE_HANDOFF_RESOLVE => Some((
                 &[
                     "matterId",
                     "operationId",
@@ -46,7 +46,9 @@ pub(super) fn handle(ctx: &ServerContext, method: &str, p: Value) -> Result<Valu
             ctx.project_host.emit_matter_changed(ws, matter, revision);
         }
         ctx.project_host.emit_changed(vec![ws.to_owned()]);
-        if method != "project.worktree.handoff_resolve" && method != "project.matter.spec_write" {
+        if method != peer_contract::registry::PROJECT_WORKTREE_HANDOFF_RESOLVE
+            && method != "project.matter.spec_write"
+        {
             ctx.project_host.wake_workspace(ws);
         }
     }

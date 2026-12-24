@@ -35,7 +35,10 @@ pub(crate) fn request(
         )
         || detail.cancel_settling
         || detail.is_terminal()
-        || !detail.decision_source["linkedCoordinationRequestId"].is_null()
+        || detail
+            .decision_source
+            .linked_coordination_request_id
+            .is_some()
     {
         return None;
     }
@@ -43,37 +46,49 @@ pub(crate) fn request(
     let gate = if current.question_id == req.question_id {
         current.clone()
     } else {
-        if source["gateId"] != req.gate_id {
+        if source.gate_id.as_deref() != Some(req.gate_id.as_str()) {
             return None;
         }
-        let question = source["questions"]
-            .as_array()?
+        let question = source
+            .questions
+            .as_deref()?
             .iter()
-            .find(|q| q["questionId"] == req.question_id)?
+            .find(|q| q.question_id.as_deref() == Some(req.question_id.as_str()))?
             .clone();
-        source["questions"] = json!([question]);
+        source.questions = Some(vec![question]);
         crate::rpc::matter::decode_gate(&source, &req.matter_id)?
     };
-    let mut answer = match (&req.option_id, &req.text) {
-        (Some(id), None) if gate.options.iter().any(|o| o.id == *id) => json!({"optionId":id}),
+    let answer = match (&req.option_id, &req.text) {
+        (Some(id), None) if gate.options.iter().any(|o| o.id == *id) => {
+            peer_contract::responses::GateAnswer {
+                question_id: None,
+                option_id: Some(id.clone()),
+                text: None,
+            }
+        }
         (None, Some(text)) if gate.allow_free_text && !text.trim().is_empty() => {
-            json!({"text":text.trim()})
+            peer_contract::responses::GateAnswer {
+                question_id: None,
+                option_id: None,
+                text: Some(text.trim().to_owned()),
+            }
         }
         _ => return None,
     };
     let source = &detail.decision_source;
-    if source["requestId"] == req.gate_id && source["gateId"].is_null() {
+    if source.request_id.as_deref() == Some(req.gate_id.as_str()) && source.gate_id.is_none() {
         detail
             .decision_answers
             .insert(req.question_id.clone(), answer.clone());
-        answer["requestId"] = json!(req.gate_id);
-        answer["decisionRevision"] = json!(source["revision"].as_u64().unwrap_or(1));
-        let mut data = json!({"workspaceId":ws,"matterId":req.matter_id,"answer":answer});
+        let mut answer_json = serde_json::to_value(&answer).unwrap_or_default();
+        answer_json["requestId"] = json!(req.gate_id);
+        answer_json["decisionRevision"] = json!(source.revision.unwrap_or(1));
+        let mut data = json!({"workspaceId":ws,"matterId":req.matter_id,"answer":answer_json});
         // Core explicitly rejects operationId when using the inputId contract.
         data["inputId"] = json!(operation(&data));
         return Some((LEGACY_ANSWER_METHOD, data));
     }
-    if source["gateId"] != req.gate_id {
+    if source.gate_id.as_deref() != Some(req.gate_id.as_str()) {
         return None;
     }
     let bot = s.bots.iter().find(|b| b.workspace_id == *ws)?;
@@ -81,32 +96,32 @@ pub(crate) fn request(
         .projections
         .get(ws)
         .filter(|p| p.logical_conversation_id == bot.effective_conversation_id())?;
-    let action = projection
-        .actions
-        .iter()
-        .find(|a| a["kind"] == "decision_gate" && a["subject"]["gateId"] == req.gate_id)?;
-    if action["enabled"] == false
-        || source["version"] != action["version"]
+    let action = projection.actions.iter().find(|a| {
+        a.kind == "decision_gate"
+            && matches!(&a.subject, peer_contract::projection::ActionSubject::Gate { gate_id } if gate_id == &req.gate_id)
+    })?;
+    if !action.enabled
+        || source.version != Some(action.version)
         || !projection.items.iter().any(|item| {
-            item.matter_id == req.matter_id
-                && item.action_ids.iter().any(|id| action["actionId"] == *id)
+            item.matter_id == req.matter_id && item.action_ids.contains(&action.action_id)
         })
     {
         return None;
     }
-    let questions = source["questions"].as_array()?;
-    answer["questionId"] = json!(req.question_id);
+    let questions = source.questions.as_deref()?;
+    let mut staged = answer;
+    staged.question_id = Some(req.question_id.clone());
     detail
         .decision_answers
-        .insert(req.question_id.clone(), answer);
+        .insert(req.question_id.clone(), staged);
     if let Some(next) = questions.iter().find(|q| {
-        q["questionId"]
-            .as_str()
+        q.question_id
+            .as_deref()
             .is_some_and(|id| !detail.decision_answers.contains_key(id))
     }) {
         detail.submission = Phase::Staged;
         let mut next_gate = source.clone();
-        next_gate["questions"] = json!([next]);
+        next_gate.questions = Some(vec![next.clone()]);
         detail.open_gate = crate::rpc::matter::decode_gate(&next_gate, &req.matter_id);
         if let Some(g) = &mut detail.open_gate {
             g.binding.clone_from(&req.binding);
@@ -118,11 +133,11 @@ pub(crate) fn request(
         .map(|q| {
             detail
                 .decision_answers
-                .get(q["questionId"].as_str()?)
+                .get(q.question_id.as_deref()?)
                 .cloned()
         })
         .collect::<Option<Vec<_>>>()?;
-    let mut data = json!({"workspaceId":ws,"botId":bot.effective_bot_id(),"logicalConversationId":projection.logical_conversation_id,"actionId":action["actionId"].as_str()?,"expectedVersion":action["version"].as_u64()?,"answers":answers});
+    let mut data = json!({"workspaceId":ws,"botId":bot.effective_bot_id(),"logicalConversationId":projection.logical_conversation_id,"actionId":action.action_id,"expectedVersion":action.version,"answers":answers});
     data["operationId"] = json!(operation(&data));
     Some(("project.bot.answerDecisionGate", data))
 }
@@ -146,7 +161,11 @@ pub(crate) fn committed(s: &mut RuntimeSnapshot, req: &AnswerDecisionRequest) {
                     .decision_answers
                     .get(&g.question_id)
                     .cloned()
-                    .unwrap_or_else(|| json!({"optionId":req.option_id,"text":req.text}));
+                    .unwrap_or_else(|| peer_contract::responses::GateAnswer {
+                        question_id: None,
+                        option_id: req.option_id.clone(),
+                        text: req.text.clone(),
+                    });
                 index::label(g, &v)
             })
             .collect::<Vec<_>>();
@@ -211,7 +230,29 @@ pub(super) async fn submit(rpc: &PeerRpcClient, b: &RuntimeBridge, req: AnswerDe
     let ws = &req.workspace_id;
     b.decision_rpc_hops
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let reply = rpc.inner().request(method, data).await;
+    let reply = if method == "project.bot.answerDecisionGate" {
+        match serde_json::from_value::<peer_contract::responses::ProjectionActionParams>(data) {
+            Ok(req_p) => rpc
+                .call::<peer_contract::registry::ProjectBotAnswerDecisionGate>(&req_p)
+                .await
+                .map(|v| serde_json::to_value(v).unwrap_or_default()),
+            Err(e) => Err(peer_core_rpc::LocalCoreError::Protocol {
+                message: format!("invalid answerDecisionGate: {e}"),
+            }),
+        }
+    } else {
+        match serde_json::from_value::<peer_contract::params::ProjectMatterAnswerDecisionParams>(
+            data,
+        ) {
+            Ok(req_p) => rpc
+                .call::<peer_contract::registry::ProjectMatterAnswerDecision>(&req_p)
+                .await
+                .map(|v| serde_json::to_value(v).unwrap_or_default()),
+            Err(e) => Err(peer_core_rpc::LocalCoreError::Protocol {
+                message: format!("invalid answer_decision: {e}"),
+            }),
+        }
+    };
     let unknown = match &reply {
         Ok(_) => false,
         Err(peer_core_rpc::LocalCoreError::Rpc(err)) => {
@@ -237,11 +278,12 @@ pub(super) async fn submit(rpc: &PeerRpcClient, b: &RuntimeBridge, req: AnswerDe
             {
                 single_hop_applied = true;
                 if let Some(proj) = s.projections.get_mut(ws) {
-                    proj.snapshot_seq = proj.snapshot_seq.max(seq);
-                    if let Ok(updated_actions) =
-                        serde_json::from_value::<Vec<Value>>(v["actions"].clone())
+                    proj.wire.snapshot_seq = proj.wire.snapshot_seq.max(seq);
+                    if let Ok(updated_actions) = serde_json::from_value::<
+                        Vec<peer_contract::projection::NeedsYouActionProjection>,
+                    >(v["actions"].clone())
                     {
-                        proj.actions = updated_actions;
+                        proj.wire.actions = updated_actions;
                     }
                     if let Ok(updated_item) =
                         serde_json::from_value::<MatterProjectionItem>(v["matterSummary"].clone())
@@ -260,11 +302,9 @@ pub(super) async fn submit(rpc: &PeerRpcClient, b: &RuntimeBridge, req: AnswerDe
                 }
                 if let Some(d) = s.matter_details.get_mut(&req.matter_id) {
                     d.decision_syncing = false;
-                    if let Some(ver) = v["gate"]["version"].as_u64()
-                        && d.decision_source.is_object()
-                    {
-                        d.decision_source["version"] = json!(ver);
-                        d.decision_source["status"] = json!("answered");
+                    if let Some(ver) = v["gate"]["version"].as_u64() {
+                        d.decision_source.version = Some(ver);
+                        d.decision_source.status = Some("answered".into());
                     }
                 }
                 index::publish(s, ws);
@@ -337,16 +377,15 @@ fn decision_channels_keep_question_order_and_stable_retry_identity() {
     let ws = s.matter_details[mid].workspace_id.clone();
     let bot = s.bots.iter().find(|b| b.workspace_id == ws).unwrap();
     let proj = s.projections.get_mut(&ws).unwrap();
-    proj.logical_conversation_id = bot.effective_conversation_id().to_owned();
-    proj.actions =
-        vec![json!({"kind":"decision_gate","subject":{"gateId":"g"},"actionId":"act","version":9})];
+    proj.wire.logical_conversation_id = bot.effective_conversation_id().to_owned();
+    proj.wire.actions = vec![serde_json::from_value(json!({"kind":"decision_gate","subject":{"gateId":"g"},"actionId":"act","version":9,"display":{"zh":"","en":""},"target":"","enabled":true,"priority":0})).unwrap()];
     proj.items.push(MatterProjectionItem {
         matter_id: mid.into(),
         action_ids: vec!["act".into()],
         ..Default::default()
     });
     let d = s.matter_details.get_mut(mid).unwrap();
-    d.decision_source = json!({"gateId":"g","version":9,"status":"open","questions":[{"questionId":"a","prompt":"first","options":[{"id":"o"}]},{"questionId":"b","prompt":"next","options":[{"id":"o"}]}]});
+    d.decision_source = serde_json::from_value(json!({"gateId":"g","version":9,"status":"open","questions":[{"questionId":"a","prompt":"first","options":[{"id":"o"}]},{"questionId":"b","prompt":"next","options":[{"id":"o"}]}]})).unwrap();
     d.open_gate = crate::rpc::matter::decode_gate(&d.decision_source, mid);
     let binding = index::identity(&ws, bot, d, &d.decision_source);
     d.open_gate.as_mut().unwrap().binding.clone_from(&binding);
@@ -370,8 +409,10 @@ fn decision_channels_keep_question_order_and_stable_retry_identity() {
     );
     assert_eq!(request(&mut s, &req).unwrap().1, data);
     let d = s.matter_details.get_mut(mid).unwrap();
-    d.decision_source =
-        json!({"requestId":"r","revision":3,"question":"which","options":[{"id":"o"}]});
+    d.decision_source = serde_json::from_value(
+        json!({"requestId":"r","revision":3,"question":"which","options":[{"id":"o"}]}),
+    )
+    .unwrap();
     d.open_gate = crate::rpc::matter::decode_gate(&d.decision_source, mid);
     let binding = index::identity(
         &req.workspace_id,
@@ -414,12 +455,12 @@ pub(super) fn finalization(
         .result_id
         .as_deref()?;
     let a = p.actions.iter().find(|a| {
-        a["kind"] == "retry_finalization"
-            && a["enabled"] == true
-            && a["subject"]["resultId"] == result
+        a.kind == "retry_finalization"
+            && a.enabled
+            && matches!(&a.subject, peer_contract::projection::ActionSubject::Result { result_id } if result_id == result)
     })?;
     Some(
-        json!({"workspaceId":ws,"botId":bot.effective_bot_id(),"logicalConversationId":p.logical_conversation_id,"operationId":operation,"actionId":a["actionId"].as_str()?,"expectedVersion":a["version"].as_u64()?}),
+        json!({"workspaceId":ws,"botId":bot.effective_bot_id(),"logicalConversationId":p.logical_conversation_id,"operationId":operation,"actionId":a.action_id,"expectedVersion":a.version}),
     )
 }
 
@@ -432,12 +473,15 @@ fn reopen_finalization_binds_projection_result_action_and_version() {
         logical_conversation_id: "c".into(),
         ..Default::default()
     });
-    s.projections.insert("w".into(),serde_json::from_value(json!({"logicalConversationId":"c","items":[{"matterId":"m","resultId":"r"}],"actions":[{"enabled":true,"kind":"retry_finalization","subject":{"resultId":"r"},"version":8,"actionId":"a"}]})).unwrap());
+    s.projections.insert("w".into(),serde_json::from_value(json!({"schemaVersion":1,"generation":1,"snapshotSeq":1,"logicalConversationId":"c","segmentNo":1,"sourceWatermarks":{},"items":[{"matterId":"m","number":1,"briefRevision":1,"resultId":"r","version":1,"executionOutcome":null,"verification":{"status":"pending","deliveryValidity":"missing","l1":"pending","l2":null,"reasonCodes":[]},"finalization":{"status":"pending"},"timeline":{"status":"none"},"resourceAvailability":"available","actionIds":["a"],"semanticCode":"ok","display":{"zh":"","en":""},"presentation":{"phase":"failed","tone":"danger","badgeLabel":{"zh":"","en":""},"attentionFlags":[],"actions":[]}}],"attempts":[],"rail":[],"actions":[{"enabled":true,"kind":"retry_finalization","subject":{"resultId":"r"},"version":8,"actionId":"a","display":{"zh":"","en":""},"target":"","priority":0}],"tombstones":[],"resetRequired":false})).unwrap());
     assert_eq!(
         finalization(&s, "w", "m", "op").unwrap(),
         json!({"workspaceId":"w","botId":"b","logicalConversationId":"c","operationId":"op","actionId":"a","expectedVersion":8})
     );
-    s.projections.get_mut("w").unwrap().actions[0]["subject"]["resultId"] = json!("another");
+    s.projections.get_mut("w").unwrap().wire.actions[0].subject =
+        peer_contract::projection::ActionSubject::Result {
+            result_id: "another".into(),
+        };
     assert!(finalization(&s, "w", "m", "op").is_none());
 }
 

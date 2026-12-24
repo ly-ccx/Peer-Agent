@@ -7,7 +7,7 @@ use peer_protocol::{
     bot_bus::{BotBusDeliveryEnvelope, EnvelopeKind, MailKind},
     memory::MemorySourceOrigin,
 };
-use serde_json::json;
+
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -77,8 +77,24 @@ impl ProjectHostRuntime {
                                 event.kind.as_str(),
                                 "host.lease.released" | "drain_timed_out"
                             );
-                        let name = if lease { "lease.changed" } else { "bus.event" };
-                        let _ = runtime.peer.notify(name, json!(event)).await;
+                        let payload = peer_contract::events::AuditEvent {
+                            seq: event.seq,
+                            at: event.at,
+                            kind: event.kind,
+                            subject: event.subject,
+                            bot: event.bot.clone(),
+                        };
+                        let _ = if lease {
+                            runtime
+                                .peer
+                                .emit::<peer_contract::registry::LeaseChanged>(payload)
+                                .await
+                        } else {
+                            runtime
+                                .peer
+                                .emit::<peer_contract::registry::BusEvent>(payload)
+                                .await
+                        };
                         if lease && runtime.is_enabled() {
                             runtime.wake_workspace(&event.bot);
                         }

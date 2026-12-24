@@ -239,8 +239,22 @@ async fn decide_inner(
             match policy_store.vault_approval_receipt(operation, &params) {
                 Ok(Some(reply)) => {
                     ctx.project_host.emit_changed(vec![workspace.to_owned()]);
-                    if reply["ok"] == true {
-                        let _ = ctx.peer.notify("vault.changed", json!({"type":"rule","scope":{"kind":"bot","botId":workspace},"revision":reply["revision"]})).await;
+                    if reply["ok"] == true
+                        && let Some(revision) =
+                            crate::server::event_record(reply["revision"].clone())
+                    {
+                        let _ = ctx
+                            .peer
+                            .emit::<peer_contract::registry::VaultChangedSpec>(
+                                peer_contract::events::VaultChanged {
+                                    r#type: "rule".into(),
+                                    scope: peer_contract::vault::VaultBotScope::Bot {
+                                        bot_id: workspace.into(),
+                                    },
+                                    revision,
+                                },
+                            )
+                            .await;
                     }
                     return Ok(reply);
                 }

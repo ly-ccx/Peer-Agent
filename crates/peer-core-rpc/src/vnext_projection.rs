@@ -1,5 +1,6 @@
 //! ADR 163 projection service and host-authorized RPC adapter.
 pub(crate) mod live;
+pub(crate) mod ordered;
 use peer_project_agent::vnext::{
     VNextError,
     projection::{self, Feed, Main},
@@ -18,7 +19,7 @@ impl VNextProjectionService<'_> {
         if request["jsonrpc"] != "2.0" || !(id.is_string() || id.is_number()) {
             return json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}});
         }
-        if request["method"] != "project.bot.readProjectionV1" {
+        if request["method"] != peer_contract::registry::PROJECT_BOT_READ_PROJECTION_V1 {
             return error(-32601, "Method not found");
         }
         let Ok(q) = serde_json::from_value::<ReadProjectionV1Request>(request["params"].clone())

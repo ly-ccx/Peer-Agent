@@ -68,6 +68,10 @@ pub struct DirectProjectionGuard {
 }
 
 impl DirectProjectionGuard {
+    pub fn policy_revision(&self) -> u64 {
+        self.policy_revision
+    }
+
     pub fn check(&self) -> Result<(), HostError> {
         if self.access.snapshot()?.1 != self.policy_revision {
             return Err(HostError("permission_policy_changed"));

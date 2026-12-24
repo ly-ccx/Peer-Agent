@@ -511,7 +511,7 @@ mod collaboration_rpc {
         let matter = opened["matterId"].as_str().unwrap();
         let artifact = request_local_project_matter(
             &host,
-            "project.matter.read_artifact",
+            peer_contract::registry::PROJECT_MATTER_READ_ARTIFACT,
             json!({
                 "workspaceId": workspace,
                 "matterId": matter,
@@ -528,7 +528,7 @@ mod collaboration_rpc {
         );
         let events = request_local_project_matter(
             &host,
-            "project.matter.events",
+            peer_contract::registry::PROJECT_MATTER_EVENTS,
             json!({"workspaceId": workspace, "matterId": matter, "version": 1}),
         );
         assert_eq!(events["ok"], true);
@@ -539,13 +539,13 @@ mod collaboration_rpc {
         );
         let before = request_local_project_matter(
             &host,
-            "project.matter.get",
+            peer_contract::registry::PROJECT_MATTER_GET,
             json!({"workspaceId": workspace, "matterId": matter, "version": 1}),
         );
         let revision = before["matter"]["revision"].as_u64().unwrap();
         let revised = request_local_project_matter(
             &host,
-            "project.matter.request_revision",
+            peer_contract::registry::PROJECT_MATTER_REQUEST_REVISION,
             json!({
                 "workspaceId": workspace,
                 "matterId": matter,
@@ -559,8 +559,40 @@ mod collaboration_rpc {
         assert_eq!(revised["ok"], true, "{revised}");
         let detail = request_local_project_matter(
             &host,
-            "project.matter.get",
+            peer_contract::registry::PROJECT_MATTER_GET,
             json!({"workspaceId": workspace, "matterId": matter, "version": 1}),
+        );
+        // Exercise the same response types as NSH against actual store-backed records.
+        fn read<E: peer_contract::RpcEndpoint>(value: &serde_json::Value) -> E::Response {
+            serde_json::from_value(value.clone())
+                .unwrap_or_else(|err| panic!("{}: {err}", E::METHOD))
+        }
+        use peer_contract::registry as endpoints;
+        assert!(
+            read::<endpoints::ProjectMatterReadArtifact>(&artifact)
+                .text
+                .unwrap()
+                .contains("Full specification")
+        );
+        assert!(
+            !read::<endpoints::ProjectMatterEvents>(&events)
+                .events
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            read::<endpoints::ProjectMatterGet>(&before)
+                .matter
+                .unwrap()
+                .revision,
+            Some(revision)
+        );
+        assert!(read::<endpoints::ProjectMatterRequestRevision>(&revised).ok);
+        let matter = read::<endpoints::ProjectMatterGet>(&detail).matter.unwrap();
+        assert_eq!(matter.lifecycle_state.as_deref(), Some("working"));
+        assert_eq!(
+            matter.spec_artifact.unwrap().sha256.as_deref(),
+            detail["matter"]["specArtifact"]["sha256"].as_str()
         );
         assert_eq!(detail["matter"]["lifecycleState"], "working");
         assert!(detail["matter"]["specArtifact"]["sha256"].is_string());
@@ -626,7 +658,7 @@ mod collaboration_rpc {
         assert!(meta["baseSha"].as_str().is_some_and(|sha| sha.len() == 40));
         let before = request_local_project_matter(
             &host,
-            "project.matter.get",
+            peer_contract::registry::PROJECT_MATTER_GET,
             json!({"workspaceId": workspace, "matterId": matter, "version": 1}),
         );
         let revision = before["matter"]["revision"].as_u64().unwrap();
@@ -659,7 +691,7 @@ mod collaboration_rpc {
         assert!(notified.1["revision"].as_u64().unwrap() > 0);
         let events = request_local_project_matter(
             &host,
-            "project.matter.events",
+            peer_contract::registry::PROJECT_MATTER_EVENTS,
             json!({"workspaceId": workspace, "matterId": matter, "version": 1}),
         );
         assert!(events["events"].as_array().unwrap().iter().any(|event| {

@@ -119,7 +119,12 @@ impl Scope {
             .filter(|(owner, _)| owner == self)
             .map(|(_, text)| text.as_str())
     }
-    pub(super) fn check(self, b: &RuntimeBridge, result: Result<Value, LocalCoreError>) -> bool {
+    pub(super) fn check<T: serde::Serialize>(
+        self,
+        b: &RuntimeBridge,
+        result: Result<T, LocalCoreError>,
+    ) -> bool {
+        let result = result.map(|v| serde_json::to_value(v).unwrap_or(Value::Null));
         if result
             .as_ref()
             .is_ok_and(|v| v["ok"] != false && v["success"] != false && v["error"].is_null())
@@ -248,6 +253,7 @@ pub(crate) fn rejection(v: &Value, zh: bool) -> String {
     }
 }
 
+#[cfg(test)]
 pub(super) fn accept(s: &mut RuntimeSnapshot, ws: String, p: ProjectionSnapshot) -> bool {
     if s.bots
         .iter()
@@ -266,14 +272,21 @@ pub(super) fn accept(s: &mut RuntimeSnapshot, ws: String, p: ProjectionSnapshot)
 
 pub(super) async fn status(rpc: &PeerRpcClient, b: &RuntimeBridge, ws: &str) -> Option<bool> {
     let generation = b.snapshot().generation;
-    let result = rpc
-        .inner()
-        .request_with_timeout(
-            "project.bot.hostStatus",
-            json!({"workspaceId":ws}),
-            Duration::from_secs(5),
-        )
-        .await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        rpc.call::<peer_contract::registry::ProjectBotHostStatus>(
+            &peer_contract::responses::BotHostStatusParams {
+                workspace_id: Some(ws.to_owned()),
+            },
+        ),
+    )
+    .await
+    .map_err(|_| LocalCoreError::Timeout {
+        method: "project.bot.hostStatus".into(),
+        timeout: Duration::from_secs(5),
+    })
+    .and_then(|r| r)
+    .map(|v| serde_json::to_value(v).unwrap_or_default());
     let mut enabled = None;
     b.update_snapshot(|s| {
         if s.generation != generation {
@@ -342,22 +355,20 @@ pub(super) async fn changed(rpc: &PeerRpcClient, b: &RuntimeBridge, params: &Val
     }
 }
 
-fn interruption(a: &Value, when: &str, zh: bool) -> String {
-    let f = &a["failure"];
-    let engine = a["runtimeManifestId"]
-        .as_str()
-        .or_else(|| a["runtimeKind"].as_str())
-        .map(crate::ui::icons::runtime_brand_label)
-        .unwrap_or_else(|| {
-            match f["failureStage"].as_str() {
-                Some("claude_turn") => "Claude Code",
-                Some("codex_turn") => "Codex",
-                Some("acp_turn") if zh => "外部引擎",
-                Some("acp_turn") => "External engine",
-                _ => "",
-            }
-            .into()
-        });
+fn interruption(
+    a: &peer_contract::projection::TurnAttemptProjection,
+    when: &str,
+    zh: bool,
+) -> String {
+    let f = a.failure.as_ref().map(|f| f.fields());
+    let stage = f.map(|f| f.failure_stage);
+    let engine = match stage {
+        Some(peer_contract::projection::FailureStage::ClaudeTurn) => "Claude Code",
+        Some(peer_contract::projection::FailureStage::CodexTurn) => "Codex",
+        Some(peer_contract::projection::FailureStage::AcpTurn) if zh => "外部引擎",
+        Some(peer_contract::projection::FailureStage::AcpTurn) => "External engine",
+        _ => "",
+    };
     let engine = if engine.is_empty() {
         String::new()
     } else if zh {
@@ -365,57 +376,56 @@ fn interruption(a: &Value, when: &str, zh: bool) -> String {
     } else {
         format!(" {engine}")
     };
-    let facts = if matches!(
-        f["failureStage"].as_str(),
-        Some("codex_turn" | "acp_turn" | "claude_turn" | "lease_recovery" | "timeline")
-    ) && f["retryable"] == false
-        && f["subject"]["attemptId"] == a["attemptId"]
+    let facts = if let Some(f) = f
+        && matches!(
+            f.failure_stage,
+            peer_contract::projection::FailureStage::CodexTurn
+                | peer_contract::projection::FailureStage::AcpTurn
+                | peer_contract::projection::FailureStage::ClaudeTurn
+                | peer_contract::projection::FailureStage::LeaseRecovery
+                | peer_contract::projection::FailureStage::Timeline
+        )
+        && !f.retryable
+        && matches!(&f.subject, peer_contract::projection::FailureSubjectV1::Attempt { attempt_id } if attempt_id == &a.attempt_id)
     {
-        // A driver having started is not proof of a dispatched user message.
-        // Preserve the execution fence and surface the precise setup failure.
+        use peer_contract::projection::CauseCode::*;
         if matches!(
-            f["causeCode"].as_str(),
-            Some(
-                "RUNTIME_CONTROL_HTTP_UNAVAILABLE"
-                    | "RUNTIME_CONTROL_DISCOVERY_TIMEOUT"
-                    | "RUNTIME_CONTROL_UNAVAILABLE"
-            )
+            f.cause_code,
+            RuntimeControlHttpUnavailable
+                | RuntimeControlDiscoveryTimeout
+                | RuntimeControlUnavailable
         ) {
-            let title =
-                super::failure::present(f["causeCode"].as_str().unwrap_or_default(), "", false, zh)
-                    .title;
+            let title = super::failure::present(f.cause_code.as_str(), "", false, zh).title;
             return if zh {
                 format!("{title}后续消息已暂停。")
             } else {
                 format!("{title} Later messages are paused.")
             };
         }
-        match f["causeCode"].as_str() {
-            Some("LEASE_EXPIRED") => Some((
+        match f.cause_code {
+            LeaseExpired => Some((
                 "长时间未收到执行状态，暂时无法确认结果",
                 "no recent status updates, outcome unconfirmed",
             )),
-            Some("EXECUTION_INTERRUPTED") => Some((
+            ExecutionInterrupted => Some((
                 "执行中断，结果未确认",
                 "execution interrupted, outcome unconfirmed",
             )),
-            Some("STREAM_DISCONNECTED") => Some(("连接意外断开", "connection lost")),
-            Some("PROCESS_EXITED") => Some(("执行进程意外退出", "process exited unexpectedly")),
-            Some("PROTOCOL_TIMEOUT") => Some(("等待响应超时", "response timed out")),
-            Some("FRAME_LIMIT") => Some(("响应过大", "response too large")),
-            Some("INVALID_FRAME") => Some(("响应格式异常", "invalid response")),
-            Some("ENGINE_ERROR") => Some(("引擎报告错误", "engine reported an error")),
-            Some("APPROVAL_UNRECONCILED") => {
-                Some(("操作结果未确认", "operation result unconfirmed"))
-            }
-            Some("STOP_UNCONFIRMED") => Some(("未能确认停止", "stop unconfirmed")),
+            StreamDisconnected => Some(("连接意外断开", "connection lost")),
+            ProcessExited => Some(("执行进程意外退出", "process exited unexpectedly")),
+            ProtocolTimeout => Some(("等待响应超时", "response timed out")),
+            FrameLimit => Some(("响应过大", "response too large")),
+            InvalidFrame => Some(("响应格式异常", "invalid response")),
+            EngineError => Some(("引擎报告错误", "engine reported an error")),
+            ApprovalUnreconciled => Some(("操作结果未确认", "operation result unconfirmed")),
+            StopUnconfirmed => Some(("未能确认停止", "stop unconfirmed")),
             _ => None,
         }
     } else {
         None
     };
-    let duration = f["durationMs"]
-        .as_u64()
+    let duration = f
+        .and_then(|f| f.duration_ms)
         .filter(|ms| *ms >= 1000)
         .map(|ms| ms.saturating_add(500) / 1000);
     let lead = match (zh, facts) {
@@ -466,27 +476,27 @@ fn notice(s: &RuntimeSnapshot, ws: &str, c: &ConversationThreadState) -> Option<
         let live = p
             .attempts
             .iter()
-            .filter(|a| a["supersededByAttemptId"].is_null());
+            .filter(|a| a.superseded_by_attempt_id.is_none());
         if let Some(a) = live
             .clone()
-            .filter(|a| a["state"] == "effect_unknown")
-            .min_by_key(|a| a["createdAtMs"].as_u64().unwrap_or(0))
+            .filter(|a| a.state == peer_contract::projection::AttemptState::EffectUnknown)
+            .min_by_key(|a| a.created_at_ms.unwrap_or(0))
         {
             let projected = |kind: &str| {
                 p.actions.iter().find_map(|x| {
-                    if x["kind"] != kind
-                        || x["enabled"] != true
-                        || x["version"] != a["version"]
-                        || x["subject"]["attemptId"].as_str()? != a["attemptId"].as_str()?
-                        || !a["actionIds"].as_array()?.contains(&x["actionId"])
+                    if x.kind != kind
+                        || !x.enabled
+                        || x.version != a.version
+                        || !matches!(&x.subject, peer_contract::projection::ActionSubject::Attempt { attempt_id } if attempt_id == &a.attempt_id)
+                        || !a.action_ids.contains(&x.action_id)
                     {
                         return None;
                     }
                     let logical = p.logical_conversation_id.clone();
                     let generation = p.generation;
-                    let attempt = a["attemptId"].as_str()?.to_owned();
-                    let action = x["actionId"].as_str()?.to_owned();
-                    let version = x["version"].as_u64()?;
+                    let attempt = a.attempt_id.clone();
+                    let action = x.action_id.clone();
+                    let version = x.version;
                     Some(if kind == "reconcile" {
                         Recovery::Reconcile {
                             logical,
@@ -511,11 +521,13 @@ fn notice(s: &RuntimeSnapshot, ws: &str, c: &ConversationThreadState) -> Option<
                 .as_ref()
                 .filter(|r| s.checked_turns.get(ws) == Some(*r))
                 .and_then(|_| projected("confirm_skip_unknown"));
-            let when = a["createdAtMs"]
-                .as_u64()
+            let when = a
+                .created_at_ms
                 .map(|t| crate::local_time::display(&t.to_string()))
                 .unwrap_or_else(|| tr("较早", "Earlier").to_owned());
-            let count = live.filter(|a| a["state"] == "queued").count();
+            let count = live
+                .filter(|a| a.state == peer_contract::projection::AttemptState::Queued)
+                .count();
             let reason = match (confirmation.is_some(), zh) {
                 (false, _) => interruption(a, &when, zh),
                 (true, true) => {
@@ -567,7 +579,11 @@ fn notice(s: &RuntimeSnapshot, ws: &str, c: &ConversationThreadState) -> Option<
             Some(Recovery::Activate),
         );
     }
-    let blockers = [host.map(|h| &h.blocker), c.delivery_blocker.as_ref()];
+    let conv_blocker = c
+        .delivery_blocker
+        .as_ref()
+        .and_then(|b| serde_json::to_value(b).ok());
+    let blockers = [host.map(|h| &h.blocker), conv_blocker.as_ref()];
     if blockers
         .into_iter()
         .flatten()
@@ -657,7 +673,10 @@ pub(super) async fn recover(
             startup::activate(rpc, b).await;
             Ok(json!({"ok":true}))
         }
-        Recovery::Retry => rpc.retry_delivery(ws).await,
+        Recovery::Retry => rpc
+            .retry_delivery(ws)
+            .await
+            .map(|v| serde_json::to_value(v).unwrap_or(Value::Null)),
         Recovery::Reconcile {
             logical,
             action,
@@ -676,16 +695,25 @@ pub(super) async fn recover(
                 .bots
                 .iter()
                 .find(|bot| bot.workspace_id == ws && bot.effective_conversation_id() == logical)?;
-            let mut params = json!({"workspaceId":ws,"botId":bot.effective_bot_id(),"logicalConversationId":logical,
-                "operationId":format!("desktop-{action}-{version}"),"actionId":action,"expectedVersion":version});
-            let method = if matches!(requested, Recovery::ConfirmSkip { .. }) {
-                params["attemptId"] = json!(attempt);
-                params["confirmed"] = json!(true);
-                "project.bot.confirmSkipUnknown"
-            } else {
-                "project.bot.reconcileEffectUnknown"
+            let req = peer_contract::responses::ProjectionActionParams {
+                workspace_id: ws.to_owned(),
+                bot_id: bot.effective_bot_id().to_owned(),
+                logical_conversation_id: logical,
+                operation_id: format!("desktop-{action}-{version}"),
+                action_id: action,
+                expected_version: version,
+                attempt_id: matches!(requested, Recovery::ConfirmSkip { .. }).then_some(attempt),
+                confirmed: matches!(requested, Recovery::ConfirmSkip { .. }).then_some(true),
+                answers: None,
             };
-            rpc.inner().request(method, params).await
+            let res = if matches!(requested, Recovery::ConfirmSkip { .. }) {
+                rpc.call::<peer_contract::registry::ProjectBotConfirmSkipUnknown>(&req)
+                    .await
+            } else {
+                rpc.call::<peer_contract::registry::ProjectBotReconcileEffectUnknown>(&req)
+                    .await
+            };
+            res.map(|v| serde_json::to_value(v).unwrap_or_default())
         }
     };
     let scope = Scope::bot(&s, ws);
@@ -727,7 +755,11 @@ pub(super) async fn recover(
     pending
 }
 
-pub(crate) fn check(b: &RuntimeBridge, result: Result<Value, LocalCoreError>) -> bool {
+pub(crate) fn check<T: serde::Serialize>(
+    b: &RuntimeBridge,
+    result: Result<T, LocalCoreError>,
+) -> bool {
+    let result = result.map(|v| serde_json::to_value(v).unwrap_or(Value::Null));
     if result
         .as_ref()
         .is_ok_and(|v| v["ok"] != false && v["success"] != false && v["error"].is_null())
@@ -768,7 +800,10 @@ mod tests {
             "RUNTIME_CONTROL_DISCOVERY_TIMEOUT",
             "RUNTIME_CONTROL_UNAVAILABLE",
         ] {
-            let attempt = serde_json::json!({"attemptId":"a","failure":{"subject":{"attemptId":"a"},"causeCode":code,"failureStage":"acp_turn","retryable":false}});
+            let attempt: peer_contract::projection::TurnAttemptProjection = serde_json::from_value(serde_json::json!({
+                "inputId":"i","attemptId":"a","state":"effect_unknown","version":1,"retryable":false,"actionIds":[],
+                "failure":{"subject":{"kind":"attempt","attemptId":"a"},"causeCode":code,"failureStage":"acp_turn","helperLookupSource":"none","helperExists":null,"helperExitKind":null,"retryable":false,"diagnosticId":"diag-1","userSafeMessage":if code=="RUNTIME_CONTROL_HTTP_UNAVAILABLE"{"引擎不支持本轮工具连接，消息尚未发送。请检查引擎设置。"}else if code=="RUNTIME_CONTROL_DISCOVERY_TIMEOUT"{"等待引擎确认工具超时，消息尚未发送。请检查引擎连接。"}else{"本轮授权工具不可用，消息尚未发送。请检查权限和引擎设置。"}}
+            })).unwrap();
             assert!(super::interruption(&attempt, "now", true).contains("消息尚未发送"));
             let en = super::interruption(&attempt, "now", false);
             assert!(en.contains("Your message was not sent.") && en.contains("paused"));
@@ -823,10 +858,11 @@ mod tests {
             ..Default::default()
         });
         let page = crate::rpc::decode_read_conversation(
-            &json!({"logicalConversationId":"l","pendingInputs":[],"deliveryBlocker":{"stage":"model","suggestedActions":["retry"]},"messages":[{"id":"m","role":"user","inputId":"a","content":"hello"}]}),
+            serde_json::from_value(json!({"ok":true,"logicalConversationId":"l","pendingInputs":[],"deliveryBlocker":{"stage":"model","suggestedActions":["retry"]},"messages":[{"id":"m","role":"user","inputId":"a","content":"hello"}]}))
+                .unwrap(),
         );
         merge_conversation_page(s.conversations.entry("w".into()).or_default(), page, false);
-        let mut p:ProjectionSnapshot=serde_json::from_value(json!({"snapshotSeq":10,"logicalConversationId":"l","attempts":[{"inputId":"a","state":"queued"}]})).unwrap();
+        let mut p: ProjectionSnapshot = serde_json::from_value(json!({"schemaVersion":1,"generation":1,"snapshotSeq":10,"logicalConversationId":"l","segmentNo":1,"sourceWatermarks":{},"items":[],"attempts":[{"inputId":"a","attemptId":"a1","state":"queued","version":1,"retryable":false,"actionIds":[]}],"rail":[],"actions":[],"tombstones":[],"resetRequired":false})).unwrap();
         accept(&mut s, "w".into(), p.clone());
         receipts::present(&mut s);
         let notice_for = |s: &RuntimeSnapshot| notice(s, "w", &s.conversations["w"]).unwrap();
@@ -835,9 +871,8 @@ mod tests {
             s.conversations["w"].messages[0].delivery_state,
             DeliveryReceiptState::Queued
         );
-        p.attempts
-            .push(json!({"attemptId":"old","state":"running","inputId":"older"}));
-        p.snapshot_seq = 11;
+        p.wire.attempts.push(serde_json::from_value(json!({"attemptId":"old","state":"running","inputId":"older","version":1,"retryable":false,"actionIds":[]})).unwrap());
+        p.wire.snapshot_seq = 11;
         accept(&mut s, "w".into(), p.clone());
         // A running attempt may belong to this input. It cannot replace
         // an authoritative model blocker or create a transient banner.
@@ -845,17 +880,16 @@ mod tests {
         assert_eq!(notice_for(&s).action, Some(Recovery::Retry));
         s.conversations.get_mut("w").unwrap().delivery_blocker = None;
         assert!(notice(&s, "w", &s.conversations["w"]).is_none());
-        p.snapshot_seq = 12;
-        p.attempts[1] =
-            json!({"attemptId":"old","state":"effect_unknown","version":3,"actionIds":["check"]});
-        p.actions.push(json!({"kind":"reconcile","version":2,"actionId":"check","enabled":true,"subject":{"attemptId":"old"}}));
+        p.wire.snapshot_seq = 12;
+        p.wire.attempts[1] = serde_json::from_value(json!({"attemptId":"old","inputId":"older","state":"effect_unknown","version":3,"retryable":false,"actionIds":["check"]})).unwrap();
+        p.wire.actions.push(serde_json::from_value(json!({"kind":"reconcile","version":2,"actionId":"check","enabled":true,"subject":{"attemptId":"old"},"display":{"zh":"","en":""},"target":"","priority":0})).unwrap());
         accept(&mut s, "w".into(), p.clone());
         assert_eq!(notice_for(&s).action, None);
-        p.snapshot_seq = 13;
-        p.actions[0]["version"] = json!(3);
+        p.wire.snapshot_seq = 13;
+        p.wire.actions[0].version = 3;
         accept(&mut s, "w".into(), p.clone());
-        p.snapshot_seq = 9;
-        p.attempts.clear();
+        p.wire.snapshot_seq = 9;
+        p.wire.attempts.clear();
         accept(&mut s, "w".into(), p);
         assert!(matches!(
             notice_for(&s).action,

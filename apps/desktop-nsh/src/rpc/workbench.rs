@@ -10,7 +10,6 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 /// Single directory tree item returned by `fs.read_dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -663,59 +662,44 @@ pub fn build_simple_unified_diff(path: &str, old_text: &str, new_text: &str) -> 
 }
 
 /// Decodes `fs.read_dir` JSON response.
-pub fn decode_read_dir(raw: &Value, root_prefix: &str) -> ReadDirResponse {
-    let ok = raw.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    let status = raw
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or(if ok { "ok" } else { "error" })
-        .to_owned();
-    let truncated = raw
-        .get("truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let resolved_path = raw
-        .get("resolvedPath")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let entries = raw
-        .get("entries")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let name = item.get("name").and_then(Value::as_str)?.to_owned();
-                    let is_dir = item.get("isDir").and_then(Value::as_bool).unwrap_or(false);
-                    let abs_path = item
-                        .get("absPath")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let rel_path = if root_prefix.is_empty() {
-                        name.clone()
-                    } else {
-                        let norm_abs = abs_path.replace('\\', "/");
-                        let norm_root = root_prefix.replace('\\', "/");
-                        let trimmed_root = norm_root.trim_end_matches('/');
-                        norm_abs
-                            .strip_prefix(trimmed_root)
-                            .map(|s| s.trim_start_matches('/').to_owned())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| name.clone())
-                    };
-                    let depth = rel_path.matches('/').count();
-                    Some(FsDirEntry {
-                        name,
-                        is_dir,
-                        abs_path,
-                        rel_path,
-                        depth,
-                        git_status: None,
-                    })
-                })
-                .collect()
+pub fn decode_read_dir(dir: peer_contract::wire::Directory, root_prefix: &str) -> ReadDirResponse {
+    let ok = dir.ok.unwrap_or(false);
+    let status = dir
+        .status
+        .unwrap_or_else(|| if ok { "ok".into() } else { "error".into() });
+    let resolved_path = dir.resolved_path;
+    let truncated = dir.truncated.unwrap_or(false);
+    let entries = dir
+        .entries
+        .unwrap_or_default()
+        .into_iter()
+        .map(|item| {
+            let name = item.name;
+            let abs_path = item.abs_path.unwrap_or_default();
+            let is_dir = item.is_dir.unwrap_or(false);
+            let rel_path = if root_prefix.is_empty() {
+                name.clone()
+            } else {
+                let norm_abs = abs_path.replace('\\', "/");
+                let norm_root = root_prefix.replace('\\', "/");
+                let trimmed_root = norm_root.trim_end_matches('/');
+                norm_abs
+                    .strip_prefix(trimmed_root)
+                    .map(|s| s.trim_start_matches('/').to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| name.clone())
+            };
+            let depth = rel_path.matches('/').count();
+            FsDirEntry {
+                name,
+                is_dir,
+                abs_path,
+                rel_path,
+                depth,
+                git_status: None,
+            }
         })
-        .unwrap_or_default();
+        .collect();
     ReadDirResponse {
         ok,
         status,
@@ -726,92 +710,48 @@ pub fn decode_read_dir(raw: &Value, root_prefix: &str) -> ReadDirResponse {
 }
 
 /// Decodes `file.read` JSON response.
-pub fn decode_file_read(raw: &Value) -> ReadFileResponse {
-    let ok = raw.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    let status = raw
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or(if ok { "ok" } else { "error" })
-        .to_owned();
-    let content = raw
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let resolved_path = raw
-        .get("resolvedPath")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let identity = raw.get("identity");
-    let resource_id = identity
-        .and_then(|i| i.get("resourceId"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let content_version = identity
-        .and_then(|i| i.get("contentVersion"))
-        .or_else(|| raw.get("contentVersion"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let truncated = raw
-        .get("truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let is_binary = status == "binary"
-        || raw
-            .get("isBinary")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+pub fn decode_file_read(file: peer_contract::wire::FileContent) -> ReadFileResponse {
+    let ok = file.ok.unwrap_or(false);
+    let status = file
+        .status
+        .unwrap_or_else(|| if ok { "ok".into() } else { "error".into() });
+    let is_binary = status == "binary" || file.is_binary.unwrap_or(false);
     ReadFileResponse {
         ok,
         status,
-        content,
-        resolved_path,
-        resource_id,
-        content_version,
-        truncated,
         is_binary,
+        truncated: file.truncated.unwrap_or(false),
+        content: file.content.unwrap_or_default(),
+        resolved_path: file.resolved_path.unwrap_or_default(),
+        resource_id: file.identity.as_ref().and_then(|i| i.resource_id.clone()),
+        content_version: file
+            .identity
+            .and_then(|i| i.content_version)
+            .or(file.content_version),
     }
 }
 
 /// Decodes `page.list` response.
-pub fn decode_page_list(raw: &Value) -> Vec<WorkbenchPageSummary> {
-    raw.get("pages")
-        .or_else(|| raw.get("items"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|p| {
-                    let id = p.get("id").and_then(Value::as_str)?.to_owned();
-                    let title = p
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&id)
-                        .to_owned();
-                    let format = match p.get("format").and_then(Value::as_str) {
-                        Some("html_canvas") => WorkbenchPageFormat::HtmlCanvas,
-                        _ => WorkbenchPageFormat::Markdown,
-                    };
-                    Some(WorkbenchPageSummary {
-                        id,
-                        title,
-                        format,
-                        revision: p.get("revision").and_then(Value::as_u64).unwrap_or(1),
-                        updated_at: p
-                            .get("updatedAt")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                        pinned: p.get("pinned").and_then(Value::as_bool).unwrap_or(false),
-                        archived: p.get("archived").and_then(Value::as_bool).unwrap_or(false),
-                    })
-                })
-                .collect()
-        })
+pub fn decode_page_list(page: peer_contract::wire::PageIndex) -> Vec<WorkbenchPageSummary> {
+    page.pages
+        .or(page.items)
         .unwrap_or_default()
+        .into_iter()
+        .map(|p| WorkbenchPageSummary {
+            title: p.title.unwrap_or_else(|| p.id.clone()),
+            id: p.id,
+            format: match p.format.as_deref() {
+                Some("html_canvas") => WorkbenchPageFormat::HtmlCanvas,
+                _ => WorkbenchPageFormat::Markdown,
+            },
+            revision: p.revision.unwrap_or(1),
+            updated_at: p.updated_at.unwrap_or_default(),
+            pinned: p.pinned.unwrap_or_default(),
+            archived: p.archived.unwrap_or_default(),
+        })
+        .collect()
 }
 
-/// Infers syntax highlighter language tag from file extension.
 pub fn detect_language_from_path(path: &str) -> &'static str {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {

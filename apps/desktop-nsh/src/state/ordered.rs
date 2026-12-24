@@ -1,0 +1,702 @@
+//! The worker owns the cursor and keyed entities. A reset can replace only these
+//! and the committed timeline. Composer state belongs to the UI thread.
+use super::*;
+use peer_contract::{ProjectionDeltaNotification as Delta, projection::*};
+
+#[derive(Default)]
+pub(super) struct OrderedProjectionStore {
+    generation: u64,
+    seq: u64,
+    logical: String,
+    items_by_id: HashMap<String, MatterProjectionV2>,
+    attempts_by_id: HashMap<String, TurnAttemptProjection>,
+    rail_by_id: HashMap<String, QuietRailProjection>,
+    actions_by_id: HashMap<String, NeedsYouActionProjection>,
+    messages_by_id: HashMap<String, ConversationMessage>,
+}
+#[derive(Debug, PartialEq)]
+enum Step {
+    Ignore,
+    Apply,
+    Replay(u64, u64),
+    Reset,
+}
+impl OrderedProjectionStore {
+    fn step(&self, p: &ReadProjectionV1Response) -> Step {
+        if !p.logical_conversation_id.is_empty() && p.logical_conversation_id != self.logical {
+            return Step::Ignore;
+        }
+        if p.reset_required || p.generation != self.generation {
+            return Step::Reset;
+        }
+        if p.snapshot_seq <= self.seq {
+            return Step::Ignore;
+        }
+        if p.snapshot_seq == self.seq + 1 {
+            Step::Apply
+        } else {
+            Step::Replay(self.generation, self.seq)
+        }
+    }
+    fn update(&mut self, p: &ReadProjectionV1Response) {
+        self.generation = p.generation;
+        self.seq = p.snapshot_seq;
+        self.logical.clone_from(&p.logical_conversation_id);
+        for id in &p.tombstones {
+            match id.split_once(':') {
+                Some(("item", key)) => {
+                    self.items_by_id.remove(key);
+                }
+                Some(("attempt", key)) => {
+                    self.attempts_by_id.remove(key);
+                }
+                Some(("rail", key)) => {
+                    self.rail_by_id.remove(key);
+                }
+                Some(("action", key)) => {
+                    self.actions_by_id.remove(key);
+                }
+                Some(("message", key)) => {
+                    self.messages_by_id.remove(key);
+                }
+                _ => {
+                    self.items_by_id.remove(id);
+                }
+            }
+        }
+        macro_rules! upsert {
+            ($field:ident,$map:ident,$key:ident) => {
+                for entity in &p.$field {
+                    self.$map.insert(entity.$key.clone(), entity.clone());
+                }
+            };
+        }
+        upsert!(items, items_by_id, matter_id);
+        upsert!(attempts, attempts_by_id, attempt_id);
+        upsert!(rail, rail_by_id, event_id);
+        upsert!(actions, actions_by_id, action_id);
+    }
+    fn apply(&mut self, delta: Delta, snapshot: &mut RuntimeSnapshot) {
+        let ws = delta.workspace_id;
+        let mut page = delta.projection;
+        self.update(&page);
+        if let Some(prev) = snapshot.projections.get_mut(&ws) {
+            // Preserve the server's page order for unchanged entries.
+            macro_rules! reconcile {
+                ($field:ident,$map:ident,$key:ident) => {{
+                    let mut old = std::mem::take(&mut prev.wire.$field);
+                    let changed = page
+                        .$field
+                        .iter()
+                        .map(|e| e.$key.clone())
+                        .collect::<std::collections::HashSet<_>>();
+                    old.retain(|e| self.$map.contains_key(&e.$key) && !changed.contains(&e.$key));
+                    for (row, index) in page.$field.drain(..).zip(delta.positions.$field) {
+                        old.insert(index, row);
+                    }
+                    page.$field = old;
+                }};
+            }
+            reconcile!(items, items_by_id, matter_id);
+            reconcile!(attempts, attempts_by_id, attempt_id);
+            reconcile!(rail, rail_by_id, event_id);
+            reconcile!(actions, actions_by_id, action_id);
+        }
+        let conv = snapshot.conversations.entry(ws.clone()).or_default();
+        for id in page
+            .tombstones
+            .iter()
+            .filter_map(|s| s.strip_prefix("message:"))
+        {
+            conv.messages.retain(|m| m.id != id);
+        }
+        let mut prior: Vec<ConversationMessage> = conv.messages.iter().cloned().collect();
+        for row in delta.messages {
+            let Some(row) = crate::rpc::conversation::message(0, row, &prior) else {
+                continue;
+            };
+            prior.push(row.clone());
+            self.messages_by_id.insert(row.id.clone(), row.clone());
+            let existing = conv.messages.iter_mut().find(|m| {
+                m.id == row.id
+                    || (m.id.starts_with("live:")
+                        && row.turn_id.is_some()
+                        && m.turn_id == row.turn_id
+                        && row.role == ConversationRole::Assistant)
+                    || (row.input_id.is_some() && m.input_id == row.input_id && m.role == row.role)
+            });
+            if let Some(m) = existing {
+                *m = row
+            } else {
+                conv.messages.push(row)
+            }
+        }
+        if conv.logical_conversation_id.is_empty() {
+            conv.logical_conversation_id
+                .clone_from(&page.logical_conversation_id);
+        }
+        snapshot.projections.insert(ws.clone(), page.into());
+        super::receipts::present(snapshot);
+    }
+}
+impl RuntimeBridge {
+    pub(super) fn drop_subscriptions(&self) {
+        if let Ok(mut stores) = self.ordered.lock() {
+            stores.clear();
+        }
+    }
+    pub(super) fn subscribed(&self, ws: &str) -> bool {
+        self.ordered.lock().is_ok_and(|s| s.contains_key(ws))
+    }
+    fn baseline(&self, ws: &str, p: ProjectionSnapshot) {
+        let mut store = OrderedProjectionStore::default();
+        store.update(&p.wire);
+        if let Ok(mut stores) = self.ordered.lock() {
+            self.update_snapshot(|s| {
+                if let Some(thread) = s.conversations.get_mut(ws) {
+                    if thread.logical_conversation_id.is_empty() {
+                        thread
+                            .logical_conversation_id
+                            .clone_from(&p.logical_conversation_id);
+                    }
+                    store.messages_by_id.extend(
+                        thread
+                            .messages
+                            .iter()
+                            .filter(|m| !m.streaming)
+                            .map(|m| (m.id.clone(), m.clone())),
+                    );
+                }
+                stores.insert(ws.to_owned(), store);
+                s.projections.insert(ws.to_owned(), p);
+            });
+        }
+    }
+    fn accept(&self, delta: Delta, replay: bool) -> Step {
+        let Ok(mut stores) = self.ordered.lock() else {
+            return Step::Reset;
+        };
+        let Some(store) = stores.get_mut(&delta.workspace_id) else {
+            return Step::Reset;
+        };
+        let step = store.step(&delta.projection);
+        if step == Step::Apply || (replay && matches!(step, Step::Replay(..))) {
+            // Malformed ordering metadata cannot be allowed to drop rows or panic a client.
+            macro_rules! valid {
+                ($field:ident,$map:ident,$key:ident,$prefix:literal) => {{
+                    let entities = &delta.projection.$field;
+                    let indices = &delta.positions.$field;
+                    let mut keys = std::collections::HashSet::new();
+                    let removed = delta
+                        .projection
+                        .tombstones
+                        .iter()
+                        .filter_map(|k| k.strip_prefix($prefix))
+                        .filter(|k| store.$map.contains_key(*k))
+                        .collect::<std::collections::HashSet<_>>();
+                    let unchanged = store.$map.len().saturating_sub(
+                        removed.len()
+                            + entities
+                                .iter()
+                                .filter(|e| store.$map.contains_key(&e.$key))
+                                .count(),
+                    );
+                    entities.len() == indices.len()
+                        && entities
+                            .iter()
+                            .all(|e| keys.insert(&e.$key) && !removed.contains(e.$key.as_str()))
+                        && indices.windows(2).all(|w| w[0] < w[1])
+                        && indices.iter().enumerate().all(|(i, n)| *n <= unchanged + i)
+                }};
+            }
+            if !(valid!(items, items_by_id, matter_id, "item:")
+                && valid!(attempts, attempts_by_id, attempt_id, "attempt:")
+                && valid!(rail, rail_by_id, event_id, "rail:")
+                && valid!(actions, actions_by_id, action_id, "action:"))
+            {
+                return Step::Reset;
+            }
+            self.update_snapshot(|s| store.apply(delta, s));
+            return Step::Apply;
+        }
+        step
+    }
+    fn invalidate(&self, ws: &str) {
+        if let Ok(mut stores) = self.ordered.lock() {
+            stores.remove(ws);
+        }
+    }
+}
+pub(super) async fn load(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    mut req: ReadProjectionRequest,
+) {
+    let ws = req.workspace_id.clone();
+    req.cursor = Some("ordered:v1".into());
+    match rpc.read_projection_v1(&req).await {
+        Ok(page) => bridge.baseline(&ws, page),
+        Err(err) => {
+            bridge.invalidate(&ws);
+            eprintln!("Projection baseline failed: {err}");
+            bridge.update_snapshot(|s| s.command_error = Some("暂时无法同步工作进度".into()));
+        }
+    }
+}
+pub(super) async fn dispatch(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    method: &str,
+    params: serde_json::Value,
+) {
+    use peer_contract::registry::*;
+    if method == PROJECT_BOT_PROJECTION_DELTA {
+        return receive(rpc, bridge, params).await;
+    }
+    let ws = if method == PROJECT_BOT_ACTIVITY {
+        let Some(activity) = BotActivityNotification::from_params(&params) else {
+            return;
+        };
+        let finished = activity.finished;
+        let ws = activity.workspace_id.clone();
+        bridge.update_snapshot(|s| merge_bot_activity(s, activity));
+        if !finished {
+            return;
+        }
+        ws
+    } else {
+        match peer_contract::decode_notification::<ProjectBotConversationChanged>(method, params) {
+            Ok(change) => change.workspace_id,
+            Err(err) => {
+                eprintln!("Invalid conversation change: {err}");
+                return;
+            }
+        }
+    };
+    if !bridge.subscribed(&ws) {
+        hydrate_single_projection(rpc, bridge, &ws).await;
+        hydrate_conversation_window(rpc, bridge, &ws, None).await;
+    }
+}
+pub(super) async fn receive(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    params: serde_json::Value,
+) {
+    let ws = params["workspaceId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let mut required_seq = 0;
+    let step = match peer_contract::decode_notification::<
+        peer_contract::registry::ProjectBotProjectionDelta,
+    >(
+        peer_contract::registry::PROJECT_BOT_PROJECTION_DELTA,
+        params,
+    ) {
+        Ok(delta) => {
+            required_seq = delta.projection.snapshot_seq;
+            bridge.accept(delta, false)
+        }
+        Err(err) => {
+            eprintln!("Projection delta decode failed: {err}");
+            Step::Reset
+        }
+    };
+    if matches!(step, Step::Ignore | Step::Apply) {
+        return;
+    }
+    if let Step::Replay(generation, seq) = step {
+        let snap = bridge.snapshot();
+        if let Some(bot) = snap.bots.iter().find(|b| b.workspace_id == ws) {
+            let req = ReadProjectionRequest {
+                workspace_id: ws.clone(),
+                bot_id: bot.effective_bot_id().into(),
+                logical_conversation_id: bot.effective_conversation_id(),
+                locale: snap.locale,
+                limit: 20,
+                after_seq: Some(seq),
+                cursor: Some(format!("ordered:v1:{generation}")),
+            };
+            match rpc
+                .call::<peer_contract::registry::ProjectBotReadProjectionV1>(&req)
+                .await
+            {
+                Ok(peer_contract::ProjectionRead::Replay(delta))
+                    if delta.workspace_id == ws
+                        && !delta.projection.reset_required
+                        && delta.projection.generation == generation
+                        && delta.projection.snapshot_seq >= required_seq =>
+                {
+                    if bridge.accept(delta, true) == Step::Apply {
+                        return;
+                    }
+                }
+                Ok(peer_contract::ProjectionRead::Snapshot(page))
+                    if page.reset_required
+                        && page.logical_conversation_id == req.logical_conversation_id =>
+                {
+                    bridge.baseline(&ws, page.into());
+                    hydrate_conversation_window(rpc, bridge, &ws, None).await;
+                    return;
+                }
+                Err(err) => eprintln!("Projection replay failed: {err}"),
+                _ => {}
+            }
+        }
+    }
+    bridge.invalidate(&ws);
+    hydrate_single_projection(rpc, bridge, &ws).await;
+    hydrate_conversation_window(rpc, bridge, &ws, None).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peer_core_rpc::{
+        CoreEngine, CoreServerConfig, LocalCoreClient, LocalCoreClientConfig, serve_connection,
+    };
+    use peer_store::matter::v10::{Fence, MatterKernelV10, Operation};
+    use serde_json::json;
+
+    fn delta(seq: u64) -> Delta {
+        Delta {
+            workspace_id: "w".into(),
+            projection: ReadProjectionV1Response {
+                generation: 1,
+                logical_conversation_id: "l".into(),
+                snapshot_seq: seq,
+                ..Default::default()
+            },
+            positions: Default::default(),
+            messages: vec![],
+        }
+    }
+    #[test]
+    fn duplicate_gap_tombstone_and_reset() {
+        let bridge = RuntimeBridge::new_isolated();
+        bridge.baseline("w", delta(3).projection.into());
+        let before = bridge.snapshot();
+        for seq in [3, 1, 2, 3] {
+            assert_eq!(bridge.accept(delta(seq), false), Step::Ignore)
+        }
+        assert_eq!(before, bridge.snapshot());
+        let mut update = delta(4);
+        update
+            .messages
+            .push(serde_json::from_value(json!({"id":"msg:1","content":"hello"})).unwrap());
+        assert_eq!(bridge.accept(update, false), Step::Apply);
+        assert_eq!(
+            bridge.snapshot().conversations["w"].messages[0].content,
+            "hello"
+        );
+        assert_eq!(bridge.accept(delta(6), false), Step::Replay(1, 4));
+        let mut replay = delta(6);
+        replay.projection.tombstones.push("message:msg:1".into());
+        assert_eq!(bridge.accept(replay, true), Step::Apply);
+        assert!(bridge.snapshot().conversations["w"].messages.is_empty());
+        let mut reset = delta(7);
+        reset.projection.reset_required = true;
+        assert_eq!(bridge.accept(reset, false), Step::Reset);
+        let mut changed = delta(1);
+        changed.projection.generation = 2;
+        assert_eq!(bridge.accept(changed, false), Step::Reset);
+    }
+    async fn connect(engine: Arc<CoreEngine>, home: &std::path::Path) -> PeerRpcClient {
+        let (a, b) = tokio::io::duplex(1024 * 1024);
+        let (r, w) = tokio::io::split(a);
+        tokio::spawn(serve_connection(engine, r, w));
+        let (r, w) = tokio::io::split(b);
+        PeerRpcClient::from_client(
+            LocalCoreClient::connect_io(
+                r,
+                w,
+                LocalCoreClientConfig::new(home).with_heartbeat_interval(None),
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn real_core_ordered_projection_and_reconnect() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("llm-providers.json"),
+            serde_json::json!({
+                "version": 2,
+                "channels": [{
+                    "id": "openai",
+                    "provider": "openai",
+                    "channelId": "openai-compatible",
+                    "authMethod": "api_key",
+                    "apiKeyConfigured": true,
+                    "baseUrl": "http://127.0.0.1:1/v1"
+                }],
+                "models": [{
+                    "id": "mock-entry",
+                    "model": "mock-e2e-model",
+                    "groupId": "openai",
+                    "enabled": true,
+                    "apiKeyConfigured": true
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let engine = CoreEngine::new(
+            CoreServerConfig::new(env!("CARGO_PKG_VERSION"), home.path().into()),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let ctx = engine.context_for_client(0);
+        let (bound, profile) = ctx
+            .project_host
+            .host()
+            .bind_workspace(repo.path(), Some("Ordered"))
+            .unwrap();
+        let ws = bound.workspace_id;
+        let bot = profile.registration_id.unwrap();
+        let mut k = MatterKernelV10::open_live(home.path()).unwrap();
+        let logical = k.logical_for_bot(&ws, &bot).unwrap().unwrap();
+        let rpc = connect(engine.clone(), home.path()).await;
+        let bridge = RuntimeBridge::new_isolated();
+        let bots = rpc.list_bots().await.unwrap().items;
+        bridge.update_snapshot(|s| {
+            s.bots = bots;
+            s.locale = "zh".into();
+            let thread = s.conversations.entry(ws.clone()).or_default();
+            thread.draft_quote = Some(QuoteReference {
+                message_id: "ref".into(),
+                ..Default::default()
+            });
+            thread.draft_attachments.push(ComposerAttachmentPayload {
+                id: "att".into(),
+                ..Default::default()
+            });
+        });
+        // Exercise the real local admission, attempt, sealed reply and timeline
+        // commit. Only the model's reply text and legacy terminal hint are fixtures.
+        let host = ctx.project_host.host();
+        host.ensure_lease(&ws).unwrap();
+        let mut complete = |input: &str, n: usize| {
+            use peer_store::matter::v10::{ForegroundExecution, Transition};
+            let turn = format!("a7f21b43-7e55-4763-862a-{n:012}");
+            host.ensure_lease(&ws).unwrap();
+            host.submit_user_input(&ws, input, input, None).unwrap();
+            let writer = k.workspace_writer_state(&ws).unwrap().unwrap();
+            let now = chrono::Utc::now().timestamp_millis();
+            let fence = Fence {
+                workspace: &ws,
+                owner: host.host_id(),
+                generation: writer.generation,
+                now,
+            };
+            let attempt = k
+                .claim_next_due_input(
+                    Operation {
+                        fence,
+                        key: &format!("claim-{n}"),
+                    },
+                    &logical,
+                    now + 120000,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(attempt.input_id, input);
+            k.transition_attempt(
+                Operation {
+                    fence,
+                    key: &format!("running-{n}"),
+                },
+                &attempt.attempt_id,
+                attempt.version,
+                Transition::Running(&turn),
+            )
+            .unwrap();
+            let c = ForegroundExecution {
+                fence,
+                bot: &bot,
+                logical: &logical,
+                generation: k.foreground_head(&ws, &bot, &logical).unwrap().generation,
+                attempt: &attempt.attempt_id,
+                turn: &turn,
+                lease_generation: attempt.lease_generation,
+            };
+            k.seal_foreground_reply(
+                c,
+                &json!({"kind":"agent_reply","role":"assistant","content":format!("reply-{n}")}),
+            )
+            .unwrap();
+            k.finish_foreground_reply(c,&json!({"id":turn,"turnId":turn,"kind":"agent_turn","meta":{"diagnosticTiming":{"completedForPresence":true}}}),&[]).unwrap();
+            while k
+                .commit_next_timeline_item(fence, &logical)
+                .unwrap()
+                .is_some()
+            {}
+            turn
+        };
+        let mut events = rpc.subscribe_events();
+        hydrate_single_projection(&rpc, &bridge, &ws).await;
+        assert!(
+            bridge.subscribed(&ws),
+            "{:?}",
+            bridge.snapshot().command_error
+        );
+        let control = connect(engine.clone(), home.path()).await;
+        let reference = RuntimeBridge::new_isolated();
+        reference.update_snapshot(|s| {
+            s.bots = bridge.snapshot().bots;
+            s.locale = "zh".into();
+        });
+        rpc.reads.lock().unwrap().clear();
+        let mut bytes = 0;
+        for n in 1..=10 {
+            let input = format!("input-{n}");
+            let turn = complete(&input, n);
+            ctx.project_host
+                .emit_conversation_changed(&ws, Some(&logical));
+            let params = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let LocalCoreEvent::Notification { method, params } =
+                        events.recv().await.unwrap()
+                        && method == peer_contract::registry::PROJECT_BOT_PROJECTION_DELTA
+                    {
+                        break params;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            bytes += params.to_string().len();
+            receive(&rpc, &bridge, params.clone()).await;
+            receive(&rpc, &bridge, params).await;
+            let activity = json!({"workspaceId":ws,"status":"done","activity":{"turnId":turn,"conversationId":logical,"revision":n,"phase":"done","replyText":"","replyTo":[]}});
+            dispatch(
+                &rpc,
+                &bridge,
+                peer_contract::registry::PROJECT_BOT_ACTIVITY,
+                activity,
+            )
+            .await;
+            dispatch(
+                &rpc,
+                &bridge,
+                peer_contract::registry::PROJECT_BOT_CONVERSATION_CHANGED,
+                json!({"workspaceId":ws}),
+            )
+            .await;
+            for _ in 0..2 {
+                hydrate_conversation_window(&control, &reference, &ws, None).await;
+                hydrate_single_projection(&control, &reference, &ws).await;
+            }
+            let snapshot = bridge.snapshot();
+            let control_snapshot = reference.snapshot();
+            assert_eq!(snapshot.conversations[&ws].messages.len(), n * 2);
+            assert_eq!(
+                snapshot.conversations[&ws]
+                    .messages
+                    .iter()
+                    .collect::<Vec<_>>(),
+                control_snapshot.conversations[&ws]
+                    .messages
+                    .iter()
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(snapshot.projections[&ws].attempts.len(), n);
+            assert_eq!(
+                bridge.snapshot().projections[&ws].attempts,
+                reference.snapshot().projections[&ws].attempts
+            );
+        }
+        {
+            let reads = control.reads.lock().unwrap();
+            assert_eq!(reads.len(), 40);
+            assert!(rpc.reads.lock().unwrap().is_empty());
+            eprintln!(
+                "10 frames. Control 40 reads {} returned rows {} response bytes. Ordered 0 reads 0 reread rows {bytes} delta bytes",
+                reads.iter().map(|r| r.2).sum::<usize>(),
+                reads.iter().map(|r| r.3).sum::<usize>()
+            );
+        }
+        // Drop the eleventh real frame and deliver the twelfth. Replay must be
+        // a single request and produce exactly the same authoritative order.
+        for n in 11..=12 {
+            let input = format!("input-{n}");
+            complete(&input, n);
+            ctx.project_host
+                .emit_conversation_changed(&ws, Some(&logical));
+            let params = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let LocalCoreEvent::Notification { method, params } =
+                        events.recv().await.unwrap()
+                        && method == peer_contract::registry::PROJECT_BOT_PROJECTION_DELTA
+                    {
+                        break params;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            if n == 12 {
+                receive(&rpc, &bridge, params).await;
+            }
+        }
+        hydrate_single_projection(&control, &reference, &ws).await;
+        assert_eq!(
+            bridge.snapshot().projections[&ws].attempts,
+            reference.snapshot().projections[&ws].attempts
+        );
+        {
+            let reads = rpc.reads.lock().unwrap();
+            assert_eq!(reads.len(), 1);
+            assert!(!reads[0].1);
+            assert_eq!(reads[0].2, 6);
+            assert_eq!(bridge.snapshot().conversations[&ws].messages.len(), 24);
+            eprintln!("gap replay {:?}", reads[0]);
+        }
+        control.shutdown(false).await.unwrap();
+        let seq = bridge.snapshot().projections[&ws].snapshot_seq;
+        let assert_editor =
+            crate::ui::composer::continuity::tests::prepare_draft(ws.clone(), logical.clone())
+                .await;
+        rpc.shutdown(false).await.unwrap();
+        bridge.drop_subscriptions();
+        engine.shutdown_and_drain().await;
+        drop(ctx);
+        drop(engine);
+        let engine = CoreEngine::new(
+            CoreServerConfig::new(env!("CARGO_PKG_VERSION"), home.path().into()),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let rpc = connect(engine.clone(), home.path()).await;
+        let reset = rpc
+            .read_projection_v1(&ReadProjectionRequest {
+                workspace_id: ws.clone(),
+                bot_id: bot,
+                logical_conversation_id: logical,
+                after_seq: Some(seq),
+                cursor: Some("ordered:v1".into()),
+                limit: 20,
+                locale: "zh".into(),
+            })
+            .await
+            .unwrap();
+        assert!(reset.reset_required);
+        hydrate_single_projection(&rpc, &bridge, &ws).await;
+        hydrate_conversation_window(&rpc, &bridge, &ws, None).await;
+        let snap = bridge.snapshot();
+        assert_eq!(snap.projections[&ws].attempts.len(), 12);
+        let thread = &snap.conversations[&ws];
+        assert_eq!(thread.messages.len(), 24);
+        assert_eq!(thread.draft_quote.as_ref().unwrap().message_id, "ref");
+        assert_eq!(thread.draft_attachments[0].id, "att");
+        assert_editor();
+        rpc.shutdown(false).await.unwrap();
+        engine.shutdown_and_drain().await;
+    }
+}

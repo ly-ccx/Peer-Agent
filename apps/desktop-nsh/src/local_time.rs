@@ -6,12 +6,6 @@ pub(crate) fn instant(raw: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.to_utc())
         .or_else(|| DateTime::from_timestamp_millis(raw.parse().ok()?))
 }
-pub fn value(raw: &serde_json::Value) -> String {
-    raw.as_str()
-        .map(display)
-        .or_else(|| raw.as_i64().map(|n| display(&n.to_string())))
-        .unwrap_or_default()
-}
 pub fn display(raw: &str) -> String {
     instant(raw)
         .map(|dt| dt.with_timezone(&Local).format("%H:%M").to_string())

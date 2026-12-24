@@ -6,8 +6,41 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 type ForegroundReceipt = dyn Fn(&Value) -> Result<bool, &'static str> + Send + Sync;
+/// Linear usage receipt. Only the transcript owner can persist it. The
+/// transport supplies facts, never a pricing decision or a ledger handle.
+pub struct UsageReceipt {
+    frozen: RuntimeFrozenIdentity,
+    session: String,
+    event: Option<String>,
+    usage: peer_protocol::RuntimeTurnUsage,
+    reference: Option<f64>,
+    fields: Option<Value>,
+}
+impl UsageReceipt {
+    pub fn event(
+        &self,
+        frozen: &RuntimeFrozenIdentity,
+    ) -> Result<peer_protocol::driver_ir::DriverEvent, &'static str> {
+        if self.frozen.attempt_id != frozen.attempt_id
+            || self.frozen.turn_id != frozen.turn_id
+            || self.frozen.runtime_instance_id != frozen.runtime_instance_id
+        {
+            return Err("runtime_receipt_identity_conflict");
+        }
+        let mut event = super::turn::separate_usage(&self.usage.amounts, true);
+        // Billing totals are not the current context occupancy.
+        if let peer_protocol::driver_ir::DriverEvent::UsageReported { context_used, .. } =
+            &mut event
+        {
+            *context_used = None;
+        }
+        Ok(event)
+    }
+}
+
 pub struct HarnessTranscript {
     group_speaker: bool,
+    usage: Option<tokio::sync::mpsc::Sender<UsageReceipt>>,
     foreground: Option<Box<ForegroundReceipt>>,
     store: ConversationStore,
     task: Option<(
@@ -34,6 +67,7 @@ impl HarnessTranscript {
             store: ConversationStore::new(home),
             task: None,
             group_speaker: false,
+            usage: None,
             foreground: None,
             conversation: conversation.into(),
             bot: bot.into(),
@@ -289,59 +323,59 @@ impl HarnessTranscript {
             .map_err(|_| "runtime_receipt_unconfirmed")
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn settle_claude_usage(
+    pub fn with_usage(mut self, tx: tokio::sync::mpsc::Sender<UsageReceipt>) -> Self {
+        self.usage = Some(tx);
+        self
+    }
+
+    pub(super) fn report_usage(
         &self,
         f: &RuntimeFrozenIdentity,
         session: &str,
-        event: &str,
-        provider_request_count: u64,
-        amounts: peer_protocol::UsageAmounts,
+        event: Option<&str>,
+        usage: peer_protocol::RuntimeTurnUsage,
         reference: Option<f64>,
-        model: Option<&str>,
     ) -> Result<(), &'static str> {
-        if super::launch_resources::gateway_accounting() {
-            let _ = self.gateway_driver_diagnostic(
-                f,
-                session,
-                Some(event),
-                &amounts,
-                provider_request_count,
-            );
-            return Ok(());
-        }
-        let role = match self.role {
-            super::HarnessRole::Direct => "project_agent",
-            super::HarnessRole::Worker => "work_session",
+        let receipt = UsageReceipt {
+            frozen: f.clone(),
+            session: session.into(),
+            event: event.map(str::to_owned),
+            usage,
+            reference,
+            fields: None,
         };
-        let mut attrs = json!({
-            "id":Self::id(f,"usage")?,"streamId":f.turn_id,"role":role,"workspaceId":self.bot,
-            "model":model,"modelProviderId":f.runtime_instance_id,"providerName":f.runtime_instance_id,
-            "upstreamSessionId":session,"upstreamEventId":event,
-            "costBasis":peer_protocol::model_pricing::CostBasis::SubscriptionEquivalent,
-            "estimatedCostUsd":reference,"pricingSource":reference.map(|_| "claude_code_result"),
-        });
-        f.attribute(&mut attrs, &self.bot, self.matter.as_deref());
-        let mut fields = json!(amounts);
-        if let Some(value) = reference {
-            fields["estimatedCost"] = json!(value.to_string());
-            fields["currency"] = json!("USD");
+        match &self.usage {
+            Some(tx) => tx
+                .try_send(receipt)
+                .map_err(|_| "runtime_receipt_unconfirmed"),
+            // Background workers retain their existing synchronous host.
+            None => self.accept_usage(receipt),
         }
-        add_price(
-            &mut attrs,
-            f.run_runtime_kind,
-            model.or(f.model.as_deref()),
-            &fields,
-        )?;
-        let usage = peer_protocol::RuntimeTurnUsage {
-            provider_request_count,
-            amounts,
-            request_breakdown: vec![],
+    }
+
+    pub(super) fn report_usage_with_fields(
+        &self,
+        f: &RuntimeFrozenIdentity,
+        session: &str,
+        event: Option<&str>,
+        usage: peer_protocol::RuntimeTurnUsage,
+        reference: Option<f64>,
+        fields: Value,
+    ) -> Result<(), &'static str> {
+        let receipt = UsageReceipt {
+            frozen: f.clone(),
+            session: session.into(),
+            event: event.map(str::to_owned),
+            usage,
+            reference,
+            fields: Some(fields),
         };
-        let _ = self
-            .store
-            .finish_runtime_usage(&self.conversation, &usage, &attrs);
-        Ok(())
+        match &self.usage {
+            Some(tx) => tx
+                .try_send(receipt)
+                .map_err(|_| "runtime_receipt_unconfirmed"),
+            None => self.accept_usage(receipt),
+        }
     }
 
     fn gateway_driver_diagnostic(
@@ -372,15 +406,6 @@ impl HarnessTranscript {
             .map_err(|_| "runtime_receipt_unconfirmed")
     }
 
-    pub(super) fn settle_usage(
-        &self,
-        f: &RuntimeFrozenIdentity,
-        session: &str,
-        event: Option<&str>,
-        usage: &peer_protocol::RuntimeTurnUsage,
-    ) -> Result<(), &'static str> {
-        self.settle_external(f, session, event, usage, &json!(usage.amounts))
-    }
     pub(super) fn settle_external(
         &self,
         f: &RuntimeFrozenIdentity,
@@ -389,6 +414,19 @@ impl HarnessTranscript {
         usage: &peer_protocol::RuntimeTurnUsage,
         fields: &Value,
     ) -> Result<(), &'static str> {
+        self.report_usage_with_fields(f, session, event, usage.clone(), None, fields.clone())
+    }
+
+    pub fn accept_usage(&self, receipt: UsageReceipt) -> Result<(), &'static str> {
+        let UsageReceipt {
+            frozen,
+            session,
+            event,
+            usage,
+            reference,
+            fields,
+        } = receipt;
+        let (f, session, event) = (&frozen, session.as_str(), event.as_deref());
         use peer_protocol::{
             RequestSpend,
             model_pricing::{CostBasis, PricingContext, catalog_quote},
@@ -423,9 +461,33 @@ impl HarnessTranscript {
         if let Some(ref tier) = service_tier {
             attrs["serviceTier"] = json!(tier);
         }
-        let mut priced = usage.clone();
+        let mut priced = usage;
+        let price_fields = fields.unwrap_or_else(|| {
+            let mut v = json!(priced.amounts);
+            if let Some(value) = reference {
+                v["estimatedCost"] = json!(value.to_string());
+                v["currency"] = json!("USD");
+            }
+            v
+        });
+        if f.run_runtime_kind == RuntimeKind::ClaudeCode {
+            attrs["costBasis"] = json!(CostBasis::SubscriptionEquivalent);
+            attrs["estimatedCostUsd"] = json!(reference);
+            attrs["pricingSource"] = json!(reference.map(|_| "claude_code_result"));
+            add_price(
+                &mut attrs,
+                f.run_runtime_kind,
+                f.model.as_deref(),
+                &price_fields,
+            )?;
+        }
         if f.run_runtime_kind == RuntimeKind::Acp {
-            add_price(&mut attrs, f.run_runtime_kind, f.model.as_deref(), fields)?;
+            add_price(
+                &mut attrs,
+                f.run_runtime_kind,
+                f.model.as_deref(),
+                &price_fields,
+            )?;
             if let Some(manifest) = &f.manifest_id {
                 attrs["runtimeChannel"] = json!(manifest);
             }
@@ -447,7 +509,7 @@ impl HarnessTranscript {
                 Some("openai"),
                 model,
                 &at,
-                &usage.amounts,
+                &priced.amounts,
                 &PricingContext::default(),
             ) {
                 priced.request_breakdown.push(RequestSpend {
@@ -459,7 +521,7 @@ impl HarnessTranscript {
                     model: model.into(),
                     model_version: None,
                     raw_prompt_tokens: None,
-                    usage: Some(usage.amounts.clone()),
+                    usage: Some(priced.amounts.clone()),
                     estimated_cost_usd: (quote.currency == "USD").then_some(quote.amount),
                     estimated_cost: Some(quote.amount),
                     pricing_source: Some(quote.source.into()),

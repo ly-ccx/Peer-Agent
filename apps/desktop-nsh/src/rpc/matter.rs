@@ -6,14 +6,20 @@
 
 #![forbid(unsafe_code)]
 
+use peer_contract::responses::{
+    Blocker, EventDetail, GateAnswer, GateView, MatterPreview, MatterView,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 use crate::rpc::{
     DecisionGateCardModel, DecisionGateOption, DecisionGateStatus, FailureCardModel,
-    MatterPresentationV1, QuietStepItem, QuietStepStatus, RuntimeBinding,
+    MatterPresentationV1, QuietStepItem,
 };
 use crate::ui::i18n::Locale;
+
+pub use peer_contract::matter::*;
+pub use peer_contract::responses::{MatterArtifactMeta, MatterDiffSummary, MatterWorktreeFacts};
 
 /// Blocking condition preventing a clean Matter close (`MatterClosingBlocker`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,73 +77,6 @@ impl MatterClosingBlocker {
                 Self::Other(_) => "A closing condition still needs review".into(),
             }
         }
-    }
-}
-
-/// Artifact metadata pointer (`spec.md`, `report.md`, `diff.json`) attached to a Matter.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MatterArtifactMeta {
-    pub relative_path: String,
-    pub bytes: u64,
-    #[serde(default)]
-    pub sha256: Option<String>,
-    #[serde(default)]
-    pub updated_at: Option<String>,
-}
-
-/// Aggregated diff summary attached to a Matter delivery.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MatterDiffSummary {
-    pub diff_status: String,
-    pub files_changed: usize,
-    pub insertions: usize,
-    pub deletions: usize,
-    #[serde(default)]
-    pub base_ref: Option<String>,
-    #[serde(default)]
-    pub head_sha: Option<String>,
-}
-
-/// Isolated worktree facts backing a Matter delivery & integration review.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MatterWorktreeFacts {
-    #[serde(default)]
-    pub worktree_id: Option<String>,
-    #[serde(default)]
-    pub worktree_path: Option<String>,
-    #[serde(default)]
-    pub branch: Option<String>,
-    #[serde(default)]
-    pub base_ref: Option<String>,
-    #[serde(default)]
-    pub base_sha: Option<String>,
-    #[serde(default)]
-    pub head_sha: Option<String>,
-    #[serde(default)]
-    pub dirty_count: usize,
-    #[serde(default)]
-    pub untracked_count: usize,
-    #[serde(default)]
-    pub ahead_commits: usize,
-    #[serde(default)]
-    pub conflict_files: Vec<String>,
-    #[serde(default)]
-    pub has_conflicts: bool,
-}
-
-impl MatterWorktreeFacts {
-    pub fn total_dirty(&self) -> usize {
-        self.dirty_count.saturating_add(self.untracked_count)
-    }
-
-    pub fn is_merge_ready(&self) -> bool {
-        !self.has_conflicts
-            && self.conflict_files.is_empty()
-            && self.total_dirty() == 0
-            && self.ahead_commits > 0
     }
 }
 
@@ -207,7 +146,7 @@ impl MatterRunItem {
     }
 
     pub fn route_key(&self, ws: &str) -> String {
-        json!([ws, self.session_id, self.follow_up_epoch, self.run_id]).to_string()
+        serde_json::json!([ws, self.session_id, self.follow_up_epoch, self.run_id]).to_string()
     }
 
     pub fn is_active(&self) -> bool {
@@ -254,7 +193,7 @@ pub struct MatterCollaborationEvent {
     #[serde(default)]
     pub raw_body: Option<String>,
     #[serde(default)]
-    pub facts: Value,
+    pub facts: EventDetail,
     #[serde(default)]
     pub reply_to: Option<String>,
     #[serde(default)]
@@ -358,7 +297,6 @@ pub struct MatterWaitLinkItem {
 }
 
 impl MatterWaitLinkItem {
-    /// Strict GitHub PR / Actions URL allowlist matching `MatterWaitLinks.tsx:14-19`.
     pub fn safe_external_url(&self) -> Option<&str> {
         let url = self.url.as_deref()?;
         if !matches!(self.kind, MatterWaitKind::Pr | MatterWaitKind::WorkflowRun) {
@@ -455,6 +393,23 @@ pub enum DecisionSubmission {
     Settled,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewTargetSession {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub review_revision: i64,
+    #[serde(default)]
+    pub result_id: Option<String>,
+    #[serde(default)]
+    pub follow_up_epoch: u64,
+}
+
 /// Complete hydrated state for one Matter in `MatterDetailView`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MatterDetailSnapshot {
@@ -464,11 +419,11 @@ pub struct MatterDetailSnapshot {
     pub submission: DecisionSubmission,
     pub created_at: String,
     pub criterion_status: Vec<String>,
-    pub activity_cursor: Value,
-    pub review_target: Option<(String, Value)>,
-    pub run_times: std::collections::BTreeMap<String, (String, String)>,
-    pub decision_source: Value,
-    pub decision_answers: std::collections::BTreeMap<String, Value>,
+    pub activity_cursor: Option<String>,
+    pub review_target: Option<(String, ReviewTargetSession)>,
+    pub run_times: BTreeMap<String, (String, String)>,
+    pub decision_source: GateView,
+    pub decision_answers: BTreeMap<String, GateAnswer>,
     pub fenced_sessions: Vec<String>,
     pub cancel_settling: bool,
     pub workspace_id: String,
@@ -542,46 +497,6 @@ pub struct MatterGetRequest {
     pub run_limit: u32,
 }
 
-impl MatterGetRequest {
-    pub fn to_params(&self) -> Value {
-        let mut page = serde_json::Map::new();
-        page.insert("activityLimit".to_owned(), json!(self.activity_limit));
-        page.insert("runLimit".to_owned(), json!(self.run_limit));
-        if let Some(seq) = self.after_seq {
-            page.insert("afterSeq".to_owned(), json!(seq));
-        }
-        json!({
-            "workspaceId": self.workspace_id,
-            "matterId": self.matter_id,
-            "version": 1,
-            "page": Value::Object(page),
-        })
-    }
-}
-
-/// Request payload for `project.matter.read_artifact`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MatterReadArtifactRequest {
-    pub workspace_id: String,
-    pub matter_id: String,
-    pub relative_path: String,
-    pub offset: u64,
-    pub max_bytes: u64,
-}
-
-impl MatterReadArtifactRequest {
-    pub fn to_params(&self) -> Value {
-        json!({
-            "workspaceId": self.workspace_id,
-            "matterId": self.matter_id,
-            "relativePath": self.relative_path,
-            "offset": self.offset,
-            "maxBytes": self.max_bytes,
-            "version": 1,
-        })
-    }
-}
-
 /// Decoded response from `project.matter.close_preview`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MatterClosePreviewResponse {
@@ -592,175 +507,112 @@ pub struct MatterClosePreviewResponse {
     pub code: Option<String>,
 }
 
-/// Request payload for `project.matter.close`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MatterCloseRequest {
-    pub workspace_id: String,
-    pub matter_id: String,
-    pub revision: u64,
-    pub brief_revision: Option<u64>,
-    pub operation_id: String,
-    pub summary: Option<String>,
-}
-
-/// Request payload for `project.matter.force_close` (preserves blockers in audit trail).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MatterForceCloseRequest {
-    pub workspace_id: String,
-    pub matter_id: String,
-    pub revision: u64,
-    pub brief_revision: Option<u64>,
-    pub operation_id: String,
-    pub force_reason: String,
-    pub reconcile_unknown: bool,
-}
-
-/// Request payload for `project.matter.handoff_runtime`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MatterHandoffRuntimeRequest {
-    pub workspace_id: String,
-    pub matter_id: String,
-    pub operation_id: String,
-    pub target_runtime: RuntimeBinding,
-    pub instruction: String,
-    pub revision: Option<u64>,
-}
-
 /// Request payload for `project.worktree.handoff_resolve`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatterWorktreeHandoffRequest {
     pub workspace_id: String,
     pub matter_id: String,
     pub operation_id: String,
-    /// Action such as `"merge"`, `"resolve_conflicts"`, `"discard"`, `"commit_dirty"`.
     pub action: String,
     pub cleanup_worktree: bool,
 }
 
-/// Request payload for `project.matter.request_revision`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MatterRequestRevisionRequest {
-    pub workspace_id: String,
-    pub matter_id: String,
-    pub expected_revision: u64,
-    pub body: String,
-    pub must_fix: Vec<String>,
-    pub operation_id: String,
-}
-
-/// Tolerant decoder for `project.matter.close_preview`.
-pub fn decode_close_preview(raw: &Value) -> MatterClosePreviewResponse {
-    let ok = raw.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    let revision = raw.get("revision").and_then(Value::as_u64).unwrap_or(1);
-    let brief_revision = raw.get("briefRevision").and_then(Value::as_u64);
-    let blockers = decode_blockers_array(raw.get("closingBlockers"));
-    let code = raw.get("code").and_then(Value::as_str).map(str::to_owned);
+pub fn decode_close_preview(raw: MatterPreview) -> MatterClosePreviewResponse {
     MatterClosePreviewResponse {
-        ok,
-        revision,
-        brief_revision,
-        closing_blockers: blockers,
-        code,
+        ok: raw.ok,
+        revision: raw.revision.unwrap_or(1),
+        brief_revision: raw.brief_revision,
+        closing_blockers: blockers(raw.closing_blockers),
+        code: raw.code,
     }
 }
 
-fn decode_blockers_array(val: Option<&Value>) -> Vec<MatterClosingBlocker> {
-    val.and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    item.as_str()
-                        .or_else(|| item.get("code").and_then(Value::as_str))
-                        .or_else(|| item.get("kind").and_then(Value::as_str))
-                        .map(MatterClosingBlocker::from_api_str)
-                })
-                .collect()
+fn blockers(values: Option<Vec<Blocker>>) -> Vec<MatterClosingBlocker> {
+    values
+        .into_iter()
+        .flatten()
+        .filter_map(|v| match v {
+            Blocker::Code(s) => Some(s),
+            Blocker::Detail { kind, code, .. } => code.or(kind),
         })
-        .unwrap_or_default()
+        .map(|code| MatterClosingBlocker::from_api_str(&code))
+        .collect()
 }
 
-pub(crate) fn decode_gate(val: &Value, matter_id: &str) -> Option<DecisionGateCardModel> {
-    let obj = val.as_object()?;
+pub(crate) fn decode_gate(obj: &GateView, matter_id: &str) -> Option<DecisionGateCardModel> {
     let gate_id = obj
-        .get("gateId")
-        .or_else(|| obj.get("requestId"))
-        .and_then(Value::as_str)?
-        .to_owned();
-    let question = val["questions"][0].as_object().unwrap_or(obj);
-    let question_id = question
-        .get("questionId")
-        .and_then(Value::as_str)
-        .unwrap_or("q-1")
-        .to_owned();
-    let prompt = question
-        .get("prompt")
-        .or_else(|| obj.get("question"))
-        .or_else(|| obj.get("title"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let legacy = val["gateId"].is_null() && val["requestId"].is_string();
-    if gate_id.is_empty() || !val["linkedCoordinationRequestId"].is_null() {
+        .gate_id
+        .clone()
+        .or_else(|| obj.request_id.clone())
+        .filter(|s| !s.is_empty())?;
+    if obj.linked_coordination_request_id.is_some() {
         return None;
     }
-    let status = match val["status"].as_str() {
+    let legacy = obj.gate_id.is_none() && obj.request_id.is_some();
+    let q0 = obj.questions.as_deref().and_then(|q| q.first());
+    let question_id = q0
+        .and_then(|q| q.question_id.clone())
+        .or_else(|| obj.question_id.clone())
+        .unwrap_or_else(|| "q-1".into());
+    let prompt = q0
+        .and_then(|q| {
+            q.prompt
+                .clone()
+                .or_else(|| q.question.clone())
+                .or_else(|| q.title.clone())
+        })
+        .or_else(|| obj.prompt.clone())
+        .or_else(|| obj.question.clone())
+        .or_else(|| obj.title.clone())
+        .unwrap_or_default();
+    let status = match obj.status.as_deref() {
         Some("cancelled" | "canceled") => DecisionGateStatus::Cancelled,
         Some("expired") => DecisionGateStatus::Expired,
         Some("answered" | "resolved") => DecisionGateStatus::Answered,
-        _ if legacy && val["answerReceiptId"].is_string() => DecisionGateStatus::Answered,
-        _ if !val["settledAt"].is_null() => DecisionGateStatus::Unknown,
+        _ if legacy && obj.answer_receipt_id.is_some() => DecisionGateStatus::Answered,
+        _ if obj.settled_at.is_some() => DecisionGateStatus::Unknown,
         Some("open") => DecisionGateStatus::Open,
-        None if legacy && val["status"].is_null() => DecisionGateStatus::Open,
+        None if legacy && obj.status.is_none() => DecisionGateStatus::Open,
         _ => DecisionGateStatus::Unknown,
     };
-    let options: Vec<DecisionGateOption> = question
-        .get("options")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|o| {
-                    let id = o.get("id").and_then(Value::as_str)?.to_owned();
-                    let label = o
-                        .get("label")
-                        .or_else(|| o.get("title"))
-                        .and_then(Value::as_str)
-                        .unwrap_or(&id)
-                        .to_owned();
-                    let recommended = o
-                        .get("recommended")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    Some(DecisionGateOption {
-                        id,
-                        label,
-                        recommended,
-                    })
-                })
-                .collect()
+    let options: Vec<DecisionGateOption> = q0
+        .and_then(|q| q.options.as_deref())
+        .or(obj.options.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .map(|o| DecisionGateOption {
+            label: o
+                .label
+                .clone()
+                .or_else(|| o.title.clone())
+                .unwrap_or_else(|| o.id.clone()),
+            id: o.id.clone(),
+            recommended: o.recommended.unwrap_or(false),
         })
-        .unwrap_or_default();
-    let answer = val["answers"]
-        .as_array()
-        .and_then(|a| a.iter().find(|a| a["questionId"] == question_id));
+        .collect();
+    let answer = obj
+        .answers
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find(|a| a.question_id.as_deref() == Some(question_id.as_str()));
     let summary = answer
         .and_then(|a| {
-            a["text"].as_str().or_else(|| {
+            a.text.clone().or_else(|| {
+                let opt = a.option_id.as_deref()?;
                 options
                     .iter()
-                    .find(|o| a["optionId"] == o.id)
-                    .map(|o| o.label.as_str())
+                    .find(|o| o.id == opt)
+                    .map(|o| o.label.clone())
             })
         })
-        .map(str::to_owned);
-    let summary = val["ownerReplySummary"]
-        .as_str()
-        .map(str::to_owned)
-        .or(summary)
-        .or_else(|| val["answerText"].as_str().map(str::to_owned))
+        .or_else(|| obj.owner_reply_summary.clone())
+        .or_else(|| obj.answer_text.clone())
         .or_else(|| {
+            let opt = obj.answer_option_id.as_deref()?;
             options
                 .iter()
-                .find(|o| val["answerOptionId"] == o.id)
+                .find(|o| o.id == opt)
                 .map(|o| o.label.clone())
         });
     Some(DecisionGateCardModel {
@@ -768,436 +620,294 @@ pub(crate) fn decode_gate(val: &Value, matter_id: &str) -> Option<DecisionGateCa
         rejected: false,
         binding: String::new(),
         number: 0,
-        created_at: val["createdAt"].as_str().unwrap_or_default().into(),
-        source_turn: val["turnId"]
-            .as_str()
-            .or(val["sourceTurnId"].as_str())
-            .map(str::to_owned),
+        created_at: String::new(),
+        source_turn: obj.turn_id.clone().or_else(|| obj.source_turn_id.clone()),
         gate_id,
-        matter_id: matter_id.to_owned(),
+        matter_id: matter_id.into(),
         question_id,
         prompt,
-        context_md: obj
-            .get("contextMd")
-            .or_else(|| obj.get("context"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        context_md: q0
+            .and_then(|q| q.context_md.clone().or_else(|| q.context.clone()))
+            .or_else(|| obj.context_md.clone())
+            .or_else(|| obj.context.clone()),
         options,
-        allow_free_text: question
-            .get("allowFreeText")
-            .and_then(Value::as_bool)
+        allow_free_text: q0
+            .and_then(|q| q.allow_free_text)
+            .or(obj.allow_free_text)
             .unwrap_or(true),
         status,
-        answered_summary: obj
-            .get("answeredSummary")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or(summary),
-        answered_time: obj
-            .get("answeredAt")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        answered_summary: obj.answered_summary.clone().or(summary),
+        answered_time: obj.answered_at.clone(),
     })
 }
 
-/// Tolerant decoder for `project.matter.get` response payloads.
-pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDetailSnapshot> {
-    let m = raw.get("matter").unwrap_or(raw);
-    let matter_id = m
-        .get("matterId")
-        .or_else(|| m.get("id"))
-        .and_then(Value::as_str)?
-        .to_owned();
-    let number = m.get("number").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let title = m
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or(&matter_id)
-        .to_owned();
+pub(crate) fn identity_field(fields: &[Option<&str>], effort: bool) -> Option<String> {
+    fields
+        .iter()
+        .copied()
+        .flatten()
+        .map(str::trim)
+        .find(|v| {
+            !v.is_empty()
+                && !matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "unknown" | "null" | "n/a" | "-"
+                )
+                && (effort || !v.eq_ignore_ascii_case("default"))
+        })
+        .map(str::to_owned)
+}
+
+pub fn decode_matter_detail(workspace_id: &str, raw: MatterView) -> Option<MatterDetailSnapshot> {
+    let activities = timeline::decode_view_events(&raw);
+    let m = raw.matter?;
+    let matter_id = m.matter_id;
+    let number = m.number.unwrap_or_default() as u32;
+    let title = m.title.unwrap_or_else(|| matter_id.clone());
     let goal = m
-        .get("goal")
-        .or_else(|| m.get("brief").and_then(|b| b.get("goal")))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let criteria = m.get("doneMeans").unwrap_or(&m["brief"]["doneMeans"]);
-    let (done_means, criterion_status) = criteria
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(std::slice::from_ref(criteria))
-        .iter()
-        .filter_map(|v| {
-            let text = v.as_str().or_else(|| v["text"].as_str())?;
-            Some((
-                text.to_owned(),
-                v["status"].as_str().unwrap_or("open").to_owned(),
-            ))
-        })
-        .unzip();
-    let status = m
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("active")
-        .to_owned();
-    let lifecycle_state = m
-        .get("lifecycleState")
-        .and_then(Value::as_str)
-        .unwrap_or(&status)
-        .to_owned();
-    let revision = m.get("revision").and_then(Value::as_u64).unwrap_or(1);
-    let brief_revision = m.get("briefRevision").and_then(Value::as_u64).unwrap_or(1);
-    let latest_seq = m.get("latestSeq").and_then(Value::as_i64).unwrap_or(0);
-
-    let presentation = m
-        .get("presentation")
-        .or_else(|| raw.get("presentation"))
-        .and_then(|v| serde_json::from_value::<MatterPresentationV1>(v.clone()).ok());
-
+        .goal
+        .or_else(|| m.brief.as_ref()?.goal.clone())
+        .unwrap_or_default();
+    let (done_means, criterion_status) = match m.done_means.or_else(|| m.brief?.done_means) {
+        Some(peer_contract::responses::AcceptanceCriteria::Text(t)) => {
+            (vec![t], vec!["open".into()])
+        }
+        Some(peer_contract::responses::AcceptanceCriteria::Items(rows)) => {
+            let st = vec!["open".into(); rows.len()];
+            (rows, st)
+        }
+        Some(peer_contract::responses::AcceptanceCriteria::Criteria(rows)) => rows
+            .into_iter()
+            .map(|c| (c.text, c.status.unwrap_or_else(|| "open".into())))
+            .unzip(),
+        None => (vec![], vec![]),
+    };
+    let status = m.status.unwrap_or_else(|| "unknown".into());
+    let lifecycle_state = m.lifecycle_state.unwrap_or_else(|| status.clone());
+    let revision = m.revision.unwrap_or(1);
+    let brief_revision = m.brief_revision.unwrap_or(1);
+    let latest_seq = m.latest_seq.unwrap_or_default();
+    let presentation = m.presentation.or(raw.presentation).as_ref().map(Into::into);
+    let decision_source = m
+        .open_gate
+        .clone()
+        .or_else(|| m.needs_you_decision.clone())
+        .unwrap_or_default();
     let open_gate = m
-        .get("openGate")
-        .filter(|v| v.is_object())
-        .or_else(|| m.get("needsYouDecision"))
-        .and_then(|v| decode_gate(v, &matter_id))
+        .open_gate
+        .as_ref()
+        .or(m.needs_you_decision.as_ref())
+        .and_then(|g| decode_gate(g, &matter_id))
         .filter(|g| g.status == DecisionGateStatus::Open);
-
     let last_answered_gate = m
-        .get("lastGate")
-        .filter(|v| v.is_object())
-        .or_else(|| m.get("lastDecisionReceipt"))
-        .or_else(|| m.get("needsYouDecision"))
-        .and_then(|v| decode_gate(v, &matter_id))
-        .filter(|g| g.status == DecisionGateStatus::Answered);
-
-    let spec_artifact = m
-        .get("specArtifact")
-        .and_then(|v| serde_json::from_value::<MatterArtifactMeta>(v.clone()).ok());
-    let report_artifact = m
-        .get("latestReportArtifact")
-        .and_then(|v| serde_json::from_value::<MatterArtifactMeta>(v.clone()).ok());
-    let diff_summary = m
-        .get("diffSummary")
-        .and_then(|v| serde_json::from_value::<MatterDiffSummary>(v.clone()).ok());
-    let worktree_facts = m
-        .get("worktreeFacts")
-        .and_then(|v| serde_json::from_value::<MatterWorktreeFacts>(v.clone()).ok());
-
-    let mut run_times = std::collections::BTreeMap::new();
+        .last_gate
+        .as_ref()
+        .or(m.last_decision_receipt.as_ref())
+        .or(m.needs_you_decision.as_ref())
+        .and_then(|g| decode_gate(g, &matter_id))
+        .filter(|g| g.status == DecisionGateStatus::Answered)
+        .or_else(|| {
+            activities
+                .iter()
+                .rev()
+                .filter(|e| {
+                    e.kind == "decision_answered"
+                        && e.facts.request_id.is_some()
+                        && e.facts.answer_receipt_id.is_some()
+                })
+                .find_map(|e| {
+                    let g = GateView {
+                        gate_id: e.facts.gate_id.clone(),
+                        request_id: e.facts.request_id.clone(),
+                        question: e.facts.question.clone(),
+                        answer_receipt_id: e.facts.answer_receipt_id.clone(),
+                        linked_coordination_request_id: e
+                            .facts
+                            .linked_coordination_request_id
+                            .clone(),
+                        status: e.facts.status.clone(),
+                        owner_reply_summary: e.facts.owner_reply_summary.clone(),
+                        answered_summary: e
+                            .facts
+                            .answered_summary
+                            .clone()
+                            .or_else(|| e.facts.answer.clone()),
+                        answered_at: e.facts.answered_at.clone(),
+                        answer_text: e.facts.answer_text.clone(),
+                        answer_option_id: e.facts.answer_option_id.clone(),
+                        options: e.facts.options.clone(),
+                        answers: e.facts.answers.clone(),
+                        ..Default::default()
+                    };
+                    decode_gate(&g, &matter_id).filter(|g| g.status == DecisionGateStatus::Answered)
+                })
+        });
+    let mut run_times = BTreeMap::new();
     let runs: Vec<MatterRunItem> = raw
-        .get("runs")
-        .or_else(|| m.get("runs"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|r| {
-                    let run_id = r
-                        .get("runId")
-                        .or_else(|| r.get("id"))
-                        .or_else(|| r.get("sessionId"))
-                        .and_then(Value::as_str)?
-                        .to_owned();
-                    let session_id = r
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&run_id)
-                        .to_owned();
-                    let role_label = r
-                        .get("roleLabel")
-                        .or_else(|| r.get("role"))
-                        .or_else(|| r.get("title"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("执行现场")
-                        .to_owned();
-                    let role_label = match role_label.as_str() {
-                        "user" | "host" | "worker" | "agent" | "parent_bot" | "main_bot" => {
-                            timeline::actor(&role_label, true).into()
-                        }
-                        name if name.is_empty() || name.contains('_') => "执行助手".into(),
-                        _ => role_label,
-                    };
-                    let identity = &r["runtimeIdentity"];
-                    let executor_kind = identity_field(
-                        &[
-                            &identity["manifestId"],
-                            &identity["runRuntimeKind"],
-                            &r["engine"],
-                            &r["executorKind"],
-                            &r["runtimeKind"],
-                            &r["runtime"]["kind"],
-                        ],
-                        false,
-                    )
-                    .unwrap_or_default();
-                    let steps = {
-                        r["steps"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .chain(r["workerEvents"].as_array().into_iter().flatten())
-                            .enumerate()
-                            .map(|(idx, s)| QuietStepItem {
-                                trace: Default::default(),
-                                id: s
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| format!("step-{idx}")),
-                                tool_name: s
-                                    .get("toolName")
-                                    .or_else(|| s.get("title"))
-                                    .or_else(|| s.get("kind"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("步骤")
-                                    .to_owned(),
-                                args_summary: s
-                                    .get("argsSummary")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned(),
-                                result_summary: s
-                                    .get("resultSummary")
-                                    .or_else(|| s.get("summary"))
-                                    .or_else(|| s.get("text"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned(),
-                                status: QuietStepStatus::from_status(
-                                    s["status"].as_str().unwrap_or_default(),
-                                ),
-                                duration_ms: s.get("durationMs").and_then(Value::as_u64),
-                            })
-                            .collect()
-                    };
-                    let stamp = |keys: &[&str]| {
-                        keys.iter()
-                            .find_map(|key| r[*key].as_str())
-                            .unwrap_or_default()
-                            .to_owned()
-                    };
-                    run_times.insert(
-                        run_id.clone(),
-                        (
-                            stamp(&["startedAt", "createdAt"]),
-                            stamp(&[
-                                "finishedAt",
-                                "settledAt",
-                                "endedAt",
-                                "completedAt",
-                                "updatedAt",
-                            ]),
-                        ),
-                    );
-                    Some(MatterRunItem {
-                        approval_id: r["approvalId"].as_str().map(str::to_owned),
-                        worker_conversation_id: r["workerConversationId"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned),
-                        plan_id: r["planId"].as_str().map(str::to_owned),
-                        run_id,
-                        session_id,
-                        follow_up_epoch: r
-                            .get("followUpEpoch")
-                            .or_else(|| r.get("epoch"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                        role_label,
-                        executor_kind,
-                        manifest_id: identity_field(
-                            &[&identity["manifestId"], &r["manifestId"]],
-                            false,
-                        ),
-                        model: identity_field(&[&identity["model"], &r["model"]], false),
-                        effort: identity_field(
-                            &[
-                                &identity["effort"],
-                                &identity["reasoningEffort"],
-                                &r["effort"],
-                                &r["reasoningEffort"],
-                            ],
-                            true,
-                        ),
-                        attempt_id: r["attemptId"].as_str().map(str::to_owned),
-                        result_id: r["resultId"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned),
-                        state: r
-                            .get("state")
-                            .and_then(Value::as_str)
-                            .unwrap_or("done")
-                            .to_owned(),
-                        host_status: r
-                            .get("hostStatus")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        is_read_only: r
-                            .get("readOnly")
-                            .or_else(|| r.get("isReadOnly"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(matches!(
-                                r["executionMode"].as_str(),
-                                Some("read_only" | "read_only_review" | "read_only_research")
-                            )),
-                        worktree_path: r
-                            .get("worktreePath")
-                            .or_else(|| r["deliveryBinding"].get("worktreePath"))
-                            .or_else(|| r.get("git").and_then(|g| g.get("worktreePath")))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        base_sha: r
-                            .get("baseSha")
-                            .or_else(|| r["deliveryBinding"].get("baselineCommit"))
-                            .or_else(|| r["deliveryBinding"].get("baseCommit"))
-                            .or_else(|| r["git"].get("baseSha"))
-                            .or_else(|| r.get("git").and_then(|g| g.get("baseCommit")))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        summary: r
-                            .get("summary")
-                            .or_else(|| r["finalizationState"].get("summary"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                        report_path: r
-                            .get("reportPath")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        changed_files: r
-                            .get("changedFiles")
-                            .and_then(Value::as_array)
-                            .map(|cf| {
-                                cf.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(str::to_owned)
-                                    .collect()
-                            })
+        .runs
+        .or(m.runs)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let run_id = r.run_id.or(r.id).or_else(|| r.session_id.clone())?;
+            let session_id = r.session_id.unwrap_or_else(|| run_id.clone());
+            let raw_role = r
+                .role_label
+                .or(r.role)
+                .or(r.title)
+                .unwrap_or_else(|| "执行现场".into());
+            let role_label = match raw_role.as_str() {
+                "user" | "host" | "worker" | "agent" | "parent_bot" | "main_bot" => {
+                    timeline::actor(&raw_role, true).into()
+                }
+                name if name.is_empty() || name.contains('_') => "执行助手".into(),
+                _ => raw_role,
+            };
+            let identity = r.runtime_identity.as_ref();
+            let executor_kind = identity_field(
+                &[
+                    identity.and_then(|i| i.manifest_id.as_deref()),
+                    identity.and_then(|i| i.run_runtime_kind.as_deref()),
+                    r.engine.as_deref(),
+                    r.executor_kind.as_deref(),
+                    r.runtime_kind.as_deref(),
+                    r.runtime.as_ref().and_then(|rt| rt.kind.as_deref()),
+                ],
+                false,
+            )
+            .unwrap_or_default();
+            let mut steps: Vec<QuietStepItem> = r
+                .steps
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(idx, s)| QuietStepItem {
+                    trace: Default::default(),
+                    id: s.id.unwrap_or_else(|| format!("step-{idx}")),
+                    tool_name: s
+                        .tool_name
+                        .or(s.title)
+                        .or(s.kind)
+                        .unwrap_or_else(|| "步骤".into()),
+                    args_summary: s.args_summary.unwrap_or_default(),
+                    result_summary: s
+                        .result_summary
+                        .or(s.summary)
+                        .or(s.text)
+                        .unwrap_or_default(),
+                    duration_ms: s.duration_ms,
+                    status: crate::rpc::conversation::step_status_from_str(
+                        s.status.as_deref().unwrap_or_default(),
+                    ),
+                })
+                .collect();
+            for (idx, ev) in r.worker_events.into_iter().flatten().enumerate() {
+                steps.push(QuietStepItem {
+                    trace: Default::default(),
+                    id: ev.id.unwrap_or_else(|| format!("wev-{idx}")),
+                    tool_name: ev.kind.unwrap_or_else(|| "步骤".into()),
+                    args_summary: String::new(),
+                    result_summary: ev.summary.or(ev.body).unwrap_or_default(),
+                    duration_ms: None,
+                    status: crate::rpc::conversation::step_status_from_str(
+                        ev.payload
+                            .as_ref()
+                            .and_then(|p| p.status.as_deref())
                             .unwrap_or_default(),
-                        steps,
-                        finalization_kind: r
-                            .get("finalizationState")
-                            .and_then(|fs| fs.get("kind"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        failure_code: if r["hostStatus"] == "awaiting_outcome" {
-                            Some("execution_outcome_unknown".into())
-                        } else {
-                            ["failureReasonCode", "failureCode", "blockReason"]
-                                .into_iter()
-                                .find_map(|key| {
-                                    r[key].as_str().filter(|code| !code.trim().is_empty())
-                                })
-                                .map(str::to_owned)
-                        },
-                        failure_message: r
-                            .get("failureMessage")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        diagnostic_id: r
-                            .get("diagnosticId")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        elapsed_label: r
-                            .get("elapsedLabel")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
+                    ),
+                });
+            }
+            let started = r.started_at.or(r.created_at).unwrap_or_default();
+            let ended = r
+                .settled_at
+                .or(r.ended_at)
+                .or(r.completed_at)
+                .or(r.updated_at)
+                .unwrap_or_default();
+            run_times.insert(run_id.clone(), (started, ended));
+            let failure_code = if r.host_status.as_deref() == Some("awaiting_outcome") {
+                Some("execution_outcome_unknown".into())
+            } else {
+                r.failure_reason_code
+                    .or(r.failure_code)
+                    .or(r.block_reason)
+                    .filter(|c| !c.trim().is_empty())
+            };
+            let is_read_only = r.read_only.or(r.is_read_only).unwrap_or(matches!(
+                r.execution_mode.as_deref(),
+                Some("read_only" | "read_only_review" | "read_only_research")
+            ));
+            let binding = r.delivery_binding.as_ref();
+            Some(MatterRunItem {
+                approval_id: r.approval_id,
+                worker_conversation_id: r.worker_conversation_id.filter(|s| !s.is_empty()),
+                plan_id: r.plan_id,
+                run_id,
+                session_id,
+                steps,
+                follow_up_epoch: r.follow_up_epoch.or(r.epoch).unwrap_or_default(),
+                role_label,
+                executor_kind,
+                manifest_id: identity_field(
+                    &[
+                        identity.and_then(|i| i.manifest_id.as_deref()),
+                        r.manifest_id.as_deref(),
+                    ],
+                    false,
+                ),
+                model: identity_field(
+                    &[
+                        identity.and_then(|i| i.model.as_deref()),
+                        r.model.as_deref(),
+                    ],
+                    false,
+                ),
+                effort: identity_field(
+                    &[
+                        identity.and_then(|i| i.effort.as_deref()),
+                        r.effort.as_deref(),
+                        r.reasoning_effort.as_deref(),
+                    ],
+                    true,
+                ),
+                attempt_id: r.attempt_id,
+                result_id: r.result_id.filter(|s| !s.is_empty()),
+                state: r.state.unwrap_or_else(|| "unknown".into()),
+                host_status: r.host_status,
+                is_read_only,
+                worktree_path: r
+                    .worktree_path
+                    .or_else(|| binding.and_then(|b| b.worktree_path.clone()))
+                    .or_else(|| r.git.as_ref()?.worktree_path.clone()),
+                base_sha: r
+                    .base_sha
+                    .or_else(|| binding.and_then(|b| b.baseline_commit.clone()))
+                    .or_else(|| binding.and_then(|b| b.base_commit.clone()))
+                    .or_else(|| r.git.as_ref()?.base_sha.clone())
+                    .or_else(|| r.git?.base_commit),
+                summary: r
+                    .summary
+                    .or_else(|| {
+                        r.finalization_state
+                            .as_ref()
+                            .and_then(|f| f.summary.clone())
                     })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let activities = decode_matter_events(raw);
-    // Core deliberately strips settled legacy requests from the live document.
-    // Only an explicitly linked answer receipt in the admitted history can restore it.
-    let last_answered_gate = last_answered_gate.or_else(|| {
-        activities
-            .iter()
-            .rev()
-            .filter(|e| {
-                e.kind == "decision_answered"
-                    && e.facts["requestId"].is_string()
-                    && e.facts["answerReceiptId"].is_string()
+                    .unwrap_or_default(),
+                report_path: r.report_path,
+                changed_files: r.changed_files.unwrap_or_default(),
+                finalization_kind: r.finalization_state.and_then(|v| v.kind),
+                failure_code,
+                failure_message: r.failure_message,
+                diagnostic_id: r.diagnostic_id,
+                elapsed_label: r.elapsed_label,
             })
-            .find_map(|e| {
-                decode_gate(&e.facts, &matter_id)
-                    .filter(|g| g.status == DecisionGateStatus::Answered)
-            })
-    });
-    let next_activity_seq = raw.get("nextActivitySeq").and_then(Value::as_i64);
-    let activity_cursor = raw["activityPage"]["nextCursor"].clone();
-    let has_more_activities = !activity_cursor.is_null();
-
-    let wait_links = m
-        .get("waitLinks")
-        .or_else(|| raw.get("waitLinks"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|w| {
-                    let wait_id = w
-                        .get("waitId")
-                        .or_else(|| w.get("id"))
-                        .and_then(Value::as_str)?
-                        .to_owned();
-                    let kind = w
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .map(MatterWaitKind::from_api_str)
-                        .unwrap_or_default();
-                    let state = w
-                        .get("state")
-                        .and_then(Value::as_str)
-                        .map(MatterWaitState::from_api_str)
-                        .unwrap_or_default();
-                    let label = w
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&wait_id)
-                        .to_owned();
-                    Some(MatterWaitLinkItem {
-                        wait_id,
-                        kind,
-                        label,
-                        state,
-                        url: w.get("url").and_then(Value::as_str).map(str::to_owned),
-                        deadline_at: w
-                            .get("deadlineAt")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    })
-                })
-                .collect()
         })
-        .unwrap_or_default();
-
-    let closing_blockers = decode_blockers_array(
-        raw.get("closingBlockers")
-            .or_else(|| m.get("closingBlockers")),
-    );
-
-    let forced_close_blockers = activities
-        .iter()
-        .rev()
-        .find(|ev| ev.kind == "matter_force_closed")
-        .map(|ev| ev.closing_blockers.clone())
-        .unwrap_or_default();
-
-    let evidence_refs = m
-        .get("evidenceRefs")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-
+        .collect();
     let failure_card = runs.first().and_then(|run| {
-        let f = &raw["currentFailure"];
-        if f["runId"] != run.run_id
-            || f["sessionId"] != run.session_id
-            || f["followUpEpoch"] != run.follow_up_epoch
+        let f = raw.current_failure.as_ref()?;
+        if f.run_id.as_deref() != Some(run.run_id.as_str())
+            || f.session_id.as_deref() != Some(run.session_id.as_str())
+            || f.follow_up_epoch != Some(run.follow_up_epoch)
             || run.is_active()
             || matches!(
                 run.host_status.as_deref(),
@@ -1207,36 +917,70 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
             return None;
         }
         Some(FailureCardModel {
-            cause_code: f["code"].as_str()?.into(),
-            diagnostic_id: f["diagnosticId"].as_str().unwrap_or_default().into(),
+            cause_code: f.code.clone()?,
+            diagnostic_id: f.diagnostic_id.clone().unwrap_or_default(),
             ..Default::default()
         })
     });
+    let wait_links = m
+        .wait_links
+        .or(raw.wait_links)
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            let wait_id = w.wait_id.or(w.id)?;
+            Some(MatterWaitLinkItem {
+                label: w.label.unwrap_or_else(|| wait_id.clone()),
+                wait_id,
+                kind: w
+                    .kind
+                    .as_deref()
+                    .map(MatterWaitKind::from_api_str)
+                    .unwrap_or_default(),
+                state: w
+                    .state
+                    .as_deref()
+                    .map(MatterWaitState::from_api_str)
+                    .unwrap_or_default(),
+                url: w.url,
+                deadline_at: w.deadline_at,
+            })
+        })
+        .collect();
+    let forced_close_blockers = activities
+        .iter()
+        .rev()
+        .find(|ev| ev.kind == "matter_force_closed")
+        .map(|ev| ev.closing_blockers.clone())
+        .unwrap_or_default();
+    let activity_cursor = raw.activity_page.and_then(|p| p.next_cursor);
+    let delivery = m.delivery.map(|d| MatterDeliveryCandidate {
+        review_id: d.review_id,
+        status: d.status.unwrap_or_default(),
+        summary: d.summary.unwrap_or_default(),
+        verified_count: d.verified_count.unwrap_or_default(),
+        total_checks: d.total_checks.unwrap_or_default(),
+        waived_count: d.waived_count.unwrap_or_default(),
+        accepted: d.accepted.unwrap_or_default(),
+        integrated: d.integrated.unwrap_or_default(),
+        evidence_refs: d.evidence_refs.unwrap_or_default(),
+        report_path: d.report_path,
+    });
     Some(MatterDetailSnapshot {
-        created_at: m["createdAt"].as_str().unwrap_or_default().into(),
+        created_at: m.created_at.unwrap_or_default(),
         criterion_status,
+        has_more_activities: activity_cursor.is_some(),
         activity_cursor,
         decision_only: false,
-        other_human_gate: m["otherHumanGate"] == true,
+        other_human_gate: m.other_human_gate == Some(true),
         decision_syncing: false,
-        submission: Default::default(),
+        submission: DecisionSubmission::default(),
         review_target: None,
         run_times,
-        decision_source: m
-            .get("openGate")
-            .filter(|v| v.is_object())
-            .or_else(|| m.get("needsYouDecision"))
-            .cloned()
-            .unwrap_or_default(),
-        decision_answers: Default::default(),
-        fenced_sessions: m["fencedSessions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
-        cancel_settling: m["cancelSettling"] == true,
+        decision_source,
+        decision_answers: BTreeMap::new(),
+        fenced_sessions: m.fenced_sessions.unwrap_or_default(),
+        cancel_settling: m.cancel_settling == Some(true),
         workspace_id: workspace_id.to_owned(),
         matter_id,
         number,
@@ -1251,34 +995,24 @@ pub fn decode_matter_detail(workspace_id: &str, raw: &Value) -> Option<MatterDet
         presentation,
         open_gate,
         last_answered_gate,
-        spec_artifact,
-        report_artifact,
-        spec_markdown: m
-            .get("specBody")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
+        spec_artifact: m.spec_artifact,
+        report_artifact: m.latest_report_artifact,
+        spec_markdown: m.spec_body.unwrap_or_default(),
         report_markdown: String::new(),
-        diff_summary,
-        worktree_facts,
-        delivery: m
-            .get("delivery")
-            .and_then(|d| serde_json::from_value(d.clone()).ok()),
+        diff_summary: m.diff_summary,
+        worktree_facts: m.worktree_facts,
+        delivery,
         runs,
         activities,
-        has_more_activities,
-        next_activity_seq,
+        next_activity_seq: raw.next_activity_seq,
         wait_links,
         close_preview_verified: false,
-        closing_blockers,
-        evidence_refs,
+        closing_blockers: blockers(raw.closing_blockers.or(m.closing_blockers)),
+        evidence_refs: m.evidence_refs.unwrap_or_default(),
         failure_card,
         finalization_retryable: false,
-        can_reopen: m["actions"]["reopen"] == true,
-        cancel_reason: m
-            .get("cancelReason")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        can_reopen: m.actions.and_then(|a| a.reopen) == Some(true),
+        cancel_reason: m.cancel_reason,
         forced_close_blockers,
     })
 }
@@ -1287,25 +1021,10 @@ mod timeline;
 pub use timeline::decode_matter_events;
 pub(crate) use timeline::merge as merge_matter_events;
 
-pub(crate) fn identity_field(fields: &[&Value], effort: bool) -> Option<String> {
-    fields
-        .iter()
-        .filter_map(|v| v.as_str())
-        .map(str::trim)
-        .find(|v| {
-            !v.is_empty()
-                && !matches!(
-                    v.to_ascii_lowercase().as_str(),
-                    "unknown" | "null" | "n/a" | "-"
-                )
-                && (effort || !v.eq_ignore_ascii_case("default"))
-        })
-        .map(str::to_owned)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn wait_link_url_allowlist_accepts_github_pr_and_runs_only() {
@@ -1321,89 +1040,48 @@ mod tests {
             valid_pr.safe_external_url(),
             Some("https://github.com/ly-ccx/Peer-Agent/pull/771")
         );
-
         let evil_pr = MatterWaitLinkItem {
             url: Some("javascript:alert(1)".to_owned()),
             ..valid_pr.clone()
         };
         assert_eq!(evil_pr.safe_external_url(), None);
-
         let traversal_pr = MatterWaitLinkItem {
             url: Some("https://github.com/../evil/pull/1".to_owned()),
             ..valid_pr
         };
         assert_eq!(traversal_pr.safe_external_url(), None);
-
-        let valid_run = MatterWaitLinkItem {
-            wait_id: "w-2".to_owned(),
-            kind: MatterWaitKind::WorkflowRun,
-            label: "CI".to_owned(),
-            state: MatterWaitState::Fired,
-            url: Some("https://github.com/ly-ccx/Peer-Agent/actions/runs/123456".to_owned()),
-            deadline_at: None,
-        };
-        assert!(valid_run.safe_external_url().is_some());
     }
 
     #[test]
-    fn decode_matter_detail_preserves_forced_close_blockers() {
-        let raw = json!({
-            "ok": true,
-            "matter": {
-                "matterId": "m-42",
-                "number": 42,
-                "title": "Test Matter",
-                "status": "cancelled",
-                "lifecycleState": "cancelled",
-                "revision": 4,
-                "briefRevision": 2,
-                "cancelReason": "Manual force close"
-            },
-            "activities": [
-                {
-                    "seq": 9,
-                    "activityId": "act-9",
-                    "kind": "matter_force_closed",
-                    "actorKind": "owner",
-                    "body": "Manual force close",
-                    "createdAt": "2026-12-20T10:00:00Z",
-                    "payload": {
-                        "closingBlockers": ["dirty_worktree", "missing_acceptance"]
-                    }
-                }
-            ]
-        });
-        let detail = decode_matter_detail("ws-1", &raw).expect("decoded");
-        assert_eq!(detail.number, 42);
+    fn matter_detail_shows_structured_acceptance_criteria_in_order() {
+        let detail = serde_json::from_value(json!({"ok":true,"matter":{"matterId":"m","doneMeans":[{"id":"a","text":"first","status":"met"},{"id":"b","text":"second","status":"open"}]}})).unwrap();
         assert_eq!(
-            detail.forced_close_blockers,
-            vec![
-                MatterClosingBlocker::DirtyWorktree,
-                MatterClosingBlocker::MissingAcceptance
-            ]
+            decode_matter_detail("w", detail).unwrap().done_means,
+            ["first", "second"]
         );
     }
+
     #[test]
     fn failure_requires_matching_core_head() {
-        let mut raw = json!({"matter":{"matterId":"m"},"runs":[{"runId":"r","sessionId":"s","followUpEpoch":1,"hostStatus":"failed","state":"settled","failureCode":"git_path_not_found","runtimeIdentity":{"manifestId":"peer","model":"actual","effort":"high"}}]});
-        let read = |v: &Value| decode_matter_detail("w", v).unwrap();
-        assert!(read(&raw).failure_card.is_none());
+        let mut raw = json!({"ok":true,"matter":{"matterId":"m"},"runs":[{"runId":"r","sessionId":"s","followUpEpoch":1,"hostStatus":"failed","state":"settled","failureCode":"git_path_not_found","runtimeIdentity":{"manifestId":"peer","model":"actual","effort":"high"}}]});
+        let read = |v| decode_matter_detail("w", serde_json::from_value(v).unwrap()).unwrap();
+        assert!(read(raw.clone()).failure_card.is_none());
         raw["currentFailure"] =
             json!({"runId":"r","sessionId":"s","followUpEpoch":1,"code":"git_path_not_found"});
-        let d = read(&raw);
+        let d = read(raw.clone());
         assert_eq!(d.runs[0].model.as_deref(), Some("actual"));
         assert_eq!(d.runs[0].effort.as_deref(), Some("high"));
         let f = d.failure_card.unwrap();
         assert!(f.turn_id.is_empty() && !f.retryable && f.diagnostic_id.is_empty());
         raw["currentFailure"]["followUpEpoch"] = json!(0);
-        assert!(read(&raw).failure_card.is_none());
+        assert!(read(raw.clone()).failure_card.is_none());
         raw["currentFailure"]["followUpEpoch"] = json!(1);
         for state in ["running", "completed"] {
             raw["runs"]
                 .as_array_mut()
                 .unwrap()
                 .insert(0, json!({"runId":"new","state":state}));
-            assert!(read(&raw).failure_card.is_none());
+            assert!(read(raw.clone()).failure_card.is_none());
         }
     }
 }

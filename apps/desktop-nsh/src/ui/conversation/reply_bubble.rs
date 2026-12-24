@@ -231,10 +231,9 @@ pub(super) fn user_message_bubble(
                     continue;
                 }
                 let icon = crate::ui::composer::attachments::attachment_icon(att);
-                let size_str = if att.size_bytes > 0 {
-                    crate::ui::composer::attachments::format_attachment_size(att.size_bytes)
-                } else {
-                    String::new()
+                let size_str = match att.size_bytes.0 {
+                    Some(n) if n > 0 => crate::ui::composer::attachments::format_attachment_size(n),
+                    _ => String::new(),
                 };
                 att_row = att_row.child(
                     view()

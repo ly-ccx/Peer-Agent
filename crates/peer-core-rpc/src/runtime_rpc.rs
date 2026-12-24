@@ -173,17 +173,8 @@ pub(super) async fn install(
     let peer = ctx.peer.clone();
     let forward = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
-            let Ok(mut payload) = serde_json::to_value(&event) else {
-                continue;
-            };
-            if matches!(
-                payload["phase"].as_str(),
-                Some("extracting" | "installing_package")
-            ) {
-                payload["phase"] = json!("installing");
-            }
             let _ = peer
-                .notify_caller("runtime.install.progress", payload)
+                .emit_caller::<peer_contract::registry::RuntimeInstallProgress>(event)
                 .await;
         }
     });
@@ -486,12 +477,18 @@ async fn probe_instances(
                 if result["kind"] == "peer" {
                     result["version"] = json!(ctx.config.version);
                 }
-                if !targeted {
+                if !targeted
+                    && let Ok(probe) = serde_json::from_value::<
+                        peer_contract::runtime_manifest::RuntimeInstanceProbeResult,
+                    >(result.clone())
+                {
                     let _ = ctx
                         .peer
-                        .notify_caller(
-                            "runtime.instances.probed",
-                            json!({"revision":revision,"probes":[&result]}),
+                        .emit_caller::<peer_contract::registry::RuntimeInstancesProbed>(
+                            peer_contract::runtime_manifest::RuntimeInstancesProbeResult {
+                                revision,
+                                probes: vec![probe],
+                            },
                         )
                         .await;
                 }

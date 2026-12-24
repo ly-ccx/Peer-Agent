@@ -465,6 +465,7 @@ async fn verify_unlock(
     ws: &str,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
 ) {
+    use peer_contract::projection::AttemptState;
     use peer_desktop_nsh::state::delivery::Recovery;
     // The foreground host can acquire its writer lease between verification
     // and confirmation. A new generation invalidates the old action pair.
@@ -480,13 +481,16 @@ async fn verify_unlock(
                 continue;
             }
             assert_eq!(
-                p.attempts.iter().filter(|a| a["state"] == "queued").count(),
+                p.attempts
+                    .iter()
+                    .filter(|a| a.state == AttemptState::Queued)
+                    .count(),
                 2
             );
-            let old = p.attempts.iter().find(|a| a["inputId"] == "old").unwrap();
-            assert_eq!(old["state"], "effect_unknown");
-            let attempt = old["attemptId"].as_str().unwrap().to_owned();
-            let version = old["version"].as_u64().unwrap();
+            let old = p.attempts.iter().find(|a| a.input_id == "old").unwrap();
+            assert_eq!(old.state, AttemptState::EffectUnknown);
+            let attempt = old.attempt_id.clone();
+            let version = old.version;
             let generation = p.generation;
             let logical = p.logical_conversation_id.clone();
             break (
@@ -543,7 +547,7 @@ async fn verify_unlock(
                 && !s.recovering.contains(ws)
                 && attempts
                     .iter()
-                    .any(|a| a["inputId"] == "old" && a["state"] == "effect_unknown")
+                    .any(|a| a.input_id == "old" && a.state == AttemptState::EffectUnknown)
             {
                 assert!(rx.try_recv().is_err());
                 assert!(streamed.is_empty());
@@ -552,10 +556,15 @@ async fn verify_unlock(
                 );
                 continue 'projection;
             }
-            if attempts.iter().filter(|a| a["state"] == "answered").count() == 2 {
-                let old = attempts.iter().find(|a| a["inputId"] == "old").unwrap();
-                assert_eq!(old["state"], "cancelled");
-                assert_eq!(old["retryable"], false);
+            if attempts
+                .iter()
+                .filter(|a| a.state == AttemptState::Answered)
+                .count()
+                == 2
+            {
+                let old = attempts.iter().find(|a| a.input_id == "old").unwrap();
+                assert_eq!(old.state, AttemptState::Cancelled);
+                assert!(!old.retryable);
                 break 'projection;
             }
         }
