@@ -244,14 +244,13 @@ pub(super) fn details(
                 .w_full()
                 .flex_col()
                 .p(px(15.))
-                .gap(px(9.))
+                .gap(px(12.))
                 .child(
                     text(if zh { "回复详情" } else { "Reply details" })
                         .text_size(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.graphite_base),
-                )
-                .child(view().h(px(1.)).bg(p.hairline));
+                );
             for (name, value) in &rows {
                 card = card.child(
                     view()

@@ -571,7 +571,7 @@ pub(super) fn guidance(
             card = card.child(
                 view()
                     .w_full()
-                    .rounded(px(9.))
+                    .rounded(px(crate::ui::theme::RADIUS_CONTROL))
                     .bg(p.paper_sunken)
                     .px(px(11.))
                     .py(px(9.))

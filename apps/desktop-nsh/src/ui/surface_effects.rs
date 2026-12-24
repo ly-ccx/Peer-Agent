@@ -51,59 +51,66 @@ fn windows_build() -> u32 {
 
 impl SurfaceEffectPolicy {
     pub fn current(theme: FrostTheme) -> Self {
-        let deterministic_capture = capture()
-            && !matches!(
-                std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref(),
-                Ok("r25-timeline"
-                    | "r25-work"
-                    | "r25-font"
-                    | "r25-quota"
-                    | "r24-scroll"
-                    | "r24-quote"
-                    | "r24-empty"
-                    | "r23-chat"
-                    | "r23-process"
-                    | "r23-peer"
-                    | "r23-research"
-                    | "r23-appearance"
-                    | "tahoe-chat"
-                    | "tahoe-fast-mode-picker"
-                    | "tahoe-fast-mode-routing"
-                    | "tahoe-motion-surfaces"
-                    | "tahoe-runtime-unready-guide"
-                    | "tahoe-usage-antigravity-stats"
-                    | "tahoe-workpanel-expanded"
-                    | "tahoe-usage-loading"
-                    | "tahoe-processing-gap"
-                    | "tahoe-processing-multiline"
-                    | "tahoe-reply-gap"
-                    | "tahoe-empty"
-                    | "tahoe-model-mismatch"
-                    | "tahoe-settings"
-                    | "work-panel-fenced-worktree"
-                    | "fenced-worktree-confirm-modal"
-                    | "working-matter"
-                    | "startup-error-centered"
-                    | "running-attempt-reattach"
-                    | "pinned-single-selected"
-                    | "process-panel"
-                    | "process-waterfall"
-                    | "process-wide-canvas"
-                    | "quoted-reply"
-                    | "startup-glass"
-                    | "startup-glass-probe"
-                    | "startup-glass-texture"
-                    | "composer-live-telemetry"
-                    | "glass-probe"
-                    | "surfaces"
-                    | "message-actions"
-                    | "pinned-multi"
-                    | "pinned-two"
-                    | "pinned-probe"
-                    | "composer-telemetry"
-                    | "privacy-guide"
-                    | "follow-system")
-            );
+        let capture_glass = std::env::var("PEER_NSH_CAPTURE_GLASS").as_deref() == Ok("1");
+        let suite = std::env::var("PEER_NSH_CAPTURE_SUITE").ok();
+        let suite_allows_glass = suite.as_deref().is_some_and(|s| {
+            s.starts_with("r42-")
+                || s.starts_with("r43-")
+                || s.starts_with("r44-native-")
+                || matches!(
+                    s,
+                    "r25-timeline"
+                        | "r25-work"
+                        | "r25-font"
+                        | "r25-quota"
+                        | "r24-scroll"
+                        | "r24-quote"
+                        | "r24-empty"
+                        | "r23-chat"
+                        | "r23-process"
+                        | "r23-peer"
+                        | "r23-research"
+                        | "r23-appearance"
+                        | "tahoe-chat"
+                        | "tahoe-fast-mode-picker"
+                        | "tahoe-fast-mode-routing"
+                        | "tahoe-motion-surfaces"
+                        | "tahoe-runtime-unready-guide"
+                        | "tahoe-usage-antigravity-stats"
+                        | "tahoe-workpanel-expanded"
+                        | "tahoe-usage-loading"
+                        | "tahoe-processing-gap"
+                        | "tahoe-processing-multiline"
+                        | "tahoe-reply-gap"
+                        | "tahoe-empty"
+                        | "tahoe-model-mismatch"
+                        | "tahoe-settings"
+                        | "work-panel-fenced-worktree"
+                        | "fenced-worktree-confirm-modal"
+                        | "working-matter"
+                        | "startup-error-centered"
+                        | "running-attempt-reattach"
+                        | "pinned-single-selected"
+                        | "process-panel"
+                        | "process-waterfall"
+                        | "process-wide-canvas"
+                        | "quoted-reply"
+                        | "startup-glass"
+                        | "startup-glass-probe"
+                        | "startup-glass-texture"
+                        | "composer-live-telemetry"
+                        | "glass-probe"
+                        | "surfaces"
+                        | "message-actions"
+                        | "pinned-multi"
+                        | "pinned-two"
+                        | "pinned-probe"
+                        | "composer-telemetry"
+                        | "privacy-guide"
+                        | "follow-system"
+                )
+        });
+        let deterministic_capture = capture() && !capture_glass && !suite_allows_glass;
         let platform = match os() {
             Os::MacOs => Platform::Mac(os_version()),
             #[cfg(windows)]
@@ -183,6 +190,7 @@ pub fn sidebar(theme: FrostTheme) -> FrostPalette {
         p.graphite_soft = p.chrome_ink;
         p.graphite_fade = p.chrome_ink;
         p.graphite_mute = p.chrome_ink;
+        p.input_placeholder = p.chrome_ink;
         p.chrome_glass_hover = if theme.is_dark() {
             white().opacity(0.075)
         } else {
@@ -222,6 +230,31 @@ pub fn floating(card: View, theme: FrostTheme) -> View {
     }
 }
 
+/// Like [`floating`], but preserves a semantic tint veil (such as amber warning bars or
+/// feedback toasts) on an explicit layer above the full-strength native glass surface so
+/// macOS 26 Tahoe never strips the caller's background fill.
+/// Append foreground children *after* calling this helper so the veil stays behind content.
+pub fn floating_tinted(card: View, theme: FrostTheme, tint: Hsla) -> View {
+    if SurfaceEffectPolicy::current(theme).glass() {
+        card.relative()
+            .overflow_hidden()
+            .bg(white().opacity(0.))
+            .border_curve(super::theme::CURVE)
+            .glass_effect(GlassEffect::Regular.interactive())
+            .glass_tint_color(None)
+            .child(
+                view()
+                    .test_id("floating-tint-veil")
+                    .absolute()
+                    .inset_0()
+                    .bg(tint)
+                    .pointer_events(nsh_core::PointerEvents::None),
+            )
+    } else {
+        card.bg(theme.palette().paper_raised.blend(tint))
+    }
+}
+
 pub(super) fn pin_highlight(dark: bool, selected: bool) -> Hsla {
     white().opacity(if !selected {
         0.
@@ -252,7 +285,7 @@ pub(super) fn pinned_plate(card: View, theme: FrostTheme) -> View {
         .relative()
         .w_full()
         .test_id("pinned-plate")
-        .rounded(px(16.))
+        .rounded(px(super::theme::RADIUS_PANEL))
         .border_curve(super::theme::CURVE)
         .py(px(12.))
         .px(px(10.));
@@ -263,7 +296,7 @@ pub(super) fn pinned_plate(card: View, theme: FrostTheme) -> View {
         let glass = view()
             .absolute()
             .inset_0()
-            .rounded(px(16.))
+            .rounded(px(super::theme::RADIUS_PANEL))
             .border_curve(super::theme::CURVE)
             .bg(white().opacity(0.))
             .glass_effect(GlassEffect::Clear)
@@ -277,9 +310,9 @@ pub(super) fn pinned_plate(card: View, theme: FrostTheme) -> View {
                 view()
                     .absolute()
                     .inset_0()
-                    .rounded(px(16.))
+                    .rounded(px(super::theme::RADIUS_PANEL))
                     .border_t_1()
-                    .border_color(white().opacity(if theme.is_dark() { 0.14 } else { 0.95 }))
+                    .border_color(white().opacity(if theme.is_dark() { 0.14 } else { 0.80 }))
                     .pointer_events(nsh_core::PointerEvents::None),
             )
             .child(card);
@@ -306,6 +339,7 @@ pub fn panel_palette(theme: FrostTheme, panel: Panel) -> FrostPalette {
         p.graphite_soft = p.chrome_ink;
         p.graphite_fade = p.chrome_ink;
         p.graphite_mute = p.chrome_ink;
+        p.input_placeholder = p.chrome_ink;
         p.paper_sunken = if theme.is_dark() {
             white().opacity(0.04)
         } else {
@@ -354,8 +388,6 @@ pub fn popover(theme: Signal<FrostTheme>, panel: Panel) -> View {
     };
     if !policy.native_panel(panel) {
         return card
-            .border_1()
-            .border_color(theme.get().palette().hairline)
             .bg(move || theme.get().palette().paper_raised)
             .overflow_hidden();
     }
@@ -441,7 +473,7 @@ fn backing(theme: FrostTheme, radius: f32, kind: Material) -> View {
             .test_id("island-veil")
             .bg(base.opacity(if theme.is_dark() { 0.22 } else { 0.18 }))
             .border_t_1()
-            .border_color(white().opacity(if theme.is_dark() { 0.18 } else { 0.96 })),
+            .border_color(white().opacity(if theme.is_dark() { 0.16 } else { 0.80 })),
     )
 }
 
@@ -514,7 +546,7 @@ pub(crate) fn sheet(theme: Signal<FrostTheme>) -> View {
                 .inset_0()
                 .rounded(px(super::theme::RADIUS_SHEET))
                 .border_t_1()
-                .border_color(white().opacity(if t.is_dark() { 0.14 } else { 0.95 }))
+                .border_color(white().opacity(if t.is_dark() { 0.14 } else { 0.80 }))
                 .pointer_events(nsh_core::PointerEvents::None),
         )
 }

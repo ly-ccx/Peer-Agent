@@ -214,11 +214,7 @@ fn entry(
     .py(px(4.))
     .px(px(8.))
     .gap(px(6.))
-    .when(highlight, |r| {
-        r.bg(p.control_fill)
-            .border_1()
-            .border_color(p.graphite_mute)
-    })
+    .when(highlight, |r| r.bg(p.control_fill))
     .when(s.status == QuietStepStatus::Failed, |r| {
         r.bg(p.state_danger_soft)
     })
@@ -297,7 +293,7 @@ fn entry(
                     .flex_col()
                     .gap(px(5.))
                     .bg(p.paper_base)
-                    .rounded(px(7.))
+                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
                     .py(px(7.))
                     .px(px(9.));
                 for (cn, en, copy, copy_en, value) in [
@@ -355,7 +351,7 @@ fn chip(
     crate::ui::controls::peer_pressable(theme, title.clone(), press)
         .flex_row()
         .items_center()
-        .rounded(px(12.))
+        .rounded(px(crate::ui::theme::RADIUS_INSET))
         .px(px(8.))
         .py(px(4.))
         .focusable(true)
@@ -389,7 +385,7 @@ fn sheet(theme: Signal<FrostTheme>) -> View {
         .w_full()
         .min_w_0()
         .gap(px(8.))
-        .rounded(px(16.))
+        .rounded(px(crate::ui::theme::RADIUS_PANEL))
 }
 pub(crate) static TRACE_ROW_MOUNT_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -504,7 +500,7 @@ pub(super) fn body(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(4.))
-                                .rounded(px(12.))
+                                .rounded(px(crate::ui::theme::RADIUS_INSET))
                                 .px(px(7.))
                                 .py(px(4.))
                                 .bg(p.status_soft_bg(tone))
@@ -1013,7 +1009,7 @@ mod waterfall {
             .flex_1()
             .min_w_0()
             .h(px(8.))
-            .rounded(px(4.))
+            .rounded(px(crate::ui::theme::RADIUS_DETAIL))
             .overflow_hidden()
             .bg(p.control_fill)
             .test_id(if model {
@@ -1059,7 +1055,7 @@ mod waterfall {
                 .h(px(8.))
                 .w(relative(width))
                 .min_w(px(3.))
-                .rounded(px(2.))
+                .rounded(px(crate::ui::theme::RADIUS_PILL))
                 .bg(color);
             let mut segment = if left > 0.96 {
                 segment.right(relative((1. - left - width).max(0.)))
@@ -1083,7 +1079,7 @@ mod waterfall {
                 .h(px(8.))
                 .w(relative(width))
                 .min_w(px(3.))
-                .rounded(px(2.))
+                .rounded(px(crate::ui::theme::RADIUS_PILL))
                 .bg(color)
                 .when(left > 0.96, |s| {
                     s.right(relative((1. - left - width).max(0.)))
@@ -1112,11 +1108,17 @@ mod waterfall {
                     .flex_row()
                     .items_center()
                     .gap(px(4.))
-                    .child(view().w(px(5.)).h(px(5.)).rounded(px(3.)).bg(if model {
-                        slate
-                    } else {
-                        p.dot_color(StatusTone::Success)
-                    }))
+                    .child(
+                        view()
+                            .w(px(5.))
+                            .h(px(5.))
+                            .rounded(px(crate::ui::theme::RADIUS_PILL))
+                            .bg(if model {
+                                slate
+                            } else {
+                                p.dot_color(StatusTone::Success)
+                            }),
+                    )
                     .child(
                         text(label.to_owned())
                             .text_size(px(11.))

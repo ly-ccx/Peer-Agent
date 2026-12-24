@@ -296,7 +296,7 @@ pub(super) fn section(
             super::surface_effects::sheet(theme)
                 .test_id(&format!("cleanup-card-{}", label(&row, "shortId")))
                 .w_full()
-                .rounded(px(12.))
+                .rounded(px(super::theme::RADIUS_INSET))
                 .border_t(px(0.))
                 .px(px(14.))
                 .py(px(12.))
@@ -455,7 +455,7 @@ pub(super) fn overlay(
         let summary = view()
             .w_full()
             .p(px(16.))
-            .rounded(px(12.))
+            .rounded(px(super::theme::RADIUS_INSET))
             .bg(p.control_fill)
             .flex_col()
             .gap(px(12.))
@@ -572,7 +572,7 @@ pub(super) fn overlay(
         .justify_center()
         .child(
             crate::ui::controls::peer_overlay_content(
-                presence.bind(view()).test_id("owner-dialog").w(px(548.)).rounded(px(18.)).p(px(24.)).flex_col().gap(px(16.)).bg(p.paper_raised)
+                presence.bind(view()).test_id("owner-dialog").w(px(548.)).rounded(px(super::theme::RADIUS_POPOVER)).p(px(24.)).flex_col().gap(px(16.)).bg(p.paper_raised)
                 .child(text(if record{tr("仅解除历史保护记录？","Clear the protection record?")}else{tr("确认删除工作目录？","Delete this worktree?")}).text_size(px(19.)).font_weight(FontWeight::SEMIBOLD).text_color(p.graphite_base))
                 .child(summary)
                 .child(text(if record {tr("未能核实磁盘目录归属。仅清理 Peer 内的历史保护记录，不删除磁盘上的任何文件。请确认没有残留进程。","Ownership could not be verified. Only the Peer protection record will be cleared. No files will be deleted. Confirm no processes remain.")}else{tr("此确认仅作用于当前目录，不会放宽助手自动删除受保护目录的安全规则。请确认该目录下没有你手动启动的残留进程。","This applies only to this directory. Automatic cleanup remains protected. Confirm that no processes you started here are still running.")}).text_color(p.graphite_soft).text_size(px(13.)).w_full())

@@ -25,8 +25,8 @@ use crate::{
     ui::{
         controls::{
             PeerButton, PeerSelectableRow, RowSurface, delayed_spinner, ghost_button,
-            neutral_badge, peer_collapse, peer_state_morph, primary_button, raised_section_card,
-            secondary_button, status_dot,
+            neutral_badge, peer_collapse, peer_state_morph, primary_button, secondary_button,
+            status_dot,
         },
         conversation::markdown::sanitize_visible_prose,
         i18n::UiStrings,
@@ -350,7 +350,7 @@ pub fn decision_gate_card(
 
         return peer_state_morph(
             || DecisionGateStatus::Answered,
-            raised_section_card(theme)
+            crate::ui::surface_effects::sheet(theme)
                 .w_full()
                 .px(px(14.0))
                 .py(px(10.0))
@@ -400,7 +400,7 @@ pub fn decision_gate_card(
     } else {
         StatusTone::Warning
     };
-    let mut card = raised_section_card(theme)
+    let mut card = crate::ui::surface_effects::sheet(theme)
         .w_full()
         .p(px(14.0))
         .flex_col()
@@ -732,7 +732,7 @@ pub fn tool_approval_card(
             ApprovalDecisionState::Denied => (StatusTone::Error, strings.denied_label),
             ApprovalDecisionState::Pending => (StatusTone::Warning, ""),
         };
-        return raised_section_card(theme)
+        return crate::ui::surface_effects::sheet(theme)
             .w_full()
             .px(px(14.0))
             .py(px(10.0))
@@ -770,7 +770,7 @@ pub fn tool_approval_card(
     let is_ob = appr.is_obligation;
     let submitted = signal(false);
 
-    raised_section_card(theme)
+    crate::ui::surface_effects::sheet(theme)
         .w_full()
         .p(px(14.0))
         .flex_col()
@@ -914,8 +914,6 @@ pub fn matter_anchor_card(
         .px(px(12.0))
         .py(px(10.0))
         .bg(move || theme.get().palette().paper_raised)
-        .border_1()
-        .border_color(move || theme.get().palette().hairline)
         .overflow_hidden()
         .flex_row()
         .items_center()
@@ -972,7 +970,7 @@ pub fn handoff_card(
     let p = theme.get().palette();
     let hid = handoff.handoff_id.clone();
 
-    raised_section_card(theme)
+    crate::ui::surface_effects::sheet(theme)
         .w_full()
         .p(px(14.0))
         .flex_col()
@@ -1064,7 +1062,7 @@ pub fn failure_card(
         .zip(use_context::<super::recovery::Restore>());
     let settings = use_context::<super::recovery::EngineSettings>();
 
-    raised_section_card(theme)
+    crate::ui::surface_effects::sheet(theme)
         .w_full()
         .p(px(14.0))
         .flex_col()
@@ -1244,17 +1242,16 @@ pub fn needs_you_bottom_bar(
     let p = theme.get().palette();
     let mid = banner.action_id.clone();
 
-    view()
+    let bar = view()
         .w_full()
         .px(px(12.0))
         .py(px(7.0))
-        .rounded(px(RADIUS_CONTROL))
-        .bg(p.paper_raised.blend(p.state_warn_soft))
-        .map(|card| crate::ui::surface_effects::floating(card, theme.get()))
+        .rounded(px(crate::ui::theme::RADIUS_INSET))
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(10.0))
+        .gap(px(10.0));
+    crate::ui::surface_effects::floating_tinted(bar, theme.get(), p.state_warn_soft)
         .child(
             view()
                 .flex_row()

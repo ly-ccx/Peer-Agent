@@ -32,7 +32,7 @@ pub(super) fn menu_button(
         native_menu::show(air, label.into(), Anchor::Button(button), entries, || {});
     })
     .element_ref(&button)
-    .rounded(px(7.))
+    .rounded(px(crate::ui::theme::RADIUS_CHIP))
     .flex_row()
     .items_center()
     .gap(px(4.))
@@ -125,7 +125,7 @@ pub(super) fn tooltip(theme: Signal<FrostTheme>, hint: String) -> View {
     view()
         .px(px(8.))
         .py(px(5.))
-        .rounded(px(7.))
+        .rounded(px(crate::ui::theme::RADIUS_CHIP))
         .bg(p.paper_raised)
         .child(text(hint).text_color(p.graphite_base).text_size(px(11.)))
 }
@@ -403,7 +403,7 @@ pub(super) fn strip(
                         .flex_1()
                         .px(px(6.))
                         .gap(px(4.))
-                        .rounded(px(8.))
+                        .rounded(px(crate::ui::theme::RADIUS_CHIP))
                         .bg(pill_bg);
                     let press =
                         crate::ui::controls::peer_pressable(theme, w.title.clone(), move || {
@@ -415,7 +415,7 @@ pub(super) fn strip(
                         .min_w_0()
                         .h(px(24.))
                         .px(px(3.))
-                        .rounded(px(6.))
+                        .rounded(px(crate::ui::theme::RADIUS_SM))
                         .flex_row()
                         .items_center()
                         .gap(px(5.))
@@ -450,7 +450,7 @@ pub(super) fn strip(
                                 move || stop(sid.clone()),
                             )
                             .test_id("active-run-stop-btn")
-                            .rounded(px(5.)),
+                            .rounded(px(crate::ui::theme::RADIUS_DETAIL)),
                         );
                     }
                     cluster = cluster.child(capsule);
@@ -471,7 +471,7 @@ pub(super) fn strip(
                         .flex_shrink_0()
                         .h(px(26.))
                         .px(px(10.))
-                        .rounded(px(8.))
+                        .rounded(px(crate::ui::theme::RADIUS_CHIP))
                         .bg(p.control_fill)
                         .items_center()
                         .justify_center()
@@ -496,7 +496,7 @@ pub(super) fn strip(
                 crate::ui::controls::peer_pressable(theme, hint.clone(), move || open())
                     .h(px(24.))
                     .px(px(8.))
-                    .rounded(px(7.))
+                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
                     .bg(p.control_fill)
                     .flex_row()
                     .items_center()
@@ -517,7 +517,7 @@ pub(super) fn strip(
                 menu_button(air, "全部关联", items)
                     .px(px(8.))
                     .h(px(24.))
-                    .rounded(px(7.))
+                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
                     .bg(p.control_fill)
                     .child(
                         text(format!("关联链接 · {count}"))
@@ -595,7 +595,7 @@ pub(super) fn spec(
                 .self_start()
                 .px(px(4.))
                 .py(px(2.))
-                .rounded(px(6.))
+                .rounded(px(crate::ui::theme::RADIUS_SM))
                 .flex_row()
                 .items_center()
                 .gap(px(4.))

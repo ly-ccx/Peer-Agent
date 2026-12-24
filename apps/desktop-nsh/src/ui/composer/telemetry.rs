@@ -539,7 +539,7 @@ pub(super) fn indicator(
                     view()
                         .px(px(8.))
                         .py(px(5.))
-                        .rounded(px(7.))
+                        .rounded(px(crate::ui::theme::RADIUS_CHIP))
                         .bg(p.paper_raised)
                         .child(
                             text(hint)

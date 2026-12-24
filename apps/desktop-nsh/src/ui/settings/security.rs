@@ -422,7 +422,7 @@ pub fn security_settings_view(
                     .flex_row()
                     .gap(px(4.))
                     .p(px(2.))
-                    .rounded(px(6.))
+                    .rounded(px(crate::ui::theme::RADIUS_SM))
                     .focusable(true)
                     .on_key_down(move|ev:&KeyEvent|{
                         if !recording.get_untracked(){return}
@@ -435,7 +435,7 @@ pub fn security_settings_view(
                     .child(dynamic(move||{
                         let keys=if recording.get(){vec![if zh{"按下组合键"}else{"Press keys"}.to_owned()]}else{super::personal::key_names(&hotkey_sig.get(),cfg!(target_os="macos"))};
                         view().flex_row().gap(px(4.)).children(keys.into_iter().map(move|key|
-                         view().h(px(26.)).min_w(px(26.)).px(px(6.)).rounded(px(6.)).border_1().border_color(p.hairline)
+                         view().h(px(26.)).min_w(px(26.)).px(px(6.)).rounded(px(crate::ui::theme::RADIUS_SM)).border_1().border_color(p.hairline) // physical keycap edge cue (R12 allowlisted)
                          .bg(if theme.get().is_dark(){p.control_fill}else{p.paper_raised}).items_center().justify_center()
                          .child(text(key).text_color(p.graphite_base).text_size(px(FONT_SIZE_BODY)))))
                     }))

@@ -65,7 +65,7 @@ pub(crate) fn handle(columns: Columns, theme: Signal<FrostTheme>, left: bool) ->
     view()
         .w(px(SHELL_GAP))
         .bg(move || super::surface_effects::panel_fill(theme.get(), false))
-        .when(left, |v| v.border_r_1())
+        .when(left, |v| v.border_r(px(0.5)))
         .when(!left, |v| v.border_l(px(0.5)))
         .border_color(move || theme.get().palette().hairline)
         .flex_shrink_0()
@@ -111,19 +111,25 @@ pub(crate) fn handle(columns: Columns, theme: Signal<FrostTheme>, left: bool) ->
                 ));
             }
         })
-        .child(view().w(px(3.)).h(px(80.)).rounded(px(2.)).bg(move || {
-            theme
-                .get()
-                .palette()
-                .graphite_soft
-                .opacity(if dragging.get() {
-                    0.42
-                } else if hover.get() {
-                    0.24
-                } else {
-                    0.
-                })
-        }))
+        .child(
+            view()
+                .w(px(3.))
+                .h(px(80.))
+                .rounded(px(super::theme::RADIUS_PILL))
+                .bg(move || {
+                    theme
+                        .get()
+                        .palette()
+                        .graphite_soft
+                        .opacity(if dragging.get() {
+                            0.42
+                        } else if hover.get() {
+                            0.24
+                        } else {
+                            0.
+                        })
+                }),
+        )
 }
 
 #[cfg(test)]

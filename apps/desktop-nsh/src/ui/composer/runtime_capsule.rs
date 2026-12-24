@@ -215,7 +215,7 @@ pub fn unified_runtime_capsule_trigger(
                     .max_w(px(90.))
                     .truncate(),
                 )
-                .child(view().w(px(1.)).h(px(12.)).bg(p.hairline))
+                .child(view().w(px(0.5)).h(px(12.)).bg(p.hairline))
             })
             .child(
                 text(model_label)
@@ -575,7 +575,7 @@ pub fn unified_runtime_popover_overlay(
                     let effort_segments=active_engine.filter(|eng|!eng.models.is_empty()).map(|eng|unique_effort_segments(&eng.efforts_for_model(effective_model_for_engine.as_deref()),strings)).unwrap_or_default();
                     let model=active_engine.and_then(|e|e.models.iter().find(|m|Some(&m.id)==effective_model_for_engine.as_ref()));
                     let supports_fast=model.is_some_and(|m|m.supports_fast_mode);
-                    let mut footer=view().w_full().px(px(12.)).py(px(10.)).border_t_1().border_color(p.hairline).flex_row().items_center().gap(px(8.));
+                    let mut footer=view().w_full().px(px(12.)).py(px(10.)).bg(p.control_fill.opacity(0.45)).flex_row().items_center().gap(px(8.));
                     let segments=effort_segments.clone();
                     effect(move || {
                         let value=choice.get().and_then(|b| b.effort).unwrap_or_default();
@@ -680,7 +680,7 @@ pub fn unified_runtime_popover_overlay(
                                 .child(view().w(px(174.)).flex_shrink_0().flex_col()
                                     .child(heading(strings.runtime_engines_heading))
                                     .child(scroll().w_full().max_h(px(237.)).child(left_col)))
-                                .child(view().w(px(1.)).flex_shrink_0().bg(p.hairline))
+                                .child(view().w(px(0.5)).flex_shrink_0().bg(p.hairline))
                                 .child(view().flex_1().min_w_0().flex_col()
                                     .child(heading(strings.runtime_models_heading).test_id("runtime-picker-models"))
                                     .child(scroll().w_full().max_h(px(237.)).child(right_col))),

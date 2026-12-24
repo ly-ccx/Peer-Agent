@@ -431,7 +431,7 @@ pub fn bot_conversation_view(
                         .gap(px(8.))
                         .px(px(12.))
                         .py(px(9.))
-                        .rounded(px(14.))
+                        .rounded(px(crate::ui::theme::RADIUS_SHEET))
                         .bg(p.control_fill);
                     Some(if unknown {
                         panel
@@ -534,7 +534,7 @@ pub fn bot_conversation_view(
                 )
                 .child(
                     view()
-                        .rounded(px(18.))
+                        .rounded(px(crate::ui::theme::RADIUS_POPOVER))
                         .bg(p.control_fill)
                         .px(px(12.))
                         .py(px(5.))

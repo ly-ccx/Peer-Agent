@@ -416,11 +416,14 @@ pub fn cat_avatar_workshop_view(
                             .build()
                             .w(px(88.0))
                             .p(px(8.0))
-                            .border_1()
-                            .border_color(if selected {
-                                pal.graphite_base
-                            } else {
-                                pal.hairline.opacity(0.)
+                            .style_with(move |s| {
+                                if selected {
+                                    s.outline(px(2.0))
+                                        .outline_offset(px(1.0))
+                                        .outline_color(pal.focus_ring)
+                                } else {
+                                    s
+                                }
                             })
                             .bg(if selected {
                                 pal.control_fill
@@ -480,11 +483,14 @@ pub fn cat_avatar_workshop_view(
                             .build()
                             .w(px(88.0))
                             .p(px(8.0))
-                            .border_1()
-                            .border_color(if selected {
-                                pal.graphite_base
-                            } else {
-                                pal.hairline.opacity(0.)
+                            .style_with(move |s| {
+                                if selected {
+                                    s.outline(px(2.0))
+                                        .outline_offset(px(1.0))
+                                        .outline_color(pal.focus_ring)
+                                } else {
+                                    s
+                                }
                             })
                             .bg(if selected {
                                 pal.control_fill
@@ -544,11 +550,14 @@ pub fn cat_avatar_workshop_view(
                             .build()
                             .w(px(88.0))
                             .p(px(8.0))
-                            .border_1()
-                            .border_color(if selected {
-                                pal.graphite_base
-                            } else {
-                                pal.hairline.opacity(0.)
+                            .style_with(move |s| {
+                                if selected {
+                                    s.outline(px(2.0))
+                                        .outline_offset(px(1.0))
+                                        .outline_color(pal.focus_ring)
+                                } else {
+                                    s
+                                }
                             })
                             .bg(if selected {
                                 pal.control_fill

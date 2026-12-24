@@ -22,7 +22,7 @@ use nsh_core::{
 use crate::ui::{
     icons::{PeerIconName, peer_icon},
     motion::{DURATION_HOVER_IN, reduced},
-    theme::{FONT_SIZE_META, FrostTheme, RADIUS_CHIP, RADIUS_CONTROL},
+    theme::{FONT_SIZE_META, FrostTheme, RADIUS_CHIP, RADIUS_CONTROL, RADIUS_SM},
 };
 
 /// Semantic button surface variant (100% Frost v2 neutral graphite/soft-white + danger).
@@ -248,7 +248,7 @@ impl PeerButton {
                 view()
                     .px(px(8.0))
                     .py(px(4.0))
-                    .rounded(px(6.0))
+                    .rounded(px(RADIUS_SM))
                     .bg(move || tip_theme.get().palette().paper_raised)
                     .child(
                         text(tip)
@@ -379,8 +379,7 @@ impl PeerButton {
             btn = btn.child(dynamic(move || {
                 let p = theme.get().palette();
                 let color = match variant {
-                    PeerButtonVariant::Primary => p.keycap_fg,
-                    PeerButtonVariant::Danger => p.paper_raised,
+                    PeerButtonVariant::Primary | PeerButtonVariant::Danger => p.keycap_fg,
                     PeerButtonVariant::Secondary | PeerButtonVariant::Ghost => p.graphite_soft,
                     PeerButtonVariant::Icon { .. } => {
                         if selected_for_icon() {
@@ -402,8 +401,7 @@ impl PeerButton {
                     .text_color(move || {
                         let p = theme.get().palette();
                         match variant {
-                            PeerButtonVariant::Primary => p.keycap_fg,
-                            PeerButtonVariant::Danger => p.paper_raised,
+                            PeerButtonVariant::Primary | PeerButtonVariant::Danger => p.keycap_fg,
                             PeerButtonVariant::Secondary | PeerButtonVariant::Ghost => {
                                 p.graphite_base
                             }

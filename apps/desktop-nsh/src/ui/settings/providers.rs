@@ -236,7 +236,7 @@ pub fn providers_settings_view(
                 view()
                     .w(px(30.0))
                     .h(px(30.0))
-                    .rounded(px(8.0))
+                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
                     .bg(if is_sel {
                         pal.control_fill
                     } else {
@@ -470,7 +470,7 @@ pub fn providers_settings_view(
                         view()
                             .w(px(38.0))
                             .h(px(38.0))
-                            .rounded(px(10.0))
+                            .rounded(px(crate::ui::theme::RADIUS_CONTROL))
                             .bg(pal.paper_sunken)
                             .flex_shrink_0()
                             .items_center()

@@ -183,7 +183,7 @@ pub(in crate::ui) fn menu_button(
     .px(px(9.))
     .min_w_0()
     .max_w(px(145.))
-    .rounded(px(8.))
+    .rounded(px(crate::ui::theme::RADIUS_CHIP))
     .bg(p.control_fill)
     .flex_row()
     .items_center()

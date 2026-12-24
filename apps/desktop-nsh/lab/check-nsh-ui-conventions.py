@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Rust Frost v2 static UI conventions & zero-dead-control gate for apps/desktop-nsh/src/.
+"""Peer Native OS Design System static UI conventions & zero-dead-control gate for apps/desktop-nsh/src/.
 
-Enforces ten ADR 166 / Frost v2 / Item #727 invariants:
+Enforces fourteen ADR 166 / ADR 174 / Peer Native OS Design System invariants:
 1. Zero Emoji / Unicode symbol glyphs in UI source strings (use SVG icons instead).
 2. Zero blue focus rings (focus rings must stay neutral graphite / warm white).
 3. Zero forbidden hardcoded borders on segmented controls, menu items, chips, or badges.
@@ -11,13 +11,25 @@ Enforces ten ADR 166 / Frost v2 / Item #727 invariants:
 5. Zero blue / Azure backgrounds on CTA / active keycap / active row fills
    (`keycap_bg`, `primary_button`, `row_active_bg`).
 6. Zero internal engineering jargon (`ADR <N>`, `Frost v2`, `19°`, `nsh-updater`,
-   `Item #<N>`) inside user-visible production string literals.
+   `Item #<N>`) inside user-visible production string literals (retains single-word
+   ambient background option `"Frost"` / `"霜白"`).
 7. Ratchet: business UI (`src/ui/` outside `src/ui/controls/`) must not add bare
    `.on_press` calls bypassing `ui/controls/*` (or explicit `nsh-ui-allow: dead-control=<reason>`).
 8. Ratchet: raw button closures must not add unwrapped mutating `AppCommand::*` dispatches.
 9. Zero positive success literals ("已复制", "已保存", "Copied", "Saved") written to `command_error`.
 10. Every visible interactive primitive defined in `src/ui/controls/` must declare
     `hover`, `active`, `focus_visible`, `disabled_style`, and `label`.
+11. Hard gate: business UI (excluding `theme.rs`/`surface_effects.rs`) must never stack
+    4-side `.border_1(` on `glass_effect` / `island(` / `floating(` / `floating_tinted(` / `popover(`
+    chains (unless `nsh-ui-allow: glass-border=<reason>`).
+12. Ratchet: business UI bare `.border_1(` (outside the 6 documented native-semantics
+    exemptions: QR white card, avatar anti-melt rim, unchecked Checkbox, keyboard keycaps)
+    and `.shadow(card_shadow(` calls outside `theme.rs` may only go down (target = 0).
+13. Hard gate + ratchet: forbid opaque `.bg(` overrides immediately chained onto `popover_card(`,
+    forbid nested `raised_section_card(` inside `raised_section_card(`/`settings_section_card(`,
+    and ratchet direct `popover_card(` callers.
+14. Ratchet: bare `.rounded(px(N))` literals outside `theme.rs`/`surface_effects.rs` may only
+    go down (use `RADIUS_*` tokens from `src/ui/theme.rs`).
 
 Python 3.9+ stdlib only.
 """
@@ -96,6 +108,30 @@ HEX_ALLOWLIST_SUFFIXES = (
     "src/ui/theme.rs",
     "src/ui/cat_avatar.rs",
     "src/ui/icons.rs",
+)
+MATERIAL_SEAM_SUFFIXES = (
+    "src/ui/theme.rs",
+    "src/ui/surface_effects.rs",
+)
+# Rule 12 explicit native-semantics `.border_1()` exemptions (ADR 174 §1.2).
+BORDER_1_EXEMPT_MAX = {
+    "src/ui/qr.rs": 1,  # high-contrast QR white card safety margin
+    "src/ui/cat_avatar.rs": 2,  # subtle avatar crop anti-melt rim
+    "src/ui/controls/mod.rs": 1,  # unchecked Checkbox semantic outline
+    "src/ui/group/group_editor.rs": 1,  # unchecked Checkbox semantic outline
+    "src/ui/settings/personal.rs": 1,  # physical keyboard keycap edge cue
+    "src/ui/settings/security.rs": 1,  # physical keyboard keycap edge cue
+}
+GLASS_CHAIN_RE = re.compile(
+    r"(?:\.glass_effect\s*\(|\bisland\s*\(|\bfloating(?:_tinted)?\s*\(|\bpopover\s*\()"
+)
+BORDER_1_RE = re.compile(r"\.border_1\s*\(")
+CARD_SHADOW_CALL_RE = re.compile(r"\bcard_shadow\s*\(")
+POPOVER_CARD_CALL_RE = re.compile(r"\bpopover_card\s*\(")
+POPOVER_OPAQUE_BG_RE = re.compile(r"\bpopover_card\s*\([^)]*\)\s*\.bg\s*\(")
+BARE_ROUNDED_PX_RE = re.compile(r"\.rounded\s*\(\s*px\s*\(\s*\d+(?:\.\d*)?\s*\)\s*\)")
+NESTED_CARD_RE = re.compile(
+    r"\b(?:raised_section_card|settings_section_card)\s*\("
 )
 RATCHET_PATH = Path(__file__).resolve().parent / "ui-conventions-ratchet.json"
 
@@ -350,6 +386,95 @@ def check_controls_completeness(rel_path: str, prod: str) -> list:
     return errors
 
 
+def is_material_seam_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/")
+    return any(norm.endswith(suffix) for suffix in MATERIAL_SEAM_SUFFIXES)
+
+
+def _statement_end(prod: str, start: int) -> int:
+    n = len(prod)
+    i = start
+    depth = 0
+    while i < n:
+        skipped = _skip_string_or_comment(prod, i, n)
+        if skipped is not None:
+            i = skipped
+            continue
+        ch = prod[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                return i
+            depth -= 1
+        elif ch == ";" and depth == 0:
+            return i
+        i += 1
+    return n
+
+
+def check_native_os_rules(rel_path: str, prod: str) -> tuple:
+    """Rules 11-14 (ADR 174 Peer Native OS Design System).
+
+    Returns (hard_errors, r12_border1_card_shadow, r13_popover_card_calls, r14_bare_rounded).
+    """
+    if not is_ui_source_path(rel_path) or is_test_only_file(rel_path) or is_material_seam_path(rel_path):
+        return ([], 0, 0, 0)
+    errors = []
+
+    # Rule 11: never stack `.border_1(` on glass / island / floating / popover chains.
+    for m in GLASS_CHAIN_RE.finditer(prod):
+        end = _statement_end(prod, m.start())
+        expr = prod[m.start() : end]
+        for bm in BORDER_1_RE.finditer(expr):
+            abs_pos = m.start() + bm.start()
+            line_start = prod.rfind("\n", 0, abs_pos) + 1
+            line_end = prod.find("\n", abs_pos)
+            line = prod[line_start : len(prod) if line_end == -1 else line_end]
+            if "nsh-ui-allow:" in line and "glass-border" in line:
+                continue
+            lineno = prod.count("\n", 0, abs_pos) + 1
+            errors.append(
+                f"{rel_path}:{lineno}: Rule 11: 4-side .border_1() forbidden on glass/island/floating/popover chain (Peer Native OS Design System)"
+            )
+
+    # Rule 12: unexempted `.border_1()` + `card_shadow(` calls outside theme.rs/surface_effects.rs.
+    norm = rel_path.replace("\\", "/")
+    border_1_count = len(BORDER_1_RE.findall(prod))
+    exempt_cap = 0
+    for suffix, cap in BORDER_1_EXEMPT_MAX.items():
+        if norm.endswith(suffix):
+            exempt_cap = cap
+            break
+    unexempted_border1 = max(0, border_1_count - exempt_cap)
+    card_shadow_count = len(CARD_SHADOW_CALL_RE.findall(prod))
+    r12 = unexempted_border1 + card_shadow_count
+
+    # Rule 13: forbid opaque `.bg(` immediately chained onto `popover_card(`, forbid nested
+    # `raised_section_card(` inside a `raised_section_card`/`settings_section_card` chain,
+    # and ratchet direct `popover_card(` callers.
+    for m in POPOVER_OPAQUE_BG_RE.finditer(prod):
+        lineno = prod.count("\n", 0, m.start()) + 1
+        errors.append(
+            f"{rel_path}:{lineno}: Rule 13: opaque .bg() override forbidden on popover_card(); rely on native glass/material"
+        )
+    if not is_controls_path(rel_path):
+        for m in NESTED_CARD_RE.finditer(prod):
+            end = _statement_end(prod, m.start())
+            tail = prod[m.start() : end]
+            if re.search(r"\.child\s*\([^;]*\braised_section_card\s*\(", tail):
+                lineno = prod.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"{rel_path}:{lineno}: Rule 13: nested raised_section_card() forbidden (no box-in-box)"
+                )
+    r13 = 0 if is_controls_path(rel_path) else len(POPOVER_CARD_CALL_RE.findall(prod))
+
+    # Rule 14: bare `.rounded(px(N))` ratchet.
+    r14 = len(BARE_ROUNDED_PX_RE.findall(prod))
+
+    return (errors, r12, r13, r14)
+
+
 def check_rust_source(rel_path: str, source: str) -> list:
     errors = []
     if is_test_only_file(rel_path):
@@ -368,6 +493,9 @@ def check_rust_source(rel_path: str, source: str) -> list:
 
     # Rule 10: controls/* primitive completeness.
     errors.extend(check_controls_completeness(rel_path, prod))
+    # Rules 11 & 13 hard gates (Peer Native OS Design System).
+    native_errs, _, _, _ = check_native_os_rules(rel_path, prod)
+    errors.extend(native_errs)
 
     in_borderless_fn = False
     seen_borderless_open = False
@@ -407,13 +535,13 @@ def check_rust_source(rel_path: str, source: str) -> list:
         if FOCUS_LINE_RE.search(code_part):
             if BLUE_NAME_RE.search(code_part):
                 errors.append(
-                    f"{rel_path}:{lineno}: blue focus ring color name forbidden; use neutral Frost v2 focus token"
+                    f"{rel_path}:{lineno}: blue focus ring color name forbidden; use neutral Peer Native OS focus token"
                 )
             for hm in HEX_LITERAL_RE.finditer(code_part):
                 hex6 = hm.group(1) or hm.group(2)
                 if hex6 and is_blue_rgb(hex6):
                     errors.append(
-                        f"{rel_path}:{lineno}: blue focus ring literal #{hex6.upper()} forbidden; use neutral Frost v2 focus token"
+                        f"{rel_path}:{lineno}: blue focus ring literal #{hex6.upper()} forbidden; use neutral Peer Native OS focus token"
                     )
 
         # 3. Zero hardcoded borders inside segmented controls / badges / pills / menu items.
@@ -441,14 +569,14 @@ def check_rust_source(rel_path: str, source: str) -> list:
                 hex6 = hm.group(1) or hm.group(2)
                 if hex6:
                     errors.append(
-                        f"{rel_path}:{lineno}: bare hex color literal #{hex6.upper()} forbidden outside theme.rs/cat_avatar.rs/icons.rs; use FrostPalette token"
+                        f"{rel_path}:{lineno}: bare hex color literal #{hex6.upper()} forbidden outside theme.rs/cat_avatar.rs/icons.rs; use NativePalette/FrostPalette token"
                     )
 
         # 5. Zero blue / Azure on CTA / keycap / active row fills.
         if CTA_OR_ACTIVE_LINE_RE.search(code_part):
             if BLUE_NAME_RE.search(code_part):
                 errors.append(
-                    f"{rel_path}:{lineno}: Azure/blue CTA or active-row token name forbidden; use neutral Frost v2 keycap/row fill"
+                    f"{rel_path}:{lineno}: Azure/blue CTA or active-row token name forbidden; use neutral Peer Native OS keycap/row fill"
                 )
             for hm in HEX_LITERAL_RE.finditer(code_part):
                 hex6 = hm.group(1) or hm.group(2)
@@ -486,7 +614,13 @@ def check_rust_source(rel_path: str, source: str) -> list:
 
 def load_ratchet(path: Path) -> dict:
     if not path.is_file():
-        return {"rule7_bare_on_press": {}, "rule8_raw_mutating_cmd": {}}
+        return {
+            "rule7_bare_on_press": {},
+            "rule8_raw_mutating_cmd": {},
+            "rule12_border1_and_card_shadow": {},
+            "rule13_popover_card_calls": {},
+            "rule14_bare_rounded_px": {},
+        }
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -562,6 +696,34 @@ def run_self_tests() -> None:
         "src/ui/foo.rs",
         "PeerButton::primary(theme, \"Ok\").build().on_press(|| {});",
     ) == (1, 0)
+    # Rule 11 self-test: glass/island/floating/popover chain with .border_1() forbidden.
+    assert any(
+        "Rule 11" in e
+        for e in check_rust_source(
+            "src/ui/composer/mod.rs",
+            "fn f() { island(theme, 22.).w_full().border_1(); }",
+        )
+    )
+    assert check_rust_source(
+        "src/ui/composer/mod.rs",
+        "fn f() { island(theme, 22.).w_full().border_1(); // nsh-ui-allow: glass-border=test\n}",
+    ) == []
+    # Rule 12 self-test: unexempted .border_1() or card_shadow() counted.
+    assert check_native_os_rules("src/ui/foo.rs", "fn f() { view().border_1().shadow(card_shadow(t)); }")[1] == 2
+    assert check_native_os_rules("src/ui/qr.rs", "fn f() { view().border_1(); }")[1] == 0
+    # Rule 13 self-test: opaque .bg() override on popover_card() forbidden.
+    assert any(
+        "Rule 13" in e
+        for e in check_rust_source(
+            "src/ui/bot_settings/drawer.rs",
+            "fn f() { let c = popover_card(theme).bg(p.paper_raised); }",
+        )
+    )
+    # Rule 14 self-test: bare .rounded(px(N)) counted.
+    assert check_native_os_rules("src/ui/foo.rs", "fn f() { view().rounded(px(12.)); }")[3] == 1
+    assert check_native_os_rules("src/ui/foo.rs", "fn f() { view().rounded(px(RADIUS_INSET)); }")[3] == 0
+    # Preserve single-word ambient preference "Frost".
+    assert check_rust_source("src/ui/settings/personal.rs", 'let s = "Frost";') == []
 
 
 def check_directory(src_dir: Path, write_ratchet: bool = False) -> list:
@@ -570,6 +732,9 @@ def check_directory(src_dir: Path, write_ratchet: bool = False) -> list:
     errors = []
     r7_counts = {}
     r8_counts = {}
+    r12_counts = {}
+    r13_counts = {}
+    r14_counts = {}
     for path in sorted(src_dir.rglob("*.rs")):
         rel = path.relative_to(src_dir.parent.parent.parent).as_posix()
         source = path.read_text(encoding="utf-8")
@@ -581,11 +746,21 @@ def check_directory(src_dir: Path, write_ratchet: bool = False) -> list:
                 r7_counts[rel] = r7
             if r8 > 0:
                 r8_counts[rel] = r8
+            _, r12, r13, r14 = check_native_os_rules(rel, prod)
+            if r12 > 0:
+                r12_counts[rel] = r12
+            if r13 > 0:
+                r13_counts[rel] = r13
+            if r14 > 0:
+                r14_counts[rel] = r14
 
     if write_ratchet:
         payload = {
             "rule7_bare_on_press": dict(sorted(r7_counts.items())),
             "rule8_raw_mutating_cmd": dict(sorted(r8_counts.items())),
+            "rule12_border1_and_card_shadow": dict(sorted(r12_counts.items())),
+            "rule13_popover_card_calls": dict(sorted(r13_counts.items())),
+            "rule14_bare_rounded_px": dict(sorted(r14_counts.items())),
         }
         RATCHET_PATH.write_text(
             json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -593,20 +768,45 @@ def check_directory(src_dir: Path, write_ratchet: bool = False) -> list:
         return errors
 
     ratchet = load_ratchet(RATCHET_PATH)
-    r7_base = ratchet.get("rule7_bare_on_press", {})
-    r8_base = ratchet.get("rule8_raw_mutating_cmd", {})
-    for rel, count in sorted(r7_counts.items()):
-        allowed = r7_base.get(rel, 0)
-        if count > allowed:
-            errors.append(
-                f"{rel}: Rule 7 ratchet exceeded: {count} bare .on_press (max allowed {allowed}); use ui/controls/* or nsh-ui-allow: dead-control=<reason>"
-            )
-    for rel, count in sorted(r8_counts.items()):
-        allowed = r8_base.get(rel, 0)
-        if count > allowed:
-            errors.append(
-                f"{rel}: Rule 8 ratchet exceeded: {count} unwrapped mutating AppCommand button(s) (max allowed {allowed}); wrap with PeerAsyncAction"
-            )
+    for label, counts, key, hint in (
+        (
+            "Rule 7",
+            r7_counts,
+            "rule7_bare_on_press",
+            "bare .on_press; use ui/controls/* or nsh-ui-allow: dead-control=<reason>",
+        ),
+        (
+            "Rule 8",
+            r8_counts,
+            "rule8_raw_mutating_cmd",
+            "unwrapped mutating AppCommand button(s); wrap with PeerAsyncAction",
+        ),
+        (
+            "Rule 12",
+            r12_counts,
+            "rule12_border1_and_card_shadow",
+            "unexempted .border_1() / card_shadow(); use borderless Peer Native OS sheet/control_fill",
+        ),
+        (
+            "Rule 13",
+            r13_counts,
+            "rule13_popover_card_calls",
+            "direct popover_card() caller(s); prefer surface_effects::popover()",
+        ),
+        (
+            "Rule 14",
+            r14_counts,
+            "rule14_bare_rounded_px",
+            "bare .rounded(px(N)) literal(s); use theme::RADIUS_*",
+        ),
+    ):
+        base = ratchet.get(key, {})
+        for rel, count in sorted(counts.items()):
+            allowed = base.get(rel, 0)
+            if count > allowed:
+                errors.append(
+                    f"{rel}: {label} ratchet exceeded: {count} (max allowed {allowed}) {hint}"
+                )
     return errors
 
 
@@ -615,7 +815,9 @@ def main() -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
 
-    parser = argparse.ArgumentParser(description="Check Rust Frost v2 UI conventions")
+    parser = argparse.ArgumentParser(
+        description="Check Peer Native OS Design System UI conventions (R1-R14)"
+    )
     parser.add_argument(
         "src_dir",
         nargs="?",
@@ -625,7 +827,7 @@ def main() -> int:
     parser.add_argument(
         "--update-ratchet",
         action="store_true",
-        help="Record current Rule 7/8 counts into ui-conventions-ratchet.json",
+        help="Record current ratchet counts (R7/R8/R12/R13/R14) into ui-conventions-ratchet.json",
     )
     args = parser.parse_args()
 
@@ -644,9 +846,12 @@ def main() -> int:
     ratchet = load_ratchet(RATCHET_PATH)
     r7_total = sum(ratchet.get("rule7_bare_on_press", {}).values())
     r8_total = sum(ratchet.get("rule8_raw_mutating_cmd", {}).values())
+    r12_total = sum(ratchet.get("rule12_border1_and_card_shadow", {}).values())
+    r13_total = sum(ratchet.get("rule13_popover_card_calls", {}).values())
+    r14_total = sum(ratchet.get("rule14_bare_rounded_px", {}).values())
     print(
-        f"NSH Frost v2 UI conventions passed ({rs_count} Rust files scanned, "
-        f"0 violations; ratchet R7={r7_total}, R8={r8_total})."
+        f"NSH Peer Native OS UI conventions passed ({rs_count} Rust files scanned, "
+        f"0 violations; R11=0, R7={r7_total}, R8={r8_total}, R12={r12_total}, R13={r13_total}, R14={r14_total})."
     )
     return 0
 

@@ -180,15 +180,12 @@ pub(super) fn composer(
                 mode_change(next);
             }
         };
-        let row = view()
+        let row = crate::ui::surface_effects::island(theme.get(), crate::ui::theme::RADIUS_SHEET)
             .flex_row()
             .items_center()
             .w_full()
             .gap(px(4.))
             .p(px(6.))
-            .rounded(px(12.))
-            .bg(p.paper_raised)
-            .shadow(crate::ui::theme::card_shadow(theme.get()))
             .child(icon_button(
                 theme,
                 Icon::Plus,
@@ -264,7 +261,7 @@ pub(super) fn composer(
                 crate::ui::controls::peer_pressable(theme, "评论模式", toggle)
                     .px(px(6.))
                     .h(px(22.))
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
                     .bg(p.control_hover)
                     .flex_row()
                     .items_center()
@@ -289,7 +286,7 @@ pub(super) fn composer(
                 crate::ui::controls::peer_pressable(theme, "发送评论", move || send())
                     .w(px(25.))
                     .h(px(25.))
-                    .rounded(px(13.))
+                    .rounded(px(crate::ui::theme::RADIUS_PILL))
                     .bg(p.graphite_base)
                     .items_center()
                     .justify_center()
@@ -407,7 +404,7 @@ pub(super) fn composer(
                 )
                 .w(px(32.))
                 .h(px(32.))
-                .rounded(px(16.))
+                .rounded(px(crate::ui::theme::RADIUS_PILL))
                 .bg(p.graphite_base)
                 .items_center()
                 .justify_center()
@@ -512,7 +509,7 @@ pub(super) fn composer(
                             .flex_row()
                             .items_center()
                             .gap(px(5.))
-                            .rounded(px(14.))
+                            .rounded(px(crate::ui::theme::RADIUS_SHEET))
                             .px(px(10.))
                             .py(px(5.))
                             .bg(p.control_hover)

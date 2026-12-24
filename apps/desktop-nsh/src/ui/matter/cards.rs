@@ -14,7 +14,7 @@ use crate::{
     ui::{
         controls::{
             PeerButton, PeerSelectableRow, RowSurface, delayed_spinner, neutral_badge,
-            peer_state_morph, primary_button, raised_section_card, secondary_button, status_dot,
+            peer_state_morph, primary_button, secondary_button, status_dot,
         },
         i18n::{Locale, UiStrings},
         icons::{PeerIconName, peer_icon},
@@ -328,7 +328,7 @@ fn failure_receipt_focus_card(
     let zh = strings.locale.is_zh();
     let explanation =
         crate::state::failure::present(&failure.cause_code, &failure.diagnostic_id, true, zh);
-    raised_section_card(theme)
+    crate::ui::surface_effects::sheet(theme)
         .w_full()
         .min_w_0()
         .p(px(12.))
@@ -402,7 +402,7 @@ fn delivery_review_focus_card(
         }
     };
 
-    let mut card = raised_section_card(theme)
+    let mut card = crate::ui::surface_effects::sheet(theme)
         .p(px(12.0))
         .flex_col()
         .gap(px(8.0))

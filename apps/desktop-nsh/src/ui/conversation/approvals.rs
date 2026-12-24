@@ -2,8 +2,7 @@ use crate::{
     state::{AppCommand, RuntimeBridge},
     ui::{
         controls::{
-            PeerButton, delayed_spinner, ghost_button, peer_collapse_with_header,
-            raised_section_card, secondary_button,
+            PeerButton, delayed_spinner, ghost_button, peer_collapse_with_header, secondary_button,
         },
         i18n::UiStrings,
         icons::PeerIconName,
@@ -319,7 +318,7 @@ pub(crate) fn approval_card(
     let p = theme.get().palette();
     let tech_open = signal(false);
     view().child(
-        raised_section_card(theme)
+        crate::ui::surface_effects::sheet(theme)
             .w_full()
             .flex_col()
             .p(px(12.))
@@ -361,7 +360,7 @@ pub(crate) fn approval_card(
                         view()
                             .w_full()
                             .p(px(8.0))
-                            .rounded(px(8.0))
+                            .rounded(px(crate::ui::theme::RADIUS_CHIP))
                             .bg(p.paper_sunken)
                             .child(
                                 text(raw_detail.clone())

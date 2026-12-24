@@ -133,7 +133,7 @@ pub fn task_workspace_card(
                         .gap(px(6.))
                         .px(px(4.))
                         .py(px(2.))
-                        .rounded(px(6.))
+                        .rounded(px(crate::ui::theme::RADIUS_SM))
                         .max_w(px(180.))
                         .min_w_0()
                         .child(peer_icon(Icon::ArrowLeft, 15., p.graphite_soft))
@@ -150,7 +150,7 @@ pub fn task_workspace_card(
                     .min_w_0()
                     .px(px(4.))
                     .py(px(2.))
-                    .rounded(px(6.))
+                    .rounded(px(crate::ui::theme::RADIUS_SM))
                     .child(label(detail.display_heading())),
                 ),
         )
@@ -161,7 +161,7 @@ pub fn task_workspace_card(
             .flex_row()
             .items_center()
             .gap(px(6.))
-            .rounded(px(14.))
+            .rounded(px(crate::ui::theme::RADIUS_SHEET))
             .px(px(10.))
             .py(px(5.))
             .bg(p.control_hover)
@@ -231,7 +231,7 @@ pub fn task_workspace_card(
             .gap(px(6.))
             .px(px(18.))
             .py(px(7.))
-            .border_b_1()
+            .border_b(px(0.5))
             .border_color(p.hairline)
             .child(
                 text(format!(
@@ -274,7 +274,7 @@ pub fn task_workspace_card(
             .flex_shrink_0()
             .h(px(26.))
             .px(px(9.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme::RADIUS_CHIP))
             .bg(if is_cur {
                 p.control_active
             } else if matches!(
@@ -341,7 +341,7 @@ pub fn task_workspace_card(
             })
             .px(px(16.))
             .py(px(4.))
-            .rounded(px(6.))
+            .rounded(px(crate::ui::theme::RADIUS_SM))
             .flex_col()
             .gap(px(4.))
             .child(
@@ -400,7 +400,7 @@ pub fn task_workspace_card(
             })
             .px(px(20.))
             .py(px(6.))
-            .rounded(px(6.))
+            .rounded(px(crate::ui::theme::RADIUS_SM))
             .gap(px(5.))
             .child(
                 view()
@@ -741,7 +741,7 @@ pub fn standalone_worker_workspace_card(
                         .gap(px(6.))
                         .px(px(4.))
                         .py(px(2.))
-                        .rounded(px(6.))
+                        .rounded(px(crate::ui::theme::RADIUS_SM))
                         .child(peer_icon(
                             crate::ui::icons::PeerIconName::ArrowLeft,
                             15.,
@@ -775,7 +775,7 @@ pub fn standalone_worker_workspace_card(
                     .flex_row()
                     .items_center()
                     .gap(px(6.))
-                    .rounded(px(14.))
+                    .rounded(px(crate::ui::theme::RADIUS_SHEET))
                     .px(px(10.))
                     .py(px(5.))
                     .bg(p.control_hover)

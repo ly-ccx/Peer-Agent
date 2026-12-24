@@ -461,7 +461,7 @@ pub fn daily_activity_chart_view(
                 view()
                     .flex_1()
                     .h(px(height))
-                    .rounded(px(5.))
+                    .rounded(px(crate::ui::theme::RADIUS_DETAIL))
                     .bg(p.chart_bar_muted),
             );
         }

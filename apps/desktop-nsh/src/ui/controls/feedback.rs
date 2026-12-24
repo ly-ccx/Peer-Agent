@@ -249,8 +249,10 @@ pub fn peer_feedback_toast(
                 let p = theme.get().palette();
                 let is_persistent = ev.ttl_ms.is_none();
                 let id = ev.id;
-                let bg = match ev.tone {
-                    NoticeTone::Success | NoticeTone::Info => p.paper_raised,
+                let tint = match ev.tone {
+                    NoticeTone::Success | NoticeTone::Info => p
+                        .paper_raised
+                        .opacity(if theme.get().is_dark() { 0.45 } else { 0.65 }),
                     NoticeTone::Warning => p.state_warn_soft,
                     NoticeTone::Error => p.state_danger_soft,
                 };
@@ -261,28 +263,27 @@ pub fn peer_feedback_toast(
                     NoticeTone::Info => None,
                 };
 
-                let mut pill = view()
+                let shell = view()
                     .test_id("peer-feedback-toast")
                     .px(px(12.0))
                     .py(px(7.0))
                     .rounded(px(RADIUS_ROW))
-                    .border_1()
-                    .border_color(p.hairline)
-                    .bg(bg)
                     .style_with(move |s| s.shadow(popover_shadow(theme.get())))
                     .flex_row()
                     .items_center()
-                    .gap(px(7.0))
-                    .child(match icon {
-                        Some((name, color)) => peer_icon(name, 13.5, color),
-                        None => status_dot(ev.tone.status_tone(), 6.5, None, p),
-                    })
-                    .child(
-                        text(ev.message.clone())
-                            .text_size(px(FONT_SIZE_META))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.graphite_base),
-                    );
+                    .gap(px(7.0));
+                let mut pill =
+                    crate::ui::surface_effects::floating_tinted(shell, theme.get(), tint)
+                        .child(match icon {
+                            Some((name, color)) => peer_icon(name, 13.5, color),
+                            None => status_dot(ev.tone.status_tone(), 6.5, None, p),
+                        })
+                        .child(
+                            text(ev.message.clone())
+                                .text_size(px(FONT_SIZE_META))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.graphite_base),
+                        );
 
                 if let (Some(act), Some(cb)) = (ev.action.clone(), on_action.clone()) {
                     let ev_cb = ev.clone();

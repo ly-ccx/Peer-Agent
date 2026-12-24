@@ -282,14 +282,11 @@ pub fn provide_frost_text_view_theme(theme: Signal<FrostTheme>) {
                     .text_size(px(sizes.code()))
                     .bg(p.paper_sunken)
                     .text_color(p.graphite_base)
-                    .rounded(px(4.0))
+                    .rounded(px(crate::ui::theme::RADIUS_DETAIL))
             })
             .part(TextViewPart::CodeBlock, move |s| {
                 let p = theme.get().palette();
-                s.bg(p.paper_sunken)
-                    .border_1()
-                    .border_color(p.hairline)
-                    .rounded(px(RADIUS_ROW))
+                s.bg(p.paper_sunken).rounded(px(RADIUS_ROW))
             })
             .part(TextViewPart::CodeBlockCode, move |s| {
                 let p = theme.get().palette();

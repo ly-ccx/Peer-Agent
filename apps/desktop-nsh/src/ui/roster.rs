@@ -121,6 +121,8 @@ impl Drag {
                     .px(px(10.))
                     .py(px(6.))
                     .bg(p.paper_raised)
+                    .shadow(super::theme::popover_shadow(theme.get()))
+                    .map(|card| super::surface_effects::floating(card, theme.get()))
                     .child(text(label).text_color(p.graphite_base).whitespace_nowrap())
             }))
     }
@@ -889,19 +891,22 @@ fn regular_bot_row(
         title.clone(),
     )
     .selected(is_selected)
-    .radius(11.0)
+    .radius(RADIUS_ROW)
     .on_press(move || on_select(ws_id.clone()))
     .build()
     .test_id(&format!("roster-row-{hover_key}"))
     .px(px(8.0))
     .py(px(7.0))
-    .when(is_selected, |v| {
-        v.shadow(super::theme::rim(if dark {
-            FrostTheme::Obsidian
-        } else {
-            FrostTheme::Paper
-        }))
-    })
+    .when(
+        is_selected && super::surface_effects::SurfaceEffectPolicy::current(theme.get()).glass(),
+        |v| {
+            v.shadow(super::theme::rim(if dark {
+                FrostTheme::Obsidian
+            } else {
+                FrostTheme::Paper
+            }))
+        },
+    )
     .flex_row()
     .items_center()
     .gap(px(10.0))

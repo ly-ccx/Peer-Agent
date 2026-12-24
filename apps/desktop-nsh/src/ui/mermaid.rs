@@ -787,10 +787,8 @@ fn render_native_mermaid_fallback(source: &str, theme: FrostTheme) -> Option<Vie
                     .bg(if layer_idx == 0 {
                         p.paper_sunken
                     } else {
-                        p.paper_raised
+                        p.control_fill
                     })
-                    .border_1()
-                    .border_color(p.hairline_strong)
                     .child(
                         text(node.label.clone())
                             .text_size(px(FONT_SIZE_MICRO))

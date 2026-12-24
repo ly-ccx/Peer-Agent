@@ -516,7 +516,7 @@ pub fn settings_center_view(
                 .absolute()
                 .top(px(32.))
                 .right(px(36.))
-                .rounded(px(14.))
+                .rounded(px(crate::ui::theme::RADIUS_SHEET))
                 .overflow_hidden();
             if let Some(msg) = error {
                 feedback = feedback.child(

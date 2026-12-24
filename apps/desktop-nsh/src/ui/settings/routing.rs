@@ -105,7 +105,7 @@ pub fn new_bot_defaults(
             .gap(px(7.))
             .px(px(11.))
             .h(px(30.))
-            .rounded(px(9.))
+            .rounded(px(crate::ui::theme::RADIUS_CHIP))
             .bg(move || {
                 if open.get() {
                     p.paper_raised
@@ -114,7 +114,7 @@ pub fn new_bot_defaults(
                 }
             })
             .child(text(label).text_size(px(11.5)).text_color(p.graphite_soft))
-            .child(view().w(px(1.)).h(px(11.)).bg(p.hairline))
+            .child(view().w(px(0.5)).h(px(11.)).bg(p.hairline))
             .child(dynamic(move || {
                 let (kind, manifest, model, _) =
                     crate::ui::composer::runtime_capsule::resolve_capsule_summary(
@@ -214,7 +214,7 @@ pub fn new_bot_defaults(
                         .child(
                             popover_card(theme)
                                 .test_id("engine-defaults-panel")
-                                .rounded(px(13.))
+                                .rounded(px(crate::ui::theme::RADIUS_SHEET))
                                 .w(px(440.))
                                 .p(px(16.))
                                 .flex_col()

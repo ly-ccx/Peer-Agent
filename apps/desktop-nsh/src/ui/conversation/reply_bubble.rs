@@ -441,6 +441,11 @@ pub(crate) struct LiveMarkdown {
     pub(super) prefix: Memo<Vec<super::markdown::KeyedSegment>>,
     pub(super) raw: Memo<String>,
 }
+/// Shared translucent bot reply bubble surface for main chat, group threads, and workers.
+pub(crate) fn bot_bubble_bg(theme: FrostTheme) -> nsh_core::color::Hsla {
+    nsh_core::color::white().opacity(if theme.is_dark() { 0.045 } else { 0.72 })
+}
+
 /// Renders a Bot reply row:
 /// - Plain text bubble uses `fit-content; max-width: 100%` (`.self_start().max_w_full()`)
 ///   so short replies hug their text without stretching empty boxes;
@@ -521,7 +526,7 @@ pub(crate) fn reply_content(
             .bg(if highlighted {
                 p.paper_active
             } else {
-                nsh_core::color::white().opacity(if theme.get().is_dark() { 0.045 } else { 0.72 })
+                bot_bubble_bg(theme.get())
             })
             .flex_col()
             .gap(px(6.0));

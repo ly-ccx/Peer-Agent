@@ -15,7 +15,7 @@ use std::{
 };
 
 use nsh_core::{
-    element::{AnyElement, input, overlay, scroll},
+    element::{AnyElement, overlay, scroll},
     geometry::px,
     prelude::*,
 };
@@ -29,7 +29,7 @@ use crate::{
         cat_avatar::{AvatarCornerMarker, bot_avatar_view},
         controls::{
             PeerAsyncAction, PeerButtonVariant, async_button, icon_button, popover_card,
-            primary_button, secondary_button,
+            primary_button, recessed_input, secondary_button,
         },
         i18n::UiStrings,
         icons::{PeerIconName, peer_icon},
@@ -177,25 +177,13 @@ pub fn group_editor_modal(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.graphite_soft),
                 )
-                .child(
-                    input()
-                        .w_full()
-                        .h(px(34.0))
-                        .px(px(10.0))
-                        .rounded(px(RADIUS_CONTROL))
-                        .bg(p.paper_sunken)
-                        .border_1()
-                        .border_color(p.hairline)
-                        .text_size(px(FONT_SIZE_BODY))
-                        .text_color(p.graphite_base)
-                        .placeholder(strings.group_editor_name_placeholder)
-                        .placeholder_color(p.graphite_mute)
-                        .caret_color(p.graphite_base)
-                        .focus_visible(move |s| s.bg(theme.get().palette().control_hover))
-                        .value(move || title_sig.get())
-                        .on_change(move |v: &str| title_sig.set(v.to_owned()))
-                        .label(strings.group_editor_name_label),
-                ),
+                .child(recessed_input(
+                    theme,
+                    move || title_sig.get(),
+                    strings.group_editor_name_placeholder,
+                    strings.group_editor_name_label,
+                    move |v| title_sig.set(v.to_owned()),
+                )),
         )
         // Topic description field
         .child(
@@ -210,25 +198,13 @@ pub fn group_editor_modal(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.graphite_soft),
                 )
-                .child(
-                    input()
-                        .w_full()
-                        .h(px(34.0))
-                        .px(px(10.0))
-                        .rounded(px(RADIUS_CONTROL))
-                        .bg(p.paper_sunken)
-                        .border_1()
-                        .border_color(p.hairline)
-                        .text_size(px(FONT_SIZE_BODY))
-                        .text_color(p.graphite_base)
-                        .placeholder(strings.group_editor_desc_placeholder)
-                        .placeholder_color(p.graphite_mute)
-                        .caret_color(p.graphite_base)
-                        .focus_visible(move |s| s.bg(theme.get().palette().control_hover))
-                        .value(move || desc_sig.get())
-                        .on_change(move |v: &str| desc_sig.set(v.to_owned()))
-                        .label(strings.group_editor_desc_label),
-                ),
+                .child(recessed_input(
+                    theme,
+                    move || desc_sig.get(),
+                    strings.group_editor_desc_placeholder,
+                    strings.group_editor_desc_label,
+                    move |v| desc_sig.set(v.to_owned()),
+                )),
         )
         // Member selection heading + live 2..=6 counter
         .child(
@@ -329,12 +305,6 @@ pub fn group_editor_modal(
                 .flex_row()
                 .items_center()
                 .gap(px(9.0))
-                .border_1()
-                .border_color(if is_checked {
-                    pal.graphite_base
-                } else {
-                    pal.hairline.opacity(0.)
-                })
                 .when(is_checked, |v| v.bg(pal.control_fill))
                 .child(check_box)
                 .child(bot_avatar_view(

@@ -44,7 +44,7 @@ use crate::{
         i18n::UiStrings,
         icons::{PeerIconName, peer_icon},
         theme::{
-            FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_PANEL, RADIUS_PILL,
+            FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_CHIP, RADIUS_PILL,
             RADIUS_ROW, RADIUS_SHEET,
         },
     },
@@ -84,7 +84,7 @@ pub fn stacked_member_avatars(
         let (exec_kind, manifest_id) = bot.effective_runtime();
         let ring_wrap = view()
             .p(px(1.5))
-            .rounded(px(9.0))
+            .rounded(px(RADIUS_CHIP))
             .bg(p.paper_sheet)
             .when(idx > 0, |v| v.ml(px(-8.0)))
             .child(bot_avatar_view(
@@ -368,6 +368,9 @@ pub fn group_thread_view(
     let editor = element_ref();
     let paste_warning = signal(false);
     let group_composer = view()
+        .w_full()
+        .flex_col()
+        .gap(px(6.0))
         .child(when(
             move || paste_warning.get(),
             move || {
@@ -381,238 +384,239 @@ pub fn group_thread_view(
             },
         ))
         .child(picker)
-        .w_full()
-        .pl(px(12.0))
-        .pr(px(10.0))
-        .py(px(10.0))
-        .rounded(px(RADIUS_PANEL))
-        .bg(p.control_composer)
-        .border_1()
-        .border_color(p.hairline)
-        .focus_within(move |s| s.border_color(p.hairline_strong))
-        .flex_col()
-        .gap(px(8.0))
         .child(
-            input()
-                .element_ref(&editor)
-                .paste_behavior(nsh_core::PasteBehavior::Report)
-                .paste_max_size(crate::ui::composer::attachments::MAX_ATTACHMENT_BYTES)
-                .on_paste(move |ev: &PasteEvent| {
-                    use crate::ui::composer::attachments::{attachments_from_paste, paste_text};
-                    // GroupImage requires an existing member/message binding.
-                    let (items, large) = attachments_from_paste(ev, "group");
-                    paste_warning.set(large || !items.is_empty());
-                    let text = paste_text(ev, &items);
-                    if !text.is_empty() {
-                        editor.insert_text(text);
-                    }
-                })
-                .w_full()
-                .min_h(px(36.0))
-                .max_h(px(130.0))
-                .multiline(true)
-                .submit_behavior(SubmitBehavior::Submit)
-                .text_size(px(FONT_SIZE_BODY))
-                .text_color(p.graphite_base)
-                .placeholder(if answering {
-                    if strings.locale.is_zh() {
-                        "回复上方追问"
-                    } else {
-                        "Reply to the question above"
-                    }
-                } else {
-                    strings.group_composer_placeholder
-                })
-                .placeholder_color(p.graphite_mute)
-                .caret_color(p.graphite_base)
-                .focus_visible(|s| s.outline(px(0.)))
-                .value(move || draft.get())
-                .on_composition_change(move |comp: &Composition| {
-                    ime_guard.update(|g| g.on_composition_change(comp, now_ms()));
-                })
-                .on_change(move |next: &str| {
-                    let prior = draft.get_untracked();
-                    mentions_sig
-                        .update(|spans| super::mention_picker::adjust_spans(spans, &prior, next));
-                    draft.set(next.to_owned());
-                    mention_dismissed.set(false);
-                    mention_index.set(0);
-                })
-                .on_key_down(move |ev: &KeyEvent| {
-                    let cur = draft.get_untracked();
-                    let active_q = if mention_dismissed.get_untracked() {
-                        None
-                    } else {
-                        extract_mention_query(&cur)
-                    };
-                    if let Some(q) = active_q {
-                        let refs: Vec<&BotListItem> = member_bots_key.iter().collect();
-                        let filtered = filter_mention_candidates(&refs, &q.query);
-                        if !filtered.is_empty() {
-                            match ev.key.as_str() {
-                                "ArrowDown" => {
-                                    mention_index.update(|i| *i = (*i + 1) % filtered.len());
+            crate::ui::composer::dock_card(theme, signal(false))
+                .child(
+                    input()
+                        .element_ref(&editor)
+                        .paste_behavior(nsh_core::PasteBehavior::Report)
+                        .paste_max_size(crate::ui::composer::attachments::MAX_ATTACHMENT_BYTES)
+                        .on_paste(move |ev: &PasteEvent| {
+                            use crate::ui::composer::attachments::{
+                                attachments_from_paste, paste_text,
+                            };
+                            // GroupImage requires an existing member/message binding.
+                            let (items, large) = attachments_from_paste(ev, "group");
+                            paste_warning.set(large || !items.is_empty());
+                            let text = paste_text(ev, &items);
+                            if !text.is_empty() {
+                                editor.insert_text(text);
+                            }
+                        })
+                        .w_full()
+                        .min_h(px(36.0))
+                        .max_h(px(130.0))
+                        .multiline(true)
+                        .submit_behavior(SubmitBehavior::Submit)
+                        .text_size(px(FONT_SIZE_BODY))
+                        .text_color(p.graphite_base)
+                        .placeholder(if answering {
+                            if strings.locale.is_zh() {
+                                "回复上方追问"
+                            } else {
+                                "Reply to the question above"
+                            }
+                        } else {
+                            strings.group_composer_placeholder
+                        })
+                        .placeholder_color(p.input_placeholder)
+                        .caret_color(p.graphite_base)
+                        .focus_visible(|s| s.outline(px(0.)))
+                        .value(move || draft.get())
+                        .on_composition_change(move |comp: &Composition| {
+                            ime_guard.update(|g| g.on_composition_change(comp, now_ms()));
+                        })
+                        .on_change(move |next: &str| {
+                            let prior = draft.get_untracked();
+                            mentions_sig.update(|spans| {
+                                super::mention_picker::adjust_spans(spans, &prior, next)
+                            });
+                            draft.set(next.to_owned());
+                            mention_dismissed.set(false);
+                            mention_index.set(0);
+                        })
+                        .on_key_down(move |ev: &KeyEvent| {
+                            let cur = draft.get_untracked();
+                            let active_q = if mention_dismissed.get_untracked() {
+                                None
+                            } else {
+                                extract_mention_query(&cur)
+                            };
+                            if let Some(q) = active_q {
+                                let refs: Vec<&BotListItem> = member_bots_key.iter().collect();
+                                let filtered = filter_mention_candidates(&refs, &q.query);
+                                if !filtered.is_empty() {
+                                    match ev.key.as_str() {
+                                        "ArrowDown" => {
+                                            mention_index
+                                                .update(|i| *i = (*i + 1) % filtered.len());
+                                        }
+                                        "ArrowUp" => {
+                                            mention_index.update(|i| {
+                                                *i = if *i == 0 {
+                                                    filtered.len() - 1
+                                                } else {
+                                                    *i - 1
+                                                };
+                                            });
+                                        }
+                                        "Tab" => {
+                                            let idx = mention_index
+                                                .get_untracked()
+                                                .min(filtered.len().saturating_sub(1));
+                                            if let Some(bot) = filtered.get(idx) {
+                                                pick_member_key((*bot).clone());
+                                            }
+                                        }
+                                        "Escape" => {
+                                            mention_dismissed.set(true);
+                                        }
+                                        _ => {}
+                                    }
+                                } else if ev.key == "Escape" {
+                                    mention_dismissed.set(true);
                                 }
-                                "ArrowUp" => {
-                                    mention_index.update(|i| {
-                                        *i = if *i == 0 { filtered.len() - 1 } else { *i - 1 };
-                                    });
-                                }
-                                "Tab" => {
+                            }
+                        })
+                        .on_submit(move |_t: &str| {
+                            // If `@mention` picker is currently open with a match, Enter picks the highlighted
+                            // Bot instead of sending an incomplete `@...` draft.
+                            let cur = draft.get_untracked();
+                            if !mention_dismissed.get_untracked()
+                                && let Some(q) = extract_mention_query(&cur)
+                            {
+                                let refs: Vec<&BotListItem> = member_bots.iter().collect();
+                                let filtered = filter_mention_candidates(&refs, &q.query);
+                                if !filtered.is_empty() {
                                     let idx = mention_index
                                         .get_untracked()
                                         .min(filtered.len().saturating_sub(1));
                                     if let Some(bot) = filtered.get(idx) {
-                                        pick_member_key((*bot).clone());
+                                        pick_member((*bot).clone());
+                                        return;
                                     }
                                 }
-                                "Escape" => {
-                                    mention_dismissed.set(true);
-                                }
-                                _ => {}
                             }
-                        } else if ev.key == "Escape" {
-                            mention_dismissed.set(true);
-                        }
-                    }
-                })
-                .on_submit(move |_t: &str| {
-                    // If `@mention` picker is currently open with a match, Enter picks the highlighted
-                    // Bot instead of sending an incomplete `@...` draft.
-                    let cur = draft.get_untracked();
-                    if !mention_dismissed.get_untracked()
-                        && let Some(q) = extract_mention_query(&cur)
-                    {
-                        let refs: Vec<&BotListItem> = member_bots.iter().collect();
-                        let filtered = filter_mention_candidates(&refs, &q.query);
-                        if !filtered.is_empty() {
-                            let idx = mention_index
-                                .get_untracked()
-                                .min(filtered.len().saturating_sub(1));
-                            if let Some(bot) = filtered.get(idx) {
-                                pick_member((*bot).clone());
-                                return;
+                            let allow = ime_guard.with_untracked(|g| {
+                                g.should_submit_on_enter(false, false, now_ms())
+                            });
+                            if allow {
+                                send_on_submit();
                             }
-                        }
-                    }
-                    let allow = ime_guard
-                        .with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()));
-                    if allow {
-                        send_on_submit();
-                    }
-                })
-                .label(strings.group_composer_placeholder),
-        )
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
+                        })
+                        .label(strings.group_composer_placeholder),
+                )
                 .child(
                     view()
+                        .w_full()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
-                        .child(peer_icon(PeerIconName::Users, 13.5, p.graphite_soft))
+                        .justify_between()
                         .child(
-                            text(strings.member_count(group.meta.member_bot_ids.len()))
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .text_color(p.graphite_soft),
-                        ),
-                )
-                .when(generating, |row| {
-                    let stopping = signal(false);
-                    row.child(
-                        crate::ui::controls::peer_pressable(
-                            theme,
-                            strings.composer_stop,
-                            move || {
-                                if !stopping.get_untracked() {
-                                    stopping.set(true);
-                                    stop_cb(stop_turn_id.clone());
-                                }
-                            },
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(peer_icon(PeerIconName::Users, 13.5, p.graphite_soft))
+                                .child(
+                                    text(strings.member_count(group.meta.member_bot_ids.len()))
+                                        .text_size(px(FONT_SIZE_MICRO))
+                                        .text_color(p.graphite_soft),
+                                ),
                         )
-                        .flex_row()
-                        .gap(px(5.))
-                        .px(px(10.))
-                        .h(px(30.0))
-                        .rounded(px(RADIUS_PILL))
-                        .bg(p.keycap_bg)
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .disabled(move || stopping.get())
-                        .hover(|s| s.opacity(0.88))
-                        .active(move |s| {
-                            let s = s.opacity(0.80);
-                            if crate::ui::motion::reduced() {
-                                s
-                            } else {
-                                s.scale(0.95)
-                            }
-                        })
-                        .child(dynamic(move || {
-                            if stopping.get() {
-                                crate::ui::controls::delayed_spinner(
-                                    move || stopping.get(),
-                                    12.0,
-                                    p.keycap_fg,
+                        .when(generating, |row| {
+                            let stopping = signal(false);
+                            row.child(
+                                crate::ui::controls::peer_pressable(
+                                    theme,
+                                    strings.composer_stop,
+                                    move || {
+                                        if !stopping.get_untracked() {
+                                            stopping.set(true);
+                                            stop_cb(stop_turn_id.clone());
+                                        }
+                                    },
                                 )
-                            } else {
-                                peer_icon(PeerIconName::Stop, 12.0, p.keycap_fg)
-                            }
-                        }))
-                        .child(
-                            text(move || {
-                                if stopping.get() {
-                                    if strings.composer_stop.is_ascii() {
-                                        "Stopping…"
+                                .flex_row()
+                                .gap(px(5.))
+                                .px(px(10.))
+                                .h(px(30.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(p.keycap_bg)
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .disabled(move || stopping.get())
+                                .hover(|s| s.opacity(0.88))
+                                .active(move |s| {
+                                    let s = s.opacity(0.80);
+                                    if crate::ui::motion::reduced() {
+                                        s
                                     } else {
-                                        "正在停止…"
+                                        s.scale(0.95)
                                     }
-                                } else if strings.composer_stop.is_ascii() {
-                                    "Stop"
-                                } else {
-                                    "停止"
-                                }
-                            })
-                            .text_size(px(FONT_SIZE_META))
-                            .text_color(p.keycap_fg),
-                        ),
-                    )
-                })
-                .when(!generating || answering, |row| {
-                    row.child(
-                        crate::ui::controls::peer_pressable(
-                            theme,
-                            strings.composer_send,
-                            move || send_on_button(),
-                        )
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .rounded(px(RADIUS_PILL))
-                        .bg(p.keycap_bg)
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.opacity(0.88))
-                        .active(move |s| {
-                            let s = s.opacity(0.80);
-                            if crate::ui::motion::reduced() {
-                                s
-                            } else {
-                                s.scale(0.95)
-                            }
+                                })
+                                .child(dynamic(move || {
+                                    if stopping.get() {
+                                        crate::ui::controls::delayed_spinner(
+                                            move || stopping.get(),
+                                            12.0,
+                                            p.keycap_fg,
+                                        )
+                                    } else {
+                                        peer_icon(PeerIconName::Stop, 12.0, p.keycap_fg)
+                                    }
+                                }))
+                                .child(
+                                    text(move || {
+                                        if stopping.get() {
+                                            if strings.composer_stop.is_ascii() {
+                                                "Stopping…"
+                                            } else {
+                                                "正在停止…"
+                                            }
+                                        } else if strings.composer_stop.is_ascii() {
+                                            "Stop"
+                                        } else {
+                                            "停止"
+                                        }
+                                    })
+                                    .text_size(px(FONT_SIZE_META))
+                                    .text_color(p.keycap_fg),
+                                ),
+                            )
                         })
-                        .child(peer_icon(
-                            PeerIconName::ArrowUp,
-                            14.5,
-                            p.keycap_fg,
-                        )),
-                    )
-                }),
+                        .when(!generating || answering, |row| {
+                            row.child(
+                                crate::ui::controls::peer_pressable(
+                                    theme,
+                                    strings.composer_send,
+                                    move || send_on_button(),
+                                )
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(p.keycap_bg)
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.opacity(0.88))
+                                .active(move |s| {
+                                    let s = s.opacity(0.80);
+                                    if crate::ui::motion::reduced() {
+                                        s
+                                    } else {
+                                        s.scale(0.95)
+                                    }
+                                })
+                                .child(peer_icon(
+                                    PeerIconName::ArrowUp,
+                                    14.5,
+                                    p.keycap_fg,
+                                )),
+                            )
+                        }),
+                ),
         );
 
     let bottom_dock = view()
@@ -842,7 +846,7 @@ fn group_event_row(
                 view()
                     .w(px(28.0))
                     .h(px(28.0))
-                    .rounded(px(8.0))
+                    .rounded(px(RADIUS_CHIP))
                     .bg(p.paper_sunken)
                     .items_center()
                     .justify_center()
@@ -863,12 +867,9 @@ fn group_event_row(
             // long replies / code blocks / diagrams (`fit-content; max-width: 100%`).
             let bubble = view()
                 .when(!ev.text.contains("```") && !ev.text.contains("~~~"), |v| {
-                    v.px(px(14.0))
-                        .py(px(10.0))
-                        .rounded(px(RADIUS_SHEET))
-                        .bg(p.paper_raised)
-                        .border_1()
-                        .border_color(p.hairline)
+                    v.px(px(14.0)).py(px(10.0)).rounded(px(RADIUS_SHEET)).bg(
+                        crate::ui::conversation::reply_bubble::bot_bubble_bg(theme.get()),
+                    )
                 })
                 .max_w(percentage(1.0))
                 .child(rich_body);

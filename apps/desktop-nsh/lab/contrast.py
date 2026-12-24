@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frost v2 WCAG AA contrast & Obsidian matte neutrality image auditor.
+"""Peer Native OS Design System WCAG AA contrast & Obsidian matte neutrality auditor.
 
 Pure Python 3.9+ stdlib only (no Pillow or third-party packages, explicit UTF-8
 safe for macOS, Windows, and Linux CI runners).
@@ -8,11 +8,13 @@ Audits real rendered 2x Retina PNG captures (`2560x1720`):
 1. Verifies exact lossless 2x dimensions (`2560x1720`).
 2. Samples dominant Paper (`#EFEFF1`/`#FAFAFB`) and Obsidian (`#151518`/`#19191C`/`#212125`)
    surface fills across left sidebar, center paper card, and right work panel.
-3. Enforces Frost v2 Obsidian matte neutrality: RGB channel spread
+3. Enforces Peer Native OS Design System Obsidian matte neutrality: RGB channel spread
    `max(R, G, B) - min(R, G, B) <= 7` (zero blue/violet dark-mode cast).
 4. Enforces WCAG 2.1 AA contrast (`>= 4.5:1`) for real rendered primary & secondary
    text glyph pixels against actual sampled surfaces.
 5. Emits a machine-readable JSON audit report (`contrast-report.json`).
+6. Directly validates `src/ui/theme.rs` source tokens (`graphite_mute`, `input_placeholder`,
+   Paper semantic inks, and Obsidian surface RGB channel spread <= 7).
 """
 
 import argparse
@@ -517,6 +519,122 @@ def _encode_tiny_rgb_png(width: int, height: int, pixels: bytes) -> bytes:
     )
 
 
+import re
+
+
+def _parse_theme_palette_tokens(theme_rs: Path) -> tuple:
+    """Extract hex RGB(A) tokens from FrostPalette::paper(), obsidian(), ink_base(), stage()."""
+    src = theme_rs.read_text(encoding="utf-8")
+    consts = {
+        m.group(1): int(m.group(2), 16)
+        for m in re.finditer(r"pub const ([A-Z0-9_]+_HEX): u32 = 0x([0-9A-Fa-f]{6});", src)
+    }
+
+    def extract_block(fn_name: str) -> dict:
+        idx = src.find(f"pub fn {fn_name}() -> Self")
+        if idx == -1:
+            raise AssertionError(f"missing {fn_name}() in {theme_rs}")
+        end = src.find("\n    }\n", idx)
+        block = src[idx : len(src) if end == -1 else end]
+        tokens = {}
+        for m in re.finditer(r"^\s*([a-z_]+):\s*(c|ca)\(([^)]+)\),", block, re.M):
+            name, kind, arg = m.group(1), m.group(2), m.group(3).strip()
+            if arg.startswith("0x"):
+                val = int(arg, 16)
+            elif arg in consts:
+                val = consts[arg]
+            else:
+                continue
+            if kind == "c":
+                tokens[name] = ((val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF, 255)
+            else:
+                tokens[name] = (
+                    (val >> 24) & 0xFF,
+                    (val >> 16) & 0xFF,
+                    (val >> 8) & 0xFF,
+                    val & 0xFF,
+                )
+        return tokens
+
+    paper = extract_block("paper")
+    obsidian = extract_block("obsidian")
+    for fn_name in ("ink_base", "stage"):
+        m = re.search(
+            rf"fn {fn_name}\(theme: FrostTheme\).*?c\(0x([0-9A-Fa-f]{{6}})\).*?c\(0x([0-9A-Fa-f]{{6}})\)",
+            src,
+            re.S,
+        )
+        if not m:
+            raise AssertionError(f"missing {fn_name}() hex pair in {theme_rs}")
+        dk, lt = int(m.group(1), 16), int(m.group(2), 16)
+        obsidian[fn_name] = ((dk >> 16) & 0xFF, (dk >> 8) & 0xFF, dk & 0xFF, 255)
+        paper[fn_name] = ((lt >> 16) & 0xFF, (lt >> 8) & 0xFF, lt & 0xFF, 255)
+    return paper, obsidian
+
+
+def _blend_rgba(bg_rgba: tuple, fg_rgba: tuple) -> tuple:
+    a = fg_rgba[3] / 255.0
+    return tuple(round(bg_rgba[i] * (1.0 - a) + fg_rgba[i] * a) for i in range(3))
+
+
+def audit_theme_tokens(theme_rs: Path) -> dict:
+    paper, obsidian = _parse_theme_palette_tokens(theme_rs)
+    failures = []
+    checks = []
+
+    def check_contrast(label: str, fg_rgba: tuple, bg_rgb: tuple) -> None:
+        ratio = contrast_ratio(fg_rgba[:3], bg_rgb)
+        checks.append({"label": label, "ratio": round(ratio, 3)})
+        if ratio < 4.5:
+            failures.append(f"{label}: contrast {ratio:.2f}:1 < 4.5:1")
+
+    for name, fg, bg in [
+        ("paper.graphite_mute on paper_sheet", paper["graphite_mute"], paper["paper_sheet"][:3]),
+        ("paper.graphite_mute on control_fill", paper["graphite_mute"], paper["control_fill"][:3]),
+        ("paper.graphite_mute on paper_raised", paper["graphite_mute"], paper["paper_raised"][:3]),
+        ("paper.input_placeholder on control_fill", paper["input_placeholder"], paper["control_fill"][:3]),
+        ("paper.input_placeholder on paper_raised", paper["input_placeholder"], paper["paper_raised"][:3]),
+        ("paper.state_success on paper_sheet", paper["state_success"], paper["paper_sheet"][:3]),
+        ("paper.state_success on paper_sunken", paper["state_success"], paper["paper_sunken"][:3]),
+        ("paper.state_success on state_success_soft", paper["state_success"], _blend_rgba(paper["paper_sheet"], paper["state_success_soft"])),
+        ("paper.state_warn on paper_sheet", paper["state_warn"], paper["paper_sheet"][:3]),
+        ("paper.state_warn on state_warn_soft", paper["state_warn"], _blend_rgba(paper["paper_sheet"], paper["state_warn_soft"])),
+        ("paper.state_info on paper_sheet", paper["state_info"], paper["paper_sheet"][:3]),
+        ("paper.state_info on state_info_soft", paper["state_info"], _blend_rgba(paper["paper_sheet"], paper["state_info_soft"])),
+        ("paper.attention_fg on attention_bg", paper["attention_fg"], _blend_rgba(paper["paper_sheet"], paper["attention_bg"])),
+        ("obsidian.graphite_mute on paper_sheet", obsidian["graphite_mute"], obsidian["paper_sheet"][:3]),
+        ("obsidian.graphite_mute on control_fill", obsidian["graphite_mute"], obsidian["control_fill"][:3]),
+        ("obsidian.graphite_mute on paper_raised", obsidian["graphite_mute"], obsidian["paper_raised"][:3]),
+        ("obsidian.input_placeholder on control_fill", obsidian["input_placeholder"], obsidian["control_fill"][:3]),
+        ("obsidian.danger_fg on state_danger", obsidian["keycap_fg"], obsidian["state_danger"][:3]),
+    ]:
+        check_contrast(name, fg, bg)
+
+    spreads = {}
+    for key in (
+        "chrome_canvas",
+        "paper_base",
+        "paper_raised",
+        "paper_sunken",
+        "control_fill",
+        "control_hover",
+        "control_active",
+        "scrubber_surface_bg",
+        "scrubber_lens_bg",
+        "runtime_badge_fill",
+        "ink_base",
+        "stage",
+        "graphite_mute",
+        "input_placeholder",
+    ):
+        sp = rgb_spread(obsidian[key][:3])
+        spreads[key] = sp
+        if sp > 7:
+            failures.append(f"obsidian.{key} {rgb_to_hex(obsidian[key][:3])} RGB spread {sp} > 7")
+
+    return {"checks": checks, "obsidianSpreads": spreads, "failures": failures}
+
+
 def run_self_tests() -> None:
     assert contrast_ratio((0x1A, 0x1B, 0x1E), (0xFA, 0xFA, 0xFB)) > 16.0
     assert contrast_ratio((0x58, 0x5B, 0x64), (0xFA, 0xFA, 0xFB)) > 6.0
@@ -542,13 +660,13 @@ def main() -> int:
             stream.reconfigure(encoding="utf-8")
 
     parser = argparse.ArgumentParser(
-        description="Audit Frost v2 2x Retina captures for WCAG AA contrast and Obsidian neutrality"
+        description="Audit Peer Native OS Design System 2x Retina captures and theme tokens"
     )
     parser.add_argument(
         "shots_dir",
         nargs="?",
         default=None,
-        help="Directory containing wave1-*.png captures",
+        help="Directory containing 2x Retina PNG captures",
     )
     parser.add_argument(
         "--report",
@@ -558,17 +676,30 @@ def main() -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run built-in decoder and WCAG math self-tests only",
+        help="Run built-in decoder, WCAG math, and theme.rs token audits",
+    )
+    parser.add_argument(
+        "--check-tokens",
+        action="store_true",
+        help="Audit src/ui/theme.rs token contrast (>= 4.5:1) and Obsidian RGB spread (<= 7)",
     )
     args = parser.parse_args()
 
     run_self_tests()
-    if args.self_test:
-        print("contrast.py self-tests passed.")
+    theme_rs = Path(__file__).resolve().parents[1] / "src" / "ui" / "theme.rs"
+    if args.self_test or args.check_tokens or not args.shots_dir:
+        token_audit = audit_theme_tokens(theme_rs)
+        if token_audit["failures"]:
+            print("Peer Native OS Design System token audit FAILED:", file=sys.stderr)
+            for item in token_audit["failures"]:
+                print(f"  - {item}", file=sys.stderr)
+            return 1
+        print(
+            f"Peer Native OS Design System contrast & token checks PASSED "
+            f"({len(token_audit['checks'])} contrast pairs >= 4.5:1, "
+            f"{len(token_audit['obsidianSpreads'])} Obsidian surfaces spread <= 7)."
+        )
         return 0
-
-    if not args.shots_dir:
-        parser.error("shots_dir is required unless --self-test is passed")
 
     shots_dir = Path(args.shots_dir)
     real_parity_expected = [
@@ -664,13 +795,13 @@ def main() -> int:
     )
 
     if failures:
-        print("Frost v2 contrast & neutrality audit FAILED:", file=sys.stderr)
+        print("Peer Native OS Design System contrast & neutrality audit FAILED:", file=sys.stderr)
         for item in failures:
             print(f"  - {item}", file=sys.stderr)
         return 1
 
     print(
-        f"Frost v2 contrast & neutrality audit PASSED ({len(results)}/4 2x Retina captures verified)."
+        f"Peer Native OS Design System contrast & neutrality audit PASSED ({len(results)}/4 2x Retina captures verified)."
     )
     return 0
 

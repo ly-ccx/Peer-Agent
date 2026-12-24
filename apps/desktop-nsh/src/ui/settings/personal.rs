@@ -1181,7 +1181,7 @@ pub fn shortcuts_settings_view(
                     .justify_center()
                     .gap(px(4.))
                     .p(px(4.))
-                    .rounded(px(9.))
+                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
                     .bg(if is_rec {
                         pal.control_fill
                     } else {
@@ -1200,8 +1200,8 @@ pub fn shortcuts_settings_view(
                                 .h(px(24.))
                                 .min_w(px(24.))
                                 .px(px(5.))
-                                .rounded(px(6.))
-                                .border_1()
+                                .rounded(px(crate::ui::theme::RADIUS_SM))
+                                .border_1() // physical keycap edge cue (R12 allowlisted)
                                 .border_color(pal.hairline)
                                 .bg(if theme.get().is_dark() {
                                     pal.control_fill

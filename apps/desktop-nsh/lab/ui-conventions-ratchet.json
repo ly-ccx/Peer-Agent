@@ -1,4 +1,18 @@
 {
   "rule7_bare_on_press": {},
-  "rule8_raw_mutating_cmd": {}
+  "rule8_raw_mutating_cmd": {},
+  "rule12_border1_and_card_shadow": {},
+  "rule13_popover_card_calls": {
+    "apps/desktop-nsh/src/ui/automations/mod.rs": 1,
+    "apps/desktop-nsh/src/ui/bot_settings/drawer.rs": 1,
+    "apps/desktop-nsh/src/ui/capabilities/mod.rs": 1,
+    "apps/desktop-nsh/src/ui/group/group_editor.rs": 1,
+    "apps/desktop-nsh/src/ui/modals/onboarding.rs": 1,
+    "apps/desktop-nsh/src/ui/modals/usage_modal.rs": 1,
+    "apps/desktop-nsh/src/ui/settings/routing.rs": 1,
+    "apps/desktop-nsh/src/ui/workbench/feedback.rs": 1
+  },
+  "rule14_bare_rounded_px": {
+    "apps/desktop-nsh/src/ui/conversation/mod.rs": 1
+  }
 }

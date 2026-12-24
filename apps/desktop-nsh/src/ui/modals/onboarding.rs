@@ -252,11 +252,14 @@ pub fn bot_onboarding_modal_overlay(
                         .on_press(move || spec_sig.update(|s| s.theme = bg))
                         .build()
                         .w(px(22.0))
-                        .border_1()
-                        .border_color(if cur.theme == bg {
-                            pal.graphite_base
-                        } else {
-                            pal.hairline.opacity(0.)
+                        .style_with(move |s| {
+                            if cur.theme == bg {
+                                s.outline(px(2.0))
+                                    .outline_offset(px(1.5))
+                                    .outline_color(pal.focus_ring)
+                            } else {
+                                s
+                            }
                         })
                         .bg(bg.swatch_hsla())
                         .child(view()),

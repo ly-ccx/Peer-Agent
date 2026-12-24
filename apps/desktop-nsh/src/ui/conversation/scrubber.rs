@@ -21,8 +21,8 @@ use crate::{
         i18n::UiStrings,
         icons::{PeerIconName, peer_icon},
         theme::{
-            CURVE, FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_PILL, RADIUS_ROW,
-            StatusTone, floating_overlay_shadow,
+            CURVE, FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_DETAIL, RADIUS_INSET,
+            RADIUS_PILL, RADIUS_ROW, StatusTone,
         },
     },
 };
@@ -482,20 +482,17 @@ pub fn scrubber_overlay(
         move || search_open.get(),
         move || {
             let t = theme.get();
-            let p = t.palette();
+            let p = crate::ui::surface_effects::panel_palette(
+                t,
+                crate::ui::surface_effects::Panel::Search,
+            );
             let zh = strings.locale.is_zh();
-            view()
+            crate::ui::surface_effects::popover(theme, crate::ui::surface_effects::Panel::Search)
                 .absolute()
                 .top(px(58.0))
                 .right(px(48.0))
                 .w(px(300.0))
                 .h(px(36.0))
-                .rounded(px(11.0))
-                .border_curve(CURVE)
-                .bg(p.scrubber_surface_bg)
-                .border_1()
-                .border_color(p.scrubber_surface_border)
-                .style_with(move |s| s.shadow(floating_overlay_shadow(t)))
                 .flex_row()
                 .items_center()
                 .pl(px(10.0))
@@ -643,7 +640,7 @@ pub fn scrubber_overlay(
                         )
                         .w(px(26.0))
                         .h(px(11.0))
-                        .rounded(px(4.0))
+                        .rounded(px(RADIUS_DETAIL))
                         .items_center()
                         .justify_center()
                         .on_mouse_enter(move |_: &nsh_core::MouseEvent| {
@@ -664,7 +661,7 @@ pub fn scrubber_overlay(
                     .w(px(RAIL_WIDTH))
                     .py(px(8.0))
                     .px(px(3.0))
-                    .rounded(px(13.0))
+                    .rounded(px(RADIUS_INSET))
                     .border_curve(CURVE)
                     .bg(rail_bg)
                     .flex_col()
@@ -722,17 +719,14 @@ pub fn scrubber_overlay(
                         }
                         let cur_focus = focus.get().min(rows.len() - 1);
                         let window = lens_window(rows.len(), cur_focus);
-                        let mut card = view()
-                            .w(px(376.0))
-                            .rounded(px(15.0))
-                            .border_curve(CURVE)
-                            .p(px(8.0))
-                            .bg(p.scrubber_lens_bg)
-                            .border_1()
-                            .border_color(p.scrubber_lens_border)
-                            .style_with(move |s| s.shadow(floating_overlay_shadow(t)))
-                            .flex_col()
-                            .gap(px(2.0));
+                        let mut card = crate::ui::surface_effects::popover(
+                            theme,
+                            crate::ui::surface_effects::Panel::Search,
+                        )
+                        .w(px(376.0))
+                        .p(px(8.0))
+                        .flex_col()
+                        .gap(px(2.0));
                         for (turn_idx, dist) in window {
                             let Some(entry) = rows.get(turn_idx) else {
                                 continue;

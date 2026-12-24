@@ -32,6 +32,13 @@ pub use presence::{
 };
 pub use row::{PeerSelectableRow, RowDensity, RowSurface};
 
+// Peer Native OS Design System aliases (ADR 174, Item #739).
+pub use self::{
+    frost_checkbox as native_checkbox, frost_slider as native_slider,
+    frost_switch as native_switch, frost_switch_on_change as native_switch_on_change,
+    raised_section_card as native_section_card,
+};
+
 use std::rc::Rc;
 
 use nsh_core::{
@@ -47,8 +54,8 @@ use crate::ui::{
     motion::{DURATION_HOVER_IN, reduced},
     theme::{
         FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostPalette, FrostTheme,
-        RADIUS_CHIP, RADIUS_CONTROL, RADIUS_DETAIL, RADIUS_PANEL, RADIUS_PILL, RADIUS_POPOVER,
-        RADIUS_ROW, RADIUS_SHEET, StatusTone, card_shadow, popover_shadow, segment_active_shadow,
+        RADIUS_CHIP, RADIUS_CONTROL, RADIUS_DETAIL, RADIUS_INSET, RADIUS_PANEL, RADIUS_PILL,
+        RADIUS_ROW, RADIUS_SHEET, StatusTone, popover_shadow, rim, segment_active_shadow,
     },
 };
 
@@ -110,39 +117,35 @@ fn loading_motion(node: View, rotate: bool) -> View {
     }
 }
 
-/// Floating Paper/Obsidian surface card (center chat sheet or right `工作现场` panel)
-/// with reactive Frost v2 Scene 1 shadow (`--shadow-card`).
+/// Floating Paper/Obsidian surface card (standalone resource window / showcase)
+/// with borderless Peer Native OS lift and subtle top specular rim.
 pub fn floating_card(theme: Signal<FrostTheme>) -> View {
     view()
         .rounded(px(RADIUS_PANEL))
         .border_curve(crate::ui::theme::CURVE)
         .bg(move || theme.get().palette().paper_sheet)
-        .border_1()
-        .border_color(move || theme.get().palette().hairline)
         .overflow_hidden()
-        .style_with(move |s| s.shadow(card_shadow(theme.get())))
+        .style_with(move |s| {
+            let t = theme.get();
+            let p_sh = popover_shadow(t);
+            let r_sh = rim(t);
+            s.shadow([p_sh[0], p_sh[1], r_sh[0]])
+        })
 }
 
-/// Floating popover card (peek preview, context menu, dropdown) with reactive
-/// Frost v2 Scene 2 shadow (`--shadow-popover`) and zero hard border box-in-box.
+/// Floating popover card (modals, drawers, dropdowns) backed by native OS glass/material
+/// with reactive fallback to solid `paper_raised` + `popover_shadow` (zero hard border).
 pub fn popover_card(theme: Signal<FrostTheme>) -> View {
-    view()
-        .rounded(px(RADIUS_POPOVER))
-        .border_curve(crate::ui::theme::CURVE)
-        .bg(move || theme.get().palette().paper_raised)
-        .overflow_hidden()
-        .style_with(move |s| s.shadow(popover_shadow(theme.get())))
+    crate::ui::surface_effects::popover(theme, crate::ui::surface_effects::Panel::Composer)
 }
 
-/// Raised inner card section inside the right work panel or center paper surface
-/// (zero shadow, calm 1px hairline, `14pt` sheet radius).
+/// Raised borderless L1 section card inside Settings Center, drawers, or content surfaces
+/// (zero hard border, crisp luminance lift over `paper_sheet`, `14pt` sheet radius).
 pub fn raised_section_card(theme: Signal<FrostTheme>) -> View {
     view()
         .rounded(px(RADIUS_SHEET))
         .border_curve(crate::ui::theme::CURVE)
         .bg(move || theme.get().palette().paper_raised)
-        .border_1()
-        .border_color(move || theme.get().palette().hairline)
         .overflow_hidden()
 }
 
@@ -912,7 +915,7 @@ pub(crate) fn recessed_input_action(
             .text_size(px(FONT_SIZE_BODY))
             .text_color(move || theme.get().palette().graphite_base)
             .placeholder(ph)
-            .placeholder_color(move || theme.get().palette().graphite_mute)
+            .placeholder_color(move || theme.get().palette().input_placeholder)
             .caret_color(move || theme.get().palette().graphite_base)
             .focus_visible(move |s| s.bg(theme.get().palette().control_hover))
             .value(value)
@@ -1038,7 +1041,7 @@ pub fn frost_slider(
                         .h(px(26.))
                         .w(px(48.))
                         .hit_slop(min_hit_slop(26.0))
-                        .rounded(px(8.))
+                        .rounded(px(RADIUS_CHIP))
                         .justify_center()
                         .items_center()
                         .origin_center()
@@ -1108,9 +1111,9 @@ pub fn settings_section_card(
 
     raised_section_card(theme)
         .w_full()
-        .p(px(18.0))
+        .p(px(16.0))
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(12.0))
         .child(header)
 }
 
@@ -1149,6 +1152,7 @@ pub fn settings_row(
 }
 
 /// Single equal-width cell inside a 3-column full-width Settings summary grid.
+/// Uses a borderless recessed L3 well (`control_fill`) so nested cells never draw box-in-box.
 pub fn stat_summary_cell(
     theme: Signal<FrostTheme>,
     key_label: impl Into<String>,
@@ -1156,10 +1160,14 @@ pub fn stat_summary_cell(
     sub_label: Option<String>,
 ) -> View {
     let p = theme.get().palette();
-    let mut cell = raised_section_card(theme)
+    let mut cell = view()
         .flex_1()
         .min_w_0()
         .p(px(14.0))
+        .rounded(px(RADIUS_INSET))
+        .border_curve(crate::ui::theme::CURVE)
+        .bg(move || theme.get().palette().control_fill)
+        .overflow_hidden()
         .flex_col()
         .gap(px(5.0))
         .child(

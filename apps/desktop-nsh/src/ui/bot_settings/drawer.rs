@@ -307,7 +307,7 @@ pub fn bot_settings_drawer_overlay(
             || false,
             move || close_x(),
         ));
-    let drawer_card = popover_card(theme).bg(move||theme.get().palette().paper_raised.opacity(0.96))
+    let drawer_card = popover_card(theme)
         .test_id("bot-drawer")
         .w(px(BOT_DRAWER_WIDTH))
         .h_full()

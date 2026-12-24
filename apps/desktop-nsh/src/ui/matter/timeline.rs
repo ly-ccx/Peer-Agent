@@ -12,7 +12,7 @@ use crate::{
         i18n::Locale,
         icons::{PeerIconName as Icon, peer_icon},
         runtime_fields::RuntimeFields,
-        theme::{FONT_STACK_MONO, StatusTone, card_shadow},
+        theme::{FONT_STACK_MONO, StatusTone},
     },
 };
 use nsh_core::{
@@ -394,7 +394,7 @@ pub(super) fn feed(
                         select(key.clone())
                     })
                     .w_full()
-                    .rounded(px(8.))
+                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
                     .px(px(4.))
                     .child(process(
                         theme,
@@ -553,7 +553,7 @@ pub(super) fn feed(
                             )
                             .h(px(26.))
                             .px(px(7.))
-                            .rounded(px(7.))
+                            .rounded(px(crate::ui::theme::RADIUS_CHIP))
                             .bg(p.control_fill)
                             .child(peer_icon(
                                 Icon::Ellipsis,
@@ -715,10 +715,10 @@ pub(super) fn feed(
         entries.push(
             view()
                 .flex_shrink_0()
-                .rounded(px(12.))
+                .rounded(px(crate::ui::theme::RADIUS_INSET))
                 .style_with(move |s| {
                     if highlight.get() == Some(index) {
-                        s.border_1().border_color(p.state_warn)
+                        s.bg(p.state_warn_soft)
                     } else {
                         s
                     }
@@ -826,20 +826,20 @@ pub(super) fn feed(
                 move || {
                     jump_motion
                         .bind(
-                            view()
-                                .test_id("matter-jump-bottom")
-                                .rounded(px(14.))
-                                .bg(p.paper_raised)
-                                .shadow(card_shadow(theme.get()))
-                                .child(icon_button(
-                                    theme,
-                                    Icon::ArrowDown,
-                                    14.,
-                                    28.,
-                                    "回到最新",
-                                    || false,
-                                    move || handle.scroll_to_end(!crate::ui::motion::reduced()),
-                                )),
+                            crate::ui::surface_effects::island(
+                                theme.get(),
+                                crate::ui::theme::RADIUS_PILL,
+                            )
+                            .test_id("matter-jump-bottom")
+                            .child(icon_button(
+                                theme,
+                                Icon::ArrowDown,
+                                14.,
+                                28.,
+                                "回到最新",
+                                || false,
+                                move || handle.scroll_to_end(!crate::ui::motion::reduced()),
+                            )),
                         )
                         .into_element()
                 },
@@ -895,7 +895,7 @@ fn decision_badge(theme: Signal<FrostTheme>, selected: bool) -> View {
         .self_start()
         .px(px(9.))
         .py(px(4.))
-        .rounded(px(20.))
+        .rounded(px(crate::ui::theme::RADIUS_PILL))
         .bg(p.state_warn_soft)
         .child(
             text(if selected {
@@ -909,12 +909,8 @@ fn decision_badge(theme: Signal<FrostTheme>, selected: bool) -> View {
         )
 }
 fn paper(theme: Signal<FrostTheme>) -> View {
-    let t = theme.get();
-    view()
+    crate::ui::surface_effects::sheet(theme)
         .p(px(12.))
-        .rounded(px(12.))
-        .bg(t.palette().paper_raised)
-        .shadow(card_shadow(t))
         .flex_col()
         .gap(px(7.))
         .min_w_0()

@@ -43,7 +43,7 @@ pub const SHELL_GAP: f32 = 10.0;
 /// Outer padding around floating cards (`10px`).
 pub const SHELL_PADDING: f32 = 10.0;
 
-/// Concentric radius ladder (`--ui-radius-*` from `tokens.css`).
+/// Concentric radius ladder (`--ui-radius-*` and Peer Native OS Design System).
 pub const RADIUS_DETAIL: f32 = 4.0;
 pub const RADIUS_SM: f32 = 6.0;
 pub const RADIUS_CHIP: f32 = 8.0;
@@ -53,6 +53,7 @@ pub const RADIUS_INSET: f32 = 12.0;
 pub const RADIUS_SHEET: f32 = 14.0;
 pub const RADIUS_PANEL: f32 = 16.0;
 pub const RADIUS_POPOVER: f32 = 18.0;
+pub const RADIUS_DOCK: f32 = 22.0;
 pub const RADIUS_PILL: f32 = 999.0;
 
 /// Typography scale (CJK-first system sans, matching `tokens.css`).
@@ -65,13 +66,18 @@ pub const FONT_SIZE_TITLE: f32 = 14.0;
 pub const FONT_SIZE_HEADING: f32 = 15.0;
 pub const FONT_SIZE_DISPLAY: f32 = 20.0;
 
-/// Semantic Frost v2 color mode.
+/// Semantic Peer Native OS color mode (formerly Frost v2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FrostTheme {
     #[default]
     Paper,
     Obsidian,
 }
+
+/// Native OS design-system alias for [`FrostTheme`] (ADR 174, Item #739).
+pub type PeerNativeTheme = FrostTheme;
+/// Native OS design-system alias for [`FrostPalette`] (ADR 174, Item #739).
+pub type NativePalette = FrostPalette;
 
 impl FrostTheme {
     pub const fn is_dark(self) -> bool {
@@ -190,6 +196,7 @@ pub struct FrostPalette {
     pub graphite_soft: Hsla,
     pub graphite_fade: Hsla,
     pub graphite_mute: Hsla,
+    pub input_placeholder: Hsla,
 
     // ── Hairlines & neutral focus ring ──
     pub hairline: Hsla,
@@ -352,9 +359,9 @@ impl FrostTheme {
             Self::Obsidian => "#323238",
         };
         let stroke = match (self, tone) {
-            (Self::Paper, StatusTone::Success) => "#3E7A6B",
+            (Self::Paper, StatusTone::Success) => "#2E6A5A",
             (Self::Obsidian, StatusTone::Success) => "#6BC28F",
-            (Self::Paper, StatusTone::Warning) => "#B4690E",
+            (Self::Paper, StatusTone::Warning) => "#914A04",
             (Self::Obsidian, StatusTone::Warning) => "#D99B4E",
             (Self::Paper, StatusTone::Error) => "#7A3E50",
             (Self::Obsidian, StatusTone::Error) => "#D493A7",
@@ -437,20 +444,21 @@ impl FrostPalette {
             graphite_base: c(PAPER_GRAPHITE_BASE_HEX),
             graphite_soft: c(PAPER_GRAPHITE_SOFT_HEX),
             graphite_fade: c(0x595D67),
-            graphite_mute: c(0xA4A8B2),
+            graphite_mute: c(0x67686E),
+            input_placeholder: c(0x6A6B71),
 
             hairline: ca(0x00000016),
             hairline_strong: ca(0x0000002E),
             focus_ring: ca(0x1A1B1E8F),
 
-            state_success: c(0x3E7A6B),
-            state_success_soft: ca(0x3E7A6B1A),
-            state_warn: c(0xB4690E),
-            state_warn_soft: ca(0xB4690E1C),
+            state_success: c(0x2E6A5A),
+            state_success_soft: ca(0x2E6A5A1A),
+            state_warn: c(0x914A04),
+            state_warn_soft: ca(0x914A041C),
             state_danger: c(0x7A3E50),
             state_danger_soft: ca(0x7A3E501A),
-            state_info: c(0x3B7FAB),
-            state_info_soft: ca(0x3B7FAB1A),
+            state_info: c(0x256490),
+            state_info_soft: ca(0x2564901A),
 
             diff_add_bg: c(PAPER_DIFF_ADD_BG_HEX),
             diff_add_gutter: c(0xDCF0E3),
@@ -462,8 +470,8 @@ impl FrostPalette {
             diff_hunk_fg: c(0x4E525C),
             diff_select_bg: c(0xE4E5EC),
 
-            attention_bg: ca(0x8D650C24),
-            attention_fg: c(0x8D650C),
+            attention_bg: ca(0x73500624),
+            attention_fg: c(0x735006),
             badge_neutral_bg: ca(0x18181B12),
             badge_neutral_fg: c(0x27272A),
             runtime_badge_fill: c(0xFFFFFF),
@@ -531,7 +539,8 @@ impl FrostPalette {
             graphite_base: c(OBSIDIAN_GRAPHITE_BASE_HEX),
             graphite_soft: c(OBSIDIAN_GRAPHITE_SOFT_HEX),
             graphite_fade: c(0xA3A7B1),
-            graphite_mute: c(0x585C66),
+            graphite_mute: c(0x909096),
+            input_placeholder: c(0x8F8F95),
 
             hairline: ca(0xFFFFFF16),
             hairline_strong: ca(0xFFFFFF2E),
@@ -560,7 +569,7 @@ impl FrostPalette {
             attention_fg: c(0xE4BE68),
             badge_neutral_bg: ca(0xF4F4F51A),
             badge_neutral_fg: c(0xE4E4E7),
-            runtime_badge_fill: c(0x2B2F38),
+            runtime_badge_fill: c(0x2C2C32),
             runtime_badge_shadow: ca(0x0000007A),
             star_badge_bg: c(0xD99B4E),
             star_badge_fg: c(0x121316),
@@ -568,9 +577,9 @@ impl FrostPalette {
             switch_track_on: c(OBSIDIAN_KEYCAP_BG_HEX),
             switch_thumb: c(OBSIDIAN_KEYCAP_FG_HEX),
 
-            scrubber_surface_bg: c(0x20232B),
+            scrubber_surface_bg: c(0x202024),
             scrubber_surface_border: ca(0xFFFFFF1F),
-            scrubber_lens_bg: c(0x1C1E25),
+            scrubber_lens_bg: c(0x1C1C20),
             scrubber_lens_border: ca(0xFFFFFF1C),
             scrubber_lens_active_bg: ca(0xFFFFFF17),
             scrubber_rail_hover_bg: ca(0xFFFFFF0A),
@@ -750,17 +759,17 @@ pub(crate) fn rim(theme: FrostTheme) -> [BoxShadow; 1] {
 }
 pub(crate) fn ink_base(theme: FrostTheme) -> Hsla {
     if theme.is_dark() {
-        c(0x121419)
+        c(0x141417)
     } else {
-        c(0xfafbfd)
+        c(0xFAFAFB)
     }
 }
 
 pub(crate) fn stage(theme: FrostTheme) -> Hsla {
     if theme.is_dark() {
-        c(0x14161b)
+        c(0x151518)
     } else {
-        c(0xf7f9fe)
+        c(0xF7F7FA)
     }
 }
 
@@ -783,16 +792,109 @@ mod tests {
             OBSIDIAN_PAPER_RAISED_HEX,
             0x101012,
             0x131316,
+            0x141417,
+            0x151518,
+            0x1C1C20,
+            0x202024,
             0x26262B,
             0x28282D,
+            0x2C2C32,
             0x2E2E34,
             0x313137,
+            0x3A3A41,
+            0x8F8F95,
+            0x909096,
         ] {
             assert!(
                 rgb_spread(hex) <= 7,
                 "Obsidian surface #{hex:06X} exceeds neutral RGB channel spread <= 7"
             );
         }
+    }
+
+    #[test]
+    fn peer_native_os_graphite_mute_and_semantic_tokens_meet_wcag_aa() {
+        let paper = FrostTheme::Paper.palette();
+        let obsidian = FrostTheme::Obsidian.palette();
+        for (label, fg, bg) in [
+            (
+                "paper graphite_mute on paper_sheet",
+                paper.graphite_mute,
+                paper.paper_sheet,
+            ),
+            (
+                "paper graphite_mute on control_fill",
+                paper.graphite_mute,
+                paper.control_fill,
+            ),
+            (
+                "paper input_placeholder on control_fill",
+                paper.input_placeholder,
+                paper.control_fill,
+            ),
+            (
+                "paper input_placeholder on paper_raised",
+                paper.input_placeholder,
+                paper.paper_raised,
+            ),
+            (
+                "paper state_success on paper_sunken",
+                paper.state_success,
+                paper.paper_sunken,
+            ),
+            (
+                "paper state_warn on paper_sheet",
+                paper.state_warn,
+                paper.paper_sheet,
+            ),
+            (
+                "paper state_warn on state_warn_soft",
+                paper.state_warn,
+                paper.paper_sheet.blend(paper.state_warn_soft),
+            ),
+            (
+                "paper state_info on paper_sheet",
+                paper.state_info,
+                paper.paper_sheet,
+            ),
+            (
+                "paper state_info on state_info_soft",
+                paper.state_info,
+                paper.paper_sheet.blend(paper.state_info_soft),
+            ),
+            (
+                "paper attention_fg on attention_bg",
+                paper.attention_fg,
+                paper.paper_sheet.blend(paper.attention_bg),
+            ),
+            (
+                "obsidian graphite_mute on paper_sheet",
+                obsidian.graphite_mute,
+                obsidian.paper_sheet,
+            ),
+            (
+                "obsidian graphite_mute on control_fill",
+                obsidian.graphite_mute,
+                obsidian.control_fill,
+            ),
+            (
+                "obsidian input_placeholder on control_fill",
+                obsidian.input_placeholder,
+                obsidian.control_fill,
+            ),
+            (
+                "obsidian danger keycap_fg on state_danger",
+                obsidian.keycap_fg,
+                obsidian.state_danger,
+            ),
+        ] {
+            let ratio = fg.contrast_ratio(bg);
+            assert!(
+                ratio >= 4.5,
+                "{label} contrast {ratio:.2}:1 must meet WCAG AA >= 4.5:1"
+            );
+        }
+        assert_eq!(RADIUS_DOCK, 22.0);
     }
 
     #[test]

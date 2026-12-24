@@ -58,7 +58,7 @@ Do not recreate, stage, or submit architecture / design knowledge under `docs/ar
 
 All future product design and implementation must follow Peer’s own experience standard. Resolve the companion knowledge root above, then read the relevant sections before changing a product surface, copy, input behavior, state feedback, keyboard/focus/scroll behavior, or animation:
 
-- `peer-knowledge/knowledge/specifications/peer-product-experience-standard.md` — the current Frost visual and component baseline.
+- `peer-knowledge/knowledge/specifications/peer-product-experience-standard.md` — the current Peer Native OS Design System baseline (supersedes Frost v2, ADR 174).
 - `peer-knowledge/knowledge/specifications/peer-human-agent-interaction-contract.md` — the human/agent interaction contract.
 - `peer-knowledge/knowledge/specifications/motion-system.md` — motion semantics, shared primitives, interruption and reduced-motion behavior.
 - `peer-knowledge/knowledge/specifications/transition-system.md` — continuity of identity, drafts, focus, reading position and recovery across pages, layers and objects.
@@ -69,7 +69,7 @@ The product north star and architecture governance retain their respective autho
 Implementation rules:
 
 - Preserve six invariants: acknowledged intent, clear action ownership, bounded execution, evidence-backed results, recoverable interruption, and user control of attention.
-- Reuse existing Frost/`--ui-*` tokens, shared components, SVG icons, motion primitives and reducer/kernel seams. Do not import a second design system or copy upstream brand values and physics constants into components.
+- Reuse existing Peer Native OS tokens (`apps/desktop-nsh/src/ui/theme.rs`, `surface_effects.rs`), shared components, SVG icons, motion primitives and reducer/kernel seams. Do not import a second design system or copy upstream brand values and physics constants into components.
 - Protect IME composition, drafts, focus and reading position. Background progress must not steal focus or resume auto-scroll after the user has chosen to read history.
 - Render authorization, execution, verification and acceptance from existing structured facts. A click, timer, animation or assistant sentence must never create permission truth, successful execution or Evidence.
 - Treat motion as presentation: short, interruptible, semantically useful, and complete without animation. Preserve static end states and recovery when motion/transparency is reduced or APIs are unavailable.
@@ -221,7 +221,7 @@ Use `peer-knowledge/playbook/product-regression.md` for scoped interaction and s
 ## Implementation Expectations
 
 - UI icons must use embedded vector SVG assets (`apps/desktop-nsh/src/ui/icons.rs`); do not use text characters, emoji, icon fonts, or hand-drawn ASCII glyphs as icons, including arrows, checks, close buttons, and disclosure indicators.
-- Pure-Rust NSH UI surfaces must obey the Frost v2 A×G matte token protocol (`apps/desktop-nsh/src/ui/theme.rs`, enforced by `apps/desktop-nsh/lab/check-nsh-ui-conventions.py`): consume canonical Paper/Obsidian tokens, zero raw hex literals outside `theme.rs`, zero blue focus rings, neutral matte obsidian dark surfaces (`RGB spread <= 7`), dual-tier activation, and zero internal engineering terminology in user-visible copy.
+- Pure-Rust NSH UI surfaces must obey the Peer Native OS Design System four-layer material protocol (supersedes Frost v2, ADR 174; `apps/desktop-nsh/src/ui/theme.rs` & `surface_effects.rs`, enforced by `apps/desktop-nsh/lab/check-nsh-ui-conventions.py`): consume canonical Paper/Obsidian tokens, zero raw hex literals outside `theme.rs`/`cat_avatar.rs`/`icons.rs`, zero blue focus rings, neutral matte obsidian dark surfaces (`RGB spread <= 7`), borderless glass/vibrancy controls (zero 4-side `.border_1()` stacked on glass), WCAG AA `>= 4.5:1` including `graphite_mute` and semantic inks, dual-tier activation, and zero internal engineering terminology in user-visible copy.
 - Prefer existing protocol types, reducers, registries, providers, and stores.
 - Add a Provider adapter instead of adding `capabilityId` branches to central hosts.
 - Add state/kernel modules instead of growing monolithic UI view files.

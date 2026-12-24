@@ -187,7 +187,7 @@ pub fn settings_nav_sidebar(
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(peer_icon(PeerIconName::Search, 14.0, p.graphite_mute))
+                    .child(peer_icon(PeerIconName::Search, 14.0, p.graphite_soft))
                     .child(
                         input()
                             .flex_1()
@@ -200,7 +200,7 @@ pub fn settings_nav_sidebar(
                             } else {
                                 "Search settings…"
                             })
-                            .placeholder_color(p.graphite_mute)
+                            .placeholder_color(p.input_placeholder)
                             .caret_color(p.graphite_base)
                             .value(move || search_query.get())
                             .on_change(move |v: &str| search_query.set(v.to_owned()))

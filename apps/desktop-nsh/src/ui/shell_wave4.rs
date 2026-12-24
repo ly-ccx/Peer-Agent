@@ -89,7 +89,7 @@ pub(crate) fn feedback(theme: Signal<FrostTheme>, zh: bool) -> impl IntoElement 
         let v = if error {
             view()
                 .w_full()
-                .rounded(px(10.))
+                .rounded(px(crate::ui::theme::RADIUS_CONTROL))
                 .p(px(8.))
                 .bg(p.paper_sunken)
         } else {

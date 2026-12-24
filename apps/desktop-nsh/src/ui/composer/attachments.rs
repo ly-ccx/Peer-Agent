@@ -560,11 +560,9 @@ pub(crate) fn thumbnail(
             })
             .w_full()
             .h_full()
-            .rounded(px(10.))
+            .rounded(px(crate::ui::theme::RADIUS_CONTROL))
             .border_curve(crate::ui::theme::CURVE)
             .overflow_hidden()
-            .border_1()
-            .border_color(p.hairline)
             .bg(p.control_fill)
             .items_center()
             .justify_center()
@@ -578,8 +576,8 @@ pub(crate) fn thumbnail(
                     )
                     .on_error(move |_: &str| failed.set(true))
                     .object_fit(nsh_core::ResizeMode::Cover)
-                    .w(px(side - 2.))
-                    .h(px(side - 2.))
+                    .w(px(side))
+                    .h(px(side))
                     .into_element(),
                 _ => peer_icon(
                     PeerIconName::Image,
@@ -601,7 +599,7 @@ pub(crate) fn thumbnail(
                 .right(px(2.))
                 .top(px(2.))
                 .bg(p.paper_raised)
-                .rounded(px(10.))
+                .rounded(px(crate::ui::theme::RADIUS_CONTROL))
                 .child(icon_button(
                     theme,
                     PeerIconName::Close,
@@ -651,7 +649,7 @@ pub(crate) fn thumbnail(
                                 .right(px(14.))
                                 .w(px(32.))
                                 .h(px(32.))
-                                .rounded(px(16.))
+                                .rounded(px(crate::ui::theme::RADIUS_PANEL))
                                 .bg(p.paper_raised)
                                 .child(icon_button(
                                     theme,

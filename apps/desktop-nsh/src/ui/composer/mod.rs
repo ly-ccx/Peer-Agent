@@ -116,8 +116,7 @@ pub(crate) fn dock_column() -> View {
     view().w_full().max_w(px(680.)).min_w_0()
 }
 pub(crate) fn dock_card(theme: Signal<FrostTheme>, dragging_files: Signal<bool>) -> View {
-    let p = theme.get().palette();
-    super::surface_effects::island(theme.get(), 22.)
+    super::surface_effects::island(theme.get(), super::theme::RADIUS_DOCK)
         .w_full()
         .pl(px(12.0))
         .pr(px(10.0))
@@ -130,16 +129,21 @@ pub(crate) fn dock_card(theme: Signal<FrostTheme>, dragging_files: Signal<bool>)
                 pal.control_composer.opacity(0.)
             }
         })
-        .border_1()
-        .border_color(move || {
-            let pal = theme.get().palette();
+        .style_with(move |s| {
             if dragging_files.get() {
-                pal.hairline_strong
+                s.outline(px(1.5))
+                    .outline_color(theme.get().palette().hairline_strong)
             } else {
-                pal.hairline
+                s
             }
         })
-        .focus_within(move |s| s.border_color(p.hairline_strong))
+        .focus_within(move |s| {
+            let t = theme.get();
+            s.bg(t
+                .palette()
+                .control_composer
+                .opacity(if t.is_dark() { 0.06 } else { 0.14 }))
+        })
         .flex_col()
         .gap(px(8.0))
 }

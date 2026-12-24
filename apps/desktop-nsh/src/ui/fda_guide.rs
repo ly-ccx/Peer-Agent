@@ -391,8 +391,6 @@ pub fn fda_drag_guide_card(
                 theme.palette().paper_raised
             },
         )
-        .border_1()
-        .border_color(p.hairline)
         .child(header)
         .child(
             text(subtitle)

@@ -666,7 +666,7 @@ pub fn tray_popover_card(
                 )
                 .px(px(4.0))
                 .py(px(2.0))
-                .rounded(px(6.0))
+                .rounded(px(crate::ui::theme::RADIUS_SM))
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))

@@ -170,7 +170,7 @@ pub(super) fn row(
                 view()
                     .min_w_0()
                     .max_w(px(550.))
-                    .rounded(px(16.))
+                    .rounded(px(crate::ui::theme::RADIUS_PANEL))
                     .bg(p.control_hover)
                     .px(px(14.))
                     .py(px(9.))
@@ -205,7 +205,7 @@ pub(super) fn row(
             )
             .child(
                 view()
-                    .rounded(px(7.))
+                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
                     .px(px(6.))
                     .py(px(2.))
                     .bg(p.state_info.opacity(0.09))
@@ -223,7 +223,7 @@ pub(super) fn row(
             )
             .child(view().flex_1().min_w_0().child(small(badge).truncate()));
         body = body
-            .rounded(px(15.))
+            .rounded(px(crate::ui::theme::RADIUS_SHEET))
             .bg(if brief {
                 p.paper_sunken
             } else {
@@ -239,7 +239,7 @@ pub(super) fn row(
                         open.update(|v| *v = !*v)
                     })
                     .w_full()
-                    .rounded(px(6.))
+                    .rounded(px(crate::ui::theme::RADIUS_SM))
                     .child(
                         head.child(
                             text(move || {

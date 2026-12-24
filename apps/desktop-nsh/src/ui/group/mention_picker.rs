@@ -259,7 +259,7 @@ pub fn mention_picker_popover(
                 view()
                     .px(px(6.0))
                     .py(px(2.0))
-                    .rounded(px(6.0))
+                    .rounded(px(crate::ui::theme::RADIUS_SM))
                     .bg(p.badge_neutral_bg)
                     .flex_shrink_0()
                     .child(

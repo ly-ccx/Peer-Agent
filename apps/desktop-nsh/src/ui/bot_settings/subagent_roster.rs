@@ -113,7 +113,7 @@ impl Draft {
             .flex_col()
             .gap(px(7.))
             .p(px(10.))
-            .rounded(px(10.))
+            .rounded(px(crate::ui::theme::RADIUS_CONTROL))
             .bg(p.paper_sunken);
         if self.original.get_untracked().is_null() {
             v = v.child(recessed_input(
@@ -297,7 +297,7 @@ pub(super) fn card(
         .gap(px(10.))
         .px(px(14.))
         .py(px(13.))
-        .rounded(px(12.))
+        .rounded(px(crate::ui::theme::RADIUS_INSET))
         .child(
             view()
                 .w_full()
@@ -348,7 +348,7 @@ pub(super) fn card(
                 .items_center()
                 .px(px(10.))
                 .py(px(8.))
-                .rounded(px(8.))
+                .rounded(px(crate::ui::theme::RADIUS_CHIP))
                 .bg(p.control_fill)
                 .child(
                     text("允许我在对话里让主 Bot 直接修改点名册")
@@ -445,7 +445,13 @@ pub(super) fn card(
                     .items_center()
                     .flex_row()
                     .gap(px(6.))
-                    .child(view().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(color))
+                    .child(
+                        view()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded(px(crate::ui::theme::RADIUS_PILL))
+                            .bg(color),
+                    )
                     .child(
                         text(status)
                             .text_size(px(11.))
@@ -492,7 +498,7 @@ pub(super) fn card(
                         .gap(px(6.))
                         .px(px(11.))
                         .py(px(10.))
-                        .rounded(px(10.))
+                        .rounded(px(crate::ui::theme::RADIUS_CONTROL))
                         .bg(if flash.get().as_ref() == Some(&id) {
                             p.state_success_soft
                         } else {
@@ -524,7 +530,7 @@ pub(super) fn card(
                                         .flex_row()
                                         .items_center()
                                         .gap(px(4.))
-                                        .rounded(px(10.))
+                                        .rounded(px(crate::ui::theme::RADIUS_CONTROL))
                                         .px(px(7.))
                                         .py(px(4.))
                                         .bg(p.control_fill)

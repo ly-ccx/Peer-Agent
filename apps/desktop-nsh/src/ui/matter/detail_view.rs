@@ -78,10 +78,10 @@ fn metadata(
     let mut meta = view()
         .flex_col()
         .gap(px(7.))
+        .px(px(10.))
         .py(px(9.))
-        .border_t_1()
-        .border_b_1()
-        .border_color(p.hairline)
+        .rounded(px(crate::ui::theme::RADIUS_INSET))
+        .bg(p.paper_sunken.opacity(0.55))
         .child(row(
             "负责人",
             view()
@@ -354,7 +354,7 @@ pub fn matter_detail_card(
             drawer.update(|v| *v = !*v)
         })
         .style_with(move |s| if split.get() { s.hidden() } else { s })
-        .rounded(px(12.))
+        .rounded(px(crate::ui::theme::RADIUS_INSET))
         .px(px(7.))
         .h(px(22.))
         .flex_shrink_0()
@@ -419,7 +419,7 @@ pub fn matter_detail_card(
                             s.w(px((space * 0.36).clamp(320., 360.)))
                         })
                         .flex_shrink_0()
-                        .border_r_1()
+                        .border_r(px(0.5))
                         .border_color(p.hairline)
                         .child(scroll().flex_1().element_ref(&spec_scroll).child(
                             spec(theme, strings, &data_split, raw, true, &cb_split).p(px(16.)),
@@ -437,7 +437,7 @@ pub fn matter_detail_card(
                     view().px(px(14.)).py(px(6.)).flex_shrink_0().child(
                         scroll()
                             .max_h(px(282.))
-                            .rounded(px(10.))
+                            .rounded(px(crate::ui::theme::RADIUS_CONTROL))
                             .bg(p.paper_raised)
                             .child(spec(theme, strings, &data, raw, false, &c).p(px(12.))),
                     ),
@@ -516,7 +516,7 @@ pub fn matter_detail_card(
                 presence.bind(
                     view().px(px(14.)).flex_shrink_0().child(
                         view()
-                            .rounded(px(10.))
+                            .rounded(px(crate::ui::theme::RADIUS_CONTROL))
                             .bg(p.state_warn_soft)
                             .p(px(7.))
                             .flex_row()
