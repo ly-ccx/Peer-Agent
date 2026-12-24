@@ -490,8 +490,11 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     effect(move || workbench_diff_mode.set(default_diff.get()));
     let archive_expanded = signal(
         crate::ui::surface_effects::capture()
-            && std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref()
-                == Ok("r43-work-panel-single-status-and-interrupted"),
+            && matches!(
+                std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref(),
+                Ok("r43-work-panel-single-status-and-interrupted"
+                    | "r44-native-work-panel-interrupted")
+            ),
     );
     let groups_expanded = signal(true);
     let search_open = signal(props.initial_search_modal_open);

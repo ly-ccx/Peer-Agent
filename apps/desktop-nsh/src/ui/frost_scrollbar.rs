@@ -178,8 +178,10 @@ pub(crate) fn vertical(
 ) -> View {
     let capture_visible = test_id == "conversation-scrollbar"
         && crate::ui::surface_effects::capture()
-        && std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref()
-            == Ok("r43-chat-scrollbar-inset-above-dock");
+        && matches!(
+            std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref(),
+            Ok("r43-chat-scrollbar-inset-above-dock" | "r44-native-scrubber-and-chat-scroll")
+        );
     let ctl = Ctl {
         target,
         metrics: signal(None),

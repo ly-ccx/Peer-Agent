@@ -356,9 +356,15 @@ pub fn scrubber_overlay(
     search_open: Signal<bool>,
 ) -> View {
     let capture_lens = crate::ui::surface_effects::capture()
-        && std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref() == Ok("r41-scrubber-lens-hover");
+        && matches!(
+            std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref(),
+            Ok("r41-scrubber-lens-hover" | "r44-native-scrubber-and-chat-scroll")
+        );
     let capture_search = crate::ui::surface_effects::capture()
-        && std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref() == Ok("r41-scrubber-search-active");
+        && matches!(
+            std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref(),
+            Ok("r41-scrubber-search-active" | "r44-native-scrubber-and-chat-scroll")
+        );
     if capture_search {
         search_open.set(true);
     }

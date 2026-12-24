@@ -2,6 +2,38 @@
 use super::*;
 pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
     let (paper, dark) = match suite {
+        "r44-native-main-decision-bar" => (
+            "r44-native-main-decision-bar-paper-2x.png",
+            "r44-native-main-decision-bar-obsidian-2x.png",
+        ),
+        "r44-native-scrubber-and-chat-scroll" => (
+            "r44-native-scrubber-and-chat-scroll-paper-2x.png",
+            "r44-native-scrubber-and-chat-scroll-obsidian-2x.png",
+        ),
+        "r44-native-matter-threads-and-sidebar" => (
+            "r44-native-matter-threads-and-sidebar-paper-2x.png",
+            "r44-native-matter-threads-and-sidebar-obsidian-2x.png",
+        ),
+        "r44-native-task-workspace-siblings" => (
+            "r44-native-task-workspace-siblings-paper-2x.png",
+            "r44-native-task-workspace-siblings-obsidian-2x.png",
+        ),
+        "r44-native-work-panel-interrupted" => (
+            "r44-native-work-panel-interrupted-paper-2x.png",
+            "r44-native-work-panel-interrupted-obsidian-2x.png",
+        ),
+        "r44-native-settings-engines-borderless" => (
+            "r44-native-settings-engines-borderless-paper-2x.png",
+            "r44-native-settings-engines-borderless-obsidian-2x.png",
+        ),
+        "r44-native-group-and-bot-drawer" => (
+            "r44-native-group-and-bot-drawer-paper-2x.png",
+            "r44-native-group-and-bot-drawer-obsidian-2x.png",
+        ),
+        "r44-native-bot-drawer" => (
+            "r44-native-bot-drawer-paper-2x.png",
+            "r44-native-bot-drawer-obsidian-2x.png",
+        ),
         "r43-work-panel-single-status-and-interrupted" => (
             "r43-work-panel-single-status-and-interrupted-paper-2x.png",
             "r43-work-panel-single-status-and-interrupted-obsidian-2x.png",
@@ -493,7 +525,9 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
             },
             select_group: (matches!(
                 suite,
-                "r26-group-followup-stop" | "r40-bot-group-thread-attribution"
+                "r26-group-followup-stop"
+                    | "r40-bot-group-thread-attribution"
+                    | "r44-native-group-and-bot-drawer"
             ))
             .then_some("grp-v020-train"),
             select_bot_idx: Some(
@@ -505,6 +539,10 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                         | "r42-needs-you-breaker-visible-all-surfaces"
                         | "r43-work-panel-single-status-and-interrupted"
                         | "r43-chat-scrollbar-inset-above-dock"
+                        | "r44-native-main-decision-bar"
+                        | "r44-native-scrubber-and-chat-scroll"
+                        | "r44-native-matter-threads-and-sidebar"
+                        | "r44-native-work-panel-interrupted"
                 ) {
                     0
                 } else {
@@ -521,7 +559,9 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
             right_route: if (suite.starts_with("r35-")
                 || matches!(
                     suite,
-                    "r36-decision-settled-by-main-chat" | "r37-privacy-skip-and-natural-settle"
+                    "r36-decision-settled-by-main-chat"
+                        | "r37-privacy-skip-and-natural-settle"
+                        | "r44-native-matter-threads-and-sidebar"
                 ))
                 || suite.starts_with("r29-matter-")
                 || matches!(
@@ -536,6 +576,7 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                 || suite.starts_with("r41-subagent-")
                 || suite == "r37-subagent-equal-height-three-cards"
                 || suite == "r38-subagent-model-effort-local-time"
+                || suite == "r44-native-task-workspace-siblings"
                 || matches!(
                     suite,
                     "r28-task-workspace-main-stage"
@@ -572,7 +613,8 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
             }),
             bot_drawer_open: suite.starts_with("r37-drawer-")
                 || suite == "tahoe-motion-surfaces"
-                || suite.starts_with("r32-bot"),
+                || suite.starts_with("r32-bot")
+                || suite == "r44-native-bot-drawer",
         })
         .collect(),
     )
@@ -583,11 +625,25 @@ fn scene(suite: &str) -> &str {
         "r39-settings-engines-plan-a-closed" | "r39-settings-engines-plan-a-popover" => {
             "r30-engine-opencode-discovered"
         }
+        "r44-native-main-decision-bar" => "r42-needs-you-breaker-visible-all-surfaces",
+        "r44-native-scrubber-and-chat-scroll" => "r41-scrubber-search-active",
+        "r44-native-work-panel-interrupted" => "r43-work-panel-single-status-and-interrupted",
+        "r44-native-settings-engines-borderless" => "r30-engine-opencode-discovered",
+        "r44-native-group-and-bot-drawer" => "r40-bot-group-thread-attribution",
+        "r44-native-bot-drawer" => "r37-drawer-brain",
         other => other,
     }
 }
 pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
     let suite = scene(suite);
+    if suite == "r44-native-matter-threads-and-sidebar" {
+        prepare_r44_matter_threads_and_sidebar(s, dir);
+        return;
+    }
+    if suite == "r44-native-task-workspace-siblings" {
+        prepare_r44_task_workspace_siblings(s, dir);
+        return;
+    }
     if suite == "r43-work-panel-single-status-and-interrupted" {
         prepare_r43_work_panel_single_status(s);
         return;
@@ -2343,4 +2399,286 @@ fn prepare_groups(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str
             ..Default::default()
         },
     );
+}
+
+fn prepare_r44_matter_threads_and_sidebar(s: &mut crate::state::RuntimeSnapshot, dir: &Path) {
+    use crate::rpc::{
+        LocalizedText, MatterPresentationPhase, MatterPresentationTone, MatterPresentationV1,
+        MatterProjectionItem,
+    };
+    use peer_contract::common::ActiveWorkerRow;
+    use peer_contract::responses::WorkerThreadSummary;
+    prepare_r28(s, dir, "r29-matter-narrow-running");
+    // Swap so the Matter-owning Bot sits at slot 0 and matches `select_bot_idx: Some(0)`.
+    s.bots.swap(0, 1);
+    s.locale = "zh".into();
+    let ws = s.bots[0].workspace_id.clone();
+    s.bots[0].name = Some("大皮".into());
+    s.bots[0].profile.display_name = "大皮".into();
+    s.bots[0].preview = "2 条子线程执行中 · #71 待你拍板".into();
+    s.bots[0].state.running = 2;
+    s.bots[0].state.needs_you = 1;
+    // Sidebar renders ONLY live sub-workers; resting / waiting Matters stay out of this list.
+    s.bots[0].active_workers = vec![
+        ActiveWorkerRow {
+            run_id: "w-run-1".into(),
+            session_id: "sess-w1".into(),
+            follow_up_epoch: 0,
+            matter_id: Some("r28".into()),
+            matter_seq: Some(74),
+            title: "核对隔离工作树差异与测试".into(),
+            status: "running".into(),
+            runtime_id: "codex".into(),
+            model_id: Some("gpt-6.3-astra".into()),
+            started_at: Some("2026-12-24T06:58:00Z".into()),
+            elapsed_sec: 42,
+            is_standalone: false,
+            ..Default::default()
+        },
+        ActiveWorkerRow {
+            run_id: "w-run-2".into(),
+            session_id: "sess-w2".into(),
+            follow_up_epoch: 1,
+            matter_id: Some("r28".into()),
+            matter_seq: Some(74),
+            title: "修复权限拦截并补全边界".into(),
+            status: "verifying".into(),
+            runtime_id: "claude_code".into(),
+            model_id: Some("claude-sonnet-4-6".into()),
+            started_at: Some("2026-12-24T06:57:24Z".into()),
+            elapsed_sec: 78,
+            is_standalone: false,
+            ..Default::default()
+        },
+    ];
+    for bot in s.bots.iter_mut().skip(1) {
+        bot.active_workers.clear();
+        bot.state.running = 0;
+    }
+
+    let proj = s.projections.entry(ws.clone()).or_default();
+    proj.wire.archived_total = Some(64);
+    proj.items = vec![
+        MatterProjectionItem {
+            matter_id: "r28".into(),
+            number: Some(74),
+            title: "核验四引擎只读排查与工作线程胶囊阵".into(),
+            presentation: Some(MatterPresentationV1 {
+                phase: MatterPresentationPhase::Running,
+                tone: MatterPresentationTone::Active,
+                badge_label: LocalizedText {
+                    zh: "执行中".into(),
+                    en: "Running".into(),
+                },
+                detail_line: None,
+                duration_ms: None,
+            }),
+            elapsed_label: Some("1m 18s".into()),
+            ..Default::default()
+        },
+        MatterProjectionItem {
+            matter_id: "m-71".into(),
+            number: Some(71),
+            title: "确认隔离分支合入策略".into(),
+            action_ids: vec!["gate-71".into()],
+            presentation: Some(MatterPresentationV1 {
+                phase: MatterPresentationPhase::NeedsUser,
+                tone: MatterPresentationTone::Warn,
+                badge_label: LocalizedText {
+                    zh: "需要你".into(),
+                    en: "Needs you".into(),
+                },
+                detail_line: Some(LocalizedText {
+                    zh: "等待你拍板确认".into(),
+                    en: "Waiting for decision".into(),
+                }),
+                duration_ms: None,
+            }),
+            elapsed_label: Some("42s".into()),
+            ..Default::default()
+        },
+    ];
+
+    if let Some(d) = s.matter_details.get_mut("r28") {
+        d.workspace_id = ws;
+        d.number = 74;
+        d.title = "核验四引擎只读排查与工作线程胶囊阵".into();
+        d.status = "running".into();
+        d.worker_runs = vec![
+            WorkerThreadSummary {
+                run_id: "w-run-1".into(),
+                session_id: "sess-w1".into(),
+                follow_up_epoch: 0,
+                title: "核对隔离工作树差异与测试".into(),
+                status: "running".into(),
+                runtime_id: "codex".into(),
+                model_id: Some("gpt-6.3-astra".into()),
+                reasoning_effort: Some("high".into()),
+                duration_ms: Some(42_000),
+                is_active: true,
+                is_read_only: false,
+                ..Default::default()
+            },
+            WorkerThreadSummary {
+                run_id: "w-run-2".into(),
+                session_id: "sess-w2".into(),
+                follow_up_epoch: 1,
+                title: "修复权限拦截并补全边界".into(),
+                status: "awaiting_approval".into(),
+                runtime_id: "claude_code".into(),
+                model_id: Some("claude-sonnet-4-6".into()),
+                reasoning_effort: Some("medium".into()),
+                duration_ms: Some(78_000),
+                is_active: true,
+                is_read_only: false,
+                ..Default::default()
+            },
+            WorkerThreadSummary {
+                run_id: "w-run-3".into(),
+                session_id: "sess-w3".into(),
+                follow_up_epoch: 0,
+                title: "盘点只读排查命令矩阵".into(),
+                status: "completed".into(),
+                runtime_id: "peer".into(),
+                model_id: Some("claude-sonnet-4-6".into()),
+                duration_ms: Some(185_000),
+                is_active: false,
+                is_read_only: true,
+                ..Default::default()
+            },
+            WorkerThreadSummary {
+                run_id: "w-run-4".into(),
+                session_id: "sess-w4".into(),
+                follow_up_epoch: 0,
+                title: "复核旧版缓存兼容性".into(),
+                status: "failed".into(),
+                runtime_id: "antigravity_acp".into(),
+                model_id: Some("Gemini Pro".into()),
+                duration_ms: Some(28_000),
+                is_active: false,
+                is_read_only: true,
+                ..Default::default()
+            },
+            WorkerThreadSummary {
+                run_id: "w-run-5".into(),
+                session_id: "sess-w5".into(),
+                follow_up_epoch: 0,
+                title: "首轮全量文档扫描".into(),
+                status: "cancelled".into(),
+                runtime_id: "codex".into(),
+                duration_ms: Some(15_000),
+                is_active: false,
+                is_read_only: true,
+                ..Default::default()
+            },
+            WorkerThreadSummary {
+                run_id: "w-run-6".into(),
+                session_id: "sess-w6".into(),
+                follow_up_epoch: 0,
+                title: "整理变更基线清单".into(),
+                status: "completed".into(),
+                runtime_id: "peer".into(),
+                duration_ms: Some(54_000),
+                is_active: false,
+                is_read_only: true,
+                ..Default::default()
+            },
+        ];
+    }
+    s.column_widths = Some([248, 438]);
+}
+
+fn prepare_r44_task_workspace_siblings(s: &mut crate::state::RuntimeSnapshot, dir: &Path) {
+    use peer_contract::responses::WorkerThreadSummary;
+    prepare_r28(s, dir, "r34-task-workspace-completed-delivery");
+    s.locale = "zh".into();
+    let ws = s.bots[1].workspace_id.clone();
+    if let Some(d) = s.matter_details.get_mut("r28") {
+        d.number = 74;
+        d.title = "盘点本机开发缓存与临时目录".into();
+        d.done_means = vec!["列出超过 1 GB 的开发缓存，标明占用情况，不删除文件。".into()];
+        d.status = "completed".into();
+        d.runs[0].role_label = "复查余量与只读权限".into();
+        d.runs[0].state = "completed".into();
+        d.runs[0].host_status = Some("completed".into());
+        d.runs[0].executor_kind = "codex".into();
+        d.runs[0].model = Some("gpt-6.3-astra".into());
+        d.runs[0].effort = Some("high".into());
+        d.run_times.insert(
+            d.runs[0].run_id.clone(),
+            ("2026-12-23T03:52:00Z".into(), "2026-12-23T03:55:00Z".into()),
+        );
+        d.worker_runs = vec![
+            WorkerThreadSummary {
+                run_id: d.runs[0].run_id.clone(),
+                session_id: d.runs[0].session_id.clone(),
+                follow_up_epoch: d.runs[0].follow_up_epoch,
+                title: "复查余量与只读权限".into(),
+                status: "completed".into(),
+                runtime_id: "codex".into(),
+                model_id: Some("gpt-6.3-astra".into()),
+                reasoning_effort: Some("high".into()),
+                duration_ms: Some(180_000),
+                is_active: false,
+                is_read_only: true,
+                ..Default::default()
+            },
+            WorkerThreadSummary {
+                run_id: "sib-2".into(),
+                session_id: "sess-sib-2".into(),
+                follow_up_epoch: 0,
+                title: "并行核对旧构建残留".into(),
+                status: "running".into(),
+                runtime_id: "claude_code".into(),
+                model_id: Some("claude-sonnet-4-6".into()),
+                reasoning_effort: Some("medium".into()),
+                duration_ms: Some(46_000),
+                is_active: true,
+                is_read_only: true,
+                ..Default::default()
+            },
+            WorkerThreadSummary {
+                run_id: "sib-3".into(),
+                session_id: "sess-sib-3".into(),
+                follow_up_epoch: 0,
+                title: "初轮磁盘容量采样".into(),
+                status: "completed".into(),
+                runtime_id: "peer".into(),
+                model_id: Some("claude-sonnet-4-6".into()),
+                duration_ms: Some(92_000),
+                is_active: false,
+                is_read_only: true,
+                ..Default::default()
+            },
+            WorkerThreadSummary {
+                run_id: "sib-4".into(),
+                session_id: "sess-sib-4".into(),
+                follow_up_epoch: 0,
+                title: "历史权限对照检查".into(),
+                status: "failed".into(),
+                runtime_id: "antigravity_acp".into(),
+                duration_ms: Some(19_000),
+                is_active: false,
+                is_read_only: true,
+                ..Default::default()
+            },
+        ];
+        d.activities = crate::rpc::decode_matter_events(
+            serde_json::from_value(serde_json::json!({"ok":true,"events":[
+                {"seq":1,"kind":"matter_created","authorRole":"bot","body":"创建了此任务","createdAt":"2026-12-23T03:50:00Z"}
+            ]}))
+            .unwrap(),
+        );
+    }
+    if let Some(conv) = s.conversations.get_mut(&ws) {
+        conv.messages = crate::rpc::decode_read_conversation(
+            serde_json::from_value(serde_json::json!({"ok":true,"messages":[
+                {"id":"ask","role":"user","content":"帮我核对开发缓存和临时目录的占用，先不要删除文件。"},
+                {"id":"active","kind":"agent_reply","content":"已完成只读核对，整理出三处旧构建目录，未删除任何文件。"}
+            ]}))
+            .unwrap(),
+        )
+        .messages
+        .into();
+    }
 }
