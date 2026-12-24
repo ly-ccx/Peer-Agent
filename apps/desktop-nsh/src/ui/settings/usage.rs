@@ -78,6 +78,34 @@ fn quota_masonry_reflows_short_and_collapsed_cards() {
     );
 }
 
+#[test]
+fn r45_heatmap_builds_16_complete_monday_aligned_weeks() {
+    let sample = vec![
+        crate::rpc::UsageHeatmapCell {
+            date: "2026-12-21".into(),
+            level: 1,
+            calls: 5,
+            total_tokens: 1000,
+            ..Default::default()
+        },
+        crate::rpc::UsageHeatmapCell {
+            date: "2026-12-24".into(),
+            level: 3,
+            calls: 20,
+            total_tokens: 8000,
+            ..Default::default()
+        },
+    ];
+    let end = chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+    let (weeks, active) = build_heatmap_weeks(&sample, end);
+    assert_eq!(weeks.len(), 16);
+    assert!(weeks.iter().all(|col| col.len() == 7));
+    assert_eq!(active, 2);
+    assert_eq!(weeks[15][0].date, "2026-12-21");
+    assert_eq!(weeks[15][3].date, "2026-12-24");
+    assert_eq!(weeks[15][6].date, "2026-12-27");
+}
+
 /// Renders the sorted channel quota cards shared between `UsageQuotaModal` and `Settings -> Usage`.
 /// Channels are strictly ordered tightest-first; each card expands cleanly to show every
 /// individual quota window and its independent reset countdown.
@@ -576,64 +604,230 @@ pub fn daily_activity_chart_view(
                 .unwrap_or(1)
                 .max(1);
 
+            let format_axis_val = |v: u64| -> String {
+                match cur_metric {
+                    UsageChartMetric::Cost => {
+                        let currency = points
+                            .iter()
+                            .flat_map(|pt| pt.cost.0.keys())
+                            .next()
+                            .map(String::as_str)
+                            .unwrap_or("USD");
+                        let sym = if currency == "CNY" { "¥" } else { "$" };
+                        if v == 0 {
+                            format!("{sym}0")
+                        } else {
+                            let dollars = v as f64 / 100.0;
+                            if dollars >= 10.0 {
+                                format!("{sym}{:.0}", dollars)
+                            } else {
+                                format!("{sym}{:.2}", dollars)
+                            }
+                        }
+                    }
+                    UsageChartMetric::Tokens if calls_only => v.to_string(),
+                    UsageChartMetric::Tokens => format_compact_tokens(v),
+                }
+            };
+            let sparse = !hourly && points.len() <= 7;
+            // On a partial weekly view (e.g. Mon 12-21 .. Thu 12-24), display all 7 Mon-Sun
+            // calendar slots: real days draw full bars, unelapsed days draw quiet baseline ticks.
+            let display_slots: Vec<(Option<usize>, String, Option<DailyActivityPoint>)> = if sparse
+                && let Some(first_date) = points
+                    .first()
+                    .and_then(|pt| chrono::NaiveDate::parse_from_str(&pt.date, "%Y-%m-%d").ok())
+            {
+                use chrono::Datelike;
+                let mon = first_date
+                    - chrono::Duration::days(i64::from(
+                        first_date.weekday().num_days_from_monday(),
+                    ));
+                (0..7)
+                    .map(|offset| {
+                        let day = mon + chrono::Duration::days(offset);
+                        let key = day.to_string();
+                        if let Some((orig_idx, pt)) =
+                            points.iter().enumerate().find(|(_, p)| p.date == key)
+                        {
+                            (Some(orig_idx), pt.short_label.clone(), Some(pt.clone()))
+                        } else {
+                            (None, key.get(5..).unwrap_or(&key).to_owned(), None)
+                        }
+                    })
+                    .collect()
+            } else {
+                points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, pt)| (Some(i), pt.short_label.clone(), Some(pt.clone())))
+                    .collect()
+            };
+            let slot_count = display_slots.len();
+            let bar_max_w = if slot_count <= 7 { 44.0 } else { 26.0 };
+            let bar_gap = if slot_count <= 7 { 12.0 } else { 4.0 };
+            let label_stride = if slot_count <= 14 {
+                1
+            } else {
+                slot_count.div_ceil(6).max(1)
+            };
+
             let mut bars_row = view()
-                .w_full()
+                .flex_1()
+                .min_w_0()
                 .h(px(124.0))
+                .relative()
                 .flex_row()
                 .items_end()
-                .gap(px(4.0));
+                .gap(px(bar_gap));
 
-            for (idx, pt) in points.iter().enumerate() {
-                let raw = match cur_metric {
-                    UsageChartMetric::Cost => pt.cost.single(),
-                    UsageChartMetric::Tokens if calls_only => u64::from(pt.calls),
-                    UsageChartMetric::Tokens => pt.total_tokens,
-                };
-                let bar_h = ((raw as f32 / max_val as f32) * 86.0).clamp(8.0, 86.0);
-                let active = idx == sel;
-                let date_lbl = if idx % points.len().div_ceil(6).max(1) == 0 {
-                    pt.short_label.clone()
+            // Subtle native horizontal reference rules (0% / 50% / 100%) across the plot area.
+            bars_row = bars_row
+                .child(
+                    view()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(110.0))
+                        .h(px(0.5))
+                        .bg(pal.hairline)
+                        .pointer_events(nsh_core::PointerEvents::None),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(66.0))
+                        .h(px(0.5))
+                        .bg(pal.hairline)
+                        .pointer_events(nsh_core::PointerEvents::None),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(22.0))
+                        .h(px(0.5))
+                        .bg(pal.hairline)
+                        .pointer_events(nsh_core::PointerEvents::None),
+                );
+
+            for (slot_idx, (orig_idx, short_label, pt_opt)) in display_slots.into_iter().enumerate()
+            {
+                let date_lbl = if slot_idx % label_stride == 0 {
+                    short_label
                 } else {
                     " ".to_owned()
                 };
-
-                bars_row = bars_row.child(
-                    crate::ui::controls::peer_pressable(
-                        theme,
-                        format!("{} bar", pt.date),
-                        move || selected_idx.set(idx),
-                    )
-                    .flex_1()
-                    .min_w_0()
-                    .rounded(px(RADIUS_DETAIL))
-                    .flex_col()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(5.0))
-                    .child(
+                if let (Some(idx), Some(pt)) = (orig_idx, pt_opt) {
+                    let raw = match cur_metric {
+                        UsageChartMetric::Cost => pt.cost.single(),
+                        UsageChartMetric::Tokens if calls_only => u64::from(pt.calls),
+                        UsageChartMetric::Tokens => pt.total_tokens,
+                    };
+                    let bar_h = ((raw as f32 / max_val as f32) * 86.0).clamp(8.0, 86.0);
+                    let active = idx == sel;
+                    bars_row = bars_row.child(
+                        crate::ui::controls::peer_pressable(
+                            theme,
+                            format!("{} bar", pt.date),
+                            move || selected_idx.set(idx),
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .rounded(px(RADIUS_DETAIL))
+                        .flex_col()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(5.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .max_w(px(bar_max_w))
+                                .h(px(if raw == 0 { 2. } else { bar_h }))
+                                .rounded(px(RADIUS_DETAIL))
+                                .bg(if active {
+                                    pal.chart_bar_active
+                                } else if raw == 0 {
+                                    pal.chart_bar_muted
+                                } else {
+                                    pal.chart_bar
+                                }),
+                        )
+                        .child(
+                            text(date_lbl)
+                                .text_size(px(FONT_SIZE_MICRO))
+                                .whitespace_nowrap()
+                                .text_color(if active {
+                                    pal.graphite_base
+                                } else {
+                                    pal.graphite_fade
+                                }),
+                        ),
+                    );
+                } else {
+                    // Future / unelapsed slot of the current week: quiet baseline tick only.
+                    bars_row = bars_row.child(
                         view()
-                            .w_full()
-                            .max_w(px(26.0))
-                            .h(px(if raw == 0 { 1. } else { bar_h }))
-                            .rounded(px(RADIUS_DETAIL))
-                            .bg(if active {
-                                pal.chart_bar_active
-                            } else {
-                                pal.chart_bar
-                            }),
-                    )
-                    .child(
-                        text(date_lbl)
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .whitespace_nowrap()
-                            .text_color(if active {
-                                pal.graphite_base
-                            } else {
-                                pal.graphite_fade
-                            }),
-                    ),
-                );
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(5.0))
+                            .child(
+                                view()
+                                    .w_full()
+                                    .max_w(px(bar_max_w))
+                                    .h(px(2.0))
+                                    .rounded(px(RADIUS_DETAIL))
+                                    .bg(pal.chart_bar_muted.opacity(0.6)),
+                            )
+                            .child(
+                                text(date_lbl)
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .whitespace_nowrap()
+                                    .text_color(pal.graphite_mute),
+                            ),
+                    );
+                }
             }
+
+            let y_axis = view()
+                .w(px(44.0))
+                .h(px(124.0))
+                .pb(px(22.0))
+                .flex_shrink_0()
+                .flex_col()
+                .justify_between()
+                .items_end()
+                .pr(px(8.0))
+                .child(
+                    text(format_axis_val(max_val))
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .whitespace_nowrap()
+                        .text_color(pal.graphite_fade),
+                )
+                .child(
+                    text(format_axis_val(max_val / 2))
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .whitespace_nowrap()
+                        .text_color(pal.graphite_fade),
+                )
+                .child(
+                    text(format_axis_val(0))
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .whitespace_nowrap()
+                        .text_color(pal.graphite_fade),
+                );
+
+            let plot_area = view()
+                .w_full()
+                .flex_row()
+                .items_end()
+                .child(y_axis)
+                .child(bars_row);
 
             let detail_strip = if let Some(pt) = points.get(sel) {
                 view()
@@ -677,7 +871,7 @@ pub fn daily_activity_chart_view(
                 .w_full()
                 .flex_col()
                 .gap(px(10.0))
-                .child(bars_row)
+                .child(plot_area)
                 .child(detail_strip)
         }))
 }
@@ -719,6 +913,7 @@ pub fn usage_settings_view(
         logs: logs.get(),
     });
     let shown = usage_filters::activity(usage, query, facet, refresh);
+    let heat_16w = usage_filters::heatmap_16w(usage, query, refresh);
     let history = signal(Vec::<String>::new());
     effect(move || {
         if query.get().engine.is_none() && query.get().group.is_none() {
@@ -857,13 +1052,336 @@ pub fn usage_settings_view(
                 })),
         )
         .child(dynamic(move || {
-            usage_details(theme, zh, shown.get(), facet)
+            usage_details(theme, zh, shown.get(), heat_16w.get(), facet)
         }))
 }
+
+fn build_heatmap_weeks(
+    cells: &[crate::rpc::UsageHeatmapCell],
+    end_date: chrono::NaiveDate,
+) -> (Vec<Vec<crate::rpc::UsageHeatmapCell>>, usize) {
+    use chrono::Datelike;
+    let mut by_date: std::collections::BTreeMap<&str, &crate::rpc::UsageHeatmapCell> =
+        std::collections::BTreeMap::new();
+    for c in cells {
+        by_date.insert(c.date.as_str(), c);
+    }
+    let sunday =
+        end_date + chrono::Duration::days(6 - i64::from(end_date.weekday().num_days_from_monday()));
+    let start_monday = sunday - chrono::Duration::days(16 * 7 - 1);
+    let mut active_days = 0usize;
+    let mut weeks = Vec::with_capacity(16);
+    for w in 0..16 {
+        let mut col = Vec::with_capacity(7);
+        for d in 0..7 {
+            let day = start_monday + chrono::Duration::days(w * 7 + d);
+            let key = day.to_string();
+            let cell = if let Some(found) = by_date.get(key.as_str()) {
+                if found.calls > 0 || found.total_tokens > 0 {
+                    active_days += 1;
+                }
+                (*found).clone()
+            } else {
+                crate::rpc::UsageHeatmapCell {
+                    date: key,
+                    level: 0,
+                    calls: 0,
+                    total_tokens: 0,
+                    cost: crate::rpc::usage::NativeCosts::default(),
+                    priced: false,
+                }
+            };
+            col.push(cell);
+        }
+        weeks.push(col);
+    }
+    (weeks, active_days)
+}
+
+fn activity_heatmap_view(
+    theme: Signal<FrostTheme>,
+    zh: bool,
+    cells: Vec<crate::rpc::UsageHeatmapCell>,
+) -> View {
+    use chrono::Datelike;
+    let end_date = cells
+        .iter()
+        .filter_map(|c| chrono::NaiveDate::parse_from_str(&c.date, "%Y-%m-%d").ok())
+        .max()
+        .unwrap_or_else(|| chrono::Local::now().date_naive());
+    let (weeks, active_days) = build_heatmap_weeks(&cells, end_date);
+    let flat_cells: Vec<crate::rpc::UsageHeatmapCell> =
+        weeks.iter().flat_map(|col| col.iter().cloned()).collect();
+    let default_selected = flat_cells
+        .iter()
+        .rposition(|c| c.calls > 0 || c.total_tokens > 0)
+        .map(|i| flat_cells[i].date.clone())
+        .unwrap_or_else(|| end_date.to_string());
+    let selected_date = signal(default_selected);
+
+    let p = theme.get().palette();
+    let level_bg = |lvl: u8| match lvl {
+        0 => p.heat_0,
+        1 => p.heat_1,
+        2 => p.heat_2,
+        3 => p.heat_3,
+        _ => p.heat_4,
+    };
+
+    let legend = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            text(if zh {
+                format!("近 16 周 · 活跃 {active_days} 天")
+            } else {
+                format!("16w · {active_days} active days")
+            })
+            .text_size(px(FONT_SIZE_MICRO))
+            .text_color(p.graphite_fade),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(3.0))
+                .child(
+                    text(if zh { "少" } else { "Less" })
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .text_color(p.graphite_fade),
+                )
+                .child(
+                    view()
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .rounded(px(RADIUS_DETAIL))
+                        .bg(p.heat_0),
+                )
+                .child(
+                    view()
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .rounded(px(RADIUS_DETAIL))
+                        .bg(p.heat_1),
+                )
+                .child(
+                    view()
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .rounded(px(RADIUS_DETAIL))
+                        .bg(p.heat_2),
+                )
+                .child(
+                    view()
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .rounded(px(RADIUS_DETAIL))
+                        .bg(p.heat_3),
+                )
+                .child(
+                    view()
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .rounded(px(RADIUS_DETAIL))
+                        .bg(p.heat_4),
+                )
+                .child(
+                    text(if zh { "多" } else { "More" })
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .text_color(p.graphite_fade),
+                ),
+        );
+
+    let cell_size = 13.0_f32;
+    let cell_gap = 3.0_f32;
+
+    // Month header row aligned over the first week column where each month appears.
+    let mut month_row = view().flex_row().gap(px(cell_gap)).pl(px(22.0));
+    let mut last_month = 0u32;
+    for col in &weeks {
+        let first_month = col
+            .first()
+            .and_then(|c| chrono::NaiveDate::parse_from_str(&c.date, "%Y-%m-%d").ok())
+            .map(|d| d.month())
+            .unwrap_or(0);
+        let lbl = if first_month != 0 && first_month != last_month {
+            last_month = first_month;
+            if zh {
+                format!("{first_month}月")
+            } else {
+                [
+                    "", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                    "Nov", "Dec",
+                ][first_month as usize]
+                    .to_owned()
+            }
+        } else {
+            String::new()
+        };
+        month_row = month_row.child(
+            view()
+                .w(px(cell_size))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .child(
+                    text(lbl)
+                        .text_size(px(10.0))
+                        .whitespace_nowrap()
+                        .text_color(p.graphite_fade),
+                ),
+        );
+    }
+
+    let weekday_col = view()
+        .w(px(18.0))
+        .flex_shrink_0()
+        .flex_col()
+        .gap(px(cell_gap))
+        .children((0..7).map(|row| {
+            let lbl = match (row, zh) {
+                (0, true) => "一",
+                (2, true) => "三",
+                (4, true) => "五",
+                (0, false) => "M",
+                (2, false) => "W",
+                (4, false) => "F",
+                _ => "",
+            };
+            view()
+                .h(px(cell_size))
+                .items_center()
+                .justify_center()
+                .child(text(lbl).text_size(px(10.0)).text_color(p.graphite_fade))
+        }));
+
+    let mut grid_cols = view().flex_row().gap(px(cell_gap));
+    for col in weeks {
+        let mut week_col = view().flex_col().gap(px(cell_gap));
+        for cell in col {
+            let bg = level_bg(cell.level);
+            let date_key = cell.date.clone();
+            let date_for_cmp = date_key.clone();
+            let a11y_label = format!("{} · {} calls", cell.date, cell.calls);
+            week_col = week_col.child(
+                crate::ui::controls::peer_pressable(theme, a11y_label, move || {
+                    selected_date.set(date_key.clone())
+                })
+                .w(px(cell_size))
+                .h(px(cell_size))
+                .rounded(px(RADIUS_DETAIL))
+                .bg(bg)
+                .hover(|s| s.opacity(0.78))
+                .style_with(move |s| {
+                    if selected_date.get() == date_for_cmp {
+                        s.outline(px(1.5)).outline_color(p.focus_ring)
+                    } else {
+                        s
+                    }
+                }),
+            );
+        }
+        grid_cols = grid_cols.child(week_col);
+    }
+
+    let detail_strip = dynamic(move || {
+        let sel = selected_date.get();
+        let found = flat_cells.iter().find(|c| c.date == sel);
+        let (left_text, right_text) = match found {
+            Some(c) if c.calls > 0 || c.total_tokens > 0 => {
+                let left = if zh {
+                    format!("{} · {} 次调用", c.date, c.calls)
+                } else {
+                    format!("{} · {} calls", c.date, c.calls)
+                };
+                let cost = if c.priced {
+                    c.cost.label()
+                } else {
+                    "—".into()
+                };
+                let right = format!("{} Tokens · {cost}", format_compact_tokens(c.total_tokens));
+                (left, right)
+            }
+            _ => (
+                sel,
+                if zh {
+                    "无调用记录".to_owned()
+                } else {
+                    "No recorded calls".to_owned()
+                },
+            ),
+        };
+        view()
+            .w_full()
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(RADIUS_ROW))
+            .bg(p.paper_sunken)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                text(left_text)
+                    .text_size(px(FONT_SIZE_META))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.graphite_base),
+            )
+            .child(
+                text(right_text)
+                    .text_size(px(FONT_SIZE_META))
+                    .text_color(p.graphite_soft),
+            )
+    });
+
+    raised_section_card(theme)
+        .test_id("usage-heatmap-card")
+        .w_full()
+        .p(px(16.0))
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(if zh {
+                        "每日活跃热力图"
+                    } else {
+                        "Daily activity heatmap"
+                    })
+                    .text_size(px(FONT_SIZE_TITLE))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.graphite_base),
+                )
+                .child(legend),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(4.0))
+                .items_center()
+                .child(
+                    view().flex_col().gap(px(4.0)).child(month_row).child(
+                        view()
+                            .flex_row()
+                            .gap(px(4.0))
+                            .items_start()
+                            .child(weekday_col)
+                            .child(grid_cols),
+                    ),
+                ),
+        )
+        .child(detail_strip)
+}
+
 fn usage_details(
     theme: Signal<FrostTheme>,
     zh: bool,
     usage: UnifiedUsageState,
+    heatmap_cells: Vec<crate::rpc::UsageHeatmapCell>,
     facet: Signal<usize>,
 ) -> View {
     let p = theme.get().palette();
@@ -927,24 +1445,11 @@ fn usage_details(
         );
     }
 
-    // Heatmap grid (28 cells)
-    let mut heat_cells = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-    for cell in &usage.heatmap {
-        let cell_bg = match cell.level {
-            0 => p.chart_bar_muted,
-            1 | 2 => p.graphite_mute,
-            3 => p.chart_bar,
-            _ => p.chart_bar_active,
-        };
-        heat_cells = heat_cells.child(
-            view()
-                .w(px(22.0))
-                .h(px(22.0))
-                .rounded(px(RADIUS_DETAIL))
-                .bg(cell_bg)
-                .label(format!("{} ({} calls)", cell.date, cell.calls)),
-        );
-    }
+    let heat_source = if !heatmap_cells.is_empty() {
+        heatmap_cells
+    } else {
+        usage.heatmap.clone()
+    };
 
     view()
         .w_full()
@@ -1020,20 +1525,8 @@ fn usage_details(
                 )),
         )
         .child(attr_card)
-        // Activity heatmap + data source card
-        .child(
-            settings_section_card(
-                theme,
-                match (usage.hourly, zh) {
-                    (true, true) => "每小时活跃热力图",
-                    (true, false) => "Hourly activity heatmap",
-                    (false, true) => "每日活跃热力图",
-                    (false, false) => "Daily activity heatmap",
-                },
-                None,
-            )
-            .child(heat_cells),
-        )
+        // Activity heatmap (full 16-week emerald calendar grid)
+        .child(activity_heatmap_view(theme, zh, heat_source))
 }
 
 pub fn usage_summary(theme: Signal<FrostTheme>, zh: bool, usage: &UnifiedUsageState) -> View {

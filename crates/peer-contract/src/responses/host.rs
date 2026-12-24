@@ -20,7 +20,7 @@ records! {
     HardBlacklist {bundle_prefixes:Vec<String>,protected_surfaces:Vec<String>} []
     HelperStatus {ready:bool,preflight:BTreeMap<String,String>} []
     EmergencyStopped {ok:bool,stop_generation:u64,quiesced:bool,elapsed_ms:f64,budget_met:bool} []
-    VaultRules {ok:bool} [items:Vec<crate::vault::VaultApprovalRule>,snapshot_revision:String,next_cursor:String,code:String]
+    VaultRules {ok:bool} [items:Vec<crate::vault::VaultApprovalRuleView>,snapshot_revision:String,next_cursor:String,code:String]
     RuleRevocation {ok:bool} [rule:crate::vault::VaultApprovalRule,revision:WireRevision,code:String]
     GlobalRulesSaved {ok:bool} [revision:String,content:String,code:String]
     VaultOverview {ok:bool} [global_rules:RulesRevision,templates:Vec<crate::vault::VaultTemplateSummary>,memory_indexes:Vec<MemoryIndex>,approval_rules:ApprovalCounts,code:String]
@@ -41,6 +41,7 @@ records! {
 pub enum Availability {
     State(String),
     Partial { partial_or_unavailable: Unavailable },
+    Unavailable { unavailable: Unavailable },
 }
 
 impl From<crate::runtime_manifest::RuntimeInstanceProbeResult> for ProbeResult {

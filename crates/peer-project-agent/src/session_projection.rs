@@ -748,11 +748,11 @@ pub fn decide_lifecycle(
         "result_ready"
     } else if phase == Some("starting") {
         "starting"
-    } else if matches!(
-        plan_status,
-        "approved" | "accepted" | "paused" | "interrupted"
-    ) || phase == Some("queued")
-    {
+    } else if plan_status == "paused" {
+        "paused"
+    } else if plan_status == "interrupted" {
+        "awaiting_outcome"
+    } else if matches!(plan_status, "approved" | "accepted") || phase == Some("queued") {
         "queued"
     } else {
         "running"

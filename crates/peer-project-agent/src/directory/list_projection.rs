@@ -178,77 +178,12 @@ pub fn is_live_sidebar_worker(
     matter_needs_you: bool,
     has_open_gate: bool,
 ) -> bool {
-    if matter_terminal {
-        return false;
-    }
-    let st = status.trim().to_ascii_lowercase();
-    let hs = host_status
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-
-    // Explicit terminal/non-live statuses always exit the sidebar immediately.
-    if matches!(
-        st.as_str(),
-        "completed"
-            | "result_ready"
-            | "accepted"
-            | "failed"
-            | "verification_failed"
-            | "cancelled"
-            | "canceled"
-            | "superseded"
-            | "blocked"
-            | "paused"
-            | "unknown"
-            | "awaiting_outcome"
-            | "waiting_user"
-            | "needs_you"
-            | "needs_user"
-            | "stopped"
-            | "abandoned"
-            | "idle"
-            | "delivered"
-            | "done"
-            | "succeeded"
-    ) {
-        return false;
-    }
-    if matches!(
-        hs.as_str(),
-        "completed"
-            | "result_ready"
-            | "accepted"
-            | "failed"
-            | "verification_failed"
-            | "cancelled"
-            | "canceled"
-            | "superseded"
-            | "blocked"
-            | "paused"
-            | "unknown"
-            | "awaiting_outcome"
-            | "waiting_user"
-            | "needs_you"
-            | "needs_user"
-    ) {
-        return false;
-    }
-
-    // Live tool-approval wait stays visible as an active amber dot (NOT owner decision).
-    if hs == "awaiting_approval" || st == "awaiting_approval" {
-        return !has_open_gate && !matter_needs_you;
-    }
-    // Live parent-bot wait stays visible unless an owner gate owns the Matter.
-    if hs == "waiting_agent" || st == "waiting_agent" {
-        return !has_open_gate && !matter_needs_you;
-    }
-    if st == "waiting" {
-        return false;
-    }
-
-    matches!(
-        st.as_str(),
-        "running" | "starting" | "working" | "verifying" | "queued" | "reserved" | "stopping"
+    peer_state_kernel::is_live_sidebar_worker(
+        status,
+        host_status,
+        matter_terminal,
+        matter_needs_you,
+        has_open_gate,
     )
 }
 
@@ -288,6 +223,7 @@ struct MatterSidebarInfo {
     has_open_gate: bool,
     title: Option<String>,
     run_count: usize,
+    inactive_run_ids: HashSet<String>,
 }
 
 fn load_matter_sidebar_info(
@@ -308,7 +244,7 @@ fn load_matter_sidebar_info(
             for mid in matter_ids {
                 if let Ok(doc) = read.get(mid) {
                     let status = doc["status"].as_str().unwrap_or("");
-                    let terminal = matches!(status, "delivered" | "cancelled");
+                    let terminal = matches!(status, "delivered" | "cancelled" | "paused");
                     let has_open_gate = doc["openGate"].is_object() && !doc["openGate"].is_null()
                         || doc["needsYouDecision"].is_object()
                             && !doc["needsYouDecision"].is_null()
@@ -316,7 +252,22 @@ fn load_matter_sidebar_info(
                     let needs_you = doc["needsYou"] == true || has_open_gate;
                     let number = doc["number"].as_u64().and_then(|n| u32::try_from(n).ok());
                     let title = doc["title"].as_str().map(str::to_owned);
-                    let run_count = read.runs(mid, 0, 10, false).map(|r| r.len()).unwrap_or(1);
+                    let runs = read.runs(mid, 0, 50, false).unwrap_or_default();
+                    let mut inactive_run_ids = HashSet::new();
+                    for run in &runs {
+                        if !peer_state_kernel::is_live_run_state(
+                            run["state"].as_str(),
+                            run["hostStatus"].as_str(),
+                        ) {
+                            if let Some(rid) = run["runId"].as_str() {
+                                inactive_run_ids.insert(rid.to_owned());
+                            }
+                            if let Some(sid) = run["sessionId"].as_str() {
+                                inactive_run_ids.insert(sid.to_owned());
+                            }
+                        }
+                    }
+                    let run_count = runs.len();
                     map.insert(
                         mid.clone(),
                         MatterSidebarInfo {
@@ -326,6 +277,7 @@ fn load_matter_sidebar_info(
                             has_open_gate,
                             title,
                             run_count: run_count.max(1),
+                            inactive_run_ids,
                         },
                     );
                 }
@@ -369,13 +321,20 @@ pub fn build_active_workers(
         let matter_id = s.matter_owner.as_ref().map(|o| o.matter_id.clone());
         let info = matter_id.as_deref().and_then(|mid| matter_map.get(mid));
         if let Some(info) = info {
-            if !is_live_sidebar_worker(
-                &s.status,
-                s.host_status.as_deref(),
-                info.terminal,
-                info.needs_you,
-                info.has_open_gate,
-            ) {
+            let run_inactive = s
+                .run_id
+                .as_deref()
+                .is_some_and(|rid| info.inactive_run_ids.contains(rid))
+                || info.inactive_run_ids.contains(&s.session_id);
+            if run_inactive
+                || !is_live_sidebar_worker(
+                    &s.status,
+                    s.host_status.as_deref(),
+                    info.terminal,
+                    info.needs_you,
+                    info.has_open_gate,
+                )
+            {
                 continue;
             }
         } else if matter_id.is_some()

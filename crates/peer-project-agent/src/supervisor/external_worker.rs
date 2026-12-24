@@ -1104,7 +1104,10 @@ impl SessionSupervisor {
         if !owns() {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
-        if latest["delegationOrigin"]["phase"] != "running" {
+        if !matches!(
+            latest["delegationOrigin"]["phase"].as_str(),
+            Some("starting" | "running" | "verifying")
+        ) {
             return Err(ProjectError::code("session_state_changed"));
         }
         mark_unknown(&mut latest);

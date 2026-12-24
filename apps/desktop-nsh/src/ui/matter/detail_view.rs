@@ -4,7 +4,7 @@ use crate::{
     rpc::MatterDetailSnapshot as Detail,
     ui::{
         airspace::OverlayAirspaceCoordinator,
-        controls::{secondary_button, status_dot},
+        controls::status_dot,
         i18n::Locale,
         icons::{PeerIconName as Icon, peer_icon},
         motion::Presence,
@@ -75,39 +75,41 @@ fn metadata(
             .text_color(p.graphite_base)
     };
     let close = c.on_close_panel.clone();
-    let mut meta = view()
-        .flex_col()
-        .gap(px(7.))
-        .px(px(10.))
-        .py(px(9.))
-        .rounded(px(crate::ui::theme::RADIUS_INSET))
-        .bg(p.paper_sunken.opacity(0.55))
-        .child(row(
-            "负责人",
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(5.))
-                .child(super::worker_transcript::avatar(theme, host, 17.))
-                .child(owner()),
-        ))
-        .child(row(
-            "所属对话",
-            crate::ui::controls::peer_pressable(
-                theme,
-                format!("所属对话 {}", host.name),
-                move || close(),
-            )
-            .self_start()
-            .h(px(22.))
-            .px(px(4.))
-            .rounded(px(crate::ui::theme::RADIUS_CHIP))
+    let mut meta = inspector_pill_surface(
+        theme,
+        view()
+            .flex_col()
+            .gap(px(7.))
+            .px(px(10.))
+            .py(px(9.))
+            .rounded(px(crate::ui::theme::RADIUS_INSET)),
+    )
+    .child(row(
+        "负责人",
+        view()
             .flex_row()
             .items_center()
-            .gap(px(4.))
-            .child(owner())
-            .child(peer_icon(Icon::ChevronRight, 12., p.graphite_soft)),
-        ));
+            .gap(px(5.))
+            .child(super::worker_transcript::avatar(theme, host, 17.))
+            .child(owner()),
+    ))
+    .child(row(
+        "所属对话",
+        crate::ui::controls::peer_pressable(
+            theme,
+            format!("所属对话 {}", host.name),
+            move || close(),
+        )
+        .self_start()
+        .h(px(22.))
+        .px(px(4.))
+        .rounded(px(crate::ui::theme::RADIUS_CHIP))
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .child(owner())
+        .child(peer_icon(Icon::ChevronRight, 12., p.graphite_soft)),
+    ));
     if !d.done_means.is_empty() {
         meta = meta.child(row(
             "完成标准",
@@ -152,9 +154,9 @@ pub fn matter_detail_card(
         entry.raw = raw.get();
     });
     let host = timeline::Host::new(detail);
-    let mut panel = crate::ui::surface_effects::inspector(theme)
+    let panel = crate::ui::surface_effects::inspector(theme)
         .test_id("matter-detail-panel")
-        .flex_row()
+        .flex_col()
         .style_with(move |s| {
             if wide.get() {
                 s.w_full().min_w_0().flex_1()
@@ -231,7 +233,10 @@ pub fn matter_detail_card(
     menu.push(revision);
     let back = callbacks.on_back_to_overview.clone();
     let bar = view()
-        .h(px(32.))
+        .test_id("matter-detail-topbar")
+        .h(px(crate::ui::theme::CARD_HEADER_HEIGHT))
+        .px(px(14.))
+        .flex_shrink_0()
         .flex_row()
         .items_center()
         .gap(px(4.))
@@ -389,11 +394,10 @@ pub fn matter_detail_card(
     );
     let header = view()
         .px(px(14.))
-        .pb(px(6.))
+        .pb(px(8.))
         .flex_col()
         .flex_shrink_0()
-        .gap(px(2.))
-        .child(bar)
+        .gap(px(4.))
         .child(
             text(d.display_heading())
                 .text_size(px(14.5))
@@ -407,26 +411,26 @@ pub fn matter_detail_card(
         .child(strip(theme, detail, airspace, &callbacks))
         .child(metadata(theme, detail, &host, &callbacks));
     right = right.child(header);
-    {
-        let data_split = d.clone();
-        let cb_split = cb.clone();
-        panel =
-            panel.child(dynamic(move || {
-                split.get().then(|| {
-                    view()
-                        .style_with(move |s| {
-                            let space = columns.window.get() - columns.left();
-                            s.w(px((space * 0.36).clamp(320., 360.)))
-                        })
-                        .flex_shrink_0()
-                        .border_r(px(0.5))
-                        .border_color(p.hairline)
-                        .child(scroll().flex_1().element_ref(&spec_scroll).child(
-                            spec(theme, strings, &data_split, raw, true, &cb_split).p(px(16.)),
-                        ))
+    let data_split = d.clone();
+    let cb_split = cb.clone();
+    let left_spec_pane = dynamic(move || {
+        split.get().then(|| {
+            crate::ui::surface_effects::sheet(theme)
+                .test_id("matter-detail-spec-sheet")
+                .style_with(move |s| {
+                    let space = columns.window.get() - columns.left();
+                    s.w(px((space * 0.36).clamp(320., 380.)))
                 })
-            }));
-    }
+                .h_full()
+                .flex_shrink_0()
+                .child(
+                    scroll()
+                        .flex_1()
+                        .element_ref(&spec_scroll)
+                        .child(spec(theme, strings, &data_split, raw, true, &cb_split).p(px(16.))),
+                )
+        })
+    });
     {
         let presence = Presence::popover(move || !split.get() && drawer.get());
         let data = d.clone();
@@ -472,12 +476,38 @@ pub fn matter_detail_card(
                             .text_size(px(crate::ui::theme::FONT_SIZE_META)),
                     )
                     .when(!sessions.is_empty(), |v| {
-                        v.child(secondary_button(
-                            theme,
-                            check,
-                            Some(Icon::Refresh),
-                            move || cb(sessions.clone()),
-                        ))
+                        let review_action = crate::ui::controls::PeerAsyncAction::new();
+                        let seen = signal(0u64);
+                        if let Some(fields) =
+                            use_context::<crate::ui::runtime_fields::RuntimeFields>()
+                        {
+                            let ra = review_action.clone();
+                            effect(move || {
+                                let notice = fields.live.with(|s| s.checkout_review_notice.clone());
+                                if let Some((seq, msg, is_err)) = notice
+                                    && let Some(op_id) = ra.state.with_untracked(|st| st.op_id())
+                                    && seq > seen.get_untracked()
+                                {
+                                    seen.set(seq);
+                                    if is_err {
+                                        ra.settle_error(op_id, msg, true, false);
+                                    } else {
+                                        ra.settle_success(op_id, Some(msg));
+                                    }
+                                }
+                            });
+                        }
+                        v.child(
+                            crate::ui::controls::async_button(
+                                theme,
+                                crate::ui::controls::PeerButtonVariant::Secondary,
+                                review_action,
+                                check,
+                                Some(Icon::Refresh),
+                                move |_op| cb(sessions.clone()),
+                            )
+                            .test_id("matter-review-exit-btn"),
+                        )
                     }),
             )
         },
@@ -540,12 +570,25 @@ pub fn matter_detail_card(
             })
         }));
     }
-    panel.child(right.child(matter_composer::composer(
-        theme,
-        detail,
-        None,
-        Some((host.name, nav)),
-    )))
+    let body = view()
+        .flex_1()
+        .min_h_0()
+        .flex_row()
+        .style_with(move |s| {
+            if split.get() {
+                s.gap(px(12.)).px(px(14.)).pb(px(12.))
+            } else {
+                s
+            }
+        })
+        .child(left_spec_pane)
+        .child(right.child(matter_composer::composer(
+            theme,
+            detail,
+            None,
+            Some((host.name, nav)),
+        )));
+    panel.child(bar).child(body)
 }
 #[cfg(test)]
 mod tests {
@@ -565,5 +608,109 @@ mod tests {
         assert!(gate_required(&d));
         d.status = "done".into();
         assert!(!gate_required(&d));
+    }
+
+    #[test]
+    fn r45_topbar_is_48pt_in_narrow_and_wide_and_spec_sanitizes() {
+        let mut detail = Detail {
+            workspace_id: "ws-1".into(),
+            matter_id: "m-76".into(),
+            number: 76,
+            title: "查清设置入口比同排控件偏高的原因".into(),
+            goal: "定位底栏设置按钮错位根因。".into(),
+            status: "awaiting_outcome".into(),
+            spec_markdown: "deliveryContract: \"research_report\"\nWrite report.md in clear, concise Markdown. commit_task_changes.\n\n# 查清设置入口比同排控件偏高的原因\n\n定位底栏设置按钮错位根因。\n\n具体检查项：\n- 检查 button.rs".into(),
+            ..Default::default()
+        };
+        detail.worker_runs = vec![peer_contract::responses::WorkerThreadSummary {
+            run_id: "r1".into(),
+            session_id: "s1".into(),
+            title: "排查偏移".into(),
+            status: "awaiting_outcome".into(),
+            runtime_id: "codex".into(),
+            is_active: false,
+            ..Default::default()
+        }];
+        let cleaned = peer_state_kernel::sanitize_spec_markdown_for_display(
+            &detail.spec_markdown,
+            &detail.title,
+            &detail.goal,
+        );
+        assert!(!cleaned.contains("deliveryContract"));
+        assert!(!cleaned.contains("Write report.md"));
+
+        let run_case = |expanded: bool| {
+            #[derive(Clone)]
+            struct Ctx {
+                expanded: bool,
+                det: Detail,
+            }
+            static CASE: std::sync::Mutex<Option<Ctx>> = std::sync::Mutex::new(None);
+            *CASE.lock().unwrap() = Some(Ctx {
+                expanded,
+                det: detail.clone(),
+            });
+            #[component]
+            fn Harness() -> impl IntoElement {
+                let ctx = CASE.lock().unwrap().clone().unwrap();
+                let theme = signal(FrostTheme::Paper);
+                let cols = crate::ui::columns::Columns::new(signal(Some([248, 420])));
+                provide_context(cols);
+                provide_positions();
+                let air = OverlayAirspaceCoordinator::new();
+                provide_context(crate::ui::work_panel::PanelWidth(signal(ctx.expanded)));
+                let cb = MatterDetailCallbacks {
+                    selected_run: None,
+                    on_selected_trace: None,
+                    on_back_to_overview: Rc::new(|| {}),
+                    on_close_panel: Rc::new(|| {}),
+                    on_open_in_window: Rc::new(|_| {}),
+                    on_export_markdown: Rc::new(|_| {}),
+                    on_select_run: Rc::new(|_| {}),
+                    on_open_evidence_file: Rc::new(|_| {}),
+                    on_load_more_events: Rc::new(|| {}),
+                    on_open_external_url: Rc::new(|_| {}),
+                    on_expand_canvas: Some(Rc::new(|_| {})),
+                    focus: FocusCardCallbacks {
+                        on_answer_decision: Rc::new(|_, _, _, _, _| {}),
+                        on_draft_rerun: Rc::new(|| {}),
+                        on_accept_delivery: Rc::new(|| {}),
+                        on_merge_worktree: Rc::new(|| {}),
+                        on_resolve_conflicts: Rc::new(|| {}),
+                        on_open_diff: Rc::new(|_| {}),
+                        on_stop_run: Rc::new(|_| {}),
+                        on_retry_finalization: Rc::new(|| {}),
+                        on_review_exit: Rc::new(|_| {}),
+                        on_request_force_close: Rc::new(|_| {}),
+                        on_reopen: Rc::new(|| {}),
+                    },
+                };
+                view().w(px(1280.0)).h(px(860.0)).child(matter_detail_card(
+                    theme,
+                    Locale::ZhCn,
+                    &ctx.det,
+                    air,
+                    cb,
+                ))
+            }
+            let root = nsh_testing::windowed_root::<Harness>();
+            let mut cfg = nsh_engine::EngineConfig::new(root);
+            cfg.viewport = nsh_core::geometry::size(px(1280.0), px(860.0));
+            let mut app = nsh_testing::Headless::start(cfg).unwrap();
+            app.wait(std::time::Duration::from_millis(50)).unwrap();
+            let bar = app
+                .screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.test_id.as_deref() == Some("matter-detail-topbar"))
+                .expect("matter-detail-topbar must be mounted");
+            assert!(
+                (bar.bounds.size.height.0 - crate::ui::theme::CARD_HEADER_HEIGHT).abs() <= 1.0,
+                "expected 48pt topbar (expanded={expanded}), got {}",
+                bar.bounds.size.height.0
+            );
+        };
+        run_case(false);
+        run_case(true);
     }
 }

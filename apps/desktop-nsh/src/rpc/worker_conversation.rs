@@ -56,22 +56,27 @@ impl RunKey {
             WorkerSessionView,
             Option<ClassicConversationWindow>,
             Option<ClassicChatReattachResult>,
+            Option<String>,
         ),
-        &'static str,
+        String,
     > {
+        let format_err = |stage: &str, err: &super::LocalCoreError| -> String {
+            let trimmed: String = err.to_string().chars().take(120).collect();
+            format!("{stage}（{trimmed}）")
+        };
         let session_resp = rpc
             .call::<ProjectBotGetSession>(&GetSessionParams {
                 session_id: self.session.clone(),
                 detail: Some("report".into()),
             })
             .await
-            .map_err(|_| "无法读取执行信息（getSession）")?;
+            .map_err(|e| format_err("无法读取执行信息 getSession", &e))?;
         let s = session_resp
             .session
-            .ok_or("无法读取执行信息（getSession）")?;
+            .ok_or_else(|| "无法读取执行信息（getSession 返回为空）".to_owned())?;
         let cid = self
             .verified_session(&s)
-            .ok_or("该轮历史身份校验未通过（已切换为只读）")?;
+            .ok_or_else(|| "该轮历史身份校验未通过（已切换为只读）".to_owned())?;
         let history = async {
             if tail_only {
                 return Ok(None);
@@ -84,9 +89,9 @@ impl RunKey {
                     full: None,
                 })
                 .await
-                .map_err(|_| "未能读取会话历史（conversations.get）")?
+                .map_err(|e| format_err("未能读取会话历史 conversations.get", &e))?
             else {
-                return Err("会话历史结构不可用");
+                return Err("会话历史结构不可用（conversations.get 返回为空）".to_owned());
             };
             let meta_ok = page.meta.as_ref().is_some_and(|m| m.id == cid);
             let rows_ok = page.window.is_some();
@@ -96,7 +101,9 @@ impl RunKey {
                     .as_deref()
                     .is_some_and(|c| Some(c) != before.as_deref());
             if !meta_ok || !rows_ok || !cursor_ok {
-                return Err("会话历史结构不可用");
+                return Err(format!(
+                    "会话历史结构不可用（meta_ok={meta_ok} rows_ok={rows_ok} cursor_ok={cursor_ok}）"
+                ));
             }
             Ok(Some(page))
         };
@@ -110,20 +117,26 @@ impl RunKey {
                     stream_id: None,
                 })
                 .await
-                .map_err(|_| "实时会话连接中断（reattach）")?
+                .map_err(|e| format_err("实时会话连接中断 reattach", &e))?
             else {
                 return Ok(None);
             };
             if tail.conversation_id.as_deref() != Some(cid.as_str())
                 || !tail.stream_id.as_deref().is_some_and(is_worker_stream_id)
             {
-                return Err("实时会话身份不匹配（streamId）");
+                return Err("实时会话身份不匹配（streamId）".to_owned());
             }
             Ok(Some(tail))
         };
-        let (page, tail) = tokio::join!(history, live);
+        let (page, live_res) = tokio::join!(history, live);
         let page = page?;
-        let mut tail = tail?;
+        // Decouple live reattach from persisted history: if `conversations.get`
+        // succeeded, render the full history even when `reattach` fails (r45 Chain A).
+        let (mut tail, live_warning) = match live_res {
+            Ok(t) => (t, None),
+            Err(err) if page.is_some() => (None, Some(err)),
+            Err(err) => return Err(err),
+        };
         if let Some(t) = &tail
             && t.is_streaming != Some(true)
             && let Some(rows) = page.as_ref().and_then(|p| p.window.as_deref())
@@ -139,7 +152,7 @@ impl RunKey {
                 tail = None;
             }
         }
-        Ok((s, page, tail))
+        Ok((s, page, tail, live_warning))
     }
 }
 

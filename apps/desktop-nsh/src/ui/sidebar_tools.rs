@@ -217,22 +217,81 @@ pub fn sidebar_footer_tools(
                 .padding_x(8.0)
                 .icon_leading(PeerIconName::Settings, 14.0)
                 .on_press(on_settings)
-                .build(),
+                .build()
+                .test_id("sidebar-footer-settings"),
         )
-        .child(chrome_icon_button(
-            theme,
-            PeerIconName::UsageChart,
-            strings.usage,
-            || false,
-            on_usage,
-        ))
-        .child(chrome_icon_button(
-            theme,
-            PeerIconName::Smartphone,
-            strings.remote,
-            || false,
-            on_remote,
-        ))
+        .child(
+            chrome_icon_button(
+                theme,
+                PeerIconName::UsageChart,
+                strings.usage,
+                || false,
+                on_usage,
+            )
+            .test_id("sidebar-footer-usage"),
+        )
+        .child(
+            chrome_icon_button(
+                theme,
+                PeerIconName::Smartphone,
+                strings.remote,
+                || false,
+                on_remote,
+            )
+            .test_id("sidebar-footer-remote"),
+        )
         .child(view().flex_1())
         .child(trailing)
+}
+
+#[cfg(test)]
+mod r45_alignment_tests {
+    use super::*;
+
+    #[test]
+    fn bottom_toolbar_controls_share_vertical_centerline() {
+        #[component]
+        fn Harness() -> impl IntoElement {
+            let theme = signal(FrostTheme::Paper);
+            let strings = UiStrings::for_locale(crate::ui::i18n::Locale::ZhCn);
+            let updater = UpdaterSnapshot::default();
+            let actions = SidebarFooterActions {
+                on_settings: Box::new(|| {}),
+                on_usage: Box::new(|| {}),
+                on_remote: Box::new(|| {}),
+                on_open_updates: Box::new(|| {}),
+            };
+            view()
+                .w(px(260.0))
+                .h(px(64.0))
+                .flex_col()
+                .child(sidebar_footer_tools(
+                    theme, strings, &updater, true, actions,
+                ))
+        }
+        let root = nsh_testing::windowed_root::<Harness>();
+        let mut cfg = nsh_engine::EngineConfig::new(root);
+        cfg.viewport = nsh_core::geometry::size(px(260.0), px(64.0));
+        let mut app = nsh_testing::Headless::start(cfg).unwrap();
+        app.wait(std::time::Duration::from_millis(40)).unwrap();
+        let nodes = app.screen().layout_nodes();
+        let center_y = |tid: &str| -> f32 {
+            let n = nodes
+                .iter()
+                .find(|n| n.test_id.as_deref() == Some(tid))
+                .unwrap_or_else(|| panic!("missing toolbar control: {tid}"));
+            n.bounds.origin.y.0 + n.bounds.size.height.0 * 0.5
+        };
+        let settings_y = center_y("sidebar-footer-settings");
+        let usage_y = center_y("sidebar-footer-usage");
+        let remote_y = center_y("sidebar-footer-remote");
+        assert!(
+            (settings_y - usage_y).abs() <= 1.0,
+            "settings center ({settings_y}) vs usage ({usage_y}) must differ by <= 1pt"
+        );
+        assert!(
+            (settings_y - remote_y).abs() <= 1.0,
+            "settings center ({settings_y}) vs remote ({remote_y}) must differ by <= 1pt"
+        );
+    }
 }

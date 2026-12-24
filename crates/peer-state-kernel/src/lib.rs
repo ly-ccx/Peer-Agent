@@ -786,6 +786,188 @@ pub fn strip_title_status_suffix(raw: &str) -> String {
     trimmed.to_owned()
 }
 
+/// Returns `true` when a Run/Worker `state` or `hostStatus` represents a
+/// terminal, paused, blocked, unknown, or otherwise non-executing state.
+/// Single source of truth shared by `matter/projection.rs` (`matter_run_live`)
+/// and `directory/list_projection.rs` (`is_live_sidebar_worker`) (r45 Chain I).
+pub fn is_terminal_or_inactive_status(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "settled"
+            | "effect_unknown"
+            | "awaiting_outcome"
+            | "unknown"
+            | "blocked"
+            | "paused"
+            | "interrupted"
+            | "completed"
+            | "result_ready"
+            | "accepted"
+            | "abandoned"
+            | "stopped"
+            | "idle"
+            | "delivered"
+            | "done"
+            | "succeeded"
+            | "failed"
+            | "verification_failed"
+            | "cancelled"
+            | "canceled"
+            | "superseded"
+            | "waiting_user"
+            | "needs_you"
+            | "needs_user"
+    )
+}
+
+/// Single-source predicate deciding whether a Matter run should be treated as
+/// actively running (`isActive = true`) in Matter detail projections and stop controls.
+pub fn is_live_run_state(state: Option<&str>, host_status: Option<&str>) -> bool {
+    !state.is_some_and(is_terminal_or_inactive_status)
+        && !host_status.is_some_and(is_terminal_or_inactive_status)
+}
+
+/// Single-source left-sidebar active sub-worker membership predicate (Item #735 + r45 Chain I).
+pub fn is_live_sidebar_worker(
+    status: &str,
+    host_status: Option<&str>,
+    matter_terminal: bool,
+    matter_needs_you: bool,
+    has_open_gate: bool,
+) -> bool {
+    if matter_terminal {
+        return false;
+    }
+    let st = status.trim().to_ascii_lowercase();
+    let hs = host_status
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if is_terminal_or_inactive_status(&st) || is_terminal_or_inactive_status(&hs) {
+        return false;
+    }
+    if hs == "awaiting_approval" || st == "awaiting_approval" {
+        return !has_open_gate && !matter_needs_you;
+    }
+    if hs == "waiting_agent" || st == "waiting_agent" {
+        return !has_open_gate && !matter_needs_you;
+    }
+    if st == "waiting" {
+        return false;
+    }
+    matches!(
+        st.as_str(),
+        "running" | "starting" | "working" | "verifying" | "queued" | "reserved" | "stopping"
+    )
+}
+
+/// Strips internal host-protocol headers (`deliveryContract: ...` and `REPORT_FORMAT`)
+/// and deduplicates a leading `# title` + `goal` echo from stored `spec.md` purely for
+/// human-facing display. Never modifies stored `spec.md` bytes on disk (r45 Chain J).
+pub fn sanitize_spec_markdown_for_display(raw: &str, title: &str, goal: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let mut idx = 0usize;
+
+    // 1. Drop leading blank lines, `deliveryContract:` metadata line, and REPORT_FORMAT block.
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        if trimmed.is_empty() {
+            idx += 1;
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("deliverycontract:") || lower.starts_with("deliverycontract=") {
+            idx += 1;
+            continue;
+        }
+        if trimmed.starts_with("Write report.md in clear, concise Markdown.")
+            || (trimmed.contains("Write report.md in clear, concise Markdown")
+                && trimmed.contains("commit_task_changes"))
+        {
+            while idx < lines.len() && !lines[idx].trim().is_empty() {
+                idx += 1;
+            }
+            continue;
+        }
+        break;
+    }
+
+    // 2. Skip leading `# <title>` if it duplicates the Matter title (optionally prefixed with `#N `).
+    fn norm_title(s: &str) -> &str {
+        let t = s.trim();
+        let t = t.strip_prefix('#').map(str::trim_start).unwrap_or(t);
+        if let Some(rest) = t.strip_prefix('#') {
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits > 0 {
+                return rest[digits..].trim();
+            }
+        }
+        t
+    }
+    let expected_title = norm_title(title);
+    if !expected_title.is_empty()
+        && idx < lines.len()
+        && let Some(heading) = lines[idx].trim().strip_prefix('#')
+    {
+        let h = heading.trim_start_matches('#').trim();
+        if norm_title(h) == expected_title {
+            idx += 1;
+            while idx < lines.len() && lines[idx].trim().is_empty() {
+                idx += 1;
+            }
+        }
+    }
+
+    // 3. Skip leading paragraph duplicating `goal` (or first non-empty line of `goal`).
+    let goal_trimmed = goal.trim();
+    let goal_first = goal_trimmed
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if !goal_first.is_empty() && idx < lines.len() {
+        let mut end = idx;
+        while end < lines.len() && !lines[end].trim().is_empty() {
+            end += 1;
+        }
+        let para = lines[idx..end]
+            .iter()
+            .map(|l| l.trim())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if para == goal_trimmed || para == goal_first {
+            idx = end;
+            while idx < lines.len() && lines[idx].trim().is_empty() {
+                idx += 1;
+            }
+        }
+    }
+
+    // Also strip any stray `deliveryContract:` or `REPORT_FORMAT` paragraph appearing later
+    // in case a legacy spec wrapped the header differently.
+    let mut kept = Vec::new();
+    let mut in_boilerplate_para = false;
+    for line in &lines[idx..] {
+        let trimmed = line.trim();
+        if in_boilerplate_para {
+            if trimmed.is_empty() {
+                in_boilerplate_para = false;
+            }
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("deliverycontract:") {
+            continue;
+        }
+        if trimmed.starts_with("Write report.md in clear, concise Markdown.") {
+            in_boilerplate_para = true;
+            continue;
+        }
+        kept.push(*line);
+    }
+    kept.join("\n").trim().to_owned()
+}
+
 /// Single authoritative presentation consumed identically by all 7 surfaces (ADR 172 §1.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatterPresentationV2 {
@@ -1213,5 +1395,69 @@ mod tests {
             }
         ));
         assert!(!out.shows_unknown_effect());
+    }
+
+    #[test]
+    fn r45_live_state_predicates_exclude_inactive_and_paused() {
+        for status in [
+            "settled",
+            "effect_unknown",
+            "awaiting_outcome",
+            "unknown",
+            "blocked",
+            "paused",
+            "interrupted",
+            "completed",
+            "result_ready",
+            "accepted",
+            "abandoned",
+            "stopped",
+            "idle",
+            "delivered",
+            "done",
+            "succeeded",
+            "failed",
+            "cancelled",
+            "superseded",
+        ] {
+            assert!(
+                !is_live_run_state(Some(status), None),
+                "run state {status} must not be live"
+            );
+            assert!(
+                !is_live_run_state(Some("running"), Some(status)),
+                "host_status {status} must not be live"
+            );
+            assert!(
+                !is_live_sidebar_worker(status, None, false, false, false),
+                "sidebar worker {status} must not be live"
+            );
+        }
+        assert!(is_live_run_state(Some("running"), Some("running")));
+        assert!(is_live_sidebar_worker("queued", None, false, false, false));
+        assert!(!is_live_sidebar_worker("running", None, true, false, false));
+    }
+
+    #[test]
+    fn r45_sanitize_spec_markdown_strips_protocol_boilerplate_and_dupes() {
+        let raw = concat!(
+            "deliveryContract: \"research_report\"\n",
+            "Write report.md in clear, concise Markdown. Summarize the scope, objective actions/evidence observed, and commit cleanly using commit_task_changes tool when available.\n\n",
+            "# 查清设置入口比同排控件偏高的原因\n\n",
+            "定位底栏设置按钮与右侧图标错位 8pt 的根因。\n\n",
+            "### 排查范围\n",
+            "- 检查 button.rs 默认 self_start()\n",
+        );
+        let cleaned = sanitize_spec_markdown_for_display(
+            raw,
+            "查清设置入口比同排控件偏高的原因",
+            "定位底栏设置按钮与右侧图标错位 8pt 的根因。",
+        );
+        assert!(!cleaned.contains("deliveryContract"));
+        assert!(!cleaned.contains("Write report.md"));
+        assert!(!cleaned.contains("查清设置入口比同排控件偏高的原因"));
+        assert!(!cleaned.contains("定位底栏设置按钮与右侧图标错位 8pt 的根因。"));
+        assert!(cleaned.contains("### 排查范围"));
+        assert!(cleaned.contains("button.rs"));
     }
 }

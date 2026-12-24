@@ -9,19 +9,23 @@ impl RuntimeBridge {
         key: crate::rpc::worker_conversation::RunKey,
         before: Option<String>,
         tail_only: bool,
-    ) -> Result<(Value, Value, Value), &'static str> {
-        let (rpc, worker) = self.read_client.get().ok_or("尚未连接")?;
+    ) -> Result<(Value, Value, Value, Option<String>), String> {
+        let (rpc, worker) = self
+            .read_client
+            .get()
+            .ok_or_else(|| "尚未连接".to_owned())?;
         let rpc = rpc.clone();
-        let (s, page, tail) = worker
+        let (s, page, tail, live_warning) = worker
             .spawn(async move { key.load_typed(&rpc, before, tail_only).await })
             .await
-            .map_err(|_| "读取中断")??;
+            .map_err(|_| "读取中断".to_owned())??;
         Ok((
             serde_json::to_value(s).unwrap_or(Value::Null),
             page.and_then(|p| serde_json::to_value(p).ok())
                 .unwrap_or(Value::Null),
             tail.and_then(|t| serde_json::to_value(t).ok())
                 .unwrap_or(Value::Null),
+            live_warning,
         ))
     }
     pub(crate) async fn task_patch(&self, request: Value) -> Option<Value> {

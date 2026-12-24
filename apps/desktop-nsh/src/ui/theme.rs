@@ -257,6 +257,12 @@ pub struct FrostPalette {
     pub chart_bar: Hsla,
     pub chart_bar_muted: Hsla,
     pub chart_bar_active: Hsla,
+    // ── r45 emerald 5-step calendar heatmap scale (Paper & Obsidian tuned) ──
+    pub heat_0: Hsla,
+    pub heat_1: Hsla,
+    pub heat_2: Hsla,
+    pub heat_3: Hsla,
+    pub heat_4: Hsla,
 }
 
 impl FrostPalette {
@@ -500,6 +506,11 @@ impl FrostPalette {
             chart_bar: c(0x3A3D44),
             chart_bar_muted: c(0xD8D9DF),
             chart_bar_active: c(PAPER_KEYCAP_BG_HEX),
+            heat_0: c(0xEBEDF0),
+            heat_1: c(0xD3F0DC),
+            heat_2: c(0x8ED9A8),
+            heat_3: c(0x3DB068),
+            heat_4: c(0x1E7E45),
         }
     }
 
@@ -595,6 +606,11 @@ impl FrostPalette {
             chart_bar: c(0xC9CACF),
             chart_bar_muted: c(0x2D2D33),
             chart_bar_active: c(OBSIDIAN_KEYCAP_BG_HEX),
+            heat_0: c(0x22252A),
+            heat_1: c(0x173826),
+            heat_2: c(0x205F3C),
+            heat_3: c(0x2E955A),
+            heat_4: c(0x4ED485),
         }
     }
 }

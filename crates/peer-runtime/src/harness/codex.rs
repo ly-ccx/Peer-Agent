@@ -1436,8 +1436,8 @@ impl CodexAppServerHarness {
                 if let Some(effort) = effort {
                     params["effort"] = json!(effort);
                 }
-                let mut identity = identity;
-                identity.fast_mode = params.get("serviceTierForTurn").map(|_| true);
+                // Keep the frozen identity immutable after `freeze()` so `transcript.receipt()`
+                // always matches `last_frozen` even when `fast_mode` is `Some(false)` or downgraded (r45 Chain B).
                 transcript.begin(
                     &identity,
                     self.thread.as_deref().ok_or("runtime_invalid_identity")?,

@@ -1,10 +1,6 @@
 //! Validate frames at the transport boundary, before state or UI changes.
 use super::*;
-use peer_contract::{
-    decode_notification,
-    events::{OAuthEvent, TimeStamp},
-    registry::*,
-};
+use peer_contract::{decode_notification, events::OAuthEvent, registry::*};
 
 fn prompt(bridge: &RuntimeBridge, domain: &str, event: OAuthEvent) {
     let Some(url) = event.authorization_url.filter(|s| !s.trim().is_empty()) else {
@@ -22,10 +18,7 @@ fn prompt(bridge: &RuntimeBridge, domain: &str, event: OAuthEvent) {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "pkce".into()),
         user_code: event.user_code,
-        expires_at: event.expires_at.map(|t| match t {
-            TimeStamp::Iso(s) => s,
-            TimeStamp::Epoch(n) => n.to_string(),
-        }),
+        expires_at: event.expires_at.map(|t| t.as_display_string()),
         provider_id: event.provider_id,
         server_id: event.server_id,
         auth_method: event.auth_method,

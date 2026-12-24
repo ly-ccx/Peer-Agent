@@ -11,7 +11,7 @@ pub(super) fn apply(s: &mut RuntimeSnapshot, raw: &UserSettings) {
             .collect();
     }
     if let Some(widths) = raw.desktop_column_widths {
-        s.column_widths = Some(widths);
+        s.column_widths = Some(widths.0);
     }
 }
 pub(crate) async fn persist(rpc: &PeerRpcClient, b: &RuntimeBridge, key: &str, value: Value) {

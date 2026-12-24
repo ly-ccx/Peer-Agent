@@ -319,6 +319,26 @@ impl UsageIndex {
         }
         drop(statement);
         transaction.commit()?;
+        // Fill missing calendar days between earliest and latest recorded day for unbounded
+        // "All" queries so multi-day trends never collapse into disconnected sticks.
+        if matches!(interval, ActivityInterval::Day)
+            && (from.is_none() || until.is_none())
+            && trend.len() >= 2
+            && let (Some(first), Some(last)) = (
+                trend
+                    .keys()
+                    .next()
+                    .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
+                trend
+                    .keys()
+                    .next_back()
+                    .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
+            )
+        {
+            for day in first.iter_days().take_while(|d| *d <= last).take(366) {
+                trend.entry(day.to_string()).or_default();
+            }
+        }
         let mut trend: Vec<_> = trend
             .into_iter()
             .map(|(period, group)| ActivityBucket {
@@ -343,5 +363,51 @@ impl UsageIndex {
                 .map(|(source, group)| (source, group.metrics))
                 .collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod r45_gap_fill_tests {
+    use super::*;
+
+    #[test]
+    fn unbounded_daily_activity_fills_missing_calendar_days() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("usage")).unwrap();
+        let f1 = serde_json::json!({
+            "schemaVersion": 2, "runtimeKind": "codex", "source": "runtime_protocol",
+            "runId": "r1", "attemptId": "a1", "botId": "bot", "runtimeInstanceId": "local:codex",
+            "upstreamEventId": "ev-1", "upstreamSessionId": "s-1", "id": "u1", "conversationId": "c1", "at": "2026-12-20T04:00:00Z",
+            "usageScope": "runtime_turn", "providerRequestCount": 1, "inputTokens": 10, "outputTokens": 5
+        });
+        let f2 = serde_json::json!({
+            "schemaVersion": 2, "runtimeKind": "codex", "source": "runtime_protocol",
+            "runId": "r2", "attemptId": "a2", "botId": "bot", "runtimeInstanceId": "local:codex",
+            "upstreamEventId": "ev-2", "upstreamSessionId": "s-2", "id": "u2", "conversationId": "c1", "at": "2026-12-24T04:00:00Z",
+            "usageScope": "runtime_turn", "providerRequestCount": 2, "inputTokens": 20, "outputTokens": 10
+        });
+        std::fs::write(root.join("usage/requests.jsonl"), format!("{f1}\n{f2}\n")).unwrap();
+        let mut index = UsageIndex::open(root).unwrap();
+        index.refresh(root, Source::Peer).unwrap();
+        let activity = index
+            .activity(
+                &[Source::Peer],
+                &Filter::default(),
+                "UTC",
+                ActivityInterval::Day,
+            )
+            .unwrap();
+        let periods: Vec<&str> = activity.trend.iter().map(|b| b.period.as_str()).collect();
+        assert_eq!(
+            periods,
+            vec![
+                "2026-12-20",
+                "2026-12-21",
+                "2026-12-22",
+                "2026-12-23",
+                "2026-12-24"
+            ]
+        );
     }
 }

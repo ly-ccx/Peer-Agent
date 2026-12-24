@@ -65,6 +65,24 @@ pub enum Sender {
 pub enum TimeStamp {
     Iso(String),
     Epoch(u64),
+    Numeric(serde_json::Number),
+}
+
+impl TimeStamp {
+    pub fn as_display_string(&self) -> String {
+        match self {
+            Self::Iso(s) => s.clone(),
+            Self::Epoch(n) => n.to_string(),
+            Self::Numeric(n) => n.as_i64().map_or_else(
+                || {
+                    n.as_f64()
+                        .filter(|f| f.is_finite())
+                        .map_or_else(|| n.to_string(), |f| (f.round() as i64).to_string())
+                },
+                |i| i.to_string(),
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

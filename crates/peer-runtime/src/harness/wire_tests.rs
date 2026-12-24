@@ -713,7 +713,11 @@ for line in sys.stdin:
         };
         harness
             .drive(Op::Start {
-                identity: Box::new(identity(RuntimeKind::Codex)),
+                identity: Box::new({
+                    let mut id = identity(RuntimeKind::Codex);
+                    id.fast_mode = Some(fast);
+                    id
+                }),
                 transcript: Box::new(transcript),
                 input: "check image".into(),
                 images: vec![img],
@@ -724,6 +728,14 @@ for line in sys.stdin:
             harness.drive(Op::Next).await.unwrap(),
             Event::Completed { status, .. } if status == "completed"
         ));
+        let receipt_check =
+            super::HarnessTranscript::new(&home, &cid, "bot", None, super::HarnessRole::Direct);
+        let mut expected = identity(RuntimeKind::Codex);
+        expected.fast_mode = Some(fast);
+        assert!(
+            receipt_check.receipt(&expected).unwrap().is_some(),
+            "frozen fast_mode={fast} must match persisted transcript receipt without identity conflict"
+        );
         let recorded: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
         assert_eq!(

@@ -191,6 +191,15 @@ pub fn providers_settings_view(
     let p = theme.get().palette();
     let providers_for_add = providers.clone();
 
+    let fields_ctx = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    let dispatch_ctx = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
+    let providers_load_failed = fields_ctx
+        .map(|f| {
+            f.live
+                .with(|s| s.settings_domain_errors.contains_key("providers"))
+        })
+        .unwrap_or(false)
+        && providers.is_empty();
     let total_channels = providers.len();
 
     // Left 276pt master column (grouped by channel, 1:1 with v0.1.0 ProviderDirectory)
@@ -316,7 +325,13 @@ pub fn providers_settings_view(
                 .justify_between()
                 .gap(px(8.0))
                 .child(
-                    text(if zh {
+                    text(if providers_load_failed {
+                        if zh {
+                            "已接入提供商（待加载）".to_owned()
+                        } else {
+                            "Providers (unavailable)".to_owned()
+                        }
+                    } else if zh {
                         format!("已接入提供商（{total_channels}）")
                     } else {
                         format!("Providers ({total_channels})")
@@ -385,6 +400,7 @@ pub fn providers_settings_view(
     let detail_providers = providers;
     let detail_cbs = callbacks;
     let detail_oauth = oauth_session;
+    let detail_dispatch = dispatch_ctx.clone();
 
     let detail_column = view().flex_1().min_w_0().flex_col().child(dynamic(move || {
         let pal = theme.get().palette();
@@ -395,6 +411,40 @@ pub fn providers_settings_view(
             .find(|pr| pr.group_id == cur_gid || pr.id == cur_gid)
             .or_else(|| detail_providers.first())
         else {
+            if providers_load_failed {
+                let mut card = settings_section_card(
+                    theme,
+                    if zh {
+                        "模型提供商暂时未能加载"
+                    } else {
+                        "Model providers failed to load"
+                    },
+                    Some(
+                        if zh {
+                            "本地配置与密钥未被删除，请点击重试重新拉取。"
+                        } else {
+                            "Local configs and API keys were not deleted. Retry to reload."
+                        }
+                        .to_owned(),
+                    ),
+                )
+                .test_id("providers-load-error-card");
+                if let Some(ref d) = detail_dispatch {
+                    let retry_d = d.clone();
+                    card = card.child(
+                        view().pt(px(8.0)).child(
+                            secondary_button(
+                                theme,
+                                if zh { "重试" } else { "Retry" },
+                                Some(PeerIconName::Refresh),
+                                move || (retry_d.0)(crate::state::AppCommand::RefreshSettings),
+                            )
+                            .test_id("providers-load-retry-btn"),
+                        ),
+                    );
+                }
+                return card;
+            }
             return settings_section_card(
                 theme,
                 if zh {

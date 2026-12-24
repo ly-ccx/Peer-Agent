@@ -805,7 +805,10 @@ fn legacy_user_settings_with_custom_colors_palette_round_trips() {
     });
     let parsed: responses::UserSettings = serde_json::from_value(payload).unwrap();
     assert_eq!(parsed.schema_version, Some(3));
-    assert_eq!(parsed.desktop_column_widths, Some([249, 459]));
+    assert_eq!(
+        parsed.desktop_column_widths,
+        Some(responses::DesktopColumnWidths([249, 459]))
+    );
     let Some(responses::AppearanceSetting::Options(opts)) = parsed.appearance.as_ref() else {
         panic!("expected AppearanceSetting::Options");
     };
@@ -817,4 +820,244 @@ fn legacy_user_settings_with_custom_colors_palette_round_trips() {
     let roundtrip = json!(parsed);
     let reparsed: responses::UserSettings = serde_json::from_value(roundtrip).unwrap();
     assert_eq!(parsed, reparsed);
+}
+
+#[test]
+fn r45_all_four_engines_worker_segments_and_session_view_round_trip() {
+    // Repro #1: external engine string JSON result
+    let ext_page = json!({
+        "meta": {"id": "c-ext"},
+        "window": [{
+            "id": "ext-1",
+            "role": "assistant",
+            "createdAt": 1798102800000_u64,
+            "at": 1798102800000.0_f64,
+            "segments": [{
+                "type": "tool-call",
+                "toolCallId": "tc-1",
+                "tool": "codex.commandExecution",
+                "args": {"command": ["git", "status"], "limit": 10, "dryRun": true},
+                "result": "{\"status\":\"success\",\"tool\":\"codex.commandExecution\",\"summary\":\"rg -n sidebar\",\"exitCode\":0}"
+            }]
+        }],
+        "hasMore": false
+    });
+    let parsed_ext: responses::ClassicConversationWindow =
+        serde_json::from_value(ext_page).unwrap();
+    assert_eq!(parsed_ext.window.unwrap().len(), 1);
+
+    // Repro #2: reattach with string result and signed i64 startedAt/createdAt
+    let reattach = json!({
+        "conversationId": "c-ext",
+        "streamId": "worker-1",
+        "isStreaming": true,
+        "startedAt": 1798102800000_i64,
+        "createdAt": -1_i64,
+        "segments": [{"type": "tool-call", "toolCallId": "tc-2", "result": "{\"status\":\"success\"}"}]
+    });
+    let parsed_reattach: responses::ClassicChatReattachResult =
+        serde_json::from_value(reattach).unwrap();
+    assert_eq!(parsed_reattach.started_at, Some(1798102800000));
+
+    // Repro #3, #4, #5, #6: Peer Core map error, dangling string result, seq args, string/list output
+    let core_page = json!({
+        "meta": {"id": "c-core"},
+        "window": [{
+            "id": "core-1",
+            "role": "assistant",
+            "createdAt": 1798102800000_u64,
+            "segments": [
+                {
+                    "type": "tool-call",
+                    "toolCallId": "tc-err",
+                    "tool": "bash",
+                    "args": {"command": ["rg", "-n", "foo"]},
+                    "result": {"status": "failed", "failed": true, "error": {"code": "exec_err", "message": "boom", "recoverable": true}, "output": "file contents"}
+                },
+                {
+                    "type": "tool-call",
+                    "toolCallId": "tc-dangling",
+                    "tool": "read_file",
+                    "result": "工具结果未返回（本轮已结束）"
+                },
+                {
+                    "type": "tool-call",
+                    "toolCallId": "tc-list-out",
+                    "tool": "search_files",
+                    "result": {"status": "success", "output": ["a.rs", "b.rs"]}
+                }
+            ]
+        }]
+    });
+    let parsed_core: responses::ClassicConversationWindow =
+        serde_json::from_value(core_page).unwrap();
+    assert_eq!(
+        parsed_core.window.unwrap()[0]
+            .segments
+            .as_ref()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Repro #7: WorkerSessionView retains workingPlan, executionClaimClosure, retainedUnknowns, coordination, verificationProgress
+    let sess = json!({
+        "sessionId": "sess-1",
+        "workspaceId": "ws-1",
+        "conversationId": "c-1",
+        "followUpEpoch": 1,
+        "workerPhase": "verifying",
+        "workingPlan": {"epoch": 1, "revision": 2, "summary": "检查", "completed": 1, "total": 2, "steps": [{"title": "s1", "status": "done"}]},
+        "executionClaimClosure": {"closureId": "cl-1", "proof": "verified_dead", "unknownCalls": []},
+        "retainedUnknowns": [{"closureId": "cl-1", "proof": "verified_dead", "unknownCalls": []}],
+        "deliveryBinding": {"worktreePath": "/tmp/wt", "effectiveIsolation": "worktree"},
+        "coordination": {"operationId": "op-1", "action": "replace", "phase": "settled"},
+        "verificationProgress": {"continuationId": "vc-1", "startedAt": "2026-12-24T08:00:00Z", "lastProgressAt": "2026-12-24T08:01:00Z", "observationCount": 3}
+    });
+    let parsed_sess: responses::WorkerSessionView = serde_json::from_value(sess).unwrap();
+    assert!(parsed_sess.working_plan.is_some());
+    assert!(parsed_sess.execution_claim_closure.is_some());
+    assert!(parsed_sess.retained_unknowns.is_some());
+    assert!(parsed_sess.coordination.is_some());
+    assert!(parsed_sess.verification_progress.is_some());
+    assert_eq!(parsed_sess.worker_phase.as_deref(), Some("verifying"));
+}
+
+#[test]
+fn r45_repro_gate_checkout_and_g1_to_g17_settings_matrix() {
+    // Repro #10: GateView preserves createdAt, updatedAt, answeredAt, sourceTurnId
+    let gate_json = json!({
+        "gateId": "g-1",
+        "status": "answered",
+        "createdAt": "2026-12-24T08:43:00Z",
+        "updatedAt": "2026-12-24T08:44:00Z",
+        "answeredAt": "2026-12-24T08:44:00Z",
+        "sourceTurnId": "turn-12"
+    });
+    let g: responses::GateView = serde_json::from_value(gate_json).unwrap();
+    assert_eq!(g.created_at.as_deref(), Some("2026-12-24T08:43:00Z"));
+    assert_eq!(g.updated_at.as_deref(), Some("2026-12-24T08:44:00Z"));
+    assert_eq!(g.answered_at.as_deref(), Some("2026-12-24T08:44:00Z"));
+    assert_eq!(g.source_turn_id.as_deref(), Some("turn-12"));
+
+    // Repro #11 (G1): SandboxAvailability::Unavailable
+    let sandbox_unavail = json!({
+        "platform": "macos",
+        "scope": "platform_probe",
+        "probe": {"availability": {"unavailable": {"reason": "launcher_unavailable"}}}
+    });
+    let sr: responses::SandboxReport = serde_json::from_value(sandbox_unavail).unwrap();
+    assert!(matches!(
+        sr.probe.unwrap().availability,
+        responses::Availability::Unavailable { .. }
+    ));
+
+    // Repro #13: FencedCheckoutCandidate keeps liveProcessDetected & listeningPorts
+    let cand = json!({
+        "worktreeId": "wt-61",
+        "activeRunPresent": false,
+        "liveProcessDetected": true,
+        "listeningPorts": [3000, 8080]
+    });
+    let fc: responses::FencedCheckoutCandidate = serde_json::from_value(cand).unwrap();
+    assert_eq!(fc.live_process_detected, Some(true));
+    assert_eq!(fc.listening_ports, Some(vec![3000, 8080]));
+
+    // G2, G3, G4, G5, G6, G15: Legacy Provider with numeric reasoningEffortMap, monthlyLimitUsd, float timestamp, string price, non-string header, numeric expiresAt
+    let prov = json!({
+        "id": "prov-legacy",
+        "groupId": "grp-1",
+        "name": "Claude Legacy",
+        "reasoningEffortMap": {"high": 8192, "low": "minimal"},
+        "spendBudget": {"enabled": true, "monthlyLimitUsd": 200, "warnThresholds": [0.8]},
+        "lastCheckedAt": 1766564000123.0_f64,
+        "lastSuccessAt": 1766564000123.0_f64,
+        "metadataSyncedAt": 1766564000123.0_f64,
+        "inputPrice": "0.15",
+        "outputPrice": 1.25,
+        "customHeaders": {"X-Timeout": 30, "X-Beta": true, "X-Name": "peer"},
+        "oauthStatus": {"status": "connected", "accountId": "acct-1", "expiresAt": 1799000000000_u64}
+    });
+    let p: responses::Provider = serde_json::from_value(prov).unwrap();
+    assert_eq!(p.id, "prov-legacy");
+    assert_eq!(
+        p.reasoning_effort_map.as_ref().unwrap().get("high"),
+        Some(&responses::EffortMapEntry::Number(
+            serde_json::Number::from(8192)
+        ))
+    );
+
+    // G7, G8b, G8c, G9a, G9b, G10, G11, G14, G17: Dirty legacy UserSettings
+    let dirty_settings = json!({
+        "ok": true,
+        "desktopColumnWidths": [249.0, 459.0],
+        "appearance": {
+            "mode": "light",
+            "recentPalettes": ["frost", "paper"],
+            "customColors": {
+                "light": {
+                    "accent": 123,
+                    "nested": {"bg": "#ffffff", "fg": null}
+                }
+            }
+        },
+        "shortcuts": {
+            "open_settings": null,
+            "toggle_panel": {"accelerator": "Cmd+,"}
+        },
+        "memory": {
+            "autoCurate": "yes",
+            "learnPreferences": "false"
+        },
+        "projectAgent": {
+            "enabled": "true",
+            "shell": "bots"
+        },
+        "workspaces": [{
+            "workspaceId": "ws-legacy",
+            "path": "/tmp/legacy"
+        }]
+    });
+    let us: responses::UserSettings = serde_json::from_value(dirty_settings).unwrap();
+    assert_eq!(us.desktop_column_widths.unwrap().0, [249, 459]);
+    assert_eq!(us.workspaces.unwrap()[0].id, "ws-legacy");
+    assert_eq!(
+        us.memory.unwrap().auto_curate.unwrap().as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        us.project_agent.unwrap().enabled.unwrap().as_bool(),
+        Some(true)
+    );
+
+    // G12: MemoryList with managedTopics = true
+    let mem_list = json!({"ok": true, "items": [], "managedTopics": true});
+    let ml: responses::MemoryList = serde_json::from_value(mem_list).unwrap();
+    assert!(matches!(
+        ml.managed_topics,
+        Some(responses::ManagedTopicsOrFlag::Flag(true))
+    ));
+
+    // G13: MemoryCandidateRow without candidateId
+    let cand_row = json!({"ok": true, "candidates": [{"id": "c-1", "revision": 2, "action": "conflict", "text": "偏好简洁中文"}]});
+    let mc: responses::MemoryCandidatesResult = serde_json::from_value(cand_row).unwrap();
+    assert_eq!(mc.candidates.unwrap()[0].id.as_deref(), Some("c-1"));
+
+    // G16: VaultRules with legacy unknown field inside scopeConstraint
+    let vault_rules = json!({
+        "ok": true,
+        "items": [{
+            "id": "rule-1",
+            "botScope": {"kind": "global", "legacyScopeTag": "v1"},
+            "capability": "local.file.write",
+            "scopeConstraint": {"kind": "exact_path", "path": "/tmp/demo", "legacyFlag": true},
+            "decision": "allow_always",
+            "createdAt": "2026-12-01T00:00:00Z",
+            "matchCount": 1,
+            "revision": 1,
+            "source": {"kind": "local_user"}
+        }]
+    });
+    let vr: responses::VaultRules = serde_json::from_value(vault_rules).unwrap();
+    assert_eq!(vr.items.unwrap().len(), 1);
 }

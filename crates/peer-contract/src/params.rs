@@ -1166,13 +1166,35 @@ pub enum WriterGeneration {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
+pub enum AppearanceScalar {
+    Flag(bool),
+    Text(String),
+    Number(serde_json::Number),
+    Reset,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum AppearanceSwatch {
+    Scalar(AppearanceScalar),
+    Group(std::collections::BTreeMap<String, AppearanceScalar>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
 pub enum AppearancePreference {
     Flag(bool),
     Text(String),
     Number(serde_json::Number),
+    List(Vec<AppearanceScalar>),
     /// Preserves nested theme custom-color palettes (e.g. `customColors: { light: {...}, dark: {...} }`)
     /// written by earlier Desktop releases without loosening `UserSettings` to `serde_json::Value`.
     Palette(std::collections::BTreeMap<String, std::collections::BTreeMap<String, Option<String>>>),
+    /// Accepts 3-level nested custom palettes or non-string swatches from legacy config files (G8c, G14).
+    ExtendedPalette(
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, AppearanceSwatch>>,
+    ),
+    FlatMap(std::collections::BTreeMap<String, AppearanceScalar>),
     Reset,
 }
 

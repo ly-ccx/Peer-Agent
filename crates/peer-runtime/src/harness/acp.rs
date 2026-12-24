@@ -1139,12 +1139,8 @@ impl GenericAcpClientDriver {
         if self.wire_version == 2 {
             params["idempotencyKey"] = json!(identity.attempt_id);
         }
-        let mut identity = identity;
-        identity.fast_mode = self
-            .config_options
-            .as_ref()
-            .and_then(speed_option)
-            .map(|s| s.current == s.fast);
+        // Keep the frozen identity immutable after `freeze()` so `transcript.receipt()`
+        // always matches `last_frozen` even when speed negotiation differs (r45 Chain B).
         transcript.begin(&identity, session)?;
         self.prompt_rpc_error_code = None;
         self.usage_fields = json!({});

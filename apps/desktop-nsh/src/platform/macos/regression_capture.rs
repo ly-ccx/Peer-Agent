@@ -2,6 +2,38 @@
 use super::*;
 pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
     let (paper, dark) = match suite {
+        "r45-native-matter-wide-expanded" => (
+            "r45-native-matter-wide-expanded-paper-2x.png",
+            "r45-native-matter-wide-expanded-obsidian-2x.png",
+        ),
+        "r45-native-settled-decision-chronological" => (
+            "r45-native-settled-decision-chronological-paper-2x.png",
+            "r45-native-settled-decision-chronological-obsidian-2x.png",
+        ),
+        "r45-native-matter-threads-and-sidebar" => (
+            "r45-native-matter-threads-and-sidebar-paper-2x.png",
+            "r45-native-matter-threads-and-sidebar-obsidian-2x.png",
+        ),
+        "r45-native-main-decision-bar" => (
+            "r45-native-main-decision-bar-paper-2x.png",
+            "r45-native-main-decision-bar-obsidian-2x.png",
+        ),
+        "r45-native-task-workspace-siblings" => (
+            "r45-native-task-workspace-siblings-paper-2x.png",
+            "r45-native-task-workspace-siblings-obsidian-2x.png",
+        ),
+        "r45-native-settings-engines-borderless" => (
+            "r45-native-settings-engines-borderless-paper-2x.png",
+            "r45-native-settings-engines-borderless-obsidian-2x.png",
+        ),
+        "r45-native-settings-usage" => (
+            "r45-native-settings-usage-paper-2x.png",
+            "r45-native-settings-usage-obsidian-2x.png",
+        ),
+        "r45-native-settings-usage-bottom" => (
+            "r45-native-settings-usage-bottom-paper-2x.png",
+            "r45-native-settings-usage-bottom-obsidian-2x.png",
+        ),
         "r44-native-main-decision-bar" => (
             "r44-native-main-decision-bar-paper-2x.png",
             "r44-native-main-decision-bar-obsidian-2x.png",
@@ -543,6 +575,10 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                         | "r44-native-scrubber-and-chat-scroll"
                         | "r44-native-matter-threads-and-sidebar"
                         | "r44-native-work-panel-interrupted"
+                        | "r45-native-matter-wide-expanded"
+                        | "r45-native-settled-decision-chronological"
+                        | "r45-native-matter-threads-and-sidebar"
+                        | "r45-native-main-decision-bar"
                 ) {
                     0
                 } else {
@@ -562,6 +598,8 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                     "r36-decision-settled-by-main-chat"
                         | "r37-privacy-skip-and-natural-settle"
                         | "r44-native-matter-threads-and-sidebar"
+                        | "r45-native-matter-threads-and-sidebar"
+                        | "r45-native-matter-wide-expanded"
                 ))
                 || suite.starts_with("r29-matter-")
                 || matches!(
@@ -577,6 +615,7 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                 || suite == "r37-subagent-equal-height-three-cards"
                 || suite == "r38-subagent-model-effort-local-time"
                 || suite == "r44-native-task-workspace-siblings"
+                || suite == "r45-native-task-workspace-siblings"
                 || matches!(
                     suite,
                     "r28-task-workspace-main-stage"
@@ -604,7 +643,11 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                 SettingsSection::Remote
             } else if matches!(suite, "r25-security" | "r26-security-and-main-regression") {
                 SettingsSection::Rules
-            } else if suite == "r25-usage" || suite.starts_with("r32-usage") {
+            } else if suite == "r25-usage"
+                || suite.starts_with("r32-usage")
+                || suite == "r45-native-settings-usage"
+                || suite == "r45-native-settings-usage-bottom"
+            {
                 SettingsSection::Usage
             } else if suite == "r23-appearance" {
                 SettingsSection::Appearance
@@ -629,6 +672,12 @@ fn scene(suite: &str) -> &str {
         "r44-native-scrubber-and-chat-scroll" => "r41-scrubber-search-active",
         "r44-native-work-panel-interrupted" => "r43-work-panel-single-status-and-interrupted",
         "r44-native-settings-engines-borderless" => "r30-engine-opencode-discovered",
+        "r45-native-main-decision-bar" => "r42-needs-you-breaker-visible-all-surfaces",
+        "r45-native-matter-threads-and-sidebar" => "r44-native-matter-threads-and-sidebar",
+        "r45-native-task-workspace-siblings" => "r44-native-task-workspace-siblings",
+        "r45-native-settings-engines-borderless" => "r30-engine-opencode-discovered",
+        "r45-native-settings-usage" => "r25-usage",
+        "r45-native-settings-usage-bottom" => "r25-usage",
         "r44-native-group-and-bot-drawer" => "r40-bot-group-thread-attribution",
         "r44-native-bot-drawer" => "r37-drawer-brain",
         other => other,
@@ -636,6 +685,14 @@ fn scene(suite: &str) -> &str {
 }
 pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
     let suite = scene(suite);
+    if suite == "r45-native-matter-wide-expanded" {
+        prepare_r45_matter_wide_expanded(s, dir);
+        return;
+    }
+    if suite == "r45-native-settled-decision-chronological" {
+        prepare_r45_settled_decision_chronological(s, dir);
+        return;
+    }
     if suite == "r44-native-matter-threads-and-sidebar" {
         prepare_r44_matter_threads_and_sidebar(s, dir);
         return;
@@ -2442,11 +2499,11 @@ fn prepare_r44_matter_threads_and_sidebar(s: &mut crate::state::RuntimeSnapshot,
             matter_id: Some("r28".into()),
             matter_seq: Some(74),
             title: "修复权限拦截并补全边界".into(),
-            status: "verifying".into(),
+            status: "queued".into(),
             runtime_id: "claude_code".into(),
             model_id: Some("claude-sonnet-4-6".into()),
-            started_at: Some("2026-12-24T06:57:24Z".into()),
-            elapsed_sec: 78,
+            started_at: Some("2026-12-24T06:55:35Z".into()),
+            elapsed_sec: 145,
             is_standalone: false,
             ..Default::default()
         },
@@ -2523,14 +2580,14 @@ fn prepare_r44_matter_threads_and_sidebar(s: &mut crate::state::RuntimeSnapshot,
                 run_id: "w-run-2".into(),
                 session_id: "sess-w2".into(),
                 follow_up_epoch: 1,
-                title: "修复权限拦截并补全边界".into(),
-                status: "awaiting_approval".into(),
-                runtime_id: "claude_code".into(),
-                model_id: Some("claude-sonnet-4-6".into()),
-                reasoning_effort: Some("medium".into()),
+                title: "复核 Codex 冻结回执一致性".into(),
+                status: "awaiting_outcome".into(),
+                runtime_id: "codex".into(),
+                model_id: Some("gpt-6.3-astra".into()),
+                reasoning_effort: Some("high".into()),
                 duration_ms: Some(78_000),
-                is_active: true,
-                is_read_only: false,
+                is_active: false,
+                is_read_only: true,
                 ..Default::default()
             },
             WorkerThreadSummary {
@@ -2680,5 +2737,105 @@ fn prepare_r44_task_workspace_siblings(s: &mut crate::state::RuntimeSnapshot, di
         )
         .messages
         .into();
+    }
+}
+
+fn prepare_r45_matter_wide_expanded(s: &mut crate::state::RuntimeSnapshot, dir: &Path) {
+    prepare_r44_matter_threads_and_sidebar(s, dir);
+    if let Some(d) = s.matter_details.get_mut("r28") {
+        d.number = 76;
+        d.title = "查清设置入口比同排控件偏高的原因".into();
+        d.goal =
+            "定位底栏「设置」按钮与右侧图标中心线错位 8pt 的根因，并核对受影响的共享按钮组件。"
+                .into();
+        d.done_means = vec![
+            "确认 button.rs 默认对齐属性导致垂直偏移".into(),
+            "修复后设置、统计、手机图标中心线差 <= 1pt".into(),
+            "宽屏任务书无英文 deliveryContract 协议样板".into(),
+        ];
+        d.criterion_status = vec!["met".into(), "met".into(), "met".into()];
+        d.status = "awaiting_outcome".into();
+        d.spec_markdown = concat!(
+            "deliveryContract: \"research_report\"\n",
+            "Write report.md in clear, concise Markdown. Summarize the scope, objective actions/evidence observed, key findings or results, and any uncovered gaps directly in natural Markdown (do not append a JSON manifest block). For in-place general, ops, or research tasks: complete the requested work directly in the workspace without creating unnecessary git commits. Only when running in an isolated managed git worktree with code changes should you commit cleanly using the host-managed commit_task_changes tool when available (avoid raw git add/commit in sandboxed shells; zero commits is valid when no code change is needed).\n\n",
+            "# 查清设置入口比同排控件偏高的原因\n\n",
+            "定位底栏「设置」按钮与右侧图标中心线错位 8pt 的根因，并核对受影响的共享按钮组件。\n\n",
+            "### 排查范围\n",
+            "- 核查 `apps/desktop-nsh/src/ui/controls/button.rs` 默认 `.self_start()` 对 `flex_row().items_center()` 的影响\n",
+            "- 核查 `sidebar_tools.rs` 44pt 底栏中全部 4 个控件的垂直中心线\n",
+            "- 核查宽屏任务书左列文档卡片与右列动态栏的 48pt 共享顶栏对齐",
+        ).into();
+        // Ensure zero active run count & zero stop button on awaiting_outcome (#76).
+        for w in &mut d.worker_runs {
+            if w.run_id == "w-run-1" {
+                w.status = "awaiting_outcome".into();
+                w.is_active = false;
+                w.title = "排查底栏设置按钮对齐偏移".into();
+            }
+        }
+    }
+    if let Some(bot) = s.bots.first_mut() {
+        bot.active_workers = vec![peer_contract::common::ActiveWorkerRow {
+            run_id: "w-q1".into(),
+            session_id: "sess-q1".into(),
+            follow_up_epoch: 0,
+            matter_id: Some("m-77".into()),
+            matter_seq: Some(77),
+            title: "等待只读并发槽释放".into(),
+            status: "queued".into(),
+            runtime_id: "claude_code".into(),
+            model_id: Some("claude-sonnet-4-6".into()),
+            started_at: Some("2026-12-24T06:55:35Z".into()),
+            elapsed_sec: 145,
+            is_standalone: false,
+            ..Default::default()
+        }];
+        bot.state.running = 1;
+    }
+}
+
+fn prepare_r45_settled_decision_chronological(s: &mut crate::state::RuntimeSnapshot, dir: &Path) {
+    prepare_r44_matter_threads_and_sidebar(s, dir);
+    let ws = s.bots[0].workspace_id.clone();
+    s.bots[0].preview = "已拍板回执已归入历史位置".into();
+    if let Some(conv) = s.conversations.get_mut(&ws) {
+        conv.messages = crate::rpc::decode_read_conversation(
+            serde_json::from_value(serde_json::json!({"ok":true,"messages":[
+                {"id":"m1","role":"user","createdAt":"2026-12-24T08:40:00Z","content":"先排查一下子 Worker 执行页为什么读不到历史消息。"},
+                {"id":"m2","role":"assistant","kind":"agent_reply","createdAt":"2026-12-24T08:42:00Z","content":"已定位到 `peer-contract` 的 4 处强类型收窄点，准备合并修复并补测试。"},
+                {"id":"m3","role":"user","createdAt":"2026-12-24T08:48:00Z","content":"好的，同时确认一下宽屏任务书顶栏是否已经与左侧栏 48pt 对齐。"},
+                {"id":"m4","role":"assistant","kind":"agent_reply","createdAt":"2026-12-24T08:49:00Z","content":"已确认：宽屏与窄栏共享同一条 48pt 顶栏，旧的「已拍板」卡片也已自然留在 16:44 历史轮次中。"}
+            ]}))
+            .unwrap(),
+        )
+        .messages
+        .into();
+        conv.decisions = vec![crate::rpc::DecisionGateCardModel {
+            binding: "b-settled-71".into(),
+            number: 71,
+            created_at: "2026-12-24T08:43:30Z".into(),
+            source_turn: None,
+            gate_id: "gate-71".into(),
+            matter_id: "m-71".into(),
+            question_id: "q-71".into(),
+            prompt: "隔离分支合入策略".into(),
+            context_md: None,
+            options: vec![],
+            allow_free_text: false,
+            status: crate::rpc::DecisionGateStatus::Answered,
+            selected_option_id: Some("keep".into()),
+            rejected: false,
+            answered_summary: Some("保持隔离，待测试全绿后统一合并".into()),
+            answered_time: Some("2026-12-24T08:44:00Z".into()),
+        }];
+        conv.needs_you_banner = None;
+    }
+    if let Some(d) = s.matter_details.get_mut("r28") {
+        d.worker_runs.iter_mut().for_each(|w| {
+            if w.run_id == "w-run-1" {
+                w.status = "awaiting_outcome".into();
+                w.is_active = false;
+            }
+        });
     }
 }

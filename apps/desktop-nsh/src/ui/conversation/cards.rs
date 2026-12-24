@@ -337,7 +337,14 @@ pub fn decision_gate_card(
         if let Some(ref tm) = gate.answered_time
             && !tm.trim().is_empty()
         {
-            parts.push(tm.clone());
+            let formatted = if crate::local_time::instant(tm).is_some() {
+                crate::local_time::display(tm)
+            } else {
+                tm.trim().to_owned()
+            };
+            if !formatted.is_empty() {
+                parts.push(formatted);
+            }
         }
         if let Some(ref summary) = gate.answered_summary
             && !summary.trim().is_empty()

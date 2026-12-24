@@ -945,7 +945,8 @@ pub fn decode_providers_list(rows: &[Provider]) -> Vec<LlmProviderRecord> {
                 monthly_budget_limit: head
                     .spend_budget
                     .as_ref()
-                    .and_then(|b| b.monthly_limit_usd.clone()),
+                    .and_then(|b| b.monthly_limit_usd.as_ref())
+                    .map(money_to_string),
                 // Channel invoice currency can differ from the local USD budget.
                 budget_currency: if head
                     .spend_budget
@@ -963,10 +964,17 @@ pub fn decode_providers_list(rows: &[Provider]) -> Vec<LlmProviderRecord> {
         .collect()
 }
 
+fn money_to_string(m: &peer_contract::wire::Money) -> String {
+    match m {
+        peer_contract::wire::Money::Decimal(s) => s.clone(),
+        peer_contract::wire::Money::Numeric(n) => n.to_string(),
+    }
+}
+
 pub fn apply_channel_budget_response(target: &mut LlmProviderRecord, raw: &BudgetView) {
     target.budget_revision = raw.revision.clone();
     if let Some(config) = &raw.config {
-        target.monthly_budget_limit = config.monthly_limit_usd.clone();
+        target.monthly_budget_limit = config.monthly_limit_usd.as_ref().map(money_to_string);
     }
     if let Some(snapshot) = &raw.local_budget {
         target.estimated_spend_usd = snapshot.estimated_spend_usd.clone();
@@ -1084,10 +1092,28 @@ pub fn apply_settings_json(
             binding.accelerator = key;
         }
         if let Some(mem) = raw.memory {
-            if let Some(v) = mem.auto_curate.or(mem.auto_organize) {
+            if let Some(v) = mem
+                .auto_curate
+                .as_ref()
+                .and_then(peer_contract::wire::LenientBool::as_bool)
+                .or_else(|| {
+                    mem.auto_organize
+                        .as_ref()
+                        .and_then(peer_contract::wire::LenientBool::as_bool)
+                })
+            {
                 target.memory_auto_organize = v;
             }
-            if let Some(v) = mem.learn_preferences.or(mem.preference_learning) {
+            if let Some(v) = mem
+                .learn_preferences
+                .as_ref()
+                .and_then(peer_contract::wire::LenientBool::as_bool)
+                .or_else(|| {
+                    mem.preference_learning
+                        .as_ref()
+                        .and_then(peer_contract::wire::LenientBool::as_bool)
+                })
+            {
                 target.memory_preference_learning = v;
             }
             if let Some(dir) = mem.markdown_dir {
@@ -1525,14 +1551,14 @@ pub fn decode_security_center_extras(
     hooks: Option<&HookLayers>,
     computer: Option<&PolicyResult>,
 ) {
-    use peer_contract::vault::{VaultBotScope, VaultRuleDecision};
+    use peer_contract::vault::{VaultBotScopeView, VaultRuleDecision};
     if let Some(items) = rules.and_then(|r| r.items.as_ref()) {
         target.approval_rules = items
             .iter()
             .map(|r| {
                 let (scope_label, workspace_id) = match &r.bot_scope {
-                    VaultBotScope::Global => ("global".into(), None),
-                    VaultBotScope::Bot { bot_id } => (bot_id.clone(), Some(bot_id.clone())),
+                    VaultBotScopeView::Global => ("global".into(), None),
+                    VaultBotScopeView::Bot { bot_id } => (bot_id.clone(), Some(bot_id.clone())),
                 };
                 let decision = match r.decision {
                     VaultRuleDecision::AllowAlways => "allow_always",
@@ -1611,7 +1637,7 @@ pub fn decode_sandbox_status(raw: &SandboxReport, target: &mut SecurityCenterSta
     target.sandbox_enforced = raw.probe.as_ref().and_then(|p| match &p.availability {
         Availability::State(s) if s == "enforced" => Some(true),
         Availability::State(s) if matches!(s.as_str(), "degraded" | "unavailable") => Some(false),
-        Availability::Partial { .. } => Some(false),
+        Availability::Partial { .. } | Availability::Unavailable { .. } => Some(false),
         _ => None,
     });
     target.sandbox_summary.clear();
@@ -1625,6 +1651,7 @@ pub fn decode_sandbox_status(raw: &SandboxReport, target: &mut SecurityCenterSta
             Availability::Partial {
                 partial_or_unavailable: v,
             } => v.reason.clone(),
+            Availability::Unavailable { unavailable: v } => v.reason.clone(),
         };
     }
 }

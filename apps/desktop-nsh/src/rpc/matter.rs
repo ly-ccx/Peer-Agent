@@ -704,7 +704,7 @@ pub(crate) fn decode_gate(obj: &GateView, matter_id: &str) -> Option<DecisionGat
         rejected: false,
         binding: String::new(),
         number: 0,
-        created_at: String::new(),
+        created_at: obj.created_at.clone().unwrap_or_default(),
         source_turn: obj.turn_id.clone().or_else(|| obj.source_turn_id.clone()),
         gate_id,
         matter_id: matter_id.into(),
@@ -719,9 +719,22 @@ pub(crate) fn decode_gate(obj: &GateView, matter_id: &str) -> Option<DecisionGat
             .and_then(|q| q.allow_free_text)
             .or(obj.allow_free_text)
             .unwrap_or(true),
-        status,
         answered_summary: obj.answered_summary.clone().or(summary),
-        answered_time: obj.answered_at.clone(),
+        answered_time: if matches!(
+            status,
+            DecisionGateStatus::Open
+                | DecisionGateStatus::Pending
+                | DecisionGateStatus::UnknownPending
+                | DecisionGateStatus::Staged
+        ) {
+            obj.answered_at.clone()
+        } else {
+            obj.answered_at
+                .clone()
+                .or_else(|| obj.settled_at.clone())
+                .or_else(|| obj.updated_at.clone())
+        },
+        status,
     })
 }
 

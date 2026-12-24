@@ -134,6 +134,9 @@ pub struct UsageHeatmapCell {
     pub date: String,
     pub level: u8,
     pub calls: u32,
+    pub total_tokens: u64,
+    pub cost: NativeCosts,
+    pub priced: bool,
 }
 
 /// ADR 153. Keep charged amounts in their original currencies. Legacy USD
@@ -189,6 +192,12 @@ impl NativeCosts {
             row.missing_prices,
             activity::amount_row(row),
         )
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        for (code, cents) in &other.0 {
+            *self.0.entry(code.clone()).or_default() += *cents;
+        }
     }
 
     pub fn single(&self) -> u64 {
@@ -508,19 +517,38 @@ pub fn merge_usage_snapshot(
                 })
             })
             .collect();
-        let max_calls = points.iter().map(|p| p.calls).max().unwrap_or(1).max(1);
+        let max_metric = points
+            .iter()
+            .map(|p| p.total_tokens.max(u64::from(p.calls)))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let log_max = (max_metric as f64 + 1.0).ln().max(1e-6);
         target.heatmap = points
             .iter()
             .map(|p| {
-                let level = if p.calls == 0 {
+                let raw = p.total_tokens.max(u64::from(p.calls));
+                let level = if raw == 0 {
                     0
                 } else {
-                    (((p.calls as u64) * 4).div_ceil(max_calls as u64)).min(4) as u8
+                    let ratio = ((raw as f64 + 1.0).ln() / log_max).clamp(0.0, 1.0);
+                    if ratio <= 0.25 {
+                        1
+                    } else if ratio <= 0.52 {
+                        2
+                    } else if ratio <= 0.78 {
+                        3
+                    } else {
+                        4
+                    }
                 };
                 UsageHeatmapCell {
                     date: p.date.clone(),
                     level,
                     calls: p.calls,
+                    total_tokens: p.total_tokens,
+                    cost: p.cost.clone(),
+                    priced: p.priced,
                 }
             })
             .collect();

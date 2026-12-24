@@ -57,6 +57,7 @@ impl SurfaceEffectPolicy {
             s.starts_with("r42-")
                 || s.starts_with("r43-")
                 || s.starts_with("r44-native-")
+                || s.starts_with("r45-native-")
                 || matches!(
                     s,
                     "r25-timeline"

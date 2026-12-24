@@ -269,29 +269,85 @@ pub(super) fn section(
         } else {
             tr("待复核", "Review pending")
         };
+        let ports_label: Option<String> = row["listeningPorts"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .map(|a| {
+                let list: Vec<String> = a
+                    .iter()
+                    .filter_map(|v| v.as_u64().map(|n| n.to_string()))
+                    .take(4)
+                    .collect();
+                if zh {
+                    format!("监听端口 {}", list.join(", "))
+                } else {
+                    format!("Listening ports {}", list.join(", "))
+                }
+            });
+        let no_live_usage = row["liveProcessDetected"] != true && ports_label.is_none();
         let risk = if record {
-            Some(error(&label(&row, "directoryBlockedReason"), zh))
+            Some(error(&label(&row, "directoryBlockedReason"), zh).to_owned())
         } else if !can {
-            Some(error(&label(&row, "blockedReason"), zh))
+            if let Some(ports) = ports_label {
+                Some(ports)
+            } else if no_live_usage && row["legacyMissingProof"] == true {
+                Some(
+                    tr(
+                        "未检测到存活进程或监听端口（历史记录缺少退出证明，复核后可核销）",
+                        "No live process or port detected (missing legacy exit proof; review to reconcile).",
+                    )
+                    .to_owned(),
+                )
+            } else {
+                Some(error(&label(&row, "blockedReason"), zh).to_owned())
+            }
         } else if row["gitStateUnknown"] == true {
-            Some(tr(
-                "无法读取 Git 状态，删除后不可恢复",
-                "Git status unavailable. Deletion is permanent.",
-            ))
+            Some(
+                tr(
+                    "无法读取 Git 状态，删除后不可恢复",
+                    "Git status unavailable. Deletion is permanent.",
+                )
+                .to_owned(),
+            )
         } else if row["directoryExists"] == false {
-            Some(tr(
-                "目录已移除，仅清理登记",
-                "Directory missing. Remove registration.",
-            ))
+            Some(
+                tr(
+                    "目录已移除，仅清理登记",
+                    "Directory missing. Remove registration.",
+                )
+                .to_owned(),
+            )
         } else if dirty(&row) {
-            Some(tr(
-                "仍有未提交或未合入的改动",
-                "Uncommitted or unmerged changes remain.",
-            ))
+            Some(
+                tr(
+                    "仍有未提交或未合入的改动",
+                    "Uncommitted or unmerged changes remain.",
+                )
+                .to_owned(),
+            )
         } else {
             None
         };
         let meta = format!("{} · {reason}", label(&row, "shortId"));
+        let review_action = super::controls::PeerAsyncAction::new();
+        let review_seq_seen = signal(0u64);
+        if let Some(fields) = use_context::<RuntimeFields>() {
+            let ra = review_action.clone();
+            effect(move || {
+                let notice = fields.live.with(|s| s.checkout_review_notice.clone());
+                if let Some((seq, msg, is_err)) = notice
+                    && let Some(op_id) = ra.state.with_untracked(|st| st.op_id())
+                    && seq > review_seq_seen.get_untracked()
+                {
+                    review_seq_seen.set(seq);
+                    if is_err {
+                        ra.settle_error(op_id, msg, true, false);
+                    } else {
+                        ra.settle_success(op_id, Some(msg));
+                    }
+                }
+            });
+        }
         body = body.child(
             super::surface_effects::sheet(theme)
                 .test_id(&format!("cleanup-card-{}", label(&row, "shortId")))
@@ -342,16 +398,23 @@ pub(super) fn section(
                         .items_center()
                         .gap(px(6.))
                         .child(
-                            secondary_button(theme, tr("复核", "Review"), None, move || {
-                                (review.0)(AppCommand::ReviewWorkerExit(
-                                    ws1.clone(),
-                                    mid.clone(),
-                                    sessions.clone(),
-                                ))
-                            })
+                            super::controls::async_button(
+                                theme,
+                                super::controls::PeerButtonVariant::Secondary,
+                                review_action,
+                                tr("复核", "Review"),
+                                Some(super::icons::PeerIconName::Refresh),
+                                move |_op| {
+                                    (review.0)(AppCommand::ReviewWorkerExit(
+                                        ws1.clone(),
+                                        mid.clone(),
+                                        sessions.clone(),
+                                    ))
+                                },
+                            )
                             .h(px(28.))
                             .px(px(10.))
-                            .bg(p.control_hover),
+                            .test_id(&format!("owner-review-{}", label(&row, "worktreeId"))),
                         )
                         .when(can, |v| {
                             v.child(

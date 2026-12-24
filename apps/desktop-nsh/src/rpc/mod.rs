@@ -2655,9 +2655,9 @@ impl PeerRpcClient {
             .into_iter()
             .map(|c| BotMemoryCandidate {
                 revision: c.revision.unwrap_or_default(),
-                candidate_id: c.candidate_id,
-                topic: c.topic.unwrap_or_default(),
-                summary: c.summary.unwrap_or_default(),
+                candidate_id: c.candidate_id.or(c.id).unwrap_or_default(),
+                topic: c.topic.or(c.action).unwrap_or_default(),
+                summary: c.summary.or(c.text).unwrap_or_default(),
                 confidence_label: c.confidence_label.or(c.confidence).unwrap_or_default(),
             })
             .collect();

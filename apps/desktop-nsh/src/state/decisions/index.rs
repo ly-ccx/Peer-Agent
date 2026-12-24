@@ -5,6 +5,13 @@ impl ConversationThreadState {
         let mut rows = self.messages.clone();
         let mut placements = Vec::new();
         for g in &self.decisions {
+            let is_open = matches!(
+                g.status,
+                DecisionGateStatus::Open
+                    | DecisionGateStatus::Pending
+                    | DecisionGateStatus::UnknownPending
+                    | DecisionGateStatus::Staged
+            );
             let turn = g.source_turn.as_ref().and_then(|id| {
                 self.messages
                     .iter()
@@ -13,14 +20,37 @@ impl ConversationThreadState {
                     .find(|(_, m)| m.turn_id.as_ref() == Some(id))
                     .map(|(i, _)| i + 1)
             });
-            let index = turn
-                .or_else(|| {
-                    let stamp = crate::local_time::instant(&g.created_at)?.timestamp_millis();
-                    self.messages
-                        .iter()
-                        .position(|m| m.details.created_ms.is_some_and(|t| t > stamp))
-                })
-                .unwrap_or_else(|| self.messages.len());
+            let time_pos = {
+                // Anchor settled gates at their answered/creation instant so later replies
+                // always scroll underneath old decision receipts (r45 Chain D).
+                let anchor_str = if !is_open {
+                    g.answered_time
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            (!g.created_at.trim().is_empty()).then_some(g.created_at.as_str())
+                        })
+                } else {
+                    (!g.created_at.trim().is_empty()).then_some(g.created_at.as_str())
+                };
+                anchor_str
+                    .and_then(crate::local_time::instant)
+                    .map(|dt| dt.timestamp_millis())
+                    .map(|stamp| {
+                        self.messages
+                            .iter()
+                            .position(|m| m.details.created_ms.is_some_and(|t| t > stamp))
+                            .unwrap_or(self.messages.len())
+                    })
+            };
+            let Some(index) = turn
+                .or(time_pos)
+                .or_else(|| is_open.then_some(self.messages.len()))
+            else {
+                // Unanchored legacy settled receipts stay in Matter detail history,
+                // never pinned permanently at the bottom of the main chat.
+                continue;
+            };
             placements.push((index, g));
         }
         placements.sort_by_key(|(i, _)| *i);
@@ -124,7 +154,18 @@ pub(in crate::state) fn publish(s: &mut RuntimeSnapshot, ws: &str) {
         all.extend(cards(d));
     }
     all.sort_by(|a, b| {
-        (&a.created_at, &a.matter_id, &a.gate_id).cmp(&(&b.created_at, &b.matter_id, &b.gate_id))
+        (
+            &a.created_at,
+            a.answered_time.as_deref().unwrap_or(""),
+            &a.matter_id,
+            &a.gate_id,
+        )
+            .cmp(&(
+                &b.created_at,
+                b.answered_time.as_deref().unwrap_or(""),
+                &b.matter_id,
+                &b.gate_id,
+            ))
     });
     conv.needs_you_banner = all
         .iter()

@@ -281,15 +281,44 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         rpc.mcp_list_capabilities(),
     );
 
-    let incomplete = (providers_groups_res.is_err() && providers_list_res.is_err())
-        || llm_catalog_res.is_err()
-        || settings_raw_res.is_err()
-        || global_rules_res.is_err()
-        || routing_res.is_err()
-        || sandbox_res.is_err()
-        || sandbox_hooks_res.is_err()
-        || vault_rules_res.is_err()
-        || computer_use_res.is_err();
+    let mut domain_errors = std::collections::BTreeMap::<String, String>::new();
+    let mut record_err = |domain: &str,
+                          rpc_name: &str,
+                          label_zh: &str,
+                          err: &peer_core_rpc::LocalCoreError| {
+        let detail = err.to_string();
+        tracing::warn!(domain, rpc = rpc_name, error = %detail, "settings domain hydration failed");
+        domain_errors.insert(domain.to_owned(), format!("{label_zh}未能加载，可重试"));
+    };
+    if let (Err(eg), Err(el)) = (&providers_groups_res, &providers_list_res) {
+        record_err("providers", "classic.llm.providers", "模型提供商", eg);
+        tracing::warn!(domain = "providers", rpc = "classic.llm.providers.list", error = %el, "provider fallback failed");
+    }
+    if let Err(e) = &llm_catalog_res {
+        record_err("catalog", "classic.llm.catalog", "模型目录", e);
+    }
+    if let Err(e) = &settings_raw_res {
+        record_err("settings", "settings.get", "通用偏好设置", e);
+    }
+    if let Err(e) = &global_rules_res {
+        record_err("global_rules", "vault.global_rules.get", "全局规则", e);
+    }
+    if let Err(e) = &routing_res {
+        record_err("routing", "model_routing.get", "模型路由配置", e);
+    }
+    if let Err(e) = &sandbox_res {
+        record_err("sandbox", "sandbox.status", "安全沙箱状态", e);
+    }
+    if let Err(e) = &sandbox_hooks_res {
+        record_err("sandbox_hooks", "sandbox.hooks.list", "沙箱钩子规则", e);
+    }
+    if let Err(e) = &vault_rules_res {
+        record_err("vault_rules", "vault.rules.list", "授权规则列表", e);
+    }
+    if let Err(e) = &computer_use_res {
+        record_err("computer_use", "computerUse.policy.get", "桌面控制策略", e);
+    }
+    let core_settings_failed = settings_raw_res.is_err();
     let raw_providers = providers_groups_res
         .ok()
         .or_else(|| providers_list_res.ok());
@@ -326,9 +355,15 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
     let proposals = rpc.proposal_metadata().await;
     let mut skip_probe = false;
     bridge.update_snapshot(|s| {
-        if incomplete && s.command_error.is_none() {
-            s.command_error = Some("部分设置未能加载，请重新打开设置重试".into());
+        // Auto-clear stale global settings warning banner once core settings load or
+        // when isolating optional sub-domain failures to their own Settings section (r45 Chain G).
+        if matches!(
+            s.command_error.as_deref(),
+            Some("部分设置未能加载，请重新打开设置重试")
+        ) {
+            s.command_error = None;
         }
+        s.settings_domain_errors = domain_errors;
         if let Ok(rows) = proposals {
             s.automations.proposals = crate::rpc::automations::active_proposals(&rows);
         }
@@ -598,7 +633,9 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         }
     }
     if let Ok(mut loaded) = bridge.settings_loaded.lock() {
-        *loaded = (!incomplete).then(std::time::Instant::now);
+        // Optional sub-domain errors must not leave `settings_loaded` permanently `None`
+        // and cause an infinite re-hydration banner loop on every Settings open.
+        *loaded = (!core_settings_failed).then(std::time::Instant::now);
     }
 }
 
@@ -807,6 +844,20 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
     }
     if let AppCommand::RefreshUsage { force } = &cmd {
         super::state::usage_refresh::start(rpc.clone(), bridge.clone(), *force);
+        return;
+    }
+    if matches!(cmd, AppCommand::RefreshSettings) {
+        hydrate_wave4_domains_rpc(rpc, bridge).await;
+        return;
+    }
+    if let AppCommand::DismissSettingsDomainError(domain) = cmd {
+        bridge.update_snapshot(|s| {
+            s.settings_domain_errors.remove(&domain);
+        });
+        return;
+    }
+    if matches!(cmd, AppCommand::DismissCommandError) {
+        bridge.update_snapshot(|s| s.command_error = None);
         return;
     }
     if matches!(cmd, AppCommand::RefreshSettingsIfStale) {
@@ -2415,6 +2466,9 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 date: format!("2026-12-{day:02}"),
                 level: ((day * 3) % 5) as u8,
                 calls: (day * 4) % 55 + 5,
+                total_tokens: ((day as u64) * 180_000) + 90_000,
+                cost: crate::rpc::usage::NativeCosts::usd(((day as u64) * 47) + 12),
+                priced: true,
             })
             .collect(),
         total_tokens: 5_325_000,

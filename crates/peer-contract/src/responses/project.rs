@@ -19,7 +19,7 @@ records! {
     ApprovalDecision {ok:bool} [code:String,approval:Approval,resumed:bool,decision_pending:bool,decision:String,already_resolved:bool]
     Approval {} [approval_id:String,id:String,workspace_id:String,session_id:String,turn_id:String,capability_id:String,status:String,decision:String,requested_at:String,decided_at:String,deadline_at:String,tool_call_id:String,reason:String]
     ObligationDecision {ok:bool} [code:String,grant_id:String,obligation_id:String,session_id:String,decision:String,operation_id:String,status:String,actions:Vec<String>,evidence_revision:WireRevision]
-    MemoryList {ok:bool} [code:String,items:Vec<MemoryEntry>,policy:MemoryPolicy,memory_enabled:bool,managed_topics:Vec<MemoryTopic>]
+    MemoryList {ok:bool} [code:String,items:Vec<MemoryEntry>,policy:MemoryPolicy,memory_enabled:bool,managed_topics:ManagedTopicsOrFlag]
     MemoryEntry {} [id:String,memory_id:String,kind:String,scope:String,topic:String,content:String,text:String,summary:String,source:String,status:String,pinned:bool,created_at:String,updated_at:String,revision:WireRevision]
     MemoryTopic {} [id:String,topic:String,title:String,path:String,revision:WireRevision]
     MemoryPolicy {workspace_id:String} [settings_revision:String,profile_revision:String,policy_epoch:u64,global_enabled:bool,project_enabled:bool,raw_auto_curate:bool,raw_learn_preferences:bool,use_memory:bool,collect_episodes:bool,auto_curate:bool,learn_preferences:bool,reason_codes:Vec<String>,root_status:MemoryRoot]
@@ -62,6 +62,12 @@ pub enum Blocker {
         kind: Option<String>,
         message: Option<String>,
     },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ManagedTopicsOrFlag {
+    Flag(bool),
+    Topics(Vec<MemoryTopic>),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -185,7 +191,7 @@ records! {
     Brief {} [goal:String,done_means:AcceptanceCriteria,constraints:AcceptanceCriteria]
     Deliverable {} [kind:String,run_id:String,relative_path:String,sha256:String,bytes:u64]
     MatterActions {} [send:bool,comment:bool,answer:bool,export:bool,cancel:bool,reopen:bool]
-    #[derive(Default, PartialEq, Eq)] GateView {} [gate_id:String,request_id:String,source_event_id:String,question_id:String,prompt:String,question:String,title:String,status:String,options:Vec<GateChoice>,context_md:String,context:String,allow_free_text:bool,answered_summary:String,answered_at:String,version:u64,revision:u64,linked_coordination_request_id:String,settled_at:String,answer_receipt_id:String,turn_id:String,source_turn_id:String,owner_reply_summary:String,answer_text:String,answer_option_id:String,questions:Vec<GateQuestion>,answers:Vec<GateAnswer>]
+    #[derive(Default, PartialEq, Eq)] GateView {} [gate_id:String,request_id:String,source_event_id:String,question_id:String,prompt:String,question:String,title:String,status:String,options:Vec<GateChoice>,context_md:String,context:String,allow_free_text:bool,answered_summary:String,answered_at:String,created_at:String,updated_at:String,version:u64,revision:u64,linked_coordination_request_id:String,settled_at:String,answer_receipt_id:String,turn_id:String,source_turn_id:String,owner_reply_summary:String,answer_text:String,answer_option_id:String,questions:Vec<GateQuestion>,answers:Vec<GateAnswer>]
     #[derive(Default, PartialEq, Eq)] GateQuestion {} [question_id:String,prompt:String,question:String,title:String,context_md:String,context:String,allow_free_text:bool,options:Vec<GateChoice>]
     #[derive(Default, PartialEq, Eq)] GateAnswer {} [question_id:String,option_id:String,text:String]
     #[derive(Default, PartialEq, Eq)] GateChoice {id:String} [label:String,title:String,recommended:bool]

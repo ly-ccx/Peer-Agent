@@ -170,6 +170,14 @@ pub(crate) fn committed(s: &mut RuntimeSnapshot, req: &AnswerDecisionRequest) {
             })
             .collect::<Vec<_>>();
         receipt.answered_summary = Some(answers.join(" · "));
+        if receipt.created_at.trim().is_empty()
+            && receipt
+                .answered_time
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty())
+        {
+            receipt.created_at = chrono::Utc::now().to_rfc3339();
+        }
         receipt.number = d.number;
         d.submission = Phase::Settled;
         d.decision_syncing = true;

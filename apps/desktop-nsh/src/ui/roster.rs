@@ -1021,10 +1021,19 @@ fn active_worker_tree(
         let w_click = worker.clone();
         let on_worker = cb.on_select_worker.clone();
         let on_down = cb.on_pointer_down_item.clone();
+        let is_queued = matches!(worker.status.as_str(), "queued" | "reserved");
+        let is_stopping = worker.status == "stopping";
         let tone = match worker.status.as_str() {
             "awaiting_approval" => StatusTone::Warning,
             "queued" | "reserved" | "stopping" => StatusTone::Idle,
             _ => StatusTone::Running,
+        };
+        let indicator = if is_queued {
+            peer_icon(PeerIconName::Clock, 11.0, p.graphite_soft)
+        } else if is_stopping {
+            crate::ui::controls::spinner(10.5, p.graphite_soft)
+        } else {
+            status_dot(tone, 6.0, None, p)
         };
         let route_key = super::runtime_fields::active_worker_route_key(&bot.workspace_id, worker);
         let fallback_elapsed = super::runtime_fields::format_elapsed_sec(worker.elapsed_sec);
@@ -1047,7 +1056,7 @@ fn active_worker_tree(
             .items_center()
             .gap(px(6.0))
             .on_press_down(move || on_down())
-            .child(status_dot(tone, 6.0, None, p))
+            .child(indicator)
             .child(
                 text(clean_title)
                     .text_size(px(FONT_SIZE_MICRO))
@@ -1067,9 +1076,14 @@ fn active_worker_tree(
             ))
             .child(
                 text(move || {
-                    elapsed_sig
+                    let raw = elapsed_sig
                         .map(|s| s.get())
-                        .unwrap_or_else(|| fallback_elapsed.clone())
+                        .unwrap_or_else(|| fallback_elapsed.clone());
+                    if is_queued {
+                        format!("排队 {raw}")
+                    } else {
+                        raw
+                    }
                 })
                 .text_size(px(10.5))
                 .whitespace_nowrap()

@@ -323,7 +323,7 @@ async fn desktop_daemon_surfaces() {
     let rpc = connect(home, &binary).await;
     let restored = rpc.get_settings_raw().await.unwrap();
     assert_eq!(restored.desktop_roster_pins, Some(pin_keys));
-    assert_eq!(restored.desktop_column_widths, Some(widths));
+    assert_eq!(restored.desktop_column_widths.map(|w| w.0), Some(widths));
     let bot = rpc
         .roster_with_paths(&[], Some(&ws))
         .await

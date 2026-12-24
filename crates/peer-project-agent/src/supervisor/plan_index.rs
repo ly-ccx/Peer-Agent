@@ -134,12 +134,13 @@ pub(super) fn derive_status_fields(
     if phase == Some("starting") {
         return "starting".to_owned();
     }
-    if phase == Some("queued")
-        || matches!(
-            plan_status,
-            "approved" | "accepted" | "paused" | "interrupted"
-        )
-    {
+    if plan_status == "paused" {
+        return "paused".to_owned();
+    }
+    if plan_status == "interrupted" {
+        return "awaiting_outcome".to_owned();
+    }
+    if phase == Some("queued") || matches!(plan_status, "approved" | "accepted") {
         return "queued".to_owned();
     }
     "running".to_owned()
@@ -325,4 +326,49 @@ pub(super) fn extract_large_plan_summary(
         delivery_handoff,
     };
     summarize_doc(&doc)
+}
+
+#[cfg(test)]
+mod r45_status_tests {
+    use super::*;
+
+    #[test]
+    fn paused_and_interrupted_never_map_to_queued() {
+        assert_eq!(
+            derive_status_fields(
+                "paused", false, false, None, false, None, None, None, None, false
+            ),
+            "paused"
+        );
+        assert_eq!(
+            derive_status_fields(
+                "interrupted",
+                false,
+                false,
+                None,
+                false,
+                None,
+                None,
+                None,
+                None,
+                false
+            ),
+            "awaiting_outcome"
+        );
+        assert_eq!(
+            derive_status_fields(
+                "approved",
+                false,
+                false,
+                Some("queued"),
+                false,
+                None,
+                None,
+                None,
+                None,
+                false
+            ),
+            "queued"
+        );
+    }
 }

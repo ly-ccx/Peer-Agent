@@ -59,7 +59,9 @@ impl MatterRead<'_> {
                 "SELECT json_object('workspaceId',scope,'matterId',matter_id,'gateId',gate_id,
           'expectedMatterVersion',expected_matter_version,'version',version,'status',status,
           'contextMd',context_md,'questions',json(questions_json),'answers',json(answers_json),
-          'createdByRunId',created_by_run_id,'createdAt',created_at,'updatedAt',updated_at)
+          'createdByRunId',created_by_run_id,'createdAt',created_at,'updatedAt',updated_at,
+          'answeredAt',CASE WHEN status<>'open' THEN updated_at ELSE NULL END,
+          'sourceTurnId',NULLIF(created_by_run_id,''))
           FROM decision_gates WHERE scope=?1 AND matter_id=?2 AND
           ((?3 IS NULL AND status='open') OR gate_id=?3)",
                 params![self.scope, id, gate],

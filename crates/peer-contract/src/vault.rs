@@ -193,3 +193,111 @@ pub enum BotApprovalDecision {
     AllowAlways,
     Deny,
 }
+
+/// Lenient read-side rule projections used by `vault.rules.list` so legacy or future
+/// fields inside stored rules never break Settings hydration (G16). Write DTOs above
+/// keep strict `deny_unknown_fields` validation unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum VaultBotScopeView {
+    Global,
+    Bot { bot_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultRepoIdentityView {
+    pub path: String,
+    pub repository_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultImageFileIdentityView {
+    pub dev: serde_json::Number,
+    pub ino: serde_json::Number,
+    pub size: serde_json::Number,
+    pub mtime_ms: serde_json::Number,
+    pub ctime_ms: serde_json::Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum VaultScopeConstraintView {
+    ExternalDirectoryV1 {
+        path: String,
+        volume: String,
+        directory_id: String,
+        parent_conversation_id: String,
+        policy_revision: u64,
+        workspace_identity: String,
+    },
+    BrowserOrigin(crate::browser::BrowserOriginScope),
+    ExactPath {
+        path: String,
+    },
+    Subtree {
+        path: String,
+    },
+    RepoIdentity {
+        repository: VaultRepoIdentityView,
+    },
+    PageId {
+        page_id: String,
+    },
+    StructuredCommand {
+        repository: VaultRepoIdentityView,
+        command: String,
+        argument_prefix: Vec<String>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum VaultRuleSourceView {
+    LocalUser,
+    Approval {
+        approval_id: String,
+    },
+    ImagePermission {
+        conversation_id: String,
+        expires_at: i64,
+        file_identity: VaultImageFileIdentityView,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        policy_revision: Option<String>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultApprovalRuleView {
+    pub id: String,
+    pub bot_scope: VaultBotScopeView,
+    pub capability: String,
+    pub scope_constraint: VaultScopeConstraintView,
+    pub decision: VaultRuleDecision,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_matched_at: Option<String>,
+    pub match_count: u64,
+    pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+    pub source: VaultRuleSourceView,
+}

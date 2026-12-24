@@ -279,6 +279,19 @@ fn format_worker_duration(duration_ms: Option<u64>) -> Option<String> {
     Some(crate::ui::runtime_fields::format_elapsed_sec(secs))
 }
 
+/// Elevated borderless surface fill for capsules & metadata cards resting on
+/// `inspector` (`chrome_canvas`), preventing Paper `control_fill (#EFEFF2)` from
+/// disappearing against `chrome_canvas (#EFEFF1)` (r45 Chains H & J).
+pub(super) fn inspector_pill_surface(theme: Signal<FrostTheme>, base: View) -> View {
+    let t = theme.get();
+    let p = t.palette();
+    if !crate::ui::surface_effects::SurfaceEffectPolicy::current(t).glass() {
+        return base.bg(p.paper_raised);
+    }
+    base.bg(white().opacity(if t.is_dark() { 0.12 } else { 0.68 }))
+        .shadow(crate::ui::theme::rim(t))
+}
+
 pub(super) fn strip(
     theme: Signal<FrostTheme>,
     d: &Detail,
@@ -382,18 +395,7 @@ pub(super) fn strip(
                     } else {
                         format!("worker-capsule-btn-{}", w.run_id)
                     };
-                    // Native borderless, shadowless translucent pill (macOS Tahoe / Mica / Linux native).
-                    let pill_bg = if is_current {
-                        p.control_active
-                    } else if live_tint && w.is_active {
-                        if w.status == "awaiting_approval" {
-                            p.state_warn_soft
-                        } else {
-                            p.state_info_soft
-                        }
-                    } else {
-                        p.control_fill
-                    };
+                    // Elevated borderless pill surface readable across Paper/Obsidian x glass/opaque.
                     let mut capsule = view()
                         .test_id(&format!("worker-capsule-{}", w.run_id))
                         .flex_row()
@@ -403,8 +405,18 @@ pub(super) fn strip(
                         .flex_1()
                         .px(px(6.))
                         .gap(px(4.))
-                        .rounded(px(crate::ui::theme::RADIUS_CHIP))
-                        .bg(pill_bg);
+                        .rounded(px(crate::ui::theme::RADIUS_CHIP));
+                    capsule = if is_current {
+                        capsule.bg(p.control_active)
+                    } else if live_tint && w.is_active {
+                        capsule.bg(if w.status == "awaiting_approval" {
+                            p.state_warn_soft
+                        } else {
+                            p.state_info_soft
+                        })
+                    } else {
+                        inspector_pill_surface(theme, capsule)
+                    };
                     let press =
                         crate::ui::controls::peer_pressable(theme, w.title.clone(), move || {
                             select(route.clone())
@@ -461,7 +473,8 @@ pub(super) fn strip(
                     } else {
                         format!("+{hidden}")
                     };
-                    cluster = cluster.child(
+                    cluster = cluster.child(inspector_pill_surface(
+                        theme,
                         crate::ui::controls::peer_pressable(
                             theme,
                             toggle_label.clone(),
@@ -472,7 +485,6 @@ pub(super) fn strip(
                         .h(px(26.))
                         .px(px(10.))
                         .rounded(px(crate::ui::theme::RADIUS_CHIP))
-                        .bg(p.control_fill)
                         .items_center()
                         .justify_center()
                         .child(
@@ -481,7 +493,7 @@ pub(super) fn strip(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.graphite_soft),
                         ),
-                    );
+                    ));
                 }
                 cluster
             }));
@@ -492,12 +504,12 @@ pub(super) fn strip(
         if visible_links.len() == 1 {
             let (icon, item, hint) = &visible_links[0];
             let open = item.action.clone();
-            link_row = link_row.child(
+            link_row = link_row.child(inspector_pill_surface(
+                theme,
                 crate::ui::controls::peer_pressable(theme, hint.clone(), move || open())
                     .h(px(24.))
                     .px(px(8.))
                     .rounded(px(crate::ui::theme::RADIUS_CHIP))
-                    .bg(p.control_fill)
                     .flex_row()
                     .items_center()
                     .gap(px(5.))
@@ -509,22 +521,22 @@ pub(super) fn strip(
                             .text_size(px(11.))
                             .text_color(p.graphite_soft),
                     ),
-            );
+            ));
         } else {
             let items: Vec<Item> = visible_links.into_iter().map(|(_, i, _)| i).collect();
             let count = items.len();
-            link_row = link_row.child(
+            link_row = link_row.child(inspector_pill_surface(
+                theme,
                 menu_button(air, "全部关联", items)
                     .px(px(8.))
                     .h(px(24.))
                     .rounded(px(crate::ui::theme::RADIUS_CHIP))
-                    .bg(p.control_fill)
                     .child(
                         text(format!("关联链接 · {count}"))
                             .text_size(px(11.))
                             .text_color(p.graphite_soft),
                     ),
-            );
+            ));
         }
         container = container.child(link_row);
     }
@@ -584,47 +596,54 @@ pub(super) fn spec(
         );
     }
     if !d.spec_markdown.is_empty() {
-        let md = d.spec_markdown.clone();
-        if wide {
-            col = col.child(heading("任务书原文（spec.md）"));
-        } else {
-            col = col.child(
-                crate::ui::controls::peer_pressable(theme, "任务书原文", move || {
-                    raw.update(|v| *v = !*v)
-                })
-                .self_start()
-                .px(px(4.))
-                .py(px(2.))
-                .rounded(px(crate::ui::theme::RADIUS_SM))
-                .flex_row()
-                .items_center()
-                .gap(px(4.))
-                .child(dynamic(move || {
-                    peer_icon(
-                        if raw.get() {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        },
-                        12.,
-                        p.graphite_soft,
-                    )
-                }))
-                .child(
-                    text(move || {
-                        if raw.get() {
-                            "收起任务书原文（spec.md）"
-                        } else {
-                            "展开任务书原文（spec.md）"
-                        }
-                    })
-                    .text_color(p.graphite_soft)
-                    .text_size(px(11.5)),
-                ),
-            );
+        let cleaned_md = peer_state_kernel::sanitize_spec_markdown_for_display(
+            &d.spec_markdown,
+            &d.title,
+            &d.goal,
+        );
+        let raw_md = d.spec_markdown.clone();
+        let has_cleaned = !cleaned_md.trim().is_empty();
+        if has_cleaned {
+            let md_show = cleaned_md.clone();
+            col = col.child(heading("任务补充说明"));
+            col = col.child(super::prose(theme, strings, &md_show));
         }
+        col = col.child(
+            crate::ui::controls::peer_pressable(theme, "查看原始指令", move || {
+                raw.update(|v| *v = !*v)
+            })
+            .test_id("spec-raw-toggle")
+            .px(px(4.))
+            .py(px(2.))
+            .rounded(px(crate::ui::theme::RADIUS_SM))
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(dynamic(move || {
+                peer_icon(
+                    if raw.get() {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    },
+                    12.,
+                    p.graphite_soft,
+                )
+            }))
+            .child(
+                text(move || {
+                    if raw.get() {
+                        "收起原始指令"
+                    } else {
+                        "查看原始指令"
+                    }
+                })
+                .text_color(p.graphite_soft)
+                .text_size(px(11.5)),
+            ),
+        );
         col = col.child(dynamic(move || {
-            (wide || raw.get()).then(|| super::prose(theme, strings, &md))
+            raw.get().then(|| super::prose(theme, strings, &raw_md))
         }));
     }
     if wide {

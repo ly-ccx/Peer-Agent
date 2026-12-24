@@ -308,13 +308,7 @@ fn current_failure(doc: &Value, run: &Value) -> Option<Value> {
 }
 
 pub(super) fn matter_run_live(run: &Value) -> bool {
-    !matches!(
-        run["state"].as_str(),
-        Some("settled" | "failed" | "cancelled")
-    ) && !matches!(
-        run["hostStatus"].as_str(),
-        Some("failed" | "cancelled" | "superseded")
-    )
+    peer_state_kernel::is_live_run_state(run["state"].as_str(), run["hostStatus"].as_str())
 }
 
 pub(crate) fn summarize_run(run: &Value) -> Value {

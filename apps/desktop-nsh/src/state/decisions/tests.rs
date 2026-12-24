@@ -270,3 +270,63 @@ async fn r35_real_core_cold_gate_and_legacy_without_opening_right_panel() {
     task.abort();
     engine.shutdown_and_drain().await;
 }
+
+#[test]
+fn r45_settled_decision_anchors_chronologically_and_unanchored_does_not_stick_to_bottom() {
+    let mut thread = ConversationThreadState::default();
+    let msg = |id: &str, iso: &str| {
+        let mut m = ConversationMessage {
+            id: id.into(),
+            role: ConversationRole::Assistant,
+            ..Default::default()
+        };
+        m.details.created_ms = crate::local_time::instant(iso).map(|d| d.timestamp_millis());
+        m
+    };
+    thread.messages = vec![
+        msg("m-1640", "2026-12-24T08:40:00Z"),
+        msg("m-1642", "2026-12-24T08:42:00Z"),
+        msg("m-1648", "2026-12-24T08:48:00Z"),
+        msg("m-1649", "2026-12-24T08:49:00Z"),
+    ]
+    .into();
+    thread.decisions = vec![
+        DecisionGateCardModel {
+            gate_id: "g-settled".into(),
+            matter_id: "m-71".into(),
+            question_id: "q-1".into(),
+            prompt: "策略选择".into(),
+            status: DecisionGateStatus::Answered,
+            created_at: "2026-12-24T08:43:30Z".into(),
+            answered_time: Some("2026-12-24T08:44:00Z".into()),
+            ..Default::default()
+        },
+        DecisionGateCardModel {
+            gate_id: "g-unanchored".into(),
+            matter_id: "m-60".into(),
+            question_id: "q-2".into(),
+            prompt: "无时间戳旧回执".into(),
+            status: DecisionGateStatus::Answered,
+            created_at: String::new(),
+            answered_time: None,
+            ..Default::default()
+        },
+    ];
+    let rows = thread.display_rows();
+    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let settled_pos = ids
+        .iter()
+        .position(|id| id.contains("g-settled"))
+        .expect("settled gate must appear");
+    let m1642_pos = ids.iter().position(|id| id == "m-1642").unwrap();
+    let m1648_pos = ids.iter().position(|id| id == "m-1648").unwrap();
+    let m1649_pos = ids.iter().position(|id| id == "m-1649").unwrap();
+    assert!(
+        m1642_pos < settled_pos && settled_pos < m1648_pos && m1648_pos < m1649_pos,
+        "unexpected order: {ids:?}"
+    );
+    assert!(
+        !ids.iter().any(|id| id.contains("g-unanchored")),
+        "unanchored legacy settled receipt must not stick to bottom: {ids:?}"
+    );
+}

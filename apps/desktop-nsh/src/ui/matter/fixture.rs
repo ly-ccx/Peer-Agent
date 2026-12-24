@@ -14,9 +14,13 @@ pub(crate) fn suite(suffix: &str) -> bool {
                             v.as_str(),
                             "r39-regression-subagent-and-timeline"
                                 | "r44-native-task-workspace-siblings"
+                                | "r45-native-task-workspace-siblings"
                         )))
                 || (suffix == "task-workspace-completed-delivery"
-                    && v == "r44-native-task-workspace-siblings")
+                    && matches!(
+                        v.as_str(),
+                        "r44-native-task-workspace-siblings" | "r45-native-task-workspace-siblings"
+                    ))
                 || v == format!("r34-{suffix}")
                 || v == format!("r28-{suffix}")
                 || v == format!("r29-{suffix}")

@@ -340,6 +340,22 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let fields = super::runtime_fields::RuntimeFields::new(&initial);
     provide_context(fields);
     let notice_bus = super::controls::NoticeBus::provide();
+    {
+        let last_review_seq = signal(0u64);
+        effect(move || {
+            let notice = fields.live.with(|s| s.checkout_review_notice.clone());
+            if let Some((seq, msg, is_err)) = notice
+                && seq > last_review_seq.get_untracked()
+            {
+                last_review_seq.set(seq);
+                if is_err {
+                    notice_bus.warning(msg, None);
+                } else {
+                    notice_bus.success(msg);
+                }
+            }
+        });
+    }
     super::conversation::cards::provide_drafts();
     let sizes = super::conversation::markdown::ChatSizes(signal((
         initial.settings_state.body_font_size,

@@ -195,6 +195,8 @@ pub struct RuntimeSnapshot {
     pub checked_turns: HashMap<String, delivery::Recovery>,
     pub fenced_checkouts: HashMap<String, Vec<serde_json::Value>>,
     pub checkout_reply: Option<(String, serde_json::Value)>,
+    pub checkout_review_notice: Option<(u64, String, bool)>,
+    pub settings_domain_errors: std::collections::BTreeMap<String, String>,
     pub model_feedback: HashMap<String, serde_json::Value>,
     pub projections: Shard<ProjectionSnapshot>,
     pub conversations: Shard<ConversationThreadState>,
@@ -334,6 +336,8 @@ impl Default for RuntimeSnapshot {
             checked_turns: HashMap::new(),
             fenced_checkouts: Default::default(),
             checkout_reply: None,
+            checkout_review_notice: None,
+            settings_domain_errors: std::collections::BTreeMap::new(),
             model_feedback: Default::default(),
             projections: Default::default(),
             conversations: Default::default(),
@@ -668,6 +672,9 @@ pub enum AppCommand {
     SetCapabilitiesOpen(bool),
     HydrateWave4Domains,
     RefreshSettingsIfStale,
+    RefreshSettings,
+    DismissSettingsDomainError(String),
+    DismissCommandError,
     SaveFullSettings(FullSettingsState),
     SavePreferencesAt {
         seq: u64,
@@ -2109,15 +2116,106 @@ impl RuntimeBridge {
                                         remove_checkout(&rpc,&bridge,&ws,&id,action,request).await;
                                     }
                                     Some(AppCommand::ReviewWorkerExit(ws,id,sessions))=>{
-                                        for session in sessions {
-                                            match rpc.review_worker_exit(&ws,&session).await {
-                                                Ok(v) if v.ok => {},
-                                                _=>failed("尚未核实执行退出，目录继续隔离","Exit could not be verified. Isolation remains in place.")
+                                        static REVIEW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                                        let mut ok_count = 0usize;
+                                        let mut fail_count = 0usize;
+                                        let mut fail_reasons = Vec::new();
+                                        let session_count = sessions.len();
+                                        for session in &sessions {
+                                            match rpc.review_worker_exit(&ws, session).await {
+                                                Ok(v) if v.ok => {
+                                                    ok_count += 1;
+                                                }
+                                                Ok(v) => {
+                                                    fail_count += 1;
+                                                    if let Some(reason) = v.reason.or(v.code).filter(|s| !s.trim().is_empty()) {
+                                                        fail_reasons.push(reason);
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    fail_count += 1;
+                                                    fail_reasons.push(delivery::error(&e, true));
+                                                }
                                             }
                                         }
-                                        if id.is_empty(){refresh_checkouts(&rpc,&bridge,&ws).await;}
-                                        if !id.is_empty(){hydrate_matter_detail(&rpc,&bridge,&ws,&id).await;}
-                                        hydrate_single_projection(&rpc,&bridge,&ws).await;
+                                        // Unconditionally refresh checkouts so candidates with a non-empty `matterId`
+                                        // update immediately after review (r45 Chain F).
+                                        refresh_checkouts(&rpc, &bridge, &ws).await;
+                                        if !id.is_empty() {
+                                            hydrate_matter_detail(&rpc, &bridge, &ws, &id).await;
+                                        }
+                                        hydrate_single_projection(&rpc, &bridge, &ws).await;
+                                        let seq = REVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        let refreshed = bridge.snapshot().fenced_checkouts.get(&ws).and_then(|rows| {
+                                            rows.iter().find(|r| {
+                                                (!id.is_empty() && r["matterId"].as_str() == Some(id.as_str()))
+                                                    || sessions.iter().any(|sid| {
+                                                        r["fenceSessionIds"]
+                                                            .as_array()
+                                                            .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(sid.as_str())))
+                                                    })
+                                            }).cloned()
+                                        });
+                                        let zh = bridge.snapshot().locale.starts_with("zh");
+                                        let (msg, is_err) = if let Some(row) = refreshed {
+                                            if row["canOwnerManualClear"] == true {
+                                                let txt = if zh {
+                                                    "复核完成：已无运行占用，可安全清理或解除记录"
+                                                } else {
+                                                    "Review complete: no live usage remains. Safe to clear."
+                                                };
+                                                (txt.to_owned(), false)
+                                            } else {
+                                                let mut blockers = Vec::new();
+                                                if row["activeRunPresent"] == true {
+                                                    blockers.push(if zh { "活跃运行" } else { "active run" });
+                                                }
+                                                if row["liveProcessDetected"] == true {
+                                                    blockers.push(if zh { "存活进程" } else { "live process" });
+                                                }
+                                                if let Some(ports) = row["listeningPorts"].as_array().filter(|p| !p.is_empty()) {
+                                                    let plist: Vec<String> = ports.iter().filter_map(|p| p.as_u64().map(|n| n.to_string())).take(4).collect();
+                                                    if !plist.is_empty() {
+                                                        blockers.push(if zh { "监听端口" } else { "listening ports" });
+                                                    }
+                                                }
+                                                if blockers.is_empty() && row["legacyMissingProof"] == true {
+                                                    blockers.push(if zh { "缺少退出证明" } else { "missing exit proof" });
+                                                }
+                                                let detail = if !blockers.is_empty() {
+                                                    blockers.join(if zh { "、" } else { ", " })
+                                                } else if !fail_reasons.is_empty() {
+                                                    fail_reasons.join(" / ")
+                                                } else if zh {
+                                                    "仍需核实退出状态".into()
+                                                } else {
+                                                    "exit verification pending".into()
+                                                };
+                                                let txt = if zh {
+                                                    format!("复核完成：仍受 {detail} 阻塞，目录保持隔离")
+                                                } else {
+                                                    format!("Review complete: still blocked by {detail}. Isolation remains.")
+                                                };
+                                                (txt, true)
+                                            }
+                                        } else if fail_count == 0 && (ok_count > 0 || session_count == 0) {
+                                            let txt = if zh {
+                                                "复核完成：已解除占用并刷新列表"
+                                            } else {
+                                                "Review complete: clearance verified and list refreshed."
+                                            };
+                                            (txt.to_owned(), false)
+                                        } else {
+                                            let txt = if zh {
+                                                "尚未核实执行退出，目录继续隔离"
+                                            } else {
+                                                "Exit could not be verified. Isolation remains in place."
+                                            };
+                                            (txt.to_owned(), true)
+                                        };
+                                        bridge.update_snapshot(|s| {
+                                            s.checkout_review_notice = Some((seq, msg, is_err));
+                                        });
                                     }
                                     Some(AppCommand::ForceCloseMatter {
                                         expected_revision,

@@ -1643,11 +1643,12 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         );
         let trace_wide = capture_suite == "process-wide-canvas";
         if scenes {
-            if spec.key == "paper"
-                && matches!(
-                    capture_suite.as_str(),
-                    "r29-matter-wide-dual" | "r28-matter-detail-collab-wide"
-                )
+            if capture_suite == "r45-native-matter-wide-expanded"
+                || (spec.key == "paper"
+                    && matches!(
+                        capture_suite.as_str(),
+                        "r29-matter-wide-dual" | "r28-matter-detail-collab-wide"
+                    ))
             {
                 assert!(composer_capture::operate(&view, &window, "展开为全宽"));
                 pump_run_loop(&app, Duration::from_millis(500));

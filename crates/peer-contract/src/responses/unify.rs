@@ -12,14 +12,14 @@ records! {
     ReadInputImageParams {workspace_id:String,blob_digest:String,mime_type:String} []
     ReadInputImageResult {ok:bool} [code:String,data_url:String]
     OwnerRemoveCheckoutParams {workspace_id:String,worktree_id:String,owner_confirmed_no_live_process:bool,allow_dirty:bool,remove_directory:bool} []
-    FencedCheckoutCandidate {worktree_id:String} [short_id:String,worktree_path:String,workspace_id:String,path:String,branch:String,dirty:bool,reason:String,session_id:String,matter_id:String,matter_number:u64,matter_title:String,matter_status:String,matter_ids:Vec<String>,fence_session_ids:Vec<String>,fence_count:usize,legacy_missing_proof:bool,fence_reason_code:String,clear_mode:String,can_owner_manual_clear:bool,active_run_present:bool,blocked_reason:String,directory_exists:bool,ahead_count:u64,uncommitted_count:u64,directory_blocked_reason:String,git_state_unknown:bool,port_scan_unavailable:bool]
+    FencedCheckoutCandidate {worktree_id:String} [short_id:String,worktree_path:String,workspace_id:String,path:String,branch:String,dirty:bool,reason:String,session_id:String,matter_id:String,matter_number:u64,matter_title:String,matter_status:String,matter_ids:Vec<String>,fence_session_ids:Vec<String>,fence_count:usize,legacy_missing_proof:bool,fence_reason_code:String,clear_mode:String,can_owner_manual_clear:bool,active_run_present:bool,live_process_detected:bool,listening_ports:Vec<u16>,blocked_reason:String,directory_exists:bool,ahead_count:u64,uncommitted_count:u64,directory_blocked_reason:String,git_state_unknown:bool,port_scan_unavailable:bool]
     FencedCheckoutsResult {ok:bool} [code:String,candidates:Vec<FencedCheckoutCandidate>,items:Vec<FencedCheckoutCandidate>]
     OwnerCheckoutResult {ok:bool} [code:String,audit_ref:String,removed:bool,cleared:bool]
     RequestClaimClosureParams {workspace_id:String,session_id:String} [claim_id:String]
     ClaimClosureResult {ok:bool} [code:String,status:String,session_id:String,claim_id:String,reason:String]
     RebindFolderParams {workspace_id:String,workspace_path:String} []
     RebindFolderResult {ok:bool} [code:String,workspace_id:String,path:String,profile:BotProfileSummary]
-    MemoryCandidateRow {candidate_id:String} [topic:String,summary:String,confidence:String,confidence_label:String,revision:u64,status:String]
+    MemoryCandidateRow {} [candidate_id:String,id:String,action:String,text:String,topic:String,summary:String,confidence:String,confidence_label:String,revision:u64,status:String]
     MemoryCandidatesResult {ok:bool} [code:String,items:Vec<MemoryCandidateRow>,candidates:Vec<MemoryCandidateRow>]
     UninstallSkillParams {skill_id:String} [workspace_path:String,active_workspace:String]
     UninstallSkillResult {} [ok:bool,code:String,removed:bool,skill_id:String]
@@ -32,20 +32,27 @@ records! {
     WorkerModelSlot {} [model_id:String,reasoning_effort:String]
     WorkerModelSelection {} [worker:WorkerModelSlot]
     WorkerSessionOrigin {} [model_selection:WorkerModelSelection]
-    WorkerSessionView {session_id:String,workspace_id:String} [conversation_id:String,follow_up_epoch:u64,code:String,result_id:String,review_revision:i64,status:String,title:String,summary:String,matter_id:String,runtime_identity:crate::events::ActivityRuntimeIdentity,origin:WorkerSessionOrigin]
+    WorkerPlanStep {} [title:String,status:String,check:String,note:String]
+    WorkerWorkingPlan {} [epoch:u64,revision:u64,updated_at:String,summary:String,invariants:Vec<String>,completed:u64,total:u64,blocked:u64,steps:Vec<WorkerPlanStep>]
+    WorkerClaimClosure {} [closure_id:String,proof:String,at:String,reason:String,unknown_calls:Vec<String>]
+    WorkerRetainedUnknown {} [closure_id:String,proof:String,at:String,unknown_calls:Vec<String>]
+    WorkerCoordinationInfo {} [operation_id:String,action:String,phase:String,reason:String,goal_revision:u64]
+    WorkerVerificationProgress {} [continuation_id:String,started_at:String,last_progress_at:String,observation_count:u64,phase:String]
+    WorkerDeliveryBinding {} [worktree_path:String,baseline_commit:String,base_commit:String,target_branch:String,task_branch:String,target_workspace_path:String,requested_isolation:String,effective_isolation:String,repo_key:String,repo_common_dir:String,repo_root:String,base_ref:String,base_sha:String,execution_root:String,expected_target_tip:String,main_tree_dirty:bool]
+    WorkerSessionView {session_id:String,workspace_id:String} [conversation_id:String,follow_up_epoch:u64,code:String,result_id:String,review_revision:i64,status:String,phase:String,worker_phase:String,title:String,summary:String,matter_id:String,runtime_identity:crate::events::ActivityRuntimeIdentity,origin:WorkerSessionOrigin,working_plan:WorkerWorkingPlan,execution_claim_closure:WorkerClaimClosure,retained_unknowns:Vec<WorkerRetainedUnknown>,delivery_binding:WorkerDeliveryBinding,coordination:WorkerCoordinationInfo,verification_progress:WorkerVerificationProgress]
     BotSessionDetailResult {ok:bool} [code:String,session:WorkerSessionView]
     WorkerStreamFailure {} [cause_code:String,code:String,diagnostic_id:String,message:String]
-    WorkerSegmentArgs {} [command:String,path:String,pattern:String,query:String,action:String,summary:String]
+    WorkerSegmentError {} [code:String,message:String,recoverable:bool,detail:String,reason:String]
     WorkerSegmentOutput {} [dispatched:bool,code:String,reason:String,stdout:String,stderr:String]
     WorkerSegmentEvidence {} [dispatch_outcome:String]
-    WorkerSegmentResult {} [code:String,error:String,status:String,failed:bool,dispatched:bool,output:WorkerSegmentOutput,evidence:WorkerSegmentEvidence]
-    WorkerSegment {} [r#type:String,id:String,tool_call_id:String,tool:String,display_name:String,content:String,status:String,read_only:bool,failed:bool,retried:bool,duration_ms:u64,offset_ms:u64,args:WorkerSegmentArgs,result:WorkerSegmentResult,trace:crate::reply_trace::ReplyTraceTool]
+    WorkerSegmentResult {} [code:String,error:WorkerSegmentErrorOrText,status:String,reason:String,summary:String,tool:String,exit_code:i64,output_preview:String,touched_paths:Vec<String>,failed:bool,dispatched:bool,output:WorkerSegmentOutputOrText,evidence:WorkerSegmentEvidence]
+    WorkerSegment {} [r#type:String,id:String,tool_call_id:String,tool:String,display_name:String,content:String,status:String,read_only:bool,failed:bool,retried:bool,duration_ms:u64,offset_ms:u64,args:BTreeMap<String,WorkerSegmentArg>,result:WorkerSegmentResultOrText,trace:crate::reply_trace::ReplyTraceTool]
     ClassicConversationGetParams {id:String} [limit:u64,before:String,full:bool]
     ClassicConversationWindowMeta {id:String} [title:String,status:String,workspace_path:String]
-    ClassicConversationMessage {id:String,role:String} [turn_id:String,content:String,created_at:String,at:String,duration_ms:u64,status:String,live:bool,sender_role:String,sender_kind:String,interrupted:bool,stream_failure:WorkerStreamFailure,segments:Vec<WorkerSegment>,model_spans:Vec<crate::wire::SpanWire>,trace_model_spans:Vec<crate::wire::SpanWire>]
+    ClassicConversationMessage {id:String,role:String} [turn_id:String,content:String,created_at:crate::events::TimeStamp,at:crate::events::TimeStamp,duration_ms:u64,status:String,live:bool,sender_role:String,sender_kind:String,interrupted:bool,stream_failure:WorkerStreamFailure,segments:Vec<WorkerSegment>,model_spans:Vec<crate::wire::SpanWire>,trace_model_spans:Vec<crate::wire::SpanWire>]
     ClassicConversationWindow {} [meta:ClassicConversationWindowMeta,window:Vec<ClassicConversationMessage>,has_more:bool,cursor:String]
     ClassicChatReattachParams {} [conversation_id:String,stream_id:String]
-    ClassicChatReattachResult {} [conversation_id:String,stream_id:String,is_streaming:bool,assistant_message_id:String,turn_id:String,started_at:u64,created_at:u64,stream_revision:u64,accumulated_text:String,accumulated_thinking:String,segments:Vec<WorkerSegment>,terminal_status:String,interrupted:bool,stream_failure:WorkerStreamFailure,usage:crate::events::UsageTelemetryWire,lifetime_usage:crate::events::UsageTelemetryWire,error:String]
+    ClassicChatReattachResult {} [conversation_id:String,stream_id:String,is_streaming:bool,assistant_message_id:String,turn_id:String,started_at:i64,created_at:i64,stream_revision:u64,accumulated_text:String,accumulated_thinking:String,segments:Vec<WorkerSegment>,terminal_status:String,interrupted:bool,stream_failure:WorkerStreamFailure,usage:crate::events::UsageTelemetryWire,lifetime_usage:crate::events::UsageTelemetryWire,error:String]
     LoginPlanParams {instance_id:String,expected_revision:u64} []
     LoginPlanResult {instance_id:String,manifest_id:String,revision:u64,program:String} [args:Vec<String>,env:BTreeMap<String,String>]
     OpenLoginTerminalResult {opened:bool,revision:u64,requires_reprobe:bool} []
@@ -90,6 +97,38 @@ records! {
     DocumentRefLookupParams {} [reference:crate::params::DocumentRefInput,document_reference:crate::params::DocumentRefInput]
     ResolveDocumentResult {ok:bool} [target:String,root:String,code:String,status:String]
     ReadImageDataUrlResult {ok:bool} [status:String,data_url:String,code:String]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WorkerSegmentArg {
+    Text(String),
+    List(Vec<String>),
+    Number(serde_json::Number),
+    Flag(bool),
+    Null,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WorkerSegmentOutputOrText {
+    Text(String),
+    List(Vec<String>),
+    Object(WorkerSegmentOutput),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WorkerSegmentErrorOrText {
+    Text(String),
+    Object(WorkerSegmentError),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WorkerSegmentResultOrText {
+    Text(String),
+    Object(Box<WorkerSegmentResult>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

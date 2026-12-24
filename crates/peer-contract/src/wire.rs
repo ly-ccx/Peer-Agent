@@ -201,7 +201,7 @@ wire! {
     Settings{locale:Option<String>,reply_language:Option<String>,appearance:Option<Appearance>,local_access_level:Option<String>,git:Option<GitDefaults>,memory:Option<Memory>,update_channel:Option<String>,updates:Option<Updates>}
     Appearance{mode:Option<String>,glass_opacity:Option<i64>,body_font_size:Option<i64>,code_font_size:Option<i64>,diff_style:Option<String>,chat_ambient_style:Option<String>,chat_ambient_flow:Option<bool>}
     GitDefaults{default_worktree_base:Option<String>,default_base_branch:Option<String>,branch_prefix:Option<String>}
-    Memory{auto_curate:Option<bool>,auto_organize:Option<bool>,learn_preferences:Option<bool>,preference_learning:Option<bool>,markdown_dir:Option<String>}
+    Memory{auto_curate:Option<LenientBool>,auto_organize:Option<LenientBool>,learn_preferences:Option<LenientBool>,preference_learning:Option<LenientBool>,markdown_dir:Option<String>}
     Updates{channel:Option<String>}
     GlobalRules{ok:Option<bool>,code:Option<String>,content:Option<String>,revision:Option<String>}
 }
@@ -249,6 +249,30 @@ records! {
     UsageInterruption {} [kind:String,status:String,at:String,reason:String,source:String,message:String]
     LocalLayer {source:String,observation:UsageLayer} []
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LenientBool {
+    Flag(bool),
+    Text(String),
+}
+impl LenientBool {
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Flag(b) => Some(*b),
+            Self::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "yes" | "1" | "on" => Some(true),
+                "false" | "no" | "0" | "off" => Some(false),
+                _ => None,
+            },
+        }
+    }
+}
+impl From<bool> for LenientBool {
+    fn from(b: bool) -> Self {
+        Self::Flag(b)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LocalUsage {

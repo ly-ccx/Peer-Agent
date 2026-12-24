@@ -61,6 +61,7 @@ pub struct PeerButton {
     padding_x: Option<f32>,
     radius: Option<f32>,
     fill_width: bool,
+    align_start: bool,
     on_press: Option<Rc<dyn Fn()>>,
 }
 
@@ -125,6 +126,7 @@ impl PeerButton {
             padding_x: None,
             radius: None,
             fill_width: false,
+            align_start: false,
             on_press: None,
         }
     }
@@ -186,6 +188,11 @@ impl PeerButton {
 
     pub fn fill_width(mut self) -> Self {
         self.fill_width = true;
+        self
+    }
+
+    pub fn align_start(mut self) -> Self {
+        self.align_start = true;
         self
     }
 
@@ -260,7 +267,7 @@ impl PeerButton {
 
         btn = match variant {
             PeerButtonVariant::Primary => btn
-                .when(!self.fill_width, View::self_start)
+                .when(!self.fill_width && self.align_start, View::self_start)
                 .when(self.fill_width, View::w_full)
                 .h(px(self.height.unwrap_or(32.0)))
                 .px(px(self.padding_x.unwrap_or(12.0)))
@@ -274,7 +281,7 @@ impl PeerButton {
                     if reduced() { s } else { s.scale(0.975) }
                 }),
             PeerButtonVariant::Secondary => btn
-                .when(!self.fill_width, View::self_start)
+                .when(!self.fill_width && self.align_start, View::self_start)
                 .when(self.fill_width, View::w_full)
                 .h(px(self.height.unwrap_or(32.0)))
                 .px(px(self.padding_x.unwrap_or(12.0)))
@@ -295,7 +302,7 @@ impl PeerButton {
                     if reduced() { s } else { s.scale(0.98) }
                 }),
             PeerButtonVariant::Ghost => btn
-                .when(!self.fill_width, View::self_start)
+                .when(!self.fill_width && self.align_start, View::self_start)
                 .when(self.fill_width, View::w_full)
                 .h(px(self.height.unwrap_or(30.0)))
                 .px(px(self.padding_x.unwrap_or(10.0)))
@@ -316,7 +323,7 @@ impl PeerButton {
                     if reduced() { s } else { s.scale(0.98) }
                 }),
             PeerButtonVariant::Danger => btn
-                .when(!self.fill_width, View::self_start)
+                .when(!self.fill_width && self.align_start, View::self_start)
                 .when(self.fill_width, View::w_full)
                 .h(px(self.height.unwrap_or(32.0)))
                 .px(px(self.padding_x.unwrap_or(12.0)))

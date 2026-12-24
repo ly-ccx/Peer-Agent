@@ -597,9 +597,7 @@ pub fn decode_read_conversation(page: ConversationPage) -> ReadConversationRespo
             .created_at
             .map(|t| match t {
                 peer_contract::events::TimeStamp::Iso(s) => crate::local_time::display(&s),
-                peer_contract::events::TimeStamp::Epoch(n) => {
-                    crate::local_time::display(&n.to_string())
-                }
+                other => crate::local_time::display(&other.as_display_string()),
             })
             .unwrap_or_default();
         messages.push(ConversationMessage {

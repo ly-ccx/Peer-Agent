@@ -38,6 +38,7 @@ pub(super) fn live(
     let bridge = use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
     let mut events = bridge.stream_updates.subscribe();
     let transcript = signal(Transcript::default());
+    let live_warning = signal(None::<String>);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<bool>(1);
     let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
     cleanup(move || {
@@ -59,7 +60,7 @@ pub(super) fn live(
                     None => return,
                 };
                 match result {
-                    Ok((s, page, tail)) => {
+                    Ok((s, page, tail, warn)) => {
                         cid =
                             serde_json::from_value::<peer_contract::responses::WorkerSessionView>(
                                 s.clone(),
@@ -69,8 +70,9 @@ pub(super) fn live(
                         if !session.try_set(s) {
                             return;
                         }
-                        let finished = only_tail && tail["isStreaming"] != true;
+                        let finished = only_tail && warn.is_none() && tail["isStreaming"] != true;
                         next.apply(page, tail, before.is_some());
+                        let _ = live_warning.try_set(warn);
                         if finished {
                             if !transcript.try_set(next) {
                                 return;
@@ -80,8 +82,14 @@ pub(super) fn live(
                         }
                     }
                     Err(e) => {
-                        next.error = Some(e.into());
-                        let _ = session.try_set(Value::Null);
+                        if next.rows.is_empty() && next.live.is_none() {
+                            next.error = Some(e);
+                            let _ = session.try_set(Value::Null);
+                            let _ = live_warning.try_set(None);
+                        } else {
+                            // Keep already-loaded history visible on transient refresh errors.
+                            let _ = live_warning.try_set(Some(e));
+                        }
                     }
                 }
                 if !transcript.try_set(next) {
@@ -171,6 +179,37 @@ pub(super) fn live(
         .flex_1()
         .min_h_0()
         .relative()
+        .child(dynamic(move || {
+            live_warning.get().map_or_else(view, |warn| {
+                let zh = strings.locale.is_zh();
+                let p = theme.get().palette();
+                let safe = sanitize_error_reason(&warn);
+                view()
+                    .test_id("worker-live-warning")
+                    .w_full()
+                    .px(px(24.))
+                    .py(px(6.))
+                    .items_center()
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(720.))
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(crate::ui::theme::RADIUS_CHIP))
+                            .bg(p.state_warn_soft)
+                            .child(
+                                text(if zh {
+                                    format!("实时连接暂不可用，已展示历史记录：{safe}")
+                                } else {
+                                    format!("Live stream unavailable; showing history: {safe}")
+                                })
+                                .text_size(px(11.5))
+                                .text_color(p.graphite_base),
+                            ),
+                    )
+            })
+        }))
         .child(feed.flex_1().min_h_0().w_full())
         .child(dynamic(move || {
             let retry = retry.clone();

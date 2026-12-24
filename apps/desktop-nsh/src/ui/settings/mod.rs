@@ -263,6 +263,15 @@ pub fn settings_center_view(
         });
     }
     let open_providers_req = Rc::clone(&request_nav);
+    let settings_scroll = nsh_core::element::element_ref();
+    if crate::ui::surface_effects::capture()
+        && std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref()
+            == Ok("r45-native-settings-usage-bottom")
+    {
+        let _task = set_timeout(std::time::Duration::from_millis(120), move || {
+            settings_scroll.scroll_to_end(false);
+        });
+    }
     let content_card = view()
         .bg(move || theme.get().palette().paper_sheet)
         .flex_1()
@@ -270,216 +279,236 @@ pub fn settings_center_view(
         .h_full()
         .flex_col()
         .child(
-            scroll().flex_1().w_full().child(
-                // 100% FULL-WIDTH content paper surface: padding 28pt 32pt 36pt,
-                // STRICTLY ZERO max-width centering and ZERO left/right black gutters!
-                view()
-                    .w_full()
-                    .bind_opacity(&crate::ui::motion::tab(move || active_section.get()))
-                    .pt(px(SETTINGS_CONTENT_PAD_TOP))
-                    .px(px(SETTINGS_CONTENT_PAD_X))
-                    .pb(px(SETTINGS_CONTENT_PAD_BOTTOM))
-                    .child(dynamic(move || {
-                        let sec = active_section.get();
-                        let mut snap = snapshot.get_untracked();
-                        match sec {
-                            SettingsSection::Providers => {
-                                (snap.providers, snap.oauth_session) = providers.get()
+            scroll()
+                .flex_1()
+                .w_full()
+                .element_ref(&settings_scroll)
+                .child(
+                    // 100% FULL-WIDTH content paper surface: padding 28pt 32pt 36pt,
+                    // STRICTLY ZERO max-width centering and ZERO left/right black gutters!
+                    view()
+                        .w_full()
+                        .bind_opacity(&crate::ui::motion::tab(move || active_section.get()))
+                        .pt(px(SETTINGS_CONTENT_PAD_TOP))
+                        .px(px(SETTINGS_CONTENT_PAD_X))
+                        .pb(px(SETTINGS_CONTENT_PAD_BOTTOM))
+                        .child(dynamic(move || {
+                            let sec = active_section.get();
+                            let mut snap = snapshot.get_untracked();
+                            match sec {
+                                SettingsSection::Providers => {
+                                    (snap.providers, snap.oauth_session) = providers.get()
+                                }
+                                SettingsSection::Rules => {
+                                    (snap.security_state, snap.os_permissions) = security.get()
+                                }
+                                SettingsSection::Remote => snap.remote_access = remote.get(),
+                                SettingsSection::Updates => {
+                                    (
+                                        snap.update_center,
+                                        snap.updater_state,
+                                        snap.os_permissions,
+                                        snap.server_version,
+                                    ) = updates.get()
+                                }
+                                _ => {}
                             }
-                            SettingsSection::Rules => {
-                                (snap.security_state, snap.os_permissions) = security.get()
-                            }
-                            SettingsSection::Remote => snap.remote_access = remote.get(),
-                            SettingsSection::Updates => {
-                                (
+                            let locale = Locale::from_code(&snap.locale);
+                            let zh = locale.is_zh();
+
+                            match sec {
+                                SettingsSection::General => general_settings_view(
+                                    theme,
+                                    zh,
+                                    draft,
+                                    editing,
+                                    locate_git.get(),
+                                    Rc::clone(&cbs_content.on_set_locale),
+                                    save.clone(),
+                                    Rc::clone(&cbs_content.on_open_archive),
+                                ),
+                                SettingsSection::Appearance => appearance_settings_view(
+                                    theme,
+                                    glass_opacity,
+                                    slider_pending,
+                                    snapshot,
+                                    zh,
+                                    draft,
+                                    editing,
+                                    Rc::clone(&cbs_content.on_set_theme),
+                                    save.clone(),
+                                ),
+                                SettingsSection::Instructions => instructions_settings_view(
+                                    theme,
+                                    zh,
+                                    draft,
+                                    editing,
+                                    save.clone(),
+                                ),
+                                SettingsSection::Shortcuts => shortcuts_settings_view(
+                                    theme,
+                                    zh,
+                                    draft,
+                                    editing,
+                                    recording_shortcut,
+                                    save.clone(),
+                                ),
+                                SettingsSection::Runtimes => {
+                                    let to_providers = Rc::clone(&open_providers_req);
+                                    let provider_models: usize = model_count.get();
+                                    runtimes_settings_view(
+                                        theme,
+                                        zh,
+                                        fields.directory.get(),
+                                        provider_models,
+                                        airspace,
+                                        new_bot_defaults(
+                                            theme,
+                                            locale,
+                                            fields.routing.get_untracked(),
+                                            fields.catalog.get_untracked(),
+                                            airspace,
+                                            Rc::clone(&cbs_content.on_update_routing),
+                                        ),
+                                        RuntimesCallbacks {
+                                            on_set_default: Rc::clone(
+                                                &cbs_content.on_set_default_runtime,
+                                            ),
+                                            on_probe: Rc::clone(&cbs_content.on_probe_runtime),
+                                            on_install_managed: Rc::clone(
+                                                &cbs_content.on_install_runtime,
+                                            ),
+                                            on_release_pool: Rc::clone(
+                                                &cbs_content.on_release_runtime_pool,
+                                            ),
+                                            on_open_providers: Rc::new(move || {
+                                                to_providers(NavigationTarget::SwitchSection(
+                                                    SettingsSection::Providers,
+                                                ));
+                                            }),
+                                        },
+                                    )
+                                }
+                                SettingsSection::Providers => providers_settings_view(
+                                    theme,
+                                    zh,
+                                    snap.providers,
+                                    snap.oauth_session,
+                                    dirty,
+                                    airspace,
+                                    webview_available_override,
+                                    ProvidersCallbacks {
+                                        on_save_provider: Rc::clone(&cbs_content.on_save_provider),
+                                        on_remove_provider: Rc::clone(
+                                            &cbs_content.on_remove_provider,
+                                        ),
+                                        on_test_provider: Rc::clone(&cbs_content.on_test_provider),
+                                        on_add_model: Rc::clone(&cbs_content.on_add_provider_model),
+                                        on_remove_model: Rc::clone(
+                                            &cbs_content.on_remove_provider_model,
+                                        ),
+                                        on_set_default_model: Rc::clone(
+                                            &cbs_content.on_set_default_provider_model,
+                                        ),
+                                        on_fetch_models: Rc::clone(
+                                            &cbs_content.on_fetch_provider_models,
+                                        ),
+                                        on_start_oauth: Rc::clone(&cbs_content.on_start_oauth),
+                                        on_submit_oauth_code: Rc::clone(
+                                            &cbs_content.on_submit_oauth_code,
+                                        ),
+                                        on_cancel_oauth: Rc::clone(&cbs_content.on_cancel_oauth),
+                                        on_save_budget: Rc::clone(&cbs_content.on_save_budget),
+                                    },
+                                ),
+                                SettingsSection::Usage => usage_settings_view(
+                                    theme,
+                                    zh,
+                                    computed(move || fields.live.with(|s| s.usage_state.clone())),
+                                    snap.bots
+                                        .iter()
+                                        .map(|b| (b.bot_id.clone(), b.profile.display_name.clone()))
+                                        .collect(),
+                                ),
+                                SettingsSection::Rules => security_settings_view(
+                                    theme,
+                                    zh,
+                                    snap.security_state,
+                                    SecurityCallbacks {
+                                        guide: (snap.os_permissions.platform == "macos").then(
+                                            || {
+                                                let cb = cbs_content.on_fda_action.clone();
+                                                let permissions = snap.os_permissions;
+                                                Rc::new(move || {
+                                                    let cb = cb.clone();
+                                                    super::fda_guide::fda_drag_guide_card(
+                                                        &permissions,
+                                                        theme.get(),
+                                                        zh,
+                                                        false,
+                                                        move |a| cb(a),
+                                                    )
+                                                })
+                                                    as Rc<dyn Fn() -> View>
+                                            },
+                                        ),
+                                        on_toggle_computer_use: Rc::clone(
+                                            &cbs_content.on_toggle_computer_use,
+                                        ),
+                                        on_set_emergency_hotkey: Rc::clone(
+                                            &cbs_content.on_set_emergency_hotkey,
+                                        ),
+                                        on_trigger_emergency_stop: Rc::clone(
+                                            &cbs_content.on_trigger_emergency_stop,
+                                        ),
+                                        on_revoke_rule: Rc::clone(
+                                            &cbs_content.on_revoke_vault_rule,
+                                        ),
+                                    },
+                                ),
+                                SettingsSection::Remote => remote_settings_view(
+                                    theme,
+                                    zh,
+                                    snap.remote_access,
+                                    dirty,
+                                    RemoteAccessCallbacks {
+                                        on_update_config: Rc::clone(&cbs_content.on_update_remote),
+                                        on_create_pairing: Rc::clone(
+                                            &cbs_content.on_create_pairing,
+                                        ),
+                                        on_revoke_device: Rc::clone(
+                                            &cbs_content.on_revoke_remote_device,
+                                        ),
+                                    },
+                                ),
+                                SettingsSection::Updates => updates_settings_view(
+                                    theme,
+                                    zh,
                                     snap.update_center,
                                     snap.updater_state,
                                     snap.os_permissions,
                                     snap.server_version,
-                                ) = updates.get()
-                            }
-                            _ => {}
-                        }
-                        let locale = Locale::from_code(&snap.locale);
-                        let zh = locale.is_zh();
-
-                        match sec {
-                            SettingsSection::General => general_settings_view(
-                                theme,
-                                zh,
-                                draft,
-                                editing,
-                                locate_git.get(),
-                                Rc::clone(&cbs_content.on_set_locale),
-                                save.clone(),
-                                Rc::clone(&cbs_content.on_open_archive),
-                            ),
-                            SettingsSection::Appearance => appearance_settings_view(
-                                theme,
-                                glass_opacity,
-                                slider_pending,
-                                snapshot,
-                                zh,
-                                draft,
-                                editing,
-                                Rc::clone(&cbs_content.on_set_theme),
-                                save.clone(),
-                            ),
-                            SettingsSection::Instructions => {
-                                instructions_settings_view(theme, zh, draft, editing, save.clone())
-                            }
-                            SettingsSection::Shortcuts => shortcuts_settings_view(
-                                theme,
-                                zh,
-                                draft,
-                                editing,
-                                recording_shortcut,
-                                save.clone(),
-                            ),
-                            SettingsSection::Runtimes => {
-                                let to_providers = Rc::clone(&open_providers_req);
-                                let provider_models: usize = model_count.get();
-                                runtimes_settings_view(
-                                    theme,
-                                    zh,
-                                    fields.directory.get(),
-                                    provider_models,
-                                    airspace,
-                                    new_bot_defaults(
-                                        theme,
-                                        locale,
-                                        fields.routing.get_untracked(),
-                                        fields.catalog.get_untracked(),
-                                        airspace,
-                                        Rc::clone(&cbs_content.on_update_routing),
-                                    ),
-                                    RuntimesCallbacks {
-                                        on_set_default: Rc::clone(
-                                            &cbs_content.on_set_default_runtime,
+                                    UpdatesCallbacks {
+                                        on_set_channel: Rc::clone(
+                                            &cbs_content.on_set_update_channel,
                                         ),
-                                        on_probe: Rc::clone(&cbs_content.on_probe_runtime),
-                                        on_install_managed: Rc::clone(
-                                            &cbs_content.on_install_runtime,
+                                        on_auto_check: Rc::clone(&cbs_content.on_auto_check),
+                                        on_check_updates: Rc::clone(&cbs_content.on_check_updates),
+                                        on_download_update: Rc::clone(
+                                            &cbs_content.on_download_update,
                                         ),
-                                        on_release_pool: Rc::clone(
-                                            &cbs_content.on_release_runtime_pool,
+                                        on_install_and_restart: Rc::clone(
+                                            &cbs_content.on_install_and_restart,
                                         ),
-                                        on_open_providers: Rc::new(move || {
-                                            to_providers(NavigationTarget::SwitchSection(
-                                                SettingsSection::Providers,
-                                            ));
-                                        }),
+                                        on_fda_action: Rc::clone(&cbs_content.on_fda_action),
+                                        on_export_diagnostics: Rc::clone(
+                                            &cbs_content.on_export_diagnostics,
+                                        ),
                                     },
-                                )
+                                ),
                             }
-                            SettingsSection::Providers => providers_settings_view(
-                                theme,
-                                zh,
-                                snap.providers,
-                                snap.oauth_session,
-                                dirty,
-                                airspace,
-                                webview_available_override,
-                                ProvidersCallbacks {
-                                    on_save_provider: Rc::clone(&cbs_content.on_save_provider),
-                                    on_remove_provider: Rc::clone(&cbs_content.on_remove_provider),
-                                    on_test_provider: Rc::clone(&cbs_content.on_test_provider),
-                                    on_add_model: Rc::clone(&cbs_content.on_add_provider_model),
-                                    on_remove_model: Rc::clone(
-                                        &cbs_content.on_remove_provider_model,
-                                    ),
-                                    on_set_default_model: Rc::clone(
-                                        &cbs_content.on_set_default_provider_model,
-                                    ),
-                                    on_fetch_models: Rc::clone(
-                                        &cbs_content.on_fetch_provider_models,
-                                    ),
-                                    on_start_oauth: Rc::clone(&cbs_content.on_start_oauth),
-                                    on_submit_oauth_code: Rc::clone(
-                                        &cbs_content.on_submit_oauth_code,
-                                    ),
-                                    on_cancel_oauth: Rc::clone(&cbs_content.on_cancel_oauth),
-                                    on_save_budget: Rc::clone(&cbs_content.on_save_budget),
-                                },
-                            ),
-                            SettingsSection::Usage => usage_settings_view(
-                                theme,
-                                zh,
-                                computed(move || fields.live.with(|s| s.usage_state.clone())),
-                                snap.bots
-                                    .iter()
-                                    .map(|b| (b.bot_id.clone(), b.profile.display_name.clone()))
-                                    .collect(),
-                            ),
-                            SettingsSection::Rules => security_settings_view(
-                                theme,
-                                zh,
-                                snap.security_state,
-                                SecurityCallbacks {
-                                    guide: (snap.os_permissions.platform == "macos").then(|| {
-                                        let cb = cbs_content.on_fda_action.clone();
-                                        let permissions = snap.os_permissions;
-                                        Rc::new(move || {
-                                            let cb = cb.clone();
-                                            super::fda_guide::fda_drag_guide_card(
-                                                &permissions,
-                                                theme.get(),
-                                                zh,
-                                                false,
-                                                move |a| cb(a),
-                                            )
-                                        })
-                                            as Rc<dyn Fn() -> View>
-                                    }),
-                                    on_toggle_computer_use: Rc::clone(
-                                        &cbs_content.on_toggle_computer_use,
-                                    ),
-                                    on_set_emergency_hotkey: Rc::clone(
-                                        &cbs_content.on_set_emergency_hotkey,
-                                    ),
-                                    on_trigger_emergency_stop: Rc::clone(
-                                        &cbs_content.on_trigger_emergency_stop,
-                                    ),
-                                    on_revoke_rule: Rc::clone(&cbs_content.on_revoke_vault_rule),
-                                },
-                            ),
-                            SettingsSection::Remote => remote_settings_view(
-                                theme,
-                                zh,
-                                snap.remote_access,
-                                dirty,
-                                RemoteAccessCallbacks {
-                                    on_update_config: Rc::clone(&cbs_content.on_update_remote),
-                                    on_create_pairing: Rc::clone(&cbs_content.on_create_pairing),
-                                    on_revoke_device: Rc::clone(
-                                        &cbs_content.on_revoke_remote_device,
-                                    ),
-                                },
-                            ),
-                            SettingsSection::Updates => updates_settings_view(
-                                theme,
-                                zh,
-                                snap.update_center,
-                                snap.updater_state,
-                                snap.os_permissions,
-                                snap.server_version,
-                                UpdatesCallbacks {
-                                    on_set_channel: Rc::clone(&cbs_content.on_set_update_channel),
-                                    on_auto_check: Rc::clone(&cbs_content.on_auto_check),
-                                    on_check_updates: Rc::clone(&cbs_content.on_check_updates),
-                                    on_download_update: Rc::clone(&cbs_content.on_download_update),
-                                    on_install_and_restart: Rc::clone(
-                                        &cbs_content.on_install_and_restart,
-                                    ),
-                                    on_fda_action: Rc::clone(&cbs_content.on_fda_action),
-                                    on_export_diagnostics: Rc::clone(
-                                        &cbs_content.on_export_diagnostics,
-                                    ),
-                                },
-                            ),
-                        }
-                    })),
-            ),
+                        })),
+                ),
         );
 
     view()
@@ -510,6 +539,28 @@ pub fn settings_center_view(
         })
         .child(dynamic(move || {
             let error = fields.error.get();
+            let current_sec = active_section.get();
+            let domain_err = fields.live.with(|s| {
+                let keys: &[&str] = match current_sec {
+                    SettingsSection::General
+                    | SettingsSection::Appearance
+                    | SettingsSection::Shortcuts => &["settings"],
+                    SettingsSection::Instructions => &["settings", "global_rules"],
+                    SettingsSection::Runtimes => &["routing"],
+                    SettingsSection::Providers => &["providers", "catalog", "routing"],
+                    SettingsSection::Rules => {
+                        &["sandbox", "sandbox_hooks", "vault_rules", "computer_use"]
+                    }
+                    SettingsSection::Usage | SettingsSection::Remote | SettingsSection::Updates => {
+                        &[]
+                    }
+                };
+                keys.iter().find_map(|k| {
+                    s.settings_domain_errors
+                        .get(*k)
+                        .map(|m| ((*k).to_owned(), m.clone()))
+                })
+            });
             let saved = snapshot.with(|s| s.settings_saved);
             let pal = theme.get().palette();
             let mut feedback = view()
@@ -519,22 +570,78 @@ pub fn settings_center_view(
                 .rounded(px(crate::ui::theme::RADIUS_SHEET))
                 .overflow_hidden();
             if let Some(msg) = error {
-                feedback = feedback.child(
-                    text(msg)
-                        .px(px(14.))
-                        .py(px(8.))
-                        .bg(pal.paper_raised)
-                        .text_color(pal.state_danger),
-                );
-                if outstanding.get().is_some() {
-                    let cb = retry.clone();
-                    feedback = feedback.flex_row().child(secondary_button(
+                let cb_retry = retry.clone();
+                let dispatch_dismiss = use_context::<super::shell_wave4::SettingsDispatch>();
+                let dispatch_retry = dispatch_dismiss.clone();
+                let has_pending = outstanding.get().is_some();
+                feedback = feedback
+                    .test_id("settings-error-banner")
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .bg(pal.paper_raised)
+                    .child(text(msg).text_color(pal.state_danger).text_size(px(12.)))
+                    .child(secondary_button(
                         theme,
                         if zh_init { "重试" } else { "Retry" },
                         None,
-                        move || cb(draft.get_untracked()),
-                    ));
-                }
+                        move || {
+                            if has_pending {
+                                cb_retry(draft.get_untracked());
+                            } else if let Some(ref d) = dispatch_retry {
+                                (d.0)(crate::state::AppCommand::RefreshSettings);
+                            }
+                        },
+                    ))
+                    .when_some(dispatch_dismiss, |v, d| {
+                        v.child(crate::ui::controls::icon_button(
+                            theme,
+                            crate::ui::icons::PeerIconName::Close,
+                            12.0,
+                            24.0,
+                            if zh_init { "关闭提示" } else { "Dismiss" },
+                            || false,
+                            move || (d.0)(crate::state::AppCommand::DismissCommandError),
+                        ))
+                    });
+            } else if let Some((dom_key, dom_msg)) = domain_err {
+                let dispatch_retry = use_context::<super::shell_wave4::SettingsDispatch>();
+                let dispatch_dismiss = dispatch_retry.clone();
+                let dk_dismiss = dom_key.clone();
+                feedback = feedback
+                    .test_id("settings-domain-error-banner")
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .bg(pal.paper_raised)
+                    .child(text(dom_msg).text_color(pal.state_warn).text_size(px(12.)))
+                    .when_some(dispatch_retry, |v, d| {
+                        v.child(secondary_button(
+                            theme,
+                            if zh_init { "重试" } else { "Retry" },
+                            None,
+                            move || (d.0)(crate::state::AppCommand::RefreshSettings),
+                        ))
+                    })
+                    .when_some(dispatch_dismiss, |v, d| {
+                        v.child(crate::ui::controls::icon_button(
+                            theme,
+                            crate::ui::icons::PeerIconName::Close,
+                            12.0,
+                            24.0,
+                            if zh_init { "关闭提示" } else { "Dismiss" },
+                            || false,
+                            move || {
+                                (d.0)(crate::state::AppCommand::DismissSettingsDomainError(
+                                    dk_dismiss.clone(),
+                                ))
+                            },
+                        ))
+                    });
             } else if outstanding.get().is_none()
                 && !editing.get()
                 && let Some(left) = saved

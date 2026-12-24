@@ -130,7 +130,13 @@ pub fn activity(
         let snap_wire = raw
             .as_ref()
             .and_then(|v| {
-                serde_json::from_value::<peer_contract::wire::UsageSnapshot>(v.clone()).ok()
+                match serde_json::from_value::<peer_contract::wire::UsageSnapshot>(v.clone()) {
+                    Ok(parsed) => Some(parsed),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "usage activity snapshot decode failed");
+                        None
+                    }
+                }
             })
             .unwrap_or_default();
         let mut out = project(
@@ -145,6 +151,46 @@ pub fn activity(
             out.data_source_note = "loading".into();
         }
         out
+    })
+}
+
+/// Independent 16-week (`112`-day, Monday-aligned) heatmap fetch so short top
+/// filters like `本周` (4 days) never collapse the calendar heatmap into 4 blocks.
+pub fn heatmap_16w(
+    usage: Memo<UnifiedUsageState>,
+    query: Memo<ActivityQuery>,
+    refresh: Signal<u64>,
+) -> Memo<Vec<crate::rpc::UsageHeatmapCell>> {
+    let data = signal(None);
+    let generation = signal(0u64);
+    effect(move || {
+        let mut req = query.get();
+        req.window = Some("16w");
+        let _ = refresh.get();
+        let id = generation.get_untracked() + 1;
+        generation.set(id);
+        let _read = spawn(async move {
+            let snap = RuntimeBridge::global().usage_activity(req).await;
+            if generation.try_get() == Some(id) && snap.is_some() {
+                let _ = data.try_set(snap);
+            }
+        });
+    });
+    computed(move || {
+        let base = usage.get();
+        if let Some(raw) = data.get()
+            && let Ok(snap_wire) = serde_json::from_value::<peer_contract::wire::UsageSnapshot>(raw)
+        {
+            let q = ActivityQuery {
+                window: Some("16w"),
+                ..Default::default()
+            };
+            let proj = project(&base, &snap_wire, &q, "byModel");
+            if !proj.heatmap.is_empty() {
+                return proj.heatmap;
+            }
+        }
+        base.heatmap
     })
 }
 
