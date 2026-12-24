@@ -209,13 +209,13 @@ mod tests {
                         json!({"ok":true,"logicalConversationId":"cid","messages":[{"id":"m","inputId":"i","role":"user","content":"hi"}]})
                     }
                     "project.bot.readProjectionV1" if msg["params"]["cursor"] == "older" => {
-                        json!({"logicalConversationId":"cid","snapshotSeq":46,"attempts":[{"inputId":"earlier","attemptId":"old","state":"effect_unknown","version":7,"actionIds":["verify"]}]})
+                        json!({"schemaVersion":1,"generation":1,"snapshotSeq":46,"logicalConversationId":"cid","segmentNo":1,"sourceWatermarks":{},"items":[],"attempts":[{"inputId":"earlier","attemptId":"old","state":"effect_unknown","version":7,"retryable":false,"actionIds":["verify"]}],"rail":[],"actions":[],"tombstones":[],"resetRequired":false})
                     }
                     "project.bot.readProjectionV1" if calls > 3 => {
-                        json!({"logicalConversationId":"cid","snapshotSeq":46,"nextCursor":"older","attempts":[{"inputId":"i","state":"queued"}],"actions":[{"kind":"reconcile","actionId":"verify","enabled":true,"subject":{"attemptId":"old"},"version":7}]})
+                        json!({"schemaVersion":1,"generation":1,"snapshotSeq":46,"logicalConversationId":"cid","segmentNo":1,"sourceWatermarks":{},"items":[],"attempts":[{"inputId":"i","attemptId":"a1","state":"queued","version":1,"retryable":false,"actionIds":[]},{"inputId":"earlier","attemptId":"old","state":"effect_unknown","version":7,"retryable":false,"actionIds":["verify"]}],"rail":[],"actions":[{"kind":"reconcile","actionId":"verify","display":{"zh":"核验","en":"Verify"},"target":"old","enabled":true,"subject":{"attemptId":"old"},"version":7,"priority":1}],"tombstones":[],"resetRequired":false})
                     }
                     "project.bot.readProjectionV1" => {
-                        json!({"logicalConversationId":"cid","snapshotSeq":45,"attempts":[{"inputId":"i","state":"queued"}]})
+                        json!({"schemaVersion":1,"generation":1,"snapshotSeq":45,"logicalConversationId":"cid","segmentNo":1,"sourceWatermarks":{},"items":[],"attempts":[{"inputId":"i","attemptId":"a1","state":"queued","version":1,"retryable":false,"actionIds":[]}],"rail":[],"actions":[],"tombstones":[],"resetRequired":false})
                     }
                     "settings.get" => json!({"locale":"zh-CN"}),
                     "workspace.list" => json!([]),

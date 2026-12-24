@@ -25,6 +25,67 @@ fn preview(
     guard: &BlockingAdmission,
 ) -> Result<Value, &'static str> {
     let mut out = full.clone();
+    let op = full["operation"].as_str().unwrap_or("snapshot");
+    if let Some(path) = path {
+        out["artifactPath"] = json!(path);
+        out["retrievalHint"] = json!({"tool":"read_file","path":path});
+    }
+    out["nativeContentRef"] = json!(reference);
+    out["retrieval"] = json!({"tool":"read_tool_result","arguments":{"reference":reference,"offset":0,"length":4096},"note":"Saved Git observation; read omitted entries from this immutable JSON, without rerunning Git."});
+
+    if !matches!(op, "snapshot" | "status" | "log") {
+        let array_key = match op {
+            "ls_tree" => Some("entries"),
+            "grep" => Some("matches"),
+            "worktree_list" => Some("worktrees"),
+            _ => None,
+        };
+        if let Some(key) = array_key
+            && let Some(arr) = out[key].as_array_mut()
+        {
+            arr.truncate(limit as usize);
+        }
+        loop {
+            guard.check().map_err(|e| e.0)?;
+            let array_cut = array_key.is_some_and(|key| {
+                out[key].as_array().map_or(0, Vec::len) < full[key].as_array().map_or(0, Vec::len)
+            });
+            let text_cut = out.get("content").and_then(Value::as_str).is_some_and(|c| {
+                full.get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|f| c.len() < f.len())
+            });
+            let cut = array_cut || text_cut || full["truncated"] == true;
+            out["contextPreviewTruncated"] = json!(cut);
+            if size(&out) <= 4000 {
+                break;
+            }
+            if let Some(key) = array_key
+                && let Some(arr) = out[key].as_array_mut().filter(|a| !a.is_empty())
+            {
+                arr.pop();
+                out["truncated"] = json!(true);
+            } else if let Some(text) = out
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                && !text.is_empty()
+            {
+                let target_units = (text.encode_utf16().count() * 2 / 3).min(2400);
+                out["content"] = json!(prefix(&text, target_units));
+                out["truncated"] = json!(true);
+                if out.get("content").and_then(Value::as_str) == Some(text.as_str()) {
+                    out["contextPreviewTruncated"] = json!(true);
+                    break;
+                }
+            } else {
+                out["contextPreviewTruncated"] = json!(true);
+                break;
+            }
+        }
+        return Ok(out);
+    }
+
     out["origin"] = json!(
         full["origin"]
             .as_array()
@@ -43,12 +104,6 @@ fn preview(
         out["status"]["truncated"] =
             json!(entries.len() < full["status"]["entries"].as_array().unwrap().len());
     }
-    if let Some(path) = path {
-        out["artifactPath"] = json!(path);
-        out["retrievalHint"] = json!({"tool":"read_file","path":path});
-    }
-    out["nativeContentRef"] = json!(reference);
-    out["retrieval"] = json!({"tool":"read_tool_result","arguments":{"reference":reference,"offset":0,"length":4096},"note":"Saved Git observation; read omitted entries from this immutable JSON, without rerunning Git."});
     loop {
         guard.check().map_err(|e| e.0)?;
         let cut = out["status"]["truncated"] == true

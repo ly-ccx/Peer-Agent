@@ -433,14 +433,21 @@ impl CapabilityProvider for FileProvider {
             string(&args, "path")?
         };
         let literal;
+        let read_roots = scope
+            .map(write_scope::WriteScope::read_roots)
+            .unwrap_or(&[]);
         let raw_path = if !operation.write() && !matter_alias(raw_path) {
-            literal = super::local_access::literal(&canonical_workspace, raw_path.trim())?;
+            literal = super::local_access::literal_in_roots(
+                &canonical_workspace,
+                raw_path.trim(),
+                read_roots,
+            )?;
             literal.to_str().ok_or(HostError("invalid_path"))?
         } else {
             raw_path
         };
-        let scope = scope.filter(|_| operation.write());
-        let path = if let Some(scope) = scope {
+        let write_scope = scope.filter(|_| operation.write());
+        let path = if let Some(scope) = write_scope {
             match scope.file(&canonical_workspace, raw_path) {
                 Ok(path) => path,
                 // Delivery checkouts never acquire a second write root, even
@@ -475,8 +482,16 @@ impl CapabilityProvider for FileProvider {
                     && mounted_attachment_read(root, Path::new(raw_path.trim()), allow_dir).as_ref()
                         == Some(&path)
             });
+        let mounted_verified_read_root = !operation.write()
+            && read_roots.iter().any(|root| {
+                let Ok(rel) = path.strip_prefix(root) else {
+                    return false;
+                };
+                rel.as_os_str().is_empty() || peer_policy::classify_path(rel).is_allowed()
+            });
         if !mounted
             && !mounted_attachment
+            && !mounted_verified_read_root
             && (self
                 .matter_root
                 .as_ref()
@@ -542,7 +557,7 @@ impl CapabilityProvider for FileProvider {
         }
         let external = operation.write()
             && !path.starts_with(&canonical_workspace)
-            && !scope.is_some_and(|s| s.contains(&path));
+            && !write_scope.is_some_and(|s| s.contains(&path));
         let file_review = if external {
             if review::candidate(&canonical_workspace, _home, raw_path, false)? != path {
                 return Err(HostError("write_scope_denied").into());
@@ -566,7 +581,7 @@ impl CapabilityProvider for FileProvider {
             snapshots: self.snapshots.clone(),
             target,
             file_review,
-            write_scope: scope.cloned(),
+            write_scope: write_scope.cloned(),
             port: None,
             #[cfg(feature = "test-fixtures")]
             test_root: _home.into(),

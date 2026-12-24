@@ -113,8 +113,10 @@ impl NativeProjectHost {
         let mut lines = vec![
             format!("只读熟悉「{display_name}」。"),
             "查看目录、AGENTS.md、脚本和最近提交。".to_owned(),
-            "只使用结构化文件读取与 git_query。不要使用 shell，不要写入、修改或执行会改变工作区的操作。".to_owned(),
-            "用 git_query 核对当前仓库身份、工作树和最近提交；非 Git 目录如实记录，不用旧分支/提交快照代替当前检查。".to_owned(),
+            "优先使用 git_query（snapshot/status/log/rev_parse/cat_file/ls_tree/show/diff/grep/worktree_list）、只读文件工具与受控只读沙箱 readonly_exec 完成排查；禁止写入、修改或执行会改变工作区的操作。".to_owned(),
+            "用 git_query 核对当前仓库身份、工作树、历史提交与同仓兄弟 worktree；非 Git 目录如实记录，不用旧分支/提交快照代替当前检查。".to_owned(),
+            peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE.to_owned(),
+            peer_policy::ANTI_LAZY_ESCALATION_RULE.to_owned(),
             "交付带证据引用的阅读结果；记忆是否写入由宿主按用户设置决定。无法核实的内容标为未知，并说明原因。".to_owned(),
             "本次目标是了解项目。发现缺陷或缺失文件也应先完成阅读报告，不要为新增修复、扩大检查或写入记忆要求用户选择。只有完成本次读取所必需且无法自行查明的决定才向用户提问。".to_owned(),
         ];

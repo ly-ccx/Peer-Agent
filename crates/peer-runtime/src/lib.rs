@@ -16,6 +16,7 @@ mod tool_result_content;
 mod turn_loop;
 
 pub mod access_policy;
+pub mod approval_kernel;
 pub mod canonical_history;
 pub mod context_accounting;
 pub mod context_handoff;

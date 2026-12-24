@@ -89,7 +89,10 @@ impl ReadOnlyExecKernel {
         cancel: &CancellationToken,
     ) -> ReadOnlyExecOutcome {
         if let peer_policy::CommandVerdict::Denied(code) =
-            peer_policy::classify_readonly_command(&req.command)
+            peer_policy::classify_readonly_command_with_roots(
+                &req.command,
+                &req.authorized_read_roots,
+            )
         {
             return ReadOnlyExecOutcome::PolicyDenied(code);
         }
@@ -143,6 +146,62 @@ fn seatbelt_literal(path: &Path) -> std::io::Result<String> {
     ))
 }
 
+pub use peer_policy::{GitShimPaths, resolve_git_shim_paths};
+
+#[cfg(target_os = "macos")]
+fn allow_ancestor_metadata(profile: &mut String, path: &Path) -> std::io::Result<()> {
+    let mut seen = Vec::new();
+    let mut cur = path.parent();
+    while let Some(ancestor) = cur {
+        if ancestor == Path::new("/") {
+            break;
+        }
+        if !seen.iter().any(|p: &PathBuf| p == ancestor) {
+            let lit = seatbelt_literal(ancestor)?;
+            profile.push_str(&format!("(allow file-read-metadata (literal {lit}))\n"));
+            seen.push(ancestor.to_path_buf());
+        }
+        cur = ancestor.parent();
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn is_managed_worktree_under_data_home(root: &Path, data_home: &Path) -> bool {
+    let Ok(canon_dh) = data_home.canonicalize() else {
+        return false;
+    };
+    let Ok(canon_root) = root.canonicalize() else {
+        return false;
+    };
+    canon_root.starts_with(canon_dh.join("goal-plans/worktrees"))
+}
+
+#[cfg(target_os = "macos")]
+fn deny_git_secrets_and_env(
+    profile: &mut String,
+    root: &Path,
+    git_paths: Option<&GitShimPaths>,
+) -> std::io::Result<()> {
+    if let Some(paths) = git_paths {
+        for git_dir in [&paths.worktree_git_dir, &paths.common_git_dir] {
+            for secret in ["config", "hooks", "credentials"] {
+                let p = git_dir.join(secret);
+                let lit = seatbelt_literal(&p)?;
+                profile.push_str(&format!(
+                    "(deny file-read* file-write* (subpath {lit}) (literal {lit}))\n"
+                ));
+            }
+        }
+    }
+    for name in [".env", ".env.local", ".env.production", ".env.development"] {
+        let env_path = root.join(name);
+        let lit = seatbelt_literal(&env_path)?;
+        profile.push_str(&format!("(deny file-read* file-write* (literal {lit}))\n"));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn build_readonly_seatbelt_profile(req: &ReadOnlyExecRequest) -> std::io::Result<String> {
     let mut profile = String::from(
@@ -185,25 +244,65 @@ fn build_readonly_seatbelt_profile(req: &ReadOnlyExecRequest) -> std::io::Result
     );
 
     let canon_cwd = req.cwd.canonicalize()?;
+    allow_ancestor_metadata(&mut profile, &canon_cwd)?;
     profile.push_str(&format!(
         "(allow file-read* (subpath {}))\n",
         seatbelt_literal(&canon_cwd)?
     ));
+
+    let mut managed_wt_reallows = Vec::new();
+    let mut all_roots = vec![canon_cwd.clone()];
     for root in &req.authorized_read_roots {
         if let Ok(canon) = root.canonicalize() {
+            allow_ancestor_metadata(&mut profile, &canon)?;
+            if !all_roots.contains(&canon) {
+                all_roots.push(canon.clone());
+            }
+            if req
+                .data_home
+                .as_deref()
+                .is_some_and(|dh| is_managed_worktree_under_data_home(&canon, dh))
+            {
+                managed_wt_reallows.push(canon.clone());
+            }
             profile.push_str(&format!(
                 "(allow file-read* (subpath {}))\n",
                 seatbelt_literal(&canon)?
             ));
+            if let Some(git_paths) = resolve_git_shim_paths(&canon, None) {
+                profile.push_str(&format!(
+                    "(allow file-read* (subpath {}))\n",
+                    seatbelt_literal(&git_paths.common_git_dir)?
+                ));
+                if git_paths.worktree_git_dir != git_paths.common_git_dir {
+                    profile.push_str(&format!(
+                        "(allow file-read* (subpath {}))\n",
+                        seatbelt_literal(&git_paths.worktree_git_dir)?
+                    ));
+                }
+            }
         }
     }
-    if let Some(git_common) = &req.git_common_dir
-        && let Ok(canon) = git_common.canonicalize()
+    if req
+        .data_home
+        .as_deref()
+        .is_some_and(|dh| is_managed_worktree_under_data_home(&canon_cwd, dh))
+        && !managed_wt_reallows.contains(&canon_cwd)
     {
+        managed_wt_reallows.push(canon_cwd.clone());
+    }
+    let cwd_git = resolve_git_shim_paths(&canon_cwd, req.git_common_dir.as_deref());
+    if let Some(ref git_paths) = cwd_git {
         profile.push_str(&format!(
             "(allow file-read* (subpath {}))\n",
-            seatbelt_literal(&canon)?
+            seatbelt_literal(&git_paths.common_git_dir)?
         ));
+        if git_paths.worktree_git_dir != git_paths.common_git_dir {
+            profile.push_str(&format!(
+                "(allow file-read* (subpath {}))\n",
+                seatbelt_literal(&git_paths.worktree_git_dir)?
+            ));
+        }
     }
 
     let mut denied = peer_policy::seatbelt_denied_paths(
@@ -228,22 +327,27 @@ fn build_readonly_seatbelt_profile(req: &ReadOnlyExecRequest) -> std::io::Result
         }
     }
 
-    // Explicitly block non-template .env files inside cwd AND every authorized
-    // read root (so subdirectory `cwd` cannot bypass root `.env` protection).
-    let mut env_roots = vec![canon_cwd.clone()];
-    for root in &req.authorized_read_roots {
-        if let Ok(canon) = root.canonicalize()
-            && !env_roots.contains(&canon)
-        {
-            env_roots.push(canon);
-        }
+    // Re-allow ONLY host-verified managed worktrees located under
+    // `<data_home>/goal-plans/worktrees/` (keeping the rest of `data_home`,
+    // `credentials.vault.json`, and all other directories 100% EPERM).
+    for wt in &managed_wt_reallows {
+        allow_ancestor_metadata(&mut profile, wt)?;
+        profile.push_str(&format!(
+            "(allow file-read* (subpath {}))\n",
+            seatbelt_literal(wt)?
+        ));
     }
-    for root in &env_roots {
-        for name in [".env", ".env.local", ".env.production", ".env.development"] {
-            let env_path = root.join(name);
-            let lit = seatbelt_literal(&env_path)?;
-            profile.push_str(&format!("(deny file-read* file-write* (literal {lit}))\n"));
-        }
+
+    // Re-assert strict `.git/{config,hooks,credentials}` and non-template `.env*`
+    // denial across `cwd` AND every authorized read root (including managed
+    // worktrees re-allowed above!).
+    for root in &all_roots {
+        let git_paths = if *root == canon_cwd {
+            cwd_git.clone()
+        } else {
+            resolve_git_shim_paths(root, None)
+        };
+        deny_git_secrets_and_env(&mut profile, root, git_paths.as_ref())?;
     }
 
     // Re-affirm explicit write denial everywhere except /dev/null.
@@ -253,53 +357,259 @@ fn build_readonly_seatbelt_profile(req: &ReadOnlyExecRequest) -> std::io::Result
 }
 
 /// Synthesize a sterile, secret-free `GIT_DIR` shim containing a minimal
-/// `config` (`repositoryformatversion = 0`) and symlinks ONLY to non-secret
-/// Git metadata (`HEAD`, `objects`, `refs`, `packed-refs`, `index`, `info`,
-/// `worktrees`, `logs`, `COMMIT_EDITMSG`, `ORIG_HEAD`, `FETCH_HEAD`).
+/// `config` (`repositoryformatversion = 0`):
+/// - copies per-worktree state (`HEAD`, `index`, `ORIG_HEAD`, `COMMIT_EDITMSG`,
+///   `MERGE_HEAD`) from **`worktree_git_dir`**;
+/// - symlinks shared read-only metadata (`objects`, `refs`, `info`, `worktrees`,
+///   `logs`, `packed-refs`) from **`common_git_dir`**;
+/// - NEVER copies or points to real `commondir`.
 ///
-/// Real `.git/config`, `.git/hooks`, and `.git/credentials` remain **100%
-/// kernel-denied (`EPERM`)** by macOS Seatbelt so no remote credentials,
-/// `insteadOf` tokens, or hooks are ever readable or executable.
+/// Real `.git/config`, `.git/hooks`, and `.git/credentials` in both
+/// `worktree_git_dir` and `common_git_dir` remain **100% kernel-denied (`EPERM`)**.
 #[cfg(target_os = "macos")]
 fn build_sanitized_git_dir(
     shim_dir: &Path,
+    shim_name: &str,
     repo_root: &Path,
     git_common_dir: Option<&Path>,
-) -> Option<(PathBuf, Vec<PathBuf>)> {
-    let real_git = if let Some(common) = git_common_dir {
-        common.canonicalize().ok()?
-    } else {
-        let dot_git = repo_root.join(".git");
-        if dot_git.is_dir() {
-            dot_git.canonicalize().ok()?
-        } else {
-            return None;
-        }
-    };
-    let shim_git = shim_dir.join("sanitized-git");
+) -> Option<(PathBuf, GitShimPaths)> {
+    let paths = resolve_git_shim_paths(repo_root, git_common_dir)?;
+    let shim_git = shim_dir.join(shim_name);
     std::fs::create_dir_all(&shim_git).ok()?;
     std::fs::write(
         shim_git.join("config"),
         "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
     )
     .ok()?;
-    let mut allowed_meta = vec![shim_dir.to_path_buf()];
-    // Copy tiny non-secret control files (`HEAD`, `packed-refs`, `commondir`)
-    // and symlink bulky read-only dirs (`objects`, `refs`, `info`, `worktrees`, `logs`, `index`).
-    for file_entry in ["HEAD", "packed-refs", "commondir"] {
-        let src = real_git.join(file_entry);
+    for file_entry in ["HEAD", "index", "ORIG_HEAD", "COMMIT_EDITMSG", "MERGE_HEAD"] {
+        let src = paths.worktree_git_dir.join(file_entry);
         if src.is_file() {
             let _ = std::fs::copy(&src, shim_git.join(file_entry));
         }
     }
-    for entry in ["objects", "refs", "index", "info", "worktrees", "logs"] {
-        let src = real_git.join(entry);
+    for entry in [
+        "objects",
+        "refs",
+        "info",
+        "worktrees",
+        "logs",
+        "packed-refs",
+    ] {
+        let src = paths.common_git_dir.join(entry);
         if src.exists() {
             let _ = std::os::unix::fs::symlink(&src, shim_git.join(entry));
         }
     }
-    allowed_meta.push(real_git);
-    Some((shim_git, allowed_meta))
+    Some((shim_git, paths))
+}
+
+#[cfg(target_os = "macos")]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(target_os = "macos")]
+fn is_authorized_git_target(target: &Path, canon_cwd: &Path, authorized_roots: &[PathBuf]) -> bool {
+    if target.starts_with(canon_cwd) {
+        return true;
+    }
+    authorized_roots.iter().any(|root| {
+        let canon = root.canonicalize().unwrap_or_else(|_| root.clone());
+        target.starts_with(&canon)
+    })
+}
+
+/// Rewrite shell segments containing `git -C <target> ...` so every `-C` target
+/// inside `authorized_roots` (or `canon_cwd`) runs with its own sterile
+/// `GIT_DIR` shim + `GIT_WORK_TREE`, never hitting real `.git/config` `EPERM`.
+/// Any `-C` target outside authorized roots is denied immediately.
+#[cfg(target_os = "macos")]
+fn rewrite_git_dash_c_commands(
+    command: &str,
+    shim_dir: &Path,
+    canon_cwd: &Path,
+    authorized_roots: &[PathBuf],
+    git_common_dir: Option<&Path>,
+) -> Result<(String, Vec<(PathBuf, GitShimPaths)>), ReadOnlyExecOutcome> {
+    let mut shims = Vec::new();
+    let mut output = String::with_capacity(command.len());
+    let mut chars = command.chars().peekable();
+    let mut segment = String::new();
+
+    let process_segment = |seg: &str,
+                           shims: &mut Vec<(PathBuf, GitShimPaths)>|
+     -> Result<String, ReadOnlyExecOutcome> {
+        let tokens = tokenize_shell_segment(seg);
+        let Some((prog_idx, prog)) = tokens.iter().enumerate().find(|(_, t)| !t.is_empty()) else {
+            return Ok(seg.to_owned());
+        };
+        let base_prog = Path::new(prog)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(prog.as_str());
+        if base_prog != "git" {
+            return Ok(seg.to_owned());
+        }
+        let mut target: Option<String> = None;
+        let mut remaining: Vec<String> = Vec::new();
+        let mut i = prog_idx + 1;
+        while i < tokens.len() {
+            if tokens[i] == "-C" {
+                if i + 1 >= tokens.len() {
+                    return Err(ReadOnlyExecOutcome::PolicyDenied(
+                        peer_policy::CommandDenialCode::UnsafeGitFlag,
+                    ));
+                }
+                let raw_target = &tokens[i + 1];
+                let candidate = if Path::new(raw_target).is_absolute() {
+                    PathBuf::from(raw_target)
+                } else {
+                    canon_cwd.join(raw_target)
+                };
+                let canon_target = candidate.canonicalize().map_err(|_| {
+                    ReadOnlyExecOutcome::PolicyDenied(
+                        peer_policy::CommandDenialCode::SensitivePathReferenced,
+                    )
+                })?;
+                if !canon_target.is_dir()
+                    || !is_authorized_git_target(&canon_target, canon_cwd, authorized_roots)
+                {
+                    return Err(ReadOnlyExecOutcome::PolicyDenied(
+                        peer_policy::CommandDenialCode::SensitivePathReferenced,
+                    ));
+                }
+                target = Some(canon_target.to_string_lossy().into_owned());
+                i += 2;
+                continue;
+            }
+            remaining.push(tokens[i].clone());
+            i += 1;
+        }
+        let Some(target_str) = target else {
+            return Ok(seg.to_owned());
+        };
+        let target_path = Path::new(&target_str);
+        let shim_name = format!("sanitized-git-c-{}", shims.len());
+        let Some((shim_git, paths)) = build_sanitized_git_dir(
+            shim_dir,
+            &shim_name,
+            target_path,
+            if target_path == canon_cwd {
+                git_common_dir
+            } else {
+                None
+            },
+        ) else {
+            return Err(ReadOnlyExecOutcome::PolicyDenied(
+                peer_policy::CommandDenialCode::SensitivePathReferenced,
+            ));
+        };
+        shims.push((shim_git.clone(), paths));
+        let mut rebuilt = format!(
+            " GIT_DIR={} GIT_WORK_TREE={} {} ",
+            shell_quote(&shim_git.to_string_lossy()),
+            shell_quote(&target_str),
+            shell_quote(prog),
+        );
+        for tok in remaining {
+            rebuilt.push_str(&shell_quote(&tok));
+            rebuilt.push(' ');
+        }
+        Ok(rebuilt)
+    };
+
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                segment.push(ch);
+                if ch == q {
+                    quote = None;
+                } else if q == '"'
+                    && ch == '\\'
+                    && let Some(esc) = chars.next()
+                {
+                    segment.push(esc);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    segment.push(ch);
+                }
+                '\\' => {
+                    segment.push(ch);
+                    if let Some(esc) = chars.next() {
+                        segment.push(esc);
+                    }
+                }
+                '|' => {
+                    output.push_str(&process_segment(&segment, &mut shims)?);
+                    segment.clear();
+                    output.push('|');
+                    if chars.peek() == Some(&'|') {
+                        output.push(chars.next().unwrap());
+                    }
+                }
+                '&' if chars.peek() == Some(&'&') => {
+                    output.push_str(&process_segment(&segment, &mut shims)?);
+                    segment.clear();
+                    output.push('&');
+                    output.push(chars.next().unwrap());
+                }
+                ';' | '\n' => {
+                    output.push_str(&process_segment(&segment, &mut shims)?);
+                    segment.clear();
+                    output.push(ch);
+                }
+                _ => segment.push(ch),
+            },
+        }
+    }
+    output.push_str(&process_segment(&segment, &mut shims)?);
+    Ok((output, shims))
+}
+
+#[cfg(target_os = "macos")]
+fn tokenize_shell_segment(seg: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = seg.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if q == '"'
+                    && ch == '\\'
+                    && let Some(esc) = chars.next()
+                {
+                    cur.push(esc);
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '\\' => {
+                    if let Some(esc) = chars.next() {
+                        cur.push(esc);
+                    }
+                }
+                ' ' | '\t' => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
 }
 
 #[cfg(target_os = "macos")]
@@ -321,9 +631,27 @@ async fn exec_macos_seatbelt(
         .unwrap_or_else(|_| dir.path().to_owned());
     let canon_cwd = req.cwd.canonicalize().unwrap_or_else(|_| req.cwd.clone());
 
-    let uses_dash_c = req.command.contains("git -C");
-    let sanitized_git = if !bypass_policy_for_red_team && !uses_dash_c {
-        build_sanitized_git_dir(&dir_canon, &canon_cwd, req.git_common_dir.as_deref())
+    let (effective_command, extra_shims) = if !bypass_policy_for_red_team {
+        match rewrite_git_dash_c_commands(
+            &req.command,
+            &dir_canon,
+            &canon_cwd,
+            &req.authorized_read_roots,
+            req.git_common_dir.as_deref(),
+        ) {
+            Ok(pair) => pair,
+            Err(denied) => return denied,
+        }
+    } else {
+        (req.command.clone(), Vec::new())
+    };
+    let sanitized_git = if !bypass_policy_for_red_team {
+        build_sanitized_git_dir(
+            &dir_canon,
+            "sanitized-git",
+            &canon_cwd,
+            req.git_common_dir.as_deref(),
+        )
     } else {
         None
     };
@@ -332,18 +660,36 @@ async fn exec_macos_seatbelt(
         Ok(p) => p,
         Err(err) => return ReadOnlyExecOutcome::IoError(err.to_string()),
     };
-    if let Some((ref shim_git, _)) = sanitized_git
-        && let Ok(lit) = seatbelt_literal(shim_git)
+    let mut all_shims: Vec<(PathBuf, GitShimPaths)> = Vec::new();
+    if let Some(pair) = sanitized_git.clone() {
+        all_shims.push(pair);
+    }
+    all_shims.extend(extra_shims);
+    if !all_shims.is_empty()
         && let Ok(dir_lit) = seatbelt_literal(&dir_canon)
     {
-        // Allow read-only access to the sterile sanitized GIT_DIR shim (contains
-        // zero real config/hooks/credentials); real .git/{config,hooks,credentials}
-        // stay explicitly denied above AND below.
-        profile_text.push_str(&format!(
-            "(allow file-read-metadata (literal {dir_lit}) (subpath {lit}))\n\
-             (allow file-read* (subpath {lit}))\n"
-        ));
-        // Re-assert deny on real sensitive files + write denial everywhere except /dev/null.
+        profile_text.push_str(&format!("(allow file-read-metadata (literal {dir_lit}))\n"));
+        for (shim_git, _) in &all_shims {
+            if let Ok(lit) = seatbelt_literal(shim_git) {
+                profile_text.push_str(&format!(
+                    "(allow file-read-metadata (subpath {lit}))\n\
+                     (allow file-read* (subpath {lit}))\n"
+                ));
+            }
+        }
+        // Re-assert deny on real `.git/{config,hooks,credentials}` and write
+        // denial everywhere except /dev/null.
+        for (_, paths) in &all_shims {
+            for git_dir in [&paths.worktree_git_dir, &paths.common_git_dir] {
+                for secret in ["config", "hooks", "credentials"] {
+                    if let Ok(lit) = seatbelt_literal(&git_dir.join(secret)) {
+                        profile_text.push_str(&format!(
+                            "(deny file-read* file-write* (subpath {lit}) (literal {lit}))\n"
+                        ));
+                    }
+                }
+            }
+        }
         profile_text.push_str("(deny file-write* (subpath \"/\"))\n");
         profile_text.push_str("(allow file-write* (literal \"/dev/null\"))\n");
     }
@@ -367,7 +713,7 @@ async fn exec_macos_seatbelt(
         "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_owned()
     };
 
-    let script = format!("set -o pipefail; {}", req.command);
+    let script = format!("set -o pipefail; {effective_command}");
     let mut command = tokio::process::Command::new("/usr/bin/sandbox-exec");
     command
         .arg("-f")
@@ -382,6 +728,12 @@ async fn exec_macos_seatbelt(
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_PAGER", "cat")
         .env("HOME", &dir_canon)
         .env("TMPDIR", &dir_canon);
@@ -390,7 +742,7 @@ async fn exec_macos_seatbelt(
         command.env("GIT_WORK_TREE", &canon_cwd);
     }
 
-    match SandboxRunner::run(command, req.timeout, cancel, false).await {
+    match SandboxRunner::run_process_group(command, req.timeout, cancel).await {
         Ok(receipt) => ReadOnlyExecOutcome::Executed(receipt),
         Err(err) => ReadOnlyExecOutcome::IoError(err.to_string()),
     }
@@ -614,6 +966,195 @@ mod tests {
                 "allowed case {name} ({cmd}) failed: exit={:?} stderr={:?}",
                 receipt.exit,
                 String::from_utf8_lossy(&receipt.stderr),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r44_linked_worktree_shim_and_dash_c_preserve_worktree_head_and_deny_secrets() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let fake_home = root.join("home");
+        let fake_data_home = root.join(".peer-agent");
+        let main_repo = root.join("main-repo");
+        let sibling_wt = root.join("sibling-wt");
+        let managed_wt = fake_data_home.join("goal-plans/worktrees/plan-68/plan-68");
+        fs::create_dir_all(fake_home.join(".ssh")).unwrap();
+        fs::create_dir_all(fake_data_home.join("goal-plans/worktrees/plan-68")).unwrap();
+        fs::create_dir_all(&main_repo).unwrap();
+        fs::write(fake_data_home.join("other-secret.txt"), "DATA_HOME_SECRET").unwrap();
+
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("/usr/bin/git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@local")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@local")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        fs::write(main_repo.join("app.txt"), "version = r41\n").unwrap();
+        git(&main_repo, &["init", "-b", "main"]);
+        git(&main_repo, &["add", "app.txt"]);
+        git(&main_repo, &["commit", "-m", "r41"]);
+        let sha_r41 = git(&main_repo, &["rev-parse", "HEAD"]);
+        fs::write(main_repo.join("app.txt"), "version = rc40\n").unwrap();
+        git(&main_repo, &["add", "app.txt"]);
+        git(&main_repo, &["commit", "-m", "rc40"]);
+        git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                sibling_wt.to_str().unwrap(),
+                "-b",
+                "feat-wt",
+                &sha_r41,
+            ],
+        );
+        git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                managed_wt.to_str().unwrap(),
+                "-b",
+                "feat-68",
+                &sha_r41,
+            ],
+        );
+        fs::write(managed_wt.join("untracked_68_patch.txt"), "PATCH_68_OK\n").unwrap();
+
+        let cancel = CancellationToken::new();
+        // Test 1A & 1B: cwd = sibling_wt with git_common_dir = None AND Some(main/.git)
+        for common in [None, Some(main_repo.join(".git"))] {
+            let req = ReadOnlyExecRequest {
+                command:
+                    "git show HEAD:app.txt && git rev-parse --abbrev-ref HEAD && git status --short"
+                        .into(),
+                cwd: sibling_wt.clone(),
+                authorized_read_roots: vec![sibling_wt.clone(), main_repo.clone()],
+                user_home: Some(fake_home.clone()),
+                data_home: Some(fake_data_home.clone()),
+                git_common_dir: common,
+                extra_denied_paths: Vec::new(),
+                timeout: Duration::from_secs(5),
+            };
+            let ReadOnlyExecOutcome::Executed(r) = ReadOnlyExecKernel::execute(&req, &cancel).await
+            else {
+                panic!("expected Executed");
+            };
+            let stdout = String::from_utf8_lossy(&r.stdout);
+            let stderr = String::from_utf8_lossy(&r.stderr);
+            assert!(
+                matches!(r.exit, super::super::RunExit::Exited { success: true, .. }),
+                "{stdout} {stderr}"
+            );
+            assert!(stdout.contains("version = r41"), "wrong HEAD: {stdout}");
+            assert!(stdout.contains("feat-wt"), "wrong branch: {stdout}");
+            assert!(
+                !stderr.contains("gitattributes"),
+                "missing GIT_ATTR_NOSYSTEM=1: {stderr}"
+            );
+            assert!(
+                !stderr.contains("cannot access parent directories"),
+                "missing ancestor metadata: {stderr}"
+            );
+        }
+
+        // Test 2: git -C <sibling_wt> AND git -C <managed_wt> succeed, while unmounted data_home secret returns EPERM
+        let req_dash_c = ReadOnlyExecRequest {
+            command: format!(
+                "git -C '{}' show HEAD:app.txt && cat '{}'",
+                sibling_wt.display(),
+                managed_wt.join("untracked_68_patch.txt").display(),
+            ),
+            cwd: main_repo.clone(),
+            authorized_read_roots: vec![main_repo.clone(), sibling_wt.clone(), managed_wt.clone()],
+            user_home: Some(fake_home.clone()),
+            data_home: Some(fake_data_home.clone()),
+            git_common_dir: Some(main_repo.join(".git")),
+            extra_denied_paths: Vec::new(),
+            timeout: Duration::from_secs(5),
+        };
+        let ReadOnlyExecOutcome::Executed(r) =
+            ReadOnlyExecKernel::execute(&req_dash_c, &cancel).await
+        else {
+            panic!("expected Executed for git -C + managed_wt");
+        };
+        let stdout = String::from_utf8_lossy(&r.stdout);
+        assert!(
+            matches!(r.exit, super::super::RunExit::Exited { success: true, .. }),
+            "{stdout} {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        assert!(stdout.contains("version = r41"));
+        assert!(stdout.contains("PATCH_68_OK"));
+
+        let req_leak = ReadOnlyExecRequest {
+            command: format!(
+                "cat '{}'",
+                fake_data_home.join("other-secret.txt").display()
+            ),
+            cwd: main_repo.clone(),
+            authorized_read_roots: vec![main_repo.clone(), managed_wt.clone()],
+            user_home: Some(fake_home.clone()),
+            data_home: Some(fake_data_home.clone()),
+            git_common_dir: Some(main_repo.join(".git")),
+            extra_denied_paths: Vec::new(),
+            timeout: Duration::from_secs(5),
+        };
+        let ReadOnlyExecOutcome::Executed(r) =
+            ReadOnlyExecKernel::execute_kernel_only_for_red_team(&req_leak, &cancel).await
+        else {
+            panic!("expected Executed");
+        };
+        assert!(
+            eperm(&r),
+            "unmounted data_home/other-secret.txt MUST return EPERM!"
+        );
+        assert!(!String::from_utf8_lossy(&r.stdout).contains("DATA_HOME_SECRET"));
+
+        // Real .git/config and .git/hooks stay kernel-denied even on linked worktree!
+        for (cmd, label) in [
+            (
+                format!("cat '{}'", main_repo.join(".git/config").display()),
+                "main .git/config",
+            ),
+            (
+                format!("ls '{}'", main_repo.join(".git/hooks").display()),
+                "main .git/hooks",
+            ),
+        ] {
+            let req_s = ReadOnlyExecRequest {
+                command: cmd,
+                cwd: sibling_wt.clone(),
+                authorized_read_roots: vec![sibling_wt.clone(), main_repo.clone()],
+                user_home: Some(fake_home.clone()),
+                data_home: Some(fake_data_home.clone()),
+                git_common_dir: None,
+                extra_denied_paths: Vec::new(),
+                timeout: Duration::from_secs(5),
+            };
+            let ReadOnlyExecOutcome::Executed(r) =
+                ReadOnlyExecKernel::execute_kernel_only_for_red_team(&req_s, &cancel).await
+            else {
+                panic!("expected Executed");
+            };
+            assert!(
+                eperm(&r),
+                "expected EPERM for {label}: exit={:?} stdout={:?} stderr={:?}",
+                r.exit,
+                String::from_utf8_lossy(&r.stdout),
+                String::from_utf8_lossy(&r.stderr),
             );
         }
     }

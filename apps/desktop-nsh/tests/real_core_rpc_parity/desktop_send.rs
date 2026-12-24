@@ -334,31 +334,80 @@ async fn run(bridge: Arc<RuntimeBridge>, project: bool, unlock: bool, working: b
         let mut streamed = false;
         let fails = if project { index == 1 } else { index == 2 };
         let mut prior = None;
-        timeout(Duration::from_secs(15),async{
-        loop{
-            sleep(Duration::from_millis(15)).await;
-            let s=bridge.snapshot();
-            let Some(c)=s.conversations.get(&ws) else {continue};
-            streamed|=c.messages.iter().any(|m|m.streaming && m.content.contains("fixture-stream"));
-            if let Some(row)=c.messages.iter().find(|m|m.input_id.as_deref()==Some(&id)) {
-                if prior!=Some(row.delivery_state){
-                    eprintln!("project={project} message={index} state={:?} cards={:?}",row.delivery_state,c.messages.iter().flat_map(|m|&m.cards).collect::<Vec<_>>());
-                    prior=Some(row.delivery_state);
-                }
-                if fails && row.delivery_state==DeliveryReceiptState::NeedsRecovery {
-                    assert!(c.messages.iter().any(|m|m.reply_to.contains(&row.id)&&m.cards.iter().any(|card| matches!(card,peer_desktop_nsh::rpc::ConversationCard::Failure(f) if f.retryable && (!project||f.friendly_message.contains("图片")) && !f.friendly_message.is_empty() && !f.turn_id.is_empty()))));
-                    break
-                }
-                if !fails && row.delivery_state==DeliveryReceiptState::Replied && c.messages.iter().any(|m|m.content.contains("fixture-stream-done")&&!m.streaming&&m.reply_to.contains(&row.id)){
-                    let details=&c.messages.iter().find(|m|m.content.contains("fixture-stream-done")&&!m.streaming&&m.reply_to.contains(&row.id)).unwrap().details;
-                    assert_eq!(details.output,Some(8),"{details:?}");
-                    assert_eq!(details.read,Some(if index==0{6}else{0}),"{details:?}");
-                    assert_eq!(details.input.unwrap()+details.read.unwrap(),16);
-                    break
+        timeout(Duration::from_secs(15), async {
+            loop {
+                sleep(Duration::from_millis(15)).await;
+                let s = bridge.snapshot();
+                let Some(c) = s.conversations.get(&ws) else {
+                    continue;
+                };
+                streamed |= c
+                    .messages
+                    .iter()
+                    .any(|m| m.streaming && m.content.contains("fixture-stream"));
+                if let Some(row) = c
+                    .messages
+                    .iter()
+                    .find(|m| m.input_id.as_deref() == Some(&id))
+                {
+                    if prior != Some(row.delivery_state) {
+                        eprintln!(
+                            "project={project} message={index} state={:?} cards={:?}",
+                            row.delivery_state,
+                            c.messages.iter().flat_map(|m| &m.cards).collect::<Vec<_>>()
+                        );
+                        prior = Some(row.delivery_state);
+                    }
+                    if fails
+                        && row.delivery_state == DeliveryReceiptState::NeedsRecovery
+                        && c.messages.iter().any(|m| {
+                            m.reply_to.contains(&row.id)
+                                && m.cards.iter().any(|card| {
+                                    matches!(
+                                        card,
+                                        peer_desktop_nsh::rpc::ConversationCard::Failure(f)
+                                            if f.retryable
+                                                && (!project || f.friendly_message.contains("图片"))
+                                                && !f.friendly_message.is_empty()
+                                                && !f.turn_id.is_empty()
+                                    )
+                                })
+                        })
+                    {
+                        break;
+                    }
+                    if !fails
+                        && row.delivery_state == DeliveryReceiptState::Replied
+                        && c.messages.iter().any(|m| {
+                            m.content.contains("fixture-stream-done")
+                                && !m.streaming
+                                && m.reply_to.contains(&row.id)
+                        })
+                    {
+                        let details = &c
+                            .messages
+                            .iter()
+                            .find(|m| {
+                                m.content.contains("fixture-stream-done")
+                                    && !m.streaming
+                                    && m.reply_to.contains(&row.id)
+                            })
+                            .unwrap()
+                            .details;
+                        assert_eq!(details.output, Some(8), "{details:?}");
+                        assert_eq!(
+                            details.read,
+                            Some(if index == 0 { 6 } else { 0 }),
+                            "{details:?}"
+                        );
+                        assert_eq!(details.input.unwrap() + details.read.unwrap(), 16);
+                        break;
+                    }
                 }
             }
-        }
-        }).await.expect("desktop send did not reach a terminal receipt");
+        })
+        .await
+        .expect("desktop send did not reach a terminal receipt");
         let req = rx.try_recv().unwrap();
         if !fails {
             assert!(streamed)

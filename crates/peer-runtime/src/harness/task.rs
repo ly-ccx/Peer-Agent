@@ -178,6 +178,7 @@ impl IsolatedRequest<'_> {
             resume: None,
             unknown_outcome: false,
             attachment_root: None,
+            verified_read_roots: Vec::new(),
         };
         let mut response = String::new();
         let mut invalid = false;

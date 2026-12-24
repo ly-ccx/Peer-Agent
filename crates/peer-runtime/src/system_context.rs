@@ -4,7 +4,7 @@ use peer_protocol::javascript_json_string;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 mod continuity;
-pub(crate) mod delegated;
+pub mod delegated;
 pub(crate) mod explorer;
 pub(crate) mod goal_runner;
 mod ordinary;

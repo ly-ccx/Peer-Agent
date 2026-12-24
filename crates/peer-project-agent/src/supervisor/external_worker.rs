@@ -1,57 +1,34 @@
+//! External `RuntimeDriver` worker transport adapter (Codex / ClaudeCode / Acp)
+//! running on top of the unified Layer 2-B `worker_kernel` and
+//! `worker_transcript` modules (ADR 167 D7/D8, ADR 173 §5).
+
+use super::worker_kernel::{
+    WorkerExecutionPlan, WorkerTurnKernel, cancel_outcome, error_outcome, outcome,
+};
+use super::worker_transcript::{ExternalTranscriptBuilder, WorkerStreamEvent, drain_worker_stream};
 use super::*;
 use peer_protocol::project_matter::WorkerCheckoutFailure;
 use peer_protocol::projection::OverflowArtifactRef;
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, WorkerEvent};
 use peer_runtime::{
-    conversation_host::{ConversationAccess, DirectTurnOptions},
+    conversation_host::DirectTurnOptions,
     harness::{
-        HarnessRole, HarnessTranscript, RuntimePermissionTranslator, admit_worker_instance,
+        HarnessRole, HarnessTranscript, admit_worker_instance,
         worker::{
             WorkerBridge, WorkerCompletion, WorkerEpisode, WorkerObservation, WorkerTransport,
         },
     },
     manifest::RuntimeInstanceStore,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
+
+pub(super) use super::worker_kernel::{
+    classify_worker_cancel_cause, mark_unknown, resolve_worker_cancel_cause,
+};
+pub(crate) use super::worker_transcript::ExternalReportAccumulator;
 
 pub(super) fn external(plan: &Value) -> bool {
-    matches!(
-        plan["delegationOrigin"]["workerRuntimeSelection"]["binding"]["kind"].as_str(),
-        Some("codex" | "claude_code" | "acp")
-    )
-}
-
-/// Shared cancellation/interruption taxonomy for both built-in Peer Core and
-/// external workers. Unknown causes are never fabricated as `user_cancelled`.
-pub(super) fn classify_worker_cancel_cause(raw: Option<&str>) -> &'static str {
-    match raw.map(str::trim) {
-        Some("user_cancelled" | "user_cancel") => "user_cancelled",
-        Some("matter handoff" | "host_handoff_replaced") => "host_handoff_replaced",
-        Some("host_shutdown") => "host_shutdown",
-        Some("host_lease_takeover") => "host_lease_takeover",
-        Some("lease_lost") => "lease_lost",
-        Some("authority_changed" | "runtime_authority_changed") => "authority_changed",
-        Some("policy_revoked") => "policy_revoked",
-        Some("watcher_lost") => "watcher_lost",
-        Some("authority_check_unavailable") => "authority_check_unavailable",
-        Some("approval_interleaved" | "runtime_approval_interleaved") => "approval_interleaved",
-        Some("approval_expired" | "runtime_approval_expired") => "approval_expired",
-        Some("engine_interrupted") => "engine_interrupted",
-        _ => "engine_interrupted",
-    }
-}
-
-pub(super) fn resolve_worker_cancel_cause(
-    lease_lost: bool,
-    plan_reason: Option<&str>,
-) -> &'static str {
-    if lease_lost {
-        "lease_lost"
-    } else {
-        classify_worker_cancel_cause(
-            peer_runtime::harness::worker::current_worker_cancel_cause().or(plan_reason),
-        )
-    }
+    super::worker_kernel::WorkerDriverKind::from_plan(plan).is_external()
 }
 
 impl SessionSupervisor {
@@ -86,72 +63,31 @@ impl SessionSupervisor {
     ) -> Result<EpisodeOutcome, ProjectError> {
         let (workspace, session) = binding_ids;
         let origin = &plan["delegationOrigin"];
-        let plan_id = plan["planId"]
-            .as_str()
-            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
-        let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
-        let generation = origin["executionGeneration"]
-            .as_str()
-            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let binding = &plan["deliveryBinding"];
         let host_epoch = self
             .parent_coordination
             .as_ref()
             .and_then(|hub| hub.lease_epoch(workspace))
             .filter(|_| owns())
             .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
-        let binding = &plan["deliveryBinding"];
-        let is_worktree = match binding["effectiveIsolation"].as_str() {
-            Some("worktree") => true,
-            Some("none") => false,
-            _ => return Err(ProjectError::code("runtime_checkout_unverified")),
-        };
-        let cwd_buf = if is_worktree {
-            PathBuf::from(
-                binding["worktreePath"]
-                    .as_str()
-                    .ok_or(WorkerCheckoutFailure::WorktreeRootUnmanaged)?,
-            )
-        } else {
-            let raw = binding["executionRoot"]
-                .as_str()
-                .or_else(|| binding["targetWorkspacePath"].as_str())
-                .ok_or(WorkerCheckoutFailure::ScopeMismatch)?;
-            let canonical = Path::new(raw)
-                .canonicalize()
-                .map_err(|_| WorkerCheckoutFailure::ScopeMismatch)?;
-            if !canonical.is_dir()
-                || !self.workspace_binding_current(workspace, &canonical)
-                || !crate::worktree::verify_target(&self.data_home, &canonical, binding)
-            {
-                return Err(WorkerCheckoutFailure::ScopeMismatch.into());
-            }
-            canonical
-        };
-        let cwd = cwd_buf.as_path();
-        let worktree_id = if is_worktree {
-            let (dev, ino) = peer_store::path_dev_ino(cwd)
-                .map_err(|_| WorkerCheckoutFailure::WorktreeIdentityMismatch)?;
-            Some(format!("{dev:x}-{ino:x}"))
-        } else {
-            None
-        };
-        let verify_checkout = || -> bool {
-            if is_worktree {
-                crate::worktree::verify_binding(binding)
-            } else {
-                cwd.is_dir()
-                    && self.workspace_binding_current(workspace, cwd)
-                    && crate::worktree::verify_target(&self.data_home, cwd, binding)
-            }
-        };
+        if crate::session_projection::frozen_runtime_identity(plan).is_some() {
+            return self.retain_external_unknown(plan, workspace, session, owns);
+        }
+        let exec: WorkerExecutionPlan =
+            self.prepare_worker_execution_plan(plan, workspace, session, None, None, None)?;
+        let plan_id = exec.plan_id.as_str();
+        let epoch = exec.epoch;
+        let generation = exec.generation.as_str();
+        let cwd = exec.execution_root.as_path();
+        let matter_id = exec.matter_id.as_deref();
+        let read_only = exec.read_only;
+        let is_worktree = exec.is_worktree;
+        let repair = exec.repair;
+        let permissions = exec.permissions;
         let attempt = origin["initialAttemptId"]
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        if crate::session_projection::frozen_runtime_identity(plan).is_some() {
-            return self.retain_external_unknown(plan, workspace, session, owns);
-        }
-        let matter_id = origin["matterId"].as_str();
         let local_cancel = cancel.child_token();
         let preflight = self.bound_worker_preflight(plan)?;
         let mut selection: super::runtime_identity::WorkerSelection =
@@ -163,27 +99,13 @@ impl SessionSupervisor {
         if crate::sha256_json(&json!(instance.instance.settings)) != selection.fingerprint {
             return Err(ProjectError::code("frozen_runtime_unavailable"));
         }
-        let read_only = origin["readOnly"] == true;
-        let access = ConversationAccess::for_bot(&self.data_home, workspace)?;
-        let policy = access.snapshot()?;
-        if !read_only && policy.0 == peer_protocol::LocalAccessLevel::RestrictedLocal {
-            return Err(ProjectError::code("write_not_authorized"));
-        }
-        let repair = plan["handoffRepair"]["targetTip"].is_string();
-        let permissions = if read_only {
-            RuntimePermissionTranslator::ReadOnly
-        } else if repair && policy.0 == peer_protocol::LocalAccessLevel::FullLocal {
-            RuntimePermissionTranslator::AutoWorkspace
-        } else {
-            policy.0.into()
-        };
         tokio::select! {
             biased;
             _ = local_cancel.cancelled() => return Err(cancelled_start(false)),
             result = admit_worker_instance(&instance, &selection.binding, permissions) =>
                 result.map_err(|error| ProjectError::new(error.code, json!(error).to_string()))?,
         }
-        if !owns() || access.snapshot()? != policy {
+        if !owns() || exec.access.snapshot()? != exec.policy {
             return Err(ProjectError::code("runtime_authority_changed"));
         }
         let mut frozen = RuntimeFrozenIdentity {
@@ -199,112 +121,58 @@ impl SessionSupervisor {
             profile_revision: None,
             account_scope: None,
             account_usage_revision: None,
-            worktree_id,
+            worktree_id: exec.worktree_id.clone(),
             run_id: plan_id.into(),
             turn_id: attempt.clone(),
             attempt_id: attempt,
         };
-        let bridge = WorkerBridge::with_access(instance.kind(), permissions.peer_native())
-            .map_err(ProjectError::code)?;
-        let (allowed, provider) = bridge.projection();
-        let capabilities = crate::resolve_work_session_profile(plan, "worker")
-            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
-        let mut allowed =
-            filter_worker_bridge_capabilities(&allowed, &capabilities.allowlist, read_only);
-        let mut runtime = NativeConversationRuntime::new(&self.data_home, access.clone())
+        let bridge = WorkerBridge::with_access_and_mode(
+            instance.kind(),
+            permissions.peer_native(),
+            read_only,
+        )
+        .map_err(ProjectError::code)?;
+        let (bridge_caps, provider) = bridge.projection();
+        let mut allowed = filter_worker_bridge_capabilities_for_kind(
+            instance.kind(),
+            &bridge_caps,
+            &exec.allowlist,
+            read_only,
+        );
+        bridge.set_verified_read_roots(exec.verified_read_roots.clone());
+        let runtime = NativeConversationRuntime::new(&self.data_home, exec.access.clone())
             .with_worker_launch(preflight.clone())
-            .with_worker_runtime(frozen.clone(), workspace, origin["matterId"].as_str())
+            .with_worker_runtime(frozen.clone(), workspace, matter_id)
             .with_delegated_contract(DelegatedTaskContract {
                 session_id: session.to_owned(),
                 plan_id: Some(plan_id.to_owned()),
                 read_only,
                 follow_up_epoch: epoch,
-                matter_id: origin["matterId"].as_str().map(str::to_owned),
+                matter_id: matter_id.map(str::to_owned),
                 ..Default::default()
-            })
-            .with_verified_delivery_scope(cwd, plan_id)?;
-        if let Some(origin_ws) = plan["originWorkspacePath"].as_str() {
-            runtime = runtime.with_verified_read_root(Path::new(origin_ws));
-        }
-        if !read_only
-            && permissions == RuntimePermissionTranslator::FullAccess
-            && !self.is_managed_bot_workspace(
-                workspace,
-                plan["originWorkspacePath"]
-                    .as_str()
-                    .map(Path::new)
-                    .or(Some(cwd)),
-            )
-        {
-            runtime = runtime.with_external_non_protected_reads(true);
-        }
-        let owns_check = || -> peer_runtime::harness::AuthorityCheck {
-            use peer_runtime::harness::AuthorityCheck;
-            if let Some(hub) = self.parent_coordination.as_ref() {
-                hub.check_generation(workspace, &host_epoch)
-            } else if owns() {
-                AuthorityCheck::Valid
-            } else {
-                AuthorityCheck::DowngradedOrReplaced("host_lease_takeover")
-            }
-        };
-        let check_bot_authority = || -> peer_runtime::harness::AuthorityCheck {
-            use peer_runtime::harness::AuthorityCheck;
-            match owns_check() {
-                AuthorityCheck::Valid => {}
-                other => return other,
-            }
-            match access.snapshot() {
-                Ok((current_level, _)) => {
-                    if peer_runtime::conversation_host::access_level_rank(current_level)
-                        < peer_runtime::conversation_host::access_level_rank(policy.0)
-                    {
-                        AuthorityCheck::DowngradedOrReplaced("policy_revoked")
-                    } else {
-                        AuthorityCheck::Valid
-                    }
-                }
-                Err(err) if err.0 == "access_identity_invalid" => {
-                    AuthorityCheck::DowngradedOrReplaced("policy_revoked")
-                }
-                Err(_) => AuthorityCheck::TransientError("authority_check_unavailable"),
-            }
-        };
-        // Never include `!local_cancel.is_cancelled()` in `authority`: external
-        // cancellation causes (`host_shutdown`, `lease_lost`, `user_cancelled`,
-        // `host_handoff_replaced`) must exit via `episode.cancel` without being
-        // hijacked as `authority_changed`.
+            });
+        let runtime = exec.apply_scope_and_read_roots(runtime, binding)?;
+        let check_bot_authority = || exec.check_authority(self, Some(host_epoch.as_str()), owns);
         let authority = || {
             !matches!(
                 check_bot_authority(),
                 peer_runtime::harness::AuthorityCheck::DowngradedOrReplaced(_)
             )
         };
-        let task_commit = (!read_only
-            && is_worktree
-            && plan["deliveryBinding"]["executionIsolation"] == "worktree"
-            && capabilities.allowlist.iter().any(|capability| {
-                matches!(capability.as_str(), "local.file.write" | "local.file.edit")
-            }))
-        .then(|| {
-            crate::worktree::TaskCommitProvider::new(
-                self.worktrees.clone(),
-                plan["deliveryBinding"].clone(),
-                &frozen,
-            )
-        });
+        let task_commit = exec.build_task_commit(self, binding, &frozen);
         let turn = crate::runner::external_launch::ExternalTurn {
             home: &self.data_home,
             workspace,
             root: cwd,
             permission: permissions,
             conversation: session,
-            matter: origin["matterId"].as_str(),
-            matter_run_id: origin["matterId"].as_str().map(|_| session),
+            matter: matter_id,
+            matter_run_id: matter_id.map(|_| session),
             role: HarnessRole::Worker,
             steward: None,
             matter_host: None,
             task_commit,
+            verified_read_roots: exec.verified_read_roots.clone(),
         };
         let launched = tokio::select! {
             biased;
@@ -347,7 +215,7 @@ impl SessionSupervisor {
         if repair {
             allowed.retain(|cap| !cap.starts_with("local.shell."));
         }
-        let tool_host = runtime
+        let mut tools = runtime
             .begin_external_worker_turn(
                 DirectTurnOptions {
                     workspace_id: workspace,
@@ -362,9 +230,8 @@ impl SessionSupervisor {
                 &local_cancel,
                 providers,
             )
-            .await;
-        let mut tools = tool_host?;
-        if !verify_checkout() {
+            .await?;
+        if !exec.verify_checkout(self, binding) {
             Box::pin(tools.finish()).await?;
             return Err(WorkerCheckoutFailure::WorktreeIdentityMismatch.into());
         }
@@ -416,7 +283,7 @@ impl SessionSupervisor {
                 &self.data_home,
                 session,
                 workspace,
-                origin["matterId"].as_str(),
+                matter_id,
                 HarnessRole::Worker,
             )
         };
@@ -505,7 +372,7 @@ impl SessionSupervisor {
         let observer = self
             .process_group(plan)
             .ok_or_else(|| ProjectError::code("OUTCOME_UNKNOWN"))?;
-        if !authority() || !verify_checkout() {
+        if !authority() || !exec.verify_checkout(self, binding) {
             Box::pin(tools.finish()).await?;
             return Err(ProjectError::code("runtime_authority_changed"));
         }
@@ -564,7 +431,6 @@ impl SessionSupervisor {
                 return Err(e);
             }
         };
-
         let lost_lease = lease.as_ref().map(|lease| lease.lost.clone());
         let lease_token = lease.as_ref().map(|lease| lease.token);
         let lease_run = lease.as_ref().map(|l| l.run.clone());
@@ -593,10 +459,10 @@ impl SessionSupervisor {
         let stream_started_at = std::time::Instant::now();
         let mut streamed_chars = 0_usize;
         let mut last_phase_notify = None::<std::time::Instant>;
-        let (stream_tx, mut stream_rx) =
-            tokio::sync::mpsc::unbounded_channel::<ExternalStreamEvent>();
+        let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerStreamEvent>();
         let mut stream_prepared_tools = HashSet::<String>::new();
         let mut transcript_builder = ExternalTranscriptBuilder::new();
+        let ir_kernel = std::sync::Mutex::new(WorkerTurnKernel::new(&frozen, Some(cwd)));
         let publish = |event: WorkerEvent<'_>| {
             if owns() && !local_cancel.is_cancelled() {
                 if let (Some(run), Some(token)) = (lease_run.as_deref(), lease_token) {
@@ -647,11 +513,11 @@ impl SessionSupervisor {
                 return Err("runtime_checkout_unverified");
             }
             latest["delegationOrigin"]["runtimeAdmission"] = json!({
-                "identity":identity,"generation":generation,"epoch":epoch,
+                "identity": identity, "generation": generation, "epoch": epoch,
             });
             latest["delegationOrigin"]["workerConversationId"] = json!(session);
             self.write_plan(&latest).map_err(|error| error.code)?;
-            if let Some(matter) = origin["matterId"].as_str() {
+            if let Some(matter) = matter_id {
                 crate::matter::remember_external_session(
                     &self.data_home,
                     matter,
@@ -662,6 +528,9 @@ impl SessionSupervisor {
                 .map_err(|_| "matter_worker_session_record_failed")?;
             }
             last_frozen = Some(identity.clone());
+            if let Ok(mut k) = ir_kernel.lock() {
+                k.mark_started(identity, resume.is_some());
+            }
             Ok(())
         };
         let transport = WorkerTransport {
@@ -674,12 +543,13 @@ impl SessionSupervisor {
             instance: &instance,
             binding: &selection.binding,
             permissions,
-            resume,
+            resume: resume.clone(),
             unknown_outcome: false,
             attachment_root: peer_runtime::providers::canonical_attachment_files_root(
                 &self.data_home,
                 workspace,
             ),
+            verified_read_roots: exec.verified_read_roots.clone(),
         };
         tools.retain_worker_checkout_on_drop();
         if let Some(lease) = &mut lease {
@@ -690,6 +560,9 @@ impl SessionSupervisor {
             async {
                 let mut observe = |event| match event {
                     WorkerObservation::Text(text) => {
+                        if let Ok(mut k) = ir_kernel.lock() {
+                            k.text(&text);
+                        }
                         if let Some(accumulator) = report_accumulator.as_mut() {
                             accumulator.push(&text);
                         } else {
@@ -703,7 +576,7 @@ impl SessionSupervisor {
                                 peer_store::memory_markdown::redact_credential_text(&text);
                             if !redacted.is_empty() {
                                 transcript_builder.push_text(&redacted);
-                                let _ = stream_tx.send(ExternalStreamEvent::Text(redacted));
+                                let _ = stream_tx.send(WorkerStreamEvent::Text(redacted));
                             }
                             streamed_chars = streamed_chars.saturating_add(text.chars().count());
                             let now = std::time::Instant::now();
@@ -734,12 +607,15 @@ impl SessionSupervisor {
                         }
                     }
                     WorkerObservation::Thinking(thinking) => {
+                        if let Ok(mut k) = ir_kernel.lock() {
+                            k.thinking(&thinking);
+                        }
                         if !thinking.is_empty() {
                             let redacted =
                                 peer_store::memory_markdown::redact_credential_text(&thinking);
                             if !redacted.is_empty() {
                                 transcript_builder.push_thinking(&redacted);
-                                let _ = stream_tx.send(ExternalStreamEvent::Thinking(redacted));
+                                let _ = stream_tx.send(WorkerStreamEvent::Thinking(redacted));
                             }
                             streamed_chars =
                                 streamed_chars.saturating_add(thinking.chars().count());
@@ -792,36 +668,39 @@ impl SessionSupervisor {
                             .map(|s| json!({ "summary": s }))
                             .unwrap_or_else(|| json!({}));
                         if event_state == "running" {
+                            if let Ok(mut k) = ir_kernel.lock() {
+                                k.tool_started(&id, &clipped_name);
+                            }
                             last_phase_notify = None;
                             peer_runtime::model::notify_phase(
                                 peer_runtime::model::RequestPhase::ExecutingTool,
                             );
                             if stream_prepared_tools.insert(id.clone()) {
                                 transcript_builder.tool_prepared(&id, &clipped_name, &args);
-                                let _ = stream_tx.send(ExternalStreamEvent::ToolPrepared {
+                                let _ = stream_tx.send(WorkerStreamEvent::ToolPrepared {
                                     id: id.clone(),
                                     tool: clipped_name.clone(),
                                     args,
                                 });
                             }
                         } else {
+                            if let Ok(mut k) = ir_kernel.lock() {
+                                k.tool_finished(&id, &clipped_name, raw_state);
+                            }
                             if stream_prepared_tools.insert(id.clone()) {
                                 transcript_builder.tool_prepared(&id, &clipped_name, &args);
-                                let _ = stream_tx.send(ExternalStreamEvent::ToolPrepared {
+                                let _ = stream_tx.send(WorkerStreamEvent::ToolPrepared {
                                     id: id.clone(),
                                     tool: clipped_name.clone(),
                                     args,
                                 });
                             }
-                            let mut settled = json!({
-                                "status": raw_state,
-                                "tool": clipped_name,
-                            });
+                            let mut settled = json!({ "status": raw_state, "tool": clipped_name });
                             if let Some(ref s) = redacted_summary {
                                 settled["summary"] = json!(s);
                             }
                             transcript_builder.tool_settled(&id, &settled);
-                            let _ = stream_tx.send(ExternalStreamEvent::ToolSettled {
+                            let _ = stream_tx.send(WorkerStreamEvent::ToolSettled {
                                 id: id.clone(),
                                 result: settled,
                             });
@@ -846,6 +725,13 @@ impl SessionSupervisor {
                         let redacted_tool = crate::redact_shell_output(&fact.tool_name);
                         let clipped_tool =
                             crate::runner::clip_utf8_bytes(&redacted_tool, 120).to_owned();
+                        if let Ok(mut k) = ir_kernel.lock() {
+                            k.tool_finished(
+                                &fact.tool_call_id,
+                                &clipped_tool,
+                                fact.status.as_str(),
+                            );
+                        }
                         let summary = crate::redact_shell_output(&fact.summary);
                         let preview = fact
                             .output_preview
@@ -882,7 +768,7 @@ impl SessionSupervisor {
                                 &clipped_tool,
                                 &args,
                             );
-                            let _ = stream_tx.send(ExternalStreamEvent::ToolPrepared {
+                            let _ = stream_tx.send(WorkerStreamEvent::ToolPrepared {
                                 id: fact.tool_call_id.clone(),
                                 tool: clipped_tool.clone(),
                                 args,
@@ -904,7 +790,7 @@ impl SessionSupervisor {
                             settled["touchedPaths"] = json!(redacted_paths);
                         }
                         transcript_builder.tool_settled(&fact.tool_call_id, &settled);
-                        let _ = stream_tx.send(ExternalStreamEvent::ToolSettled {
+                        let _ = stream_tx.send(WorkerStreamEvent::ToolSettled {
                             id: fact.tool_call_id,
                             result: settled,
                         });
@@ -946,50 +832,7 @@ impl SessionSupervisor {
                 drop(stream_tx);
                 res
             },
-            async {
-                while let Some(event) = stream_rx.recv().await {
-                    if let Some(out) = output.as_deref_mut() {
-                        match event {
-                            ExternalStreamEvent::Text(delta) => {
-                                let _ = out
-                                    .publish(
-                                        peer_runtime::conversation_host::ConversationEvent::AssistantDelta(&delta),
-                                    )
-                                    .await;
-                            }
-                            ExternalStreamEvent::Thinking(delta) => {
-                                let _ = out
-                                    .publish(
-                                        peer_runtime::conversation_host::ConversationEvent::ThinkingDelta(&delta),
-                                    )
-                                    .await;
-                            }
-                            ExternalStreamEvent::ToolPrepared { id, tool, args } => {
-                                let _ = out
-                                    .publish(
-                                        peer_runtime::conversation_host::ConversationEvent::ToolPrepared {
-                                            call_id: &id,
-                                            tool: &tool,
-                                            arguments: &args,
-                                        },
-                                    )
-                                    .await;
-                            }
-                            ExternalStreamEvent::ToolSettled { id, result } => {
-                                let _ = out
-                                    .publish(
-                                        peer_runtime::conversation_host::ConversationEvent::ToolSettled {
-                                            call_id: &id,
-                                            result: &result,
-                                            evidence_ref: None,
-                                        },
-                                    )
-                                    .await;
-                            }
-                        }
-                    }
-                }
-            }
+            drain_worker_stream(stream_rx, output),
         );
         peer_runtime::model::notify_phase(peer_runtime::model::RequestPhase::Settling);
         let receipt = last_frozen
@@ -1020,6 +863,9 @@ impl SessionSupervisor {
                 .as_ref()
                 .is_err_and(|error| *error == "runtime_stop_unconfirmed")
         {
+            if let Ok(mut k) = ir_kernel.lock() {
+                k.finish("interrupted", Some("execution_outcome_unknown"));
+            }
             persist_external_transcript(
                 &transcript_builder,
                 Some("工具调用已中断（连接出错）"),
@@ -1029,6 +875,9 @@ impl SessionSupervisor {
             return self.retain_external_unknown(plan, workspace, session, owns);
         }
         if Box::pin(tools.finish()).await.is_err() || lease_lost() && last_frozen.is_some() {
+            if let Ok(mut k) = ir_kernel.lock() {
+                k.finish("interrupted", Some("execution_outcome_unknown"));
+            }
             persist_external_transcript(
                 &transcript_builder,
                 Some("工具调用已中断（连接出错）"),
@@ -1070,75 +919,22 @@ impl SessionSupervisor {
                 res
             }
             Ok(WorkerCompletion::Cancelled) => {
-                let latest_cancel_reason = self
-                    .read_plan(plan_id)
-                    .ok()
-                    .and_then(|p| {
-                        p["delegationOrigin"]["cancellation"]["reason"]
-                            .as_str()
-                            .map(str::to_owned)
-                    })
-                    .or_else(|| {
-                        plan["delegationOrigin"]["cancellation"]["reason"]
-                            .as_str()
-                            .map(str::to_owned)
-                    });
-                let raw_cause = peer_runtime::harness::worker::current_worker_cancel_cause()
-                    .or(latest_cancel_reason.as_deref());
-                let cause = if lease_lost() {
-                    "lease_lost"
-                } else {
-                    classify_worker_cancel_cause(raw_cause)
-                };
-                let status = if cause == "user_cancelled" {
-                    "cancelled"
-                } else {
-                    "interrupted"
-                };
-                let mut res = outcome(status, content, tool_calls, Some(cause));
-                res.stop["failureReasonCode"] = json!(cause);
-                res
+                let latest_reason = self.latest_worker_cancel_reason(plan_id, plan);
+                cancel_outcome(lease_lost(), latest_reason.as_deref(), content, tool_calls)
             }
             Ok(WorkerCompletion::Failed) => {
                 outcome("failed", content, tool_calls, Some("runtime_turn_failed"))
             }
-            Err(error) => {
-                let reason_code = match error {
-                    "runtime_authority_changed" => "authority_changed",
-                    "policy_revoked" => "policy_revoked",
-                    "host_lease_takeover" => "host_lease_takeover",
-                    "watcher_lost" => "watcher_lost",
-                    "authority_check_unavailable" => "authority_check_unavailable",
-                    "runtime_approval_interleaved" => "approval_interleaved",
-                    "runtime_approval_expired" => "approval_expired",
-                    "lease_lost" => "lease_lost",
-                    other => other,
-                };
-                let interrupted = matches!(
-                    reason_code,
-                    "authority_changed"
-                        | "policy_revoked"
-                        | "host_lease_takeover"
-                        | "watcher_lost"
-                        | "authority_check_unavailable"
-                        | "approval_interleaved"
-                        | "approval_expired"
-                        | "lease_lost"
-                );
-                let status = if interrupted { "interrupted" } else { "failed" };
-                let mut result = outcome(status, content, tool_calls, Some(error));
-                result.stop["failureReasonCode"] = json!(reason_code);
-                if last_frozen.is_none() {
-                    result.stop["failureStage"] = json!("launch");
-                }
-                result
-            }
+            Err(error) => error_outcome(error, content, tool_calls, last_frozen.is_none()),
         };
+        if let Ok(mut k) = ir_kernel.lock() {
+            k.finish(result.status, result.stop["failureReasonCode"].as_str());
+        }
         if !denials.is_empty() || protocol_stop.is_some() {
             result.stop["workerDiagnostic"] = json!({
-                "permissionDenials":denials.into_iter().map(|(_, denial)| denial).collect::<Vec<_>>(),
-                "cancelledToolSteps":cancelled_steps.len(),
-                "stopReason":protocol_stop,
+                "permissionDenials": denials.into_iter().map(|(_, denial)| denial).collect::<Vec<_>>(),
+                "cancelledToolSteps": cancelled_steps.len(),
+                "stopReason": protocol_stop,
             });
         }
         if result.status == "completed"
@@ -1163,8 +959,6 @@ impl SessionSupervisor {
             );
             let reason = match submission {
                 Ok(crate::matter::ExternalDelivery::WaitingForReply(event)) => {
-                    // Keep the question and run transition under the same
-                    // supervisor guard used to queue an incoming reply.
                     latest["delegationOrigin"]["matterWaitEventId"] = json!(event);
                     latest["delegationOrigin"]["phase"] = json!("waiting_agent");
                     latest["delegationOrigin"]["workerConversationId"] = json!(session);
@@ -1186,9 +980,7 @@ impl SessionSupervisor {
                     ) {
                         latest["delegationOrigin"]["diffError"] = json!(reason);
                     }
-                    // Only the authoritative native terminal may release this
-                    // execution and publish its question to the parent.
-                    if !matches!(receipt,Ok(Some(Some(ref row))) if row["phase"]=="terminal" && row["status"]=="completed")
+                    if !matches!(receipt, Ok(Some(Some(ref row))) if row["phase"] == "terminal" && row["status"] == "completed")
                     {
                         if let Some(held) = &mut lease {
                             held.retain();
@@ -1336,374 +1128,6 @@ impl SessionSupervisor {
     }
 }
 
-enum ExternalStreamEvent {
-    Text(String),
-    Thinking(String),
-    ToolPrepared {
-        id: String,
-        tool: String,
-        args: Value,
-    },
-    ToolSettled {
-        id: String,
-        result: Value,
-    },
-}
-
-const MAX_TRANSCRIPT_TEXT_BYTES: usize = 2 * 1024 * 1024;
-const MAX_TRANSCRIPT_THINKING_BYTES: usize = 1024 * 1024;
-const MAX_TRANSCRIPT_SEGMENTS: usize = 1024;
-const TRANSCRIPT_TRUNCATION_MARKER: &str = "\n… [实时预览已达上限 / Stream preview truncated]";
-
-struct ExternalTranscriptBuilder {
-    text: String,
-    thinking_bytes: usize,
-    text_truncated: bool,
-    thinking_truncated: bool,
-    segments: Vec<Value>,
-}
-
-impl ExternalTranscriptBuilder {
-    fn new() -> Self {
-        Self {
-            text: String::new(),
-            thinking_bytes: 0,
-            text_truncated: false,
-            thinking_truncated: false,
-            segments: Vec::new(),
-        }
-    }
-
-    fn push_text(&mut self, delta: &str) {
-        if delta.is_empty() || self.text_truncated {
-            return;
-        }
-        let can_extend = self.segments.last().is_some_and(|seg| {
-            seg["type"] == "text" && seg.get("content").is_some_and(Value::is_string)
-        });
-        if !can_extend && self.segments.len() >= MAX_TRANSCRIPT_SEGMENTS {
-            self.text_truncated = true;
-            return;
-        }
-        let remaining = MAX_TRANSCRIPT_TEXT_BYTES.saturating_sub(self.text.len());
-        let accepted = if delta.len() <= remaining {
-            delta.to_owned()
-        } else {
-            self.text_truncated = true;
-            format!(
-                "{}{TRANSCRIPT_TRUNCATION_MARKER}",
-                crate::runner::clip_utf8_bytes(delta, remaining)
-            )
-        };
-        self.text.push_str(&accepted);
-        if let Some(last) = self.segments.last_mut()
-            && last["type"] == "text"
-            && let Some(Value::String(content)) = last.get_mut("content")
-        {
-            content.push_str(&accepted);
-        } else {
-            self.segments
-                .push(json!({ "type": "text", "content": accepted }));
-        }
-    }
-
-    fn push_thinking(&mut self, delta: &str) {
-        if delta.is_empty() || self.thinking_truncated {
-            return;
-        }
-        let can_extend = self.segments.last().is_some_and(|seg| {
-            seg["type"] == "thinking"
-                && seg["kind"].as_str() == Some("reasoning")
-                && seg.get("content").is_some_and(Value::is_string)
-        });
-        if !can_extend && self.segments.len() >= MAX_TRANSCRIPT_SEGMENTS {
-            self.thinking_truncated = true;
-            return;
-        }
-        let remaining = MAX_TRANSCRIPT_THINKING_BYTES.saturating_sub(self.thinking_bytes);
-        let accepted = if delta.len() <= remaining {
-            delta.to_owned()
-        } else {
-            self.thinking_truncated = true;
-            format!(
-                "{}{TRANSCRIPT_TRUNCATION_MARKER}",
-                crate::runner::clip_utf8_bytes(delta, remaining)
-            )
-        };
-        self.thinking_bytes = self.thinking_bytes.saturating_add(accepted.len());
-        if let Some(last) = self.segments.last_mut()
-            && last["type"] == "thinking"
-            && last["kind"].as_str() == Some("reasoning")
-            && let Some(Value::String(content)) = last.get_mut("content")
-        {
-            content.push_str(&accepted);
-        } else {
-            self.segments
-                .push(json!({ "type": "thinking", "content": accepted, "kind": "reasoning" }));
-        }
-    }
-
-    fn tool_prepared(&mut self, call_id: &str, tool: &str, args: &Value) {
-        if let Some(existing) =
-            self.segments.iter_mut().rev().find(|seg| {
-                seg["type"] == "tool-call" && seg["toolCallId"].as_str() == Some(call_id)
-            })
-        {
-            if args.as_object().is_some_and(|map| !map.is_empty()) {
-                existing["args"] = args.clone();
-            }
-            return;
-        }
-        if self.segments.len() >= MAX_TRANSCRIPT_SEGMENTS {
-            return;
-        }
-        self.segments.push(json!({
-            "type": "tool-call",
-            "tool": tool,
-            "displayName": tool,
-            "args": args,
-            "toolCallId": call_id,
-            "startedAtMs": chrono::Utc::now().timestamp_millis(),
-        }));
-    }
-
-    fn tool_settled(&mut self, call_id: &str, result: &Value) {
-        let serialized = serde_json::to_string(result).unwrap_or_else(|_| "{}".to_owned());
-        let clipped = crate::runner::clip_utf8_bytes(&serialized, 16 * 1024);
-        let ended_at = chrono::Utc::now().timestamp_millis();
-        if let Some(seg) =
-            self.segments.iter_mut().rev().find(|seg| {
-                seg["type"] == "tool-call" && seg["toolCallId"].as_str() == Some(call_id)
-            })
-        {
-            seg["result"] = json!(clipped);
-            seg["endedAtMs"] = json!(ended_at);
-            if let Some(start) = seg["startedAtMs"].as_i64() {
-                seg["durationMs"] = json!((ended_at - start).max(0));
-            }
-        }
-    }
-
-    fn to_assistant_message(
-        &self,
-        frozen: &RuntimeFrozenIdentity,
-        interrupted_note: Option<&str>,
-        failure_code: Option<&str>,
-    ) -> Option<Value> {
-        if self.segments.is_empty() && self.text.is_empty() {
-            return None;
-        }
-        let mut segments = self.segments.clone();
-        if let Some(note) = interrupted_note {
-            for seg in &mut segments {
-                if seg["type"] == "tool-call" && seg.get("result").is_none() {
-                    seg["result"] = json!(note);
-                }
-            }
-        }
-        let at = now_iso();
-        let mut msg = json!({
-            "id": format!("external-worker-{}", frozen.attempt_id),
-            "role": "assistant",
-            "content": self.text,
-            "segments": segments,
-            "turnId": frozen.turn_id,
-            "runtimeIdentity": frozen,
-            "createdAt": at,
-        });
-        if interrupted_note.is_some() || failure_code.is_some() {
-            msg["interrupted"] = json!(true);
-            if let Some(code) = failure_code.filter(|c| !c.trim().is_empty()) {
-                msg["streamFailure"] = json!({
-                    "code": code,
-                    "causeCode": code,
-                });
-            }
-        }
-        Some(msg)
-    }
-}
-
-pub(crate) struct FinalizedExternalReport {
-    pub(crate) body: String,
-    pub(crate) total_bytes: u64,
-    pub(crate) overflowed: bool,
-    pub(crate) written_overflow: Option<peer_store::WrittenOverflowArtifact>,
-}
-
-/// Bounded streaming accumulator for external worker output (ADR 164 Wave C).
-/// Keeps up to `max_report_bytes` directly in memory; once exceeded, never calls
-/// `content.clear()` — instead freezes a 60% UTF-8 head, maintains a rolling 35%
-/// UTF-8 tail, and streams the complete raw output into a managed read-only
-/// overflow artifact file (up to `MAX_OVERFLOW_ARTIFACT_BYTES`).
-pub(crate) struct ExternalReportAccumulator {
-    data_home: PathBuf,
-    matter_id: Option<String>,
-    run_id: String,
-    epoch: u64,
-    max_report_bytes: usize,
-    head_budget: usize,
-    tail_budget: usize,
-    total_bytes: u64,
-    overflowed: bool,
-    raw_buffer: String,
-    head: String,
-    tail_ring: VecDeque<u8>,
-    overflow_writer: Option<peer_store::OverflowArtifactWriter>,
-}
-
-impl ExternalReportAccumulator {
-    pub(crate) fn new(
-        data_home: &Path,
-        matter_id: Option<&str>,
-        run_id: &str,
-        epoch: u64,
-        max_report_bytes: usize,
-    ) -> Self {
-        let head_budget = (max_report_bytes * 60) / 100;
-        let tail_budget = (max_report_bytes * 35) / 100;
-        Self {
-            data_home: data_home.to_path_buf(),
-            matter_id: matter_id.map(str::to_owned),
-            run_id: run_id.to_owned(),
-            epoch,
-            max_report_bytes,
-            head_budget,
-            tail_budget,
-            total_bytes: 0,
-            overflowed: false,
-            raw_buffer: String::new(),
-            head: String::new(),
-            tail_ring: VecDeque::new(),
-            overflow_writer: None,
-        }
-    }
-
-    pub(crate) fn push(&mut self, chunk: &str) {
-        if chunk.is_empty() {
-            return;
-        }
-        self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
-        if !self.overflowed {
-            if self.raw_buffer.len().saturating_add(chunk.len()) <= self.max_report_bytes {
-                self.raw_buffer.push_str(chunk);
-                return;
-            }
-            self.overflowed = true;
-            if let Some(matter) = self.matter_id.as_deref()
-                && let Ok(mut writer) = peer_store::MatterFiles::new(&self.data_home)
-                    .open_run_overflow_writer(matter, &self.run_id, self.epoch)
-                && writer.write_chunk(self.raw_buffer.as_bytes()).is_ok()
-                && writer.write_chunk(chunk.as_bytes()).is_ok()
-            {
-                self.overflow_writer = Some(writer);
-            }
-            let raw = std::mem::take(&mut self.raw_buffer);
-            if raw.len() >= self.head_budget {
-                self.head = crate::runner::clip_utf8_bytes(&raw, self.head_budget).to_owned();
-            } else {
-                self.head = raw.clone();
-                let remaining = self.head_budget.saturating_sub(self.head.len());
-                self.head
-                    .push_str(crate::runner::clip_utf8_bytes(chunk, remaining));
-            }
-            self.push_tail_bytes(raw.as_bytes());
-            self.push_tail_bytes(chunk.as_bytes());
-            return;
-        }
-        if let Some(writer) = self.overflow_writer.as_mut()
-            && writer.write_chunk(chunk.as_bytes()).is_err()
-        {
-            self.overflow_writer = None;
-        }
-        self.push_tail_bytes(chunk.as_bytes());
-    }
-
-    fn push_tail_bytes(&mut self, bytes: &[u8]) {
-        let cap = self.tail_budget.saturating_add(4);
-        if cap == 0 || bytes.is_empty() {
-            return;
-        }
-        if bytes.len() >= cap {
-            self.tail_ring.clear();
-            self.tail_ring.extend(&bytes[bytes.len() - cap..]);
-            return;
-        }
-        let overflow = self
-            .tail_ring
-            .len()
-            .saturating_add(bytes.len())
-            .saturating_sub(cap);
-        if overflow > 0 {
-            self.tail_ring.drain(..overflow);
-        }
-        self.tail_ring.extend(bytes);
-    }
-
-    fn live_preview_text(&self) -> &str {
-        if self.overflowed {
-            &self.head
-        } else {
-            &self.raw_buffer
-        }
-    }
-
-    pub(crate) fn finalize(mut self) -> FinalizedExternalReport {
-        if !self.overflowed {
-            return FinalizedExternalReport {
-                body: self.raw_buffer,
-                total_bytes: self.total_bytes,
-                overflowed: false,
-                written_overflow: None,
-            };
-        }
-        let written_overflow = self
-            .overflow_writer
-            .take()
-            .and_then(|writer| writer.finish().ok());
-        let mut tail = utf8_tail_from_ring(&self.tail_ring, self.tail_budget);
-        let omitted_bytes = self
-            .total_bytes
-            .saturating_sub((self.head.len() + tail.len()) as u64);
-        let separator = format!(
-            "\n\n---\n\n> [报告超限已截断 / Report Truncated: total {total} bytes, omitted ~{omitted} bytes; 完整原始输出已保存至受管只读溢出附件 / Full raw output preserved in managed read-only overflow artifact.]\n\n---\n\n",
-            total = self.total_bytes,
-            omitted = omitted_bytes,
-        );
-        let max_combined = self.max_report_bytes.saturating_sub(separator.len());
-        if self.head.len().saturating_add(tail.len()) > max_combined {
-            let allowed_tail = max_combined.saturating_sub(self.head.len());
-            tail = utf8_tail_from_ring(&self.tail_ring, allowed_tail);
-        }
-        if self.head.len().saturating_add(tail.len()) > max_combined {
-            self.head = crate::runner::clip_utf8_bytes(&self.head, max_combined).to_owned();
-            tail.clear();
-        }
-        let body = format!("{}{separator}{tail}", self.head);
-        FinalizedExternalReport {
-            body,
-            total_bytes: self.total_bytes,
-            overflowed: true,
-            written_overflow,
-        }
-    }
-}
-
-fn utf8_tail_from_ring(ring: &VecDeque<u8>, max_bytes: usize) -> String {
-    if max_bytes == 0 || ring.is_empty() {
-        return String::new();
-    }
-    let raw: Vec<u8> = ring.iter().copied().collect();
-    let mut start = raw.len().saturating_sub(max_bytes);
-    while start < raw.len() {
-        if let Ok(valid) = std::str::from_utf8(&raw[start..]) {
-            return valid.to_owned();
-        }
-        start += 1;
-    }
-    String::new()
-}
-
 fn cancelled_start(lease_lost: bool) -> ProjectError {
     if lease_lost {
         WorkerCheckoutFailure::LeaseChanged.into()
@@ -1843,6 +1267,7 @@ fn spawn_lease_heartbeat(
     })
 }
 
+#[cfg(test)]
 fn filter_worker_bridge_capabilities(
     capabilities: &[String],
     profile_allowlist: &[String],
@@ -1859,31 +1284,28 @@ fn filter_worker_bridge_capabilities(
         .collect()
 }
 
-pub(super) fn mark_unknown(plan: &mut Value) {
-    plan["status"] = json!("paused");
-    plan["delegationOrigin"]["phase"] = json!("awaiting_outcome");
-    plan["delegationOrigin"]["runtimeOutcome"] = json!("unknown");
-    plan["runner"]["status"] = json!("blocked");
-    plan["runner"]["blockedReason"] = json!("execution_outcome_unknown");
-    plan["updatedAt"] = json!(now_iso());
-}
-
-fn outcome(
-    status: &'static str,
-    content: String,
-    tool_calls: usize,
-    error: Option<&'static str>,
-) -> EpisodeOutcome {
-    EpisodeOutcome {
-        status,
-        content,
-        tool_calls,
-        stop: json!({"status":status,"error":error}),
-        failure_detail: None,
-        usage: peer_runtime::usage_accounting::RuntimeUsageAccounting::default().snapshot(),
-        lifetime_usage: None,
-        context_accounting: json!({}),
-    }
+/// For `Codex` `read_only` workers, retain host-side `local.shell.exec`
+/// strictly guarded by `CodexApprovalBridge::for_worker_readonly` +
+/// `ReadOnlyCommandScope` + `peer_policy::classify_readonly_command_with_roots`,
+/// while keeping `local.file.edit` 100% stripped. All engines still receive
+/// the full typed read-only + `readonly_exec` toolset through `peer_control`.
+pub(super) fn filter_worker_bridge_capabilities_for_kind(
+    kind: peer_protocol::runtime_harness::RuntimeKind,
+    capabilities: &[String],
+    profile_allowlist: &[String],
+    read_only: bool,
+) -> Vec<String> {
+    capabilities
+        .iter()
+        .filter(|capability| {
+            profile_allowlist.contains(capability)
+                && (!read_only
+                    || peer_policy::UNIFIED_READONLY_TOOLS.contains(&capability.as_str())
+                    || (kind == peer_protocol::runtime_harness::RuntimeKind::Codex
+                        && capability.as_str() == "local.shell.exec"))
+        })
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

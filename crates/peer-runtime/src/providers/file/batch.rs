@@ -185,6 +185,7 @@ impl CapabilityProvider for BatchSearchProvider {
                 _home,
                 None,
                 None,
+                &[],
             )?;
         }
         let concurrency = concurrency(&args);

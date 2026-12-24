@@ -75,12 +75,77 @@ pub use results::*;
 pub use upgrade::upgrade_v9_to_v10_candidate;
 pub use v10_timeline::deterministic_message_id;
 
+struct PathGate {
+    open_lock: std::sync::Mutex<()>,
+    active_rw: std::sync::atomic::AtomicUsize,
+}
+
+pub(super) struct ActivePathGuard(std::sync::Arc<PathGate>);
+
+impl Drop for ActivePathGuard {
+    fn drop(&mut self) {
+        self.0
+            .active_rw
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn canonical_db_path(path: &Path) -> Result<PathBuf> {
+    Ok(path
+        .parent()
+        .ok_or(Error::Invalid)?
+        .canonicalize()?
+        .join(path.file_name().ok_or(Error::Invalid)?))
+}
+
+fn path_gate(canonical: &Path) -> std::sync::Arc<PathGate> {
+    use std::sync::{Arc, Mutex, OnceLock, atomic::Ordering};
+    static GATES: OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<PathGate>>>> =
+        OnceLock::new();
+    let mut map = GATES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() > 64 {
+        map.retain(|_, gate| {
+            Arc::strong_count(gate) > 1 || gate.active_rw.load(Ordering::Acquire) > 0
+        });
+    }
+    map.entry(canonical.to_owned())
+        .or_insert_with(|| {
+            Arc::new(PathGate {
+                open_lock: Mutex::new(()),
+                active_rw: std::sync::atomic::AtomicUsize::new(0),
+            })
+        })
+        .clone()
+}
+
 pub(super) fn acquire_live_guard(root: &Path) -> Result<std::fs::File> {
     cutover::writer_guard(root)
 }
 
 pub(super) fn require_live_header(path: &Path) -> Result<()> {
-    cutover::require_live_header(path)
+    let canonical = canonical_db_path(path)?;
+    let gate = path_gate(&canonical);
+    let _serial = gate.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let has_active_writer = gate.active_rw.load(std::sync::atomic::Ordering::Acquire) > 0;
+    cutover::require_live_header_locked(&canonical, has_active_writer)
+}
+
+pub(super) fn open_live_with_header<T>(
+    path: &Path,
+    open: impl FnOnce(&Path) -> Result<T>,
+) -> Result<(T, ActivePathGuard)> {
+    use std::sync::atomic::Ordering;
+    let canonical = canonical_db_path(path)?;
+    let gate = path_gate(&canonical);
+    let _serial = gate.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let has_active_writer = gate.active_rw.load(Ordering::Acquire) > 0;
+    cutover::require_live_header_locked(&canonical, has_active_writer)?;
+    let value = open(&canonical)?;
+    gate.active_rw.fetch_add(1, Ordering::Release);
+    Ok((value, ActivePathGuard(gate.clone())))
 }
 
 pub(super) fn apply_compat_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
@@ -190,6 +255,7 @@ pub struct MatterKernelV10 {
     db: Connection,
     root: PathBuf,
     _guard: std::fs::File,
+    _active: Option<ActivePathGuard>,
 }
 impl MatterKernelV10 {
     /// A dedicated directory owns both the candidate and its timeline files.
@@ -258,18 +324,22 @@ impl MatterKernelV10 {
         super::MatterStore::new(data_home)
             .admitted_path()
             .map_err(|_| Error::Invalid)?;
-        require_live_header(&path)?;
-        let db = upgrade::connect(&path)?;
+        let (db, active) = open_live_with_header(&path, upgrade::connect)?;
         upgrade::validate_live(&db, &path)?;
-        Self::protected(root, db, guard)
+        Self::protected(root, db, guard, Some(active))
     }
 
     fn open_guarded(root: &Path, path: &Path, guard: std::fs::File) -> Result<Self> {
         let db = upgrade::connect(path)?;
         upgrade::validate_full(&db)?;
-        Self::protected(root, db, guard)
+        Self::protected(root, db, guard, None)
     }
-    fn protected(root: &Path, db: Connection, guard: std::fs::File) -> Result<Self> {
+    fn protected(
+        root: &Path,
+        db: Connection,
+        guard: std::fs::File,
+        active: Option<ActivePathGuard>,
+    ) -> Result<Self> {
         // REPLACE implicitly deletes its conflicting row. Recursive triggers cover that
         // path too. Only the separately opened erasure transaction may remove history.
         db.execute_batch(
@@ -285,6 +355,7 @@ impl MatterKernelV10 {
             db,
             root: root.to_owned(),
             _guard: guard,
+            _active: active,
         })
     }
 
@@ -335,21 +406,28 @@ impl MatterKernelV10 {
         let admitted = super::MatterStore::new(data_home)
             .admitted_path()
             .map_err(|_| Error::Invalid)?;
-        require_live_header(&admitted)?;
         let guard = acquire_live_guard(root)?;
-        let db = rusqlite::Connection::open_with_flags(
-            &admitted,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        db.busy_timeout(std::time::Duration::from_millis(250))?;
-        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA cache_size=-4096;")?;
+        let (db, active) = open_live_with_header(&admitted, |canonical| {
+            let db = rusqlite::Connection::open_with_flags(
+                canonical,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            )?;
+            db.busy_timeout(std::time::Duration::from_millis(5000))?;
+            db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA cache_size=-4096;")?;
+            Ok(db)
+        })?;
         upgrade::validate_live(&db, &admitted)?;
         Ok(Self {
             db,
             root: root.to_owned(),
             _guard: guard,
+            _active: Some(active),
         })
     }
 

@@ -44,6 +44,7 @@ pub(crate) use shell::{
 };
 pub(crate) mod interaction;
 pub(crate) mod local_access;
+pub use local_access::literal_in_roots;
 pub(crate) mod shell_risk;
 #[cfg(test)]
 mod tests;
@@ -359,8 +360,24 @@ impl ProviderRegistry {
         self.register(Box::new(file::FileProvider::images(self.image.clone())));
     }
 
-    pub(crate) fn confine_writes(&mut self, scope: write_scope::WriteScope) {
+    pub fn confine_writes(&mut self, scope: write_scope::WriteScope) {
         self.write_scope = Some(scope);
+    }
+
+    pub fn with_readonly_shell_provider(mut self) -> Self {
+        let provider = Box::new(shell::ShellProvider::new(
+            ShellHostMode::ReadOnlyConversation,
+        ));
+        if let Some(idx) = self
+            .providers
+            .iter()
+            .position(|p| p.manifests().iter().any(|(alias, _)| alias == "bash"))
+        {
+            self.providers[idx] = provider;
+        } else {
+            self.providers.push(provider);
+        }
+        self
     }
 
     pub(crate) fn mount_matter_reads(&mut self, root: PathBuf) {
@@ -551,6 +568,10 @@ impl ProviderRegistry {
             home,
             self.matter_reads.as_deref(),
             self.attachment_reads.as_deref(),
+            self.write_scope
+                .as_ref()
+                .map(WriteScope::read_roots)
+                .unwrap_or(&[]),
         )?;
         let provider = self
             .providers

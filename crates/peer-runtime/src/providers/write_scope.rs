@@ -75,6 +75,19 @@ fn create_child(parent: &Path, name: &str) -> Result<PathBuf, HostError> {
 }
 
 impl WriteScope {
+    pub fn open_for_read_roots(
+        home: &Path,
+        root: &Path,
+        task: &str,
+        read_roots: &[PathBuf],
+    ) -> Result<Self, HostError> {
+        let mut scope = Self::open(home, root, task)?;
+        for read_root in read_roots {
+            let _ = scope.allow_read_root(read_root);
+        }
+        Ok(scope)
+    }
+
     pub(crate) fn open(home: &Path, root: &Path, task: &str) -> Result<Self, HostError> {
         let root_identity = identity(root)?;
         let home = fs::canonicalize(home).map_err(|_| HostError("task_temp_unavailable"))?;
@@ -104,10 +117,35 @@ impl WriteScope {
         self.allow_external_non_protected_reads = allow;
     }
 
-    /// A verified origin workspace may be read. Writes stay on the execution root.
+    /// Host-verified read-only roots (origin workspace, same-repo sibling
+    /// worktrees, and explicitly referenced same-Bot Matter managed worktrees).
+    pub fn read_roots(&self) -> &[PathBuf] {
+        &self.read_roots
+    }
+
+    pub fn contains_verified_read_root(&self, path: &Path) -> bool {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.read_roots.iter().any(|root| {
+            let Ok(rel) = canon.strip_prefix(root) else {
+                return false;
+            };
+            rel.as_os_str().is_empty() || peer_policy::classify_path(rel).is_allowed()
+        })
+    }
+
+    /// A verified origin workspace or sibling worktree may be read. Writes stay on the execution root.
     pub(crate) fn allow_read_root(&mut self, path: &Path) -> Result<(), HostError> {
         let path = fs::canonicalize(path).map_err(|_| HostError("write_scope_changed"))?;
-        if !path.is_dir() || has_git_component(&path) || sensitive_path(&path) {
+        let managed_wt = path.starts_with(self.home.join("goal-plans/worktrees"));
+        let denied = if managed_wt {
+            let rel = path
+                .strip_prefix(self.home.join("goal-plans/worktrees"))
+                .unwrap_or(&path);
+            has_git_component(&path) || !peer_policy::classify_path(rel).is_allowed()
+        } else {
+            has_git_component(&path) || sensitive_path(&path)
+        };
+        if !path.is_dir() || denied {
             return Err(HostError("write_scope_changed"));
         }
         if !self.read_roots.iter().any(|root| root == &path) {
@@ -172,9 +210,6 @@ impl WriteScope {
             return None;
         }
         let expanded = expand_user(input);
-        if sensitive_path(Path::new(&expanded)) {
-            return None;
-        }
         let input = Path::new(&expanded);
         // Reject drive-relative and root-relative Windows paths instead of
         // silently adopting the active drive.
@@ -190,15 +225,30 @@ impl WriteScope {
             return None;
         }
         let resolved = resolve_prefix(&absolute, allow_missing)?;
-        if has_git_component(&resolved) || sensitive_path(&resolved) {
+        if has_git_component(&resolved) {
             return None;
         }
-        let allowed = if read {
-            self.contains_read(&resolved)
-        } else {
-            self.contains(&resolved)
-        };
-        allowed.then_some(resolved)
+        if read {
+            if let Some(root) = self
+                .read_roots
+                .iter()
+                .find(|root| resolved.starts_with(root.as_path()))
+            {
+                let rel = resolved.strip_prefix(root).unwrap_or(&resolved);
+                if rel.as_os_str().is_empty() || peer_policy::classify_path(rel).is_allowed() {
+                    return Some(resolved);
+                }
+                return None;
+            }
+            if sensitive_path(&resolved) {
+                return None;
+            }
+            return self.contains_read(&resolved).then_some(resolved);
+        }
+        if sensitive_path(&resolved) {
+            return None;
+        }
+        self.contains(&resolved).then_some(resolved)
     }
 
     pub(crate) fn contains(&self, path: &Path) -> bool {
@@ -247,19 +297,7 @@ pub(super) fn sensitive_path(path: &Path) -> bool {
     if text.contains(".peer-agent/credential") {
         return true;
     }
-    path.components().any(|component| {
-        let Component::Normal(name) = component else {
-            return false;
-        };
-        let name = name.to_string_lossy().to_ascii_lowercase();
-        matches!(
-            name.as_str(),
-            ".ssh" | ".aws" | ".gnupg" | ".kube" | ".netrc"
-        ) || name.starts_with("id_rsa")
-            || name.starts_with("id_ed25519")
-            || name.starts_with("id_dsa")
-            || name.contains("credentials")
-    })
+    !peer_policy::classify_path(path).is_allowed()
 }
 
 fn has_git_component(path: &Path) -> bool {
@@ -382,11 +420,11 @@ fn join_resolving_parent_dirs(base: &Path, input: &Path) -> Option<PathBuf> {
             }
             Component::CurDir => {}
             Component::ParentDir => {
-                if has_git_component(&current) || sensitive_path(&current) {
+                if has_git_component(&current) {
                     return None;
                 }
                 current = fs::canonicalize(&current).ok()?;
-                if has_git_component(&current) || sensitive_path(&current) {
+                if has_git_component(&current) {
                     return None;
                 }
                 if !current.pop() {

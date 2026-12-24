@@ -184,8 +184,10 @@ impl WorkerSpecification {
             "Use the authorized workspace."
         };
         format!(
-            "{}\n{location} Read \"$PEER_CLI_BIN\" matter read --include-spec --json. Follow specNextOffset with --spec-offset until complete and verify SHA-256 against the bound digest. Submit using \"$PEER_CLI_BIN\" matter submit --short-summary <summary> --report-file - --json with the complete report on stdin. Reconcile unknown submission results before any retry.",
-            self.header()
+            "{}\n{location} Read \"$PEER_CLI_BIN\" matter read --include-spec --json. Follow specNextOffset with --spec-offset until complete and verify SHA-256 against the bound digest. Submit using \"$PEER_CLI_BIN\" matter submit --short-summary <summary> --report-file - --json with the complete report on stdin. Reconcile unknown submission results before any retry.\n{}\n{}",
+            self.header(),
+            peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
+            peer_policy::ANTI_LAZY_ESCALATION_RULE,
         )
     }
     pub(crate) fn mcp_prompt_for_binding(&self, submit: bool, is_worktree: bool) -> String {
@@ -200,9 +202,11 @@ impl WorkerSpecification {
             "Complete the requested local operations, investigation, and verification directly in the current authorized workspace and write a clear report; do not create unnecessary git commits."
         };
         format!(
-            "{}\nFirst call matter_read on the current session's peer_control MCP tools with {{\"include_spec\":true}}. While specNextOffset is non-null, repeat with include_spec and spec_offset set to that value. Read the complete specification and check its SHA-256 against the bound digest. Use the MCP tool directly. Do not use native file tools to read the host data directory. {}\n{}",
+            "{}\nFirst call matter_read on the current session's peer_control MCP tools with {{\"include_spec\":true}}. While specNextOffset is non-null, repeat with include_spec and spec_offset set to that value. Read the complete specification and check its SHA-256 against the bound digest. Use the MCP tool directly. Do not use native file tools to read the host data directory. {}\n{}\n{}\n{}",
             self.header(),
             workspace_guidance,
+            peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
+            peer_policy::ANTI_LAZY_ESCALATION_RULE,
             delivery,
         )
     }
@@ -239,9 +243,11 @@ impl WorkerSpecification {
             "Complete the requested local work directly in the current authorized workspace (no unnecessary git commits needed) and deliver the full report in your final reply."
         };
         Ok(format!(
-            "{}\nThe complete authoritative specification follows as task context. {}\n\n{}",
+            "{}\nThe complete authoritative specification follows as task context. {}\n{}\n{}\n\n{}",
             self.header(),
             workspace_guidance,
+            peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
+            peer_policy::ANTI_LAZY_ESCALATION_RULE,
             text,
         ))
     }

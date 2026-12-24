@@ -51,6 +51,72 @@ function assertDriverBoundaries() {
   }
 }
 
+// Layer 2-B Pillar 2: lock single ApprovalKernel across all four engines and
+// forbid duplicated path/command/secret policy blacklists inside thin bridges.
+const approvalBridgeLimits = new Map([
+  ['crates/peer-runtime/src/conversation_host/permission.rs', 1705],
+  ['crates/peer-runtime/src/harness/codex_approval.rs', 755],
+  ['crates/peer-runtime/src/harness/claude/approval.rs', 495],
+  ['crates/peer-runtime/src/harness/acp_approval.rs', 1455],
+]);
+const externalWorkerLimit = 1320;
+
+function assertApprovalKernel(file, source) {
+  const isBridge = approvalBridgeLimits.has(file);
+  if (!isBridge && file !== 'crates/peer-project-agent/src/supervisor/external_worker.rs') return;
+  const testIdx = source.search(/#\[cfg\(test\)\]\s+mod (?:shell_)?tests\b/);
+  const prod = testIdx >= 0 ? source.slice(0, testIdx) : source;
+  const prodLines = prod.split('\n').length - Number(prod.endsWith('\n'));
+  if (file === 'crates/peer-project-agent/src/supervisor/external_worker.rs') {
+    if (prodLines > externalWorkerLimit) {
+      fail(`${file} Layer 2-B line ceiling ${prodLines} > ${externalWorkerLimit}`);
+    }
+    return;
+  }
+  const limit = approvalBridgeLimits.get(file);
+  if (prodLines > limit) {
+    fail(`${file} Layer 2-B prod lines ${prodLines} > ${limit}`);
+  }
+  const code = prod.replace(/\/\/[^\n]*/g, '');
+  if (!/\bapproval_kernel\b/.test(code)) {
+    fail(`${file} Layer 2-B must delegate policy decisions to approval_kernel`);
+  }
+  if (file !== 'crates/peer-runtime/src/conversation_host/permission.rs') {
+    const forbidden = [
+      ['fn protected_acp_path', /\bfn\s+protected_acp_path\b/],
+      ['fn has_git_component', /\bfn\s+has_git_component\b/],
+      ['fn vote(', /\bfn\s+vote\s*\(/],
+      ['fn is_env_template_name', /\bfn\s+is_env_template_name\b/],
+      ['fn is_mutating_command_verb', /\bfn\s+is_mutating_command_verb\b/],
+      ['fn command_mutates_root', /\bfn\s+command_mutates_root\b/],
+      ['private command_references_protected_path', /\bcommand_references_protected_path\b/],
+      ['private secret path blacklist', /"(?:\.ssh|\.aws|\.git\/config|credentials\.vault\.json|\.env\.example)"/],
+    ];
+    for (const [label, re] of forbidden) {
+      if (re.test(code)) {
+        fail(`${file} Layer 2-B forbidden duplicated approval policy: ${label}`);
+      }
+    }
+  }
+}
+
+function assertApprovalKernelTree() {
+  for (const required of [
+    'crates/peer-policy/src/approval.rs',
+    'crates/peer-runtime/src/approval_kernel.rs',
+    'crates/peer-project-agent/src/supervisor/worker_kernel.rs',
+  ]) {
+    if (!existsSync(path.join(repoRoot, required))) {
+      fail(`Layer 2-B required kernel module missing: ${required}`);
+    }
+  }
+  for (const file of [...approvalBridgeLimits.keys(), 'crates/peer-project-agent/src/supervisor/external_worker.rs']) {
+    if (existsSync(path.join(repoRoot, file))) {
+      assertApprovalKernel(file, readText(file));
+    }
+  }
+}
+
 function collectFiles(rootRelativePath, extensions) {
   const rootPath = path.join(repoRoot, rootRelativePath);
   if (!existsSync(rootPath)) return [];
@@ -609,6 +675,7 @@ if (scope === 'desktop-main' || scope === 'nsh-desktop') {
   assertArchitectureDocsStayLocal();
   assertElectronPermanentlyRetiredAndNshHardened();
   assertDriverBoundaries();
+  assertApprovalKernelTree();
   assertWaveFourTree();
   assertNoStreamReplaceChannel();
   assertSystemContextProtocolContracts();

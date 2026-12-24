@@ -531,8 +531,8 @@ mod visibility_tests {
     #[test]
     fn managed_mapping_has_no_orphans() {
         use peer_protocol::orchestration::{MANAGED, managed_route};
-        assert_eq!(MANAGED.len(), 58);
-        assert_eq!(MANAGED.iter().filter(|r| r.available()).count(), 57);
+        assert_eq!(MANAGED.len(), 62);
+        assert_eq!(MANAGED.iter().filter(|r| r.available()).count(), 61);
         for tool in ControlTool::ALL {
             let r = MANAGED.iter().find(|r| r.wire == tool.wire_name()).unwrap();
             assert_eq!(r.available(), tool != ControlTool::BrowserUse);
@@ -554,17 +554,17 @@ mod visibility_tests {
         );
         server.mode = Some(crate::harness::ControlSurfaceMode::ThinReadOnlyMcp);
         let list = server.list();
-        assert_eq!(list["tools"].as_array().unwrap().len(), 6, "{list}");
+        assert_eq!(list["tools"].as_array().unwrap().len(), 10, "{list}");
         eprintln!("Thin result bytes = {}", list.to_string().len());
-        assert!(list.to_string().len() <= 3355);
+        assert!(list.to_string().len() <= 6000);
         let spec = Arc::get_mut(&mut server.scope).unwrap();
         spec.spec.group_principal = Some("workspace".into());
         spec.spec.bot_id = "workspace".into();
         spec.spec.session_id = None;
-        let eight = server.list();
-        assert_eq!(eight["tools"].as_array().unwrap().len(), 8);
-        eprintln!("Thin eight bytes = {}", eight.to_string().len());
-        assert!(eight.to_string().len() <= 4096);
+        let twelve = server.list();
+        assert_eq!(twelve["tools"].as_array().unwrap().len(), 12);
+        eprintln!("Thin twelve bytes = {}", twelve.to_string().len());
+        assert!(twelve.to_string().len() <= 7000);
         for t in ControlTool::ALL {
             assert_eq!(server.visible(t), t.thin_read());
             if !t.thin_read() {

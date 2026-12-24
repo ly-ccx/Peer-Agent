@@ -15,7 +15,11 @@ pub struct UnknownWorktreeCandidate {
     pub resource_json: String,
 }
 
-pub struct MaintenanceWriter(pub(super) Connection, #[allow(dead_code)] std::fs::File);
+pub struct MaintenanceWriter(
+    pub(super) Connection,
+    #[allow(dead_code)] std::fs::File,
+    #[allow(dead_code)] Option<super::ActivePathGuard>,
+);
 impl MaintenanceWriter {
     pub fn open_isolated(root: &Path) -> Result<Self> {
         Self::open(root, &root.join("candidate.sqlite"))
@@ -24,15 +28,17 @@ impl MaintenanceWriter {
         let path = super::super::MatterStore::new(data_home)
             .admitted_path()
             .map_err(|_| Error::Invalid)?;
-        cutover::require_live_header(&path)?;
+        super::require_live_header(&path)?;
         Self::open(path.parent().ok_or(Error::Invalid)?, &path)
     }
     fn open(root: &Path, path: &Path) -> Result<Self> {
-        let guard = cutover::writer_guard(root)?;
-        if path.file_name() == Some(std::ffi::OsStr::new("matters.sqlite")) {
-            cutover::require_live_header(path)?;
-        }
-        let db = upgrade::connect(path)?;
+        let guard = super::acquire_live_guard(root)?;
+        let (db, active) = if path.file_name() == Some(std::ffi::OsStr::new("matters.sqlite")) {
+            let (db, active) = super::open_live_with_header(path, upgrade::connect)?;
+            (db, Some(active))
+        } else {
+            (upgrade::connect(path)?, None)
+        };
         if path.file_name() == Some(std::ffi::OsStr::new("matters.sqlite")) {
             upgrade::validate_live(&db, path)?;
         } else {
@@ -91,7 +97,7 @@ impl MaintenanceWriter {
                 Authorization::Deny
             }
         }));
-        Ok(Self(db, guard))
+        Ok(Self(db, guard, active))
     }
     pub fn list_unknown_worktree_candidates(
         &self,

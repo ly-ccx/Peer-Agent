@@ -109,10 +109,19 @@ fn build_readonly_kernel_request(
     workspace: &Path,
     home: &Path,
     timeout: Duration,
+    read_roots: &[PathBuf],
 ) -> peer_sandbox::sandbox::readonly_kernel::ReadOnlyExecRequest {
     let mut authorized_read_roots = vec![workspace.to_path_buf()];
     if cwd != workspace {
         authorized_read_roots.push(cwd.to_path_buf());
+    }
+    for root in read_roots {
+        if !authorized_read_roots
+            .iter()
+            .any(|existing| existing == root)
+        {
+            authorized_read_roots.push(root.clone());
+        }
     }
     let git_common_dir = resolve_git_common_dir(cwd, workspace);
     peer_sandbox::sandbox::readonly_kernel::ReadOnlyExecRequest {
@@ -231,7 +240,7 @@ async fn run_readonly_kernel(
 impl CapabilityProvider for ShellProvider {
     fn manifests(&self) -> Vec<(String, Value)> {
         let description = if self.diagnostics_only {
-            "Read files, inspect disk use and list open files using literal paths and read-only pipelines (including sed -n, nl, cut, uniq, cat -n, extended grep/rg). For Git, git_query supports snapshot/status/log; read-only bash git supports status, log, diff, show, rev-parse, ls-files, worktree list, cat-file, branch, grep, ls-tree, rev-list, blame, tag, describe. File writes, scripts, raw .git access, and networking are denied."
+            "Read files, inspect disk use and list open files using literal paths and read-only pipelines (including sed -n, nl, cut, uniq, cat -n, extended grep/rg). For Git, git_query supports snapshot/status/log/rev_parse/cat_file/ls_tree/show/diff/grep/worktree_list; read-only bash git supports status, log, diff, show, rev-parse, ls-files, worktree list, cat-file, branch, grep, ls-tree, rev-list, blame, tag, describe. File writes, scripts, raw .git/{config,hooks,credentials} access, and networking are denied."
         } else if self.background {
             "Run a bounded foreground or background shell command with governed approval. Use shell_stop with the returned task ID to stop a background command."
         } else {
@@ -307,8 +316,11 @@ impl CapabilityProvider for ShellProvider {
             .transpose()?;
         let builtin = diagnostic::needs_projection(&command);
         let diagnostics_only = self.diagnostics_only || builtin;
+        let read_roots = scope
+            .map(write_scope::WriteScope::read_roots)
+            .unwrap_or(&[]);
         let scoped = scope
-            .filter(|_| !builtin)
+            .filter(|_| !diagnostics_only)
             .map(|scope| scoped::ScopedCommand::prepare(scope, &command, cwd_input, background))
             .transpose()?;
         let risk = if diagnostics_only {
@@ -334,7 +346,11 @@ impl CapabilityProvider for ShellProvider {
         let cwd = if let Some(command) = &scoped {
             command.cwd().to_owned()
         } else if let Some(c) = cwd_input {
-            resolve(workspace, c)?
+            if diagnostics_only {
+                super::local_access::literal_in_roots(workspace, c, read_roots)?
+            } else {
+                resolve(workspace, c)?
+            }
         } else {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let remembered = self
@@ -352,9 +368,18 @@ impl CapabilityProvider for ShellProvider {
                 HostError("invalid_cwd").into()
             }
         };
-        if crate::harness::permissions::protected_runtime_path(
-            cwd.strip_prefix(workspace).unwrap_or(&cwd),
-        ) {
+        let cwd_in_verified_read_root = diagnostics_only
+            && read_roots.iter().any(|root| {
+                let Ok(rel) = cwd.strip_prefix(root) else {
+                    return false;
+                };
+                rel.as_os_str().is_empty() || peer_policy::classify_path(rel).is_allowed()
+            });
+        if !cwd_in_verified_read_root
+            && crate::harness::permissions::protected_runtime_path(
+                cwd.strip_prefix(workspace).unwrap_or(&cwd),
+            )
+        {
             return Err(HostError("protected_tool_target_denied").into());
         }
         if !cwd.is_dir() {
@@ -392,15 +417,44 @@ impl CapabilityProvider for ShellProvider {
                     && matches!(status, ReadOnlyKernelStatus::KernelEnforced)
                     && !wants_inventory
                 {
-                    let req =
-                        build_readonly_kernel_request(&command, &cwd, workspace, home, timeout);
-                    let facts = json!({
-                        "kind": "seatbelt_readonly",
-                        "readonlyKernel": true,
-                        "cwd": cwd,
-                        "workspace": workspace,
-                    });
-                    (None, Some(req), None, Some(facts))
+                    let mut policy_roots = read_roots.to_vec();
+                    if !policy_roots.iter().any(|r| r == workspace) {
+                        policy_roots.push(workspace.to_path_buf());
+                    }
+                    if cwd != workspace && !policy_roots.iter().any(|r| r == &cwd) {
+                        policy_roots.push(cwd.clone());
+                    }
+                    match peer_policy::classify_readonly_command_with_roots(&command, &policy_roots)
+                    {
+                        peer_policy::CommandVerdict::AllowedReadOnly => {
+                            let req = build_readonly_kernel_request(
+                                &command, &cwd, workspace, home, timeout, read_roots,
+                            );
+                            let facts = json!({
+                                "kind": "seatbelt_readonly",
+                                "readonlyKernel": true,
+                                "cwd": cwd,
+                                "workspace": workspace,
+                            });
+                            (None, Some(req), None, Some(facts))
+                        }
+                        peer_policy::CommandVerdict::Denied(code) => (
+                            None,
+                            None,
+                            None,
+                            Some(json!({
+                                "kind": "denied",
+                                "code": "read_only_shell_denied",
+                                "stage": 1,
+                                "reason": format!("{code:?}"),
+                                "denialCode": format!("{code:?}"),
+                                "message": peer_policy::readonly_denial_message_zh(code),
+                                "suggestedTools": peer_policy::UNIFIED_READONLY_TOOLS,
+                                "readonlyKernel": true,
+                                "dispatched": false,
+                            })),
+                        ),
+                    }
                 } else {
                     match diagnostic::PreparedRead::parse(&command, &cwd, workspace, home) {
                         Ok(plan) => {
@@ -413,7 +467,7 @@ impl CapabilityProvider for ShellProvider {
                                     && diagnostic::can_route_du_or_stat_to_kernel(&command) =>
                             {
                                 let req = build_readonly_kernel_request(
-                                    &command, &cwd, workspace, home, timeout,
+                                    &command, &cwd, workspace, home, timeout, read_roots,
                                 );
                                 let facts = json!({
                                     "kind": "seatbelt_readonly",
@@ -553,6 +607,15 @@ impl PreparedEffect for ShellEffect {
                 "suggestedTools": peer_policy::UNIFIED_READONLY_TOOLS,
                 "dispatched": false,
             });
+            return Ok(Box::pin(async move { out }));
+        }
+        if let Some(facts) = self
+            .diagnostic_facts
+            .take()
+            .filter(|f| f["kind"] == "denied" && f["readonlyKernel"] == true)
+        {
+            let mut out = EffectOutcome::not_dispatched("read_only_shell_denied");
+            out.output = facts;
             return Ok(Box::pin(async move { out }));
         }
         if self.diagnostic_facts.is_some() {
@@ -1356,7 +1419,7 @@ mod tests {
         git(&["commit", "-m", "init"]);
         std::os::unix::fs::symlink(repo.join(".git/config"), repo.join("alias_git_cfg")).unwrap();
 
-        let run_ro = |cmd: &str| {
+        let run_ro = |cmd: &str, expect_prepared: bool| {
             let repo = repo.clone();
             let home = home.clone();
             let cmd = cmd.to_owned();
@@ -1364,7 +1427,11 @@ mod tests {
                 let mut effect = ShellProvider::new(ShellHostMode::ReadOnlyConversation)
                     .prepare("local.shell.exec", json!({"command": cmd}), &repo, &home)
                     .unwrap();
-                assert!(effect.prepared_read().is_some());
+                assert_eq!(
+                    effect.prepared_read().is_some(),
+                    expect_prepared,
+                    "cmd={cmd}"
+                );
                 let cancel = CancellationToken::new();
                 let (port, _host) = EffectAdmission::spawn_read_only_host(cancel.clone(), || true);
                 effect.admission(port);
@@ -1393,17 +1460,17 @@ mod tests {
             allowed.push("git ls-files | rg -C 1 helper");
         }
         for cmd in allowed {
-            let out = run_ro(cmd).await;
+            let out = run_ro(cmd, true).await;
             assert_eq!(out.status, "success", "cmd={cmd} output={}", out.output);
             assert_eq!(out.output["exitCode"], 0, "cmd={cmd} output={}", out.output);
         }
-        let proof = run_ro("git cat-file -p HEAD").await;
+        let proof = run_ro("git cat-file -p HEAD", true).await;
         assert_eq!(proof.output["readonlyKernel"], true);
         assert_eq!(proof.output["sandbox"], "macos_seatbelt_readonly");
 
-        // 2. Write, .git/config, and fake .env denied with gentle Chinese explanation and zero leak.
+        // 2. Write, .git/config, and fake .env denied pre-dispatch (no PreparedReadProof) with gentle Chinese explanation and zero leak.
         for cmd in ["echo nope > pwn.txt", "cat .git/config", "cat .env"] {
-            let out = run_ro(cmd).await;
+            let out = run_ro(cmd, false).await;
             assert!(out.not_dispatched, "cmd={cmd} output={}", out.output);
             assert_eq!(out.error, Some("read_only_shell_denied"));
             assert_eq!(out.output["readonlyKernel"], true);
@@ -1418,7 +1485,7 @@ mod tests {
 
         // 3. Symlink aliases bypassing lexical path check MUST hit real macOS Seatbelt kernel EPERM!
         for cmd in ["cat alias_env", "cat alias_git_cfg"] {
-            let out = run_ro(cmd).await;
+            let out = run_ro(cmd, true).await;
             assert_eq!(out.status, "failed", "cmd={cmd} output={}", out.output);
             assert_eq!(out.error, Some("read_only_sandbox_eperm"));
             assert_eq!(out.output["kernelEperm"], true);

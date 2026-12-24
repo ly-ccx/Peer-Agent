@@ -109,6 +109,11 @@ pub(crate) async fn run(request: Request<'_>) -> Result<Output, GitReadError> {
         }
     }
     for (key, value) in [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        (
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        ),
         ("GIT_OPTIONAL_LOCKS", "0"),
         ("GIT_TERMINAL_PROMPT", "0"),
         ("GIT_NO_LAZY_FETCH", "1"),

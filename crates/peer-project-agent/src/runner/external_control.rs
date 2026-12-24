@@ -23,6 +23,10 @@ use std::{
 };
 
 const WORKSPACE: &str = "local.peer_control.workspace_read";
+const WORKSPACE_LIST: &str = "local.peer_control.workspace_list";
+const WORKSPACE_SEARCH: &str = "local.peer_control.workspace_search";
+const GIT_QUERY: &str = "local.peer_control.git_query";
+const READONLY_EXEC: &str = "local.peer_control.readonly_exec";
 const READ: &str = "local.peer_control.memory_read";
 const PROPOSE: &str = "local.peer_control.memory_propose";
 const PROGRESS: &str = "local.peer_control.matter_progress";
@@ -143,12 +147,17 @@ pub(crate) struct ExternalControlProvider {
     pub steward: Option<GlobalSteward>,
     pub matter_host: Option<MatterControlHost>,
     pub task_commit: Option<crate::worktree::TaskCommitProvider>,
+    pub verified_read_roots: Vec<PathBuf>,
 }
 
 impl CapabilityProvider for ExternalControlProvider {
     fn manifests(&self) -> Vec<(String, Value)> {
         let base = [
             ("peer_control_workspace_read", WORKSPACE),
+            ("peer_control_workspace_list", WORKSPACE_LIST),
+            ("peer_control_workspace_search", WORKSPACE_SEARCH),
+            ("peer_control_git_query", GIT_QUERY),
+            ("peer_control_readonly_exec", READONLY_EXEC),
             ("peer_control_memory_read", READ),
             ("peer_control_memory_propose", PROPOSE),
             ("peer_control_matter_progress", PROGRESS),
@@ -167,7 +176,7 @@ impl CapabilityProvider for ExternalControlProvider {
             ("peer_control_routine_manage", ROUTINE),
         ].into_iter().map(|(name, id)| (name.into(), json!({
             "capabilityId":id,"displayName":name,"description":"Peer control for the active external attempt.",
-            "sideEffectLevel":if matches!(id, WORKSPACE | READ | MATTER_LIST | MATTER_READ | GLOBAL_LIST | GLOBAL_INSPECT) {"L1"} else {"L2"},
+            "sideEffectLevel":if matches!(id, WORKSPACE | WORKSPACE_LIST | WORKSPACE_SEARCH | GIT_QUERY | READONLY_EXEC | READ | MATTER_LIST | MATTER_READ | GLOBAL_LIST | GLOBAL_INSPECT) {"L1"} else {"L2"},
             "modeScopes":["project_agent"],"inputSchema":{"type":"object"},
         }))).chain(crate::orchestration::services::manifests());
         match &self.task_commit {
@@ -240,53 +249,185 @@ impl CapabilityProvider for ExternalControlProvider {
             };
             return commit.prepare(capability, args, workspace, home);
         }
-        if capability == WORKSPACE {
-            let requested = args["path"]
-                .as_str()
-                .ok_or(CapabilityError("tool_arguments_invalid"))?;
-            let requested_path = Path::new(requested);
-            let is_abs = requested_path.is_absolute();
-            let joined = if is_abs {
-                requested_path.to_path_buf()
-            } else {
-                workspace.join(requested)
+        if matches!(capability, WORKSPACE | WORKSPACE_LIST | WORKSPACE_SEARCH) {
+            let requested = match args.get("path").and_then(Value::as_str) {
+                Some(p) => p,
+                None if capability != WORKSPACE => ".",
+                None => return Err(CapabilityError("tool_arguments_invalid")),
             };
-            let canonical = joined
+            let canon_workspace = workspace
+                .canonicalize()
+                .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
+            let canon_home = home
+                .canonicalize()
+                .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
+            let canon_roots: Vec<PathBuf> = self
+                .verified_read_roots
+                .iter()
+                .filter_map(|r| r.canonicalize().ok())
+                .collect();
+            let normalized = peer_runtime::providers::literal_in_roots(
+                &canon_workspace,
+                requested,
+                &canon_roots,
+            )
+            .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
+            let canonical = normalized
                 .canonicalize()
                 .map_err(|_| CapabilityError("file_unavailable"))?;
-            let in_workspace = canonical.starts_with(workspace);
-            let in_data_home = canonical.starts_with(home);
-            let worktree_root = workspace.starts_with(home.join("goal-plans/worktrees"));
-            if canonical != joined
-                || (in_data_home && !(worktree_root && in_workspace))
-                || peer_runtime::harness::is_protected_runtime_path(&canonical)
+            let matched_root = if canonical.starts_with(&canon_workspace) {
+                Some(canon_workspace.as_path())
+            } else {
+                canon_roots
+                    .iter()
+                    .find(|root| canonical.starts_with(root.as_path()))
+                    .map(PathBuf::as_path)
+            };
+            let Some(root) = matched_root else {
+                return Err(CapabilityError("runtime_scope_mismatch"));
+            };
+            let rel = canonical.strip_prefix(root).unwrap_or(&canonical);
+            let in_data_home = canonical.starts_with(&canon_home);
+            let worktree_root = root.starts_with(canon_home.join("goal-plans/worktrees"));
+            if (in_data_home && !worktree_root)
+                || (!rel.as_os_str().is_empty() && !peer_policy::classify_path(rel).is_allowed())
             {
                 return Err(CapabilityError("runtime_scope_mismatch"));
             }
-            // Reuse the native read effect, including its second check on the
-            // opened file and its protected resource admission.
-            let mut providers = ProviderRegistry::for_project_agent();
-            let allow = ["local.file.read".to_owned()];
-            let projection = providers.project_for_mode(RuntimeMode::ProjectAgent, Some(&allow))?;
-            let (read_root, read_path) = if in_workspace {
-                (workspace, requested.to_owned())
-            } else {
-                let parent = canonical
-                    .parent()
-                    .ok_or(CapabilityError("runtime_scope_mismatch"))?;
-                let file_name = canonical
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or(CapabilityError("file_unavailable"))?;
-                (parent, file_name.to_owned())
+            let (native_cap, native_alias) = match capability {
+                WORKSPACE => ("local.file.read", "read_file"),
+                WORKSPACE_LIST => ("local.file.list", "list_files"),
+                _ => ("local.file.search", "search_files"),
             };
-            let mut read_args = json!({"path": read_path});
-            for (key, alias) in [("start_line", "startLine"), ("end_line", "endLine")] {
-                if let Some(line) = args.get(key).or_else(|| args.get(alias)) {
-                    read_args[key] = line.clone();
+            let mut providers = ProviderRegistry::for_project_agent();
+            if let Ok(scope) = peer_runtime::providers::WriteScope::open_for_read_roots(
+                &canon_home,
+                &canon_workspace,
+                &self.run_id,
+                &canon_roots,
+            ) {
+                providers.confine_writes(scope);
+            }
+            let allow = [native_cap.to_owned()];
+            let projection = providers.project_for_mode(RuntimeMode::ProjectAgent, Some(&allow))?;
+            let rel_str = if rel.as_os_str().is_empty() {
+                ".".to_owned()
+            } else {
+                rel.to_string_lossy().into_owned()
+            };
+            let mut native_args = json!({"path": rel_str});
+            if capability == WORKSPACE {
+                for (key, alias) in [("start_line", "startLine"), ("end_line", "endLine")] {
+                    if let Some(line) = args.get(key).or_else(|| args.get(alias)) {
+                        native_args[key] = line.clone();
+                    }
+                }
+            } else if capability == WORKSPACE_SEARCH {
+                native_args["query"] = args["query"].clone();
+                for key in ["case_sensitive", "max_results"] {
+                    if let Some(val) = args.get(key) {
+                        native_args[key] = val.clone();
+                    }
                 }
             }
-            return providers.prepare(&projection, "read_file", read_args, read_root, home);
+            return providers.prepare(&projection, native_alias, native_args, root, &canon_home);
+        }
+        if capability == GIT_QUERY {
+            let canon_workspace = workspace
+                .canonicalize()
+                .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
+            let canon_home = home
+                .canonicalize()
+                .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
+            let canon_roots: Vec<PathBuf> = self
+                .verified_read_roots
+                .iter()
+                .filter_map(|r| r.canonicalize().ok())
+                .collect();
+            let raw_path = args["path"].as_str().unwrap_or(".");
+            let normalized =
+                peer_runtime::providers::literal_in_roots(&canon_workspace, raw_path, &canon_roots)
+                    .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
+            let canonical = normalized
+                .canonicalize()
+                .map_err(|_| CapabilityError("git_path_not_found"))?;
+            let allowed = canonical.starts_with(&canon_workspace)
+                || canon_roots.iter().any(|r| canonical.starts_with(r));
+            if !allowed {
+                return Err(CapabilityError("runtime_scope_mismatch"));
+            }
+            let mut git_args = args.clone();
+            git_args["path"] = json!(canonical);
+            let mut providers = ProviderRegistry::for_project_agent();
+            if let Ok(scope) = peer_runtime::providers::WriteScope::open_for_read_roots(
+                &canon_home,
+                &canon_workspace,
+                &self.run_id,
+                &canon_roots,
+            ) {
+                providers.confine_writes(scope);
+            }
+            let allow = ["local.git.query".to_owned()];
+            let projection = providers.project_for_mode(RuntimeMode::ProjectAgent, Some(&allow))?;
+            return providers.prepare(
+                &projection,
+                "git_query",
+                git_args,
+                &canon_workspace,
+                &canon_home,
+            );
+        }
+        if capability == READONLY_EXEC {
+            let canon_workspace = workspace
+                .canonicalize()
+                .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
+            let canon_home = home
+                .canonicalize()
+                .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
+            let canon_roots: Vec<PathBuf> = self
+                .verified_read_roots
+                .iter()
+                .filter_map(|r| r.canonicalize().ok())
+                .collect();
+            let mut shell_args = json!({
+                "command": args["command"].clone(),
+            });
+            if let Some(raw_cwd) = args.get("cwd").and_then(Value::as_str) {
+                let normalized = peer_runtime::providers::literal_in_roots(
+                    &canon_workspace,
+                    raw_cwd,
+                    &canon_roots,
+                )
+                .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
+                let canonical = normalized
+                    .canonicalize()
+                    .map_err(|_| CapabilityError("invalid_cwd"))?;
+                if !canonical.starts_with(&canon_workspace)
+                    && !canon_roots.iter().any(|r| canonical.starts_with(r))
+                {
+                    return Err(CapabilityError("runtime_scope_mismatch"));
+                }
+                shell_args["cwd"] = json!(canonical);
+            }
+            let mut providers =
+                ProviderRegistry::for_project_agent().with_readonly_shell_provider();
+            if let Ok(scope) = peer_runtime::providers::WriteScope::open_for_read_roots(
+                &canon_home,
+                &canon_workspace,
+                &self.run_id,
+                &canon_roots,
+            ) {
+                providers.confine_writes(scope);
+            }
+            let allow = ["local.shell.exec".to_owned()];
+            let projection = providers.project_for_mode(RuntimeMode::Chat, Some(&allow))?;
+            return providers.prepare(
+                &projection,
+                "bash",
+                shell_args,
+                &canon_workspace,
+                &canon_home,
+            );
         }
         if matches!(
             capability,
@@ -1070,6 +1211,33 @@ pub(super) fn project_control_output(call: &ControlCall, mut output: Value) -> V
     match call {
         ControlCall::MatterRead { after_seq, .. } => trim_matter_read(output, *after_seq),
         ControlCall::WorkspaceRead { .. } => trim_workspace_read(output),
+        ControlCall::WorkspaceList { .. }
+        | ControlCall::WorkspaceSearch { .. }
+        | ControlCall::GitQuery { .. }
+        | ControlCall::ReadOnlyExec { .. } => {
+            if let Some(text) = output
+                .get("stdout")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                let budget = CONTROL_OUTPUT_BYTES.saturating_sub(256);
+                output["stdout"] = json!(bounded_json_text(&text, budget));
+                output["outputTruncated"] = json!(true);
+                output
+            } else if let Some(text) = output
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                let budget = CONTROL_OUTPUT_BYTES.saturating_sub(256);
+                output["content"] = json!(bounded_json_text(&text, budget));
+                output["outputTruncated"] = json!(true);
+                output
+            } else {
+                output["outputTruncated"] = json!(true);
+                output
+            }
+        }
         ControlCall::MatterCancel { .. } => {
             if let Some(receipt) = output["worktreeCleanup"].as_object_mut() {
                 receipt.remove("targets");
@@ -1773,6 +1941,7 @@ mod tests {
             }),
             matter_host: None,
             task_commit: None,
+            verified_read_roots: Vec::new(),
         };
         let ctx = crate::runner::logical::LogicalTurn::fixture(&host, &workspace, "mcp-355");
         let runtime = make_runtime().with_foreground_session(Some(ctx.session.clone()));
@@ -1962,6 +2131,7 @@ mod tests {
             steward: None,
             matter_host: None,
             task_commit: None,
+            verified_read_roots: Vec::new(),
         };
         let mut mismatched = provider.clone();
         assert!(
@@ -2114,6 +2284,7 @@ mod tests {
             steward: Some(steward),
             matter_host: None,
             task_commit: None,
+            verified_read_roots: Vec::new(),
         };
         let protected = root.join("private");
         std::fs::create_dir_all(&protected).unwrap();
@@ -2237,6 +2408,7 @@ mod tests {
             steward: Some(steward),
             matter_host: None,
             task_commit: None,
+            verified_read_roots: Vec::new(),
         };
         let make_runtime = || {
             NativeConversationRuntime::new(
@@ -2464,6 +2636,7 @@ mod tests {
                 effects: Default::default(),
             }),
             task_commit: None,
+            verified_read_roots: Vec::new(),
         };
         let make_runtime = || {
             NativeConversationRuntime::new(
@@ -2946,6 +3119,7 @@ mod tests {
                 effects: Default::default(),
             }),
             task_commit: None,
+            verified_read_roots: Vec::new(),
         };
         let make_runtime = || NativeConversationRuntime::new(home.path(), access.clone());
         let mut review = Review {
@@ -3316,6 +3490,7 @@ mod tests {
                 effects: Default::default(),
             }),
             task_commit: None,
+            verified_read_roots: Vec::new(),
         };
 
         let make_runtime = || {
@@ -3612,7 +3787,13 @@ mod tests {
                 assert_eq!(ranged["end_line"], next_line - 1);
 
                 let outside = workspace_read(json!({"path":"../secret","start_line":1,"end_line":1})).await;
-                assert_eq!(outside["error"]["message"], "RESOURCE_DENIED");
+                assert!(
+                    matches!(
+                        outside["error"]["message"].as_str(),
+                        Some("RESOURCE_DENIED" | "HOST_DENIED")
+                    ),
+                    "{outside}"
+                );
                 let protected = workspace_read(json!({"path":".env","start_line":1,"end_line":1})).await;
                 assert_eq!(protected["error"]["message"], "RESOURCE_DENIED");
                 assert!(!protected.to_string().contains("SENSITIVE_FILE_CANARY"));
@@ -4228,6 +4409,7 @@ mod tests {
                 effects: Default::default(),
             }),
             task_commit: None,
+            verified_read_roots: Vec::new(),
         };
 
         let make_runtime = || {
@@ -4597,6 +4779,7 @@ mod tests {
                 effects: Arc::clone(&effects),
             }),
             task_commit: None,
+            verified_read_roots: Vec::new(),
         };
 
         let make_runtime = || {

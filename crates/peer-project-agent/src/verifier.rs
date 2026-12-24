@@ -786,7 +786,9 @@ pub(crate) fn build_verifier_prompt(
         "You are an independent read-only Verification Reviewer.\n\
          Verify the completed delegated session strictly against persisted disk state and indexed host Evidence.\n\
          Never modify files or assume worker prose is true without verifying.\n\
-         Verify changed workspace files and git state directly via git_query/read_file/search_files; do not waste turns guessing internal host storage directories.\n\n\
+         Verify changed workspace files and git state directly via git_query (all 10 read-only ops)/read_file/search_files/readonly_exec; do not waste turns guessing internal host storage directories.\n\
+         {git_rule}\n\
+         {anti_lazy}\n\n\
          Task Title: {title}\n\
          Goal / Brief: {goal}\n\
          Success Criteria: {criteria_json}\n{focus}{interactive_hint}\
@@ -798,7 +800,9 @@ pub(crate) fn build_verifier_prompt(
          - Record non-blocking caveats in `risks` (strings) and any missing evidence in `missingEvidence` (objects `{{\"reason\": \"...\", \"evidenceRefs\": []}}`).\n\n\
          Batch independent read/search tool calls into the same turn and emit your final JSON verdict promptly once verified.\n\
          Respond with ONE valid JSON object (no extra JSON objects) matching:\n\
-         {{\"passed\": boolean, \"failedCriteria\": [{{\"criterionId\": \"...\", \"reason\": \"...\", \"evidenceRefs\": [\"...\"]}}], \"missingEvidence\": [{{\"reason\": \"...\", \"evidenceRefs\": [\"...\"]}}], \"risks\": [\"...\"], \"evidenceRefs\": [\"...\"], \"summary\": \"...\"}}"
+         {{\"passed\": boolean, \"failedCriteria\": [{{\"criterionId\": \"...\", \"reason\": \"...\", \"evidenceRefs\": [\"...\"]}}], \"missingEvidence\": [{{\"reason\": \"...\", \"evidenceRefs\": [\"...\"]}}], \"risks\": [\"...\"], \"evidenceRefs\": [\"...\"], \"summary\": \"...\"}}",
+        git_rule = peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
+        anti_lazy = peer_policy::ANTI_LAZY_ESCALATION_RULE,
     )
 }
 

@@ -14,6 +14,11 @@ use serde_json::{Value, json};
 #[serde(rename_all = "snake_case")]
 pub enum ControlTool {
     WorkspaceRead,
+    WorkspaceList,
+    WorkspaceSearch,
+    GitQuery,
+    #[serde(rename = "readonly_exec")]
+    ReadOnlyExec,
     MemoryRead,
     MemoryPropose,
     MatterUpdate,
@@ -95,8 +100,12 @@ impl ControlTool {
             .all(|d| d.availability == Availability::Available)
     }
 
-    pub const ALL: [Self; 58] = [
+    pub const ALL: [Self; 62] = [
         Self::WorkspaceRead,
+        Self::WorkspaceList,
+        Self::WorkspaceSearch,
+        Self::GitQuery,
+        Self::ReadOnlyExec,
         Self::MemoryRead,
         Self::MemoryPropose,
         Self::MatterUpdate,
@@ -199,6 +208,10 @@ impl ControlTool {
             Self::BusBroadcast => "bus_broadcast",
 
             Self::WorkspaceRead => "workspace_read",
+            Self::WorkspaceList => "workspace_list",
+            Self::WorkspaceSearch => "workspace_search",
+            Self::GitQuery => "git_query",
+            Self::ReadOnlyExec => "readonly_exec",
             Self::MemoryRead => "memory_read",
             Self::MemoryPropose => "memory_propose",
             Self::MatterUpdate => "matter_update",
@@ -247,6 +260,10 @@ impl ControlTool {
                 | Self::WorktreePorts
                 | Self::WorktreeCleanupPreview
                 | Self::WorkspaceRead
+                | Self::WorkspaceList
+                | Self::WorkspaceSearch
+                | Self::GitQuery
+                | Self::ReadOnlyExec
                 | Self::MemoryRead
                 | Self::MatterList
                 | Self::MatterRead
@@ -370,7 +387,19 @@ impl ControlTool {
             Self::WaitCreate => {
                 "Create a one-shot wait. Supply revision for a Matter, and a future RFC 3339 deadline_at for timer_once."
             }
-            Self::WorkspaceRead => "Read a file within the current workspace.",
+            Self::WorkspaceRead => {
+                "Read a file within the workspace or verified sibling worktrees."
+            }
+            Self::WorkspaceList => {
+                "List a directory in the workspace or verified sibling worktrees."
+            }
+            Self::WorkspaceSearch => "Search text in the workspace or verified sibling worktrees.",
+            Self::GitQuery => {
+                "Read local Git state/history (snapshot, status, log, rev_parse, cat_file, ls_tree, show, diff, grep, worktree_list)."
+            }
+            Self::ReadOnlyExec => {
+                "Run a read-only inspection command inside the OS sandbox (or fallback guidance)."
+            }
             Self::MemoryRead => "Search memory admitted for this run.",
             Self::MemoryPropose => "Submit an external memory candidate for review.",
             Self::MatterUpdate => {
@@ -478,6 +507,49 @@ impl ControlTool {
                     "end_line":{"type":"integer","minimum":1,"description":"Optional 1-based inclusive ending line number."}
                 }),
                 json!(["path"]),
+            ),
+            Self::WorkspaceList => (
+                json!({
+                    "path":{"type":"string","maxLength":2048,"description":"Directory relative to workspace or inside a verified sibling worktree."}
+                }),
+                json!([]),
+            ),
+            Self::WorkspaceSearch => (
+                json!({
+                    "path":{"type":"string","maxLength":2048},
+                    "query":{"type":"string","maxLength":512},
+                    "case_sensitive":{"type":"boolean"},
+                    "max_results":{"type":"integer","minimum":1,"maximum":200}
+                }),
+                json!(["query"]),
+            ),
+            Self::GitQuery => (
+                json!({
+                    "path":{"type":"string","maxLength":2048},
+                    "operation":{"type":"string","enum":["snapshot","status","log","rev_parse","cat_file","ls_tree","show","diff","grep","worktree_list"]},
+                    "limit":{"type":"integer","minimum":1,"maximum":200},
+                    "rev":{"type":"string","maxLength":256},
+                    "base_rev":{"type":"string","maxLength":256},
+                    "target_rev":{"type":"string","maxLength":256},
+                    "mode":{"type":"string","enum":["type","size","pretty"]},
+                    "subpath":{"type":"string","maxLength":1024},
+                    "recursive":{"type":"boolean"},
+                    "start_line":{"type":"integer","minimum":1},
+                    "end_line":{"type":"integer","minimum":1},
+                    "paths":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":1024}},
+                    "stat_only":{"type":"boolean"},
+                    "pattern":{"type":"string","maxLength":512},
+                    "globs":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":256}},
+                    "ignore_case":{"type":"boolean"}
+                }),
+                json!([]),
+            ),
+            Self::ReadOnlyExec => (
+                json!({
+                    "command":{"type":"string","maxLength":4096},
+                    "cwd":{"type":"string","maxLength":2048}
+                }),
+                json!(["command"]),
             ),
             Self::MemoryRead => (
                 json!({"domain":scope_schema(),"query":{"type":"string","maxLength":2048}}),
@@ -703,6 +775,22 @@ pub enum ControlCall {
         start_line: Option<u64>,
         end_line: Option<u64>,
     },
+    WorkspaceList {
+        path: String,
+    },
+    WorkspaceSearch {
+        path: String,
+        query: String,
+        case_sensitive: Option<bool>,
+        max_results: Option<u64>,
+    },
+    GitQuery {
+        arguments: Value,
+    },
+    ReadOnlyExec {
+        command: String,
+        cwd: Option<String>,
+    },
     MemoryRead {
         scope: MemoryScopeKey,
         query: String,
@@ -896,6 +984,39 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T, ControlError> {
 
 fn valid_text(s: &str, limit: usize) -> bool {
     !s.trim().is_empty() && s.len() <= limit && !s.contains('\0')
+}
+
+/// Validates syntactic safety for `workspace_read`, `workspace_list`,
+/// `workspace_search`, and `readonly_exec` `cwd`. Allows normalized relative
+/// `../` sibling traversal, `.env.example` templates, and absolute paths so the
+/// authoritative host `verified_read_roots` check decides scope; still rejects
+/// control chars, backslashes, colons, empty middle segments, and sensitive
+/// names (`.env`, `.ssh`, `.git/config`, etc.).
+fn valid_control_read_path(path: &str) -> bool {
+    if !valid_text(path, 2048)
+        || path.contains(['\\', ':'])
+        || path.chars().any(char::is_control)
+        || path.starts_with("//")
+        || path.starts_with("~/")
+    {
+        return false;
+    }
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    if trimmed.is_empty() {
+        return path == "/";
+    }
+    if trimmed.split('/').any(str::is_empty) {
+        return false;
+    }
+    // Defer managed worktree paths (`<data_home>/goal-plans/worktrees/...`) to
+    // the authoritative host `verified_read_roots` check in `external_control`.
+    let is_managed_wt_candidate = path.contains("goal-plans/worktrees/");
+    if !is_managed_wt_candidate
+        && !peer_policy::classify_path(std::path::Path::new(path)).is_allowed()
+    {
+        return false;
+    }
+    true
 }
 
 fn memory_scope(
@@ -1278,18 +1399,116 @@ pub(super) fn call(
             {
                 return Err(ControlError::InvalidArguments);
             }
-            if !valid_text(path, 2048)
-                || path.contains(['\\', ':'])
-                || path
-                    .split('/')
-                    .any(|part| part.is_empty() || part.starts_with('.'))
-            {
+            if !valid_control_read_path(path) {
                 return Err(ControlError::ResourceDenied);
             }
             ControlCall::WorkspaceRead {
                 path: path.to_owned(),
                 start_line,
                 end_line,
+            }
+        }
+        ControlTool::WorkspaceList => {
+            check_allowed_keys(&input, &["path"])?;
+            let path = match input.get("path") {
+                None => ".",
+                Some(v) => v.as_str().ok_or(ControlError::InvalidArguments)?,
+            };
+            if !valid_control_read_path(path) {
+                return Err(ControlError::ResourceDenied);
+            }
+            ControlCall::WorkspaceList {
+                path: path.to_owned(),
+            }
+        }
+        ControlTool::WorkspaceSearch => {
+            check_allowed_keys(&input, &["path", "query", "case_sensitive", "max_results"])?;
+            let path = match input.get("path") {
+                None => ".",
+                Some(v) => v.as_str().ok_or(ControlError::InvalidArguments)?,
+            };
+            if !valid_control_read_path(path) {
+                return Err(ControlError::ResourceDenied);
+            }
+            let query = input["query"]
+                .as_str()
+                .filter(|q| valid_text(q, 512))
+                .ok_or(ControlError::InvalidArguments)?;
+            let case_sensitive = match input.get("case_sensitive") {
+                None => None,
+                Some(v) => Some(v.as_bool().ok_or(ControlError::InvalidArguments)?),
+            };
+            let max_results = match input.get("max_results") {
+                None => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .filter(|n| (1..=200).contains(n))
+                        .ok_or(ControlError::InvalidArguments)?,
+                ),
+            };
+            ControlCall::WorkspaceSearch {
+                path: path.to_owned(),
+                query: query.to_owned(),
+                case_sensitive,
+                max_results,
+            }
+        }
+        ControlTool::GitQuery => {
+            check_allowed_keys(
+                &input,
+                &[
+                    "path",
+                    "operation",
+                    "limit",
+                    "rev",
+                    "base_rev",
+                    "target_rev",
+                    "mode",
+                    "subpath",
+                    "recursive",
+                    "start_line",
+                    "end_line",
+                    "paths",
+                    "stat_only",
+                    "pattern",
+                    "globs",
+                    "ignore_case",
+                ],
+            )?;
+            let mut normalized = input.clone();
+            if !normalized.get("path").is_some_and(|v| !v.is_null()) {
+                normalized["path"] = json!(".");
+            }
+            crate::git_read::input(&normalized).map_err(|err| {
+                if err.code == "protected_tool_target_denied" {
+                    ControlError::ResourceDenied
+                } else {
+                    ControlError::InvalidArguments
+                }
+            })?;
+            ControlCall::GitQuery {
+                arguments: normalized,
+            }
+        }
+        ControlTool::ReadOnlyExec => {
+            check_allowed_keys(&input, &["command", "cwd"])?;
+            let command = input["command"]
+                .as_str()
+                .filter(|c| valid_text(c, 4096))
+                .ok_or(ControlError::InvalidArguments)?;
+            let cwd = match input.get("cwd") {
+                None => None,
+                Some(v) => {
+                    let s = v.as_str().ok_or(ControlError::InvalidArguments)?;
+                    if !valid_control_read_path(s) {
+                        return Err(ControlError::ResourceDenied);
+                    }
+                    Some(s.to_owned())
+                }
+            };
+            ControlCall::ReadOnlyExec {
+                command: command.to_owned(),
+                cwd,
             }
         }
         ControlTool::MemoryRead => {

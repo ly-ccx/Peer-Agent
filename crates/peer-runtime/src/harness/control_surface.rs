@@ -142,6 +142,10 @@ impl ControlTool {
             Self::GroupList
                 | Self::GroupRead
                 | Self::WorkspaceRead
+                | Self::WorkspaceList
+                | Self::WorkspaceSearch
+                | Self::GitQuery
+                | Self::ReadOnlyExec
                 | Self::MemoryRead
                 | Self::GlobalBotsList
                 | Self::GlobalBotInspect
@@ -225,7 +229,7 @@ mod tests {
         engine.capabilities.mcp_injection = true;
         let read = build(&engine, &spec, true);
         assert_eq!(read.mode(), ThinReadOnlyMcp);
-        assert_eq!(read.tools().len(), 6);
+        assert_eq!(read.tools().len(), 10);
         assert!(read.alias.is_none());
         spec.allowed_tools.clear();
         assert!(ControlPlan::resolve(&engine, &spec, root.path(), true).is_err());

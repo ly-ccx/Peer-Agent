@@ -39,6 +39,32 @@ pub(crate) fn control_model_call(
             }
             ("peer_control_workspace_read", arguments)
         }
+        ControlCall::WorkspaceList { path } => {
+            ("peer_control_workspace_list", json!({"path": path}))
+        }
+        ControlCall::WorkspaceSearch {
+            path,
+            query,
+            case_sensitive,
+            max_results,
+        } => {
+            let mut arguments = json!({"path": path, "query": query});
+            if let Some(cs) = case_sensitive {
+                arguments["case_sensitive"] = json!(cs);
+            }
+            if let Some(max) = max_results {
+                arguments["max_results"] = json!(max);
+            }
+            ("peer_control_workspace_search", arguments)
+        }
+        ControlCall::GitQuery { arguments } => ("peer_control_git_query", arguments.clone()),
+        ControlCall::ReadOnlyExec { command, cwd } => {
+            let mut arguments = json!({"command": command});
+            if let Some(cwd) = cwd {
+                arguments["cwd"] = json!(cwd);
+            }
+            ("peer_control_readonly_exec", arguments)
+        }
         ControlCall::MemoryRead { query, scope } => (
             "peer_control_memory_read",
             json!({"query": query, "domain": domain(scope)}),
@@ -359,6 +385,10 @@ pub fn project_control_capabilities(scope: &McpScopeSpec) -> Vec<String> {
         .iter()
         .filter_map(|tool| match tool {
             ControlTool::WorkspaceRead => Some("local.peer_control.workspace_read"),
+            ControlTool::WorkspaceList => Some("local.peer_control.workspace_list"),
+            ControlTool::WorkspaceSearch => Some("local.peer_control.workspace_search"),
+            ControlTool::GitQuery => Some("local.peer_control.git_query"),
+            ControlTool::ReadOnlyExec => Some("local.peer_control.readonly_exec"),
             ControlTool::MemoryRead => Some("local.peer_control.memory_read"),
             ControlTool::MemoryPropose => Some("local.peer_control.memory_propose"),
             ControlTool::MatterUpdate => Some("local.peer_control.matter_progress"),

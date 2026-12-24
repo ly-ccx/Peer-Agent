@@ -273,15 +273,29 @@ impl CapabilityProvider for ClaudeApprovalBridge {
             .take()
             .filter(|call| call.args == args && call.capability == capability)
             .ok_or(CapabilityError("runtime_approval_missing"))?;
-        if capability == SHELL
-            && (!call.target.is_dir()
-                || !args["command"].as_str().is_some_and(|command| {
-                    !command.is_empty()
-                        && !crate::manifest::contains_high_confidence_secret(command)
-                        && !peer_policy::command_references_protected_path(command)
-                }))
-        {
-            return Err(CapabilityError("runtime_scope_mismatch"));
+        if capability == SHELL {
+            use crate::approval_kernel::{
+                AccessTier, ActionKind, ApprovalContext, ApprovalRequest, ApprovalVerdict,
+                evaluate_with_secret_guard,
+            };
+            let command = args["command"].as_str().unwrap_or_default();
+            let mut ctx =
+                ApprovalContext::new(AccessTier::AskBeforeLocal, false, call.target.clone());
+            ctx.write_roots.push(call.target.clone());
+            let req = ApprovalRequest::new(ActionKind::RunCommand {
+                command: command.to_owned(),
+                cwd: call.target.clone(),
+                argv: Vec::new(),
+            });
+            if !call.target.is_dir()
+                || command.is_empty()
+                || matches!(
+                    evaluate_with_secret_guard(&ctx, req),
+                    ApprovalVerdict::Deny { .. }
+                )
+            {
+                return Err(CapabilityError("runtime_scope_mismatch"));
+            }
         }
         Ok(Box::new(Effect { call, gate: None }))
     }
@@ -464,6 +478,14 @@ pub(super) fn shell_binding(
         policy_epoch: epoch,
         egress_revision,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn evaluate_for_test(
+    ctx: &crate::approval_kernel::ApprovalContext,
+    req: crate::approval_kernel::ApprovalRequest,
+) -> crate::approval_kernel::ApprovalVerdict {
+    crate::approval_kernel::evaluate_with_secret_guard(ctx, req)
 }
 
 #[cfg(test)]

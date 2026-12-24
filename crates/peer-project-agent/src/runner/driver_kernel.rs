@@ -4,7 +4,7 @@ use peer_protocol::{driver_ir::*, runtime_harness::RuntimeFrozenIdentity};
 use peer_runtime::harness::turn::*;
 use std::collections::{HashMap, HashSet};
 
-pub(super) struct DriverTurnKernel {
+pub(crate) struct DriverTurnKernel {
     stream: DriverStream,
     attempt: String,
     turn: String,
@@ -14,15 +14,15 @@ pub(super) struct DriverTurnKernel {
     denied: bool,
     gap: bool,
     final_usage: bool,
-    pub(super) terminal: Option<DriverTerminalOutcome>,
+    pub(crate) terminal: Option<DriverTerminalOutcome>,
     pub(super) proof: Option<DriverStopProof>,
-    pub(super) diagnostics: u64,
+    pub(crate) diagnostics: u64,
     pub(super) artifacts: HashMap<String, String>,
     pub(super) usage: Option<Value>,
     root: Option<std::path::PathBuf>,
 }
 impl DriverTurnKernel {
-    pub(super) fn new(f: &RuntimeFrozenIdentity, root: Option<&Path>) -> Self {
+    pub(crate) fn new(f: &RuntimeFrozenIdentity, root: Option<&Path>) -> Self {
         Self {
             stream: DriverStream::new(f),
             attempt: f.attempt_id.clone(),
@@ -41,7 +41,7 @@ impl DriverTurnKernel {
             root: root.map(Path::to_owned),
         }
     }
-    pub(super) fn emit(&mut self, event: DriverEvent) -> Option<DriverEvent> {
+    pub(crate) fn emit(&mut self, event: DriverEvent) -> Option<DriverEvent> {
         let frame = self.stream.envelope(event);
         self.consume(frame)
     }
@@ -209,7 +209,7 @@ impl DriverTurnKernel {
         }
         Some(usage)
     }
-    pub(super) fn close(&mut self, code: Option<&str>) -> Result<(), ProjectError> {
+    pub(crate) fn close(&mut self, code: Option<&str>) -> Result<(), ProjectError> {
         let outcome = match code {
             None => DriverTerminalOutcome::Completed,
             Some("CANCELLED") => DriverTerminalOutcome::Cancelled,
@@ -237,7 +237,7 @@ impl DriverTurnKernel {
         }
         Ok(())
     }
-    pub(super) fn request(
+    pub(crate) fn request(
         &mut self,
         id: &str,
         name: &str,
@@ -251,7 +251,7 @@ impl DriverTurnKernel {
         })
         .is_some()
     }
-    pub(super) fn complete(
+    pub(crate) fn complete(
         &mut self,
         id: &str,
         name: &str,

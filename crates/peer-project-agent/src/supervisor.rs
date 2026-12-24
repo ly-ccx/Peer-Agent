@@ -602,6 +602,9 @@ mod tests;
 #[cfg(test)]
 mod followup_tests;
 
+#[cfg(test)]
+mod r44_parity_tests;
+
 use plan_index::contains_bytes;
 use plan_index::derive_status_fields;
 use plan_index::extract_large_plan_summary;
@@ -635,4 +638,6 @@ mod recovery_index;
 mod review_projection;
 mod session_control;
 mod session_status;
+mod worker_kernel;
 mod worker_selection;
+mod worker_transcript;

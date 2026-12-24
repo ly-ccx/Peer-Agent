@@ -303,6 +303,7 @@ async fn worker_cross_matter_read_only_lists_and_reads_same_bot_history_while_bl
         steward: None,
         matter_host: None,
         task_commit: None,
+        verified_read_roots: Vec::new(),
     };
     let mut review = Review {
         decision: LocalPermissionDecision::Approve,
@@ -458,6 +459,7 @@ async fn worker_cross_matter_read_only_lists_and_reads_same_bot_history_while_bl
         steward: None,
         matter_host: None,
         task_commit: None,
+        verified_read_roots: Vec::new(),
     };
     assert!(
         raw_provider

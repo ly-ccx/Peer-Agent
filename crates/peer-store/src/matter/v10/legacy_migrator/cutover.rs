@@ -300,13 +300,16 @@ pub fn lock_daemon_lifetime(data_home: &Path) -> std::io::Result<File> {
 // Shared WAL readers must see committed frames during a partial checkpoint.
 // Only a detached image without a shared WAL index uses a sidecar-free
 // checkpointed header. The guarded connection rechecks version and schema.
+#[cfg(test)]
 pub(in crate::matter::v10) fn require_live_header(path: &Path) -> Result<()> {
-    let path = path
-        .parent()
-        .ok_or(Error::Invalid)?
-        .canonicalize()?
-        .join(path.file_name().ok_or(Error::Invalid)?);
-    let meta = fs::symlink_metadata(&path)?;
+    super::require_live_header(path)
+}
+
+pub(in crate::matter::v10) fn require_live_header_locked(
+    path: &Path,
+    has_active_writer: bool,
+) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() {
         return Err(Error::Invalid);
     }
@@ -364,28 +367,76 @@ pub(in crate::matter::v10) fn require_live_header(path: &Path) -> Result<()> {
     };
     use rusqlite::OpenFlags as Flags;
     let mut attempt = 0;
+    let mut readonly_shm_fallback = false;
     loop {
-        let shared = sidecar("-wal")? && sidecar("-shm")?;
-        let mut uri = url::Url::from_file_path(&path).map_err(|_| Error::Invalid)?;
-        uri.set_query(Some(if shared {
-            "mode=ro&readonly_shm=1"
-        } else {
-            "mode=ro&immutable=1"
-        }));
+        let has_wal = sidecar("-wal")?;
+        let has_shm = sidecar("-shm")?;
+        let shared = has_wal && has_shm;
+        let used_immutable = !shared;
+        let mut uri = url::Url::from_file_path(path).map_err(|_| Error::Invalid)?;
+        uri.set_query(Some(
+            if shared && (!has_active_writer || readonly_shm_fallback) {
+                // Use `readonly_shm=1` when no in-process connection owns the DB (so
+                // offline/legacy `-shm` bytes are never mutated) or on OS permission
+                // fallback. `path_gate` closes this connection before releasing
+                // `open_lock`, preventing `unixShmMap` from poisoning RW opens.
+                "mode=ro&readonly_shm=1"
+            } else if shared {
+                // While an in-process connection owns the DB, omit `readonly_shm=1`
+                // so SQLite cannot cache `isReadonly=1` in process-wide `unixShmMap`
+                // and poison concurrent RW connections with SQLITE_READONLY (8).
+                "mode=ro"
+            } else {
+                // Never publish `-shm` for a checkpointed DB or detached offline WAL.
+                "mode=ro&immutable=1"
+            },
+        ));
         let check = Connection::open_with_flags(
             uri.as_str(),
             Flags::SQLITE_OPEN_READ_ONLY | Flags::SQLITE_OPEN_URI | Flags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(Error::from)
         .and_then(|db| {
+            db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            )?;
             db.busy_timeout(std::time::Duration::from_millis(5000))?;
             version(&db)
         });
         match check {
             Ok(()) => return Ok(()),
-            Err(err) if attempt < 12 && is_transient(&err) => {
+            Err(Error::Sql(rusqlite::Error::SqliteFailure(inner, _)))
+                if shared
+                    && has_active_writer
+                    && !readonly_shm_fallback
+                    && matches!(
+                        inner.code,
+                        rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen
+                    ) =>
+            {
+                readonly_shm_fallback = true;
+            }
+            Err(err)
+                if attempt < 40
+                    && (is_transient(&err)
+                        || (used_immutable
+                            && matches!(
+                                err,
+                                Error::Version(0)
+                                    | Error::Sql(rusqlite::Error::SqliteFailure(
+                                        rusqlite::ffi::Error {
+                                            code: rusqlite::ErrorCode::DatabaseCorrupt,
+                                            ..
+                                        },
+                                        _
+                                    ))
+                            )
+                            && (sidecar("-wal")? || sidecar("-shm")?))) =>
+            {
                 attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                let wait_ms = (5u64.saturating_add(attempt as u64)).min(25);
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
             }
             Err(err) => return Err(err),
         }
@@ -840,6 +891,55 @@ mod inspection_tests {
         }
         for handle in handles {
             handle.join().unwrap()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn require_live_header_does_not_poison_concurrent_writer_with_sqlite_readonly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().to_path_buf();
+        let db_path = home.join(crate::matter::MATTER_DATABASE);
+        {
+            let mut k = MatterKernelV10::open_live(&home)?;
+            k.acquire_or_renew_workspace_lease("ws-shm", "host-a", None, 100, 15_000)?;
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let db_path = db_path.clone();
+            let stop = stop.clone();
+            readers.push(std::thread::spawn(move || -> Result<()> {
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    require_live_header(&db_path)?;
+                }
+                Ok(())
+            }));
+        }
+        let mut writers = Vec::new();
+        for tid in 0..2 {
+            let home = home.clone();
+            writers.push(std::thread::spawn(move || -> Result<()> {
+                for step in 0..100 {
+                    let mut k = MatterKernelV10::open_live(&home)?;
+                    let state = k.workspace_writer_state("ws-shm")?.ok_or(Error::Unknown)?;
+                    let _ = k.acquire_or_renew_workspace_lease(
+                        "ws-shm",
+                        "host-a",
+                        Some(state.generation),
+                        200 + tid * 1000 + step,
+                        15_000,
+                    )?;
+                }
+                Ok(())
+            }));
+        }
+        for w in writers {
+            w.join().unwrap()?;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        for r in readers {
+            r.join().unwrap()?;
         }
         Ok(())
     }

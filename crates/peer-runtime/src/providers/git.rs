@@ -11,12 +11,15 @@ struct ReadGit {
     args: Value,
     path: Result<PathBuf, HostError>,
     home: PathBuf,
+    verified_read_roots: Vec<PathBuf>,
     handle: String,
     port: Option<EffectAdmission>,
 }
 struct Authority {
     port: EffectAdmission,
     cancel: CancellationToken,
+    data_home: PathBuf,
+    verified_read_roots: Vec<PathBuf>,
 }
 fn error(e: HostError) -> GitReadError {
     GitReadError::new(e.0)
@@ -51,6 +54,12 @@ impl GitReadAuthority for Authority {
     fn spawned(&self, pid: u32) -> AuthorityFuture<'_> {
         Box::pin(async move { self.port.command_started(pid).await.map_err(error) })
     }
+    fn data_home(&self) -> Option<&Path> {
+        Some(&self.data_home)
+    }
+    fn verified_read_roots(&self) -> &[PathBuf] {
+        &self.verified_read_roots
+    }
 }
 impl CapabilityProvider for GitProvider {
     fn manifests(&self) -> Vec<(String, Value)> {
@@ -67,12 +76,31 @@ impl CapabilityProvider for GitProvider {
         workspace: &Path,
         home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError> {
+        self.prepare_in_scope(capability, args, workspace, home, None)
+            .map_err(|err| err.error)
+    }
+
+    fn prepare_in_scope(
+        &mut self,
+        capability: &str,
+        args: Value,
+        workspace: &Path,
+        home: &Path,
+        scope: Option<&write_scope::WriteScope>,
+    ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
         if capability != "local.git.query" {
-            return Err(HostError("tool_not_projected"));
+            return Err(HostError("tool_not_projected").into());
         }
+        let read_roots = scope.map(|s| s.read_roots().to_vec()).unwrap_or_default();
         let path = crate::git_read::input(&args)
             .map(|i| {
-                if i.path.is_absolute() {
+                let raw = i.path.to_str().unwrap_or("");
+                if !raw.is_empty()
+                    && let Ok(resolved) =
+                        super::local_access::literal_in_roots(workspace, raw, &read_roots)
+                {
+                    resolved
+                } else if i.path.is_absolute() {
                     i.path
                 } else {
                     workspace.join(i.path)
@@ -83,6 +111,7 @@ impl CapabilityProvider for GitProvider {
             args,
             path,
             home: home.into(),
+            verified_read_roots: read_roots,
             handle: format!("native-git-{}", uuid::Uuid::new_v4()),
             port: None,
         }))
@@ -138,6 +167,8 @@ impl PreparedEffect for ReadGit {
             let authority = Authority {
                 port: port.clone(),
                 cancel: cancel.clone(),
+                data_home: self.home.clone(),
+                verified_read_roots: self.verified_read_roots.clone(),
             };
             let mut input = self.args.clone();
             input["path"] = json!(path);

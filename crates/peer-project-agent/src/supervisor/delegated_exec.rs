@@ -300,24 +300,15 @@ impl SessionSupervisor {
                 bot_cap_policy.as_ref(),
                 &mut session_profile,
             );
-            if plan["handoffRepair"]["targetTip"].is_string() {
-                // A repair may edit the managed tree. The scoped task commit provider
-                // below is its only Git write surface, including under FullLocal.
-                session_profile.allowlist.retain(|cap| {
-                    matches!(
-                        cap.as_str(),
-                        "local.file.read"
-                            | "local.file.search"
-                            | "local.file.list"
-                            | "local.file.write"
-                            | "local.file.edit"
-                            | "local.git.query"
-                            | "local.search.aggregate"
-                            | "local.image.read"
-                            | "local.tool-result.read"
-                    )
-                });
-            }
+            let exec = self.prepare_worker_execution_plan(
+                &plan,
+                workspace_id,
+                session_id,
+                Some(session_profile.read_only),
+                Some(session_profile.allowlist),
+                Some(&target_ws),
+            )?;
+            session_profile.allowlist = exec.allowlist.clone();
             let worker_cap_overrides = bot_cap_policy
                 .as_ref()
                 .map(|p| peer_runtime::conversation_host::CapabilityOverrides {
@@ -429,20 +420,13 @@ impl SessionSupervisor {
                     ),
                 ));
             }
-            if !session_profile.read_only
-                && plan["deliveryBinding"]["executionIsolation"] == "worktree"
-                && session_profile.allowlist.iter().any(|capability| {
-                    matches!(capability.as_str(), "local.file.write" | "local.file.edit")
-                })
+            if let Some(task_commit) =
+                exec.build_task_commit(self, &plan["deliveryBinding"], &frozen_runtime)
             {
                 session_profile
                     .allowlist
                     .push(worktree::TASK_COMMIT_CAPABILITY.into());
-                extra_providers.push(Box::new(worktree::TaskCommitProvider::new(
-                    self.worktrees.clone(),
-                    plan["deliveryBinding"].clone(),
-                    &frozen_runtime,
-                )));
+                extra_providers.push(Box::new(task_commit));
             }
             let mut context_extensions: Vec<Value> = Vec::new();
             let origin = &plan["delegationOrigin"];
@@ -637,10 +621,6 @@ impl SessionSupervisor {
             let file_home = self.data_home.clone();
             let file_workspace = workspace_id.to_owned();
             let input_generation = plan["delegationOrigin"]["executionGeneration"].clone();
-            let is_full_local = access
-                .snapshot()
-                .ok()
-                .is_some_and(|(level, _)| level == peer_protocol::LocalAccessLevel::FullLocal);
             let mut runtime = NativeConversationRuntime::new(&self.data_home, access)
                 .with_capability_overrides(worker_cap_overrides)
                 .with_delegated_contract(contract)
@@ -715,31 +695,10 @@ impl SessionSupervisor {
                     .with_delegated_action_gate(move || gate.check_action())
                     .with_parent_notice_handler(move |call, payload| worker.notify(call, payload));
             }
-            if !session_profile.read_only
-                && let Some(root) = plan["deliveryBinding"]["executionRoot"].as_str()
-            {
+            runtime = exec.apply_scope_and_read_roots(runtime, &plan["deliveryBinding"])?;
+            if !session_profile.read_only && plan["deliveryBinding"]["executionRoot"].is_string() {
                 let binding = plan["deliveryBinding"].clone();
                 let generation = plan["delegationOrigin"]["executionGeneration"].clone();
-                runtime = runtime.with_verified_delivery_scope(Path::new(root), &plan_id)?;
-                if binding["executionIsolation"] == "worktree"
-                    && let Some(repository) = binding["repoRoot"].as_str()
-                {
-                    runtime = runtime.with_task_repository(Path::new(repository))?;
-                }
-                if let Some(origin) = plan["originWorkspacePath"].as_str() {
-                    runtime = runtime.with_verified_read_root(Path::new(origin));
-                }
-                if is_full_local
-                    && !self.is_managed_bot_workspace(
-                        workspace_id,
-                        plan["originWorkspacePath"]
-                            .as_str()
-                            .map(Path::new)
-                            .or(Some(Path::new(root))),
-                    )
-                {
-                    runtime = runtime.with_external_non_protected_reads(true);
-                }
                 runtime = runtime.with_delegated_action_gate(move || {
                     use peer_runtime::capability::CapabilityError;
                     let current = read_current()?;
@@ -828,6 +787,9 @@ impl SessionSupervisor {
                 }
             }
             worker_lease = self.start_bound_worker_lease(&plan, cancel)?;
+            let mut ir_kernel =
+                super::worker_kernel::WorkerTurnKernel::new(&frozen_runtime, Some(&target_ws));
+            ir_kernel.mark_started(&frozen_runtime, continuation.is_some());
             let conv_res = Box::pin(
                 runtime.execute_leased_worker(
                     &ConversationOptions {
@@ -967,29 +929,15 @@ impl SessionSupervisor {
                 json!({"id": q.call_id, "text": q.question, "payload":q.payload})
             })});
             let status: &'static str = if is_cancelled_exit {
-                let latest_reason = self
-                    .read_plan(&plan_id)
-                    .ok()
-                    .and_then(|p| {
-                        p["delegationOrigin"]["cancellation"]["reason"]
-                            .as_str()
-                            .map(str::to_owned)
-                    })
-                    .or_else(|| {
-                        plan["delegationOrigin"]["cancellation"]["reason"]
-                            .as_str()
-                            .map(str::to_owned)
-                    });
-                let cause = external_worker::resolve_worker_cancel_cause(
+                let latest_reason = self.latest_worker_cancel_reason(&plan_id, &plan);
+                let cancelled = super::worker_kernel::cancel_outcome(
                     lease_was_lost,
                     latest_reason.as_deref(),
+                    String::new(),
+                    0,
                 );
-                stop["failureReasonCode"] = json!(cause);
-                if cause == "user_cancelled" {
-                    "cancelled"
-                } else {
-                    "interrupted"
-                }
+                stop["failureReasonCode"] = cancelled.stop["failureReasonCode"].clone();
+                cancelled.status
             } else {
                 match conv_out.error {
                     None if has_question => "waiting_agent",
@@ -998,6 +946,8 @@ impl SessionSupervisor {
                 }
             };
             stop["status"] = json!(status);
+            ir_kernel.text(&conv_out.content);
+            ir_kernel.finish(status, stop["failureReasonCode"].as_str());
             (
                 EpisodeOutcome {
                     status,
@@ -1366,89 +1316,14 @@ impl SessionSupervisor {
             } else {
                 updated["status"] = json!(final_status);
                 updated["delegationOrigin"]["phase"] = json!(final_status);
-                if final_status != "failed"
-                    && let Some(reason_code) = outcome.stop["failureReasonCode"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                {
-                    updated["failure"] = json!({
-                        "code": reason_code,
-                        "at": at,
-                        "diagnostic": {
-                            "failureStage": outcome.stop["failureStage"].as_str().unwrap_or("execution"),
-                            "failureReasonCode": reason_code,
-                            "deliveryReasonCode": reason_code,
-                        },
-                    });
-                }
-                if final_status == "failed" {
-                    let denial =
-                        outcome.stop["workerDiagnostic"]["permissionDenials"][0]["denial"].clone();
-                    let permission_failure = delivery_failure
-                        .as_ref()
-                        .is_some_and(|(code, _)| *code == "artifact_invalid")
-                        && denial["denialReasonCode"].is_string()
-                        && updated["delegationOrigin"]["diffSummary"]["filesChanged"].as_u64()
-                            == Some(0);
-                    let (mut err_code, mut detail) = delivery_failure.map(|(code, detail)| (code.to_owned(), detail)).unwrap_or_else(|| {
-                        (outcome.stop["error"].as_str().unwrap_or("WORKER_FAILED").to_owned(),
-                        outcome.failure_detail.clone().unwrap_or_else(|| {
-                            "The delegated task ended before the host could confirm completion.".to_owned()
-                        }))
-                    });
-                    if permission_failure {
-                        err_code = "permission_denied".to_owned();
-                        detail = format!(
-                            "The worker could not deliver after the host denied {} ({}).",
-                            denial["deniedTool"].as_str().unwrap_or("external_tool"),
-                            denial["denialReasonCode"]
-                                .as_str()
-                                .unwrap_or("permission_denied"),
-                        );
-                    }
-                    if outcome.status == "completed" {
-                        outcome.status = "failed";
-                        outcome.stop["status"] = json!("failed");
-                        outcome.stop["error"] = json!(err_code);
-                        outcome.failure_detail = Some(detail.clone());
-                    }
-                    updated["delegationOrigin"]["error"] = json!(err_code);
-                    updated["delegationOrigin"]["errorDetail"] = json!(detail.clone());
-                    updated["failure"] = json!({
-                        "code": err_code,
-                        "message": detail,
-                        "at": at,
-                        "diagnostic": {
-                            "failureStage": outcome.stop["failureStage"].as_str().unwrap_or("execution"),
-                            "deliveryReasonCode":outcome.stop["failureReasonCode"],
-                            "deliveryReportBytes":outcome.stop["deliveryReportBytes"],
-                            "workerDenial": if permission_failure { denial.clone() } else { Value::Null },
-                        },
-                    });
-                }
-                if final_status != "interrupted"
-                    && let Some(tasks) = updated["tasks"].as_array_mut()
-                {
-                    for t in tasks.iter_mut() {
-                        if !matches!(
-                            t["status"].as_str(),
-                            Some("completed" | "cancelled" | "failed")
-                        ) {
-                            t["status"] = json!(final_status);
-                        }
-                    }
-                    let total = tasks.len();
-                    let completed = tasks.iter().filter(|t| t["status"] == "completed").count();
-                    let failed = tasks.iter().filter(|t| t["status"] == "failed").count();
-                    let blocked = tasks.iter().filter(|t| t["status"] == "blocked").count();
-                    updated["progress"] = json!({
-                        "total": total,
-                        "completed": completed,
-                        "failed": failed,
-                        "blocked": blocked,
-                        "percent": (completed * 100).checked_div(total).unwrap_or(0),
-                    });
-                }
+                Self::apply_worker_terminal_failure(
+                    &mut updated,
+                    &mut outcome,
+                    final_status,
+                    delivery_failure,
+                    &at,
+                );
+                Self::refresh_terminal_task_progress(&mut updated, final_status);
             }
             let _transition = transition;
             if updated["delegationOrigin"]["matterId"].is_string() {

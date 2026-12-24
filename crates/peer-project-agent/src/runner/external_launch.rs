@@ -42,6 +42,8 @@ pub(crate) struct ExternalTurn<'a> {
     /// external workers with write permission. Always `None` for direct leads,
     /// read-only workers, and non-worktree runs.
     pub task_commit: Option<crate::worktree::TaskCommitProvider>,
+    /// Host-derived `VerifiedSiblingWorktreeSet` (never model-supplied).
+    pub verified_read_roots: Vec<std::path::PathBuf>,
 }
 
 /// Keep this sentence aligned with `DIRECT_LEAD_INSTRUCTIONS` in peer-runtime
@@ -56,22 +58,35 @@ fn direct_context_note(
     matter_thread: bool,
     global: bool,
     plan: Option<&peer_runtime::harness::ControlPlan>,
-) -> Option<&'static str> {
+) -> Option<String> {
     if !matches!(role, HarnessRole::Direct) || matter_thread {
         return None;
     }
     if global {
-        return Some(
-            "You are the global Peer Bot. Use only the tools listed for this turn. Cross-project actions require their own authorization.",
-        );
+        return Some(format!(
+            "You are the global Peer Bot. Use only the tools listed for this turn. Cross-project actions require their own authorization.\n{}\n{}\n{}",
+            peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
+            peer_policy::ANTI_LAZY_ESCALATION_RULE,
+            peer_policy::LEAD_ANTI_PASSTHROUGH_RULE,
+        ));
     }
     if plan.is_some_and(|p| {
         p.mode() == peer_runtime::harness::ControlSurfaceMode::FullMcp
             && p.tools().contains(&ControlTool::MatterDispatch)
     }) {
-        Some(DIRECT_LEAD_NOTE)
+        Some(format!(
+            "{DIRECT_LEAD_NOTE}\n{}\n{}\n{}",
+            peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
+            peer_policy::ANTI_LAZY_ESCALATION_RULE,
+            peer_policy::LEAD_ANTI_PASSTHROUGH_RULE,
+        ))
     } else {
-        Some(DIRECT_LEAD_NO_MCP_NOTE)
+        Some(format!(
+            "{DIRECT_LEAD_NO_MCP_NOTE}\n{}\n{}\n{}",
+            peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
+            peer_policy::ANTI_LAZY_ESCALATION_RULE,
+            peer_policy::LEAD_ANTI_PASSTHROUGH_RULE,
+        ))
     }
 }
 
@@ -190,7 +205,7 @@ impl ExternalTurn<'_> {
         let matter_summary = (!isolated)
             .then(|| self.render_external_matter_context())
             .flatten();
-        let context_note = compose_context_note(base_note, matter_summary.as_deref());
+        let context_note = compose_context_note(base_note.as_deref(), matter_summary.as_deref());
         let observe = |launch| ObservedLaunch {
             launch,
             home: self.home.to_owned(),
@@ -205,7 +220,13 @@ impl ExternalTurn<'_> {
                 context_note,
             });
         }
-        let mut allowed_tools = std::collections::BTreeSet::from([ControlTool::WorkspaceRead]);
+        let mut allowed_tools = std::collections::BTreeSet::from([
+            ControlTool::WorkspaceRead,
+            ControlTool::WorkspaceList,
+            ControlTool::WorkspaceSearch,
+            ControlTool::GitQuery,
+            ControlTool::ReadOnlyExec,
+        ]);
         let policy = crate::memory::policy::effective_memory_policy(self.home, self.workspace);
         if policy.use_memory {
             allowed_tools.insert(ControlTool::MemoryRead);
@@ -407,7 +428,7 @@ impl ExternalTurn<'_> {
         let fingerprint = plan.fingerprint(instance, &scope, is_global).await;
         let capabilities = project_control_capabilities(&scope);
         let base = direct_context_note(self.role, self.matter.is_some(), is_global, Some(&plan));
-        let context_note = compose_context_note(base, matter_summary.as_deref());
+        let context_note = compose_context_note(base.as_deref(), matter_summary.as_deref());
         let syntax = crate::system_context::external_control_context(&plan);
         let syntax = if scope.allowed_tools.contains(&ControlTool::BotRosterList) {
             crate::subagent_roster::external_context(&syntax, self.home, self.workspace)
@@ -439,6 +460,7 @@ impl ExternalTurn<'_> {
             steward: self.steward.clone(),
             matter_host,
             task_commit: self.task_commit.clone(),
+            verified_read_roots: self.verified_read_roots.clone(),
         };
         Ok(ExternalLaunch {
             resources: observe(launch),
@@ -799,6 +821,7 @@ mod tests {
             steward: None,
             matter_host: Some(matter_host.clone()),
             task_commit: None,
+            verified_read_roots: Vec::new(),
         }
         .launch_resources(&instance, &identity, &cancel)
         .await
@@ -830,6 +853,7 @@ mod tests {
             steward: None,
             matter_host: Some(matter_host.clone()),
             task_commit: None,
+            verified_read_roots: Vec::new(),
         }
         .launch_resources(&instance, &identity, &cancel)
         .await
@@ -872,6 +896,7 @@ mod tests {
             steward: None,
             matter_host: Some(matter_host),
             task_commit: None,
+            verified_read_roots: Vec::new(),
         }
         .launch_resources(&instance, &identity, &cancel)
         .await

@@ -13,7 +13,7 @@ mod codex;
 mod direct_projection;
 mod direct_recovery;
 mod dispatch;
-mod driver_kernel;
+pub(crate) mod driver_kernel;
 mod external_settlement;
 mod prompt_compiler;
 pub(crate) fn non_chat_delivery(id: &str) -> bool {
@@ -21,7 +21,7 @@ pub(crate) fn non_chat_delivery(id: &str) -> bool {
 }
 pub(crate) mod logical;
 pub use logical::LogicalInputTurn;
-mod external_control;
+pub(crate) mod external_control;
 #[cfg(test)]
 mod external_failure_tests;
 pub(crate) mod external_launch;

@@ -75,3 +75,36 @@ test('ADR 167 D8 rejects oversize files, polling and compatibility backflow', as
     });
   }
 });
+
+test('Layer 2-B rejects duplicated policy backflow and oversize approval bridges', async (t) => {
+  const script = readFileSync(governanceScript, 'utf8');
+  const body = script.slice(script.indexOf('const approvalBridgeLimits ='), script.indexOf('function assertApprovalKernelTree'));
+  const gate = await import('data:text/javascript;base64,' + Buffer.from(
+    'const errors = []; const fail = message => errors.push(message);\n' + body +
+    '\nexport function run(file, code) { errors.length = 0; assertApprovalKernel(file, code); return [...errors]; }'
+  ).toString('base64'));
+  for (const [file, addition, reason] of [
+    ['crates/peer-runtime/src/harness/acp_approval.rs', 'fn vote() {}', 'forbidden duplicated approval policy: fn vote('],
+    ['crates/peer-runtime/src/harness/acp_approval.rs', 'fn protected_acp_path() {}', 'forbidden duplicated approval policy: fn protected_acp_path'],
+    ['crates/peer-runtime/src/harness/codex_approval.rs', 'const S: &str = ".ssh";', 'forbidden duplicated approval policy: private secret path blacklist'],
+    ['crates/peer-runtime/src/harness/claude/approval.rs', 'let _ = peer_policy::command_references_protected_path("");', 'forbidden duplicated approval policy: private command_references_protected_path'],
+    ['crates/peer-runtime/src/harness/claude/approval.rs', 'fn is_mutating_command_verb() {}', 'forbidden duplicated approval policy: fn is_mutating_command_verb'],
+  ]) {
+    await t.test(file + ' ' + reason, () => {
+      const source = readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+      assert.deepEqual(gate.run(file, source), []);
+      assert.deepEqual(gate.run(file, addition + '\n' + source), [file + ' Layer 2-B ' + reason]);
+    });
+  }
+  await t.test('bypassing approval_kernel fails', () => {
+    const file = 'crates/peer-runtime/src/harness/claude/approval.rs';
+    const stripped = readFileSync(new URL('../' + file, import.meta.url), 'utf8').replaceAll('approval_kernel', 'bypass');
+    assert.ok(gate.run(file, stripped).some((e) => e.includes('must delegate policy decisions to approval_kernel')));
+  });
+  await t.test('external_worker line ceiling fails when exceeded', () => {
+    const file = 'crates/peer-project-agent/src/supervisor/external_worker.rs';
+    const source = readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+    const bloated = source + '\n'.repeat(1400 - source.split('\n').length);
+    assert.ok(gate.run(file, bloated).some((e) => e.includes('Layer 2-B line ceiling')));
+  });
+});

@@ -104,6 +104,7 @@ fn r08_migration_and_perf() -> Result<()> {
                     root: root.clone(),
                     _guard: cutover::writer_guard(&root)?,
                     db: upgrade::connect(&root.join("candidate.sqlite"))?,
+                    _active: None,
                 })
             } else {
                 None

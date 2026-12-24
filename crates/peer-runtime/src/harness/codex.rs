@@ -399,6 +399,7 @@ pub struct CodexAppServerHarness {
     last_observation: Instant,
     cli: ManagedCli,
     cwd: PathBuf,
+    verified_read_roots: Vec<PathBuf>,
     sequence: u64,
     thread: Option<String>,
     turn: Option<String>,
@@ -617,6 +618,7 @@ impl CodexAppServerHarness {
         Self {
             cli,
             cwd: cwd.to_owned(),
+            verified_read_roots: Vec::new(),
             sequence: 1,
             thread: None,
             turn: None,
@@ -923,6 +925,13 @@ impl CodexAppServerHarness {
             .map_err(|_| "runtime_stop_unconfirmed")
     }
 
+    pub fn set_verified_read_roots(&mut self, roots: Vec<PathBuf>) {
+        self.verified_read_roots = roots
+            .into_iter()
+            .filter_map(|r| r.canonicalize().ok())
+            .collect();
+    }
+
     pub(super) fn direct_scope_covers(&self, item: &Value) -> bool {
         match item["type"].as_str() {
             Some("commandExecution") => {
@@ -936,14 +945,25 @@ impl CodexAppServerHarness {
                     return true;
                 }
                 let cmd_str = item["command"].as_str().unwrap_or_default();
-                super::codex_approval::is_readonly_inspection_command(cmd_str)
-                    && item["cwd"].as_str().is_some_and(|raw| {
-                        let cwd = std::path::Path::new(raw);
-                        cwd.is_absolute()
-                            && cwd.is_dir()
-                            && cwd.canonicalize().ok().as_deref() == Some(cwd)
-                            && !super::permissions::protected_runtime_path(cwd)
-                    })
+                super::codex_approval::is_readonly_inspection_command_with_roots(
+                    cmd_str,
+                    &self.verified_read_roots,
+                ) && item["cwd"].as_str().is_some_and(|raw| {
+                    let cwd = std::path::Path::new(raw);
+                    let Ok(canon) = cwd.canonicalize() else {
+                        return false;
+                    };
+                    cwd.is_absolute()
+                        && cwd.is_dir()
+                        && canon.as_path() == cwd
+                        && (canon.starts_with(&self.cwd)
+                            || self
+                                .verified_read_roots
+                                .iter()
+                                .any(|root| canon.starts_with(root))
+                            || (self.verified_read_roots.is_empty()
+                                && !super::permissions::protected_runtime_path(&canon)))
+                })
             }
             Some("fileChange") => {
                 matches!(self.sandbox, Sandbox::WorkspaceWrite)

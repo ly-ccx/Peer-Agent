@@ -7,6 +7,8 @@ pub use acp::{
     AcpTimeout, GenericAcpClientDriver, acp_permission_denied_text, acp_tool_error, acp_tool_input,
     acp_tool_name, acp_tool_terminal,
 };
+#[cfg(test)]
+pub(crate) use acp::{acp_test_admit, acp_test_evaluate};
 pub use pool::{CodexLease, RuntimePool};
 mod approval;
 mod authority;
@@ -15,6 +17,8 @@ pub use authority::{AuthorityCheck, AuthorityGuard};
 mod admission;
 pub use admission::{HarnessRole, RuntimeDenied};
 mod claude;
+#[cfg(test)]
+pub(crate) use claude::claude_test_evaluate;
 pub use claude::{
     AdmittedClaudeLaunch, ClaudeApprovalBridge, ClaudeObservation, ClaudeStreamJsonDriver,
     run_claude_hook,
@@ -33,6 +37,8 @@ pub use installer::{
 mod codex;
 mod codex_approval;
 pub use codex_approval::CodexApprovalBridge;
+#[cfg(test)]
+pub(crate) use codex_approval::evaluate_for_test as codex_test_evaluate;
 mod driver;
 mod instance;
 pub use instance::{

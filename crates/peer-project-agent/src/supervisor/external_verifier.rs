@@ -189,6 +189,7 @@ impl SessionSupervisor {
             steward: None,
             matter_host: None,
             task_commit: None,
+            verified_read_roots: Vec::new(),
         }
         .launch_resources(&instance, &identity, &local_cancel)
         .await?;
@@ -245,6 +246,7 @@ impl SessionSupervisor {
                 &self.data_home,
                 workspace,
             ),
+            verified_read_roots: Vec::new(),
         };
         let prompt = crate::runner::external_launch::with_context_note(
             context_note.as_deref(),

@@ -286,6 +286,7 @@ impl ProjectAgentRunner {
                 effects: Arc::clone(&content.matter_effects),
             }),
             task_commit: None,
+            verified_read_roots: Vec::new(),
         }
         .launch_resources(&selection.instance, &frozen, cancel)
         .await;

@@ -14,6 +14,9 @@ mod browser_origins;
 mod review;
 mod vault;
 use vault::VaultBinding;
+
+use crate::approval_kernel::is_readonly_diagnostic_kind;
+
 #[derive(Clone, Copy)]
 pub(super) struct PermissionCall<'a> {
     pub call: &'a str,
@@ -271,25 +274,26 @@ fn automatic(
     risk: Option<ShellRisk>,
     inside: Option<bool>,
 ) -> bool {
-    if level == LocalAccessLevel::FullLocal
-        || matches!(
-            permission,
-            ProviderPermission::ConversationGoal
-                | ProviderPermission::WorkingPlan
-                | ProviderPermission::ShellStop
-        )
-    {
+    use crate::approval_kernel::{
+        ActionKind, ApprovalContext, ApprovalKernel, ApprovalRequest, ApprovalVerdict, access_tier,
+    };
+    if matches!(
+        permission,
+        ProviderPermission::ConversationGoal
+            | ProviderPermission::WorkingPlan
+            | ProviderPermission::ShellStop
+    ) {
         return true;
-    }
-    if permission == ProviderPermission::Read {
-        return inside != Some(false);
     }
     if permission == ProviderPermission::External {
         if level == LocalAccessLevel::AskBeforeLocal {
             return matches!(risk, Some(ShellRisk::Inert));
         }
-        return level == LocalAccessLevel::SessionLocal
-            && matches!(
+        return matches!(
+            level,
+            LocalAccessLevel::FullLocal | LocalAccessLevel::SessionLocal
+        ) && (level == LocalAccessLevel::FullLocal
+            || matches!(
                 risk,
                 Some(
                     ShellRisk::Inert
@@ -297,20 +301,55 @@ fn automatic(
                         | ShellRisk::LocalWrite
                         | ShellRisk::ExternalWrite
                 )
-            );
+            ));
     }
-    level == LocalAccessLevel::SessionLocal
-        && (permission == ProviderPermission::FileWrite
-            || permission == ProviderPermission::Shell
-                && matches!(
-                    risk,
-                    Some(
-                        ShellRisk::Inert
-                            | ShellRisk::LocalRead
-                            | ShellRisk::LocalWrite
-                            | ShellRisk::ExternalWrite
-                    )
-                ))
+    if permission == ProviderPermission::Shell
+        && level != LocalAccessLevel::FullLocal
+        && !matches!(
+            risk,
+            Some(
+                ShellRisk::Inert
+                    | ShellRisk::LocalRead
+                    | ShellRisk::LocalWrite
+                    | ShellRisk::ExternalWrite
+            )
+        )
+    {
+        return false;
+    }
+    if level == LocalAccessLevel::FullLocal {
+        return true;
+    }
+    let root = PathBuf::from("/peer-virtual-root");
+    let target = if inside == Some(false) {
+        PathBuf::from("/peer-virtual-outside/item")
+    } else {
+        root.join("item")
+    };
+    let mut ctx = ApprovalContext::new(access_tier(level), false, root.clone());
+    ctx.write_roots.push(root.clone());
+    let action = match permission {
+        ProviderPermission::Read => ActionKind::ReadFile { path: target },
+        ProviderPermission::FileWrite => ActionKind::WriteFile {
+            path: target,
+            is_delete: false,
+        },
+        ProviderPermission::Shell => {
+            if level == LocalAccessLevel::SessionLocal {
+                return true;
+            }
+            ActionKind::RunCommand {
+                command: "echo ok".into(),
+                cwd: root,
+                argv: vec![],
+            }
+        }
+        _ => return false,
+    };
+    matches!(
+        ApprovalKernel.evaluate(&ctx, &ApprovalRequest::new(action)),
+        ApprovalVerdict::Allow { .. }
+    )
 }
 
 fn evaluate_automation_policy(
@@ -510,6 +549,12 @@ impl Host<'_> {
         crate::providers::canonical_attachment_files_root(&self.home, &ws)
     }
 
+    fn is_verified_read_root_path(&self, path: &Path) -> bool {
+        self.providers
+            .write_scope()
+            .is_some_and(|scope| scope.contains_verified_read_root(path))
+    }
+
     pub(super) async fn authorize(
         &mut self,
         operation: PermissionCall<'_>,
@@ -629,7 +674,10 @@ impl Host<'_> {
                     scope
                         .as_ref()
                         .is_some_and(|s| Path::new(&s.facts.path).starts_with(&root))
-                }))
+                })
+                || scope
+                    .as_ref()
+                    .is_some_and(|s| self.is_verified_read_root_path(Path::new(&s.facts.path))))
         {
             inside = Some(true);
         }
@@ -725,7 +773,7 @@ impl Host<'_> {
             && !self.direct_background
             && self.automation_policy.is_none()
             && self.worker.is_none();
-        let builtin = diagnostic.is_some_and(|facts| facts["kind"] == "builtin");
+        let builtin = diagnostic.is_some_and(is_readonly_diagnostic_kind);
         let host_read = local_bot
             && (builtin
                 || (permission == ProviderPermission::Read
@@ -770,10 +818,8 @@ impl Host<'_> {
                 .as_ref()
                 .is_some_and(|contract| contract.read_only)
             && (!matches!(risk, Some(ShellRisk::Inert | ShellRisk::LocalRead))
-                || diagnostic.is_none_or(|facts| match facts["kind"].as_str() {
-                    Some("builtin") => !host_read,
-                    _ => true,
-                }));
+                || diagnostic
+                    .is_none_or(|facts| !is_readonly_diagnostic_kind(facts) || !host_read));
         let (mut granted, mut reason, terminal, prompted) = if deny_shell
             || diagnostic.is_some_and(|f| f["kind"] == "denied")
         {
@@ -1551,7 +1597,8 @@ impl Host<'_> {
         let inside = root.covers(Path::new(&target.facts.path))
             || self
                 .bound_attachment_root()
-                .is_some_and(|att_root| Path::new(&target.facts.path).starts_with(&att_root));
+                .is_some_and(|att_root| Path::new(&target.facts.path).starts_with(&att_root))
+            || self.is_verified_read_root_path(Path::new(&target.facts.path));
         let scope = if inside { root } else { target };
         let level = self.access.snapshot()?.0;
         // A session delegated by a Bot decides the Git configuration sources of
@@ -1575,7 +1622,7 @@ impl Host<'_> {
                 && self.automation_policy.is_none()
                 && config_repository.is_none()
                 && (crate::providers::local_access::ordinary_read(&grant.capability)
-                    || grant.facts["diagnostic"]["kind"] == "builtin"))
+                    || is_readonly_diagnostic_kind(&grant.facts["diagnostic"])))
         {
             (true, "host_policy_read", None)
         } else {

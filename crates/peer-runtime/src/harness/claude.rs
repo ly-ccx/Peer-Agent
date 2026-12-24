@@ -1,6 +1,8 @@
 mod approval;
 mod hook;
 pub use approval::ClaudeApprovalBridge;
+#[cfg(test)]
+pub(crate) use approval::evaluate_for_test as claude_test_evaluate;
 pub use hook::run_claude_hook;
 
 use super::{
@@ -229,6 +231,7 @@ pub struct ClaudeStreamJsonDriver {
     home: PathBuf,
     protected: Vec<PathBuf>,
     attachment_root: Option<PathBuf>,
+    verified_read_roots: Vec<PathBuf>,
     permissions: ClaudePermissions,
     shell_denial: peer_sandbox::claude_shell_gate::DenialReason,
     session: String,
@@ -325,6 +328,27 @@ impl ClaudeStreamJsonDriver {
 
     pub fn set_attachment_read_root(&mut self, root: PathBuf) {
         self.attachment_root = Some(root);
+    }
+
+    pub fn set_verified_read_roots(&mut self, roots: Vec<PathBuf>) {
+        self.verified_read_roots = roots
+            .into_iter()
+            .filter_map(|r| r.canonicalize().ok())
+            .collect();
+    }
+
+    fn is_allowed_verified_read(&self, target: &Path) -> bool {
+        let Ok(canon) = target.canonicalize() else {
+            return false;
+        };
+        self.verified_read_roots.iter().any(|root| {
+            let Ok(rel) = canon.strip_prefix(root) else {
+                return false;
+            };
+            rel.as_os_str().is_empty()
+                || (!protected_runtime_path(rel)
+                    && !crate::manifest::contains_high_confidence_secret(&rel.to_string_lossy()))
+        })
     }
 
     fn is_allowed_attachment_read(&self, target: &Path, allow_dir: bool) -> bool {
@@ -540,6 +564,7 @@ impl ClaudeStreamJsonDriver {
             home,
             protected,
             attachment_root: None,
+            verified_read_roots: Vec::new(),
             permissions,
             shell_denial,
             session,
@@ -827,7 +852,9 @@ impl ClaudeStreamJsonDriver {
             && let Some((tool, target)) = self.discovery_target(&request)
             && self.permissions.decide(
                 RuntimeToolAccess::Read,
-                target.starts_with(&self.scope) || self.is_allowed_attachment_read(&target, true),
+                target.starts_with(&self.scope)
+                    || self.is_allowed_attachment_read(&target, true)
+                    || self.is_allowed_verified_read(&target),
                 false,
             ) == RuntimePermissionDecision::CheckGrant
             && let Some(digest) = super::approval::digest(&request.tool_input)
@@ -852,7 +879,8 @@ impl ClaudeStreamJsonDriver {
         if fresh && let Some((tool, target, access)) = self.tool_target(&request) {
             let in_scope = target.starts_with(&self.scope)
                 || (access == RuntimeToolAccess::Read
-                    && self.is_allowed_attachment_read(&target, false));
+                    && (self.is_allowed_attachment_read(&target, false)
+                        || self.is_allowed_verified_read(&target)));
             let decision = self.permissions.decide(access, in_scope, false);
             if decision != RuntimePermissionDecision::Deny
                 && let Some(digest) = super::approval::digest(&request.tool_input)
@@ -1085,7 +1113,7 @@ impl ClaudeStreamJsonDriver {
         if self.protected.iter().any(|root| target.starts_with(root)) {
             return false;
         }
-        if self.is_allowed_attachment_read(target, true) {
+        if self.is_allowed_attachment_read(target, true) || self.is_allowed_verified_read(target) {
             return true;
         }
         if let Ok(rel) = target.strip_prefix(&self.scope) {

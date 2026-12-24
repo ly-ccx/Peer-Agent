@@ -171,6 +171,33 @@ fn contract_section(contract: &DelegatedTaskContract, verification: bool) -> Val
     )
 }
 
+/// Shared builder for delegated worker capability boundaries (used by both
+/// `assemble_delegated_work` and the four-engine context parity gate).
+pub fn delegated_capability_rules(read_only: bool, web_search: bool, web_fetch: bool) -> String {
+    let mut capabilities = String::from(
+        "Use only tools projected for this turn. Never invent or try to call a tool that is absent from the projection.",
+    );
+    if read_only {
+        capabilities.push_str("\nThis delegated task is read-only. Do not write or modify files or run commands that change the workspace.");
+    }
+    capabilities.push('\n');
+    capabilities.push_str(peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE);
+    capabilities.push('\n');
+    capabilities.push_str(peer_policy::ANTI_LAZY_ESCALATION_RULE);
+    let web_tools = match (web_search, web_fetch) {
+        (true, true) => Some("web_search and web_fetch"),
+        (true, false) => Some("web_search"),
+        (false, true) => Some("web_fetch"),
+        (false, false) => None,
+    };
+    if let Some(tools) = web_tools {
+        capabilities.push_str(&format!(
+            "\nUse {tools} for read-only online research. Cite direct URLs for external findings."
+        ));
+    }
+    capabilities
+}
+
 pub(crate) fn assemble_delegated_work(
     input: &DelegatedWorkContext<'_>,
     continuity: &[Value],
@@ -202,23 +229,11 @@ pub(crate) fn assemble_delegated_work(
         role,
     ));
 
-    let mut capabilities = String::from(
-        "Use only tools projected for this turn. Never invent or try to call a tool that is absent from the projection.",
+    let capabilities = delegated_capability_rules(
+        input.contract.is_some_and(|contract| contract.read_only),
+        has("local.web.search"),
+        has("local.web.fetch"),
     );
-    if input.contract.is_some_and(|contract| contract.read_only) {
-        capabilities.push_str("\nThis delegated task is read-only. Do not write or modify files or run commands that change the workspace.");
-    }
-    let web_tools = match (has("local.web.search"), has("local.web.fetch")) {
-        (true, true) => Some("web_search and web_fetch"),
-        (true, false) => Some("web_search"),
-        (false, true) => Some("web_fetch"),
-        (false, false) => None,
-    };
-    if let Some(tools) = web_tools {
-        capabilities.push_str(&format!(
-            "\nUse {tools} for read-only online research. Cite direct URLs for external findings."
-        ));
-    }
     sections.push(delegated_rule(
         "delegated.capabilities",
         "L5_TOOL_RULES",

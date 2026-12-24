@@ -1938,6 +1938,8 @@ impl AcpLease {
 #[path = "acp_approval.rs"]
 mod approval;
 pub use approval::AcpApprovalBridge;
+#[cfg(test)]
+pub(crate) use approval::{acp_test_admit, evaluate_for_test as acp_test_evaluate};
 
 #[cfg(all(test, unix))]
 #[path = "acp_tests.rs"]

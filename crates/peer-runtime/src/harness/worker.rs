@@ -58,6 +58,70 @@ pub struct WorkerTransport<'a> {
     pub resume: Option<String>,
     pub unknown_outcome: bool,
     pub attachment_root: Option<PathBuf>,
+    pub verified_read_roots: Vec<PathBuf>,
+}
+
+/// Host-enforced read-only command approval scope for Codex `ReadOnly` workers:
+/// admits ONLY commands passing `peer_policy::classify_readonly_command_with_roots`
+/// whose `cwd` resolves inside `workspace` or `verified_read_roots`. All
+/// `fileChange`, write, network, and secret-access requests are unconditionally denied.
+pub(crate) struct ReadOnlyCommandScope {
+    workspace: PathBuf,
+    verified_read_roots: Vec<PathBuf>,
+}
+
+impl ReadOnlyCommandScope {
+    pub(crate) fn new(workspace: &Path, verified_read_roots: &[PathBuf]) -> Self {
+        Self {
+            workspace: workspace
+                .canonicalize()
+                .unwrap_or_else(|_| workspace.to_path_buf()),
+            verified_read_roots: verified_read_roots
+                .iter()
+                .filter_map(|r| r.canonicalize().ok())
+                .collect(),
+        }
+    }
+
+    pub(crate) fn covers(&self, proposed: &Value) -> bool {
+        if proposed["type"].as_str() != Some("commandExecution") {
+            return false;
+        }
+        let Some(command) = proposed["command"].as_str() else {
+            return false;
+        };
+        if !super::codex_approval::is_readonly_inspection_command_with_roots(
+            command,
+            &self.verified_read_roots,
+        ) {
+            return false;
+        }
+        let Some(cwd_raw) = proposed["cwd"].as_str() else {
+            return false;
+        };
+        let cwd = Path::new(cwd_raw);
+        let Ok(canon) = cwd.canonicalize() else {
+            return false;
+        };
+        if !cwd.is_absolute() || !cwd.is_dir() || canon.as_path() != cwd {
+            return false;
+        }
+        if canon.starts_with(&self.workspace) {
+            let rel = canon.strip_prefix(&self.workspace).unwrap_or(&canon);
+            return rel.as_os_str().is_empty() || peer_policy::classify_path(rel).is_allowed();
+        }
+        self.verified_read_roots.iter().any(|root| {
+            let Ok(rel) = canon.strip_prefix(root) else {
+                return false;
+            };
+            rel.as_os_str().is_empty() || peer_policy::classify_path(rel).is_allowed()
+        })
+    }
+}
+
+enum CodexWorkerScope {
+    Write(Box<super::WorkerCheckout>),
+    ReadOnly(ReadOnlyCommandScope),
 }
 
 pub(crate) fn codex_open_resume(
@@ -113,11 +177,31 @@ impl WorkerBridge {
         kind: RuntimeKind,
         level: peer_protocol::LocalAccessLevel,
     ) -> Result<Self, &'static str> {
+        Self::with_access_and_mode(kind, level, false)
+    }
+
+    pub fn with_access_and_mode(
+        kind: RuntimeKind,
+        level: peer_protocol::LocalAccessLevel,
+        read_only: bool,
+    ) -> Result<Self, &'static str> {
         match kind {
-            RuntimeKind::Codex => Ok(Self::Codex(CodexApprovalBridge::for_worker(Some(level)))),
+            RuntimeKind::Codex => Ok(Self::Codex(if read_only {
+                CodexApprovalBridge::for_worker_readonly(Some(level))
+            } else {
+                CodexApprovalBridge::for_worker(Some(level))
+            })),
             RuntimeKind::ClaudeCode => Ok(Self::Claude(ClaudeApprovalBridge::default())),
             RuntimeKind::Acp => Ok(Self::Acp(AcpApprovalBridge::worker())),
             RuntimeKind::Peer => Err("runtime_instance_manifest_mismatch"),
+        }
+    }
+
+    pub fn set_verified_read_roots(&self, roots: Vec<PathBuf>) {
+        match self {
+            Self::Codex(bridge) => bridge.set_verified_read_roots(roots),
+            Self::Acp(bridge) => bridge.set_verified_read_roots(roots),
+            Self::Claude(_) => {}
         }
     }
 
@@ -290,6 +374,8 @@ impl WorkerTransport<'_> {
                 self.permissions.peer_native())) => result.map_err(|error| error.code)?,
         };
         let driver = lease.driver();
+        driver.set_verified_read_roots(self.verified_read_roots.clone());
+        bridge.set_verified_read_roots(self.verified_read_roots.clone());
         let run = async {
             let resume = codex_open_resume(self.resume.as_deref(), self.unknown_outcome, false)?;
             if !(episode.authority)() {
@@ -320,10 +406,23 @@ impl WorkerTransport<'_> {
             };
             episode.identity.model = Some(model);
             episode.identity.effort = episode.identity.effort.or(effort);
-            let scope=std::sync::Mutex::new(if self.permissions==RuntimePermissionTranslator::ReadOnly{None}else{
-                Some(episode.tools.as_deref().ok_or("runtime_checkout_unverified")?.codex_checkout(&episode.identity,self.primary)?)
-            });
-            let identity=episode.identity.clone();
+            let scope = std::sync::Mutex::new(
+                if self.permissions == RuntimePermissionTranslator::ReadOnly {
+                    CodexWorkerScope::ReadOnly(ReadOnlyCommandScope::new(
+                        self.cwd,
+                        &self.verified_read_roots,
+                    ))
+                } else {
+                    CodexWorkerScope::Write(Box::new(
+                        episode
+                            .tools
+                            .as_deref()
+                            .ok_or("runtime_checkout_unverified")?
+                            .codex_checkout(&episode.identity, self.primary)?,
+                    ))
+                },
+            );
+            let identity = episode.identity.clone();
             (episode.freeze)(&episode.identity, &id)?;
             if episode.cancel.is_cancelled() || !(episode.authority)() {
                 return Ok(WorkerCompletion::Cancelled);
@@ -376,7 +475,15 @@ impl WorkerTransport<'_> {
                                 item,
                                 episode.cancel,
                                 &mut on_nested,
-                                &|proposed| (episode.authority)() && scope.lock().ok().as_deref().and_then(Option::as_ref).is_some_and(|s|s.covers(&identity,self.cwd,proposed)),
+                                &|proposed| {
+                                    (episode.authority)()
+                                        && scope.lock().ok().is_some_and(|s| match &*s {
+                                            CodexWorkerScope::Write(checkout) => {
+                                                checkout.covers(&identity, self.cwd, proposed)
+                                            }
+                                            CodexWorkerScope::ReadOnly(ro) => ro.covers(proposed),
+                                        })
+                                },
                             )
                             .await?
                         {
@@ -430,6 +537,7 @@ impl WorkerTransport<'_> {
         if let Some(att_root) = self.attachment_root.clone() {
             driver.set_attachment_read_root(att_root);
         }
+        driver.set_verified_read_roots(self.verified_read_roots.clone());
         apply_claude_binding(&mut episode.identity, self.binding);
         let task = episode.transcript.tool_free();
         let mut collector = ClaudeWorkerCollector::new(task);
@@ -498,6 +606,7 @@ impl WorkerTransport<'_> {
             result = Box::pin(AcpLease::acquire(self.home, self.cwd, self.instance, self.binding)) => result?,
         };
         let driver = lease.driver();
+        bridge.set_verified_read_roots(self.verified_read_roots.clone());
         let run = async {
             if self.unknown_outcome {
                 return Err("unknown_outcome");

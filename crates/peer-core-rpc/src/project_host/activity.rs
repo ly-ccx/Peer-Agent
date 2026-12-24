@@ -242,6 +242,34 @@ impl Forwarder {
                         (end - start.timestamp_millis()).max(0)
                     });
                 let activity = peer_contract::events::Activity {
+                    runtime_context_usage: act.runtime_context_usage.map(|c| {
+                        peer_contract::events::ContextUsageWire {
+                            used: Some(c.used),
+                            size: c.size,
+                            input_tokens: None,
+                            output_tokens: None,
+                            cache_read_tokens: None,
+                            cached_read_tokens: None,
+                            cached_input_tokens: None,
+                        }
+                    }),
+                    reported_usage: act.reported_usage.and_then(crate::server::event_record),
+                    usage: act
+                        .usage
+                        .map(|u| peer_contract::events::UsageTelemetryWire {
+                            input_tokens: Some(u.input_tokens),
+                            output_tokens: Some(u.output_tokens),
+                            cache_read_tokens: Some(u.cache_read_tokens),
+                            cached_read_tokens: None,
+                            cached_input_tokens: None,
+                            cache_write_tokens: Some(u.cache_write_tokens),
+                            cached_write_tokens: None,
+                            estimated_cost: None,
+                            currency: None,
+                            estimated_cost_usd: None,
+                            cost_source: None,
+                            cost_unavailable_reason: None,
+                        }),
                     workspace_id: Some(act.workspace_id.clone()),
                     conversation_id: act.conversation_id,
                     turn_id: act.turn_id,
@@ -302,4 +330,79 @@ fn coalesces_before_wake_and_fences_terminal_revisions() {
     assert!(q.display.iter().all(|(k, _, _)| k.1 != "499"));
     assert_eq!(rx.len(), 1);
     assert_eq!(q.reliable.len(), 3);
+}
+
+#[test]
+fn activity_envelope_preserves_usage_and_context_telemetry() {
+    let act: ProjectAgentActivity = serde_json::from_value(serde_json::json!({
+        "workspaceId": "ws",
+        "conversationId": "conv",
+        "turnId": "t1",
+        "revision": 2,
+        "phase": "done",
+        "startedAt": "2026-12-24T05:00:00Z",
+        "finishedAt": "2026-12-24T05:00:01Z",
+        "replyTo": ["u1"],
+        "replyText": "ok",
+        "runtimeContextUsage": { "used": 24, "size": 128000 },
+        "usage": {
+            "inputTokens": 10,
+            "outputTokens": 8,
+            "cacheReadTokens": 6,
+            "cacheWriteTokens": 0,
+            "totalTokens": 24
+        },
+        "reportedUsage": {
+            "inputTokens": 10,
+            "outputTokens": 8,
+            "cacheReadTokens": 6,
+            "costSource": "engine_reported"
+        }
+    }))
+    .unwrap();
+    let wire = peer_contract::events::Activity {
+        runtime_context_usage: act.runtime_context_usage.map(|c| {
+            peer_contract::events::ContextUsageWire {
+                used: Some(c.used),
+                size: c.size,
+                input_tokens: None,
+                output_tokens: None,
+                cache_read_tokens: None,
+                cached_read_tokens: None,
+                cached_input_tokens: None,
+            }
+        }),
+        reported_usage: act.reported_usage.and_then(crate::server::event_record),
+        usage: act
+            .usage
+            .map(|u| peer_contract::events::UsageTelemetryWire {
+                input_tokens: Some(u.input_tokens),
+                output_tokens: Some(u.output_tokens),
+                cache_read_tokens: Some(u.cache_read_tokens),
+                cached_read_tokens: None,
+                cached_input_tokens: None,
+                cache_write_tokens: Some(u.cache_write_tokens),
+                cached_write_tokens: None,
+                estimated_cost: None,
+                currency: None,
+                estimated_cost_usd: None,
+                cost_source: None,
+                cost_unavailable_reason: None,
+            }),
+        workspace_id: Some(act.workspace_id),
+        conversation_id: act.conversation_id,
+        turn_id: act.turn_id,
+        revision: act.revision,
+        phase: act.phase,
+        reply_text: act.reply_text,
+        reply_to: act.reply_to,
+        ..Default::default()
+    };
+    let encoded = serde_json::to_value(&wire).unwrap();
+    assert_eq!(encoded["runtimeContextUsage"]["used"], 24);
+    assert_eq!(encoded["runtimeContextUsage"]["size"], 128000);
+    assert_eq!(encoded["usage"]["inputTokens"], 10);
+    assert_eq!(encoded["usage"]["outputTokens"], 8);
+    assert_eq!(encoded["usage"]["cacheReadTokens"], 6);
+    assert_eq!(encoded["reportedUsage"]["costSource"], "engine_reported");
 }
