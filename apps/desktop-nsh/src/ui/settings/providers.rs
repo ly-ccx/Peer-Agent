@@ -340,53 +340,56 @@ pub fn providers_settings_view(
                     .flex_1()
                     .text_color(p.graphite_base),
                 )
-                .child(secondary_button(
-                    theme,
-                    if zh { "新增渠道" } else { "Add" },
-                    Some(PeerIconName::Plus),
-                    move || {
-                        let idx = providers_for_add.len() + 1;
-                        let new_rec = LlmProviderRecord {
-                            id: crate::ui::shell::next_op_id("prov-custom"),
-                            group_id: format!("grp-custom-{idx}"),
-                            name: if zh {
-                                format!("OpenAI 兼容接口 #{idx}")
-                            } else {
-                                format!("OpenAI-compatible #{idx}")
-                            },
-                            channel_id: "openai-compatible".to_owned(),
-                            service_template_id: None,
-                            protocol: "openai".to_owned(),
-                            auth_method: "api_key".to_owned(),
-                            base_url: String::new(),
-                            api_key_configured: false,
-                            api_key_masked: String::new(),
-                            is_default: false,
-                            connected: false,
-                            model_count: 0,
-                            models: Vec::new(),
-                            model_entries: Vec::new(),
-                            supports_oauth: false,
-                            oauth_flow: None,
-                            oauth_status: None,
-                            last_test_summary: None,
-                            monthly_budget_limit: None,
-                            estimated_spend_usd: None,
-                            budget_percent_used: None,
-                            budget_currency: "USD".to_owned(),
-                            budget_revision: String::new(),
-                            billing_portal_url: None,
-                            last_calibration_note: None,
-                        };
-                        selected_group_id.set(new_rec.group_id.clone());
-                        editing_name.set(new_rec.name.clone());
-                        editing_url.set(new_rec.base_url.clone());
-                        editing_key.set(String::new());
-                        new_model_draft.set(String::new());
-                        budget_draft.set(String::new());
-                        adding.set(Some(new_rec));
-                    },
-                )),
+                .child(
+                    secondary_button(
+                        theme,
+                        if zh { "新增渠道" } else { "Add" },
+                        Some(PeerIconName::Plus),
+                        move || {
+                            let idx = providers_for_add.len() + 1;
+                            let new_rec = LlmProviderRecord {
+                                id: crate::ui::shell::next_op_id("prov-custom"),
+                                group_id: format!("grp-custom-{idx}"),
+                                name: if zh {
+                                    format!("OpenAI 兼容接口 #{idx}")
+                                } else {
+                                    format!("OpenAI-compatible #{idx}")
+                                },
+                                channel_id: "openai-compatible".to_owned(),
+                                service_template_id: None,
+                                protocol: "openai".to_owned(),
+                                auth_method: "api_key".to_owned(),
+                                base_url: String::new(),
+                                api_key_configured: false,
+                                api_key_masked: String::new(),
+                                is_default: false,
+                                connected: false,
+                                model_count: 0,
+                                models: Vec::new(),
+                                model_entries: Vec::new(),
+                                supports_oauth: false,
+                                oauth_flow: None,
+                                oauth_status: None,
+                                last_test_summary: None,
+                                monthly_budget_limit: None,
+                                estimated_spend_usd: None,
+                                budget_percent_used: None,
+                                budget_currency: "USD".to_owned(),
+                                budget_revision: String::new(),
+                                billing_portal_url: None,
+                                last_calibration_note: None,
+                            };
+                            selected_group_id.set(new_rec.group_id.clone());
+                            editing_name.set(new_rec.name.clone());
+                            editing_url.set(new_rec.base_url.clone());
+                            editing_key.set(String::new());
+                            new_model_draft.set(String::new());
+                            budget_draft.set(String::new());
+                            adding.set(Some(new_rec));
+                        },
+                    )
+                    .test_id("providers-add-btn"),
+                ),
         )
         .child(
             raised_section_card(theme)

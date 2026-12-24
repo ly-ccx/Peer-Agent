@@ -1043,10 +1043,11 @@ pub fn to_view(home: &Path, item: &Value) -> Value {
         "lastErrorCategory",
         "lastDiagnostic",
     ] {
-        if let Some(v) = item
-            .get(key)
-            .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.is_empty()))
-        {
+        if let Some(v) = item.get(key).filter(|v| {
+            !v.is_null()
+                && !matches!(v, Value::String(s) if s.is_empty())
+                && (!matches!(key, "spendBudget" | "customHeaders") || v.is_object())
+        }) {
             out.insert(key.into(), v.clone());
         }
     }
@@ -1069,7 +1070,7 @@ pub fn to_view(home: &Path, item: &Value) -> Value {
     if let Some(v) = reasoning_param_style {
         out.insert("reasoningParamStyle".into(), json!(v));
     }
-    if let Some(v) = reasoning_effort_map {
+    if let Some(v) = reasoning_effort_map.filter(Value::is_object) {
         out.insert("reasoningEffortMap".into(), v);
     }
     if let Some(v) = reasoning_effort_levels {

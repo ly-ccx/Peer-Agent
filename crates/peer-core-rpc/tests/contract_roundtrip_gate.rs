@@ -141,6 +141,15 @@ fn seed_dirty_legacy_configs(home: &std::path::Path) {
                     "name": null,
                     "baseUrl": null,
                     "createdAt": null
+                },
+                {
+                    "id": "ch-malformed",
+                    "groupId": "ch-malformed",
+                    "provider": "openai",
+                    "authMethod": "api_key",
+                    "name": 42,
+                    "customHeaders": "X-Legacy: 1",
+                    "reasoningEffortMap": {"high": {"budget_tokens": 8192}, "fast": true}
                 }
             ],
             "models": [
@@ -160,6 +169,14 @@ fn seed_dirty_legacy_configs(home: &std::path::Path) {
                     "reasoningEffortLevels": ["low", "medium", null, "high"],
                     "reasoningEffortMap": {"low": 1024, "high": 8192, "max": null},
                     "createdAt": 1798102800000.0
+                },
+                {
+                    "id": "m-malformed-1",
+                    "groupId": "ch-malformed",
+                    "model": "legacy-model",
+                    "modelLabel": 99,
+                    "reasoningEffortMap": {"high": {"budget_tokens": 4096}, "fast": true},
+                    "customHeaders": "X-Bad: true"
                 }
             ]
         }))

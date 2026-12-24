@@ -4,7 +4,7 @@ records! {
     ConversationMeta {id:String} [title:String,workspace_path:String,status:String,created_at:String,updated_at:String,message_count:u64,role:String,automation_create_context:ProposalContext,active_proposal:RoutineProposal,metadata:ProposalMetadata]
     ProposalMetadata {} [automation_create_context:ProposalContext,active_proposal:RoutineProposal]
     ProposalContext {} [schema_version:u64,status:String,active_proposal:RoutineProposal,last_settled_proposal:RoutineProposal,rejected_fingerprints:Vec<String>]
-    Provider {#[serde(default, deserialize_with = "crate::lenient::null_string")] id:String} [account_usage_revision:WireRevision,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] long_context_input_threshold:u64,long_context_input_price:crate::wire::Money,long_context_cache_read_price:crate::wire::Money,long_context_output_price:crate::wire::Money,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] custom_headers_invalid:bool,last_checked_at:TimeStamp,last_success_at:TimeStamp,last_error_category:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] model_options:Vec<ModelOption>,#[serde(deserialize_with = "crate::lenient::opt_null_map")] model_option_values:BTreeMap<String,OptionValue>,group_id:String,name:String,display_name:String,provider:String,channel_id:String,service_template_id:String,auth_method:String,wire_override:String,resolved_wire:String,kind:String,protocol:String,base_url:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] api_key_configured:bool,api_key_masked:String,oauth_status:LoginStatus,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] oauth_configured:bool,oauth_expires:TimeStamp,oauth_account_id:String,model:String,model_label:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] models:Vec<ModelInfo>,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] model_count:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] context_window:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] max_output_tokens:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] supports_vision:bool,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] supports_reasoning:bool,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] supports_prompt_caching:bool,#[serde(deserialize_with = "crate::lenient::opt_null_vec_string")] reasoning_effort_levels:Vec<String>,#[serde(deserialize_with = "crate::lenient::opt_null_vec_string")] reasoning_effort_values:Vec<String>,reasoning_default_effort:String,reasoning_param_style:String,#[serde(deserialize_with = "crate::lenient::opt_null_map")] reasoning_effort_map:BTreeMap<String,EffortMapEntry>,#[serde(deserialize_with = "crate::lenient::opt_null_map")] custom_headers:BTreeMap<String,HeaderEntry>,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] enabled:bool,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] is_default:bool,connection_state:String,last_diagnostic:String,created_at:TimeStamp,updated_at:TimeStamp,spend_budget:SpendConfig,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] config_version:u64,metadata_source:String,pricing_source:String,metadata_synced_at:TimeStamp,currency:String,input_price:crate::wire::Money,output_price:crate::wire::Money,cache_read_price:crate::wire::Money,cache_write_price:crate::wire::Money]
+    Provider {#[serde(default, deserialize_with = "crate::lenient::null_string")] id:String} [account_usage_revision:WireRevision,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] long_context_input_threshold:u64,long_context_input_price:crate::wire::Money,long_context_cache_read_price:crate::wire::Money,long_context_output_price:crate::wire::Money,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] custom_headers_invalid:bool,last_checked_at:TimeStamp,last_success_at:TimeStamp,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] last_error_category:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] model_options:Vec<ModelOption>,#[serde(deserialize_with = "crate::lenient::opt_null_map")] model_option_values:BTreeMap<String,OptionValue>,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] group_id:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] name:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] display_name:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] provider:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] channel_id:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] service_template_id:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] auth_method:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] wire_override:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] resolved_wire:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] kind:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] protocol:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] base_url:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] api_key_configured:bool,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] api_key_masked:String,oauth_status:LoginStatus,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] oauth_configured:bool,oauth_expires:TimeStamp,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] oauth_account_id:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] model:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] model_label:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] models:Vec<ModelInfo>,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] model_count:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] context_window:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] max_output_tokens:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] supports_vision:bool,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] supports_reasoning:bool,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] supports_prompt_caching:bool,#[serde(deserialize_with = "crate::lenient::opt_null_vec_string")] reasoning_effort_levels:Vec<String>,#[serde(deserialize_with = "crate::lenient::opt_null_vec_string")] reasoning_effort_values:Vec<String>,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] reasoning_default_effort:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] reasoning_param_style:String,#[serde(deserialize_with = "crate::lenient::opt_null_map")] reasoning_effort_map:BTreeMap<String,EffortMapEntry>,#[serde(deserialize_with = "crate::lenient::opt_null_map")] custom_headers:BTreeMap<String,HeaderEntry>,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] enabled:bool,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] is_default:bool,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] connection_state:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] last_diagnostic:String,created_at:TimeStamp,updated_at:TimeStamp,spend_budget:SpendConfig,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] config_version:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] metadata_source:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] pricing_source:String,metadata_synced_at:TimeStamp,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] currency:String,input_price:crate::wire::Money,output_price:crate::wire::Money,cache_read_price:crate::wire::Money,cache_write_price:crate::wire::Money]
     ModelOption {#[serde(default, deserialize_with = "crate::lenient::null_string")] id:String,#[serde(default, deserialize_with = "crate::lenient::null_string")] kind:String,#[serde(default, deserialize_with = "crate::lenient::null_vec")] choices:Vec<ModelChoice>} [label:String,description:String,default:OptionValue]
     NamedChoice {} [label:String,value:OptionValue,id:String,description:String]
     ModelInfo {#[serde(default, deserialize_with = "crate::lenient::null_string")] id:String} [label:String,name:String,model:String,model_id:String,provider_id:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] context_window:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] max_output_tokens:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] supports_vision:bool,#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] supports_reasoning:bool,#[serde(deserialize_with = "crate::lenient::opt_null_vec_string")] reasoning_effort_levels:Vec<String>,#[serde(deserialize_with = "crate::lenient::opt_null_vec_string")] reasoning_effort_values:Vec<String>,default_reasoning_effort:String,created:TimeStamp,input_price:crate::wire::Money,output_price:crate::wire::Money,cache_read_price:crate::wire::Money,cache_write_price:crate::wire::Money,currency:String,metadata_source:String,pricing_source:String]
@@ -34,7 +34,7 @@ records! {
     MarketSkill {} [skill_id:String,id:String,name:String,display_name:String,title:String,slug:String,namespace:String,version:String,author:String,owner_name:String,description:String,summary:String,category:String,marketplace:String,download_url:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] install_count:u64,#[serde(deserialize_with = "crate::lenient::opt_lenient_u64")] downloads:u64,source:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec_string")] tags:Vec<String>]
     SkillInstallation {ok:bool} [installed_skill_id:String,skill_id:String,scope:String,error:String,partial:bool,succeeded_count:u64,failed_count:u64,results:Vec<SkillDestination>]
     SkillDestination {ok:bool} [installed_skill_id:String,scope:String,error:String,target_id:String,bot_id:String,path:String]
-    SpendConfig {} [#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] enabled:bool,monthly_limit_usd:crate::wire::Money,reset_timezone:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_vec_f64")] warn_thresholds:Vec<f64>,policy:String,shared_project_key:String,anchor:SpendAnchor]
+    SpendConfig {} [#[serde(deserialize_with = "crate::lenient::opt_lenient_bool")] enabled:bool,monthly_limit_usd:crate::wire::Money,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] reset_timezone:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_vec_f64")] warn_thresholds:Vec<f64>,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] policy:String,#[serde(deserialize_with = "crate::lenient::opt_lenient_string")] shared_project_key:String,anchor:SpendAnchor]
     SpendAnchor {#[serde(default, deserialize_with = "crate::lenient::null_string")] period_key:String,#[serde(default, deserialize_with = "crate::lenient::null_string")] amount_usd:String,#[serde(default, deserialize_with = "crate::lenient::null_string")] captured_at_utc:String,#[serde(default, deserialize_with = "crate::lenient::null_string")] source:String} [monthly_limit_usd:crate::wire::Money,project_label:String]
     BudgetView {revision:String,period_key:String} [config:SpendConfig,local_budget:LocalBudget]
     LocalBudget {group_id:String,period_key:String} [reset_timezone:String,window_start_utc:String,window_end_utc:String,next_reset_at_utc:String,effective_limit_usd:String,limit_source:String,estimated_spend_usd:String,local_delta_spend_usd:String,anchor:SpendAnchor,anchor_active:bool,anchor_expired:bool,source_kind:String,scope_label:String,coverage:String,unpriced_request_count:u64,truncated:bool,percent_used:f64,alert_level:String,pricing_note:String]
@@ -54,28 +54,46 @@ pub enum LoginStatus {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum EffortMapEntry {
     Text(String),
     Number(Number),
+    Flag(bool),
+    List(Vec<crate::responses::WorkerSegmentArg>),
+    Object(BTreeMap<String, crate::responses::WorkerSegmentArg>),
     Null,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl PartialEq for EffortMapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        serde_json::to_string(self).ok() == serde_json::to_string(other).ok()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum HeaderEntry {
     Text(String),
     Number(Number),
     Flag(bool),
+    List(Vec<crate::responses::WorkerSegmentArg>),
+    Object(BTreeMap<String, crate::responses::WorkerSegmentArg>),
     Null,
+}
+
+impl PartialEq for HeaderEntry {
+    fn eq(&self, other: &Self) -> bool {
+        serde_json::to_string(self).ok() == serde_json::to_string(other).ok()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum OptionValue {
     Text(String),
-    List(Vec<String>),
+    List(Vec<crate::responses::WorkerSegmentArg>),
+    Object(BTreeMap<String, crate::responses::WorkerSegmentArg>),
     Number(Number),
     Flag(bool),
     Reset,

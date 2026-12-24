@@ -272,12 +272,210 @@ pub fn settings_center_view(
             settings_scroll.scroll_to_end(false);
         });
     }
+    let error_strip_retry = retry.clone();
+    let error_strip = dynamic(move || {
+        let error = fields.error.get();
+        let current_sec = active_section.get();
+        let providers_empty = fields.live.with(|s| s.providers.is_empty());
+        let domain_err = fields.live.with(|s| {
+            let keys: &[&str] = match current_sec {
+                SettingsSection::General
+                | SettingsSection::Appearance
+                | SettingsSection::Shortcuts => &["settings"],
+                SettingsSection::Instructions => &["settings", "global_rules"],
+                SettingsSection::Runtimes => &["routing"],
+                SettingsSection::Providers => &["providers", "catalog", "routing"],
+                SettingsSection::Rules => {
+                    &["sandbox", "sandbox_hooks", "vault_rules", "computer_use"]
+                }
+                SettingsSection::Usage | SettingsSection::Remote | SettingsSection::Updates => &[],
+            };
+            keys.iter()
+                .filter(|k| {
+                    // Providers renders an inline error card when the list failed to load.
+                    !(current_sec == SettingsSection::Providers
+                        && **k == "providers"
+                        && providers_empty)
+                })
+                .find_map(|k| {
+                    s.settings_domain_errors
+                        .get(*k)
+                        .map(|m| ((*k).to_owned(), m.clone()))
+                })
+        });
+        let pal = theme.get().palette();
+        if let Some(msg) = error {
+            let cb_retry = error_strip_retry.clone();
+            let dispatch_dismiss = use_context::<super::shell_wave4::SettingsDispatch>();
+            let dispatch_retry = dispatch_dismiss.clone();
+            let copy_bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>();
+            let copy_msg = msg.clone();
+            let has_pending = outstanding.get().is_some();
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .pt(px(16.))
+                .px(px(SETTINGS_CONTENT_PAD_X))
+                .child(
+                    view()
+                        .test_id("settings-error-banner")
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(crate::ui::theme::RADIUS_SHEET))
+                        .bg(pal.paper_raised)
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w_0()
+                                .child(text(msg).text_color(pal.state_danger).text_size(px(12.))),
+                        )
+                        .when_some(copy_bridge, |v, cb| {
+                            let copied = signal(false);
+                            v.child(
+                                crate::ui::controls::ghost_button(
+                                    theme,
+                                    if copied.get() {
+                                        if zh_init { "已复制" } else { "Copied" }
+                                    } else if zh_init {
+                                        "复制诊断"
+                                    } else {
+                                        "Copy"
+                                    },
+                                    Some(if copied.get() {
+                                        crate::ui::icons::PeerIconName::Check
+                                    } else {
+                                        crate::ui::icons::PeerIconName::Copy
+                                    }),
+                                    move || {
+                                        crate::ui::action_feedback::copy_with_feedback(
+                                            cb.clone(),
+                                            copy_msg.clone(),
+                                            Some(copied),
+                                        );
+                                    },
+                                )
+                                .test_id("settings-error-copy-btn"),
+                            )
+                        })
+                        .child(secondary_button(
+                            theme,
+                            if zh_init { "重试" } else { "Retry" },
+                            None,
+                            move || {
+                                if has_pending {
+                                    cb_retry(draft.get_untracked());
+                                } else if let Some(ref d) = dispatch_retry {
+                                    (d.0)(crate::state::AppCommand::RefreshSettings);
+                                }
+                            },
+                        ))
+                        .when_some(dispatch_dismiss, |v, d| {
+                            v.child(crate::ui::controls::icon_button(
+                                theme,
+                                crate::ui::icons::PeerIconName::Close,
+                                12.0,
+                                24.0,
+                                if zh_init { "关闭提示" } else { "Dismiss" },
+                                || false,
+                                move || (d.0)(crate::state::AppCommand::DismissCommandError),
+                            ))
+                        }),
+                )
+        } else if let Some((dom_key, dom_msg)) = domain_err {
+            let dispatch_retry = use_context::<super::shell_wave4::SettingsDispatch>();
+            let dispatch_dismiss = dispatch_retry.clone();
+            let copy_bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>();
+            let copy_msg = dom_msg.clone();
+            let dk_dismiss = dom_key.clone();
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .pt(px(16.))
+                .px(px(SETTINGS_CONTENT_PAD_X))
+                .child(
+                    view()
+                        .test_id("settings-domain-error-banner")
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(crate::ui::theme::RADIUS_SHEET))
+                        .bg(pal.paper_raised)
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w_0()
+                                .child(text(dom_msg).text_color(pal.state_warn).text_size(px(12.))),
+                        )
+                        .when_some(copy_bridge, |v, cb| {
+                            let copied = signal(false);
+                            v.child(
+                                crate::ui::controls::ghost_button(
+                                    theme,
+                                    if copied.get() {
+                                        if zh_init { "已复制" } else { "Copied" }
+                                    } else if zh_init {
+                                        "复制诊断"
+                                    } else {
+                                        "Copy"
+                                    },
+                                    Some(if copied.get() {
+                                        crate::ui::icons::PeerIconName::Check
+                                    } else {
+                                        crate::ui::icons::PeerIconName::Copy
+                                    }),
+                                    move || {
+                                        crate::ui::action_feedback::copy_with_feedback(
+                                            cb.clone(),
+                                            copy_msg.clone(),
+                                            Some(copied),
+                                        );
+                                    },
+                                )
+                                .test_id("settings-domain-error-copy-btn"),
+                            )
+                        })
+                        .when_some(dispatch_retry, |v, d| {
+                            v.child(secondary_button(
+                                theme,
+                                if zh_init { "重试" } else { "Retry" },
+                                None,
+                                move || (d.0)(crate::state::AppCommand::RefreshSettings),
+                            ))
+                        })
+                        .when_some(dispatch_dismiss, |v, d| {
+                            v.child(crate::ui::controls::icon_button(
+                                theme,
+                                crate::ui::icons::PeerIconName::Close,
+                                12.0,
+                                24.0,
+                                if zh_init { "关闭提示" } else { "Dismiss" },
+                                || false,
+                                move || {
+                                    (d.0)(crate::state::AppCommand::DismissSettingsDomainError(
+                                        dk_dismiss.clone(),
+                                    ))
+                                },
+                            ))
+                        }),
+                )
+        } else {
+            view()
+        }
+    });
     let content_card = view()
         .bg(move || theme.get().palette().paper_sheet)
         .flex_1()
         .min_w_0()
         .h_full()
         .flex_col()
+        .child(error_strip)
         .child(
             scroll()
                 .flex_1()
@@ -538,29 +736,7 @@ pub fn settings_center_view(
             )
         })
         .child(dynamic(move || {
-            let error = fields.error.get();
-            let current_sec = active_section.get();
-            let domain_err = fields.live.with(|s| {
-                let keys: &[&str] = match current_sec {
-                    SettingsSection::General
-                    | SettingsSection::Appearance
-                    | SettingsSection::Shortcuts => &["settings"],
-                    SettingsSection::Instructions => &["settings", "global_rules"],
-                    SettingsSection::Runtimes => &["routing"],
-                    SettingsSection::Providers => &["providers", "catalog", "routing"],
-                    SettingsSection::Rules => {
-                        &["sandbox", "sandbox_hooks", "vault_rules", "computer_use"]
-                    }
-                    SettingsSection::Usage | SettingsSection::Remote | SettingsSection::Updates => {
-                        &[]
-                    }
-                };
-                keys.iter().find_map(|k| {
-                    s.settings_domain_errors
-                        .get(*k)
-                        .map(|m| ((*k).to_owned(), m.clone()))
-                })
-            });
+            let _ = retry;
             let saved = snapshot.with(|s| s.settings_saved);
             let pal = theme.get().palette();
             let mut feedback = view()
@@ -568,153 +744,9 @@ pub fn settings_center_view(
                 .top(px(32.))
                 .right(px(36.))
                 .rounded(px(crate::ui::theme::RADIUS_SHEET))
-                .overflow_hidden();
-            if let Some(msg) = error {
-                let cb_retry = retry.clone();
-                let dispatch_dismiss = use_context::<super::shell_wave4::SettingsDispatch>();
-                let dispatch_retry = dispatch_dismiss.clone();
-                let copy_bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>();
-                let copy_msg = msg.clone();
-                let has_pending = outstanding.get().is_some();
-                feedback = feedback
-                    .test_id("settings-error-banner")
-                    .max_w(px(560.))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(12.))
-                    .py(px(6.))
-                    .bg(pal.paper_raised)
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w_0()
-                            .child(text(msg).text_color(pal.state_danger).text_size(px(12.))),
-                    )
-                    .when_some(copy_bridge, |v, cb| {
-                        let copied = signal(false);
-                        v.child(
-                            crate::ui::controls::ghost_button(
-                                theme,
-                                if copied.get() {
-                                    if zh_init { "已复制" } else { "Copied" }
-                                } else if zh_init {
-                                    "复制诊断"
-                                } else {
-                                    "Copy"
-                                },
-                                Some(if copied.get() {
-                                    crate::ui::icons::PeerIconName::Check
-                                } else {
-                                    crate::ui::icons::PeerIconName::Copy
-                                }),
-                                move || {
-                                    crate::ui::action_feedback::copy_with_feedback(
-                                        cb.clone(),
-                                        copy_msg.clone(),
-                                        Some(copied),
-                                    );
-                                },
-                            )
-                            .test_id("settings-error-copy-btn"),
-                        )
-                    })
-                    .child(secondary_button(
-                        theme,
-                        if zh_init { "重试" } else { "Retry" },
-                        None,
-                        move || {
-                            if has_pending {
-                                cb_retry(draft.get_untracked());
-                            } else if let Some(ref d) = dispatch_retry {
-                                (d.0)(crate::state::AppCommand::RefreshSettings);
-                            }
-                        },
-                    ))
-                    .when_some(dispatch_dismiss, |v, d| {
-                        v.child(crate::ui::controls::icon_button(
-                            theme,
-                            crate::ui::icons::PeerIconName::Close,
-                            12.0,
-                            24.0,
-                            if zh_init { "关闭提示" } else { "Dismiss" },
-                            || false,
-                            move || (d.0)(crate::state::AppCommand::DismissCommandError),
-                        ))
-                    });
-            } else if let Some((dom_key, dom_msg)) = domain_err {
-                let dispatch_retry = use_context::<super::shell_wave4::SettingsDispatch>();
-                let dispatch_dismiss = dispatch_retry.clone();
-                let copy_bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>();
-                let copy_msg = dom_msg.clone();
-                let dk_dismiss = dom_key.clone();
-                feedback = feedback
-                    .test_id("settings-domain-error-banner")
-                    .max_w(px(560.))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(12.))
-                    .py(px(6.))
-                    .bg(pal.paper_raised)
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w_0()
-                            .child(text(dom_msg).text_color(pal.state_warn).text_size(px(12.))),
-                    )
-                    .when_some(copy_bridge, |v, cb| {
-                        let copied = signal(false);
-                        v.child(
-                            crate::ui::controls::ghost_button(
-                                theme,
-                                if copied.get() {
-                                    if zh_init { "已复制" } else { "Copied" }
-                                } else if zh_init {
-                                    "复制诊断"
-                                } else {
-                                    "Copy"
-                                },
-                                Some(if copied.get() {
-                                    crate::ui::icons::PeerIconName::Check
-                                } else {
-                                    crate::ui::icons::PeerIconName::Copy
-                                }),
-                                move || {
-                                    crate::ui::action_feedback::copy_with_feedback(
-                                        cb.clone(),
-                                        copy_msg.clone(),
-                                        Some(copied),
-                                    );
-                                },
-                            )
-                            .test_id("settings-domain-error-copy-btn"),
-                        )
-                    })
-                    .when_some(dispatch_retry, |v, d| {
-                        v.child(secondary_button(
-                            theme,
-                            if zh_init { "重试" } else { "Retry" },
-                            None,
-                            move || (d.0)(crate::state::AppCommand::RefreshSettings),
-                        ))
-                    })
-                    .when_some(dispatch_dismiss, |v, d| {
-                        v.child(crate::ui::controls::icon_button(
-                            theme,
-                            crate::ui::icons::PeerIconName::Close,
-                            12.0,
-                            24.0,
-                            if zh_init { "关闭提示" } else { "Dismiss" },
-                            || false,
-                            move || {
-                                (d.0)(crate::state::AppCommand::DismissSettingsDomainError(
-                                    dk_dismiss.clone(),
-                                ))
-                            },
-                        ))
-                    });
-            } else if outstanding.get().is_none()
+                .overflow_hidden()
+                .pointer_events(nsh_core::PointerEvents::None);
+            if outstanding.get().is_none()
                 && !editing.get()
                 && let Some(left) = saved
                     .and_then(|t| std::time::Duration::from_millis(1500).checked_sub(t.elapsed()))
@@ -726,24 +758,203 @@ pub fn settings_center_view(
                 cleanup(move || task.cancel());
                 let toast =
                     super::motion::Presence::panel(move || show.get(), false, 4., 150., 150.);
-                // A save confirmation can overlap the provider menu anchor.
-                // Keep clicks available underneath it. Error retries stay interactive.
-                feedback = feedback
-                    .pointer_events(nsh_core::PointerEvents::None)
-                    .child(when(
-                        move || toast.mounted.get(),
-                        move || {
-                            toast.bind(
-                                view().child(
-                                    text(if zh_init { "已保存" } else { "Saved" })
-                                        .px(px(16.))
-                                        .py(px(8.))
-                                        .text_color(pal.graphite_soft),
-                                ),
-                            )
-                        },
-                    ));
+                feedback = feedback.child(when(
+                    move || toast.mounted.get(),
+                    move || {
+                        toast.bind(
+                            view().child(
+                                text(if zh_init { "已保存" } else { "Saved" })
+                                    .px(px(16.))
+                                    .py(px(8.))
+                                    .text_color(pal.graphite_soft),
+                            ),
+                        )
+                    },
+                ));
             }
             feedback
         }))
+}
+
+#[cfg(test)]
+mod r45_settings_banner_tests {
+    use super::*;
+
+    fn noop_callbacks() -> SettingsCenterCallbacks {
+        SettingsCenterCallbacks {
+            on_close: Rc::new(|| {}),
+            on_open_archive: Rc::new(|| {}),
+            on_set_theme: Rc::new(|_| {}),
+            on_set_locale: Rc::new(|_| {}),
+            on_save_settings: Rc::new(|_| {}),
+            on_set_default_runtime: Rc::new(|_| {}),
+            on_probe_runtime: Rc::new(|_| {}),
+            on_install_runtime: Rc::new(|_, _, _| {}),
+            on_release_runtime_pool: Rc::new(|| {}),
+            on_save_provider: Rc::new(|_| {}),
+            on_remove_provider: Rc::new(|_| {}),
+            on_test_provider: Rc::new(|_| {}),
+            on_add_provider_model: Rc::new(|_, _, _| {}),
+            on_remove_provider_model: Rc::new(|_, _| {}),
+            on_set_default_provider_model: Rc::new(|_, _| {}),
+            on_fetch_provider_models: Rc::new(|_, _| {}),
+            on_start_oauth: Rc::new(|_, _| {}),
+            on_submit_oauth_code: Rc::new(|_, _| {}),
+            on_cancel_oauth: Rc::new(|_| {}),
+            on_save_budget: Rc::new(|_, _, _, _| {}),
+            on_update_routing: Rc::new(|_, _| {}),
+            on_toggle_computer_use: Rc::new(|_| {}),
+            on_set_emergency_hotkey: Rc::new(|_| {}),
+            on_trigger_emergency_stop: Rc::new(|| {}),
+            on_revoke_vault_rule: Rc::new(|_| {}),
+            on_update_remote: Rc::new(|_, _, _, _| {}),
+            on_create_pairing: Rc::new(|| {}),
+            on_revoke_remote_device: Rc::new(|_| {}),
+            on_set_update_channel: Rc::new(|_| {}),
+            on_auto_check: Rc::new(|_| {}),
+            on_check_updates: Rc::new(|| {}),
+            on_download_update: Rc::new(|_| {}),
+            on_install_and_restart: Rc::new(|| {}),
+            on_fda_action: Rc::new(|_| {}),
+            on_export_diagnostics: Rc::new(|| {}),
+        }
+    }
+
+    fn rects_overlap(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+        a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
+    }
+
+    #[test]
+    fn r45_settings_providers_error_layout_has_no_overlap_and_no_duplicate_banner() {
+        #[component]
+        fn Harness() -> impl IntoElement {
+            let theme = signal(FrostTheme::Obsidian);
+            let glass = signal(72u8);
+            let mut snap = RuntimeSnapshot {
+                locale: "zh-CN".into(),
+                ..Default::default()
+            };
+            snap.settings_domain_errors.insert(
+                "providers".into(),
+                "模型提供商未能加载（Peer Core protocol error: failed decoding 'classic.llm.providers.groups' response: invalid type: null, expected a string at line 1 column 284）".into(),
+            );
+            let fields = crate::ui::runtime_fields::RuntimeFields::new(&snap);
+            let snapshot = signal(snap);
+            provide_context(fields);
+            provide_context(crate::ui::controls::NoticeBus::new());
+            provide_context(crate::state::RuntimeBridge::new_isolated());
+            let active = signal(SettingsSection::Providers);
+            let locate_git = signal(false);
+            let recording = signal(false);
+            let airspace = OverlayAirspaceCoordinator::new();
+            view().w_full().h_full().child(settings_center_view(
+                theme,
+                glass,
+                snapshot,
+                active,
+                locate_git,
+                recording,
+                airspace,
+                Some(false),
+                noop_callbacks(),
+            ))
+        }
+        let root = nsh_testing::windowed_root::<Harness>();
+        let mut cfg = nsh_engine::EngineConfig::new(root);
+        cfg.viewport = nsh_core::geometry::size(px(1280.0), px(860.0));
+        let mut app = nsh_testing::Headless::start(cfg).unwrap();
+        app.set_viewport(nsh_core::geometry::size(px(1280.0), px(860.0)))
+            .unwrap();
+        app.wait_for("id:providers-load-error-card").unwrap();
+        app.wait_for("id:providers-load-copy-diagnostic-btn")
+            .unwrap();
+        let nodes = app.screen().layout_nodes();
+        assert!(
+            nodes
+                .iter()
+                .all(|n| n.test_id.as_deref() != Some("settings-domain-error-banner")),
+            "providers inline error card must not also mount duplicate top banner"
+        );
+        let add_btn = nodes
+            .iter()
+            .find(|n| n.test_id.as_deref() == Some("providers-add-btn"))
+            .expect("providers-add-btn must be mounted");
+        let card = nodes
+            .iter()
+            .find(|n| n.test_id.as_deref() == Some("providers-load-error-card"))
+            .expect("providers-load-error-card must be mounted");
+        assert!(
+            !rects_overlap(
+                (
+                    add_btn.bounds.origin.x.0,
+                    add_btn.bounds.origin.y.0,
+                    add_btn.bounds.size.width.0,
+                    add_btn.bounds.size.height.0,
+                ),
+                (
+                    card.bounds.origin.x.0,
+                    card.bounds.origin.y.0,
+                    card.bounds.size.width.0,
+                    card.bounds.size.height.0,
+                ),
+            ),
+            "add button {:?} must not overlap error card {:?}",
+            add_btn.bounds,
+            card.bounds
+        );
+    }
+
+    #[test]
+    fn r45_settings_command_error_banner_sits_in_flow_above_content() {
+        #[component]
+        fn Harness() -> impl IntoElement {
+            let theme = signal(FrostTheme::Obsidian);
+            let glass = signal(72u8);
+            let snap = RuntimeSnapshot {
+                locale: "zh-CN".into(),
+                command_error: Some(
+                    "通用偏好设置未能保存（Peer Core protocol error: failed decoding 'settings.update' response: invalid type: null, expected a string at line 1 column 142）".into(),
+                ),
+                ..Default::default()
+            };
+            let fields = crate::ui::runtime_fields::RuntimeFields::new(&snap);
+            let snapshot = signal(snap);
+            provide_context(fields);
+            provide_context(crate::ui::controls::NoticeBus::new());
+            provide_context(crate::state::RuntimeBridge::new_isolated());
+            let active = signal(SettingsSection::Appearance);
+            let locate_git = signal(false);
+            let recording = signal(false);
+            let airspace = OverlayAirspaceCoordinator::new();
+            view().w_full().h_full().child(settings_center_view(
+                theme,
+                glass,
+                snapshot,
+                active,
+                locate_git,
+                recording,
+                airspace,
+                Some(false),
+                noop_callbacks(),
+            ))
+        }
+        let root = nsh_testing::windowed_root::<Harness>();
+        let mut cfg = nsh_engine::EngineConfig::new(root);
+        cfg.viewport = nsh_core::geometry::size(px(1280.0), px(860.0));
+        let mut app = nsh_testing::Headless::start(cfg).unwrap();
+        app.set_viewport(nsh_core::geometry::size(px(1280.0), px(860.0)))
+            .unwrap();
+        app.wait_for("id:settings-error-banner").unwrap();
+        app.wait_for("id:settings-error-copy-btn").unwrap();
+        let nodes = app.screen().layout_nodes();
+        let banner = nodes
+            .iter()
+            .find(|n| n.test_id.as_deref() == Some("settings-error-banner"))
+            .expect("settings-error-banner must be mounted");
+        assert!(
+            banner.bounds.origin.y.0 <= 24.0 && banner.bounds.size.width.0 >= 400.0,
+            "banner must sit in flow at top of content card, got {:?}",
+            banner.bounds
+        );
+    }
 }

@@ -984,14 +984,16 @@ fn r45_all_four_engines_worker_segments_and_session_view_round_trip() {
 
     let dirty_providers: Vec<responses::Provider> = serde_json::from_value(json!([{
         "id": null,
-        "name": null,
+        "name": 42,
+        "modelLabel": 99,
         "baseUrl": null,
         "contextWindow": 128000.0,
         "supportsVision": "true",
         "reasoningEffortLevels": ["low", null, 1024],
-        "reasoningEffortMap": {"low": 1024, "none": null},
-        "customHeaders": {"X-A": 1, "X-B": null},
-        "spendBudget": {"enabled": "true", "warnThresholds": [0.5, null, "0.9"], "anchor": {"periodKey": "2026-12", "amountUsd": 12.5, "capturedAtUtc": "2026-12-01T00:00:00Z", "source": "manual"}},
+        "reasoningEffortMap": {"low": 1024, "none": null, "high": {"budget_tokens": 8192}, "fast": true},
+        "customHeaders": {"X-A": 1, "X-B": null, "X-List": ["a", 2]},
+        "modelOptionValues": {"ctx": {"mode": "auto"}},
+        "spendBudget": {"enabled": "true", "policy": 1, "warnThresholds": [0.5, null, "0.9"], "anchor": {"periodKey": "2026-12", "amountUsd": 12.5, "capturedAtUtc": "2026-12-01T00:00:00Z", "source": "manual"}},
         "oauthStatus": {"status": null}
     }])).unwrap();
     assert_eq!(dirty_providers.len(), 1);

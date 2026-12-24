@@ -30,6 +30,14 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
             "r45-native-settings-engines-borderless-paper-2x.png",
             "r45-native-settings-engines-borderless-obsidian-2x.png",
         ),
+        "r45-native-settings-providers-error" => (
+            "r45-native-settings-providers-error-paper-2x.png",
+            "r45-native-settings-providers-error-obsidian-2x.png",
+        ),
+        "r45-native-settings-providers-loaded" => (
+            "r45-native-settings-providers-loaded-paper-2x.png",
+            "r45-native-settings-providers-loaded-obsidian-2x.png",
+        ),
         "r45-native-settings-usage" => (
             "r45-native-settings-usage-paper-2x.png",
             "r45-native-settings-usage-obsidian-2x.png",
@@ -536,6 +544,8 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
         || matches!(
             suite,
             "r25-providers"
+                | "r45-native-settings-providers-error"
+                | "r45-native-settings-providers-loaded"
                 | "r25-security"
                 | "r25-usage"
                 | "r25-omp"
@@ -642,23 +652,30 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                 (suite == "matter-detail-fenced-worktree")
                     .then(|| RightPanelRoute::MatterDetail("old-61".into()))
             },
-            settings_section: settings.then_some(if suite == "r25-providers" {
-                SettingsSection::Providers
-            } else if suite == "r26-remote-pairing-confirm" {
-                SettingsSection::Remote
-            } else if matches!(suite, "r25-security" | "r26-security-and-main-regression") {
-                SettingsSection::Rules
-            } else if suite == "r25-usage"
-                || suite.starts_with("r32-usage")
-                || suite == "r45-native-settings-usage"
-                || suite == "r45-native-settings-usage-bottom"
-            {
-                SettingsSection::Usage
-            } else if suite == "r23-appearance" {
-                SettingsSection::Appearance
-            } else {
-                SettingsSection::Runtimes
-            }),
+            settings_section: settings.then_some(
+                if matches!(
+                    suite,
+                    "r25-providers"
+                        | "r45-native-settings-providers-error"
+                        | "r45-native-settings-providers-loaded"
+                ) {
+                    SettingsSection::Providers
+                } else if suite == "r26-remote-pairing-confirm" {
+                    SettingsSection::Remote
+                } else if matches!(suite, "r25-security" | "r26-security-and-main-regression") {
+                    SettingsSection::Rules
+                } else if suite == "r25-usage"
+                    || suite.starts_with("r32-usage")
+                    || suite == "r45-native-settings-usage"
+                    || suite == "r45-native-settings-usage-bottom"
+                {
+                    SettingsSection::Usage
+                } else if suite == "r23-appearance" {
+                    SettingsSection::Appearance
+                } else {
+                    SettingsSection::Runtimes
+                },
+            ),
             bot_drawer_open: suite.starts_with("r37-drawer-")
                 || suite == "tahoe-motion-surfaces"
                 || suite.starts_with("r32-bot")
@@ -983,6 +1000,8 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
         || matches!(
             suite,
             "r25-providers"
+                | "r45-native-settings-providers-error"
+                | "r45-native-settings-providers-loaded"
                 | "r25-security"
                 | "r25-usage"
                 | "r25-omp"
@@ -1011,10 +1030,20 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
             s.install_log.phase = "installing_package".into();
             s.install_log.lines = ["正在安装 OMP".into()].into();
         }
-        if suite == "r25-providers" {
+        if matches!(
+            suite,
+            "r25-providers" | "r45-native-settings-providers-loaded"
+        ) {
             s.providers.swap(0, 1);
             s.providers[0].budget_currency = "USD".into();
             s.providers[0].monthly_budget_limit = Some("60.00".into());
+        }
+        if suite == "r45-native-settings-providers-error" {
+            s.providers.clear();
+            s.settings_domain_errors.insert(
+                "providers".into(),
+                "模型提供商未能加载（Peer Core protocol error: failed decoding 'classic.llm.providers.groups' response: invalid type: null, expected a string at line 1 column 284）".into(),
+            );
         }
         if suite == "tahoe-runtime-unready-guide" {
             crate::state_wave4::unready_fixture(&mut s.runtime_directory);
