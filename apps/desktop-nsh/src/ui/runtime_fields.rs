@@ -51,6 +51,8 @@ pub(super) struct RuntimeFields {
     streaming_tail: Stored<HashMap<String, Signal<String>>>,
     ws_projections: Stored<HashMap<String, Signal<Option<ProjectionSnapshot>>>>,
     ws_conversations: Stored<HashMap<String, Signal<Option<ConversationThreadState>>>>,
+    workbench_workspaces:
+        Stored<HashMap<String, Signal<Option<crate::rpc::WorkbenchWorkspaceState>>>>,
 }
 
 fn owned_signal<T: PartialEq + 'static>(owner: Owner, value: T) -> Signal<T> {
@@ -305,6 +307,10 @@ impl RuntimeFields {
             stream_map.insert(ws.clone(), owned_signal(owner, thread_streaming_text(c)));
             conv_map.insert(ws.clone(), owned_signal(owner, Some(c.clone())));
         }
+        let mut workbench_map = HashMap::new();
+        for (ws, wb) in s.workbench_workspaces.iter() {
+            workbench_map.insert(ws.clone(), owned_signal(owner, Some(wb.clone())));
+        }
         Self {
             owner,
             live: owned_signal(owner, s.clone()),
@@ -327,6 +333,7 @@ impl RuntimeFields {
             streaming_tail: stored(stream_map),
             ws_projections: stored(proj_map),
             ws_conversations: stored(conv_map),
+            workbench_workspaces: stored(workbench_map),
         }
     }
     pub fn matter_detail(self, matter_id: &str) -> Signal<Option<MatterDetailSnapshot>> {
@@ -491,6 +498,20 @@ impl RuntimeFields {
                 let init = self
                     .live
                     .with_untracked(|s| s.conversations.get(ws_id).cloned());
+                owned_signal(owner, init)
+            })
+        })
+    }
+    pub fn workbench_workspace(
+        self,
+        ws_id: &str,
+    ) -> Signal<Option<crate::rpc::WorkbenchWorkspaceState>> {
+        let owner = self.owner;
+        self.workbench_workspaces.with(|map| {
+            *map.entry(ws_id.to_owned()).or_insert_with(|| {
+                let init = self
+                    .live
+                    .with_untracked(|s| s.workbench_workspaces.get(ws_id).cloned());
                 owned_signal(owner, init)
             })
         })
@@ -660,6 +681,24 @@ impl RuntimeFields {
             }
             for (ws, sig) in map.iter() {
                 if !latest.conversations.contains_key(ws) && sig.with_untracked(Option::is_some) {
+                    sig.set(None);
+                }
+            }
+        });
+        self.workbench_workspaces.with(|map| {
+            for (ws, wb) in latest.workbench_workspaces.iter() {
+                if let Some(sig) = map.get(ws) {
+                    if sig.with_untracked(|old| old.as_ref() != Some(wb)) {
+                        sig.set(Some(wb.clone()));
+                    }
+                } else {
+                    map.insert(ws.clone(), owned_signal(owner, Some(wb.clone())));
+                }
+            }
+            for (ws, sig) in map.iter() {
+                if !latest.workbench_workspaces.contains_key(ws)
+                    && sig.with_untracked(Option::is_some)
+                {
                     sig.set(None);
                 }
             }

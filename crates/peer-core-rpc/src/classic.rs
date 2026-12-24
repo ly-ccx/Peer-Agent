@@ -1243,7 +1243,7 @@ impl RpcConversationOutput {
         payload["conversationId"] = json!(self.conversation_id);
         if let Some(id) = payload["streamId"]
             .as_str()
-            .filter(|id| id.starts_with("worker-"))
+            .filter(|id| id.starts_with("worker-") || id.starts_with("external-worker-"))
         {
             payload["streamRevision"] = json!(self.streams.revision(id));
         }
@@ -1525,21 +1525,26 @@ impl ConversationOutput for WorkerConversationOutput {
         Box::pin(async move {
             if let ConversationEvent::Started { conversation_id } = event {
                 self.finish(None).await;
-                // Reuse pre-allocated immutable message identity when bound so
-                // live streams and persisted history share one bubble ID (ADR 172 §3.1).
-                let id = self
+                // Keep `streamId` prefixed with `"worker-"` for reattach & revision
+                // compatibility while keeping `assistantMessageId` equal to the
+                // pre-allocated immutable message identity (ADR 172 §3.1).
+                let msg_id = self
                     .assistant_message_id
                     .clone()
                     .unwrap_or_else(|| format!("worker-{}", uuid::Uuid::new_v4()));
-                let msg_id = self.assistant_message_id.as_deref().unwrap_or(&id);
+                let id = if msg_id.starts_with("worker-") {
+                    msg_id.clone()
+                } else {
+                    format!("worker-{msg_id}")
+                };
                 self.rpc
                     .streams
-                    .register_stream(&id, conversation_id, msg_id, self.cancel.clone())
+                    .register_stream(&id, conversation_id, &msg_id, self.cancel.clone())
                     .map_err(peer_runtime::capability::CapabilityError)?;
                 if self.turn_id.is_some() {
                     self.rpc.streams.set_stream_identity(
                         &id,
-                        Some(msg_id),
+                        Some(&msg_id),
                         self.turn_id.as_deref(),
                     );
                 }
@@ -1572,5 +1577,45 @@ impl ConversationOutput for WorkerConversationOutput {
                 .await;
             Ok(true)
         })
+    }
+}
+
+#[cfg(test)]
+mod r44_worker_stream_prefix_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bound_worker_message_id_preserves_worker_stream_prefix_and_single_bubble_id() {
+        let streams = ClassicStreamRegistry::new();
+        let peer = RpcPeer::test_noop();
+        let cancel = CancellationToken::new();
+        let mut out = WorkerConversationOutput::new(peer, streams.clone(), cancel);
+        out.bind_message("external-worker-a1", Some("turn-1"));
+        out.publish(ConversationEvent::Started {
+            conversation_id: "conv-r44",
+        })
+        .await
+        .unwrap();
+        let snap = streams.reattach(None, Some("conv-r44"));
+        assert_eq!(snap["streamId"], "worker-external-worker-a1");
+        assert_eq!(snap["assistantMessageId"], "external-worker-a1");
+        assert_eq!(snap["turnId"], "turn-1");
+        out.finish(None).await;
+
+        let cancel2 = CancellationToken::new();
+        let mut builtin =
+            WorkerConversationOutput::new(RpcPeer::test_noop(), streams.clone(), cancel2);
+        builtin.bind_message("msg-peer-builtin-1", Some("turn-2"));
+        builtin
+            .publish(ConversationEvent::Started {
+                conversation_id: "conv-builtin",
+            })
+            .await
+            .unwrap();
+        let snap2 = streams.reattach(None, Some("conv-builtin"));
+        assert_eq!(snap2["streamId"], "worker-msg-peer-builtin-1");
+        assert_eq!(snap2["assistantMessageId"], "msg-peer-builtin-1");
+        assert_eq!(snap2["turnId"], "turn-2");
+        builtin.finish(None).await;
     }
 }

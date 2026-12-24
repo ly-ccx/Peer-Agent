@@ -755,6 +755,7 @@ pub fn multi_window_app_view(
                                         snap.projections.get(&ws).cloned(),
                                         snapshot_sig,
                                         route,
+                                        signal(None),
                                         signal(WorkbenchTabId::Files),
                                         signal(DocumentViewMode::Preview),
                                         signal(DiffDisplayMode::from(

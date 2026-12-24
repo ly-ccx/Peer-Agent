@@ -640,6 +640,16 @@ impl RpcPeer {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_noop() -> Self {
+        Self::new(
+            Arc::new(PeerHub::new()),
+            None,
+            CancellationToken::new(),
+            Duration::from_secs(1),
+        )
+    }
+
     pub(crate) async fn notify_caller(&self, method: &str, params: Value) -> io::Result<()> {
         let writer = self
             .client_id

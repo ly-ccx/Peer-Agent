@@ -3,7 +3,10 @@ use super::*;
 use crate::{
     rpc::{MatterRunItem, worker_conversation::RunKey},
     state::{RuntimeBridge, worker_transcript::Transcript},
-    ui::{controls::icon_button, icons::PeerIconName as Icon},
+    ui::{
+        controls::icon_button,
+        icons::{PeerIconName as Icon, peer_icon},
+    },
 };
 use nsh_core::{
     element::{element_ref, list},
@@ -158,6 +161,7 @@ pub(super) fn live(
             away.set(up);
         }
     });
+    let show_reason = signal(false);
     view()
         .flex_1()
         .min_h_0()
@@ -165,31 +169,107 @@ pub(super) fn live(
         .child(feed.flex_1().min_h_0().w_full())
         .child(dynamic(move || {
             let retry = retry.clone();
-            if transcript.with(|t| t.error.is_some()) {
+            if let Some(reason) = transcript.with(|t| t.error.clone()) {
                 let zh = strings.locale.is_zh();
                 let p = theme.get().palette();
+                let safe_reason = sanitize_error_reason(&reason);
                 view()
-                    .p(px(12.))
-                    .flex_col()
+                    .w_full()
                     .items_center()
-                    .gap(px(8.))
+                    .px(px(24.))
+                    .py(px(14.))
                     .child(
-                        text(if zh {
-                            "历史记录暂时没拉下来，点击重试即可恢复查看。"
-                        } else {
-                            "History couldn't load right now. Retry to resume reading."
-                        })
-                        .text_size(px(12.))
-                        .text_color(p.graphite_soft),
+                        view()
+                            .w_full()
+                            .max_w(px(720.))
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                text(if zh {
+                                    "历史记录暂时没拉下来，点击重试即可恢复查看。"
+                                } else {
+                                    "History couldn't load right now. Retry to resume reading."
+                                })
+                                .text_size(px(12.))
+                                .text_color(p.graphite_soft),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        view().flex_shrink_0().child(
+                                            crate::ui::controls::secondary_button(
+                                                theme,
+                                                if zh { "重试" } else { "Retry" },
+                                                Some(Icon::Refresh),
+                                                move || {
+                                                    let _ = retry.try_send(false);
+                                                },
+                                            )
+                                            .test_id("worker-history-retry"),
+                                        ),
+                                    )
+                                    .child(
+                                        crate::ui::controls::peer_pressable(
+                                            theme,
+                                            if zh { "查看原因" } else { "View reason" },
+                                            move || show_reason.update(|v| *v = !*v),
+                                        )
+                                        .test_id("worker-history-reason-toggle")
+                                        .h(px(28.))
+                                        .px(px(8.))
+                                        .rounded(px(crate::ui::theme::RADIUS_CHIP))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(
+                                            text(move || match (zh, show_reason.get()) {
+                                                (true, true) => "收起原因",
+                                                (true, false) => "查看原因",
+                                                (false, true) => "Hide reason",
+                                                (false, false) => "View reason",
+                                            })
+                                            .text_size(px(12.))
+                                            .text_color(p.graphite_soft),
+                                        )
+                                        .child(dynamic(
+                                            move || {
+                                                peer_icon(
+                                                    if show_reason.get() {
+                                                        Icon::ChevronUp
+                                                    } else {
+                                                        Icon::ChevronDown
+                                                    },
+                                                    11.,
+                                                    p.graphite_soft,
+                                                )
+                                            },
+                                        )),
+                                    ),
+                            )
+                            .child(when(
+                                move || show_reason.get(),
+                                move || {
+                                    let reason_copy = safe_reason.clone();
+                                    view()
+                                        .test_id("worker-history-reason-detail")
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .rounded(px(crate::ui::theme::RADIUS_CHIP))
+                                        .bg(p.paper_sunken)
+                                        .child(
+                                            text(reason_copy)
+                                                .text_size(px(11.5))
+                                                .text_color(p.graphite_soft),
+                                        )
+                                        .into_element()
+                                },
+                            )),
                     )
-                    .child(crate::ui::controls::secondary_button(
-                        theme,
-                        if zh { "重试" } else { "Retry" },
-                        Some(Icon::Refresh),
-                        move || {
-                            let _ = retry.try_send(false);
-                        },
-                    ))
             } else if away.get() {
                 view()
                     .absolute()
@@ -208,6 +288,18 @@ pub(super) fn live(
                 view()
             }
         }))
+}
+
+pub(super) fn sanitize_error_reason(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "未知原因".into();
+    }
+    let clipped: String = trimmed.chars().take(80).collect();
+    if clipped.contains('/') || clipped.contains('\\') || clipped.contains("Bearer ") {
+        return "会话读取失败（已脱敏）".into();
+    }
+    clipped
 }
 
 #[derive(Clone, Copy)]
@@ -281,4 +373,80 @@ fn verified_identity_ignores_other_epochs() {
     );
     s["followUpEpoch"] = serde_json::json!(3);
     assert_eq!(identity(&run, &key, &s, strings), "Peer Core");
+}
+
+#[test]
+fn r44_error_layout_is_centered_and_reason_toggle_works() {
+    assert_eq!(
+        sanitize_error_reason("实时会话身份不匹配（streamId）"),
+        "实时会话身份不匹配（streamId）"
+    );
+    assert_eq!(
+        sanitize_error_reason("failed reading /Users/secret/file.db"),
+        "会话读取失败（已脱敏）"
+    );
+    #[component]
+    fn Harness() -> impl IntoElement {
+        let theme = signal(FrostTheme::Paper);
+        let strings = UiStrings::for_locale(crate::ui::i18n::Locale::ZhCn);
+        let detail = crate::rpc::MatterDetailSnapshot {
+            workspace_id: "ws-err".into(),
+            matter_id: "m-err".into(),
+            number: 71,
+            title: "排查变更对比".into(),
+            ..Default::default()
+        };
+        let run = MatterRunItem {
+            run_id: "r-err".into(),
+            session_id: "s-err".into(),
+            executor_kind: "codex".into(),
+            state: "completed".into(),
+            host_status: Some("completed".into()),
+            ..Default::default()
+        };
+        let session = signal(Value::Null);
+        let inspector = crate::ui::conversation::quiet_rail::Inspector::new(signal(false));
+        let messages = signal(Vec::new());
+        let identity = signal("Codex".to_owned());
+        provide_context(WorkerLabel(identity));
+        provide_context(RunStatus("completed".to_owned()));
+        provide_context(StageHasFailure(false));
+        // Unconnected RuntimeBridge immediately returns `Err("尚未连接")`!
+        let bridge = RuntimeBridge::new_isolated();
+        provide_context(bridge);
+        view().w_full().h_full().flex_col().child(live(
+            theme, strings, &detail, &run, session, inspector, messages,
+        ))
+    }
+    let root = nsh_testing::windowed_root::<Harness>();
+    let mut cfg = nsh_engine::EngineConfig::new(root);
+    cfg.viewport = nsh_core::geometry::size(px(1016.0), px(860.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.set_viewport(nsh_core::geometry::size(px(1016.0), px(860.0)))
+        .unwrap();
+    app.wait_for("历史记录暂时没拉下来，点击重试即可恢复查看。")
+        .unwrap();
+    app.wait(std::time::Duration::from_millis(60)).unwrap();
+    let retry_node = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("worker-history-retry"))
+        .expect("retry button must be mounted");
+    let center_x = retry_node.bounds.origin.x.0 + retry_node.bounds.size.width.0 * 0.5;
+    assert!(
+        (center_x - 508.0).abs() < 120.0,
+        "retry button must stay centered near reading column center (~508pt), got x={} w={} (center={center_x})",
+        retry_node.bounds.origin.x.0,
+        retry_node.bounds.size.width.0
+    );
+    assert!(
+        app.screen()
+            .layout_nodes()
+            .iter()
+            .all(|n| n.test_id.as_deref() != Some("worker-history-reason-detail")),
+        "reason detail must be collapsed by default"
+    );
+    app.press("id:worker-history-reason-toggle").unwrap();
+    app.wait_for("id:worker-history-reason-detail").unwrap();
 }

@@ -113,10 +113,9 @@ pub fn work_panel_card(
             if wide.get() {
                 s.flex_1().min_w_0().w_full()
             } else {
-                s.w(px(panel.right()))
+                s.w(px(panel.right())).flex_shrink_0()
             }
         })
-        .flex_shrink_0()
         .flex_col()
         // ── Embedded 48pt card header ──
         .child(

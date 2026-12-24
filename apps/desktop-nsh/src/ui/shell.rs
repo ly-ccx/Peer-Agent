@@ -97,6 +97,12 @@ pub(super) fn next_op_id(prefix: &str) -> String {
     format!("{prefix}-{}-{seq}", now_epoch_ms())
 }
 
+/// Orthogonal MainStage task-workspace takeover target `(matter_id, run_id)`.
+/// Stored separately from `right_route` so closing `TaskWorkspaceView`, switching
+/// Bots, or clicking `[≡ 1]` can never replay a stale takeover route.
+#[derive(Clone, Copy)]
+pub(super) struct TaskWorkspaceSlot(pub Signal<Option<(String, String)>>);
+
 /// Configuration for [`peer_shell`].
 #[derive(Clone, PartialEq)]
 pub struct ShellProps {
@@ -352,12 +358,22 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let panel_motion = super::motion::Presence::new(move || work_panel_open.get(), true, 24.);
     let settings_motion =
         super::motion::Presence::modal(move || view_mode.get() == ShellViewMode::SettingsCenter);
-    let right_route = signal(props.initial_right_route);
+    let (initial_right_route, initial_task_workspace) = match props.initial_right_route {
+        RightPanelRoute::TaskWorkspace { matter_id, run_id } => (
+            RightPanelRoute::MatterDetail(matter_id.clone()),
+            Some((matter_id, run_id)),
+        ),
+        other => (other, None),
+    };
+    let right_route = signal(initial_right_route);
+    let task_workspace = signal(initial_task_workspace);
+    provide_context(TaskWorkspaceSlot(task_workspace));
     let inspector = super::conversation::quiet_rail::Inspector::new(work_panel_open);
     provide_context(inspector);
     effect(move || {
         let _ = selection.get();
         let _ = right_route.get();
+        let _ = task_workspace.get();
         inspector.selected.set(None);
     });
     super::matter::matter_composer::provide();
@@ -368,7 +384,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     effect(move || {
         if !work_panel_open.get() {
             inspector.selected.set(None);
-            wide.set(false)
+            wide.set(false);
         }
     });
     let workbench_tab = signal(WorkbenchTabId::Files);
@@ -392,25 +408,28 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         link_generation.set(gen_id);
         let _job = spawn(async move {
             let route = right_route.get_untracked();
-            let run = match &route {
-                RightPanelRoute::TaskWorkspace { matter_id, run_id } => snap
+            let active_task = task_workspace.get_untracked();
+            let run = match &active_task {
+                Some((matter_id, run_id)) => snap
                     .matter_details
                     .get(matter_id)
                     .filter(|d| d.workspace_id == ws)
                     .and_then(|d| d.runs.iter().find(|r| r.route_key(&ws) == *run_id))
                     .cloned(),
-                _ => None,
+                None => None,
             };
             let result = b
                 .open_link_file(ws, root, raw, run, || {
                     link_generation.try_get() == Some(gen_id)
                         && selection.try_get() == Some(sel.clone())
                         && right_route.try_get() == Some(route.clone())
+                        && task_workspace.try_get() == Some(active_task.clone())
                 })
                 .await;
             if link_generation.try_get() != Some(gen_id)
                 || selection.try_get() != Some(sel)
                 || right_route.try_get() != Some(route)
+                || task_workspace.try_get() != Some(active_task)
             {
                 return;
             }
@@ -428,6 +447,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                     );
                 }
             };
+            task_workspace.set(None);
             workbench_tab.set(tab);
             right_route.set(RightPanelRoute::Workbench(tab));
             work_panel_open.set(true);
@@ -693,38 +713,74 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                         AppCommand::SelectBot(idx) => {
                             let snap = snapshot.get_untracked();
                             if let Some(bot) = snap.bots.get(idx) {
-                                peek_state.update(RosterPeekState::on_selection_change);
+                                peek_state.update(RosterPeekState::on_row_click);
                                 runtime_popover_open.set(false);
+                                let _ = task_workspace.try_set(None);
+                                let _ = wide.try_set(false);
+                                let _ = right_route.try_set(RightPanelRoute::Overview);
                                 let _ = selection
                                     .try_set(Some(RosterSelection::Bot(bot.workspace_id.clone())));
                             }
                         }
                         AppCommand::SelectWorkspace(ws_id) => {
-                            peek_state.update(RosterPeekState::on_selection_change);
+                            peek_state.update(RosterPeekState::on_row_click);
                             runtime_popover_open.set(false);
+                            let _ = task_workspace.try_set(None);
+                            let _ = wide.try_set(false);
+                            let _ = right_route.try_set(RightPanelRoute::Overview);
                             let _ = selection.try_set(Some(RosterSelection::Bot(ws_id)));
                         }
                         AppCommand::SelectGroup(gid) => {
-                            peek_state.update(RosterPeekState::on_selection_change);
+                            peek_state.update(RosterPeekState::on_row_click);
                             runtime_popover_open.set(false);
+                            let _ = task_workspace.try_set(None);
+                            let _ = wide.try_set(false);
+                            let _ = right_route.try_set(RightPanelRoute::Overview);
                             let _ = selection.try_set(Some(RosterSelection::Group(gid)));
                         }
                         AppCommand::ToggleSidebar => {
                             sidebar_open.update(|v| *v = !*v);
                         }
                         AppCommand::ToggleWorkPanel => {
-                            work_panel_open.update(|v| *v = !*v);
+                            if task_workspace.get_untracked().is_some() {
+                                let _ = task_workspace.try_set(None);
+                                let _ = wide.try_set(false);
+                                let _ = inspector.selected.try_set(None);
+                                let _ = work_panel_open.try_set(true);
+                            } else {
+                                let next = !work_panel_open.get_untracked();
+                                if !next {
+                                    let _ = task_workspace.try_set(None);
+                                    let _ = wide.try_set(false);
+                                }
+                                let _ = work_panel_open.try_set(next);
+                            }
                         }
                         AppCommand::SetWorkPanelOpen(open) => {
+                            let _ = task_workspace.try_set(None);
+                            if !open {
+                                let _ = wide.try_set(false);
+                            }
                             let _ = work_panel_open.try_set(open);
                         }
-                        AppCommand::SetRightPanelRoute(route) => {
-                            if let RightPanelRoute::Workbench(tab) = route {
-                                let _ = workbench_tab.try_set(tab);
+                        AppCommand::SetRightPanelRoute(route) => match route {
+                            RightPanelRoute::TaskWorkspace { matter_id, run_id } => {
+                                let _ = wide.try_set(false);
+                                let _ = inspector.selected.try_set(None);
+                                let _ = right_route
+                                    .try_set(RightPanelRoute::MatterDetail(matter_id.clone()));
+                                let _ = task_workspace.try_set(Some((matter_id, run_id)));
+                                let _ = work_panel_open.try_set(true);
                             }
-                            let _ = right_route.try_set(route);
-                            let _ = work_panel_open.try_set(true);
-                        }
+                            other => {
+                                if let RightPanelRoute::Workbench(tab) = other {
+                                    let _ = workbench_tab.try_set(tab);
+                                }
+                                let _ = task_workspace.try_set(None);
+                                let _ = right_route.try_set(other);
+                                let _ = work_panel_open.try_set(true);
+                            }
+                        },
                         AppCommand::OpenSettingsSection(sec) => {
                             let _ = bot_drawer_open.try_set(false);
                             let _ = usage_modal_open.try_set(false);
@@ -800,6 +856,9 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                                 match route {
                                     DeepLinkRoute::Bot { workspace_id } => {
                                         let _ = view_mode.try_set(ShellViewMode::Main);
+                                        let _ = task_workspace.try_set(None);
+                                        let _ = wide.try_set(false);
+                                        let _ = right_route.try_set(RightPanelRoute::Overview);
                                         let _ = selection.try_set(Some(RosterSelection::Bot(
                                             workspace_id.clone(),
                                         )));
@@ -815,6 +874,9 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                                     }
                                     DeepLinkRoute::Group { group_id } => {
                                         let _ = view_mode.try_set(ShellViewMode::Main);
+                                        let _ = task_workspace.try_set(None);
+                                        let _ = wide.try_set(false);
+                                        let _ = right_route.try_set(RightPanelRoute::Overview);
                                         let _ = selection.try_set(Some(RosterSelection::Group(
                                             group_id.clone(),
                                         )));
@@ -830,6 +892,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                                         workspace_id,
                                     } => {
                                         let _ = view_mode.try_set(ShellViewMode::Main);
+                                        let _ = task_workspace.try_set(None);
+                                        let _ = wide.try_set(false);
                                         if let Some(ws) = workspace_id {
                                             let _ =
                                                 selection.try_set(Some(RosterSelection::Bot(ws)));
@@ -907,6 +971,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         context_menu.set(None);
         runtime_popover_open.set(false);
         show_canvas.set(false);
+        task_workspace.set(None);
+        wide.set(false);
         right_route.set(RightPanelRoute::Overview);
         selection.set(Some(RosterSelection::Bot(ws_id.clone())));
         select_bot_bridge.send_worker_command(AppCommand::RequestProjection(ws_id.clone()));
@@ -920,6 +986,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         context_menu.set(None);
         runtime_popover_open.set(false);
         show_canvas.set(false);
+        task_workspace.set(None);
+        wide.set(false);
         right_route.set(RightPanelRoute::Overview);
         selection.set(Some(RosterSelection::Group(gid.clone())));
         select_group_bridge.send_worker_command(AppCommand::RequestGroupWindow {
@@ -954,6 +1022,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
             context_menu.set(None);
             runtime_popover_open.set(false);
             show_canvas.set(false);
+            task_workspace.set(None);
+            wide.set(false);
             selection.set(Some(RosterSelection::Bot(ws_id.clone())));
             highlighted_matter_id.set(matter_id.clone());
             work_panel_open.set(true);
@@ -1380,6 +1450,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                     bot_drawer_open.set(false);
                 } else if wide.get_untracked() {
                     wide.set(false);
+                } else if task_workspace.get_untracked().is_some() {
+                    task_workspace.set(None);
                 }
             }
         })
@@ -1400,7 +1472,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                 }
                 let takeover = computed(move || {
                     inspector.selected.get().is_none()
-                        && matches!(right_route.get(), RightPanelRoute::TaskWorkspace { .. })
+                        && task_workspace.get().is_some()
                         && work_panel_open.get()
                 });
                 let is_main = computed(move || {
@@ -1465,6 +1537,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                             sidebar_open,
                             work_panel_open,
                             right_route,
+                            task_workspace,
                             workbench_tab,
                             highlighted_matter_id,
                             show_canvas,
@@ -1557,6 +1630,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                                     active_projection,
                                     snapshot,
                                     right_route,
+                                    task_workspace,
                                     workbench_tab,
                                     workbench_doc_mode,
                                     workbench_diff_mode,
@@ -1682,7 +1756,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                 let tray_popover_overlay = when(
                     move || capture_popover_mode.get() == CapturePopoverMode::TrayPopover,
                     move || {
-                        let snap_cur = snapshot.get();
+                        let snap_cur = fields.roster.get();
                         let tray_snap = project_tray_snapshot(&snap_cur);
                         let tray_mode = resolve_tray_icon_mode(
                             tray_snap.needs_you_count,
@@ -1714,6 +1788,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                                                 matter_id,
                                             } => {
                                                 capture_popover_mode.set(CapturePopoverMode::None);
+                                                task_workspace.set(None);
+                                                wide.set(false);
                                                 selection
                                                     .set(Some(RosterSelection::Bot(workspace_id)));
                                                 if let Some(mid) = matter_id {
@@ -1843,7 +1919,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                                 .child(showcase_view(theme))
                                 .into_element();
                         }
-                        let snap = snapshot.get();
+                        let snap = fields.live.get();
                         let locale = Locale::from_code(&snap.locale);
                         let fallback_ws_id = snap
                             .workbench_workspaces
@@ -2049,6 +2125,7 @@ fn center_paper_card(
     sidebar_open: Signal<bool>,
     work_panel_open: Signal<bool>,
     right_route: Signal<RightPanelRoute>,
+    task_workspace: Signal<Option<(String, String)>>,
     workbench_tab: Signal<WorkbenchTabId>,
     highlighted_matter_id: Signal<Option<String>>,
     show_canvas: Signal<bool>,
@@ -2146,48 +2223,67 @@ fn center_paper_card(
         )
     };
 
-    let work_panel_toggle = dynamic(move || {
-        let wp_open = work_panel_open.get();
-        let active_matter_count = proj_sig
+    let active_matter_count = computed(move || {
+        proj_sig
             .and_then(|s| s.with(|p| p.as_ref().map(|pr| pr.active_items().len())))
-            .unwrap_or(fallback_active_count);
-        let show_badge = !wp_open && active_matter_count > 0;
-        let wp_hover = p.control_hover;
-        let wp_ring = p.focus_ring;
-
-        // Work Panel toggle button: pure icon matching sibling header icon buttons,
-        // expanding to a pill only when the ADR 147 Item #228 active count badge is shown.
-        let _ = (wp_hover, wp_ring);
+            .unwrap_or(fallback_active_count)
+    });
+    let show_badge = computed(move || !work_panel_open.get() && active_matter_count.get() > 0);
+    // Keep a single stable pressable node inside `header_island` so toggling the
+    // ADR 147 active-count badge never replaces the flex child or clips sibling icons.
+    let panel_width = use_context::<super::work_panel::PanelWidth>();
+    let work_panel_toggle =
         super::controls::peer_pressable(theme, strings.work_panel_title, move || {
-            work_panel_open.update(|v| *v = !*v)
+            if task_workspace.get_untracked().is_some() {
+                task_workspace.set(None);
+                if let Some(pw) = panel_width {
+                    pw.0.set(false);
+                }
+                work_panel_open.set(true);
+            } else {
+                work_panel_open.update(|v| *v = !*v);
+            }
         })
         .test_id("work-panel-toggle")
         .h(px(28.0))
-        .when(show_badge, |v| v.px(px(8.0)).gap(px(5.0)))
-        .when(!show_badge, |v| v.w(px(28.0)))
-        .rounded(px(if show_badge { 14.0 } else { RADIUS_CHIP }))
+        .min_w(px(28.0))
         .flex_shrink_0()
         .flex_row()
         .items_center()
         .justify_center()
-        .bg(if wp_open {
-            p.control_fill
-        } else {
-            p.paper_sheet.opacity(0.0)
-        })
-        .child(peer_icon(
-            PeerIconName::ListPanel,
-            15.0,
-            if wp_open {
-                p.graphite_base
+        .style_with(move |s| {
+            let p = theme.get().palette();
+            let wp_open = work_panel_open.get();
+            let badge = show_badge.get();
+            let s = s
+                .rounded(px(if badge { 14.0 } else { RADIUS_CHIP }))
+                .bg(if wp_open {
+                    p.control_fill
+                } else {
+                    p.paper_sheet.opacity(0.0)
+                });
+            if badge {
+                s.px(px(8.0)).gap(px(5.0))
             } else {
-                p.graphite_soft
-            },
-        ))
-        .when(show_badge, |v| {
-            v.child(neutral_badge(theme, active_matter_count.to_string()))
+                s.px(px(6.0)).gap(px(0.0))
+            }
         })
-    });
+        .child(dynamic(move || {
+            let p = theme.get().palette();
+            peer_icon(
+                PeerIconName::ListPanel,
+                15.0,
+                if work_panel_open.get() {
+                    p.graphite_base
+                } else {
+                    p.graphite_soft
+                },
+            )
+        }))
+        .child(when(
+            move || show_badge.get(),
+            move || neutral_badge(theme, active_matter_count.get().to_string()).into_element(),
+        ));
 
     let group_edit_target = group_opt.cloned();
 
@@ -2239,6 +2335,7 @@ fn center_paper_card(
         )
         .child(
             super::surface_effects::header_island(theme.get(), true)
+                .test_id("header-island-right")
                 .when_some(group_edit_target, |row, g| {
                     row.child(icon_button(
                         theme,
@@ -2270,6 +2367,7 @@ fn center_paper_card(
                     strings.workspace_split,
                     || false,
                     move || {
+                        task_workspace.set(None);
                         workbench_tab.set(WorkbenchTabId::Files);
                         right_route.set(RightPanelRoute::Workbench(WorkbenchTabId::Files));
                         work_panel_open.set(true);
@@ -2487,6 +2585,7 @@ fn center_paper_card(
                     });
                 }),
                 on_open_matter: Rc::new(move |matter_id: String| {
+                    task_workspace.set(None);
                     highlighted_matter_id.set(Some(matter_id.clone()));
                     right_route.set(RightPanelRoute::MatterDetail(matter_id.clone()));
                     work_panel_open.set(true);
@@ -2584,6 +2683,7 @@ fn center_paper_card(
                         workspace_id: ws_canvas.clone(),
                         artifact,
                     });
+                    task_workspace.set(None);
                     workbench_tab.set(WorkbenchTabId::Pages);
                     right_route.set(RightPanelRoute::Workbench(WorkbenchTabId::Pages));
                     work_panel_open.set(true);
@@ -2916,10 +3016,12 @@ pub fn build_workbench_callbacks(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_matter_detail_callbacks(
     detail: &crate::rpc::MatterDetailSnapshot,
     bridge: Arc<RuntimeBridge>,
     right_route: Signal<RightPanelRoute>,
+    task_workspace: Signal<Option<(String, String)>>,
     workbench_tab: Signal<WorkbenchTabId>,
     workbench_doc_mode: Signal<DocumentViewMode>,
     work_panel_open: Signal<bool>,
@@ -2960,9 +3062,13 @@ fn build_matter_detail_callbacks(
         selected_run: None,
         on_selected_trace: None,
         on_back_to_overview: Rc::new(move || {
+            task_workspace.set(None);
             right_route.set(RightPanelRoute::Overview);
         }),
-        on_close_panel: Rc::new(move || work_panel_open.set(false)),
+        on_close_panel: Rc::new(move || {
+            task_workspace.set(None);
+            work_panel_open.set(false);
+        }),
         on_open_in_window: Rc::new(move |m_id: String| {
             b_win.send_worker_command(AppCommand::OpenResourceWindow {
                 workspace_id: ws_win.clone(),
@@ -2995,12 +3101,17 @@ fn build_matter_detail_callbacks(
                 });
             })
         },
-        on_select_run: Rc::new(move |run_id: String| {
-            right_route.set(RightPanelRoute::TaskWorkspace {
-                matter_id: mid_run.clone(),
-                run_id,
-            });
-        }),
+        on_select_run: {
+            let panel_width = use_context::<super::work_panel::PanelWidth>();
+            Rc::new(move |run_id: String| {
+                if let Some(pw) = panel_width {
+                    pw.0.set(false);
+                }
+                right_route.set(RightPanelRoute::MatterDetail(mid_run.clone()));
+                task_workspace.set(Some((mid_run.clone(), run_id)));
+                work_panel_open.set(true);
+            })
+        },
         on_open_evidence_file: Rc::new(move |path: String| {
             b_file.send_worker_command(AppCommand::OpenWorkspaceFile {
                 workspace_id: ws_file.clone(),
@@ -3140,6 +3251,7 @@ pub(super) fn right_panel_host(
     active_projection: Option<ProjectionSnapshot>,
     snapshot: Signal<RuntimeSnapshot>,
     right_route: Signal<RightPanelRoute>,
+    task_workspace: Signal<Option<(String, String)>>,
     workbench_tab: Signal<WorkbenchTabId>,
     workbench_doc_mode: Signal<DocumentViewMode>,
     workbench_diff_mode: Signal<DiffDisplayMode>,
@@ -3153,28 +3265,178 @@ pub(super) fn right_panel_host(
 ) -> View {
     let strings = UiStrings::for_locale(locale);
     let p = theme.get().palette();
-    let route = right_route.get();
+    let fields = use_context::<super::runtime_fields::RuntimeFields>();
+    let wide = super::work_panel::width();
 
     let detail_callbacks = |detail: &crate::rpc::MatterDetailSnapshot| {
         build_matter_detail_callbacks(
             detail,
             bridge.clone(),
             right_route,
+            task_workspace,
             workbench_tab,
             workbench_doc_mode,
             work_panel_open,
             strings,
         )
     };
+    if let Some((matter_id, run_id)) = task_workspace.get() {
+        let ws_owned = active_ws_id.to_owned();
+        let ws_path_owned = active_ws_path.to_owned();
+        let bots_for_name = snap.bots.clone();
+        let b_task = bridge.clone();
+        let detail_sig = fields.map(|f| f.matter_detail(&matter_id));
+        if let Some(ref sig) = detail_sig
+            && sig.with_untracked(|d| d.as_ref().is_none_or(|d| d.workspace_id != ws_owned))
+        {
+            b_task.send_worker_command(AppCommand::LoadMatterDetail {
+                workspace_id: ws_owned.clone(),
+                matter_id: matter_id.clone(),
+            });
+        }
+        let fallback_detail = fields
+            .and_then(|f| {
+                f.live
+                    .with_untracked(|s| s.matter_details.get(&matter_id).cloned())
+            })
+            .or_else(|| snap.matter_details.get(&matter_id).cloned());
+        return view()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex_row()
+            .child(dynamic(move || {
+                let detail_opt = detail_sig
+                    .as_ref()
+                    .and_then(Signal::get)
+                    .or_else(|| fallback_detail.clone())
+                    .filter(|d| d.workspace_id == ws_owned);
+                if let Some(detail) = detail_opt
+                    && let Some(run) = detail.runs.iter().find(|r| {
+                        r.route_key(&ws_owned) == run_id
+                            || (b_task.is_embedded_capture()
+                                && run_id == "capture-run"
+                                && r.session_id == "r28-run")
+                    })
+                {
+                    let back_mid = matter_id.clone();
+                    let back_mid_close = matter_id.clone();
+                    let diff_mid = matter_id.clone();
+                    let diff_run = run_id.clone();
+                    let cbs = build_matter_detail_callbacks(
+                        &detail,
+                        b_task.clone(),
+                        right_route,
+                        task_workspace,
+                        workbench_tab,
+                        workbench_doc_mode,
+                        work_panel_open,
+                        strings,
+                    );
+                    return task_workspace_card(
+                        theme,
+                        locale,
+                        &detail,
+                        run,
+                        &ws_path_owned,
+                        airspace,
+                        cbs,
+                        TaskWorkspaceCallbacks {
+                            bot_name: bots_for_name
+                                .iter()
+                                .find(|b| b.workspace_id == detail.workspace_id)
+                                .map(|b| b.display_name().to_owned())
+                                .unwrap_or_else(|| "Bot".into()),
+                            on_back_to_matter: Rc::new(move || {
+                                task_workspace.set(None);
+                                wide.set(false);
+                                right_route.set(RightPanelRoute::MatterDetail(back_mid.clone()));
+                                work_panel_open.set(true);
+                            }),
+                            on_close_panel: Rc::new(move || {
+                                task_workspace.set(None);
+                                wide.set(false);
+                                right_route
+                                    .set(RightPanelRoute::MatterDetail(back_mid_close.clone()));
+                                work_panel_open.set(true);
+                            }),
+                            on_open_diff_in_workbench: Rc::new(move |file| {
+                                task_workspace.set(None);
+                                right_route.set(RightPanelRoute::MatterChanges {
+                                    matter_id: diff_mid.clone(),
+                                    run_id: Some(diff_run.clone()),
+                                    file,
+                                });
+                            }),
+                            on_open_target: Some(super::action_feedback::open_target(
+                                b_task.clone(),
+                            )),
+                        },
+                    );
+                }
+                // Never fall back to a 352pt work_panel_card while MainStage takeover is active.
+                let back_mid = matter_id.clone();
+                let pal = theme.get().palette();
+                let zh = locale.is_zh();
+                super::surface_effects::inspector(theme)
+                    .test_id("task-workspace-loading")
+                    .flex_1()
+                    .min_w_0()
+                    .w_full()
+                    .flex_col()
+                    .child(
+                        view()
+                            .h(px(CARD_HEADER_HEIGHT))
+                            .px(px(14.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                super::controls::PeerButton::ghost(
+                                    theme,
+                                    if zh { "返回任务书" } else { "Back" },
+                                )
+                                .height(26.0)
+                                .padding_x(6.0)
+                                .icon_leading(PeerIconName::ChevronLeft, 13.0)
+                                .on_press(move || {
+                                    task_workspace.set(None);
+                                    wide.set(false);
+                                    right_route
+                                        .set(RightPanelRoute::MatterDetail(back_mid.clone()));
+                                    work_panel_open.set(true);
+                                })
+                                .build()
+                                .test_id("task-workspace-loading-back"),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.0))
+                            .child(super::controls::spinner(16., pal.graphite_soft))
+                            .child(
+                                text(if zh {
+                                    "正在载入执行现场…"
+                                } else {
+                                    "Loading execution workspace…"
+                                })
+                                .text_size(px(FONT_SIZE_META))
+                                .text_color(pal.graphite_soft),
+                            ),
+                    )
+            }));
+    }
+    let route = right_route.get();
     match route {
         RightPanelRoute::MatterDetail(ref matter_id) => {
-            let fields = use_context::<super::runtime_fields::RuntimeFields>();
             if let Some(fields) = fields {
                 let detail_sig = fields.matter_detail(matter_id);
                 let ws_owned = active_ws_id.to_owned();
                 let b_owned = bridge.clone();
                 let proj_fallback = active_projection.clone();
-                let wide = super::work_panel::width();
                 return view()
                     .min_h_0()
                     .flex_col()
@@ -3193,6 +3455,7 @@ pub(super) fn right_panel_host(
                                 &detail,
                                 b_owned.clone(),
                                 right_route,
+                                task_workspace,
                                 workbench_tab,
                                 workbench_doc_mode,
                                 work_panel_open,
@@ -3209,8 +3472,13 @@ pub(super) fn right_panel_host(
                             proj_fallback.clone(),
                             highlighted_matter_id,
                             archive_expanded,
-                            move || work_panel_open.set(false),
+                            move || {
+                                task_workspace.set(None);
+                                wide.set(false);
+                                work_panel_open.set(false);
+                            },
                             Rc::new(move |matter_id: String| {
+                                task_workspace.set(None);
                                 highlighted_matter_id.set(Some(matter_id.clone()));
                                 right_route.set(RightPanelRoute::MatterDetail(matter_id.clone()));
                                 b_open_m.send_worker_command(AppCommand::LoadMatterDetail {
@@ -3219,6 +3487,7 @@ pub(super) fn right_panel_host(
                                 });
                             }),
                             Rc::new(move |tab: WorkbenchTabId| {
+                                task_workspace.set(None);
                                 workbench_tab.set(tab);
                                 right_route.set(RightPanelRoute::Workbench(tab));
                             }),
@@ -3249,82 +3518,43 @@ pub(super) fn right_panel_host(
             ref matter_id,
             ref run_id,
         } => {
-            if let Some(detail) = snap.matter_details.get(matter_id)
-                && detail.workspace_id == active_ws_id
-                && let Some(run) = detail.runs.iter().find(|r| {
-                    r.route_key(active_ws_id) == *run_id
-                        || (bridge.is_embedded_capture()
-                            && run_id == "capture-run"
-                            && r.session_id == "r28-run")
-                })
-            {
-                let back_mid = matter_id.clone();
-                return task_workspace_card(
-                    theme,
-                    locale,
-                    detail,
-                    run,
-                    active_ws_path,
-                    airspace,
-                    detail_callbacks(detail),
-                    TaskWorkspaceCallbacks {
-                        bot_name: snap
-                            .bots
-                            .iter()
-                            .find(|b| b.workspace_id == detail.workspace_id)
-                            .map(|b| b.display_name().to_owned())
-                            .unwrap_or_else(|| "Bot".into()),
-                        on_back_to_matter: Rc::new(move || {
-                            right_route.set(RightPanelRoute::MatterDetail(back_mid.clone()));
-                        }),
-                        on_close_panel: Rc::new(move || work_panel_open.set(false)),
-                        on_open_diff_in_workbench: {
-                            let matter_id = matter_id.clone();
-                            let run_id = run_id.clone();
-                            Rc::new(move |file| {
-                                right_route.set(RightPanelRoute::MatterChanges {
-                                    matter_id: matter_id.clone(),
-                                    run_id: Some(run_id.clone()),
-                                    file,
-                                })
-                            })
-                        },
-                        on_open_target: Some(super::action_feedback::open_target(bridge.clone())),
-                    },
-                );
-            }
+            // Normalize legacy route values into the orthogonal TaskWorkspaceSlot.
+            let mid = matter_id.clone();
+            let rid = run_id.clone();
+            right_route.set(RightPanelRoute::MatterDetail(mid.clone()));
+            task_workspace.set(Some((mid, rid)));
         }
         RightPanelRoute::MatterChanges {
             matter_id,
             run_id,
             file,
         } => {
-            let detail = snap
-                .matter_details
-                .get(&matter_id)
+            let live_detail = fields
+                .and_then(|f| f.matter_detail(&matter_id).get())
+                .or_else(|| snap.matter_details.get(&matter_id).cloned())
                 .filter(|d| d.workspace_id == active_ws_id);
             return super::workbench::matter_changes::panel(
                 theme,
                 strings,
-                detail,
+                live_detail.as_ref(),
                 (matter_id, run_id, file),
                 right_route,
+                task_workspace,
                 workbench_diff_mode,
                 bridge,
             );
         }
         RightPanelRoute::Workbench(_tab) => {
-            let ws_state = snap
-                .workbench_workspaces
-                .get(active_ws_id)
-                .cloned()
+            let ws_sig = fields.map(|f| f.workbench_workspace(active_ws_id));
+            let ws_state = ws_sig
+                .and_then(|s| s.get())
+                .or_else(|| snap.workbench_workspaces.get(active_ws_id).cloned())
                 .unwrap_or_else(|| WorkbenchWorkspaceState {
                     workspace_root: active_ws_path.to_owned(),
                     ..WorkbenchWorkspaceState::default()
                 });
             let wb_cbs =
                 build_workbench_callbacks(bridge.clone(), active_ws_id.to_owned(), Some(snapshot));
-            let wide = super::work_panel::width();
             let win_bridge = bridge.clone();
             let win_ws = active_ws_id.to_owned();
             let doc = ws_state.active_document.clone();
@@ -3351,14 +3581,14 @@ pub(super) fn right_panel_host(
 
             let panel = super::columns::current();
             return crate::ui::surface_effects::inspector(theme)
+                .test_id("workbench-panel")
                 .style_with(move |s| {
                     if wide.get() {
                         s.flex_1().min_w_0().w_full()
                     } else {
-                        s.w(px(panel.right()))
+                        s.w(px(panel.right())).flex_shrink_0()
                     }
                 })
-                .flex_shrink_0()
                 .flex_col()
                 .child(
                     view()
@@ -3455,8 +3685,13 @@ pub(super) fn right_panel_host(
         active_projection,
         highlighted_matter_id,
         archive_expanded,
-        move || work_panel_open.set(false),
+        move || {
+            task_workspace.set(None);
+            wide.set(false);
+            work_panel_open.set(false);
+        },
         Rc::new(move |matter_id: String| {
+            task_workspace.set(None);
             highlighted_matter_id.set(Some(matter_id.clone()));
             right_route.set(RightPanelRoute::MatterDetail(matter_id.clone()));
             b_open_m.send_worker_command(AppCommand::LoadMatterDetail {
@@ -3465,6 +3700,7 @@ pub(super) fn right_panel_host(
             });
         }),
         Rc::new(move |tab: WorkbenchTabId| {
+            task_workspace.set(None);
             workbench_tab.set(tab);
             right_route.set(RightPanelRoute::Workbench(tab));
         }),

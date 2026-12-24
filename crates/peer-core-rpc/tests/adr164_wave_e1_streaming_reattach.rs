@@ -1394,3 +1394,144 @@ async fn e03_e1_oversize_stream_stays_utf8_bounded_while_preserving_wave_c_overf
     shutdown.cancel();
     let _ = server_handle.await;
 }
+
+#[tokio::test]
+async fn r44_external_codex_worker_get_session_conversations_get_and_reattach_contract() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let ws_dir = temp.path().join("ws");
+    let bin_dir = temp.path().join("bin");
+    let gate_dir = temp.path().join("gates");
+    let config_dir = temp.path().join("runtime-config");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws_dir).unwrap();
+    fs::create_dir_all(&gate_dir).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+    for g in ["gate_1", "gate_2", "gate_3"] {
+        fs::write(gate_dir.join(g), "go").unwrap();
+    }
+    seed_dummy_providers(&home);
+    let binary = install_script(
+        &bin_dir,
+        "fixture-codex-r44",
+        &codex_stream_fixture(&gate_dir, "r44"),
+    );
+
+    let (mut client, shutdown, server_handle) = spawn_server(&home).await;
+    client
+        .call(
+            "runtime.instances.upsert",
+            json!({
+                "instance": {
+                    "instanceId": "r44-codex",
+                    "manifestId": "codex",
+                    "displayName": "R44 Codex",
+                    "enabled": true,
+                    "authMode": "byos",
+                    "configDir": config_dir,
+                    "binaryPath": binary,
+                }
+            }),
+        )
+        .await;
+    let host = NativeProjectHost::new(&home, "test", Some(1)).unwrap();
+    let (entry, profile) = host.bind_workspace(&ws_dir, Some("R44Bot")).unwrap();
+    let ws = entry.workspace_id;
+    let main_conv = host.logical_main(&profile).unwrap();
+    set_full_local(&home, &ws);
+    host.ensure_lease(&ws).unwrap();
+    let dispatched = MatterService::new(&home)
+        .dispatch_supervised(
+            host.supervisor(),
+            &LiveDispatch {
+                scope: &ws,
+                workspace: &ws_dir,
+                conversation_id: &main_conv,
+                anchors: &["r44-in".into()],
+                holds_lease: true,
+            },
+            &json!({
+                "operationId": "op-r44-codex",
+                "title": "R44 外部执行现场历史读取",
+                "goal": "验证 getSession + conversations.get + reattach 全链路",
+                "doneMeans": "返回完整对话且 streamId 以 worker- 开头",
+                "deliveryContract": "research_report",
+                "isolation": "none",
+                "requireIndependentVerifier": false,
+                "specBody": "返回测试报告。",
+                "runtimeSpec": { "instanceId": "r44-codex" },
+            }),
+        )
+        .unwrap();
+    let session_id = dispatched["sessionId"].as_str().unwrap().to_owned();
+    let _ = host.release_lease(&ws);
+    drop(host);
+
+    client
+        .call("project.bot.hostConfigure", json!({ "enabled": true }))
+        .await;
+    client
+        .call("project.bot.wake", json!({ "workspaceId": ws }))
+        .await;
+    let _done = client
+        .wait_notification(Duration::from_secs(30), |n| {
+            n["method"] == "chat:stream:done"
+                && n["params"]["conversationId"].as_str() == Some(session_id.as_str())
+        })
+        .await;
+
+    let gs = client
+        .call(
+            "project.bot.getSession",
+            json!({ "sessionId": session_id, "detail": "report" }),
+        )
+        .await;
+    assert_eq!(gs["result"]["ok"], true, "{gs}");
+    let s = &gs["result"]["session"];
+    let cid = s["conversationId"].as_str().expect("conversationId");
+    assert_eq!(s["workspaceId"], ws);
+    assert_eq!(s["sessionId"], session_id);
+    assert!(s["code"].is_null(), "unexpected error code: {s}");
+
+    let hist = client
+        .call(
+            "classic.conversations.get",
+            json!({ "id": cid, "limit": 48 }),
+        )
+        .await;
+    assert!(hist["error"].is_null(), "{hist}");
+    assert_eq!(hist["result"]["meta"]["id"], cid);
+    let rows = hist["result"]["window"].as_array().expect("window array");
+    assert!(
+        rows.iter().any(|r| r["role"] == "assistant"
+            && r["content"].as_str().is_some_and(|c| !c.trim().is_empty())),
+        "expected persisted assistant turn in {hist}"
+    );
+
+    let reattach = client
+        .call("classic.chat.reattach", json!({ "conversationId": cid }))
+        .await;
+    assert!(reattach["error"].is_null(), "{reattach}");
+    let tail = &reattach["result"];
+    assert_eq!(tail["conversationId"], cid);
+    let stream_id = tail["streamId"].as_str().expect("streamId");
+    assert!(
+        stream_id.starts_with("worker-"),
+        "r44 regression: streamId must start with 'worker-' (got {stream_id})"
+    );
+    let assistant_msg_id = tail["assistantMessageId"]
+        .as_str()
+        .expect("assistantMessageId");
+    assert!(
+        assistant_msg_id.starts_with("external-worker-"),
+        "assistantMessageId must preserve single bubble identity (got {assistant_msg_id})"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["id"].as_str() == Some(assistant_msg_id)),
+        "reattach assistantMessageId must match persisted row ID"
+    );
+
+    shutdown.cancel();
+    let _ = server_handle.await;
+}

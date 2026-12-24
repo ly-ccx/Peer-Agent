@@ -93,13 +93,20 @@ fn metadata(
         ))
         .child(row(
             "所属对话",
-            crate::ui::controls::PeerButton::ghost(theme, "所属对话")
-                .height(22.0)
-                .padding_x(4.0)
-                .on_press(move || close())
-                .build()
-                .child(owner())
-                .child(peer_icon(Icon::ChevronRight, 12., p.graphite_soft)),
+            crate::ui::controls::peer_pressable(
+                theme,
+                format!("所属对话 {}", host.name),
+                move || close(),
+            )
+            .self_start()
+            .h(px(22.))
+            .px(px(4.))
+            .rounded(px(crate::ui::theme::RADIUS_CHIP))
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(owner())
+            .child(peer_icon(Icon::ChevronRight, 12., p.graphite_soft)),
         ));
     if !d.done_means.is_empty() {
         meta = meta.child(row(
@@ -146,13 +153,13 @@ pub fn matter_detail_card(
     });
     let host = timeline::Host::new(detail);
     let mut panel = crate::ui::surface_effects::inspector(theme)
+        .test_id("matter-detail-panel")
         .flex_row()
-        .flex_shrink_0()
         .style_with(move |s| {
             if wide.get() {
                 s.w_full().min_w_0().flex_1()
             } else {
-                s.w(px(columns.right()))
+                s.w(px(columns.right())).flex_shrink_0()
             }
         });
     let mut right = view().flex_1().min_w_0().min_h_0().flex_col();

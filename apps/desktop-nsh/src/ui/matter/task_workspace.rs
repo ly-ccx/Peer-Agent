@@ -127,6 +127,7 @@ pub fn task_workspace_card(
                 .max_w(px(510.))
                 .child(
                     crate::ui::controls::peer_pressable(theme, bot.clone(), move || close_cb())
+                        .test_id("task-workspace-back")
                         .flex_row()
                         .items_center()
                         .gap(px(6.))
@@ -144,6 +145,7 @@ pub fn task_workspace_card(
                     crate::ui::controls::peer_pressable(theme, "返回任务书", move || {
                         back_cb()
                     })
+                    .test_id("task-workspace-back-matter")
                     .flex_1()
                     .min_w_0()
                     .px(px(4.))
@@ -532,6 +534,7 @@ pub fn task_workspace_card(
         .child(header)
         .child(stage);
     let area = view()
+        .test_id("task-workspace")
         .relative()
         .flex_1()
         .min_w_0()
@@ -548,6 +551,7 @@ pub fn task_workspace_card(
         }));
     if narrow {
         view()
+            .test_id("task-workspace")
             .flex_1()
             .items_center()
             .child(view().w(px(426.)).h_full().child(area))
@@ -590,7 +594,7 @@ pub(crate) fn run_status_capsule(run: &MatterRunItem, active: bool) -> (StatusTo
                 Some("completed" | "accepted" | "result_ready")
             ) || matches!(run.state.as_str(), "completed" | "settled" | "accepted") =>
         {
-            (StatusTone::Idle, "已完成")
+            (StatusTone::Success, "已完成")
         }
         _ if run.is_failed() => (StatusTone::Error, "执行异常"),
         _ if matches!(
@@ -598,7 +602,7 @@ pub(crate) fn run_status_capsule(run: &MatterRunItem, active: bool) -> (StatusTo
             Some("completed" | "accepted" | "result_ready")
         ) || matches!(run.state.as_str(), "completed" | "settled" | "accepted") =>
         {
-            (StatusTone::Idle, "已完成")
+            (StatusTone::Success, "已完成")
         }
         _ => (StatusTone::Idle, "执行记录"),
     }
@@ -703,11 +707,11 @@ fn r41_status_capsule_and_subbar_matrix() {
     );
     assert_eq!(
         run_status_capsule(&make_run("settled", Some("completed"), None), false),
-        (StatusTone::Idle, "已完成")
+        (StatusTone::Success, "已完成")
     );
     assert_eq!(
         run_status_capsule(&make_run("settled", Some("result_ready"), None), false),
-        (StatusTone::Idle, "已完成")
+        (StatusTone::Success, "已完成")
     );
 
     let full_sha = "9010cd823241f1abbd63ebf32cd3a42e2912070c";

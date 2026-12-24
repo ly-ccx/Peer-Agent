@@ -7,6 +7,10 @@ pub(crate) struct RunKey {
     pub epoch: u64,
     pub expected: Option<String>,
 }
+pub(crate) fn is_worker_stream_id(id: &str) -> bool {
+    id.starts_with("worker-") || id.starts_with("external-worker-")
+}
+
 impl RunKey {
     pub fn verified(&self, s: &Value) -> Option<String> {
         let cid = s["conversationId"].as_str().filter(|x| !x.is_empty())?;
@@ -38,9 +42,11 @@ impl RunKey {
                 json!({"sessionId":self.session,"detail":"report"}),
             )
             .await
-            .map_err(|_| "无法读取执行信息")?;
+            .map_err(|_| "无法读取执行信息（getSession）")?;
         let s = &session["session"];
-        let cid = self.verified(s).ok_or("该轮历史不可用，已切换为只读")?;
+        let cid = self
+            .verified(s)
+            .ok_or("该轮历史身份校验未通过（已切换为只读）")?;
         let history = async {
             if tail_only {
                 return Ok(Value::Null);
@@ -53,13 +59,13 @@ impl RunKey {
                 .inner()
                 .request("classic.conversations.get", args)
                 .await
-                .map_err(|_| "未能读取会话历史")?;
+                .map_err(|_| "未能读取会话历史（conversations.get）")?;
             if v["meta"]["id"] != cid
                 || !v["window"].is_array()
                 || (v["hasMore"] == true
                     && (!v["cursor"].is_string() || v["cursor"].as_str() == before.as_deref()))
             {
-                return Err("会话历史不可用");
+                return Err("会话历史结构不可用");
             }
             Ok(v)
         };
@@ -71,14 +77,12 @@ impl RunKey {
                 .inner()
                 .request("classic.chat.reattach", json!({"conversationId":cid}))
                 .await
-                .map_err(|_| "实时会话连接中断")?;
+                .map_err(|_| "实时会话连接中断（reattach）")?;
             if !v.is_null()
                 && (v["conversationId"] != cid
-                    || !v["streamId"]
-                        .as_str()
-                        .is_some_and(|id| id.starts_with("worker-")))
+                    || !v["streamId"].as_str().is_some_and(is_worker_stream_id))
             {
-                return Err("实时会话身份不匹配");
+                return Err("实时会话身份不匹配（streamId）");
             }
             Ok(v)
         };
@@ -135,4 +139,13 @@ fn reverify_is_bound_to_the_projected_result_and_epoch() {
     assert_eq!(args["expectedResultId"], "r");
     s["followUpEpoch"] = json!(3);
     assert!(key.review(&s, "o").is_none());
+}
+
+#[test]
+fn worker_stream_id_accepts_worker_and_legacy_external_prefixes_only() {
+    assert!(is_worker_stream_id("worker-123"));
+    assert!(is_worker_stream_id("worker-external-worker-abc"));
+    assert!(is_worker_stream_id("external-worker-abc"));
+    assert!(!is_worker_stream_id("main-123"));
+    assert!(!is_worker_stream_id(""));
 }

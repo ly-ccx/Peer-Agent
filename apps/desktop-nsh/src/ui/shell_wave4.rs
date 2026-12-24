@@ -625,6 +625,7 @@ pub fn wave4_overlays_layer(
     let locate = use_context::<super::navigation::Locate>();
     let b_search = bridge.clone();
     let search_motion = signals.search_motion;
+    let task_slot = use_context::<super::shell::TaskWorkspaceSlot>();
     let search_layer = when(
         move || search_motion.mounted.get(),
         move || {
@@ -633,57 +634,63 @@ pub fn wave4_overlays_layer(
                 search_motion,
                 theme,
                 snapshot,
-                Rc::new(move |action: SearchJumpAction| match action {
-                    SearchJumpAction::Message(ws, id) => {
-                        if let Some(target) = locate {
-                            target.0.set(Some((ws.clone(), id)));
+                Rc::new(move |action: SearchJumpAction| {
+                    if let Some(slot) = task_slot {
+                        slot.0.set(None);
+                    }
+                    match action {
+                        SearchJumpAction::Message(ws, id) => {
+                            if let Some(target) = locate {
+                                target.0.set(Some((ws.clone(), id)));
+                            }
+                            signals.view_mode.set(ShellViewMode::Main);
+                            right_route.set(RightPanelRoute::Overview);
+                            selection.set(Some(RosterSelection::Bot(ws)));
                         }
-                        signals.view_mode.set(ShellViewMode::Main);
-                        right_route.set(RightPanelRoute::Overview);
-                        selection.set(Some(RosterSelection::Bot(ws)));
-                    }
-                    SearchJumpAction::Bot(ws_id) => {
-                        selection.set(Some(RosterSelection::Bot(ws_id.clone())));
-                        signals.view_mode.set(ShellViewMode::Main);
-                        right_route.set(RightPanelRoute::Overview);
-                        b_jump.send_worker_command(AppCommand::RequestProjection(ws_id.clone()));
-                        b_jump.send_worker_command(AppCommand::RequestConversation {
-                            workspace_id: ws_id,
-                            before: None,
-                        });
-                    }
-                    SearchJumpAction::Group(gid) => {
-                        signals.view_mode.set(ShellViewMode::Main);
-                        selection.set(Some(RosterSelection::Group(gid.clone())));
-                        b_jump.send_worker_command(AppCommand::RequestGroupWindow {
-                            group_chat_id: gid,
-                            before_cursor: None,
-                        });
-                    }
-                    SearchJumpAction::Matter {
-                        workspace_id,
-                        matter_id,
-                    } => {
-                        signals.view_mode.set(ShellViewMode::Main);
-                        b_jump.send_worker_command(AppCommand::RequestConversation {
-                            workspace_id: workspace_id.clone(),
-                            before: None,
-                        });
-                        selection.set(Some(RosterSelection::Bot(workspace_id.clone())));
-                        right_route.set(RightPanelRoute::MatterDetail(matter_id.clone()));
-                        work_panel_open.set(true);
-                        b_jump.send_worker_command(AppCommand::LoadMatterDetail {
+                        SearchJumpAction::Bot(ws_id) => {
+                            selection.set(Some(RosterSelection::Bot(ws_id.clone())));
+                            signals.view_mode.set(ShellViewMode::Main);
+                            right_route.set(RightPanelRoute::Overview);
+                            b_jump
+                                .send_worker_command(AppCommand::RequestProjection(ws_id.clone()));
+                            b_jump.send_worker_command(AppCommand::RequestConversation {
+                                workspace_id: ws_id,
+                                before: None,
+                            });
+                        }
+                        SearchJumpAction::Group(gid) => {
+                            signals.view_mode.set(ShellViewMode::Main);
+                            selection.set(Some(RosterSelection::Group(gid.clone())));
+                            b_jump.send_worker_command(AppCommand::RequestGroupWindow {
+                                group_chat_id: gid,
+                                before_cursor: None,
+                            });
+                        }
+                        SearchJumpAction::Matter {
                             workspace_id,
                             matter_id,
-                        });
-                    }
-                    SearchJumpAction::Settings {
-                        section,
-                        locate_git,
-                    } => {
-                        signals.settings_locate_git.set(locate_git);
-                        signals.settings_section.set(section);
-                        signals.view_mode.set(ShellViewMode::SettingsCenter);
+                        } => {
+                            signals.view_mode.set(ShellViewMode::Main);
+                            b_jump.send_worker_command(AppCommand::RequestConversation {
+                                workspace_id: workspace_id.clone(),
+                                before: None,
+                            });
+                            selection.set(Some(RosterSelection::Bot(workspace_id.clone())));
+                            right_route.set(RightPanelRoute::MatterDetail(matter_id.clone()));
+                            work_panel_open.set(true);
+                            b_jump.send_worker_command(AppCommand::LoadMatterDetail {
+                                workspace_id,
+                                matter_id,
+                            });
+                        }
+                        SearchJumpAction::Settings {
+                            section,
+                            locate_git,
+                        } => {
+                            signals.settings_locate_git.set(locate_git);
+                            signals.settings_section.set(section);
+                            signals.view_mode.set(ShellViewMode::SettingsCenter);
+                        }
                     }
                 }),
                 Rc::new(move || signals.search_modal_open.set(false)),
@@ -696,7 +703,9 @@ pub fn wave4_overlays_layer(
     let onboarding_layer = when(
         move || onboarding_motion.mounted.get(),
         move || {
-            let snap = snapshot.get();
+            let snap = use_context::<super::runtime_fields::RuntimeFields>()
+                .map(|f| f.live.get())
+                .unwrap_or_else(|| snapshot.get());
             let zh = Locale::from_code(&snap.locale).is_zh();
             let b_create = b_onboard.clone();
             bot_onboarding_modal_overlay(
@@ -736,7 +745,9 @@ pub fn wave4_overlays_layer(
     let automations_layer = when(
         move || automations_motion.mounted.get(),
         move || {
-            let snap = snapshot.get();
+            let snap = use_context::<super::runtime_fields::RuntimeFields>()
+                .map(|f| f.live.get())
+                .unwrap_or_else(|| snapshot.get());
             let zh = Locale::from_code(&snap.locale).is_zh();
             let b_cr = b_auto.clone();
             let b_pa = b_auto.clone();
@@ -784,7 +795,9 @@ pub fn wave4_overlays_layer(
     let capabilities_layer = when(
         move || capabilities_motion.mounted.get(),
         move || {
-            let snap = snapshot.get();
+            let snap = use_context::<super::runtime_fields::RuntimeFields>()
+                .map(|f| f.live.get())
+                .unwrap_or_else(|| snapshot.get());
             let zh = Locale::from_code(&snap.locale).is_zh();
             let b_sk = b_cap.clone();
             let b_inst = b_cap.clone();

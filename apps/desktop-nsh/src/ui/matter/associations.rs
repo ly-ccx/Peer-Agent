@@ -273,9 +273,12 @@ pub(super) fn strip(
             crate::ui::controls::peer_pressable(theme, "查看执行现场", move || {
                 select(route.clone())
             })
+            .test_id("active-run-workspace-chip")
             .flex_1()
             .min_w_0()
-            .rounded(px(6.))
+            .h(px(20.))
+            .px(px(4.))
+            .rounded(px(5.))
             .flex_row()
             .items_center()
             .gap(px(5.))
@@ -293,7 +296,8 @@ pub(super) fn strip(
                     || false,
                     move || stop(sid.clone()),
                 )
-                .bg(p.control_hover),
+                .test_id("active-run-stop-btn")
+                .rounded(px(5.)),
             );
         }
         strip = strip.child(node);
@@ -320,6 +324,7 @@ pub(super) fn strip(
             crate::ui::controls::peer_pressable(theme, r.role_label.clone(), move || {
                 select(key.clone())
             })
+            .test_id("history-run-chip")
             .flex_1()
             .min_w_0()
             .h(px(24.))

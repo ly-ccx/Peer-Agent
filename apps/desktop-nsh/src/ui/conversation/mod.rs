@@ -313,6 +313,7 @@ pub fn bot_conversation_view(
         .flex_shrink_0()
         .when(!empty, |v| {
             v.child(super::surface_effects::edge(theme.get(), false))
+                .child(super::surface_effects::dock_fade(theme.get()))
         })
         .child(
             super::composer::dock_column()

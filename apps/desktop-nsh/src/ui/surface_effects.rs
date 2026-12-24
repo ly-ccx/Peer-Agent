@@ -448,7 +448,7 @@ fn backing(theme: FrostTheme, radius: f32, kind: Material) -> View {
 pub(crate) fn header_island(theme: FrostTheme, right: bool) -> View {
     island(theme, 18.)
         .h(px(36.))
-        .px(px(if right { 4. } else { 8. }))
+        .px(px(if right { 6. } else { 8. }))
         .flex_row()
         .items_center()
         .gap(px(if right { 4. } else { 6. }))
@@ -525,6 +525,36 @@ pub(crate) fn edge(theme: FrostTheme, top: bool) -> impl IntoElement {
     when(
         move || material(theme) == Material::Solid,
         move || opaque_edge(theme, top),
+    )
+}
+
+/// Soft vertical gradient fade behind the floating bottom composer dock when native
+/// glass is active so scrolled message text never slices starkly beside the rounded
+/// composer edges. Does not emit `opaque-edge` test id.
+pub(crate) fn dock_fade(theme: FrostTheme) -> impl IntoElement {
+    when(
+        move || material(theme) != Material::Solid,
+        move || {
+            let color = super::theme::stage(theme);
+            let layer = || {
+                view()
+                    .absolute()
+                    .left(px(0.))
+                    .right(px(0.))
+                    .pointer_events(nsh_core::PointerEvents::None)
+            };
+            layer()
+                .inset_0()
+                .child(
+                    layer()
+                        .top(px(0.))
+                        .h(px(DOCK_FADE + 12.))
+                        .bg_linear_to_b()
+                        .gradient_from(color.opacity(0.))
+                        .gradient_to(color.opacity(0.94)),
+                )
+                .child(layer().top(px(DOCK_FADE + 12.)).bottom(px(0.)).bg(color))
+        },
     )
 }
 

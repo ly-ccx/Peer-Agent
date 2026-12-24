@@ -935,3 +935,365 @@ fn entity_signals_and_work_panel_checkout_dedupe() {
     app.wait(Duration::from_millis(20)).unwrap();
     app.wait_for("entity-ok").unwrap();
 }
+
+#[test]
+fn full_shell_navigation_takeover_and_geometry_invariants() {
+    use crate::rpc::{
+        BotListItem, BotListSession, BotProfileSummary, GroupChatMeta, GroupChatView,
+        LocalizedText, MatterDetailSnapshot, MatterPresentationTone, MatterPresentationV1,
+        MatterProjectionItem, MatterRunItem, ProjectionSnapshot,
+    };
+    use crate::state::RuntimeBridge;
+
+    let ws_a = "ws-r44-a".to_owned();
+    let ws_b = "ws-r44-b".to_owned();
+    let mut boot = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh-CN".to_owned(),
+        ..Default::default()
+    };
+    boot.bots.push(BotListItem {
+        workspace_id: ws_a.clone(),
+        bot_id: "bot-a".into(),
+        logical_conversation_id: "conv-a".into(),
+        name: Some("大皮".into()),
+        profile: BotProfileSummary {
+            display_name: "大皮".into(),
+            ..Default::default()
+        },
+        path: "/tmp/r44-a".into(),
+        active_sessions: vec![BotListSession {
+            matter_id: Some("m-71".into()),
+            title: "#71 排查变更对比".into(),
+            status: "running".into(),
+            ..Default::default()
+        }],
+        active_session_total: 1,
+        ..Default::default()
+    });
+    boot.bots.push(BotListItem {
+        workspace_id: ws_b.clone(),
+        bot_id: "bot-b".into(),
+        logical_conversation_id: "conv-b".into(),
+        name: Some("磁盘清理大师".into()),
+        profile: BotProfileSummary {
+            display_name: "磁盘清理大师".into(),
+            ..Default::default()
+        },
+        path: "/tmp/r44-b".into(),
+        ..Default::default()
+    });
+    boot.groups.push(GroupChatView {
+        meta: GroupChatMeta {
+            id: "grp-r44".into(),
+            title: "核心协作群".into(),
+            member_bot_ids: vec![ws_a.clone(), ws_b.clone()],
+            coordinator_bot_id: Some(ws_a.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    boot.projections.insert(
+        ws_a.clone(),
+        ProjectionSnapshot {
+            items: vec![MatterProjectionItem {
+                matter_id: "m-71".into(),
+                number: Some(71),
+                title: "排查 #68 查看变更对比无法定位未提交改动".into(),
+                presentation: Some(MatterPresentationV1 {
+                    tone: MatterPresentationTone::Active,
+                    badge_label: LocalizedText {
+                        zh: "执行中".into(),
+                        en: "Running".into(),
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    // Deliberately leave `boot.matter_details` EMPTY at mount time so this gate
+    // catches any code path reading frozen `snapshot` instead of live `fields.matter_detail`!
+    let bridge = RuntimeBridge::new_isolated();
+    bridge.update_snapshot(|s| *s = boot.clone());
+    let bridge_h = bridge.clone();
+    let bridge_drive = bridge.clone();
+
+    type Slot = Option<(RuntimeSnapshot, std::sync::Arc<RuntimeBridge>)>;
+    static SLOT: std::sync::Mutex<Slot> = std::sync::Mutex::new(None);
+    *SLOT.lock().unwrap() = Some((boot, bridge_h));
+    #[component]
+    fn FullShellHarness() -> impl IntoElement {
+        let (snap, bridge) = SLOT.lock().unwrap().take().unwrap();
+        crate::ui::shell::peer_shell_with_bridge(
+            crate::ui::shell::ShellProps {
+                initial_snapshot: Some(snap),
+                subscribe_bridge: true,
+                initial_work_panel_open: true,
+                ..crate::ui::shell::ShellProps::default()
+            },
+            bridge,
+        )
+    }
+
+    const WIN_W: f32 = 1280.0;
+    let root = nsh_testing::windowed_root::<FullShellHarness>();
+    let mut cfg = nsh_engine::EngineConfig::new(root);
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.viewport = nsh_core::geometry::size(px(WIN_W), px(860.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.set_viewport(nsh_core::geometry::size(px(WIN_W), px(860.0)))
+        .unwrap();
+    app.wait_for("工作现场").unwrap();
+    app.wait_for_gone("正在启动…", Duration::from_secs(4))
+        .unwrap();
+
+    let node_bounds = |app: &nsh_testing::Headless, test_id: &str| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some(test_id))
+            .map(|n| n.bounds)
+    };
+    let assert_three_pane = |app: &nsh_testing::Headless, step: &str| {
+        let l = node_bounds(app, "left-roster-shell")
+            .unwrap_or_else(|| panic!("{step}: missing left-roster-shell"));
+        let c = node_bounds(app, "center-paper-shell")
+            .unwrap_or_else(|| panic!("{step}: missing center-paper-shell"));
+        let r = node_bounds(app, "right-panel-shell")
+            .unwrap_or_else(|| panic!("{step}: missing right-panel-shell"));
+        let covered = l.size.width.0 + c.size.width.0 + r.size.width.0;
+        assert!(
+            l.size.width.0 >= 220.0 && c.size.width.0 >= 300.0 && r.size.width.0 >= 300.0,
+            "{step}: collapsed pane l={} c={} r={}",
+            l.size.width.0,
+            c.size.width.0,
+            r.size.width.0
+        );
+        assert!(
+            covered >= WIN_W * 0.94,
+            "{step}: three-pane coverage {covered} < 94% of {WIN_W} (l={} c={} r={})",
+            l.size.width.0,
+            c.size.width.0,
+            r.size.width.0
+        );
+    };
+    let assert_full_takeover = |app: &nsh_testing::Headless, test_id: &str, step: &str| {
+        let l = node_bounds(app, "left-roster-shell")
+            .unwrap_or_else(|| panic!("{step}: missing left-roster-shell"));
+        let stage =
+            node_bounds(app, test_id).unwrap_or_else(|| panic!("{step}: missing target {test_id}"));
+        let min_w = WIN_W - l.size.width.0 - 40.0;
+        assert!(
+            stage.size.width.0 >= min_w,
+            "{step}: {test_id} width {} < {min_w} (left={}) — right-half blank regression!",
+            stage.size.width.0,
+            l.size.width.0
+        );
+    };
+
+    // Push #71 detail AFTER mount (so frozen `snapshot` still has empty `matter_details`!).
+    let active_run = MatterRunItem {
+        run_id: "r71-live".into(),
+        session_id: "s71-live".into(),
+        worker_conversation_id: Some("w71-live".into()),
+        role_label: "执行现场".into(),
+        state: "running".into(),
+        executor_kind: "codex".into(),
+        model: Some("gpt-6.3-astra".into()),
+        effort: Some("medium".into()),
+        ..Default::default()
+    };
+    let hist_run = MatterRunItem {
+        run_id: "r71-done".into(),
+        session_id: "s71-done".into(),
+        worker_conversation_id: Some("w71-done".into()),
+        role_label: "历史执行".into(),
+        state: "settled".into(),
+        host_status: Some("completed".into()),
+        executor_kind: "codex".into(),
+        model: Some("gpt-6.3-astra".into()),
+        effort: Some("medium".into()),
+        ..Default::default()
+    };
+    bridge_drive.update_snapshot(|s| {
+        s.matter_details.insert(
+            "m-71".into(),
+            MatterDetailSnapshot {
+                workspace_id: ws_a.clone(),
+                matter_id: "m-71".into(),
+                number: 71,
+                title: "排查 #68 查看变更对比无法定位未提交改动".into(),
+                goal: "定位未提交改动差异".into(),
+                status: "running".into(),
+                runs: vec![active_run, hist_run],
+                ..Default::default()
+            },
+        );
+    });
+    app.wait(Duration::from_millis(80)).unwrap();
+
+    // 1. Open #71 from `工作现场` -> 3-pane intact, zero duplicate "所属对话"!
+    assert_three_pane(&app, "initial overview");
+    app.press("id:work-panel >> label:#71 排查 #68 查看变更对比无法定位未提交改动")
+        .unwrap();
+    app.wait_for("id:matter-detail-panel").unwrap();
+    app.wait(Duration::from_millis(60)).unwrap();
+    assert_three_pane(&app, "matter #71 detail");
+    let dup_labels = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|n| n.text.as_ref().is_some_and(|t| t.text.text == "所属对话"))
+        .count();
+    assert_eq!(
+        dup_labels, 1,
+        "detail metadata must display '所属对话' strictly once, got {dup_labels}"
+    );
+
+    // 2. Click `□` stop button inside active chip -> MUST NOT jump into TaskWorkspace!
+    app.press("id:active-run-stop-btn").unwrap();
+    app.wait(Duration::from_millis(60)).unwrap();
+    assert!(
+        node_bounds(&app, "task-workspace").is_none(),
+        "clicking stop button must never enter TaskWorkspace"
+    );
+    assert_three_pane(&app, "after clicking stop button");
+
+    // 3. Click active `执行现场` pill -> TaskWorkspace mounts & fills `WIN_W - left_w`!
+    app.press("id:active-run-workspace-chip").unwrap();
+    app.wait_for("id:task-workspace").unwrap();
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert!(
+        node_bounds(&app, "work-panel").is_none(),
+        "must mount TaskWorkspace, never fall back to work-panel overview list"
+    );
+    assert_full_takeover(&app, "task-workspace", "active TaskWorkspace");
+
+    // 4. Click `← 大皮` -> clears task_workspace and restores full 3-pane!
+    app.press("id:task-workspace-back").unwrap();
+    app.wait_for("id:matter-detail-panel").unwrap();
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert!(node_bounds(&app, "task-workspace").is_none());
+    assert_three_pane(&app, "after TaskWorkspace back");
+
+    // 5. Ghost-hijack regression: enter TaskWorkspace -> back -> close right panel ->
+    //    verify header `[≡ 1]` icon strip zero clipping -> click `[≡ 1]` -> MUST open
+    //    3-pane work panel, NEVER hijack back into TaskWorkspace!
+    app.press("id:active-run-workspace-chip").unwrap();
+    app.wait_for("id:task-workspace").unwrap();
+    app.press("id:task-workspace-back").unwrap();
+    app.wait_for("id:matter-detail-panel").unwrap();
+    bridge_drive.send_ui_command(crate::state::AppCommand::SetWorkPanelOpen(false));
+    app.wait(Duration::from_millis(120)).unwrap();
+    let island = node_bounds(&app, "header-island-right").expect("header-island-right");
+    let toggle = node_bounds(&app, "work-panel-toggle").expect("work-panel-toggle");
+    assert!(
+        toggle.origin.x.0 >= island.origin.x.0 - 0.5
+            && toggle.origin.x.0 + toggle.size.width.0
+                <= island.origin.x.0 + island.size.width.0 + 0.5,
+        "work-panel-toggle with badge clipped outside header-island-right: toggle={toggle:?} island={island:?}"
+    );
+    for label in ["扩展能力", "分栏工作台", "机器人设置"] {
+        let sel = format!("label:{label}");
+        if let Ok(Some(node)) = app.screen().layout(&sel) {
+            assert!(
+                node.bounds.origin.x.0 >= island.origin.x.0 - 0.5
+                    && node.bounds.origin.x.0 + node.bounds.size.width.0
+                        <= island.origin.x.0 + island.size.width.0 + 0.5,
+                "header button '{label}' clipped outside island: btn={:?} island={island:?}",
+                node.bounds
+            );
+        }
+    }
+    app.press("id:work-panel-toggle").unwrap();
+    app.wait(Duration::from_millis(120)).unwrap();
+    assert!(
+        node_bounds(&app, "task-workspace").is_none(),
+        "clicking [≡ 1] must NEVER hijack MainStage into TaskWorkspace!"
+    );
+    assert_three_pane(&app, "after clicking [≡ 1]");
+
+    // 6. Historical completed run chip -> full-width TaskWorkspace -> back to 3-pane!
+    app.press("id:history-run-chip").unwrap();
+    app.wait_for("id:task-workspace").unwrap();
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert_full_takeover(&app, "task-workspace", "historical TaskWorkspace");
+    app.press("id:task-workspace-back").unwrap();
+    app.wait_for("id:matter-detail-panel").unwrap();
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert_three_pane(&app, "after historical TaskWorkspace back");
+
+    // 7. Wide expand `[ ]` in detail -> full width -> restore -> Overview -> wide expand -> restore!
+    app.press("label:展开为全宽").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_full_takeover(&app, "matter-detail-panel", "wide MatterDetail");
+    app.press("label:还原分栏").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_three_pane(&app, "restored MatterDetail");
+    app.press("id:matter-back").unwrap();
+    app.wait_for("id:work-panel").unwrap();
+    app.press("label:展开为全宽").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_full_takeover(&app, "work-panel", "wide work-panel overview");
+    app.press("label:还原分栏").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_three_pane(&app, "restored work-panel overview");
+
+    // 8. Workbench (`产出与文档`) -> wide expand -> restore -> back!
+    app.press("产出与文档").unwrap();
+    app.wait_for("id:workbench-panel").unwrap();
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert_three_pane(&app, "workbench 3-pane");
+    app.press("label:展开为全宽").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_full_takeover(&app, "workbench-panel", "wide workbench");
+    app.press("label:还原分栏").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_three_pane(&app, "restored workbench");
+
+    // 9. Automations, Capabilities, Settings, Bot Drawer open & close -> clean 3-pane!
+    for (open_cmd, close_cmd, step) in [
+        (
+            crate::state::AppCommand::SetAutomationsOpen(true),
+            crate::state::AppCommand::SetAutomationsOpen(false),
+            "automations",
+        ),
+        (
+            crate::state::AppCommand::SetCapabilitiesOpen(true),
+            crate::state::AppCommand::SetCapabilitiesOpen(false),
+            "capabilities",
+        ),
+        (
+            crate::state::AppCommand::OpenSettingsSection(crate::rpc::SettingsSection::General),
+            crate::state::AppCommand::CloseSettings,
+            "settings",
+        ),
+        (
+            crate::state::AppCommand::SetBotDrawerOpen(true),
+            crate::state::AppCommand::SetBotDrawerOpen(false),
+            "bot-drawer",
+        ),
+    ] {
+        bridge_drive.send_ui_command(open_cmd);
+        app.wait(Duration::from_millis(80)).unwrap();
+        bridge_drive.send_ui_command(close_cmd);
+        app.wait(Duration::from_millis(450)).unwrap();
+        assert_three_pane(&app, &format!("after closing {step}"));
+    }
+
+    // 10. Sidebar subtask row click, Switch Bot & Group -> clean 3-pane!
+    app.press("id:left-roster-shell >> label:#71 排查 #68 查看变更对比无法定位未提交改动")
+        .unwrap();
+    app.wait_for("id:matter-detail-panel").unwrap();
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert_three_pane(&app, "after clicking sidebar subtask row");
+    bridge_drive.send_ui_command(crate::state::AppCommand::SelectBot(1));
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert_three_pane(&app, "after switching to Bot 1");
+    bridge_drive.send_ui_command(crate::state::AppCommand::SelectGroup("grp-r44".into()));
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert_three_pane(&app, "after switching to Group");
+}

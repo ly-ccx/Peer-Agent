@@ -119,25 +119,22 @@ async fn read(
     (path.is_none() && !files.is_empty()).then_some(Err(files))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn panel(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     detail: Option<&MatterDetailSnapshot>,
     target: (String, Option<String>, Option<String>),
     route: Signal<RightPanelRoute>,
+    task_workspace: Signal<Option<(String, String)>>,
     mode: Signal<DiffDisplayMode>,
     bridge: Arc<RuntimeBridge>,
 ) -> View {
     let (matter_id, run_id, file) = target;
-    let back = if let Some(id) = run_id.clone() {
-        RightPanelRoute::TaskWorkspace {
-            matter_id: matter_id.clone(),
-            run_id: id,
-        }
-    } else {
-        RightPanelRoute::MatterDetail(matter_id.clone())
-    };
+    let back_task = run_id.clone().map(|id| (matter_id.clone(), id));
+    let back_detail = RightPanelRoute::MatterDetail(matter_id.clone());
     let panel = crate::ui::columns::current();
+    let wide = crate::ui::work_panel::width();
     let result = signal(None);
     let label = file.clone().unwrap_or_default();
     let scoped = detail.filter(|d| d.matter_id == matter_id).and_then(|d| {
@@ -157,9 +154,15 @@ pub(crate) fn panel(
         let _ = result.try_set(Some(value));
     });
     crate::ui::surface_effects::inspector(theme)
-        .style_with(move |s| s.w(px(panel.right())))
+        .test_id("matter-changes-panel")
+        .style_with(move |s| {
+            if wide.get() {
+                s.flex_1().min_w_0().w_full()
+            } else {
+                s.w(px(panel.right())).flex_shrink_0()
+            }
+        })
         .flex_col()
-        .flex_shrink_0()
         .child(
             view()
                 .h(px(CARD_HEADER_HEIGHT))
@@ -168,9 +171,23 @@ pub(crate) fn panel(
                 .px(px(12.))
                 .gap(px(10.))
                 .child(secondary_button(theme, "返回", None, move || {
-                    route.set(back.clone())
+                    if let Some((mid, rid)) = back_task.clone() {
+                        wide.set(false);
+                        route.set(RightPanelRoute::MatterDetail(mid.clone()));
+                        task_workspace.set(Some((mid, rid)));
+                    } else {
+                        task_workspace.set(None);
+                        route.set(back_detail.clone());
+                    }
                 }))
-                .child(text("任务书变更").text_color(theme.get().palette().graphite_base)),
+                .child(
+                    view().flex_1().min_w_0().child(
+                        text("任务书变更")
+                            .truncate()
+                            .text_color(theme.get().palette().graphite_base),
+                    ),
+                )
+                .child(crate::ui::work_panel::expand_button(theme, strings.locale)),
         )
         .child(dynamic(move || {
             let p = theme.get().palette();
