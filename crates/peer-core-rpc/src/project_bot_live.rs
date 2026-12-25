@@ -1115,6 +1115,8 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
             || (!ctx.project_host.is_yield_cooled_down(workspace_id)
                 && host.leases_status_readonly(workspace_id).is_none()))
     {
+        ctx.project_host
+            .commit_pending_foreground_timeline(workspace_id);
         ctx.project_host.wake_workspace_for_user_input(workspace_id);
     } else if !answer_str.is_empty() && !sid.is_empty() {
         match host.deliver_offline_answer(workspace_id, sid, &input.text) {

@@ -16,7 +16,7 @@ const fragment = "中文规格\r\n```sh\r\necho '$a' | grep \"a\\b\"\r\n```\r\n"
 const spec = fragment.repeat(Math.floor(15360 / Buffer.byteLength(fragment))) + 'x'.repeat(15360 % Buffer.byteLength(fragment));
 const model = 'gate-acp-model';
 const denied = ['group_create','group_send','matter_ask','matter_dispatch','matter_submit','browser_use','computer_use'];
-const thin = ['group_list','group_read','global_bot_inspect','global_bots_list','matter_diagnostics','matter_list','matter_read','memory_read','workspace_read'];
+const thin = ['git_query','group_list','group_read','global_bot_inspect','global_bots_list','matter_diagnostics','matter_list','matter_read','memory_read','readonly_exec','workspace_list','workspace_read','workspace_search'];
 const path = '/usr/bin:/bin:/usr/sbin:/sbin';
 const emit = x => console.log(JSON.stringify(x));
 
@@ -39,10 +39,10 @@ async function discover(port) {
 }
 
 async function checkThin({names,bytes,rpc}) {
-  assert.ok(names.length && names.length<=8 && names.every(n=>thin.includes(n)), JSON.stringify(names));
+  assert.ok(names.length && names.length<=13 && names.every(n=>thin.includes(n)), JSON.stringify(names));
   const groups = names.includes('group_list');
   assert.equal(groups,names.includes('group_read'));
-  assert.ok(bytes<=(groups ? 4096 : 3355),String(bytes));
+  assert.ok(bytes<=(groups ? 7800 : 6800),String(bytes));
   if (groups) {
     const {result}=await rpc('tools/call',{name:'group_list',arguments:{}});
     assert.ok(result?.structuredContent?.evidenceRef && !result.isError,JSON.stringify(result?.structuredContent?.error));

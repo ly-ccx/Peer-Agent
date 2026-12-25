@@ -1640,6 +1640,85 @@ impl ProjectHostRuntime {
         }
     }
 
+    /// Synchronously commits pending foreground `timeline_outbox` rows for `workspace_id`
+    /// right after `project.bot.submitInput` admits a message when this host owns (or can
+    /// take) the active writer lease. Guarantees deterministic read-your-own-writes under
+    /// multi-threaded Tokio without waiting for the background scheduler tick.
+    pub fn commit_pending_foreground_timeline(&self, workspace_id: &str) {
+        if !self.is_enabled() || !is_valid_workspace_id(workspace_id) {
+            return;
+        }
+        let Some(profile) = self
+            .host
+            .profiles()
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
+        else {
+            return;
+        };
+        let Some(bot_id) = profile.registration_id.as_deref() else {
+            return;
+        };
+        if !self.host.holds_lease(workspace_id) {
+            if self.is_yield_cooled_down(workspace_id)
+                || self.host.leases_status_readonly(workspace_id).is_some()
+            {
+                return;
+            }
+            if self.host.ensure_lease(workspace_id).is_err() {
+                return;
+            }
+        }
+        let Ok(mut k) = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home) else {
+            return;
+        };
+        let Ok(Some(logical)) = k.logical_for_bot(workspace_id, bot_id) else {
+            return;
+        };
+        let Ok(Some(writer)) = k.workspace_writer_state(workspace_id) else {
+            return;
+        };
+        if writer.owner != self.host.host_id() {
+            return;
+        }
+        let f = peer_store::matter::v10::Fence {
+            workspace: workspace_id,
+            owner: self.host.host_id(),
+            generation: writer.generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        for _ in 0..8 {
+            match k.commit_next_timeline_item(f, &logical) {
+                Ok(Some(_)) => {
+                    self.clear_delivery_blocker(workspace_id, &[InputDeliveryStage::Commit]);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    if k.blocked_input_delivery(workspace_id, bot_id, &logical)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        let code = if matches!(
+                            e,
+                            peer_store::matter::v10::Error::DigestConflict
+                                | peer_store::matter::v10::Error::Corrupt
+                        ) {
+                            "BACKGROUND_HISTORY_CORRUPT"
+                        } else {
+                            "INPUT_COMMIT_FAILED"
+                        };
+                        self.set_delivery_blocker(
+                            workspace_id,
+                            InputDeliveryBlocker::new(InputDeliveryStage::Commit, code, Some(1)),
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     pub fn wake_workspace_for_user_input(self: &Arc<Self>, workspace_id: &str) {
         if !self.is_enabled() || !is_valid_workspace_id(workspace_id) {
             return;
