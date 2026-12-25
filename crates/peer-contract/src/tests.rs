@@ -572,6 +572,7 @@ fn example(name: &str) -> Value {
         "ProjectMatterExportMarkdownParams" => {
             json!({"matterId":"m","version":1,"workspaceId":"w"})
         }
+        "ProjectBotListParams" => json!({"initialRoster":true}),
         "ProjectMatterListParams" => json!({"version":1,"workspaceId":"w"}),
         "ProjectMatterReopenParams" => {
             json!({"briefRevision":1,"matterId":"m","operationId":"sample","reason":"sample","revision":1,"version":1,"workspaceId":"w"})

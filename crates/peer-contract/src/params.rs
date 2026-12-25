@@ -1,4 +1,13 @@
 use serde::{Deserialize, Serialize};
+
+/// Initial roster reads only registered identities, independent of runtime recovery.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBotListParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_roster: Option<bool>,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClassicConversationsListParams {

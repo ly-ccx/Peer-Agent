@@ -6,6 +6,7 @@
 pub mod automations;
 pub mod capabilities;
 pub mod conversation;
+mod decode;
 pub(crate) mod editor;
 pub mod group;
 pub mod matter;
@@ -262,7 +263,7 @@ impl PeerRpcClient {
 
     /// Lists all configured Project Agent Bots (`project.bot.list`).
     pub async fn list_bots(&self) -> Result<BotListResponse, LocalCoreError> {
-        self.call::<peer_contract::registry::ProjectBotList>(&peer_contract::wire::Empty {})
+        self.call::<peer_contract::registry::ProjectBotList>(&Default::default())
             .await
     }
 
@@ -343,17 +344,7 @@ impl PeerRpcClient {
     ) -> Result<ProjectionSnapshot, LocalCoreError> {
         self.call::<peer_contract::registry::ProjectBotReadProjectionV1>(req)
             .await
-            .and_then(|read| {
-                Ok(match read {
-                    peer_contract::ProjectionRead::Invalid => {
-                        return Err(LocalCoreError::Protocol {
-                            message: "invalid projection".into(),
-                        });
-                    }
-                    peer_contract::ProjectionRead::Snapshot(page) => page.into(),
-                    peer_contract::ProjectionRead::Replay(delta) => delta.projection.into(),
-                })
-            })
+            .and_then(decode::projection)
     }
 
     /// Lists registered workspaces (`workspace.list`).
@@ -366,9 +357,10 @@ impl PeerRpcClient {
             WorkspaceDirectory::Current(index) => index.workspaces,
             WorkspaceDirectory::Legacy(rows) => rows,
             WorkspaceDirectory::Other(_) => {
-                return Err(LocalCoreError::Protocol {
-                    message: "invalid workspace index".into(),
-                });
+                return Err(decode::invalid(
+                    peer_contract::registry::WORKSPACE_LIST,
+                    "invalid workspace index",
+                ));
             }
         };
         Ok(entries
@@ -390,7 +382,7 @@ impl PeerRpcClient {
         let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
             message: format!("{} request: {err}", E::METHOD),
         })?;
-        Self::response::<E>(
+        decode::response::<E>(
             self.inner
                 .request_with_timeout(E::METHOD, params, Duration::from_secs(5))
                 .await?,
@@ -859,6 +851,10 @@ impl PeerRpcClient {
     /// Hydrates a complete idempotent bootstrap snapshot (used on initial connect,
     /// reconnect generation bump, and `ResyncRequired`).
     pub async fn bootstrap(&self) -> Result<BootstrapSnapshot, LocalCoreError> {
+        self.read_roster(false).await
+    }
+
+    async fn read_roster(&self, initial: bool) -> Result<BootstrapSnapshot, LocalCoreError> {
         let (server_version, daemon_pid, connection_generation) = match self.state() {
             ConnectionState::Connected {
                 generation,
@@ -877,22 +873,42 @@ impl PeerRpcClient {
             }
         };
 
+        let request = peer_contract::params::ProjectBotListParams {
+            initial_roster: initial.then_some(true),
+        };
         let (settings_res, bots_res, groups_res, prefs_res, workspaces_res) = tokio::join!(
             self.get_settings(),
-            self.list_bots(),
-            self.list_groups(),
+            self.call::<peer_contract::registry::ProjectBotList>(&request),
+            async {
+                // The group store has its own recovery barrier. The daemon
+                // worker refreshes it after publishing the first frame.
+                if initial {
+                    None
+                } else {
+                    self.list_groups().await.ok()
+                }
+            },
             self.get_global_preferences(),
             self.list_workspaces(),
         );
 
-        let settings = settings_res?;
+        let settings = match settings_res {
+            Err(LocalCoreError::Protocol { .. }) if initial => SettingsSnapshot::default(),
+            other => other?,
+        };
         let workspaces = workspaces_res.unwrap_or_default();
         let ws_paths: HashMap<&str, &str> = workspaces
             .iter()
             .map(|w| (w.id.as_str(), w.path.as_str()))
             .collect();
 
-        let mut bots = bots_res?.items;
+        let roster = bots_res?;
+        if initial && !roster.ok {
+            return Err(LocalCoreError::Protocol {
+                message: "Roster unavailable".into(),
+            });
+        }
+        let mut bots = roster.items;
         for bot in &mut bots {
             if bot.path.trim().is_empty()
                 && let Some(path) = ws_paths.get(bot.workspace_id.as_str())
@@ -2374,7 +2390,7 @@ impl PeerRpcClient {
     }
 
     pub(crate) async fn initial_roster(&self) -> Result<BootstrapSnapshot, LocalCoreError> {
-        self.bootstrap().await
+        self.read_roster(true).await
     }
 
     pub async fn ingest_attachment_path(
@@ -2792,13 +2808,6 @@ impl PeerRpcClient {
         self.call::<E>(&request).await
     }
     /// Decode once at the transport boundary, including control responses.
-    fn response<E: peer_contract::RpcEndpoint>(
-        value: Value,
-    ) -> Result<E::Response, LocalCoreError> {
-        serde_json::from_value(value).map_err(|err| LocalCoreError::Protocol {
-            message: format!("failed decoding '{}' response: {err}", E::METHOD),
-        })
-    }
     pub async fn call<E: peer_contract::RpcEndpoint>(
         &self,
         req: &E::Request,
@@ -2808,7 +2817,19 @@ impl PeerRpcClient {
         })?;
         #[cfg(test)]
         let full = params.get("afterSeq").is_none();
-        let value = self.inner.request(E::METHOD, params).await?;
+        let value = self
+            .inner
+            .request(E::METHOD, params)
+            .await
+            .inspect_err(|err| match err {
+                LocalCoreError::Rpc(e) => {
+                    eprintln!("RPC_FAILURE method={} code={}", E::METHOD, e.code)
+                }
+                LocalCoreError::Protocol { .. } => {
+                    eprintln!("RPC_FAILURE method={} reason=invalid_frame", E::METHOD)
+                }
+                _ => {}
+            })?;
         #[cfg(test)]
         if matches!(
             E::METHOD,
@@ -2827,7 +2848,7 @@ impl PeerRpcClient {
                 value.to_string().len(),
             ));
         }
-        Self::response::<E>(value)
+        decode::response::<E>(value)
     }
 }
 
@@ -2946,6 +2967,7 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let mut reader = BufReader::new(server_read);
+            let mut initial_roster = true;
             let mut line = String::new();
             loop {
                 line.clear();
@@ -2956,6 +2978,14 @@ mod tests {
                 let msg: Value = serde_json::from_str(&line).expect("json");
                 let id = msg["id"].clone();
                 let method = msg["method"].as_str().unwrap_or("");
+                if method == "project.bot.list" {
+                    if initial_roster {
+                        assert_eq!(msg["params"], json!({"initialRoster":true}));
+                        initial_roster = false;
+                    } else {
+                        assert_eq!(msg["params"], json!({}));
+                    }
+                }
                 let result = match method {
                     "core.initialize" => {
                         let init = InitializeResult {
@@ -3160,6 +3190,9 @@ mod tests {
             Some(NSH_HOST_SURFACE)
         );
 
+        let first = rpc.initial_roster().await.expect("initial roster");
+        assert_eq!(first.bots.len(), 2);
+        assert!(first.groups.is_empty());
         let snap = rpc.bootstrap().await.expect("bootstrap");
         assert_eq!(snap.server_version, "0.1.0-rc.55");
         assert_eq!(snap.daemon_pid, 4242);

@@ -118,7 +118,7 @@ fn update_settings_key(home: &Path, key: &str, value: Value) -> io::Result<()> {
     let path = settings_path(home);
     fs::create_dir_all(home)?;
     let lock =
-        peer_store::DirectoryLock::acquire(&path, std::time::Duration::from_millis(750), None)
+        peer_store::DirectoryLock::acquire_settings(home, std::time::Duration::from_millis(750))
             .map_err(io::Error::other)?;
     let mut map = match fs::read_to_string(&path) {
         Ok(raw) => match serde_json::from_str::<Value>(&raw) {

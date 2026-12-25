@@ -55,6 +55,25 @@ async fn daemon(
             snap
         }
         (global, snapshot) => {
+            if let Ok(global) = &global
+                && !global.ok
+            {
+                let code = global
+                    .code
+                    .as_deref()
+                    .filter(|code| {
+                        matches!(
+                            *code,
+                            "GLOBAL_BOT_IDENTITY_CONFLICT"
+                                | "BACKGROUND_VERSION_CHANGED"
+                                | "STORE_LOCK_BUSY"
+                                | "REGISTRATION_CONFLICT"
+                                | "MATTER_STORE_UNAVAILABLE"
+                        )
+                    })
+                    .unwrap_or("rejected");
+                eprintln!("START_FAILURE method=project.bot.ensureGlobal code={code}");
+            }
             let _ = rpc.shutdown_if_idle().await;
             return Err(global.err().or_else(|| snapshot.err()).unwrap_or_else(|| {
                 LocalCoreError::Protocol {
@@ -104,6 +123,29 @@ pub(super) async fn connect(
     match result {
         Ok(connected) => Some(connected),
         Err(err) => {
+            let kind = match &err {
+                LocalCoreError::Rpc(_) => "Rpc",
+                LocalCoreError::Timeout { .. } => "Timeout",
+                LocalCoreError::Backpressure { .. } => "Backpressure",
+                LocalCoreError::Cancelled => "Cancelled",
+                LocalCoreError::Disconnected { .. } => "Disconnected",
+                LocalCoreError::Shutdown => "Shutdown",
+                LocalCoreError::OfflineCutoverRequired { .. } => "OfflineCutoverRequired",
+                LocalCoreError::MemoryWriterFloorUnsupported { .. } => {
+                    "MemoryWriterFloorUnsupported"
+                }
+                LocalCoreError::VersionMismatch { .. } => "VersionMismatch",
+                LocalCoreError::DaemonHandoffFailed { .. } => "DaemonHandoffFailed",
+                LocalCoreError::BundleBindingInvalid { .. } => "BundleBindingInvalid",
+                LocalCoreError::BinaryNotFound { .. } => "BinaryNotFound",
+                LocalCoreError::SpawnFailed { .. } => "SpawnFailed",
+                LocalCoreError::Io { .. } => "Io",
+                LocalCoreError::Protocol { .. } => "Protocol",
+            };
+            eprintln!("START_FAILURE phase={last:?} kind={kind}");
+            if let Ok(mut slot) = b.worker_tx.lock() {
+                *slot = None;
+            }
             b.update_snapshot(|s| {
                 s.connected = false;
                 s.reconnecting = false;
@@ -118,13 +160,6 @@ pub(super) async fn connect(
                                     "另一份 Peer 正在使用本地服务。请先退出那份应用，再从同一位置打开。"
                                 } else {
                                     "Quit the other copy of Peer, then reopen this one."
-                                }
-                            }
-                            LocalCoreError::DaemonHandoffFailed { .. } => {
-                                if zh {
-                                    "正在等待旧服务退出，请稍后重试。"
-                                } else {
-                                    "Waiting for the previous service to exit. Try again shortly."
                                 }
                             }
                             LocalCoreError::Rpc(r) if r.message == "ROSTER_UNAVAILABLE" => {

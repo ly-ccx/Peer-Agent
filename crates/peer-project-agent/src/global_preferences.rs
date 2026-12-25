@@ -84,7 +84,7 @@ pub fn update_global_bot_preferences(
     let path = home.join(SETTINGS);
     // Electron settings, Rust memory policy, and Native theme/locale all hold
     // this same lock through read, transform, and atomic publication.
-    let lock = DirectoryLock::acquire(&path, Duration::from_millis(750), None)?;
+    let lock = DirectoryLock::acquire_settings(home, Duration::from_millis(750))?;
     let (mut object, file_revision) = settings(&path)?;
     let current = snapshot(&object)?;
     if patch.expected_revision != current.revision {

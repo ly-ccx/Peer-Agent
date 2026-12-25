@@ -202,11 +202,6 @@ pub(crate) fn discover_signed(home: &Path) -> io::Result<Option<DaemonDescriptor
     };
     let lock = home.join(".core-daemon.lock");
     safe(&lock, false, 0o022)?;
-    let held = match lock_daemon_lifetime(home) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Ok(Some(d)),
-        Err(e) => return Err(e),
-    };
     let expected = home.join("run/core.sock");
     let expected = if expected.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_BYTES {
         match fs::symlink_metadata(home.join("run")) {
@@ -219,6 +214,21 @@ pub(crate) fn discover_signed(home: &Path) -> io::Result<Option<DaemonDescriptor
         let digest = sha256_json(&json!(home.canonicalize()?.to_string_lossy().as_ref()));
         PathBuf::from(format!("/tmp/peer-core-{}.sock", &digest[..16]))
     };
+    if d.transport != "unix"
+        || d.endpoint != expected.to_string_lossy()
+        || d.pid == 0
+        || d.pid > i32::MAX as u32
+    {
+        return Err(bad());
+    }
+    // The live-lock path must not authorize a descriptor copied from a
+    // different data home. Validate its endpoint before any handshake.
+    safe(&expected, true, 0o077)?;
+    let held = match lock_daemon_lifetime(home) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Ok(Some(d)),
+        Err(e) => return Err(e),
+    };
     let same = || -> io::Result<bool> {
         Ok(safe(&lock, false, 0o022)?.is_some_and(|m| {
             held.metadata()
@@ -228,13 +238,6 @@ pub(crate) fn discover_signed(home: &Path) -> io::Result<Option<DaemonDescriptor
             && read_daemon_descriptor(home)?.as_ref() == Some(&d))
     };
     if !same()? {
-        return Err(bad());
-    }
-    if d.transport != "unix"
-        || d.endpoint != expected.to_string_lossy()
-        || d.pid == 0
-        || d.pid > i32::MAX as u32
-    {
         return Err(bad());
     }
     if let Some(socket) = safe(&expected, true, 0o077)? {
@@ -614,6 +617,11 @@ mod signed_discovery_tests {
         write_daemon_descriptor_atomic(root, &d).unwrap();
         let lock = lock_daemon_lifetime(root).unwrap();
         assert_eq!(discover_signed(root).unwrap(), Some(d.clone()));
+        let mut foreign = d.clone();
+        foreign.endpoint = root.join("unrelated.sock").to_string_lossy().into_owned();
+        write_daemon_descriptor_atomic(root, &foreign).unwrap();
+        assert!(discover_signed(root).is_err());
+        write_daemon_descriptor_atomic(root, &d).unwrap();
         drop(lock);
         let sock = std::os::unix::net::UnixListener::bind(&d.endpoint).unwrap();
         fs::set_permissions(&d.endpoint, fs::Permissions::from_mode(0o600)).unwrap();

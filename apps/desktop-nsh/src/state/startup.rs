@@ -8,13 +8,25 @@ pub(super) fn reason(err: &LocalCoreError, zh: bool) -> &'static str {
     use LocalCoreError::*;
     let (cn, en) = match err {
         Timeout { .. } => ("连接超时，请稍后重试。", "Connection timed out. Try again."),
-        VersionMismatch { .. }
-        | DaemonHandoffFailed { .. }
-        | MemoryWriterFloorUnsupported { .. }
-        | Rpc(_)
-        | Protocol { .. } => (
-            "本地服务版本不兼容或读取失败，请退出旧版 Peer 后重试。",
-            "The local service is incompatible or unavailable. Quit older Peer versions and retry.",
+        VersionMismatch { .. } | MemoryWriterFloorUnsupported { .. } => (
+            "本地服务版本不兼容，请更新 Peer。",
+            "The local service is incompatible. Update Peer.",
+        ),
+        DaemonHandoffFailed { .. } => (
+            "正在等待旧服务退出，请稍后重试。",
+            "Waiting for the previous service to exit. Try again shortly.",
+        ),
+        Protocol { message } if message == "Roster unavailable" => (
+            "工作区资料暂时无法读取，请稍后重试。",
+            "Workspace details are unavailable. Try again shortly.",
+        ),
+        Protocol { .. } => (
+            "无法识别本地服务返回的数据，请重试。",
+            "Could not read the local service response. Try again.",
+        ),
+        Rpc(_) => (
+            "本地数据暂时无法读取，请稍后重试。",
+            "Local data is temporarily unavailable. Try again shortly.",
         ),
         BundleBindingInvalid { .. } => (
             "本地服务身份验证失败，请检查安装版本。",

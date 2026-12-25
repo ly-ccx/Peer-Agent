@@ -166,9 +166,9 @@ pub use lease::{
     AcquireLease, HOST_LEASE_HEARTBEAT_MS, HOST_LEASE_STALE_MS, HostIdentity, HostLeaseRecord,
     HostLeaseStore, HostSurface, LeaseToken,
 };
-pub use lock::DirectoryLock;
 #[cfg(unix)]
 pub use lock::pid_is_dead;
+pub use lock::{DirectoryLock, settings_snapshot};
 pub use policy::vault_rules;
 pub use policy::{
     PolicyInitialization, PolicyStore, PolicyUpdateError, shrink_policy_reader_memory,

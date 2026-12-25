@@ -1036,14 +1036,14 @@ async fn verify_bundle_handshake(
 }
 
 #[cfg(target_os = "macos")]
-async fn retire_same_version(
+async fn retire_signed_daemon(
     copy: bool,
     d: &DaemonDescriptor,
     config: &LocalCoreClientConfig,
     bundle: &BundleIdentity,
 ) -> Result<(), LocalCoreError> {
     let mismatch = || LocalCoreError::BundleBindingInvalid {
-        message: "BundleIdentityMismatch: same-version handoff".into(),
+        message: "BundleIdentityMismatch: signed handoff".into(),
     };
     let verify = || async {
         let (pid, team, hash) = (
@@ -1069,6 +1069,9 @@ async fn retire_same_version(
         .await
         .map_err(|_| mismatch())?
     };
+    if !is_daemon_lock_held(&config.data_home) || !unix_handoff::owns_unix_endpoint(d).await {
+        return Err(mismatch());
+    }
     verify().await?;
     // A signed retiring image can own the socket but be unresponsive.
     // Preserve that failure's phase without treating a failed authentication
@@ -1100,6 +1103,7 @@ async fn retire_same_version(
         || !same_daemon(current.as_ref(), d)
         || !current
             .is_some_and(|c| c.endpoint == d.endpoint && c.server_version == d.server_version)
+        || !is_daemon_lock_held(&config.data_home)
         || !unix_handoff::owns_unix_endpoint(d).await
     {
         return Err(mismatch());
@@ -1111,7 +1115,7 @@ async fn retire_same_version(
         || !wait_for_daemon_exit(&config.data_home, d, config.handoff_timeout).await
     {
         return Err(LocalCoreError::DaemonHandoffFailed {
-            message: "Same-version daemon did not retire".into(),
+            message: "Signed daemon did not retire".into(),
         });
     }
     Ok(())
@@ -1201,10 +1205,13 @@ async fn connect_and_validate_descriptor(
             if allow_retire
                 && config.allow_version_handoff
                 && !descriptor.auth_token.is_empty()
-                && config.expected_version.as_deref() == Some(descriptor.server_version.as_str())
+                && config.expected_version.as_deref().is_some_and(|expected| {
+                    expected == descriptor.server_version
+                        || daemon_version_is_older(&descriptor.server_version, expected)
+                })
             {
                 enter(StartPhase::Handoff);
-                retire_same_version(false, descriptor, config, bundle_id).await?;
+                retire_signed_daemon(false, descriptor, config, bundle_id).await?;
                 return Ok(None);
             }
             return Err(mismatch);
@@ -1242,7 +1249,7 @@ async fn connect_and_validate_descriptor(
                     });
                 }
                 enter(StartPhase::Handoff);
-                retire_same_version(true, descriptor, config, bundle_id)
+                retire_signed_daemon(true, descriptor, config, bundle_id)
                     .await
                     .map_err(|err| match err {
                         LocalCoreError::DaemonHandoffFailed { .. } => {

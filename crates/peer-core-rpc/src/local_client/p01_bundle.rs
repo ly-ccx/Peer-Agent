@@ -594,7 +594,7 @@ pub(super) fn verify_retiring_image(
         )
         .map_err(|_| binding_invalid("BundleIdentityMismatch"))?;
     } else {
-        mac::verify_process_requirement(pid, &requirement)
+        mac::verify_process(pid, &requirement, true)
             .map_err(|_| binding_invalid("BundleIdentityMismatch"))?;
     }
     Ok(())
@@ -1093,6 +1093,15 @@ mod mac {
         pid: u32,
         requirement_str: &str,
     ) -> Result<(), LocalCoreError> {
+        verify_process(pid, requirement_str, false)
+    }
+
+    pub(super) fn verify_process(
+        pid: u32,
+        requirement_str: &str,
+        retiring: bool,
+    ) -> Result<(), LocalCoreError> {
+        use core_foundation::{base::TCFType, boolean::CFBoolean, string::CFString};
         let pid_i32 =
             i32::try_from(pid).map_err(|_| binding_invalid("process pid out of range"))?;
         // `/usr/bin/codesign -R` uses a leading `=` to denote an explicit requirement;
@@ -1103,6 +1112,17 @@ mod mac {
             .map_err(|err| binding_invalid(format!("invalid Security requirement: {err}")))?;
         let mut attrs = GuestAttributes::new();
         attrs.set_pid(pid_i32);
+        // kSecGuestAttributeDynamicCode (SecCode.h). A replaced pathname
+        // describes the successor, so ordinary static guest lookup returns
+        // errSecCSStaticCodeChanged. Authenticate the kernel's running image
+        // only for the shutdown channel. Keep the full Developer ID requirement.
+        let dynamic = CFString::new("dynamicCode");
+        if retiring {
+            attrs.set_other(
+                dynamic.as_concrete_TypeRef(),
+                CFBoolean::true_value().as_CFTypeRef(),
+            );
+        }
         let backoffs_ms = [15u64, 30, 60, 120, 240];
         let mut attempt = 0usize;
         let code = loop {

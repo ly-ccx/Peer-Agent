@@ -76,7 +76,7 @@ impl NativeProjectHost {
         let home = self.data_home();
         fs::create_dir_all(home).map_err(|_| ProjectError::code("IO_ERROR"))?;
         let path = home.join(global_preferences::SETTINGS);
-        let lock = DirectoryLock::acquire(&path, Duration::from_millis(750), None)?;
+        let lock = DirectoryLock::acquire_settings(home, Duration::from_millis(750))?;
         let (mut settings, file_revision) = global_preferences::settings(&path)?;
         let current = snapshot(&settings)?;
         let fingerprint = crate::sha256_json(&serde_json::json!(update));

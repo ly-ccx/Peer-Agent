@@ -648,6 +648,9 @@ pub fn apply_memory_policy(
 
 fn config_lock(root: &Path, name: &str) -> Result<DirectoryLock, ProjectError> {
     let path = checked_path(root, name)?;
+    if name == "settings.json" {
+        return Ok(DirectoryLock::acquire_settings(root, TIMEOUT)?);
+    }
     Ok(DirectoryLock::acquire(&path, TIMEOUT, None)?)
 }
 

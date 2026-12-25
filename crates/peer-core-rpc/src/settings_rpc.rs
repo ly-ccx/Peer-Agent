@@ -341,8 +341,7 @@ pub(crate) fn settings_path(data_home: &Path) -> PathBuf {
 fn acquire_settings_lock(data_home: &Path) -> Result<DirectoryLock, RpcError> {
     fs::create_dir_all(data_home)
         .map_err(|e| RpcError::internal_error(format!("Failed to create data home: {e}")))?;
-    let file = settings_path(data_home);
-    DirectoryLock::acquire_recoverable(&file, Duration::from_secs(5), None)
+    DirectoryLock::acquire_settings(data_home, Duration::from_secs(5))
         .map_err(|e| RpcError::internal_error(format!("Failed to lock settings: {e}")))
 }
 
@@ -658,14 +657,34 @@ fn load_migrated_settings_locked(
     Ok(strip_retired_shortcuts(next))
 }
 
-/// Read the migrated settings document under lock.
-pub(crate) fn read_settings(data_home: &Path) -> Result<Value, RpcError> {
-    if !settings_path(data_home).exists() {
-        return Ok(Value::Object(Map::new()));
+/// Migrations can wait for a later read. A busy writer (including an
+/// unprovable legacy owner) must not prevent reading the last atomic commit.
+fn settings_view(
+    home: &Path,
+    projected: Option<&mut Option<Vec<Value>>>,
+) -> Result<Value, RpcError> {
+    if !settings_path(home)
+        .try_exists()
+        .map_err(|_| RpcError::internal_error("SETTINGS_UNAVAILABLE"))?
+    {
+        return Ok(json!({}));
     }
-    let lock = acquire_settings_lock(data_home)?;
-    let map = load_migrated_settings_locked(&lock, data_home, None)?;
-    Ok(Value::Object(map))
+    match DirectoryLock::acquire_settings(home, Duration::ZERO) {
+        Ok(lock) => load_migrated_settings_locked(&lock, home, projected).map(Value::Object),
+        Err(peer_store::StoreError::LockBusy) => {
+            let bytes = peer_store::settings_snapshot(home)
+                .map_err(|e| RpcError::internal_error(e.code()))?
+                .ok_or_else(|| RpcError::internal_error("SETTINGS_UNAVAILABLE"))?;
+            let doc = serde_json::from_slice(&bytes)
+                .map_err(|_| RpcError::internal_error("INVALID_SETTINGS"))?;
+            Ok(Value::Object(strip_retired_shortcuts(doc)))
+        }
+        Err(error) => Err(RpcError::internal_error(error.code())),
+    }
+}
+
+pub(crate) fn read_settings(data_home: &Path) -> Result<Value, RpcError> {
+    settings_view(data_home, None)
 }
 
 /// Build the strict 3-field read-only sync mirror (`appearance`, `locale`, `shortcuts`)
@@ -1363,14 +1382,7 @@ pub(crate) async fn startup_settings(ctx: &ServerContext) -> Result<Value, RpcEr
     let home = ctx.config.data_home.clone();
     tokio::task::spawn_blocking(move || {
         let mut projected = None;
-        let settings = {
-            let lock = acquire_settings_lock(&home)?;
-            Value::Object(load_migrated_settings_locked(
-                &lock,
-                &home,
-                Some(&mut projected),
-            )?)
-        };
+        let settings = settings_view(&home, Some(&mut projected))?;
         let workspaces = match projected {
             Some(workspaces) => workspaces,
             None => crate::workspace_rpc::configured_workspaces(&home, &settings)?,
@@ -1795,4 +1807,36 @@ pub(crate) async fn handle_pending_task_clear(ctx: &ServerContext) -> Result<Val
     })
     .await
     .map_err(|_| RpcError::internal_error("pending task clear failed"))
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn busy_settings_reads_preserve_legacy_state_and_defer_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let file = settings_path(home);
+        let lock = home.join("settings.json.lock");
+        let original = br#"{"locale":"zh-CN","future":[1,null],"shortcuts":{"quickChat":"x"}}"#;
+        fs::write(&file, original).unwrap();
+        fs::create_dir(&lock).unwrap();
+        for view in [read_settings(home), settings_view(home, Some(&mut None))] {
+            let v = view.unwrap();
+            assert_eq!(v, json!({"locale":"zh-CN","future":[1,null]}));
+        }
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert_eq!(fs::read_dir(&lock).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(home).unwrap().count(), 2);
+        fs::write(&file, b"{").unwrap();
+        assert!(read_settings(home).is_err());
+        fs::write(&file, original).unwrap();
+        fs::remove_dir(&lock).unwrap();
+        assert_eq!(
+            read_settings(home).unwrap()["schemaVersion"],
+            SETTINGS_SCHEMA_VERSION
+        );
+        assert!(!lock.exists());
+    }
 }

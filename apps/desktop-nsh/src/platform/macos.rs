@@ -352,6 +352,9 @@ fn run_silent_perf_probe() -> ExitCode {
         );
     }
 
+    if env::var("PEER_NSH_PERF_PROBE").as_deref() == Ok("roster") && bridge.snapshot().ready {
+        startup_probe::exercise(&app, &bridge);
+    }
     let idle_hold_secs = env::var("PEER_NSH_IDLE_HOLD_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -440,6 +443,7 @@ fn run_silent_perf_probe() -> ExitCode {
 
 mod composer_capture;
 mod regression_capture;
+mod startup_probe;
 pub(crate) use regression_capture::r45_usage_activity_fixture;
 
 fn run_silent_capture(capture_dir: &Path) -> ExitCode {

@@ -1,6 +1,8 @@
+mod settings;
 mod v2;
 use crate::{StoreError, files, platform};
 use serde::{Deserialize, Serialize};
+pub use settings::settings_snapshot;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
