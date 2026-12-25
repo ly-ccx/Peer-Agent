@@ -282,6 +282,7 @@ impl PeerRpcClient {
             kind: "managed".into(),
             display_name: display_name.into(),
             folder_path: None,
+            start_familiarize: None,
         })
         .await
     }
@@ -1920,11 +1921,42 @@ impl PeerRpcClient {
         display_name: &str,
         folder_path: &str,
     ) -> Result<BotMutationResponse, LocalCoreError> {
+        self.create_folder_bot_opts(display_name, folder_path, None)
+            .await
+    }
+
+    /// Creates a folder-bound project Bot with explicit `startFamiliarize` control (Item #758).
+    pub async fn create_folder_bot_opts(
+        &self,
+        display_name: &str,
+        folder_path: &str,
+        start_familiarize: Option<bool>,
+    ) -> Result<BotMutationResponse, LocalCoreError> {
         self.call::<peer_contract::registry::ProjectBotCreate>(&peer_contract::wire::CreateBot {
             kind: "folder".into(),
             display_name: display_name.into(),
             folder_path: Some(folder_path.into()),
+            start_familiarize,
         })
+        .await
+    }
+
+    /// Probes the local loopback Ollama server (`classic.llm.local.probe`, Item #758).
+    pub async fn probe_local_ollama(
+        &self,
+    ) -> Result<peer_contract::responses::LocalOllamaProbe, LocalCoreError> {
+        self.call::<peer_contract::registry::ClassicLlmLocalProbe>(&peer_contract::wire::Empty {})
+            .await
+    }
+
+    /// Runs explicit read-only local project discovery (`workspace.discover_local_projects`, Item #758).
+    pub async fn discover_local_projects(
+        &self,
+        limit: Option<u32>,
+    ) -> Result<peer_contract::responses::WorkspaceDiscoveryResult, LocalCoreError> {
+        self.call::<peer_contract::registry::WorkspaceDiscoverLocalProjects>(
+            &peer_contract::params::WorkspaceDiscoverParams { limit },
+        )
         .await
     }
 

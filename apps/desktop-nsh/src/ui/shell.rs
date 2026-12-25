@@ -46,9 +46,10 @@ use crate::{
     ui::{
         airspace::{
             OVERLAY_AUTOMATIONS_CENTER, OVERLAY_BOT_DRAWER, OVERLAY_CAPABILITIES_WORKBENCH,
-            OVERLAY_FDA_GUIDE, OVERLAY_GROUP_EDITOR, OVERLAY_ONBOARDING_MODAL, OVERLAY_ROSTER_PEEK,
-            OVERLAY_RUNTIME_CAPSULE, OVERLAY_SEARCH_MODAL, OVERLAY_SETTINGS_CENTER,
-            OVERLAY_TRAY_POPOVER, OVERLAY_USAGE_MODAL, OverlayAirspaceCoordinator,
+            OVERLAY_FDA_GUIDE, OVERLAY_FIRST_RUN_ONBOARDING, OVERLAY_GROUP_EDITOR,
+            OVERLAY_ONBOARDING_MODAL, OVERLAY_ROSTER_PEEK, OVERLAY_RUNTIME_CAPSULE,
+            OVERLAY_SEARCH_MODAL, OVERLAY_SETTINGS_CENTER, OVERLAY_TRAY_POPOVER,
+            OVERLAY_USAGE_MODAL, OverlayAirspaceCoordinator,
         },
         bot_settings::BotDrawerTab,
         canvas,
@@ -613,6 +614,12 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         airspace.set_open(
             OVERLAY_SETTINGS_CENTER,
             view_mode.get() == ShellViewMode::SettingsCenter,
+        );
+    });
+    effect(move || {
+        airspace.set_open(
+            OVERLAY_FIRST_RUN_ONBOARDING,
+            view_mode.get() == ShellViewMode::Onboarding,
         );
     });
     effect(move || {
@@ -1531,6 +1538,18 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                 return;
             }
             if ev.key.as_str() == "Escape" {
+                if view_mode.get_untracked() == ShellViewMode::Onboarding {
+                    let (reentry, return_mode) = snapshot
+                        .with_untracked(|s| (s.onboarding_reentry, s.onboarding_return_mode));
+                    if reentry {
+                        view_mode.set(return_mode);
+                    } else {
+                        view_mode.set(ShellViewMode::Main);
+                        crate::state::RuntimeBridge::global()
+                            .send_worker_command(AppCommand::CompleteOnboarding);
+                    }
+                    return;
+                }
                 if checkout.dismiss() {
                     return;
                 }
@@ -1943,6 +1962,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                 );
 
                 let settings_bridge_layer = settings_bridge.clone();
+                let onboarding_bridge_layer = settings_bridge.clone();
                 let preview_bridge_layer = right_bridge.clone();
                 let main_shell = view()
                     .flex_1()
@@ -2165,6 +2185,28 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                     },
                 );
 
+                let onboarding_layer = when(
+                    move || view_mode.get() == ShellViewMode::Onboarding,
+                    move || {
+                        let ob_bridge = onboarding_bridge_layer.clone();
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .flex_col()
+                            .child(dynamic(move || {
+                                let _ = display_locale.get();
+                                let cbs = super::shell_wave4::build_onboarding_view_callbacks(
+                                    snapshot,
+                                    view_mode,
+                                    settings_section,
+                                    ob_bridge.clone(),
+                                );
+                                super::onboarding::onboarding_view(theme, snapshot, cbs)
+                            }))
+                            .into_element()
+                    },
+                );
+
                 view()
                     .relative()
                     .flex_1()
@@ -2172,6 +2214,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                     .flex_col()
                     .child(main_shell)
                     .child(settings_layer)
+                    .child(onboarding_layer)
                     .child(alt_mode_layer)
                     .into_element()
             },

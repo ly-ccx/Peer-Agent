@@ -176,6 +176,10 @@ async fn market(rpc: PeerRpcClient, b: Arc<RuntimeBridge>, qoder: bool) {
         }
     })
 }
+pub(super) async fn reload_roster(rpc: &PeerRpcClient, b: &Arc<RuntimeBridge>, id: &str) -> bool {
+    reload(rpc, b, id).await
+}
+
 pub(super) async fn handle(rpc: &PeerRpcClient, b: &Arc<RuntimeBridge>, cmd: &AppCommand) -> bool {
     let result: Result<(), &str> = match cmd {
         AppCommand::RefreshAutomations => {

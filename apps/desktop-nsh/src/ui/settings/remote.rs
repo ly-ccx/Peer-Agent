@@ -15,11 +15,13 @@ use crate::{
     rpc::RemoteAccessState,
     ui::{
         controls::{
-            frost_switch_on_change, primary_button, recessed_input, secondary_button, settings_row,
+            frost_switch_on_change, recessed_input, secondary_button, settings_row,
             settings_section_card, stat_summary_cell, status_dot,
         },
         icons::{PeerIconName, peer_icon},
-        qr::{QrMatrix, qr_code_view},
+        shared::mobile_pairing_panel::{
+            MobilePairingCallbacks, MobilePairingDensity, mobile_pairing_panel,
+        },
         theme::{
             FONT_SIZE_DISPLAY, FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_ROW, StatusTone,
         },
@@ -97,196 +99,36 @@ pub fn remote_settings_view(
 
     let cfg_save_url_cb = Rc::clone(&callbacks.on_update_config);
     let pair_cb = Rc::clone(&callbacks.on_create_pairing);
+    let dispatch_for_pair = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
+    let dispatch_enable = dispatch_for_pair.clone();
+    let dispatch_refresh = dispatch_for_pair.clone();
+    let dispatch_retry = dispatch_for_pair;
 
-    // Build QR pairing card when enabled
-    let pairing_card = if remote.enabled {
-        let mut card = settings_section_card(
-            theme,
-            if zh {
-                "手机扫码配对"
-            } else {
-                "Native Mobile QR Pairing (Local Vector QR)"
-            },
-            Some(
-                if zh {
-                    "请使用手机扫码，并在两端核对 6 位安全指纹。"
-                } else {
-                    "QR matrix is synthesized offline in pure Rust with zero third-party services. Verify the 6-digit fingerprint on both devices."
+    // Build QR pairing card via shared ADR 155 mobile_pairing_panel (Full density)
+    let pairing_card = mobile_pairing_panel(
+        theme,
+        zh,
+        remote.clone(),
+        MobilePairingDensity::Full,
+        MobilePairingCallbacks {
+            on_enable_and_pair: Rc::new(move || {
+                if let Some(send) = &dispatch_enable {
+                    (send.0)(crate::state::AppCommand::EnableRemoteAndCreatePairing);
                 }
-                .to_owned(),
-            ),
-        );
-
-        if let Some(ref pair) = remote.active_pairing {
-            if remote.expires.is_some()
-                && let Some(dispatch) = use_context::<crate::ui::shell_wave4::SettingsDispatch>()
-            {
-                let id = pair.pairing_id.clone();
-                let mounted = Rc::new(std::cell::Cell::new(true));
-                let stop = mounted.clone();
-                cleanup(move || stop.set(false));
-                spawn(async move {
-                    while mounted.get() {
-                        nsh_core::element::timer(std::time::Duration::from_millis(1200)).await;
-                        if !mounted.get() {
-                            break;
-                        }
-                        (dispatch.0)(crate::state::AppCommand::PairingRefresh(id.clone(), None));
-                    }
-                });
-            }
-            let qr_block = match QrMatrix::encode(&pair.uri) {
-                Ok(mat) => qr_code_view(theme, &mat, ((mat.size + 8) as f32 * 2. + 16.).max(168.)),
-                Err(_) => view()
-                    .p(px(12.0))
-                    .rounded(px(RADIUS_ROW))
-                    .bg(p.paper_sunken)
-                    .child(
-                        text(if zh {
-                            "配对信息过长，请减少直连地址后重试。"
-                        } else {
-                            "Too many endpoints for a QR code. Reduce the list and retry."
-                        })
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.state_danger),
-                    ),
-            };
-            card = card.child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(20.0))
-                    .child(qr_block)
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w_0()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                view()
-                                    .p(px(12.0))
-                                    .rounded(px(RADIUS_ROW))
-                                    .bg(p.paper_sunken)
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(
-                                        text(if zh {
-                                            "6 位安全核对指纹"
-                                        } else {
-                                            "6-Digit Security Fingerprint"
-                                        })
-                                        .text_size(px(FONT_SIZE_MICRO))
-                                        .text_color(p.graphite_soft),
-                                    )
-                                    .child(
-                                        text(if pair.fingerprint_6digit.is_empty() {
-                                            if zh {
-                                                "等待扫码"
-                                            } else {
-                                                "Waiting for scan"
-                                            }
-                                            .to_owned()
-                                        } else {
-                                            pair.fingerprint_6digit.clone()
-                                        })
-                                        .text_size(px(FONT_SIZE_DISPLAY))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.graphite_base),
-                                    ),
-                            )
-                            .child(
-                                text(if zh {
-                                    format!("二维码有效期为 {} 秒", pair.expires_in_secs)
-                                } else {
-                                    format!("QR code valid for {}s", pair.expires_in_secs)
-                                })
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .text_color(p.graphite_fade),
-                            )
-                            .child(secondary_button(
-                                theme,
-                                if zh {
-                                    "重新生成二维码"
-                                } else {
-                                    "Regenerate QR"
-                                },
-                                Some(PeerIconName::Refresh),
-                                move || pair_cb(),
-                            )),
-                    ),
-            );
-            if let Some(cid) = remote.confirmation.clone()
-                && !pair.fingerprint_6digit.is_empty()
-                && let Some(dispatch) = use_context::<crate::ui::shell_wave4::SettingsDispatch>()
-            {
-                let id = pair.pairing_id.clone();
-                let fp = pair.fingerprint_6digit.clone();
-                let sent = signal(false);
-                let decide = move |approve| {
-                    let (id, cid, fp, send) =
-                        (id.clone(), cid.clone(), fp.clone(), dispatch.0.clone());
-                    move || {
-                        if !sent.get_untracked() {
-                            sent.set(true);
-                            send(crate::state::AppCommand::PairingRefresh(
-                                id.clone(),
-                                Some((cid.clone(), fp.clone(), approve)),
-                            ));
-                        }
-                    }
-                };
-                card=card.child(text(if zh{"请核对手机与本机的指纹。设备名称将在配对完成后显示。"}else{"Check that the phone and host fingerprints match. The device name appears after pairing."}).text_size(px(FONT_SIZE_META)).text_color(p.graphite_base))
-                    .child(view().flex_row().gap(px(8.)).child(primary_button(theme,if zh{"确认配对"}else{"Confirm pairing"},None,decide(true))).child(secondary_button(theme,if zh{"拒绝"}else{"Reject"},None,decide(false))));
-            }
-        } else {
-            card = card.child(settings_row(
-                theme,
-                if zh {
-                    "生成新的配对二维码"
-                } else {
-                    "Create pairing QR"
-                },
-                Some(
-                    if zh {
-                        "每次配对生成一次性短期令牌与 6 位安全指纹"
-                    } else {
-                        "Generates a one-time short-lived token and 6-digit fingerprint"
-                    }
-                    .to_owned(),
-                ),
-                primary_button(
-                    theme,
-                    if zh {
-                        "生成配对二维码"
-                    } else {
-                        "Generate QR"
-                    },
-                    Some(PeerIconName::QrCode),
-                    move || pair_cb(),
-                ),
-            ));
-        }
-        card
-    } else {
-        settings_section_card(
-            theme,
-            if zh {
-                "当前已关闭 · 零端口监听"
-            } else {
-                "Disabled · Zero Listening Ports"
-            },
-            Some(
-                if zh {
-                    "按最小暴露原则，远程访问默认关闭且不绑定任何本机网络端口。开启后才按需建立配对会话。"
-                } else {
-                    "By default, remote access is OFF with zero bound local sockets until explicitly enabled."
+            }),
+            on_create_pairing: pair_cb,
+            on_refresh_pairing: Rc::new(move |id, confirm| {
+                if let Some(send) = &dispatch_refresh {
+                    (send.0)(crate::state::AppCommand::PairingRefresh(id, confirm));
                 }
-                .to_owned(),
-            ),
-        )
-    };
+            }),
+            on_retry_hydrate: Rc::new(move || {
+                if let Some(send) = &dispatch_retry {
+                    (send.0)(crate::state::AppCommand::HydrateWave4Domains);
+                }
+            }),
+        },
+    );
 
     // Paired devices card
     let mut devices_card = settings_section_card(

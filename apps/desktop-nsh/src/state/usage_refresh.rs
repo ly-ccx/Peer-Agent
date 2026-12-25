@@ -15,9 +15,15 @@ pub(crate) fn start(rpc: PeerRpcClient, bridge: Arc<RuntimeBridge>, force: bool)
         return;
     }
     let generation = bridge.usage_generation.fetch_add(1, Ordering::Relaxed) + 1;
+    let sync_runtime = bridge.snapshot().settings_state.sync_runtime_quotas;
     bridge.update_snapshot(|s| {
         s.usage_state.quota_loading = true;
         s.usage_state.quota_error = false;
+        if !sync_runtime {
+            s.usage_state
+                .channels
+                .retain(|ch| ch.runtime_kind == "peer");
+        }
         reconcile_budget_cards(&mut s.usage_state, &s.providers);
     });
     let local = bridge.clone();
@@ -37,21 +43,40 @@ pub(crate) fn start(rpc: PeerRpcClient, bridge: Arc<RuntimeBridge>, force: bool)
                     stats.ok().as_ref(),
                     daily.ok().as_ref(),
                 );
+                if !s.settings_state.sync_runtime_quotas {
+                    s.usage_state
+                        .channels
+                        .retain(|ch| ch.runtime_kind == "peer");
+                }
                 s.usage_state.quota_error |= failed;
             }
         });
     });
     tokio::spawn(async move {
         let current = || bridge.usage_generation.load(Ordering::Relaxed) == generation;
-        let providers = bridge.snapshot().providers;
+        let snap = bridge.snapshot();
+        let sync_runtime = snap.settings_state.sync_runtime_quotas;
+        let providers = snap.providers;
         let mut tasks = tokio::task::JoinSet::new();
-        for provider in std::iter::once(None).chain(
+        let provider_targets: Vec<Option<crate::rpc::LlmProviderRecord>> = if sync_runtime {
+            std::iter::once(None)
+                .chain(
+                    providers
+                        .iter()
+                        .filter(|p| !p.group_id.is_empty())
+                        .cloned()
+                        .map(Some),
+                )
+                .collect()
+        } else {
             providers
                 .iter()
                 .filter(|p| !p.group_id.is_empty())
                 .cloned()
-                .map(Some),
-        ) {
+                .map(Some)
+                .collect()
+        };
+        for provider in provider_targets {
             let rpc = rpc.clone();
             tasks.spawn(async move {
                 let id = provider.as_ref().map(|p| p.group_id.as_str());

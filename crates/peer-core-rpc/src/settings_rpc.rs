@@ -876,6 +876,14 @@ pub(crate) fn merge_settings_raw(
     let mut update = strip_retired_shortcuts(partial);
     update.remove("memory");
 
+    for bool_key in ["onboardingCompleted", "syncRuntimeQuotas"] {
+        if let Some(val) = update.get(bool_key)
+            && !val.is_boolean()
+        {
+            return Err(RpcError::invalid_params(format!("INVALID_{bool_key}")));
+        }
+    }
+
     if let Some(ip_val) = update.get("inputPrediction").cloned() {
         let normalized = validate_and_normalize_input_prediction(&ip_val)?;
         update.insert("inputPrediction".into(), normalized);
@@ -1838,5 +1846,52 @@ mod snapshot_tests {
             SETTINGS_SCHEMA_VERSION
         );
         assert!(!lock.exists());
+    }
+
+    #[test]
+    fn onboarding_and_quota_sync_fields_validate_and_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+
+        let (_, merged) = merge_settings_raw(
+            home,
+            json!({
+                "onboardingCompleted": true,
+                "syncRuntimeQuotas": false,
+                "customFutureKey": "keep-me"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        assert_eq!(merged["onboardingCompleted"], true);
+        assert_eq!(merged["syncRuntimeQuotas"], false);
+        assert_eq!(merged["customFutureKey"], "keep-me");
+        let reloaded = read_settings(home).unwrap();
+        assert_eq!(reloaded["onboardingCompleted"], true);
+        assert_eq!(reloaded["syncRuntimeQuotas"], false);
+        assert_eq!(reloaded["customFutureKey"], "keep-me");
+        assert_eq!(reloaded["schemaVersion"], SETTINGS_SCHEMA_VERSION);
+
+        let err = merge_settings_raw(
+            home,
+            json!({ "onboardingCompleted": "yes" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("INVALID_onboardingCompleted"));
+
+        let err2 = merge_settings_raw(
+            home,
+            json!({ "syncRuntimeQuotas": 123 })
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap_err();
+        assert!(err2.message.contains("INVALID_syncRuntimeQuotas"));
     }
 }

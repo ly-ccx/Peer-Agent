@@ -79,10 +79,75 @@ pub(super) fn exercise(app: &NSApplication, bridge: &RuntimeBridge) {
     });
     let s = bridge.snapshot();
     eprintln!(
-        "PROBE_HYDRATION policy={} providers={} runtimes={} domain_errors={}",
+        "PROBE_HYDRATION policy={} providers={} runtimes={} domain_errors={} onboarding_completed={:?} view_mode={:?}",
         s.security_state.computer_use_policy.is_some(),
         s.providers.len(),
         s.runtime_catalog.loaded,
-        s.settings_domain_errors.len()
+        s.settings_domain_errors.len(),
+        s.settings_state.onboarding_completed,
+        s.active_view_mode,
+    );
+    // Exercise Settings -> Quick Setup Wizard re-entry and return recovery.
+    bridge.send_worker_command(AppCommand::OpenOnboardingWizard {
+        return_mode: ShellViewMode::SettingsCenter,
+    });
+    wait(&|| bridge.snapshot().active_view_mode == ShellViewMode::Onboarding);
+    let entered = bridge.snapshot().active_view_mode == ShellViewMode::Onboarding;
+    bridge.send_worker_command(AppCommand::CompleteOnboarding);
+    wait(&|| bridge.snapshot().active_view_mode == ShellViewMode::SettingsCenter);
+    let returned = bridge.snapshot().active_view_mode == ShellViewMode::SettingsCenter;
+    eprintln!(
+        "PROBE_ONBOARDING_REENTRY entered={} returned={}",
+        entered, returned
+    );
+}
+
+/// Live-tests fresh-install First-Run Onboarding (Item #758 Live Test A2):
+/// verifies auto-entry to `ShellViewMode::Onboarding`, local Ollama probe, explicit
+/// read-only project discovery, `syncRuntimeQuotas` toggle, and `CompleteOnboarding`.
+pub(super) fn exercise_onboarding_fresh(app: &NSApplication, bridge: &RuntimeBridge) {
+    assert!(bridge.is_embedded_capture());
+    let wait = |ready: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            pump_run_loop(app, Duration::from_millis(120));
+            if ready() || Instant::now() >= deadline {
+                break;
+            }
+        }
+    };
+    wait(&|| bridge.snapshot().active_view_mode == ShellViewMode::Onboarding);
+    let initial_mode = bridge.snapshot().active_view_mode;
+    let initial_completed = bridge.snapshot().settings_state.onboarding_completed;
+    wait(&|| bridge.snapshot().local_ollama.is_some());
+    let ollama_probed = bridge.snapshot().local_ollama.is_some();
+    // Discovery must remain idle until explicitly clicked.
+    let scanned_before_click = bridge.snapshot().discovered_projects.scanned;
+    bridge.send_worker_command(AppCommand::DiscoverLocalProjects);
+    wait(&|| {
+        let s = bridge.snapshot();
+        s.discovered_projects.scanned && !s.discovered_projects.scanning
+    });
+    let after_disc = bridge.snapshot();
+    eprintln!(
+        "PROBE_ONBOARDING_FRESH initial_mode={:?} initial_completed={:?} ollama_probed={} scanned_before_click={} scanned_after_click={} items={} error={:?}",
+        initial_mode,
+        initial_completed,
+        ollama_probed,
+        scanned_before_click,
+        after_disc.discovered_projects.scanned,
+        after_disc.discovered_projects.items.len(),
+        after_disc.discovered_projects.error,
+    );
+    bridge.send_worker_command(AppCommand::CompleteOnboarding);
+    wait(&|| {
+        let s = bridge.snapshot();
+        s.settings_state.onboarding_completed == Some(true)
+            && s.active_view_mode == ShellViewMode::Main
+    });
+    let final_snap = bridge.snapshot();
+    eprintln!(
+        "PROBE_ONBOARDING_COMPLETE completed={:?} final_mode={:?}",
+        final_snap.settings_state.onboarding_completed, final_snap.active_view_mode
     );
 }

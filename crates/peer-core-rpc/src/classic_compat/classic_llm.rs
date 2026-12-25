@@ -144,6 +144,13 @@ pub fn handle_service_templates_list() -> Result<Value, RpcError> {
     Ok(Value::Array(catalog_data::service_templates_list()))
 }
 
+pub async fn handle_local_probe(ctx: &ServerContext) -> Result<Value, RpcError> {
+    let cancel = ctx.peer.shutdown_child_token();
+    let result = peer_runtime::model_config::local_ollama::probe_local_ollama(&cancel).await;
+    serde_json::to_value(result)
+        .map_err(|e| RpcError::internal_error(format!("serialize local ollama probe: {e}")))
+}
+
 /// Pure lock-free read snapshot of all configured providers.
 /// Triggers single-flight background OAuth silent refresh & pricing backfill without blocking.
 pub fn handle_providers_list(ctx: &ServerContext) -> Result<Value, RpcError> {

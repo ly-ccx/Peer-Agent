@@ -740,6 +740,9 @@ async fn save_preferences(
     if prior.system_instructions != next.system_instructions {
         patch["systemInstructions"] = json!(next.system_instructions);
     }
+    if prior.sync_runtime_quotas != next.sync_runtime_quotas {
+        patch["syncRuntimeQuotas"] = json!(next.sync_runtime_quotas);
+    }
     if prior.git_branch_prefix != next.git_branch_prefix
         || prior.default_worktree_base != next.default_worktree_base
         || prior.shortcuts != next.shortcuts
@@ -946,6 +949,13 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             | AppCommand::RevokeVaultRule(_)
             | AppCommand::SetRemoteAccessConfig { .. }
             | AppCommand::RevokeRemoteDevice(_)
+            | AppCommand::EnableRemoteAndCreatePairing
+            | AppCommand::CompleteOnboarding
+            | AppCommand::ProbeLocalOllama
+            | AppCommand::QuickAddProviderAndVerify(_)
+            | AppCommand::DiscoverLocalProjects
+            | AppCommand::BatchCreateProjectBots(_)
+            | AppCommand::SetSyncRuntimeQuotas(_)
     );
     let saving = refresh
         || matches!(
@@ -1340,6 +1350,17 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
         } => {
             let result = if domain == "mcp" {
                 rpc.mcp_oauth_start(&target_id).await
+            } else if matches!(target_id.as_str(), "oauth_chatgpt" | "oauth_grok") {
+                let channel = if target_id == "oauth_grok" {
+                    "grok"
+                } else {
+                    "openai"
+                };
+                rpc.llm_oauth_start(json!({
+                    "authMethod": target_id,
+                    "channelId": channel,
+                }))
+                .await
             } else {
                 rpc.llm_oauth_start(json!({"id":target_id})).await
             };
@@ -1627,6 +1648,374 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 });
             } else {
                 fail("无法创建配对 / Could not create pairing")
+            }
+        }
+        AppCommand::EnableRemoteAndCreatePairing => {
+            let current = bridge.snapshot().remote_access;
+            let expected_rev = match rpc.remote_access_status().await {
+                Ok(latest) if latest.ok != Some(false) => {
+                    latest.revision.unwrap_or(current.revision)
+                }
+                _ => current.revision,
+            };
+            let clean_relay = if current.relay_enabled && !current.relay_url.trim().is_empty() {
+                json!(current.relay_url.trim())
+            } else {
+                Value::Null
+            };
+            let enabled_ok = match rpc
+                .remote_access_set_config(json!({
+                    "expectedRevision": expected_rev,
+                    "enabled": true,
+                    "lanDiscoveryEnabled": true,
+                    "relayUrl": clean_relay,
+                }))
+                .await
+            {
+                Ok(updated) if updated.ok != Some(false) && updated.enabled => {
+                    bridge.update_snapshot(|s| {
+                        let devices = std::mem::take(&mut s.remote_access.devices);
+                        s.remote_access = decode_remote_access_state(Some(&updated), None);
+                        s.remote_access.devices = devices;
+                    });
+                    true
+                }
+                _ => false,
+            };
+            if !enabled_ok {
+                fail("未能开启手机端加密通道，请检查本地网络配置后重试。");
+            } else if let Ok(val) = rpc.remote_access_create_pairing().await
+                && val.ok
+                && !val.uri.is_empty()
+            {
+                let ttl = val.ttl_ms;
+                let pairing_id = val.pairing_id;
+                let uri = val.uri.as_str();
+                let fp = derive_pairing_fingerprint(uri);
+                bridge.update_snapshot(|s| {
+                    s.remote_access.confirmation = None;
+                    s.remote_access.expires = std::time::Instant::now()
+                        .checked_add(std::time::Duration::from_millis(ttl));
+                    s.remote_access.active_pairing = Some(RemotePairingSession {
+                        pairing_id,
+                        uri: uri.to_owned(),
+                        fingerprint_6digit: fp,
+                        expires_in_secs: (val.ttl_ms / 1000) as _,
+                        confirmed: false,
+                    });
+                });
+            } else {
+                fail("加密通道已开启，但未能生成配对二维码，请点击重试。");
+            }
+        }
+        AppCommand::OpenOnboardingWizard { return_mode } => {
+            bridge.update_snapshot(|s| {
+                s.onboarding_reentry = s.settings_state.onboarding_completed == Some(true);
+                s.onboarding_return_mode = return_mode;
+                s.active_view_mode = crate::state::ShellViewMode::Onboarding;
+                s.quick_provider_feedback = None;
+            });
+            bridge.send_ui_command(AppCommand::SetViewMode(
+                crate::state::ShellViewMode::Onboarding,
+            ));
+            Box::pin(hydrate_wave4_domains_rpc(rpc, bridge)).await;
+            bridge.update_snapshot(|s| s.local_ollama_probing = true);
+            let probe = rpc.probe_local_ollama().await.ok();
+            bridge.update_snapshot(|s| {
+                s.local_ollama_probing = false;
+                if let Some(p) = probe {
+                    s.local_ollama = Some(p);
+                }
+            });
+        }
+        AppCommand::CompleteOnboarding => {
+            let return_mode = bridge.snapshot().onboarding_return_mode;
+            bridge.update_snapshot(|s| {
+                s.settings_state.onboarding_completed = Some(true);
+                s.onboarding_reentry = false;
+                s.onboarding_return_mode = crate::state::ShellViewMode::Main;
+                s.active_view_mode = return_mode;
+            });
+            let _ = rpc
+                .update_settings_patch(json!({ "onboardingCompleted": true }))
+                .await;
+            bridge.send_ui_command(AppCommand::SetViewMode(return_mode));
+        }
+        AppCommand::ProbeLocalOllama => {
+            bridge.update_snapshot(|s| s.local_ollama_probing = true);
+            let probe = rpc.probe_local_ollama().await.ok();
+            bridge.update_snapshot(|s| {
+                s.local_ollama_probing = false;
+                if let Some(p) = probe {
+                    s.local_ollama = Some(p);
+                }
+            });
+        }
+        AppCommand::QuickAddProviderAndVerify(input) => {
+            let zh = bridge.snapshot().locale.starts_with("zh");
+            bridge.update_snapshot(|s| {
+                s.quick_provider_feedback = Some(crate::state::QuickProviderFeedback {
+                    pending: true,
+                    ok: false,
+                    message: if zh {
+                        "正在验证连接并保存配置…"
+                    } else {
+                        "Verifying connection…"
+                    }
+                    .into(),
+                });
+            });
+            let legacy_provider = match input.channel_id.as_str() {
+                "anthropic"
+                | "anthropic-compatible"
+                | "glm-coding-plan-cn"
+                | "glm-coding-plan-global"
+                | "minimax-cn"
+                | "minimax-global" => "anthropic",
+                "deepseek" if input.base_url.trim_end_matches('/').ends_with("/anthropic") => {
+                    "anthropic"
+                }
+                "google-ai" => "gemini",
+                _ => "openai",
+            };
+            let mut payload = serde_json::Map::new();
+            payload.insert("name".into(), json!(input.name.trim()));
+            payload.insert("channelId".into(), json!(input.channel_id.trim()));
+            if !input.service_template_id.trim().is_empty() {
+                payload.insert(
+                    "serviceTemplateId".into(),
+                    json!(input.service_template_id.trim()),
+                );
+            }
+            payload.insert("provider".into(), json!(legacy_provider));
+            payload.insert("authMethod".into(), json!("api_key"));
+            if !input.base_url.trim().is_empty() {
+                payload.insert("baseUrl".into(), json!(input.base_url.trim()));
+            }
+            if !input.model.trim().is_empty() {
+                payload.insert("model".into(), json!(input.model.trim()));
+            }
+            if !input.api_key.trim().is_empty() {
+                payload.insert("apiKey".into(), json!(input.api_key.trim()));
+            }
+            match rpc.llm_provider_add(Value::Object(payload)).await {
+                Ok(saved) => {
+                    let group_id = saved
+                        .group_id
+                        .as_deref()
+                        .unwrap_or(saved.id.as_str())
+                        .to_owned();
+                    match rpc.llm_provider_test(&saved.id).await {
+                        Ok(tested) if tested.success => {
+                            refresh_providers_and_catalog(rpc, bridge).await;
+                            bridge.update_snapshot(|s| {
+                                s.quick_provider_feedback =
+                                    Some(crate::state::QuickProviderFeedback {
+                                        pending: false,
+                                        ok: true,
+                                        message: if zh {
+                                            format!("{} 已连通并启用。", input.name.trim())
+                                        } else {
+                                            format!("{} connected and ready.", input.name.trim())
+                                        },
+                                    });
+                            });
+                        }
+                        Ok(tested) => {
+                            let _ = rpc.llm_provider_remove_group(&group_id).await;
+                            refresh_providers_and_catalog(rpc, bridge).await;
+                            let detail = tested
+                                .error
+                                .filter(|e| !e.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    if zh {
+                                        "连接验证失败，请核对密钥或模型名称。".into()
+                                    } else {
+                                        "Verification failed. Check your key or model.".into()
+                                    }
+                                });
+                            bridge.update_snapshot(|s| {
+                                s.quick_provider_feedback =
+                                    Some(crate::state::QuickProviderFeedback {
+                                        pending: false,
+                                        ok: false,
+                                        message: detail,
+                                    });
+                            });
+                        }
+                        Err(err) => {
+                            let _ = rpc.llm_provider_remove_group(&group_id).await;
+                            refresh_providers_and_catalog(rpc, bridge).await;
+                            let msg = crate::state::delivery::error(&err, zh);
+                            bridge.update_snapshot(|s| {
+                                s.quick_provider_feedback =
+                                    Some(crate::state::QuickProviderFeedback {
+                                        pending: false,
+                                        ok: false,
+                                        message: msg,
+                                    });
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = crate::state::delivery::error(&err, zh);
+                    bridge.update_snapshot(|s| {
+                        s.quick_provider_feedback = Some(crate::state::QuickProviderFeedback {
+                            pending: false,
+                            ok: false,
+                            message: msg,
+                        });
+                    });
+                }
+            }
+        }
+        AppCommand::DiscoverLocalProjects => {
+            let zh = bridge.snapshot().locale.starts_with("zh");
+            bridge.update_snapshot(|s| {
+                s.discovered_projects.scanning = true;
+                s.discovered_projects.error = None;
+            });
+            match rpc.discover_local_projects(Some(12)).await {
+                Ok(res) if res.ok => {
+                    bridge.update_snapshot(|s| {
+                        s.discovered_projects = crate::state::OnboardingDiscoveryState {
+                            scanning: false,
+                            scanned: true,
+                            items: res.items,
+                            truncated: res.truncated,
+                            skipped_bound_count: res.skipped_bound_count.unwrap_or(0),
+                            error: None,
+                        };
+                    });
+                }
+                Ok(_) => {
+                    bridge.update_snapshot(|s| {
+                        s.discovered_projects.scanning = false;
+                        s.discovered_projects.scanned = true;
+                        s.discovered_projects.error = Some(
+                            if zh {
+                                "暂时未能读取本机项目目录，请稍后重试或手动选择目录。"
+                            } else {
+                                "Could not scan local project directories. Try again or pick a folder."
+                            }
+                            .into(),
+                        );
+                    });
+                }
+                Err(err) => {
+                    let msg = crate::state::delivery::error(&err, zh);
+                    bridge.update_snapshot(|s| {
+                        s.discovered_projects.scanning = false;
+                        s.discovered_projects.scanned = true;
+                        s.discovered_projects.error = Some(msg);
+                    });
+                }
+            }
+        }
+        AppCommand::BatchCreateProjectBots(drafts) => {
+            if drafts.is_empty() {
+                return;
+            }
+            let total = drafts.len();
+            let start_familiarize = if total > 1 { Some(false) } else { None };
+            bridge.update_snapshot(|s| {
+                s.batch_bot_progress = Some(crate::state::BatchBotCreateOutcome {
+                    in_progress: true,
+                    completed: 0,
+                    total,
+                    created_paths: Vec::new(),
+                    failed_paths: Vec::new(),
+                });
+            });
+            let default_runtime: Option<Value> = {
+                let snap = bridge.snapshot();
+                snap.runtime_directory
+                    .entries
+                    .iter()
+                    .find(|e| e.admitted && e.kind != "peer")
+                    .map(|e| {
+                        json!({
+                            "kind": e.kind,
+                            "instanceId": e.instance_id,
+                        })
+                    })
+            };
+            let mut created_paths = Vec::new();
+            let mut failed_paths = Vec::new();
+            let mut last_ws = String::new();
+            for (idx, draft) in drafts.into_iter().enumerate() {
+                let res = rpc
+                    .create_folder_bot_opts(&draft.display_name, &draft.path, start_familiarize)
+                    .await;
+                match res {
+                    Ok(created) if created.ok && !created.workspace_id.is_empty() => {
+                        let id = created.workspace_id;
+                        last_ws = id.clone();
+                        let mut parts = json!(draft.avatar);
+                        if let Some(obj) = parts.as_object_mut() {
+                            obj.retain(|k, v| {
+                                !v.is_null()
+                                    && matches!(
+                                        k.as_str(),
+                                        "shape" | "color" | "head" | "neck" | "backdrop"
+                                    )
+                            });
+                        }
+                        let mut patch = json!({
+                            "workspaceId": id,
+                            "avatarParts": parts,
+                        });
+                        if let Some(ref rt) = default_runtime {
+                            patch["runtimeBinding"] = rt.clone();
+                        }
+                        let _ = rpc.update_bot_profile(patch).await;
+                        created_paths.push(draft.path);
+                    }
+                    Ok(_) => {
+                        failed_paths.push((draft.path, "创建未确认".into()));
+                    }
+                    Err(err) => {
+                        let msg = crate::state::delivery::error(
+                            &err,
+                            bridge.snapshot().locale.starts_with("zh"),
+                        );
+                        failed_paths.push((draft.path, msg));
+                    }
+                }
+                bridge.update_snapshot(|s| {
+                    s.batch_bot_progress = Some(crate::state::BatchBotCreateOutcome {
+                        in_progress: idx + 1 < total,
+                        completed: idx + 1,
+                        total,
+                        created_paths: created_paths.clone(),
+                        failed_paths: failed_paths.clone(),
+                    });
+                });
+            }
+            if !created_paths.is_empty() {
+                let _ = surfaces::reload_roster(rpc, bridge, &last_ws).await;
+                bridge.update_snapshot(|s| {
+                    s.discovered_projects
+                        .items
+                        .retain(|it| !created_paths.contains(&it.path));
+                });
+            }
+        }
+        AppCommand::SetSyncRuntimeQuotas(enabled) => {
+            bridge.update_snapshot(|s| {
+                s.settings_state.sync_runtime_quotas = enabled;
+                if !enabled {
+                    s.usage_state
+                        .channels
+                        .retain(|ch| ch.runtime_kind == "peer");
+                }
+            });
+            let _ = rpc
+                .update_settings_patch(json!({ "syncRuntimeQuotas": enabled }))
+                .await;
+            if enabled {
+                crate::state::usage_refresh::start(rpc.clone(), bridge.clone(), false);
             }
         }
         AppCommand::RevokeRemoteDevice(device_id) => {
@@ -1935,6 +2324,8 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         memory_preference_learning: true,
         update_channel: UpdateChannelPreference::Beta,
         shortcuts: default_shortcut_bindings(),
+        onboarding_completed: Some(true),
+        sync_runtime_quotas: true,
     };
 
     snapshot.runtime_directory = RuntimeDirectoryState {

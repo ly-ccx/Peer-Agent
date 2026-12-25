@@ -155,6 +155,8 @@ pub fn build_settings_center_callbacks(
     let b_upd_dl = bridge.clone();
     let b_upd_inst = bridge.clone();
     let b_fda = bridge.clone();
+    let b_onboarding = bridge.clone();
+    let b_sync_quotas = bridge.clone();
     let guide = use_context::<super::fda_guide::Guide>().unwrap_or_else(|| {
         super::fda_guide::Guide::new(signal(false), bridge.is_embedded_capture())
     });
@@ -168,6 +170,14 @@ pub fn build_settings_center_callbacks(
             view_mode.set(ShellViewMode::Main);
             work_panel_open.set(true);
             archive_expanded.set(true);
+        }),
+        on_open_onboarding: Rc::new(move || {
+            b_onboarding.send_worker_command(AppCommand::OpenOnboardingWizard {
+                return_mode: ShellViewMode::SettingsCenter,
+            });
+        }),
+        on_toggle_sync_quotas: Rc::new(move |enabled: bool| {
+            b_sync_quotas.send_worker_command(AppCommand::SetSyncRuntimeQuotas(enabled));
         }),
         on_set_theme: Rc::new(move |mode| {
             if let Some(a) = appearance {
@@ -962,6 +972,133 @@ pub(super) fn usage_overlay(
     );
 
     view().child(usage_layer)
+}
+
+/// Builds the typed callback bundle connecting First-Run Onboarding to `shell.rs` & `RuntimeBridge`.
+pub fn build_onboarding_view_callbacks(
+    snapshot: Signal<RuntimeSnapshot>,
+    view_mode: Signal<ShellViewMode>,
+    settings_section: Signal<SettingsSection>,
+    bridge: Arc<RuntimeBridge>,
+) -> crate::ui::onboarding::OnboardingViewCallbacks {
+    let b_complete = bridge.clone();
+    let b_skip = bridge.clone();
+    let b_probe = bridge.clone();
+    let b_install = bridge.clone();
+    let b_save = bridge.clone();
+    let b_login = bridge.clone();
+    let b_copy = bridge.clone();
+    let b_connect = bridge.clone();
+    let b_ollama = bridge.clone();
+    let b_oauth_start = bridge.clone();
+    let b_oauth_cancel = bridge.clone();
+    let b_runtimes = bridge.clone();
+    let b_providers = bridge.clone();
+    let b_discover = bridge.clone();
+    let b_batch = bridge.clone();
+    let b_quotas = bridge.clone();
+    let b_enable_remote = bridge.clone();
+    let b_pair = bridge.clone();
+    let b_refresh_pair = bridge.clone();
+    let b_hydrate = bridge.clone();
+    let b_notice = bridge;
+
+    crate::ui::onboarding::OnboardingViewCallbacks {
+        on_complete: Rc::new(move || {
+            let return_mode = snapshot.with_untracked(|s| s.onboarding_return_mode);
+            view_mode.set(return_mode);
+            b_complete.send_worker_command(AppCommand::CompleteOnboarding);
+        }),
+        on_skip_or_back: Rc::new(move || {
+            let (reentry, return_mode) =
+                snapshot.with_untracked(|s| (s.onboarding_reentry, s.onboarding_return_mode));
+            if reentry {
+                view_mode.set(return_mode);
+                b_skip.update_snapshot(|s| s.active_view_mode = return_mode);
+            } else {
+                view_mode.set(ShellViewMode::Main);
+                b_skip.send_worker_command(AppCommand::CompleteOnboarding);
+            }
+        }),
+        on_probe_instance: Rc::new(move |id| {
+            b_probe.send_worker_command(if id.is_empty() {
+                AppCommand::HydrateWave4Domains
+            } else {
+                AppCommand::ProbeInstance(id)
+            });
+        }),
+        on_install_managed: Rc::new(move |manifest_id, instance_id, revision| {
+            b_install.send_worker_command(AppCommand::InstallManagedRuntime {
+                manifest_id,
+                instance_id,
+                revision,
+            });
+        }),
+        on_save_discovered: Rc::new(move |revision, instance| {
+            b_save.send_worker_command(AppCommand::SaveRuntime { revision, instance });
+        }),
+        on_login_runtime: Rc::new(move |id, manifest, revision, copy| {
+            b_login.send_worker_command(AppCommand::LoginRuntime {
+                id,
+                manifest,
+                revision,
+                copy,
+            });
+        }),
+        on_copy_text: Rc::new(move |text_val| {
+            crate::ui::action_feedback::copy(b_copy.clone(), text_val);
+        }),
+        on_connect_peer_core: Rc::new(move |input| {
+            b_connect.send_worker_command(AppCommand::QuickAddProviderAndVerify(input));
+        }),
+        on_probe_ollama: Rc::new(move || {
+            b_ollama.send_worker_command(AppCommand::ProbeLocalOllama);
+        }),
+        on_start_oauth: Rc::new(move |target_id, flow| {
+            b_oauth_start.send_worker_command(AppCommand::StartOAuthFlow {
+                domain: "llm".to_owned(),
+                target_id,
+                flow,
+            });
+        }),
+        on_cancel_oauth: Rc::new(move |session_id| {
+            b_oauth_cancel.send_worker_command(AppCommand::CancelOAuthFlow { session_id });
+        }),
+        on_open_runtimes_settings: Rc::new(move || {
+            settings_section.set(SettingsSection::Runtimes);
+            view_mode.set(ShellViewMode::SettingsCenter);
+            b_runtimes.send_worker_command(AppCommand::HydrateWave4Domains);
+        }),
+        on_open_providers_settings: Rc::new(move || {
+            settings_section.set(SettingsSection::Providers);
+            view_mode.set(ShellViewMode::SettingsCenter);
+            b_providers.send_worker_command(AppCommand::HydrateWave4Domains);
+        }),
+        on_discover_projects: Rc::new(move || {
+            b_discover.send_worker_command(AppCommand::DiscoverLocalProjects);
+        }),
+        on_batch_create_bots: Rc::new(move |drafts| {
+            b_batch.send_worker_command(AppCommand::BatchCreateProjectBots(drafts));
+        }),
+        on_toggle_sync_quotas: Rc::new(move |enabled| {
+            b_quotas.send_worker_command(AppCommand::SetSyncRuntimeQuotas(enabled));
+        }),
+        on_enable_remote_and_pair: Rc::new(move || {
+            b_enable_remote.send_worker_command(AppCommand::EnableRemoteAndCreatePairing);
+        }),
+        on_create_pairing: Rc::new(move || {
+            b_pair.send_worker_command(AppCommand::CreateRemotePairing);
+        }),
+        on_refresh_pairing: Rc::new(move |id, confirm| {
+            b_refresh_pair.send_worker_command(AppCommand::PairingRefresh(id, confirm));
+        }),
+        on_retry_hydrate: Rc::new(move || {
+            b_hydrate.send_worker_command(AppCommand::HydrateWave4Domains);
+        }),
+        on_notice: Rc::new(move |msg| {
+            b_notice.push_notice(crate::ui::controls::NoticeEvent::info(msg));
+        }),
+    }
 }
 
 #[cfg(test)]

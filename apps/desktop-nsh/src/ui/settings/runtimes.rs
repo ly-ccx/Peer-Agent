@@ -46,6 +46,7 @@ pub struct RuntimesCallbacks {
     pub on_install_managed: Rc<dyn Fn(String, Option<String>, u64)>,
     pub on_release_pool: Rc<dyn Fn()>,
     pub on_open_providers: Rc<dyn Fn()>,
+    pub on_open_onboarding: Rc<dyn Fn()>,
 }
 
 /// Renders the exact `276pt` master list + 100% full-width detail Execution Engines page.
@@ -364,6 +365,7 @@ pub fn runtimes_settings_view(
             )
         }));
 
+    let open_wizard = Rc::clone(&callbacks.on_open_onboarding);
     let header = view()
         .w_full()
         .flex_row()
@@ -385,6 +387,19 @@ pub fn runtimes_settings_view(
                 .items_center()
                 .gap(px(8.))
                 .child(defaults)
+                .child(
+                    secondary_button(
+                        theme,
+                        if zh {
+                            "快速接入向导"
+                        } else {
+                            "Setup wizard"
+                        },
+                        Some(PeerIconName::Bolt),
+                        move || open_wizard(),
+                    )
+                    .test_id("settings-open-onboarding-runtimes"),
+                )
                 .child(
                     secondary_button(
                         theme,

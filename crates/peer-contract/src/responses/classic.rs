@@ -39,6 +39,8 @@ records! {
     BudgetView {revision:String,period_key:String} [config:SpendConfig,local_budget:LocalBudget]
     LocalBudget {group_id:String,period_key:String} [reset_timezone:String,window_start_utc:String,window_end_utc:String,next_reset_at_utc:String,effective_limit_usd:String,limit_source:String,estimated_spend_usd:String,local_delta_spend_usd:String,anchor:SpendAnchor,anchor_active:bool,anchor_expired:bool,source_kind:String,scope_label:String,coverage:String,unpriced_request_count:u64,truncated:bool,percent_used:f64,alert_level:String,pricing_note:String]
     BudgetSaved {revision:String} []
+    #[derive(PartialEq,Eq)] LocalOllamaProbe {reachable:bool,endpoint:String} [models:Vec<LocalOllamaModel>,error_code:String]
+    #[derive(PartialEq,Eq)] LocalOllamaModel {id:String,label:String} [size_bytes:u64,parameter_size:String]
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]

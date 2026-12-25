@@ -39,6 +39,8 @@ pub const OVERLAY_OVERFLOW_MENU: &str = "overflow_menu";
 // Wave 5 OS tray popover & FDA drag guide overlays
 pub const OVERLAY_TRAY_POPOVER: &str = "tray_popover";
 pub const OVERLAY_FDA_GUIDE: &str = "fda_guide";
+// First-run & quick-setup centered onboarding canvas (Item #758)
+pub const OVERLAY_FIRST_RUN_ONBOARDING: &str = "first_run_onboarding";
 
 /// Copy-handle reactive coordinator for native popover/modal airspace occlusion.
 #[derive(Clone, Copy)]

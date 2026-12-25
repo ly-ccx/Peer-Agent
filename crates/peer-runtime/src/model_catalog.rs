@@ -143,7 +143,15 @@ pub(crate) fn project(value: &Value) -> Result<Vec<ModelCatalogEntry>, ModelErro
         let Some(id) = group(&row) else { continue };
         let ready = match text(&row, "authMethod").unwrap_or("api_key") {
             "oauth_chatgpt" | "oauth_grok" => row["oauthConfigured"] == true,
-            "api_key" => row["apiKeyConfigured"] == true,
+            "api_key" => {
+                row["apiKeyConfigured"] == true
+                    || crate::model_config::catalog_data::is_local_no_auth_channel(
+                        text(&row, "channelId")
+                            .or_else(|| text(&row, "provider"))
+                            .unwrap_or_default(),
+                        text(&row, "baseUrl"),
+                    )
+            }
             _ => false,
         };
         if row["enabled"] == false || !ready {

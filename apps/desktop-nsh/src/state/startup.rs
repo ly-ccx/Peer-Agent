@@ -114,6 +114,7 @@ pub(super) fn publish(
     snap: BootstrapSnapshot,
 ) -> Host {
     apply_bootstrap(bridge, snap);
+    crate::state::onboarding_gate::evaluate_after_bootstrap(rpc.clone(), bridge.clone());
     let mut host = Host::default();
     host.begin(rpc, bridge);
     host

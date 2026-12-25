@@ -708,6 +708,64 @@ impl BotAvatarSpec {
     }
 }
 
+/// Seven distinct coat × backdrop pairs rotated for newly hatched project Bots (Item #758).
+/// Always avoids Global Peer's reserved `Silver` + `Indigo` combination.
+pub const PROJECT_AVATAR_ROTATION: &[(CatCoat, CatBgTheme)] = &[
+    (CatCoat::Calico, CatBgTheme::Aqua),
+    (CatCoat::Black, CatBgTheme::Lavender),
+    (CatCoat::Ginger, CatBgTheme::Amber),
+    (CatCoat::Tuxedo, CatBgTheme::Mint),
+    (CatCoat::Siamese, CatBgTheme::Rose),
+    (CatCoat::Blue, CatBgTheme::Coral),
+    (CatCoat::Ragdoll, CatBgTheme::Stone),
+];
+
+/// Assigns `count` visually distinct cat avatars for discovered projects, balancing
+/// against existing bots and never colliding with Global Peer (`Silver` / `Indigo`).
+pub fn assign_distinct_project_avatars(
+    existing_bots: &[crate::rpc::BotListItem],
+    count: usize,
+) -> Vec<BotAvatarSpec> {
+    let mut coat_counts: std::collections::HashMap<CatCoat, usize> =
+        std::collections::HashMap::new();
+    let mut theme_counts: std::collections::HashMap<CatBgTheme, usize> =
+        std::collections::HashMap::new();
+    // Reserve Global Peer's Silver + Indigo pair.
+    *coat_counts.entry(CatCoat::Silver).or_insert(0) += 1;
+    *theme_counts.entry(CatBgTheme::Indigo).or_insert(0) += 1;
+
+    for bot in existing_bots {
+        let spec = crate::rpc::types::BotPresentation::avatar_spec(bot);
+        *coat_counts.entry(spec.coat).or_insert(0) += 1;
+        *theme_counts.entry(spec.theme).or_insert(0) += 1;
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (coat, theme) = PROJECT_AVATAR_ROTATION
+            .iter()
+            .enumerate()
+            .min_by_key(|(idx, (c, t))| {
+                (
+                    coat_counts.get(c).copied().unwrap_or(0),
+                    theme_counts.get(t).copied().unwrap_or(0),
+                    *idx,
+                )
+            })
+            .map(|(_, pair)| *pair)
+            .unwrap_or((CatCoat::Calico, CatBgTheme::Aqua));
+        *coat_counts.entry(coat).or_insert(0) += 1;
+        *theme_counts.entry(theme).or_insert(0) += 1;
+        out.push(BotAvatarSpec {
+            coat,
+            theme,
+            head: CatHeadAccessory::None,
+            neck: CatNeckAccessory::None,
+        });
+    }
+    out
+}
+
 fn fnv1a_utf16(input: &str) -> u32 {
     let mut hash: u32 = 2_166_136_261;
     for unit in input.encode_utf16() {
@@ -1397,6 +1455,43 @@ mod tests {
         assert!(dark.contains("#243150"));
         assert!(light.contains("#F8CA4D"));
         assert!(light.contains("#DCE2E8"));
+    }
+
+    #[test]
+    fn distinct_project_avatar_rotation() {
+        let mut bots = vec![crate::rpc::BotListItem {
+            workspace_id: "ws-global".into(),
+            profile: crate::rpc::BotProfileSummary {
+                display_name: "Peer".into(),
+                kind: crate::rpc::BotKind::Global,
+                avatar: Some(BotAvatarSpec::global_peer().to_model()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let assigned = assign_distinct_project_avatars(&bots, 7);
+        assert_eq!(assigned.len(), 7);
+        let coats: std::collections::HashSet<_> = assigned.iter().map(|s| s.coat).collect();
+        let themes: std::collections::HashSet<_> = assigned.iter().map(|s| s.theme).collect();
+        assert_eq!(coats.len(), 7);
+        assert_eq!(themes.len(), 7);
+        assert!(!coats.contains(&CatCoat::Silver));
+        assert!(!themes.contains(&CatBgTheme::Indigo));
+
+        // Adding one existing Calico/Aqua project Bot shifts the next pick away from Calico/Aqua.
+        bots.push(crate::rpc::BotListItem {
+            workspace_id: "ws-p1".into(),
+            profile: crate::rpc::BotProfileSummary {
+                display_name: "Alpha".into(),
+                kind: crate::rpc::BotKind::Project,
+                avatar: Some(assigned[0].to_model()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let next = assign_distinct_project_avatars(&bots, 1);
+        assert_ne!(next[0].coat, CatCoat::Calico);
+        assert_ne!(next[0].theme, CatBgTheme::Aqua);
     }
 
     #[test]

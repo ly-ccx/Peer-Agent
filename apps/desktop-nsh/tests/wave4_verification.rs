@@ -272,6 +272,8 @@ fn preferences_flush_on_navigation_and_save_on_change() {
         let cbs = SettingsCenterCallbacks {
             on_close: Rc::new(move || c_close.store(true, Ordering::SeqCst)),
             on_open_archive: Rc::new(|| {}),
+            on_open_onboarding: Rc::new(|| {}),
+            on_toggle_sync_quotas: Rc::new(|_| {}),
             on_set_theme: Rc::new(|_| {}),
             on_set_locale: Rc::new(|_| {}),
             on_save_settings: Rc::new(move |next: FullSettingsState| {

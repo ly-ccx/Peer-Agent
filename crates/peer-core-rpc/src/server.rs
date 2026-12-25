@@ -2309,6 +2309,9 @@ impl ServerContext {
             peer_contract::registry::WORKSPACE_LIST => {
                 Box::pin(crate::workspace_rpc::handle_list(self))
             }
+            peer_contract::registry::WORKSPACE_DISCOVER_LOCAL_PROJECTS => Box::pin(
+                crate::workspace_discover::handle_discover_local_projects(self, params),
+            ),
             "workspace.ensure_default" => {
                 Box::pin(crate::workspace_rpc::handle_ensure_default(self))
             }

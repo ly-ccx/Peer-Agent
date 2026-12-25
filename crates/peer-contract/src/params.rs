@@ -863,6 +863,16 @@ pub struct SettingsUpdateParams {
     pub desktop_roster_pins: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop_column_widths: Option<[u16; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub onboarding_completed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_runtime_quotas: Option<bool>,
+}
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceDiscoverParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

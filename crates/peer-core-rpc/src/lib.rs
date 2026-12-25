@@ -57,6 +57,7 @@ mod transport;
 mod vault;
 mod verification;
 mod workspace;
+mod workspace_discover;
 mod workspace_rpc;
 
 pub(crate) use classic::WorkerConversationOutput;

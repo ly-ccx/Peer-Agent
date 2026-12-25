@@ -255,6 +255,10 @@ pub struct FullSettingsState {
     pub memory_preference_learning: bool,
     pub update_channel: UpdateChannelPreference,
     pub shortcuts: Vec<ShortcutBinding>,
+    /// `None` = unset (legacy upgrade or fresh install); `Some(true)` = completed; `Some(false)` = pending.
+    pub onboarding_completed: Option<bool>,
+    /// Whether to synchronize external CLI subscription quotas (5h / weekly). Defaults to `true`.
+    pub sync_runtime_quotas: bool,
 }
 
 impl Default for FullSettingsState {
@@ -278,6 +282,8 @@ impl Default for FullSettingsState {
             memory_preference_learning: true,
             update_channel: UpdateChannelPreference::Auto,
             shortcuts: default_shortcut_bindings(),
+            onboarding_completed: None,
+            sync_runtime_quotas: true,
         }
     }
 }
@@ -1138,6 +1144,12 @@ pub fn apply_settings_json(
             .or_else(|| raw.updates.and_then(|u| u.channel))
         {
             target.update_channel = UpdateChannelPreference::from_api_str(&ch);
+        }
+        if raw.onboarding_completed.is_some() {
+            target.onboarding_completed = raw.onboarding_completed;
+        }
+        if let Some(sync_quotas) = raw.sync_runtime_quotas {
+            target.sync_runtime_quotas = sync_quotas;
         }
     }
     if let Some(rules) = global_rules_val.cloned() {

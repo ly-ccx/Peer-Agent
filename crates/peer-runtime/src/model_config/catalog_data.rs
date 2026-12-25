@@ -109,6 +109,24 @@ pub fn normalize_channel_id(channel_id: &str) -> &str {
     }
 }
 
+/// Returns `true` only for the `ollama` channel targeting a strict local loopback endpoint
+/// (`127.0.0.1` / `localhost` / `::1`) or default loopback when `base_url` is unset (ADR 37 Item #758).
+pub fn is_local_no_auth_channel(channel_id: &str, base_url: Option<&str>) -> bool {
+    if normalize_channel_id(channel_id) != "ollama" {
+        return false;
+    }
+    let Some(raw) = base_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    reqwest::Url::parse(raw).ok().is_some_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && matches!(
+                u.host_str(),
+                Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+            )
+    })
+}
+
 pub fn legacy_provider_for_wire(wire: &str) -> &'static str {
     if wire == "anthropic-messages" {
         "anthropic"
@@ -204,6 +222,7 @@ fn channel_label(id: &str) -> &'static str {
         "anthropic-compatible" => "Anthropic 兼容",
         "google-ai" => "Google AI / Gemini",
         "grok" => GROK_OFFICIAL_NAME,
+        "ollama" => "本机 Ollama",
         _ => "",
     }
 }
@@ -586,6 +605,21 @@ pub fn service_templates_list() -> Vec<Value> {
                     "defaults": { "baseUrl": "https://openrouter.ai/api/v1", "model": "openai/gpt-4o", "hideBaseUrlByDefault": true },
                     "searchAliases": ["openrouter", "open router"],
                     "tags": ["第三方"],
+                }),
+                json!({
+                    "id": "ollama-local",
+                    "brand": "Ollama",
+                    "title": "本机 Ollama",
+                    "description": "本机回环直连，无需 API Key",
+                    "accessCategory": "custom_compatible",
+                    "supportTier": "native",
+                    "channelId": "ollama",
+                    "authMethod": "api_key",
+                    "legacyProvider": "openai",
+                    "defaultWire": "openai-chat",
+                    "defaults": { "baseUrl": "http://127.0.0.1:11434/v1", "model": "qwen3-coder:30b", "hideBaseUrlByDefault": false },
+                    "searchAliases": ["ollama", "local", "本地", "本机"],
+                    "tags": ["本机免密", "本地模型"],
                 }),
                 json!({
                     "id": "openai-compatible",

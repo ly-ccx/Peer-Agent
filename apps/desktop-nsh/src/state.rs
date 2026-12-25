@@ -78,6 +78,7 @@ mod pages;
 mod receipts;
 pub use history::History;
 mod first_paint;
+pub(crate) mod onboarding_gate;
 mod runtime_picks;
 mod startup;
 pub mod subagent_roster;
@@ -99,6 +100,56 @@ pub enum ShellViewMode {
     ResourceWindowPreview,
     /// Full-width 10-section Settings Center (224pt nav + 100% full-width paper card, Wave 4).
     SettingsCenter,
+    /// Full-window centered single-page first-run & quick-setup onboarding flow (Item #758).
+    Onboarding,
+}
+
+/// Draft row for batch-hatching a dedicated project Bot from onboarding discovery (Item #758).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnboardingProjectDraft {
+    pub path: String,
+    pub display_name: String,
+    pub avatar: BotAvatarModel,
+}
+
+/// Client state for explicit `workspace.discover_local_projects` scanning (Item #758).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OnboardingDiscoveryState {
+    pub scanning: bool,
+    pub scanned: bool,
+    pub items: Vec<peer_contract::responses::DiscoveredLocalProject>,
+    pub truncated: bool,
+    pub skipped_bound_count: u32,
+    pub error: Option<String>,
+}
+
+/// Input payload for `AppCommand::QuickAddProviderAndVerify` (Item #758).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickProviderConnectInput {
+    pub service_template_id: String,
+    pub channel_id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+}
+
+/// Structured feedback for inline Peer Core quick-connect in onboarding / engine setup (Item #758).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickProviderFeedback {
+    pub pending: bool,
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Progress and outcome of `AppCommand::BatchCreateProjectBots` (Item #758).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BatchBotCreateOutcome {
+    pub in_progress: bool,
+    pub completed: usize,
+    pub total: usize,
+    pub created_paths: Vec<String>,
+    pub failed_paths: Vec<(String, String)>,
 }
 
 /// Active right-column route inside the main floating shell.
@@ -246,6 +297,15 @@ pub struct RuntimeSnapshot {
     pub settings_saved: Option<std::time::Instant>,
     pub last_error: Option<String>,
     pub ready: bool,
+    // ── Item #758 First-run & Quick-setup Onboarding states ──
+    pub local_ollama: Option<peer_contract::responses::LocalOllamaProbe>,
+    pub local_ollama_probing: bool,
+    pub discovered_projects: OnboardingDiscoveryState,
+    pub quick_provider_feedback: Option<QuickProviderFeedback>,
+    pub batch_bot_progress: Option<BatchBotCreateOutcome>,
+    pub onboarding_reentry: bool,
+    pub onboarding_return_mode: ShellViewMode,
+    pub active_view_mode: ShellViewMode,
 }
 
 impl RuntimeSnapshot {
@@ -387,6 +447,14 @@ impl Default for RuntimeSnapshot {
             settings_saved: None,
             last_error: None,
             ready: false,
+            local_ollama: None,
+            local_ollama_probing: false,
+            discovered_projects: OnboardingDiscoveryState::default(),
+            quick_provider_feedback: None,
+            batch_bot_progress: None,
+            onboarding_reentry: false,
+            onboarding_return_mode: ShellViewMode::Main,
+            active_view_mode: ShellViewMode::Main,
         }
     }
 }
@@ -767,7 +835,18 @@ pub enum AppCommand {
     },
     PairingRefresh(String, Option<(String, String, bool)>),
     CreateRemotePairing,
+    EnableRemoteAndCreatePairing,
     RevokeRemoteDevice(String),
+    // ── Item #758 First-run & Quick-setup Onboarding commands ──
+    OpenOnboardingWizard {
+        return_mode: ShellViewMode,
+    },
+    CompleteOnboarding,
+    ProbeLocalOllama,
+    QuickAddProviderAndVerify(QuickProviderConnectInput),
+    DiscoverLocalProjects,
+    BatchCreateProjectBots(Vec<OnboardingProjectDraft>),
+    SetSyncRuntimeQuotas(bool),
     SetUpdateChannel(UpdateChannelPreference),
     CheckForUpdates,
     ExportRedactedDiagnostics,
@@ -2675,6 +2754,19 @@ impl RuntimeBridge {
                                         if method=="settings.changed" && params["partial"].as_object().is_some_and(|m|m.len()==1 && (m.contains_key("desktopRosterPins")||m.contains_key("desktopColumnWidths"))){
                                             if let Ok(partial) = serde_json::from_value::<peer_contract::responses::UserSettings>(params["partial"].clone()) {
                                                 bridge.update_snapshot(|s| layout::apply(s, &partial));
+                                            }
+                                            continue;
+                                        }
+                                        if method=="settings.changed" && params["partial"].as_object().is_some_and(|m|m.len()==1 && (m.contains_key("onboardingCompleted")||m.contains_key("syncRuntimeQuotas"))){
+                                            if let Ok(partial) = serde_json::from_value::<peer_contract::responses::UserSettings>(params["partial"].clone()) {
+                                                bridge.update_snapshot(|s| {
+                                                    if let Some(v) = partial.onboarding_completed {
+                                                        s.settings_state.onboarding_completed = Some(v);
+                                                    }
+                                                    if let Some(v) = partial.sync_runtime_quotas {
+                                                        s.settings_state.sync_runtime_quotas = v;
+                                                    }
+                                                });
                                             }
                                             continue;
                                         }

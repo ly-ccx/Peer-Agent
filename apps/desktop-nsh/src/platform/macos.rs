@@ -396,6 +396,10 @@ fn run_silent_perf_probe() -> ExitCode {
 
     if env::var("PEER_NSH_PERF_PROBE").as_deref() == Ok("roster") && bridge.snapshot().ready {
         startup_probe::exercise(&app, &bridge);
+    } else if env::var("PEER_NSH_PERF_PROBE").as_deref() == Ok("onboarding_fresh")
+        && bridge.snapshot().ready
+    {
+        startup_probe::exercise_onboarding_fresh(&app, &bridge);
     }
     let idle_hold_secs = env::var("PEER_NSH_IDLE_HOLD_SECS")
         .ok()
@@ -454,6 +458,12 @@ fn run_silent_perf_probe() -> ExitCode {
         "daemonPid": snap.daemon_pid,
         "botCount": snap.bots.len(),
         "groupCount": snap.groups.len(),
+        "activeViewMode": format!("{:?}", snap.active_view_mode),
+        "onboardingCompleted": snap.settings_state.onboarding_completed,
+        "syncRuntimeQuotas": snap.settings_state.sync_runtime_quotas,
+        "readyBrainCount": crate::state::onboarding_gate::ready_brain_count(&snap),
+        "localOllamaProbed": snap.local_ollama.is_some(),
+        "discoveredProjectCount": snap.discovered_projects.items.len(),
         "coreReadyMs": (core_ready_ms * 100.0).round() / 100.0,
         "firstFrameMs": (first_frame_ms * 100.0).round() / 100.0,
         "idleHoldSecs": idle_hold_secs,

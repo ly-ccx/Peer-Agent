@@ -886,6 +886,8 @@ pub fn usage_settings_view(
     zh: bool,
     usage: Memo<UnifiedUsageState>,
     bots: Vec<(String, String)>,
+    sync_runtime_quotas: bool,
+    on_toggle_sync_quotas: Rc<dyn Fn(bool)>,
 ) -> View {
     let period = signal(2usize);
     let engine = signal(None::<String>);
@@ -932,6 +934,8 @@ pub fn usage_settings_view(
         ["5 hours", "Today", "Week", "Month", "All"]
     };
     let p = theme.get().palette();
+    let sync_sig = signal(sync_runtime_quotas);
+    let sync_cb = Rc::clone(&on_toggle_sync_quotas);
     view()
         .w_full()
         .flex_col()
@@ -965,6 +969,21 @@ pub fn usage_settings_view(
                         );
                     },
                 )),
+        )
+        .child(
+            view().w_full().flex_row().items_center().child(
+                crate::ui::controls::native_checkbox_on_change(
+                    theme,
+                    sync_sig,
+                    if zh {
+                        "同步显示已登录引擎的订阅额度与恢复周期（5 小时窗 / 周限额，仅本机读取）"
+                    } else {
+                        "Sync subscription quotas & reset windows for signed-in engines (local read-only)"
+                    },
+                    Rc::new(move |next| sync_cb(next)),
+                )
+                .test_id("usage-sync-runtime-quotas-checkbox"),
+            ),
         )
         .child(
             view()

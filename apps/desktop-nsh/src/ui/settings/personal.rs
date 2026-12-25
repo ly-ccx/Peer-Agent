@@ -85,6 +85,7 @@ pub fn general_settings_view(
     locale_cb: Rc<dyn Fn(String)>,
     on_save: Rc<dyn Fn(FullSettingsState)>,
     on_open_archive: Rc<dyn Fn()>,
+    on_open_onboarding: Rc<dyn Fn()>,
 ) -> View {
     let p = theme.get().palette();
     let cur = draft.get_untracked();
@@ -101,6 +102,7 @@ pub fn general_settings_view(
 
     let save_cb = Rc::clone(&on_save);
     let archive_cb = Rc::clone(&on_open_archive);
+    let onboarding_cb = Rc::clone(&on_open_onboarding);
 
     view()
         .w_full()
@@ -339,6 +341,33 @@ pub fn general_settings_view(
                     Some(PeerIconName::Archive),
                     move || archive_cb(),
                 ),
+            ))
+            .child(settings_row(
+                theme,
+                if zh {
+                    "快速接入向导"
+                } else {
+                    "Quick setup wizard"
+                },
+                Some(
+                    if zh {
+                        "重新打开初次引导页，集中接入执行引擎、常用项目与手机扫码"
+                    } else {
+                        "Reopen the setup wizard to connect engines, projects, and mobile pairing"
+                    }
+                    .to_owned(),
+                ),
+                secondary_button(
+                    theme,
+                    if zh {
+                        "打开引导向导"
+                    } else {
+                        "Open setup wizard"
+                    },
+                    Some(PeerIconName::Bolt),
+                    move || onboarding_cb(),
+                )
+                .test_id("settings-open-onboarding-general"),
             )),
         )
 }

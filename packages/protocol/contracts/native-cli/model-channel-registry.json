@@ -726,6 +726,35 @@
         "toolUse": true,
         "temperature": true
       }
+    },
+    {
+      "id": "ollama",
+      "defaultWire": "openai-chat",
+      "allowedWires": [
+        "openai-chat"
+      ],
+      "defaults": {
+        "baseUrl": "http://127.0.0.1:11434/v1",
+        "model": "qwen3-coder:30b"
+      },
+      "authMethods": {
+        "api_key": {
+          "wire": "openai-chat"
+        }
+      },
+      "headers": {},
+      "capabilities": {
+        "reasoning": {
+          "supported": false,
+          "paramStyle": "none",
+          "effortLevels": [],
+          "defaultEffort": "default"
+        },
+        "promptCache": false,
+        "vision": false,
+        "toolUse": true,
+        "temperature": true
+      }
     }
   ],
   "protectedHeaders": [

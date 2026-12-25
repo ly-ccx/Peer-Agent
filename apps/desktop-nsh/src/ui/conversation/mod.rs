@@ -489,6 +489,59 @@ pub fn bot_conversation_view(
                     bot.workspace_id.clone(),
                     None,
                 ))
+                .child(dynamic(move || {
+                    let fields = live?;
+                    let show = fields.live.with(|s| {
+                        s.ready
+                            && !s.runtime_directory.entries.is_empty()
+                            && crate::state::onboarding_gate::ready_brain_count(s) == 0
+                    });
+                    if !show {
+                        return None;
+                    }
+                    let p = theme.get().palette();
+                    let dispatch = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
+                    Some(
+                        view()
+                            .test_id("conversation-zero-brain-pill")
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(crate::ui::theme::RADIUS_SHEET))
+                            .border_curve(crate::ui::theme::CURVE)
+                            .bg(p.paper_sunken)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                text(if zh {
+                                    "还未接入执行大脑，接入任意引擎或模型即可开始对话。"
+                                } else {
+                                    "No execution brain connected yet. Connect an engine or model to start."
+                                })
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(crate::ui::theme::FONT_SIZE_META))
+                                .text_color(p.graphite_soft),
+                            )
+                            .child(
+                                crate::ui::controls::secondary_button(
+                                    theme,
+                                    if zh { "快速接入" } else { "Quick setup" },
+                                    Some(crate::ui::icons::PeerIconName::Bolt),
+                                    move || {
+                                        if let Some(ref d) = dispatch {
+                                            (d.0)(crate::state::AppCommand::OpenOnboardingWizard {
+                                                return_mode: crate::state::ShellViewMode::Main,
+                                            });
+                                        }
+                                    },
+                                )
+                                .test_id("conversation-zero-brain-setup-btn"),
+                            ),
+                    )
+                }))
                 .child(composer),
         );
 

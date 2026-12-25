@@ -425,6 +425,7 @@ async fn r30_project_bot_main_chat_opens_real_core_documents_without_cached_rost
             kind: "folder".into(),
             display_name: "Link".into(),
             folder_path: Some(root.to_string_lossy().into_owned()),
+            start_familiarize: None,
         })
         .await
         .unwrap();

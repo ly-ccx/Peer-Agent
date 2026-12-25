@@ -36,6 +36,7 @@ use crate::params::*;
 endpoints! {
 ClassicConversationsList CLASSIC_CONVERSATIONS_LIST "classic.conversations.list" ClassicConversationsListParams => Vec<ConversationMeta>;
 ClassicLlmCatalog CLASSIC_LLM_CATALOG "classic.llm.catalog" Empty => Vec<crate::model_catalog::ModelCatalogEntry>;
+ClassicLlmLocalProbe CLASSIC_LLM_LOCAL_PROBE "classic.llm.local.probe" Empty => LocalOllamaProbe;
 ClassicLlmModelsList CLASSIC_LLM_MODELS_LIST "classic.llm.models.list" ClassicLlmModelsListParams => ModelsResult;
 ClassicLlmOauthCancel CLASSIC_LLM_OAUTH_CANCEL "classic.llm.oauth.cancel" ClassicLlmOauthCancelParams => OAuthCancelResult;
 ClassicLlmOauthPending CLASSIC_LLM_OAUTH_PENDING "classic.llm.oauth.pending" Empty => Option<OAuthEvent>;
@@ -179,6 +180,7 @@ VaultRulesList VAULT_RULES_LIST "vault.rules.list" VaultRulesListParams => Vault
 VaultRulesRevoke VAULT_RULES_REVOKE "vault.rules.revoke" VaultRulesRevokeParams => RuleRevocation;
 VaultSummary VAULT_SUMMARY "vault.summary" Empty => VaultOverview;
 WorkspaceList WORKSPACE_LIST "workspace.list" Empty => WorkspaceDirectory;
+WorkspaceDiscoverLocalProjects WORKSPACE_DISCOVER_LOCAL_PROJECTS "workspace.discover_local_projects" WorkspaceDiscoverParams => WorkspaceDiscoveryResult;
 AttachmentsIngestPath ATTACHMENTS_INGEST_PATH "attachments.ingest_path" IngestAttachmentParams => IngestAttachmentResult;
 ClassicChatReattach CLASSIC_CHAT_REATTACH "classic.chat.reattach" ClassicChatReattachParams => Option<ClassicChatReattachResult>;
 ClassicConversationsGet CLASSIC_CONVERSATIONS_GET "classic.conversations.get" ClassicConversationGetParams => Option<ClassicConversationWindow>;

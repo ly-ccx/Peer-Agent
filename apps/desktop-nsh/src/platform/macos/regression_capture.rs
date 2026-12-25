@@ -2,6 +2,10 @@
 use super::*;
 pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
     let (paper, dark) = match suite {
+        "r45e-first-run-onboarding" => (
+            "r45e-first-run-onboarding-paper-2x.png",
+            "r45e-first-run-onboarding-obsidian-2x.png",
+        ),
         "r45-native-back-to-bottom" => (
             "r45-native-back-to-bottom-paper-2x.png",
             "r45-native-back-to-bottom-obsidian-2x.png",
@@ -568,7 +572,9 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
             key,
             file,
             theme,
-            mode: if settings {
+            mode: if suite == "r45e-first-run-onboarding" {
+                ShellViewMode::Onboarding
+            } else if settings {
                 ShellViewMode::SettingsCenter
             } else {
                 ShellViewMode::Main
@@ -712,6 +718,10 @@ fn scene(suite: &str) -> &str {
 }
 pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
     let suite = scene(suite);
+    if suite == "r45e-first-run-onboarding" {
+        prepare_r45e_first_run_onboarding(s);
+        return;
+    }
     if suite == "r45-native-matter-wide-expanded" {
         prepare_r45_matter_wide_expanded(s, dir);
         return;
@@ -3042,4 +3052,170 @@ pub(crate) fn r45_usage_activity_fixture(window: Option<&str>) -> serde_json::Va
             "trend": trend
         }
     })
+}
+
+fn prepare_r45e_first_run_onboarding(s: &mut crate::state::RuntimeSnapshot) {
+    use crate::rpc::{
+        RemoteAccessState, RuntimeDirectoryEntry, RuntimeDirectoryState, settings::InstallGuide,
+    };
+    use crate::state::OnboardingDiscoveryState;
+    use peer_contract::responses::{DiscoveredLocalProject, LocalOllamaModel, LocalOllamaProbe};
+
+    s.ready = true;
+    s.locale = "zh-CN".into();
+    s.onboarding_reentry = false;
+    s.onboarding_return_mode = ShellViewMode::Main;
+    s.active_view_mode = ShellViewMode::Onboarding;
+    s.settings_state.onboarding_completed = None;
+    s.settings_state.sync_runtime_quotas = true;
+
+    let mut guides = std::collections::BTreeMap::new();
+    guides.insert(
+        "claude_code".into(),
+        InstallGuide {
+            login_hint: Some("claude auth login".into()),
+            command: Some("npm install -g @anthropic-ai/claude-code".into()),
+            ..Default::default()
+        },
+    );
+    guides.insert(
+        "antigravity_acp".into(),
+        InstallGuide {
+            login_hint: Some("agy login".into()),
+            command: Some("agy login".into()),
+            ..Default::default()
+        },
+    );
+
+    s.runtime_directory = RuntimeDirectoryState {
+        revision: 7,
+        entries: vec![
+            RuntimeDirectoryEntry {
+                instance_id: "codex-default".into(),
+                kind: "codex".into(),
+                acp_product_id: Some("codex".into()),
+                display_name: "Codex".into(),
+                version_label: "v0.42.0".into(),
+                status_label: "ChatGPT Pro 订阅已就绪".into(),
+                admitted: true,
+                is_default: true,
+                probe_state: "ready".into(),
+                ..Default::default()
+            },
+            RuntimeDirectoryEntry {
+                instance_id: "claude-default".into(),
+                kind: "claude_code".into(),
+                acp_product_id: Some("claude_code".into()),
+                display_name: "Claude Code".into(),
+                version_label: "v2.0.14".into(),
+                status_label: "等待本机授权登录".into(),
+                admitted: false,
+                probe_state: "auth_required".into(),
+                command_preview: Some("claude auth login".into()),
+                ..Default::default()
+            },
+            RuntimeDirectoryEntry {
+                instance_id: "agy-default".into(),
+                kind: "antigravity_acp".into(),
+                acp_product_id: Some("antigravity_acp".into()),
+                display_name: "Antigravity / Gemini CLI".into(),
+                version_label: "v1.6.4".into(),
+                status_label: "待完成账号登录".into(),
+                admitted: false,
+                probe_state: "auth_required".into(),
+                command_preview: Some("agy login".into()),
+                ..Default::default()
+            },
+            RuntimeDirectoryEntry {
+                instance_id: "peer-builtin".into(),
+                kind: "peer".into(),
+                display_name: "Peer Core".into(),
+                is_builtin: true,
+                admitted: false,
+                ..Default::default()
+            },
+            RuntimeDirectoryEntry {
+                instance_id: "opencode-local".into(),
+                kind: "opencode".into(),
+                acp_product_id: Some("opencode".into()),
+                display_name: "OpenCode".into(),
+                status_label: "未配置".into(),
+                probe_state: "missing".into(),
+                cli_missing: true,
+                ..Default::default()
+            },
+            RuntimeDirectoryEntry {
+                instance_id: "cursor-local".into(),
+                kind: "cursor_agent".into(),
+                acp_product_id: Some("cursor_agent".into()),
+                display_name: "Cursor Agent".into(),
+                status_label: "未配置".into(),
+                probe_state: "missing".into(),
+                cli_missing: true,
+                ..Default::default()
+            },
+        ],
+        guides,
+        ..Default::default()
+    };
+
+    s.local_ollama = Some(LocalOllamaProbe {
+        reachable: true,
+        endpoint: "http://127.0.0.1:11434".into(),
+        models: Some(vec![
+            LocalOllamaModel {
+                id: "qwen3:14b".into(),
+                label: "qwen3:14b".into(),
+                size_bytes: Some(9_000_000_000),
+                parameter_size: Some("14B".into()),
+            },
+            LocalOllamaModel {
+                id: "llama3.2:latest".into(),
+                label: "llama3.2:latest".into(),
+                size_bytes: Some(2_000_000_000),
+                parameter_size: Some("3B".into()),
+            },
+        ]),
+        error_code: None,
+    });
+
+    s.discovered_projects = OnboardingDiscoveryState {
+        scanning: false,
+        scanned: true,
+        items: vec![
+            DiscoveredLocalProject {
+                path: "/Users/demo/Projects/Peer-Agent".into(),
+                display_path: "~/Projects/Peer-Agent".into(),
+                name: "Peer-Agent".into(),
+                is_git_repo: true,
+                sources: vec!["codex".into(), "git_root".into()],
+                last_active_ms: Some(1_798_165_000_000),
+            },
+            DiscoveredLocalProject {
+                path: "/Users/demo/Projects/Peer-Knowledge".into(),
+                display_path: "~/Projects/Peer-Knowledge".into(),
+                name: "Peer-Knowledge".into(),
+                is_git_repo: true,
+                sources: vec!["git_root".into()],
+                last_active_ms: Some(1_798_160_000_000),
+            },
+            DiscoveredLocalProject {
+                path: "/Users/demo/Code/studio-app".into(),
+                display_path: "~/Code/studio-app".into(),
+                name: "studio-app".into(),
+                is_git_repo: true,
+                sources: vec!["claude".into(), "git_root".into()],
+                last_active_ms: Some(1_798_155_000_000),
+            },
+        ],
+        truncated: false,
+        skipped_bound_count: 0,
+        error: None,
+    };
+
+    s.remote_access = RemoteAccessState {
+        enabled: false,
+        unavailable: false,
+        ..Default::default()
+    };
 }

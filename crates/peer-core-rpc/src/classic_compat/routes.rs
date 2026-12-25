@@ -314,6 +314,9 @@ impl ServerContext {
             peer_contract::registry::CLASSIC_LLM_CATALOG => {
                 ready_rpc(classic_llm::handle_catalog(self))
             }
+            peer_contract::registry::CLASSIC_LLM_LOCAL_PROBE => {
+                Box::pin(classic_llm::handle_local_probe(self))
+            }
             "classic.llm.complete" => Box::pin(classic_llm::handle_complete(self, params)),
             "classic.llm.quota" => Box::pin(classic_llm::handle_quota(self, params)),
             "classic.llm.channels.list" => ready_rpc(classic_llm::handle_channels_list()),

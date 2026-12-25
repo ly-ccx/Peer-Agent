@@ -699,6 +699,13 @@ fn example(name: &str) -> Value {
         }
         "ResolveDocumentResult" => json!({"ok":true,"target":"/tmp/a","root":"/tmp"}),
         "ReadImageDataUrlResult" => json!({"ok":true,"dataUrl":"data:image/png;base64,AA=="}),
+        "LocalOllamaProbe" => {
+            json!({"reachable":true,"endpoint":"http://127.0.0.1:11434/v1","models":[{"id":"qwen3-coder:30b","label":"qwen3-coder:30b (30B)","sizeBytes":18500000000u64,"parameterSize":"30B"}]})
+        }
+        "WorkspaceDiscoverParams" => json!({"limit":12}),
+        "WorkspaceDiscoveryResult" => {
+            json!({"ok":true,"items":[{"path":"/Users/demo/Projects/app","displayPath":"~/Projects/app","name":"app","isGitRepo":true,"sources":["codex","git_root"],"lastActiveMs":1798165183000u64}],"truncated":false,"skippedBoundCount":1})
+        }
         _ => panic!("Missing fixture for {name}"),
     }
 }

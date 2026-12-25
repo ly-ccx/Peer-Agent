@@ -355,6 +355,38 @@ pub struct ExecutionContract {
     pub grant_origin: String,
 }
 
+/// A single safely discovered local project candidate for first-run onboarding (Item #758).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DiscoveredLocalProject {
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
+    pub path: String,
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
+    pub display_path: String,
+    #[serde(default, deserialize_with = "crate::lenient::null_string")]
+    pub name: String,
+    #[serde(default, deserialize_with = "crate::lenient::lenient_bool")]
+    pub is_git_repo: bool,
+    #[serde(default, deserialize_with = "crate::lenient::null_vec_string")]
+    pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active_ms: Option<u64>,
+}
+
+/// Bounded read-only result of `workspace.discover_local_projects` (Item #758).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WorkspaceDiscoveryResult {
+    #[serde(default, deserialize_with = "crate::lenient::lenient_bool")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "crate::lenient::null_vec")]
+    pub items: Vec<DiscoveredLocalProject>,
+    #[serde(default, deserialize_with = "crate::lenient::lenient_bool")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_bound_count: Option<u32>,
+}
+
 #[test]
 fn polymorphic_shapes() {
     for raw in crate::lenient::SHAPES {

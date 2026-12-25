@@ -589,15 +589,21 @@ async fn post_json(
     cancel: &CancellationToken,
 ) -> Result<(u16, Url, String), String> {
     let url = Url::parse(url_str).map_err(|e| format!("invalid_url: {e}"))?;
-    let client = network
+    let is_loopback = matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+    );
+    let mut builder = network
         .prepare(&url, cancel)
         .await
         .map_err(|e| e.0.to_owned())?
         .builder
         .connect_timeout(Duration::from_secs(5))
-        .timeout(TEST_TIMEOUT)
-        .build()
-        .map_err(|e| format!("network_error: {e}"))?;
+        .timeout(TEST_TIMEOUT);
+    if is_loopback {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().map_err(|e| format!("network_error: {e}"))?;
     let bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
     let req = client
         .post(url.clone())
@@ -693,12 +699,24 @@ pub async fn test_connection(
         let status = derive_oauth_status(&item, now_ms());
         resolve_subscription_test_result(status.as_ref(), model, id, config_version)
     } else {
-        let api_key_secret = read_group_api_key(home, &gid, cancel).await.ok().flatten();
-        let api_key = api_key_secret
-            .as_ref()
-            .map(|s| s.expose().to_owned())
-            .unwrap_or_default();
-        if api_key.is_empty() {
+        let inferred_channel = super::catalog_data::infer_channel_id(&item);
+        let local_no_auth = super::catalog_data::is_local_no_auth_channel(
+            &inferred_channel,
+            item.get("baseUrl").and_then(Value::as_str),
+        );
+        let api_key = if local_no_auth
+            && item.get("apiKeyConfigured").and_then(Value::as_bool) != Some(true)
+        {
+            String::new()
+        } else {
+            read_group_api_key(home, &gid, cancel)
+                .await
+                .ok()
+                .flatten()
+                .map(|s| s.expose().to_owned())
+                .unwrap_or_default()
+        };
+        if api_key.is_empty() && !local_no_auth {
             let mut raw = Map::new();
             raw.insert("success".into(), json!(false));
             raw.insert("error".into(), json!("API key not configured"));

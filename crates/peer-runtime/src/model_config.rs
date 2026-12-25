@@ -18,6 +18,7 @@ mod channel;
 pub use channel::supports_fast_channel;
 pub mod connectivity;
 pub mod crud;
+pub mod local_ollama;
 pub mod models_catalog;
 mod transaction;
 #[cfg(test)]
@@ -118,6 +119,7 @@ pub struct ResolvedNativeModel {
     pub model: String,
     pub credential_key: String,
     pub key_configured: bool,
+    pub local_no_auth: bool,
     pub wire: Wire,
     pub provider: String,
     pub generation: GenerationOptions,
@@ -286,6 +288,14 @@ fn resolve_with_context(
         .clone()
         .unwrap_or_else(|| "api_key".into());
     let oauth = auth_method != "api_key";
+    let channel_id = m
+        .get("channelId")
+        .or_else(|| c.get("channelId"))
+        .or_else(|| c.get("provider"))
+        .and_then(Value::as_str)
+        .unwrap_or(&resolved.provider);
+    let local_no_auth =
+        !oauth && catalog_data::is_local_no_auth_channel(channel_id, Some(&resolved.endpoint));
     Ok(ResolvedNativeModel {
         context_window: session_window
             .or(resolved.context_window_override)
@@ -309,6 +319,7 @@ fn resolve_with_context(
         } else {
             c["apiKeyConfigured"] == true || m["apiKeyConfigured"] == true
         },
+        local_no_auth,
         auth_method,
         wire: resolved.wire,
         provider: resolved.provider,

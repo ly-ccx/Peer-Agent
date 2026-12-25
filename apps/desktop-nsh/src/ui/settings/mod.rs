@@ -71,6 +71,8 @@ pub enum NavigationTarget {
 pub struct SettingsCenterCallbacks {
     pub on_close: Rc<dyn Fn()>,
     pub on_open_archive: Rc<dyn Fn()>,
+    pub on_open_onboarding: Rc<dyn Fn()>,
+    pub on_toggle_sync_quotas: Rc<dyn Fn(bool)>,
     pub on_set_theme: Rc<dyn Fn(crate::rpc::SettingsAppearanceMode)>,
     pub on_set_locale: Rc<dyn Fn(String)>,
     pub on_save_settings: Rc<dyn Fn(FullSettingsState)>,
@@ -535,6 +537,7 @@ pub fn settings_center_view(
                                     Rc::clone(&cbs_content.on_set_locale),
                                     save.clone(),
                                     Rc::clone(&cbs_content.on_open_archive),
+                                    Rc::clone(&cbs_content.on_open_onboarding),
                                 ),
                                 SettingsSection::Appearance => appearance_settings_view(
                                     theme,
@@ -595,6 +598,9 @@ pub fn settings_center_view(
                                                     SettingsSection::Providers,
                                                 ));
                                             }),
+                                            on_open_onboarding: Rc::clone(
+                                                &cbs_content.on_open_onboarding,
+                                            ),
                                         },
                                     )
                                 }
@@ -638,6 +644,8 @@ pub fn settings_center_view(
                                         .iter()
                                         .map(|b| (b.bot_id.clone(), b.profile.display_name.clone()))
                                         .collect(),
+                                    snap.settings_state.sync_runtime_quotas,
+                                    Rc::clone(&cbs_content.on_toggle_sync_quotas),
                                 ),
                                 SettingsSection::Rules => security_settings_view(
                                     theme,
@@ -795,6 +803,8 @@ mod r45_settings_banner_tests {
         SettingsCenterCallbacks {
             on_close: Rc::new(|| {}),
             on_open_archive: Rc::new(|| {}),
+            on_open_onboarding: Rc::new(|| {}),
+            on_toggle_sync_quotas: Rc::new(|_| {}),
             on_set_theme: Rc::new(|_| {}),
             on_set_locale: Rc::new(|_| {}),
             on_save_settings: Rc::new(|_| {}),

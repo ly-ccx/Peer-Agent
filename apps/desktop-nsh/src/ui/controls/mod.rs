@@ -34,9 +34,9 @@ pub use row::{PeerSelectableRow, RowDensity, RowSurface};
 
 // Peer Native OS Design System aliases (ADR 174, Item #739).
 pub use self::{
-    frost_checkbox as native_checkbox, frost_slider as native_slider,
-    frost_switch as native_switch, frost_switch_on_change as native_switch_on_change,
-    raised_section_card as native_section_card,
+    frost_checkbox as native_checkbox, frost_checkbox_on_change as native_checkbox_on_change,
+    frost_slider as native_slider, frost_switch as native_switch,
+    frost_switch_on_change as native_switch_on_change, raised_section_card as native_section_card,
 };
 
 use std::rc::Rc;
@@ -500,6 +500,23 @@ pub fn frost_switch_on_change(
                 .text_size(px(FONT_SIZE_META))
                 .text_color(move || theme.get().palette().graphite_base),
         )
+}
+
+/// Frost v2 boolean checkbox with `on_change(next_checked)` notification.
+pub fn frost_checkbox_on_change(
+    theme: Signal<FrostTheme>,
+    checked: Signal<bool>,
+    label_text: impl Into<String>,
+    on_change: Rc<dyn Fn(bool)>,
+) -> View {
+    let prev = std::cell::Cell::new(checked.get_untracked());
+    effect(move || {
+        let next = checked.get();
+        if prev.replace(next) != next {
+            on_change(next);
+        }
+    });
+    frost_checkbox(theme, checked, label_text)
 }
 
 /// Frost v2 boolean checkbox (`boolean-controls/Checkbox.tsx` 1:1):
