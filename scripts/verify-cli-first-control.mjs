@@ -356,7 +356,16 @@ async function transport(binary,box,env){
         for await (const chunk of req) raw += chunk;
         const { method, params, id } = JSON.parse(raw);
         if (method === 'initialize') {
-          return res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: '2025-06-18', peerCommands: ['matter_list'], peerInputRoot: box } }));
+          return res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              protocolVersion: '2025-06-18',
+              peerCommands: ['matter_list'],
+              peerInputRoot: box,
+              peerHelp: { name: 'matter_list', inputSchema: { properties: {} } },
+            },
+          }));
         }
         if (!id) return res.writeHead(202).end();
         assert.equal(method, 'tools/call');
@@ -365,10 +374,16 @@ async function transport(binary,box,env){
       });
       await new Promise(resolve => udsServer.listen(sockPath, resolve));
       try {
-        const udsRes = spawnSync(binary, ['matter', 'list', '--json'], {
-          cwd: box,
-          env: { ...env, PEER_CONTROL_SOCKET: sockPath, PEER_CONTROL_TOKEN: token },
-          encoding: 'utf8',
+        const udsRes = await new Promise((resolve, reject) => {
+          const child = spawn(binary, ['matter', 'list', '--json'], {
+            cwd: box,
+            env: { ...env, PEER_CONTROL_SOCKET: sockPath, PEER_CONTROL_TOKEN: token },
+          });
+          let stdout = '', stderr = '';
+          child.stdout.setEncoding('utf8').on('data', c => stdout += c);
+          child.stderr.setEncoding('utf8').on('data', c => stderr += c);
+          child.on('error', reject);
+          child.on('close', status => resolve({ status, stdout, stderr }));
         });
         assert.equal(udsRes.status, 0, udsRes.stdout + udsRes.stderr);
         const udsJson = JSON.parse(udsRes.stdout);

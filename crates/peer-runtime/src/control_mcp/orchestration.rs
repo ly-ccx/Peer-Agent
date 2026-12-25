@@ -250,12 +250,101 @@ async fn post_unix_socket_frame(
     outcome
 }
 
+#[cfg(unix)]
+async fn post_unix_spool_frame(
+    socket_path: &std::path::Path,
+    token: &str,
+    frame: &Value,
+    timeout_secs: u64,
+) -> UnixFrameOutcome {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+
+    let Some(dir) = socket_path.parent() else {
+        return UnixFrameOutcome::ConnectRefusedOrBlocked;
+    };
+    if !dir.join(".auth").is_file() {
+        return UnixFrameOutcome::ConnectRefusedOrBlocked;
+    }
+    let stem = uuid::Uuid::new_v4().simple().to_string();
+    let tmp_path = dir.join(format!("{stem}.tmp"));
+    let req_path = dir.join(format!("{stem}.req"));
+    let res_path = dir.join(format!("{stem}.res"));
+    let envelope = json!({ "token": token, "body": frame }).to_string();
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(envelope.as_bytes())?;
+        file.flush()?;
+        std::fs::rename(&tmp_path, &req_path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_file(&req_path);
+        return UnixFrameOutcome::ConnectRefusedOrBlocked;
+    }
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut poll_ms = 2u64;
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(&res_path)
+            && meta.file_type().is_file()
+            && meta.len() <= 2 * 1024 * 1024
+            && let Ok(raw) = std::fs::read(&res_path)
+        {
+            let _ = std::fs::remove_file(&res_path);
+            let Ok(parsed) = serde_json::from_slice::<Value>(&raw) else {
+                return UnixFrameOutcome::TransportError;
+            };
+            let status = parsed["status"].as_u64().unwrap_or(500) as u16;
+            let body = parsed["body"].as_str().unwrap_or_default().to_owned();
+            return UnixFrameOutcome::Response {
+                status,
+                body: bytes::Bytes::from(body),
+            };
+        }
+        if Instant::now() >= deadline {
+            let _ = std::fs::remove_file(&req_path);
+            let _ = std::fs::remove_file(&res_path);
+            return UnixFrameOutcome::Timeout;
+        }
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = (poll_ms + 2).min(12);
+    }
+}
+
+#[cfg(unix)]
+fn read_socket_dir_bearer(socket_path: &std::path::Path) -> Option<String> {
+    let auth_path = socket_path.parent()?.join(".auth");
+    let meta = std::fs::symlink_metadata(&auth_path).ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > 256 {
+        return None;
+    }
+    std::fs::read_to_string(&auth_path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 async fn managed_transport(
     call: Option<(&str, Value)>,
     help: Option<&str>,
 ) -> Result<Value, Value> {
     use peer_protocol::orchestration::failure;
     let denied = || failure("PERMISSION_DENIED");
+    #[cfg(unix)]
+    let socket_path = std::env::var("PEER_CONTROL_SOCKET")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute());
+    #[cfg(not(unix))]
+    let socket_path: Option<std::path::PathBuf> = None;
+
     let token = std::env::var("PEER_CONTROL_TOKEN")
         .ok()
         .filter(|v| !v.is_empty())
@@ -263,6 +352,16 @@ async fn managed_transport(
             std::env::var("PEER_CONTROL_MCP_TOKEN")
                 .ok()
                 .filter(|v| !v.is_empty())
+        })
+        .or_else(|| {
+            #[cfg(unix)]
+            {
+                socket_path.as_deref().and_then(read_socket_dir_bearer)
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
         })
         .ok_or_else(denied)?;
     let endpoint = std::env::var("PEER_CONTROL_URL")
@@ -279,14 +378,6 @@ async fn managed_transport(
             .and_then(|s| s.parse::<u16>().ok())
             .is_some()
     });
-    #[cfg(unix)]
-    let socket_path = std::env::var("PEER_CONTROL_SOCKET")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute());
-    #[cfg(not(unix))]
-    let socket_path: Option<std::path::PathBuf> = None;
 
     if valid_endpoint.is_none() && socket_path.is_none() {
         return Err(denied());
@@ -315,6 +406,8 @@ async fn managed_transport(
     let mut result = Value::Null;
     #[cfg(unix)]
     let mut use_unix = socket_path.is_some();
+    #[cfg(unix)]
+    let mut use_spool = false;
     #[cfg(not(unix))]
     let use_unix = false;
 
@@ -325,7 +418,22 @@ async fn managed_transport(
         let mut unix_done = false;
         #[cfg(unix)]
         if use_unix && let Some(ref sock) = socket_path {
-            match post_unix_socket_frame(sock, &token, &frame, timeout_secs).await {
+            let outcome = if use_spool {
+                post_unix_spool_frame(sock, &token, &frame, timeout_secs).await
+            } else {
+                match post_unix_socket_frame(sock, &token, &frame, timeout_secs).await {
+                    UnixFrameOutcome::ConnectRefusedOrBlocked => {
+                        let spooled =
+                            post_unix_spool_frame(sock, &token, &frame, timeout_secs).await;
+                        if matches!(spooled, UnixFrameOutcome::Response { .. }) {
+                            use_spool = true;
+                        }
+                        spooled
+                    }
+                    other => other,
+                }
+            };
+            match outcome {
                 UnixFrameOutcome::Response { status, body } => {
                     if !(200..300).contains(&status) {
                         return Err(if matches!(status, 401 | 403) {

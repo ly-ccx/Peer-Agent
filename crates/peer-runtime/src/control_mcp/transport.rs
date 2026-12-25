@@ -158,10 +158,20 @@ impl PeerControlMcpServer {
         let unix = {
             let control = self.clone();
             let unix_session = session.clone();
-            UnixLoopback::bind_scoped(cancel, move |request| {
-                let (control, session) = (control.clone(), unix_session.clone());
-                async move { control.http(request, &session).await }
-            })
+            let spool_control = self.clone();
+            let spool_session = session.clone();
+            UnixLoopback::bind_scoped(
+                cancel,
+                self.scope.bearer.expose(),
+                move |request| {
+                    let (control, session) = (control.clone(), unix_session.clone());
+                    async move { control.http(request, &session).await }
+                },
+                move |token, body_bytes| {
+                    let (control, session) = (spool_control.clone(), spool_session.clone());
+                    async move { control.spool_post(&token, &body_bytes, &session).await }
+                },
+            )
             .await
             .ok()
         };
@@ -205,6 +215,27 @@ impl PeerControlMcpServer {
                 }
                 message.clear();
             }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn spool_post(
+        &self,
+        token: &str,
+        bytes: &[u8],
+        session: &Mutex<Handshake>,
+    ) -> (u16, String) {
+        if !self.scope.bearer.matches(token.as_bytes()) {
+            self.audit(None, "UNAUTHORIZED");
+            return (401, String::new());
+        }
+        if bytes.len() > MAX_REQUEST_BYTES {
+            return (413, String::new());
+        }
+        let message = decode_message(bytes);
+        match self.rpc(session, message).await {
+            Some(value) => (200, value.to_string()),
+            None => (202, String::new()),
         }
     }
 

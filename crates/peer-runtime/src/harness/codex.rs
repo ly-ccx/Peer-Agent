@@ -439,45 +439,62 @@ struct Production {
 enum Sandbox {
     #[default]
     ReadOnly,
+    /// Read-only workspace (ADR 154 D5) plus narrow write access strictly to the
+    /// attempt-scoped 0700 control spool directory (zero workspace/tmp/network access).
+    ReadOnlyControlSpool,
     WorkspaceWrite,
 }
 
 impl Sandbox {
-    fn request(self) -> &'static str {
+    fn request(self) -> Option<&'static str> {
         match self {
-            Self::ReadOnly => "read-only",
-            Self::WorkspaceWrite => "workspace-write",
+            Self::ReadOnly => Some("read-only"),
+            Self::ReadOnlyControlSpool => None,
+            Self::WorkspaceWrite => Some("workspace-write"),
         }
     }
 
-    fn verifies(self, value: &Value) -> bool {
-        let expected = match self {
-            Self::ReadOnly => "readOnly",
-            Self::WorkspaceWrite => "workspaceWrite",
+    fn matches_expected_socket_root(value: &Value) -> bool {
+        let Some(expected_dir) = super::launch_resources::control_socket_dir() else {
+            return false;
         };
-        if value["type"] != expected
-            || !(value["networkAccess"].is_null() || value["networkAccess"] == false)
-        {
+        let Some(roots) = value["writableRoots"].as_array() else {
+            return false;
+        };
+        if roots.len() != 1 {
             return false;
         }
-        if value["writableRoots"].is_null() || value["writableRoots"] == json!([]) {
-            return true;
+        let Some(actual) = roots[0].as_str() else {
+            return false;
+        };
+        let actual_path = std::path::Path::new(actual);
+        actual_path == expected_dir
+            || actual_path
+                .canonicalize()
+                .ok()
+                .zip(expected_dir.canonicalize().ok())
+                .is_some_and(|(a, b)| a == b)
+    }
+
+    fn verifies(self, value: &Value) -> bool {
+        if !(value["networkAccess"].is_null() || value["networkAccess"] == false) {
+            return false;
         }
-        if matches!(self, Self::WorkspaceWrite)
-            && let Some(expected_dir) = super::launch_resources::control_socket_dir()
-            && let Some(roots) = value["writableRoots"].as_array()
-            && roots.len() == 1
-            && let Some(actual) = roots[0].as_str()
-        {
-            let actual_path = std::path::Path::new(actual);
-            return actual_path == expected_dir
-                || actual_path
-                    .canonicalize()
-                    .ok()
-                    .zip(expected_dir.canonicalize().ok())
-                    .is_some_and(|(a, b)| a == b);
+        let empty_roots = value["writableRoots"].is_null() || value["writableRoots"] == json!([]);
+        match self {
+            Self::ReadOnly => value["type"] == "readOnly" && empty_roots,
+            Self::ReadOnlyControlSpool => {
+                (value["type"] == "readOnly" && empty_roots)
+                    || (value["type"] == "workspaceWrite"
+                        && value["excludeTmpdirEnvVar"] == true
+                        && value["excludeSlashTmp"] == true
+                        && Self::matches_expected_socket_root(value))
+            }
+            Self::WorkspaceWrite => {
+                value["type"] == "workspaceWrite"
+                    && (empty_roots || Self::matches_expected_socket_root(value))
+            }
         }
-        false
     }
 }
 
@@ -581,22 +598,64 @@ impl CodexAppServerHarness {
                 "mcp_servers.peer_control.default_tools_approval_mode=\"approve\"",
             ]);
         }
+        let cli_active = super::launch_resources::cli_active();
+        let socket_dir = super::launch_resources::control_socket_dir();
         let sandbox_kind = match super::RuntimePermissionTranslator::from(access)
             .codex()
             .sandbox
         {
             "workspace-write" => Sandbox::WorkspaceWrite,
+            _ if cli_active && socket_dir.is_some() => Sandbox::ReadOnlyControlSpool,
             _ => Sandbox::ReadOnly,
         };
-        let socket_root_override = matches!(sandbox_kind, Sandbox::WorkspaceWrite)
-            .then(super::launch_resources::control_socket_dir)
-            .flatten()
-            .map(|dir| {
+        let socket_root_override = match (sandbox_kind, socket_dir.as_deref()) {
+            (Sandbox::WorkspaceWrite, Some(dir)) => {
                 let raw = dir.to_string_lossy();
-                format!("sandbox_workspace_write.writable_roots=[{raw:?}]")
-            });
-        if let Some(root_cfg) = socket_root_override.as_deref() {
-            args.extend(["-c", root_cfg]);
+                Some(vec![format!(
+                    "sandbox_workspace_write.writable_roots=[{raw:?}]"
+                )])
+            }
+            (Sandbox::ReadOnlyControlSpool, Some(dir)) => {
+                let raw = dir.to_string_lossy();
+                // Keep workspace & /tmp strictly read-only (ADR 154 D5) with zero network;
+                // grant write access exclusively to the 0700 control spool directory.
+                Some(vec![
+                    "default_permissions=\"peer\"".into(),
+                    format!(
+                        "permissions.peer.filesystem={{ \"/\" = \"read\", {raw:?} = \"write\" }}"
+                    ),
+                ])
+            }
+            _ => None,
+        };
+        if let Some(cfgs) = socket_root_override.as_deref() {
+            for cfg in cfgs {
+                args.extend(["-c", cfg.as_str()]);
+            }
+        }
+        let codex_shell_env_cfg = (cli_active
+            && matches!(
+                sandbox_kind,
+                Sandbox::WorkspaceWrite | Sandbox::ReadOnlyControlSpool
+            ))
+        .then(|| {
+            let sock_dir = socket_dir.as_deref()?;
+            let alias = super::launch_resources::managed_cli_alias_path()?;
+            let sock = sock_dir.join("c.sock");
+            let unavailable = cwd.join(".peer-managed-unavailable");
+            // Expose only non-secret per-attempt paths to Codex's exec shell; bearer
+            // never enters argv and is read from the 0600 `.auth` file inside `sock_dir`.
+            Some(format!(
+                "shell_environment_policy.set={{ PEER_CONTROL_SOCKET = {:?}, PEER_CLI_BIN = {:?}, PEER_CLI_COMMAND = {:?}, PEER_AGENT_HOME = {:?} }}",
+                sock.to_string_lossy(),
+                alias.to_string_lossy(),
+                alias.to_string_lossy(),
+                unavailable.to_string_lossy(),
+            ))
+        })
+        .flatten();
+        if let Some(env_cfg) = codex_shell_env_cfg.as_deref() {
+            args.extend(["-c", env_cfg]);
         }
         let mut cli = ManagedCli::spawn_production(&launch, &args, cwd)
             .await
@@ -896,7 +955,11 @@ impl CodexAppServerHarness {
         model: Option<String>,
         resume: Option<String>,
     ) -> Result<CodexObservation, &'static str> {
-        let mut start = json!({"cwd":self.cwd,"sandbox":self.sandbox.request(),"approvalPolicy":"on-request","approvalsReviewer":"user"});
+        let mut start =
+            json!({"cwd":self.cwd,"approvalPolicy":"on-request","approvalsReviewer":"user"});
+        if let Some(sandbox) = self.sandbox.request() {
+            start["sandbox"] = json!(sandbox);
+        }
         if let Some(model) = model {
             start["model"] = json!(model);
         }

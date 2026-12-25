@@ -301,10 +301,14 @@ impl ManagedCli {
                 .env("PATH", &launch.effective_path)
                 .env(CONTAINMENT_ID, &marker);
             if let Some(home) = probe_home {
+                let codex_home = home.join(".codex");
+                let claude_home = home.join(".claude");
+                let _ = std::fs::create_dir_all(&codex_home);
+                let _ = std::fs::create_dir_all(&claude_home);
                 c.env("HOME", home)
                     .env("USERPROFILE", home)
-                    .env("CODEX_HOME", home.join(".codex"))
-                    .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+                    .env("CODEX_HOME", &codex_home)
+                    .env("CLAUDE_CONFIG_DIR", &claude_home)
                     .env("TMPDIR", cwd)
                     .env("TMP", cwd)
                     .env("TEMP", cwd);
@@ -512,7 +516,7 @@ impl ManagedCli {
                 // gate while allowing two process snapshots under contention.
                 CliEnvironment::Native | CliEnvironment::Account => Duration::from_millis(400),
                 CliEnvironment::Extra(_) => Duration::from_millis(275),
-                CliEnvironment::Acp(_) => Duration::from_millis(700),
+                CliEnvironment::Acp(_) => Duration::from_millis(1_500),
             },
         })
     }

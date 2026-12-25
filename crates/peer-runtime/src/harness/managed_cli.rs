@@ -127,17 +127,44 @@ pub(super) fn is_pure_managed_peer_cli_command(command: &str) -> bool {
     is_pure_managed_peer_cli_command_with_alias(command, alias.as_deref())
 }
 
+pub(super) const ACP_COMMAND_INPUT_KEYS: &[&str] = &[
+    "command",
+    "cmd",
+    "CommandLine",
+    "commandLine",
+    "command_line",
+];
+
+pub(super) const ACP_NON_MCP_RAW_INPUT_KEYS: &[&str] = &[
+    "command",
+    "cmd",
+    "CommandLine",
+    "commandLine",
+    "command_line",
+    "diff",
+    "edits",
+    "file_path",
+    "target_file",
+    "url",
+];
+
+pub(super) fn acp_raw_command(tool: &serde_json::Value) -> Option<&str> {
+    for source in [&tool["rawInput"], &tool["args"]] {
+        for key in ACP_COMMAND_INPUT_KEYS {
+            if let Some(cmd) = source.get(*key).and_then(serde_json::Value::as_str) {
+                return Some(cmd);
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn admits_acp_managed_peer_cli(
     read_only: bool,
     is_execute: bool,
     tool: &serde_json::Value,
 ) -> bool {
-    !read_only
-        && is_execute
-        && tool["rawInput"]["command"]
-            .as_str()
-            .or(tool["rawInput"]["cmd"].as_str())
-            .is_some_and(is_pure_managed_peer_cli_command)
+    !read_only && is_execute && acp_raw_command(tool).is_some_and(is_pure_managed_peer_cli_command)
 }
 
 pub(super) fn can_fast_pass_codex_peer_cli(
@@ -810,4 +837,33 @@ fn pure_managed_peer_cli_validator_allows_safe_calls_and_blocks_injections() {
             "expected blocked: {blocked}"
         );
     }
+    // Verify real Antigravity (`agy 1.6.4`) ACP `run_command` payload using PascalCase `CommandLine`.
+    let agy_allowed = serde_json::json!({
+        "toolCallId": "call_1",
+        "name": "run_command",
+        "kind": "execute",
+        "rawInput": {
+            "CommandLine": "peer matter list --json",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "List matters"
+        }
+    });
+    assert_eq!(
+        acp_raw_command(&agy_allowed),
+        Some("peer matter list --json")
+    );
+    assert!(is_pure_managed_peer_cli_command_with_alias(
+        acp_raw_command(&agy_allowed).unwrap(),
+        Some(alias)
+    ));
+    let agy_blocked = serde_json::json!({
+        "toolCallId": "call_2",
+        "name": "run_command",
+        "kind": "execute",
+        "rawInput": { "CommandLine": "peer matter list --json && rm -rf /tmp/x" }
+    });
+    assert!(!is_pure_managed_peer_cli_command_with_alias(
+        acp_raw_command(&agy_blocked).unwrap(),
+        Some(alias)
+    ));
 }

@@ -395,9 +395,7 @@ fn admit_acp_tool_with_roots(
     if payload_secret(tool) {
         return deny("protected_payload_denied");
     }
-    if let Some(command) = tool["rawInput"]["command"]
-        .as_str()
-        .or(tool["rawInput"]["cmd"].as_str())
+    if let Some(command) = crate::harness::managed_cli::acp_raw_command(tool)
         && (crate::approval_kernel::command_accesses_protected_with_roots(
             command,
             attachment_root,
@@ -436,7 +434,7 @@ fn admit_acp_tool_with_roots(
         };
         let structured = raw["serverName"] == crate::harness::launch_resources::acp_control_name()
             && raw["toolName"] == control_tool.wire_name()
-            && NON_MCP_RAW_INPUT_KEYS
+            && crate::harness::managed_cli::ACP_NON_MCP_RAW_INPUT_KEYS
                 .iter()
                 .all(|k| raw.get(k).is_none() && tool.get(k).is_none());
         if structured
@@ -765,16 +763,6 @@ fn is_blocked_target(path: &Path) -> bool {
         || peer_policy::is_protected_runtime_path(path)
 }
 
-const NON_MCP_RAW_INPUT_KEYS: &[&str] = &[
-    "command",
-    "cmd",
-    "diff",
-    "edits",
-    "file_path",
-    "target_file",
-    "url",
-];
-
 fn is_peer_control_server(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     if lower == "peer_control" {
@@ -852,9 +840,9 @@ fn classify_peer_control_tool(tool: &Value) -> Option<ControlTool> {
     let server_matched = is_peer_control_server(server);
     if !server_matched
         && tool["rawInput"].as_object().is_some_and(|fields| {
-            fields
-                .keys()
-                .any(|key| NON_MCP_RAW_INPUT_KEYS.contains(&key.as_str()))
+            fields.keys().any(|key| {
+                crate::harness::managed_cli::ACP_NON_MCP_RAW_INPUT_KEYS.contains(&key.as_str())
+            })
         })
     {
         return None;
@@ -1316,10 +1304,11 @@ fn classify_resolved_path(
 
 fn payload_secret(tool: &Value) -> bool {
     let mut texts: Vec<_> = file_targets(tool, true).filter_map(Value::as_str).collect();
-    for key in ["command", "cmd", "url"] {
-        if let Some(text) = tool["rawInput"][key].as_str() {
-            texts.push(text);
-        }
+    if let Some(cmd) = crate::harness::managed_cli::acp_raw_command(tool) {
+        texts.push(cmd);
+    }
+    if let Some(url) = tool["rawInput"]["url"].as_str() {
+        texts.push(url);
     }
     if let Some(blocks) = tool["content"].as_array() {
         for block in blocks {
@@ -1338,10 +1327,7 @@ fn payload_secret(tool: &Value) -> bool {
 fn prompt_item(workspace: &Path, id: &str, tool: &Value, class: &AcpClass) -> Value {
     let title = tool["title"].as_str().unwrap_or(id);
     if matches!(class, AcpClass::Execute) {
-        let command = tool["rawInput"]["command"]
-            .as_str()
-            .or(tool["rawInput"]["cmd"].as_str())
-            .unwrap_or(title);
+        let command = crate::harness::managed_cli::acp_raw_command(tool).unwrap_or(title);
         if let Ok(cwd) = workspace.canonicalize()
             && let Some(cwd) = cwd.to_str()
         {

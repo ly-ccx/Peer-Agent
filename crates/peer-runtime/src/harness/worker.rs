@@ -1261,9 +1261,7 @@ fn claude_tool_summary(name: &str, tool_name: &str, input: Option<&Value>) -> St
 }
 
 fn acp_tool_summary(tool_name: &str, merged: &Value) -> String {
-    let raw_cmd = merged["rawInput"]["command"]
-        .as_str()
-        .or_else(|| merged["rawInput"]["cmd"].as_str());
+    let raw_cmd = super::managed_cli::acp_raw_command(merged);
     let mut touched_paths = Vec::new();
     if let Some(locations) = merged["locations"].as_array() {
         for loc in locations {
@@ -1467,9 +1465,7 @@ fn build_acp_tool_fact(
     merged: &Value,
 ) -> ExternalToolFact {
     let kind = merged["kind"].as_str().unwrap_or("");
-    let raw_cmd = merged["rawInput"]["command"]
-        .as_str()
-        .or_else(|| merged["rawInput"]["cmd"].as_str());
+    let raw_cmd = super::managed_cli::acp_raw_command(merged);
     let capability_id = match kind {
         "execute" => "local.shell.exec",
         "edit" | "delete" | "move" => "local.file.edit",
@@ -1587,11 +1583,7 @@ fn build_acp_denied_fact(
         push_unique_path(&mut touched_paths, target);
     }
     let summary = buffered
-        .and_then(|tool| {
-            tool["rawInput"]["command"]
-                .as_str()
-                .or_else(|| tool["rawInput"]["cmd"].as_str())
-        })
+        .and_then(super::managed_cli::acp_raw_command)
         .filter(|cmd| !cmd.trim().is_empty())
         .map(sanitize_summary)
         .or_else(|| {

@@ -323,6 +323,9 @@ pub fn acp_tool_input(update: &Value) -> Value {
     for key in [
         "command",
         "cmd",
+        "CommandLine",
+        "commandLine",
+        "command_line",
         "path",
         "file",
         "file_path",
@@ -336,7 +339,14 @@ pub fn acp_tool_input(update: &Value) -> Value {
     ] {
         let text = acp_text(&raw[key]);
         if !text.is_empty() {
-            summary.insert(key.into(), json!(acp_clip(text, 500)));
+            let out_key = if matches!(key, "CommandLine" | "commandLine" | "command_line")
+                && !summary.contains_key("command")
+            {
+                "command"
+            } else {
+                key
+            };
+            summary.insert(out_key.into(), json!(acp_clip(text, 500)));
         }
     }
     if summary.is_empty() {
