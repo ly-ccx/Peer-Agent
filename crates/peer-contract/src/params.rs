@@ -421,6 +421,7 @@ pub struct ProjectBotCancelSessionParams {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectBotGlobalPreferencesUpdateParams {
+    pub expected_revision: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

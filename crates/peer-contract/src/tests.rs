@@ -551,7 +551,9 @@ fn example(name: &str) -> Value {
         "DecideObligationRequest" => {
             json!({"workspaceId":"sample","grantId":"sample","decision":"sample"})
         }
-        "ProjectBotGlobalPreferencesUpdateParams" => json!({"pinned":true,"visible":true}),
+        "ProjectBotGlobalPreferencesUpdateParams" => {
+            json!({"pinned":true,"visible":true,"expectedRevision":"revision"})
+        }
         "ProjectBotMarkReadParams" => json!({"workspaceId":"w"}),
         "ProjectBotNewConversationParams" => json!({"workspaceId":"w"}),
         "ReadConversationRequest" => json!({"workspaceId":"sample"}),

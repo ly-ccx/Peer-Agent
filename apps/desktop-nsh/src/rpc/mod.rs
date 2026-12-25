@@ -311,10 +311,31 @@ impl PeerRpcClient {
         visible: Option<bool>,
         pinned: Option<bool>,
     ) -> Result<GlobalBotPreferences, LocalCoreError> {
-        self.call::<peer_contract::registry::ProjectBotGlobalPreferencesUpdate>(
-            &peer_contract::params::ProjectBotGlobalPreferencesUpdateParams { visible, pinned },
-        )
-        .await
+        // ADR 146: only the Core's opaque revision authorizes this patch.
+        let current = self.get_global_preferences().await?;
+        let Some(peer_contract::events::WireRevision::Digest(expected_revision)) =
+            current.revision.filter(|_| current.ok)
+        else {
+            return Err(LocalCoreError::Protocol {
+                message: "project.bot.globalPreferences.get: missing revision".into(),
+            });
+        };
+        let saved = self
+            .call::<peer_contract::registry::ProjectBotGlobalPreferencesUpdate>(
+                &peer_contract::params::ProjectBotGlobalPreferencesUpdateParams {
+                    visible,
+                    pinned,
+                    expected_revision,
+                },
+            )
+            .await?;
+        if saved.ok {
+            Ok(saved)
+        } else {
+            // A rejected patch has no trustworthy preference fields. Refresh
+            // once, without issuing a second write against a changed revision.
+            self.get_global_preferences().await
+        }
     }
 
     /// Lists multi-Bot group chats (`group.chat.list`), gracefully returning an
@@ -3087,8 +3108,16 @@ mod tests {
                         "ok": true,
                         "visible": true,
                         "pinned": true,
-                        "revision": 1
+                        "revision": "read-revision"
                     }),
+                    "project.bot.globalPreferences.update" => {
+                        assert_eq!(msg["params"]["expectedRevision"], "read-revision");
+                        if msg["params"]["pinned"] == false {
+                            json!({"ok":true,"visible":true,"pinned":false,"revision":"saved"})
+                        } else {
+                            json!({"ok":false,"code":"SETTINGS_CONFLICT"})
+                        }
+                    }
                     "project.profile.readAvatar" => json!({
                         "ok": true,
                         "dataUrl": "data:image/png;base64,AAAA"
@@ -3212,6 +3241,18 @@ mod tests {
         assert_eq!(snap.groups.len(), 1);
         assert_eq!(snap.groups[0].display_title(), "发布联调群");
         assert!(snap.global_preferences.pinned);
+        assert!(
+            !rpc.update_global_preferences(None, Some(false))
+                .await
+                .unwrap()
+                .pinned
+        );
+        assert_eq!(
+            rpc.update_global_preferences(None, Some(true))
+                .await
+                .unwrap(),
+            snap.global_preferences
+        );
         assert_eq!(snap.workspaces.len(), 1);
 
         let avatar = rpc.read_avatar("ws-alpha").await.expect("read_avatar");

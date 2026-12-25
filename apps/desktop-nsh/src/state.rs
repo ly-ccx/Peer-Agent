@@ -2087,7 +2087,7 @@ impl RuntimeBridge {
                                             .map(|b| b.roster_key());
                                         if global_id.as_deref() == Some(roster_key.as_str()) {
                                             let next_pinned = !bridge.snapshot().global_pinned;
-                                            if let Ok(prefs) = rpc.update_global_preferences(None, Some(next_pinned)).await {
+                                            if let Ok(prefs) = rpc.update_global_preferences(None, Some(next_pinned)).await && prefs.ok {
                                                 bridge.update_snapshot(|s| {
                                                     s.global_pinned = prefs.pinned;
                                                 });
