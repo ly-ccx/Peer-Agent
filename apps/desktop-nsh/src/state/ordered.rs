@@ -250,6 +250,10 @@ impl RuntimeBridge {
         }
     }
 }
+static PROJECTION_RETRY_IN_FLIGHT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
 pub(super) async fn load(
     rpc: &PeerRpcClient,
     bridge: &RuntimeBridge,
@@ -264,22 +268,91 @@ pub(super) async fn load(
     req.cursor = Some("ordered:v1".into());
     match rpc.read_projection_v1(&req).await {
         Ok(page) => {
+            if let Ok(mut set) = PROJECTION_RETRY_IN_FLIGHT.lock() {
+                set.remove(&ws);
+            }
             bridge.baseline(&ws, page);
             bridge.update_snapshot(|s| {
-                if s.command_error
-                    .as_deref()
-                    .is_some_and(|e| e.starts_with("暂时无法同步工作进度"))
-                {
+                if s.command_error.as_deref().is_some_and(|e| {
+                    e.starts_with("暂时无法同步工作进度")
+                        || e.starts_with("Unable to sync workspace progress")
+                }) {
                     s.command_error = None;
                 }
             });
         }
         Err(err) => {
             bridge.invalidate(&ws);
-            let reason = crate::rpc::diagnostic("project.bot.readProjectionV1", &err);
-            bridge.update_snapshot(|s| {
-                s.command_error = Some(format!("暂时无法同步工作进度（{reason}）"))
-            });
+            // Never expose raw RPC method names or `TIMEOUT` codes in user-facing UI (r45f Fix 12).
+            tracing::warn!(
+                workspace = %ws,
+                diagnostic = %crate::rpc::diagnostic("project.bot.readProjectionV1", &err),
+                "projection load failed; scheduling silent backoff retry"
+            );
+            let retryable = matches!(
+                err,
+                peer_core_rpc::LocalCoreError::Timeout { .. }
+                    | peer_core_rpc::LocalCoreError::Disconnected { .. }
+            ) || matches!(
+                &err,
+                peer_core_rpc::LocalCoreError::Rpc(rpc_err)
+                    if rpc_err
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("retryable"))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+            );
+            let bridge_retry_opt = retryable.then(|| bridge.owner.upgrade()).flatten();
+            let should_spawn = bridge_retry_opt.is_some()
+                && PROJECTION_RETRY_IN_FLIGHT
+                    .lock()
+                    .is_ok_and(|mut set| set.insert(ws.clone()));
+            if should_spawn && let Some(bridge_retry) = bridge_retry_opt {
+                let rpc_retry = rpc.clone();
+                let req_retry = req.clone();
+                let ws_retry = ws.clone();
+                tokio::spawn(async move {
+                    let mut synced = false;
+                    for delay_ms in [600u64, 1500, 3000] {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        if let Ok(page) = rpc_retry.read_projection_v1(&req_retry).await {
+                            bridge_retry.baseline(&ws_retry, page);
+                            bridge_retry.update_snapshot(|s| {
+                                if s.command_error.as_deref().is_some_and(|e| {
+                                    e.starts_with("暂时无法同步工作进度")
+                                        || e.starts_with("Unable to sync workspace progress")
+                                }) {
+                                    s.command_error = None;
+                                }
+                            });
+                            synced = true;
+                            break;
+                        }
+                    }
+                    if let Ok(mut set) = PROJECTION_RETRY_IN_FLIGHT.lock() {
+                        set.remove(&ws_retry);
+                    }
+                    if !synced {
+                        bridge_retry.update_snapshot(|s| {
+                            s.command_error = Some(if s.locale.starts_with("zh") {
+                                "暂时无法同步工作进度，请稍后重试。".into()
+                            } else {
+                                "Unable to sync workspace progress right now. Please try again."
+                                    .into()
+                            });
+                        });
+                    }
+                });
+            } else if !retryable {
+                bridge.update_snapshot(|s| {
+                    s.command_error = Some(if s.locale.starts_with("zh") {
+                        "暂时无法同步工作进度，请稍后重试。".into()
+                    } else {
+                        "Unable to sync workspace progress right now. Please try again.".into()
+                    });
+                });
+            }
         }
     }
 }

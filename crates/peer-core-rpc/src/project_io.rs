@@ -136,7 +136,7 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
             (Background, project_bot_read::handle_bot_list)
         }
         "project.bot.listAttention" => (Background, project_bot_read::handle_bot_list_attention),
-        "project.bot.getSession" => (Background, project_bot_read::handle_bot_get_session),
+        "project.bot.getSession" => (Interactive, project_bot_read::handle_bot_get_session),
         "project.bot.listApprovals" => (Background, project_bot::handle_bot_list_approvals),
         "project.bot.listHistory" => (Background, project_bot::handle_bot_list_history),
         "project.matter.spec_write" => (Write, |ctx, p| {
@@ -422,10 +422,10 @@ pub(crate) struct ProjectIo {
 impl Default for ProjectIo {
     fn default() -> Self {
         Self {
-            interactive: Arc::new(Semaphore::new(8)),
-            background: Arc::new(Semaphore::new(6)),
+            interactive: Arc::new(Semaphore::new(16)),
+            background: Arc::new(Semaphore::new(8)),
             writes: Arc::new(Semaphore::new(4)),
-            queued: [32, 32, 64].map(|n| Arc::new(Semaphore::new(n))),
+            queued: [128, 32, 64].map(|n| Arc::new(Semaphore::new(n))),
             write_keys: Mutex::default(),
             reads: Mutex::default(),
             presence_flights: Mutex::default(),
@@ -559,7 +559,10 @@ impl ProjectIo {
     ) -> Reply {
         if matches!(
             method.as_ref(),
-            "presence.snapshot" | "project.worktree.listFencedCleanupCandidates"
+            "presence.snapshot"
+                | "project.worktree.listFencedCleanupCandidates"
+                | peer_contract::registry::PROJECT_BOT_READ_PROJECTION_V1
+                | "project.bot.getSession"
         ) {
             return self
                 .run_coalesced_read(&method, context, lane, params, handle)

@@ -3565,6 +3565,7 @@ fn matter_tool_failure(capability: &str, error: crate::matter::MatterError) -> C
         capability,
         "local.matter.matter_dispatch"
             | "local.matter.matter_read"
+            | "local.matter.matter_diagnostics"
             | "local.matter.matter_post"
             | "local.matter.matter_submit"
             | "local.matter.matter_resolve"

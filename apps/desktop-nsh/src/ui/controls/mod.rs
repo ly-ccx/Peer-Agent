@@ -240,7 +240,7 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
             .duration(hover_ms)
             .ease_out()
             .disabled(false)
-            .disabled_style(|s| s.opacity(0.45).cursor(Cursor::Default))
+            .disabled_style(|s| s.opacity(0.45).cursor(Cursor::NotAllowed))
             .bg(move || palette(theme.get()).segment_track.opacity(0.0))
             .hover(move |s| {
                 let p = palette(theme.get());
@@ -356,7 +356,7 @@ pub fn choice_strip_on_change<T: Copy + Eq + 'static>(
             .duration(hover_ms)
             .ease_out()
             .disabled(false)
-            .disabled_style(|s| s.opacity(0.45).cursor(Cursor::Default))
+            .disabled_style(|s| s.opacity(0.45).cursor(Cursor::NotAllowed))
             .bg(move || {
                 let p = theme.get().palette();
                 if selected.get() == value {

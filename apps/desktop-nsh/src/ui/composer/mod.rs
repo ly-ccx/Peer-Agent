@@ -149,6 +149,12 @@ pub(crate) fn dock_card(theme: Signal<FrostTheme>, dragging_files: Signal<bool>)
 
 /// Renders the complete Frost v2 Composer card + floating popovers.
 pub fn bot_composer_view(props: ComposerViewProps) -> View {
+    #[cfg(test)]
+    if let Some(probe) = use_context::<crate::ui::runtime_fields::MountProbe>() {
+        probe
+            .composer_mounts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     let ComposerViewProps {
         theme,
         strings,
@@ -310,8 +316,13 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         // Multiline native editor with strict CJK IME guard, clipboard paste, and
         // dedicated offset placeholder overlay so macOS NSTextView's x=0 caret
         // never collides with the first placeholder glyph (`给`).
+        // While a popover covers the composer (`airspace.is_active()`), hide the
+        // native AppKit NSTextView pad and mirror any typed draft statically so
+        // NSTextView's I-beam cursorRect never bleeds through onto popover controls
+        // such as `思考力度` (r45f Fix 14).
         .child({
             let composing = signal(false);
+            let editor_occluded = computed(move || airspace.is_active() && !composing.get());
             let placeholder_overlay = placeholder.clone();
             view()
                 .w_full()
@@ -330,6 +341,14 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     .submit_behavior(SubmitBehavior::Submit)
                     .test_id("message-editor")
                     .element_ref(&editor)
+                    .pointer_events(move || {
+                        if editor_occluded.get() {
+                            nsh_core::PointerEvents::None
+                        } else {
+                            nsh_core::PointerEvents::Auto
+                        }
+                    })
+                    .style_with(move |s| if editor_occluded.get() { s.hidden() } else { s })
                     .paste_behavior(nsh_core::PasteBehavior::Report)
                     .paste_max_size(MAX_ATTACHMENT_BYTES)
                     .text_size(px(FONT_SIZE_BODY))
@@ -432,6 +451,25 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     })
                     .label(placeholder),
                 )
+                .child(when(
+                    move || editor_occluded.get() && !draft.with(String::is_empty),
+                    move || {
+                        view()
+                            .test_id("message-editor-occluded-mirror")
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(6.0))
+                            .right(px(0.0))
+                            .pointer_events(nsh_core::PointerEvents::None)
+                            .child(
+                                text(move || draft.get())
+                                    .truncate()
+                                    .text_size(px(FONT_SIZE_BODY))
+                                    .text_color(move || theme.get().palette().graphite_base),
+                            )
+                            .into_element()
+                    },
+                ))
                 .child(when(
                     move || draft.with(String::is_empty) && !composing.get(),
                     move || {

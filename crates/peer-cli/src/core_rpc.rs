@@ -66,7 +66,7 @@ fn run_stdio_inner() -> io::Result<CliExit> {
         peer_protocol::data_home().ok_or_else(|| io::Error::other("data home unavailable"))?;
     report_memory_guard(&data_home);
     let config = CoreServerConfig::new(crate::VERSION.trim(), data_home);
-    let outcome = crate::cancellation::run(|cancel| async move {
+    let outcome = crate::cancellation::run_multi_thread(|cancel| async move {
         let server_cancel = cancel.clone();
         let result = serve_stdio(config, server_cancel).await;
         (result, cancel.is_cancelled())
@@ -106,7 +106,7 @@ fn run_daemon_inner(socket_override: Option<PathBuf>, quiet: bool) -> io::Result
             }
         }))
     };
-    let outcome = crate::cancellation::run(|cancel| async move {
+    let outcome = crate::cancellation::run_multi_thread(|cancel| async move {
         let server_cancel = cancel.clone();
         let result = serve_daemon(
             config,

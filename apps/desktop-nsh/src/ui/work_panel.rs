@@ -90,11 +90,14 @@ pub fn work_panel_card(
     });
     let archived_items = computed(move || {
         projection.with(|p| {
-            p.iter()
-                .flat_map(|p| p.items.iter())
-                .filter(|m| !m.is_active())
-                .cloned()
-                .collect::<Vec<_>>()
+            p.as_ref()
+                .map(|snap| {
+                    snap.archived_items()
+                        .into_iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
         })
     });
     let archived_count = computed(move || {

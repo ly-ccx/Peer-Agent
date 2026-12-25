@@ -192,6 +192,7 @@ pub(crate) fn vertical(
         deadline: stored(None),
         opacity: animated_value(if capture_visible { 1.0 } else { 0.0 }),
     };
+    let last_geometry_change = std::cell::Cell::new(None::<Instant>);
     watch_scroll(
         move || ctl.node(),
         move |e: &ScrollEvent| {
@@ -201,13 +202,31 @@ pub(crate) fn vertical(
                 next.offset.y = prev.offset.y;
             }
             ctl.metrics.set(Some(next));
+            let current_time = now();
+            let geometry_changed = before.is_some_and(|prev| {
+                (prev.content_size.height.0 - next.content_size.height.0).abs() >= 0.5
+                    || (prev.size.height.0 - next.size.height.0).abs() >= 0.5
+            });
+            if geometry_changed {
+                last_geometry_change.set(Some(current_time));
+                return;
+            }
             // Only reveal on real user scrolling — ignore initial mount positioning,
-            // streaming content growth, and viewport/dock resizes.
+            // streaming content growth, `follow_end` auto-scroll on the frame immediately
+            // after content growth (250ms quiet window), and viewport/dock resizes.
+            // Upward user scrolling (`next.offset.y < prev.offset.y`) always reveals
+            // immediately even while streaming is active (r45f Fix 15).
+            let recent_growth = last_geometry_change.get().is_some_and(|ts| {
+                current_time.saturating_duration_since(ts) < Duration::from_millis(250)
+            });
             let user_scrolled = !is_programmatic_suppressed(ctl.node())
                 && before.is_some_and(|prev| {
-                    (prev.offset.y.0 - next.offset.y.0).abs() > 0.5
-                        && (prev.content_size.height.0 - next.content_size.height.0).abs() < 0.5
-                        && (prev.size.height.0 - next.size.height.0).abs() < 0.5
+                    let dy = next.offset.y.0 - prev.offset.y.0;
+                    if dy < -0.5 {
+                        true
+                    } else {
+                        dy > 0.5 && !recent_growth
+                    }
                 });
             if user_scrolled {
                 ctl.touch();

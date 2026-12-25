@@ -2464,6 +2464,35 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         .child(boot_overlay)
 }
 
+/// Strip raw internal RPC method names or `TIMEOUT` codes if any caller still
+/// passes a diagnostic string into `command_error` / `chat_error` (r45f Fix 12).
+fn sanitize_center_notice_copy(raw: &str, zh: bool) -> String {
+    let trimmed = raw.trim();
+    let has_rpc_jargon = trimmed.contains("project.bot.")
+        || trimmed.contains("project.matter.")
+        || trimmed.contains("classic.")
+        || trimmed.contains("TIMEOUT")
+        || trimmed.contains("DISCONNECTED");
+    if !has_rpc_jargon {
+        return trimmed.to_owned();
+    }
+    if let Some((prefix, _)) = trimmed.split_once('（').or_else(|| trimmed.split_once('(')) {
+        let clean = prefix.trim();
+        if !clean.is_empty() {
+            return if zh {
+                format!("{clean}，请稍后重试。")
+            } else {
+                format!("{clean}. Please try again.")
+            };
+        }
+    }
+    if zh {
+        "暂时无法完成同步，请稍后重试。".into()
+    } else {
+        "Unable to sync right now. Please try again.".into()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn center_paper_card(
     local_link: super::action_feedback::LocalLink,
@@ -3148,7 +3177,7 @@ fn center_paper_card(
     };
     stage = stage.child(degraded_notice).child(dynamic(move || {
         let bridge = dismiss_error.clone();
-        view().flex_shrink_0().when_some(
+        view().w_full().min_w_0().flex_shrink_0().when_some(
             error.clone().or_else(|| {
                 fields
                     .error
@@ -3158,53 +3187,64 @@ fn center_paper_card(
             }),
             |v, (owner, msg)| {
                 let p = theme.get().palette();
-                v.test_id("center-notice")
-                    .mx(px(16.))
-                    .mt(px(if overlay { CARD_HEADER_HEIGHT + 8. } else { 8. }))
-                    .mb(px(6.))
-                    .px(px(12.))
-                    .py(px(6.))
-                    .rounded(px(RADIUS_ROW))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .bg(p.state_warn_soft)
+                let display_msg = if msg.contains('_') && msg.is_ascii() && !msg.contains(' ') {
+                    crate::state::delivery::human(&msg, strings.locale.is_zh())
+                } else {
+                    sanitize_center_notice_copy(&msg, strings.locale.is_zh())
+                };
+                v.w_full()
+                    .min_w_0()
+                    .px(px(16.))
+                    .pt(px(if overlay { CARD_HEADER_HEIGHT + 8. } else { 8. }))
+                    .pb(px(6.))
                     .child(
-                        text(
-                            if msg.contains('_') && msg.is_ascii() && !msg.contains(' ') {
-                                crate::state::delivery::human(&msg, strings.locale.is_zh())
-                            } else {
-                                msg.clone()
-                            },
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(FONT_SIZE_META))
-                        .text_color(p.graphite_base),
+                        view()
+                            .test_id("center-notice")
+                            .w_full()
+                            .min_w_0()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(RADIUS_ROW))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .bg(p.state_warn_soft)
+                            .child(
+                                text(display_msg)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(FONT_SIZE_META))
+                                    .text_color(p.graphite_base),
+                            )
+                            .child(
+                                view().flex_shrink_0().child(
+                                    icon_button(
+                                        theme,
+                                        PeerIconName::Close,
+                                        13.,
+                                        28.,
+                                        if strings.locale.is_zh() {
+                                            "关闭提示"
+                                        } else {
+                                            "Dismiss"
+                                        },
+                                        || false,
+                                        move || {
+                                            bridge.update_snapshot(|s| {
+                                                if let Some(owner) = &owner {
+                                                    if owner.visible(s) == Some(msg.as_str()) {
+                                                        s.chat_error = None;
+                                                    }
+                                                } else if s.command_error.as_ref() == Some(&msg) {
+                                                    s.command_error = None;
+                                                }
+                                            });
+                                        },
+                                    )
+                                    .test_id("center-notice-close"),
+                                ),
+                            ),
                     )
-                    .child(icon_button(
-                        theme,
-                        PeerIconName::Close,
-                        13.,
-                        24.,
-                        if strings.locale.is_zh() {
-                            "关闭提示"
-                        } else {
-                            "Dismiss"
-                        },
-                        || false,
-                        move || {
-                            bridge.update_snapshot(|s| {
-                                if let Some(owner) = &owner {
-                                    if owner.visible(s) == Some(msg.as_str()) {
-                                        s.chat_error = None;
-                                    }
-                                } else if s.command_error.as_ref() == Some(&msg) {
-                                    s.command_error = None;
-                                }
-                            });
-                        },
-                    ))
             },
         )
     }));
@@ -4420,5 +4460,502 @@ fn r45f_chat_matter_link_click_opens_detail_with_zero_error_toast() {
         "placeholder must be offset >= 5pt right of editor x=0 caret: editor_x={}, ph_x={}",
         editor_node.bounds.origin.x.0,
         ph_node.bounds.origin.x.0
+    );
+}
+
+#[test]
+fn r45f_external_control_matter_dispatch_immediately_shows_in_right_work_scene() {
+    let bridge = RuntimeBridge::new_isolated();
+    let mut snap = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh-CN".into(),
+        ..Default::default()
+    };
+    snap.bots.push(BotListItem {
+        workspace_id: "ws-dapi".into(),
+        bot_id: "bot-dapi".into(),
+        name: Some("大皮".into()),
+        path: "/tmp/Peer-Agent".into(),
+        logical_conversation_id: "conv-dapi".into(),
+        ..Default::default()
+    });
+    snap.projections.insert(
+        "ws-dapi".into(),
+        crate::rpc::ProjectionSnapshot {
+            items: vec![crate::rpc::MatterProjectionItem {
+                matter_id: "m-86".into(),
+                number: Some(86),
+                title: "修复失败消息排序与移除".into(),
+                presentation: Some(crate::rpc::MatterPresentationV1 {
+                    phase: crate::rpc::MatterPresentationPhase::Queued,
+                    badge_label: crate::rpc::LocalizedText::new("未启动", "Not started"),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    bridge.update_snapshot(|s| *s = snap.clone());
+
+    static TEST_BRIDGE_10: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
+        std::sync::Mutex::new(None);
+    *TEST_BRIDGE_10.lock().unwrap() = Some(bridge.clone());
+
+    #[component]
+    fn RightWorkSceneHarness() -> impl IntoElement {
+        let bridge = TEST_BRIDGE_10.lock().unwrap().clone().expect("bridge");
+        let snap = bridge.snapshot();
+        let theme = signal(FrostTheme::Paper);
+        provide_context(bridge.clone());
+        let props = ShellProps {
+            initial_snapshot: Some(snap),
+            initial_work_panel_open: true,
+            shared_theme: Some(theme),
+            subscribe_bridge: true,
+            ..Default::default()
+        };
+        peer_shell_with_bridge(props, bridge)
+    }
+
+    let mut cfg =
+        nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<RightWorkSceneHarness>());
+    cfg.viewport = nsh_core::geometry::size(px(1280.0), px(860.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.set_viewport(nsh_core::geometry::size(px(1280.0), px(860.0)))
+        .unwrap();
+    app.wait_for("#86 修复失败消息排序与移除").unwrap();
+    assert!(!app.shows("#90 追踪托管提交失败与底层锁根因"));
+
+    // Simulate external control-plane dispatch of new Matter #90 + running Codex worker
+    // with ZERO manual bot switch and ZERO refresh click!
+    bridge.update_snapshot(|s| {
+        s.bots[0]
+            .active_workers
+            .push(peer_contract::common::ActiveWorkerRow {
+                run_id: "run-90".into(),
+                session_id: "sess-90".into(),
+                follow_up_epoch: 0,
+                worker_conversation_id: Some("w-90".into()),
+                matter_id: Some("m-90".into()),
+                matter_seq: Some(90),
+                title: "追踪托管提交失败与底层锁根因".into(),
+                status: "running".into(),
+                runtime_id: "codex".into(),
+                model_id: Some("gpt-6.3-astra".into()),
+                started_at: None,
+                elapsed_sec: 14,
+                is_standalone: false,
+            });
+        if let Some(proj) = s.projections.get_mut("ws-dapi") {
+            proj.wire.generation += 1;
+            proj.items.insert(
+                0,
+                crate::rpc::MatterProjectionItem {
+                    matter_id: "m-90".into(),
+                    number: Some(90),
+                    title: "追踪托管提交失败与底层锁根因".into(),
+                    presentation: Some(crate::rpc::MatterPresentationV1 {
+                        phase: crate::rpc::MatterPresentationPhase::Running,
+                        tone: crate::rpc::MatterPresentationTone::Active,
+                        badge_label: crate::rpc::LocalizedText::new("执行中", "Running"),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    app.wait(std::time::Duration::from_millis(120)).unwrap();
+    app.wait_for("#90 追踪托管提交失败与底层锁根因").unwrap();
+    assert!(
+        app.shows("执行中"),
+        "newly dispatched Matter must show active running state in right Work Panel automatically"
+    );
+}
+
+#[test]
+fn r45f_flow_error_banner_close_button_unclipped_and_clickable() {
+    let bridge = RuntimeBridge::new_isolated();
+    let long_jargon_err = "暂时无法同步工作进度 (project.bot.readProjectionV1 · TIMEOUT 等待本机服务超时 — 超长附加说明用于测试窄栏容器内关闭按钮绝不被右边界裁切半边，且绝不裸露内部 RPC 方法名与英文错误码)".to_owned();
+    let mut snap = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh-CN".into(),
+        ..Default::default()
+    };
+    snap.bots.push(BotListItem {
+        workspace_id: "ws-dapi".into(),
+        bot_id: "bot-dapi".into(),
+        name: Some("大皮".into()),
+        path: "/tmp/Peer-Agent".into(),
+        logical_conversation_id: "conv-dapi".into(),
+        ..Default::default()
+    });
+    bridge.update_snapshot(|s| *s = snap.clone());
+
+    static TEST_BRIDGE_12: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
+        std::sync::Mutex::new(None);
+    *TEST_BRIDGE_12.lock().unwrap() = Some(bridge.clone());
+
+    #[component]
+    fn FlowErrorBannerHarness() -> impl IntoElement {
+        let bridge = TEST_BRIDGE_12.lock().unwrap().clone().expect("bridge");
+        let snap = bridge.snapshot();
+        let theme = signal(FrostTheme::Paper);
+        provide_context(bridge.clone());
+        let props = ShellProps {
+            initial_snapshot: Some(snap),
+            initial_work_panel_open: true,
+            shared_theme: Some(theme),
+            subscribe_bridge: true,
+            ..Default::default()
+        };
+        peer_shell_with_bridge(props, bridge)
+    }
+
+    let mut cfg =
+        nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<FlowErrorBannerHarness>());
+    cfg.viewport = nsh_core::geometry::size(px(1100.0), px(760.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.set_viewport(nsh_core::geometry::size(px(1100.0), px(760.0)))
+        .unwrap();
+    app.wait(std::time::Duration::from_millis(60)).unwrap();
+
+    // Inject raw RPC jargon error into command_error!
+    bridge.update_snapshot(|s| {
+        s.command_error = Some(long_jargon_err.clone());
+    });
+    app.wait_for("id:center-notice").unwrap();
+    app.wait_for("id:center-notice-close").unwrap();
+
+    // Assert ZERO raw RPC method name or TIMEOUT leaked into rendered UI copy!
+    assert!(
+        !app.shows("project.bot.readProjectionV1"),
+        "raw RPC method name must never render in flow error banner"
+    );
+    assert!(
+        !app.shows("TIMEOUT"),
+        "raw TIMEOUT error code must never render in flow error banner"
+    );
+
+    // Hard geometry check: close `×` button must stay completely unclipped inside banner!
+    let nodes = app.screen().layout_nodes();
+    let banner = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("center-notice"))
+        .expect("center-notice banner")
+        .bounds;
+    let close = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("center-notice-close"))
+        .expect("center-notice-close button")
+        .bounds;
+    let banner_right = banner.origin.x.0 + banner.size.width.0;
+    let close_right = close.origin.x.0 + close.size.width.0;
+    assert!(
+        close.size.width.0 >= 24.0,
+        "close button width must be >= 24pt (got {:.1}pt)",
+        close.size.width.0
+    );
+    assert!(
+        close_right <= banner_right - 6.0,
+        "close button right ({close_right:.1}) must sit at least 6pt inside banner right ({banner_right:.1})"
+    );
+
+    // Real UI click on `×` must dismiss the banner on the next frame!
+    app.press("id:center-notice-close").unwrap();
+    app.wait(std::time::Duration::from_millis(80)).unwrap();
+    assert!(
+        !app.shows("id:center-notice"),
+        "clicking center-notice-close must dismiss the inline error banner immediately"
+    );
+}
+
+#[test]
+fn r45f_live_streaming_whole_shell_zero_remount_preserves_hover_and_context_popover() {
+    use std::sync::atomic::Ordering;
+
+    let probe = crate::ui::runtime_fields::MountProbe::default();
+    let bridge = RuntimeBridge::new_isolated();
+    let ws = "ws-dapi".to_owned();
+    let mut snap = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh-CN".into(),
+        ..Default::default()
+    };
+    snap.bots.push(BotListItem {
+        workspace_id: ws.clone(),
+        bot_id: "bot-dapi".into(),
+        name: Some("大皮".into()),
+        path: "/tmp/Peer-Agent".into(),
+        logical_conversation_id: "conv-dapi".into(),
+        active_workers: vec![peer_contract::common::ActiveWorkerRow {
+            run_id: "run-88".into(),
+            session_id: "sess-88".into(),
+            follow_up_epoch: 0,
+            worker_conversation_id: Some("w-88".into()),
+            matter_id: Some("m-88".into()),
+            matter_seq: Some(88),
+            title: "承接 #86 修复失败消息排序和移除".into(),
+            status: "running".into(),
+            runtime_id: "codex".into(),
+            model_id: Some("gpt-6.3-astra".into()),
+            started_at: None,
+            elapsed_sec: 10,
+            is_standalone: false,
+        }],
+        ..Default::default()
+    });
+    snap.conversations.insert(
+        ws.clone(),
+        crate::state::ConversationThreadState {
+            logical_conversation_id: "conv-dapi".into(),
+            loaded: true,
+            messages: vec![
+                crate::rpc::ConversationMessage {
+                    id: "u-1".into(),
+                    role: crate::rpc::ConversationRole::User,
+                    content: "开始流式稳态测试".into(),
+                    ..Default::default()
+                },
+                crate::rpc::ConversationMessage {
+                    id: "a-1".into(),
+                    role: crate::rpc::ConversationRole::Assistant,
+                    content: "初始回复".into(),
+                    details: crate::rpc::conversation::ReplyDetails {
+                        context_used: Some(3_000),
+                        context_size: Some(100_000),
+                        input: Some(2_000),
+                        output: Some(1_000),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ]
+            .into(),
+            ..Default::default()
+        },
+    );
+    snap.projections.insert(
+        ws.clone(),
+        crate::rpc::ProjectionSnapshot {
+            items: vec![crate::rpc::MatterProjectionItem {
+                matter_id: "m-88".into(),
+                number: Some(88),
+                title: "承接 #86 修复失败消息排序和移除".into(),
+                presentation: Some(crate::rpc::MatterPresentationV1 {
+                    phase: crate::rpc::MatterPresentationPhase::Running,
+                    badge_label: crate::rpc::LocalizedText::new("执行中", "Running"),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    bridge.update_snapshot(|s| *s = snap.clone());
+
+    static TEST_BRIDGE_15: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
+        std::sync::Mutex::new(None);
+    static TEST_PROBE_15: std::sync::Mutex<Option<crate::ui::runtime_fields::MountProbe>> =
+        std::sync::Mutex::new(None);
+    *TEST_BRIDGE_15.lock().unwrap() = Some(bridge.clone());
+    *TEST_PROBE_15.lock().unwrap() = Some(probe.clone());
+
+    #[component]
+    fn WholeShellSteadyHarness() -> impl IntoElement {
+        let bridge = TEST_BRIDGE_15.lock().unwrap().clone().expect("bridge");
+        let probe = TEST_PROBE_15.lock().unwrap().clone().expect("probe");
+        provide_context(probe);
+        let snap = bridge.snapshot();
+        let theme = signal(FrostTheme::Paper);
+        provide_context(bridge.clone());
+        let props = ShellProps {
+            initial_snapshot: Some(snap),
+            initial_work_panel_open: true,
+            shared_theme: Some(theme),
+            subscribe_bridge: true,
+            ..Default::default()
+        };
+        peer_shell_with_bridge(props, bridge)
+    }
+
+    let mut cfg =
+        nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<WholeShellSteadyHarness>());
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.viewport = nsh_core::geometry::size(px(1280.0), px(860.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.set_viewport(nsh_core::geometry::size(px(1280.0), px(860.0)))
+        .unwrap();
+    app.wait_for("id:context-usage").unwrap();
+    app.wait_for("3%").unwrap();
+
+    // Hover the 3% context ring and click it to open the context usage popover!
+    app.hover("id:context-usage").unwrap();
+    app.press("id:context-usage").unwrap();
+    app.wait_for("id:context-usage-popover").unwrap();
+    assert!(app.shows("3.0K / 100.0K · 3%"));
+
+    let frame_remounts_before =
+        crate::ui::runtime_fields::FRAME_REMOUNT_COUNT.load(Ordering::Relaxed);
+
+    // Inject 30 high-frequency live events:
+    //  1) turn start ("正在处理...")
+    //  2..21) 20 streaming token deltas
+    //  22..26) 5 tool step / context usage updates (3% -> 4% -> 5%)
+    //  27..29) 3 left-sidebar worker elapsed_sec ticks (11s, 12s, 13s)
+    //  30) 2 right-panel projection refreshes + turn completion
+    for step in 1..=30u64 {
+        let ws_c = ws.clone();
+        bridge.update_snapshot(|s| {
+            s.generation += 1;
+            let conv = s.conversations.entry(ws_c.clone()).or_default();
+            if step == 1 {
+                conv.live_turn = Some(crate::rpc::LiveTurnStreamState {
+                    turn_id: "turn-live-15".into(),
+                    reply_text: String::new(),
+                    finished: false,
+                    telemetry: Some(crate::rpc::conversation::ReplyDetails {
+                        context_used: Some(3_000),
+                        context_size: Some(100_000),
+                        input: Some(2_000),
+                        output: Some(10),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                conv.messages.push(crate::rpc::ConversationMessage {
+                    id: "a-live-15".into(),
+                    turn_id: Some("turn-live-15".into()),
+                    role: crate::rpc::ConversationRole::Assistant,
+                    content: String::new(),
+                    streaming: true,
+                    ..Default::default()
+                });
+            } else if step <= 21 {
+                let txt = format!("流式输出增量段 #{step}：持续验证全壳稳态零闪烁。");
+                if let Some(lt) = conv.live_turn.as_mut() {
+                    lt.reply_text.push_str(&txt);
+                    if let Some(tel) = lt.telemetry.as_mut() {
+                        tel.output = Some(10 + step * 5);
+                    }
+                }
+                if let Some(last) = conv.messages.find_mut(|m| m.id == "a-live-15") {
+                    last.content.push_str(&txt);
+                }
+            } else if step <= 26 {
+                let ctx_used = if step <= 23 { 4_000 } else { 5_000 };
+                if let Some(lt) = conv.live_turn.as_mut()
+                    && let Some(tel) = lt.telemetry.as_mut()
+                {
+                    tel.context_used = Some(ctx_used);
+                    tel.output = Some(150 + step * 10);
+                }
+            } else if step <= 29 {
+                if let Some(bot) = s.bots.first_mut()
+                    && let Some(w) = bot.active_workers.first_mut()
+                {
+                    w.elapsed_sec = 10 + (step - 26);
+                }
+                if (step == 28 || step == 29)
+                    && let Some(proj) = s.projections.get_mut(&ws_c)
+                {
+                    proj.wire.generation += 1;
+                }
+            } else {
+                if let Some(lt) = conv.live_turn.as_mut() {
+                    lt.finished = true;
+                }
+                if let Some(last) = conv.messages.find_mut(|m| m.id == "a-live-15") {
+                    last.streaming = false;
+                    last.details = crate::rpc::conversation::ReplyDetails {
+                        context_used: Some(5_000),
+                        context_size: Some(100_000),
+                        input: Some(3_000),
+                        output: Some(500),
+                        ..Default::default()
+                    };
+                }
+            }
+        });
+        app.wait(std::time::Duration::from_millis(12)).unwrap();
+        // Open context popover AND 3% context ring must stay visibly mounted with real
+        // unclipped geometry on EVERY SINGLE STEP (zero vanish / zero remount)!
+        let pop_layout = app
+            .screen()
+            .layout("id:context-usage-popover")
+            .unwrap()
+            .unwrap_or_else(|| {
+                panic!("context usage popover vanished unexpectedly at live streaming step {step}!")
+            });
+        assert!(
+            !pop_layout.hidden
+                && !pop_layout.clipped
+                && pop_layout.bounds.size.width.0 > 200.0
+                && pop_layout.bounds.size.height.0 > 100.0,
+            "context usage popover geometry degraded at step {step}: {pop_layout:?}"
+        );
+        let ring_layout = app
+            .screen()
+            .layout("id:context-usage")
+            .unwrap()
+            .expect("3% context ring must remain mounted during live streaming");
+        assert!(!ring_layout.hidden && ring_layout.bounds.size.width.0 > 10.0);
+    }
+
+    // Hard mount-count & continuity assertions:
+    assert_eq!(
+        crate::ui::runtime_fields::FRAME_REMOUNT_COUNT.load(Ordering::Relaxed),
+        frame_remounts_before,
+        "FRAME_REMOUNT_COUNT must stay unchanged across 30 live streaming events"
+    );
+    assert_eq!(
+        probe.center_scroll_mounts.load(Ordering::SeqCst),
+        1,
+        "center_scroll_mounts must remain strictly 1"
+    );
+    assert_eq!(
+        probe.composer_mounts.load(Ordering::SeqCst),
+        1,
+        "composer_mounts must remain strictly 1"
+    );
+    assert_eq!(
+        probe.context_ring_mounts.load(Ordering::SeqCst),
+        1,
+        "context_ring_mounts must remain strictly 1 (hover preserved!)"
+    );
+    assert_eq!(
+        probe.runtime_capsule_mounts.load(Ordering::SeqCst),
+        1,
+        "runtime_capsule_mounts must remain strictly 1"
+    );
+    assert_eq!(
+        probe.context_popover_mounts.load(Ordering::SeqCst),
+        1,
+        "context_popover_mounts must remain strictly 1 (zero flicker / vanish!)"
+    );
+    // Percentage updated live in-place from 3% -> 5% while popover stayed open!
+    app.wait_for("5%").unwrap();
+    assert!(
+        app.screen().layout_nodes().iter().any(|n| n
+            .text
+            .as_ref()
+            .is_some_and(|t| t.text.text == "5.0K / 100.0K · 5%")),
+        "context popover must update in-place from 3% to 5%"
+    );
+
+    // Pressing Escape dismisses the open context popover cleanly on Frame-0!
+    app.press_key("Escape").unwrap();
+    app.wait(std::time::Duration::from_millis(160)).unwrap();
+    assert!(
+        app.screen()
+            .layout("id:context-usage-popover")
+            .unwrap()
+            .is_none_or(|l| l.hidden),
+        "Escape must close the context popover cleanly"
     );
 }

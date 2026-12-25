@@ -51,6 +51,7 @@ pub static MANAGED: LazyLock<Vec<ManagedAction>> = LazyLock::new(|| {
         ("global_bot_inspect", "global-bots inspect"),
         ("global_bot_create", "global-bots create"),
         ("matter_dispatch", "matter dispatch"),
+        ("matter_diagnostics", "matter diagnostics"),
         ("matter_post", "matter post"),
         ("matter_submit", "matter submit"),
         ("commit_task_changes", "worktree commit"),

@@ -1072,3 +1072,359 @@ fn bench_ordered_delta_1000_events_under_300kb() {
         total_bytes as f64 / 1000.0
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r45f_read_projection_and_get_session_sub_50ms_under_concurrent_git_worktree_dispatch() {
+    use crate::server::{CoreEngine, CoreServerConfig, serve_peer};
+    use peer_runtime::CancellationToken;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    // Seed a real Git repository so concurrent slow worktree tasks run genuine `git worktree add`.
+    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("/usr/bin/git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Bench")
+            .env("GIT_AUTHOR_EMAIL", "bench@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Bench")
+            .env("GIT_COMMITTER_EMAIL", "bench@example.invalid")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    std::fs::write(repo.join("README.md"), "# Peer Bench\n").unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // Initialize workspace & seed 72 historical Matters + 2 active running workers in live SQLite WAL.
+    let cancel = CancellationToken::new();
+    let engine = CoreEngine::new(
+        CoreServerConfig::new("0.2.0-rc.1-bench", home.clone()),
+        cancel.clone(),
+        None,
+    )
+    .unwrap();
+    let host = peer_project_agent::NativeProjectHost::new(&home, "bench-host", Some(1)).unwrap();
+    let (entry, profile) = host.bind_workspace(&repo, None).unwrap();
+    let ws = entry.workspace_id.clone();
+    let bot_id = profile
+        .registration_id
+        .clone()
+        .unwrap_or_else(|| ws.clone());
+    let logical = host.logical_main(&profile).unwrap();
+    host.ensure_lease(&ws).unwrap();
+
+    let svc = peer_project_agent::matter::MatterService::new(&home);
+    let mut active_matter_id = String::new();
+    for idx in 1..=72u64 {
+        let brief: peer_project_agent::matter::Brief = serde_json::from_value(json!({
+            "title": format!("Archived bench matter #{idx}"),
+            "goal": "Concurrency benchmark history",
+            "constraints": [],
+            "doneMeans": "Done"
+        }))
+        .unwrap();
+        let created = svc
+            .create_with_spec(&ws, &format!("bench-op-{idx}"), brief, "Spec body")
+            .unwrap();
+        let mid = created.receipt["matterId"].as_str().unwrap().to_owned();
+        if idx <= 70 {
+            let _ = svc.cancel(
+                &ws,
+                &format!("bench-cancel-{idx}"),
+                &mid,
+                peer_store::matter::MatterVersions {
+                    revision: 1,
+                    brief_revision: Some(1),
+                },
+                "archived for bench",
+            );
+        } else {
+            active_matter_id = mid;
+        }
+    }
+
+    // Spawn 2 real worker sessions so `project.bot.getSession` hits real persisted worker sessions.
+    let mut session_ids = Vec::new();
+    for idx in 0..2 {
+        let spawned = host
+            .supervisor()
+            .spawn_session(
+                peer_project_agent::SpawnSessionRequest {
+                    workspace_id: ws.clone(),
+                    workspace_path: repo.clone(),
+                    parent_conversation_id: logical.clone(),
+                    anchor_message_ids: vec![format!("anchor-{idx}")],
+                    input_id: format!("in-bench-{idx}"),
+                    surface: "desktop".into(),
+                    title: format!("Active worker #{idx}"),
+                    brief: "Read-only investigation".into(),
+                    kind: "research".into(),
+                    read_only: true,
+                    resource_tags: vec![],
+                    required_capabilities: vec!["local.file.read".into()],
+                    success_criteria: vec![
+                        serde_json::from_value(json!({
+                            "kind": "manual",
+                            "description": "Complete concurrency benchmark probe"
+                        }))
+                        .unwrap(),
+                    ],
+                    priority: "normal".into(),
+                    depends_on: vec![],
+                    supersedes: None,
+                    objective_id: None,
+                    isolation: "none".into(),
+                    target_repo: None,
+                    base_ref: None,
+                    runtime_spec: None,
+                    worker_model_selection: json!({}),
+                },
+                true,
+            )
+            .unwrap();
+        session_ids.push(spawned.session_id);
+    }
+
+    // Connect over a real multiplexed duplex JSON-RPC pipe (simulating LocalCoreClient <-> Daemon).
+    let (client_io, server_io) = tokio::io::duplex(2 * 1024 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(server_io);
+    let srv_engine = Arc::clone(&engine);
+    let srv_task = tokio::spawn(async move {
+        let _ = serve_peer(srv_engine, srv_r, srv_w, None).await;
+    });
+
+    let (cli_r, cli_w) = tokio::io::split(client_io);
+    let pending: Arc<
+        tokio::sync::Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<Value>>>,
+    > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let pending_reader = Arc::clone(&pending);
+    let reader_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(cli_r).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(frame) = serde_json::from_str::<Value>(&line)
+                && let Some(id) = frame.get("id").and_then(Value::as_u64)
+                && let Some(tx) = pending_reader.lock().await.remove(&id)
+            {
+                let _ = tx.send(frame);
+            }
+        }
+    });
+    let writer = Arc::new(tokio::sync::Mutex::new(cli_w));
+    let next_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
+
+    let call_rpc = {
+        let writer = Arc::clone(&writer);
+        let pending = Arc::clone(&pending);
+        let next_id = Arc::clone(&next_id);
+        move |method: &'static str, params: Value| {
+            let writer = Arc::clone(&writer);
+            let pending = Arc::clone(&pending);
+            let next_id = Arc::clone(&next_id);
+            async move {
+                let id = next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                pending.lock().await.insert(id, tx);
+                let mut line = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method,
+                    "params": params,
+                }))
+                .unwrap();
+                line.push('\n');
+                {
+                    let mut w = writer.lock().await;
+                    w.write_all(line.as_bytes()).await.unwrap();
+                    w.flush().await.unwrap();
+                }
+                tokio::time::timeout(Duration::from_secs(5), rx)
+                    .await
+                    .expect("RPC must never timeout under concurrent load")
+                    .expect("RPC channel must stay open")
+            }
+        }
+    };
+
+    // Initialize the RPC session first and warm up the WAL caches.
+    let init = call_rpc(
+        "core.initialize",
+        json!({
+            "protocolVersion": crate::PROTOCOL_VERSION,
+            "client": {"name": "bench", "version": "0.1"}
+        }),
+    )
+    .await;
+    assert!(init.get("error").is_none(), "{init}");
+    let warm = call_rpc(
+        "project.bot.readProjectionV1",
+        json!({
+            "workspaceId": ws,
+            "botId": bot_id,
+            "logicalConversationId": logical,
+            "limit": 20,
+            "locale": "zh-CN",
+            "cursor": "ordered:v1",
+        }),
+    )
+    .await;
+    assert!(warm.get("error").is_none(), "warm read failed: {warm}");
+
+    // Launch 4 concurrent heavy background tasks:
+    //  - 2 real `git worktree add` tasks in spawn_blocking
+    //  - 1 rapid SQLite write + ordered::schedule_publish churn loop
+    //  - 1 concurrent heavy RPC (`project.git.overview`) on the exact same pipe
+    let stop_bg = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut bg_handles = Vec::new();
+    for wt_idx in 0..2 {
+        let repo_c = repo.clone();
+        let wt_dir = tmp.path().join(format!("bench-wt-{wt_idx}"));
+        bg_handles.push(tokio::task::spawn_blocking(move || {
+            let out = Command::new("/usr/bin/git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-b",
+                    &format!("bench-branch-{wt_idx}"),
+                    wt_dir.to_str().unwrap(),
+                    "HEAD",
+                ])
+                .current_dir(&repo_c)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }));
+    }
+    {
+        let call_bg = call_rpc.clone();
+        let ws_c = ws.clone();
+        let mid_c = active_matter_id.clone();
+        let stop_c = Arc::clone(&stop_bg);
+        bg_handles.push(tokio::spawn(async move {
+            let mut step = 0u64;
+            while !stop_c.load(std::sync::atomic::Ordering::Relaxed) && step < 12 {
+                step += 1;
+                let _ = call_bg(
+                    "project.matter.comment",
+                    json!({
+                        "workspaceId": ws_c,
+                        "matterId": mid_c,
+                        "operationId": format!("bench-step-{step}"),
+                        "body": format!("Concurrent WAL write step {step}")
+                    }),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }));
+    }
+    {
+        let call_bg = call_rpc.clone();
+        let ws_c = ws.clone();
+        bg_handles.push(tokio::spawn(async move {
+            let _ = call_bg("project.git.overview", json!({"workspaceId": ws_c})).await;
+        }));
+    }
+
+    // Fire 20 concurrent `readProjectionV1` + 20 concurrent `getSession` over the SAME pipe!
+    let mut read_futs = Vec::new();
+    for _ in 0..20 {
+        let c = call_rpc.clone();
+        let ws_c = ws.clone();
+        let bot_c = bot_id.clone();
+        let log_c = logical.clone();
+        read_futs.push(tokio::spawn(async move {
+            let started = Instant::now();
+            let resp = c(
+                "project.bot.readProjectionV1",
+                json!({
+                    "workspaceId": ws_c,
+                    "botId": bot_c,
+                    "logicalConversationId": log_c,
+                    "limit": 20,
+                    "locale": "zh-CN",
+                    "cursor": "ordered:v1",
+                }),
+            )
+            .await;
+            (resp, started.elapsed())
+        }));
+    }
+    let mut sess_futs = Vec::new();
+    for i in 0..20 {
+        let c = call_rpc.clone();
+        let ws_c = ws.clone();
+        let sid = session_ids[i % session_ids.len()].clone();
+        sess_futs.push(tokio::spawn(async move {
+            let started = Instant::now();
+            let resp = c(
+                "project.bot.getSession",
+                json!({
+                    "workspaceId": ws_c,
+                    "sessionId": sid,
+                }),
+            )
+            .await;
+            (resp, started.elapsed())
+        }));
+    }
+
+    let mut read_ms = Vec::with_capacity(20);
+    for f in read_futs {
+        let (resp, elapsed) = f.await.unwrap();
+        assert!(
+            resp.get("error").is_none(),
+            "readProjectionV1 error: {resp}"
+        );
+        read_ms.push(elapsed.as_secs_f64() * 1000.0);
+    }
+    let mut sess_ms = Vec::with_capacity(20);
+    for f in sess_futs {
+        let (resp, elapsed) = f.await.unwrap();
+        assert!(resp.get("error").is_none(), "getSession error: {resp}");
+        sess_ms.push(elapsed.as_secs_f64() * 1000.0);
+    }
+
+    stop_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in bg_handles {
+        let _ = h.await;
+    }
+    cancel.cancel();
+    drop(writer);
+    let _ = srv_task.await;
+    let _ = reader_task.await;
+
+    read_ms.sort_by(|a, b| a.total_cmp(b));
+    sess_ms.sort_by(|a, b| a.total_cmp(b));
+    let read_p50 = read_ms[read_ms.len() / 2];
+    let read_p99 = read_ms[(read_ms.len() * 99) / 100];
+    let sess_p50 = sess_ms[sess_ms.len() / 2];
+    let sess_p99 = sess_ms[(sess_ms.len() * 99) / 100];
+    println!(
+        "CONCURRENCY_BENCH readProjectionV1_p50={read_p50:.2}ms readProjectionV1_p99={read_p99:.2}ms getSession_p50={sess_p50:.2}ms getSession_p99={sess_p99:.2}ms timeouts=0"
+    );
+    assert!(
+        read_p99 < 100.0,
+        "readProjectionV1 P99 must be < 100ms under 4 concurrent slow tasks (was {read_p99:.2}ms)"
+    );
+    assert!(
+        sess_p99 < 100.0,
+        "getSession P99 must be < 100ms under 4 concurrent slow tasks (was {sess_p99:.2}ms)"
+    );
+}

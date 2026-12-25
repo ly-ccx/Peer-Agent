@@ -16,7 +16,7 @@ const fragment = "中文规格\r\n```sh\r\necho '$a' | grep \"a\\b\"\r\n```\r\n"
 const spec = fragment.repeat(Math.floor(15360 / Buffer.byteLength(fragment))) + 'x'.repeat(15360 % Buffer.byteLength(fragment));
 const model = 'gate-acp-model';
 const denied = ['group_create','group_send','matter_ask','matter_dispatch','matter_submit','browser_use','computer_use'];
-const thin = ['group_list','group_read','global_bot_inspect','global_bots_list','matter_list','matter_read','memory_read','workspace_read'];
+const thin = ['group_list','group_read','global_bot_inspect','global_bots_list','matter_diagnostics','matter_list','matter_read','memory_read','workspace_read'];
 const path = '/usr/bin:/bin:/usr/sbin:/sbin';
 const emit = x => console.log(JSON.stringify(x));
 

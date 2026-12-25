@@ -241,6 +241,7 @@ pub(super) async fn dispatch(
         }
         CHAT_STREAM_DONE => {
             decode_notification::<ChatStreamDone>(method, params)?;
+            sync_stale_active_bot_projections(rpc, bridge).await;
         }
         CHAT_STREAM_ERROR => {
             decode_notification::<ChatStreamError>(method, params)?;
@@ -268,6 +269,7 @@ pub(super) async fn dispatch(
         }
         GOAL_RUNNER_CHANGED => {
             decode_notification::<GoalRunnerChanged>(method, params)?;
+            sync_stale_active_bot_projections(rpc, bridge).await;
         }
         LEASE_CHANGED => {
             decode_notification::<LeaseChanged>(method, params)?;
@@ -295,6 +297,7 @@ pub(super) async fn dispatch(
         }
         TASK_OVERVIEW_CHANGED => {
             decode_notification::<TaskOverviewChanged>(method, params)?;
+            sync_stale_active_bot_projections(rpc, bridge).await;
         }
         WORKSPACE_BOT_TEAMS_CHANGED => {
             decode_notification::<WorkspaceBotTeamsChanged>(method, params)?;
@@ -302,4 +305,35 @@ pub(super) async fn dispatch(
         _ => {}
     }
     Ok(())
+}
+
+/// Ensures newly spawned or running sub-workers reflected in the roster are
+/// never missing or stale in the right-hand "工作现场" projection (r45f Fix 10).
+async fn sync_stale_active_bot_projections(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
+    let stale: Vec<String> = {
+        let snap = bridge.snapshot();
+        snap.bots
+            .iter()
+            .filter(|bot| {
+                !bot.active_workers.is_empty()
+                    && bot.active_workers.iter().any(|w| {
+                        let Some(mid) = w.matter_id.as_deref().filter(|s| !s.is_empty()) else {
+                            return false;
+                        };
+                        snap.projections.get(&bot.workspace_id).is_none_or(|p| {
+                            !p.items.iter().any(|m| {
+                                m.matter_id == mid
+                                    && m.presentation.as_ref().is_some_and(|pr| {
+                                        pr.phase == crate::rpc::MatterPresentationPhase::Running
+                                    })
+                            })
+                        })
+                    })
+            })
+            .map(|b| b.workspace_id.clone())
+            .collect()
+    };
+    for ws in stale {
+        hydrate_single_projection(rpc, bridge, &ws).await;
+    }
 }

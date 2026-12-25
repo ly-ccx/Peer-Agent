@@ -3,14 +3,25 @@ use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{BotListItem, is_valid_workspace_id, quiet_feed::QuietFeedProjector};
 use peer_store::matter::MATTER_DATABASE;
 
-fn open_kernel(ctx: &ServerContext) -> Result<MatterKernelV10, RpcError> {
-    MatterKernelV10::open_live(&ctx.config.data_home).map_err(|error| match error {
+fn map_kernel_error(error: peer_store::matter::v10::Error) -> RpcError {
+    match error {
         peer_store::matter::v10::Error::Version(version @ 0..=9) => RpcError {
             data: Some(json!({"code":"offline_cutover_required","userVersion":version})),
             ..RpcError::internal_error("offline_cutover_required")
         },
         _ => RpcError::internal_error("Projection unavailable"),
-    })
+    }
+}
+
+fn open_kernel(ctx: &ServerContext) -> Result<MatterKernelV10, RpcError> {
+    MatterKernelV10::open_live(&ctx.config.data_home).map_err(map_kernel_error)
+}
+
+/// Independent SQLite WAL read-only connection for non-mutating projection and
+/// history queries: skips `TEMP TRIGGER` installation and write-path contention
+/// so concurrent readers never stall behind active writers (r45f Layer 4).
+fn open_kernel_readonly(ctx: &ServerContext) -> Result<MatterKernelV10, RpcError> {
+    MatterKernelV10::open_live_readonly(&ctx.config.data_home).map_err(map_kernel_error)
 }
 
 pub(crate) fn attach(ctx: &ServerContext, items: &mut [BotListItem]) -> Result<(), RpcError> {
@@ -44,7 +55,7 @@ pub(crate) fn attach(ctx: &ServerContext, items: &mut [BotListItem]) -> Result<(
             return Ok(());
         }
     }
-    let kernel = open_kernel(ctx)?;
+    let kernel = open_kernel_readonly(ctx)?;
     for item in items {
         if item.logical_conversation_id.is_none()
             && let Some(bot) = &item.bot_id
@@ -72,7 +83,7 @@ pub(super) fn snapshot(
     ctx: &ServerContext,
     q: &ReadProjectionV1Request,
 ) -> Result<ReadProjectionV1Response, RpcError> {
-    authorized(
+    authorized_readonly(
         ctx,
         &q.workspace_id,
         &q.bot_id,
@@ -122,6 +133,27 @@ fn authorized<T>(
     logical: &str,
     call: impl FnOnce(&mut MatterKernelV10, Main<'_>) -> Result<T, RpcError>,
 ) -> Result<T, RpcError> {
+    authorized_with(ctx, workspace, bot_id, logical, open_kernel, call)
+}
+
+fn authorized_readonly<T>(
+    ctx: &ServerContext,
+    workspace: &str,
+    bot_id: &str,
+    logical: &str,
+    call: impl FnOnce(&mut MatterKernelV10, Main<'_>) -> Result<T, RpcError>,
+) -> Result<T, RpcError> {
+    authorized_with(ctx, workspace, bot_id, logical, open_kernel_readonly, call)
+}
+
+fn authorized_with<T>(
+    ctx: &ServerContext,
+    workspace: &str,
+    bot_id: &str,
+    logical: &str,
+    opener: fn(&ServerContext) -> Result<MatterKernelV10, RpcError>,
+    call: impl FnOnce(&mut MatterKernelV10, Main<'_>) -> Result<T, RpcError>,
+) -> Result<T, RpcError> {
     if !is_valid_workspace_id(workspace) {
         return Err(RpcError::invalid_params("Invalid workspace"));
     }
@@ -140,7 +172,7 @@ fn authorized<T>(
     if !home.join(MATTER_DATABASE).is_file() {
         return Err(denied());
     }
-    let mut k = open_kernel(ctx)?;
+    let mut k = opener(ctx)?;
     let l = k
         .logical_for_bot(&profile.workspace_id, bot)
         .map_err(|_| RpcError::internal_error("Projection unavailable"))?
@@ -172,7 +204,7 @@ pub(crate) fn history(ctx: &ServerContext, p: Value, archive: bool) -> Result<Va
     use peer_store::matter::v10::{
         LegacyAnchorResolution as Anchor, legacy_archive::LegacyArchiveReader,
     };
-    authorized(
+    authorized_readonly(
         ctx,
         required(&p, "workspaceId")?,
         required(&p, "botId")?,

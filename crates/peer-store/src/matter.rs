@@ -38,6 +38,7 @@ pub use erasure::MatterErasureReceipt;
 const MATTER_CLOCK_INDEX: &str = "CREATE INDEX IF NOT EXISTS matter_active_clock ON matters(scope, needs_you, last_effective_change_at DESC, number DESC) WHERE status NOT IN ('delivered','cancelled');";
 pub mod control_ops;
 pub mod decision_gates;
+pub mod diagnostics;
 pub mod event_waits;
 pub mod v10;
 mod verification;

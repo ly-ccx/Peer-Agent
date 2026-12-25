@@ -205,6 +205,13 @@ pub struct ConversationThreadState {
     pub draft_quote: Option<QuoteReference>,
     /// Optional prefilled composer attachments (used by verification fixtures).
     pub draft_attachments: Vec<ComposerAttachmentPayload>,
+    /// Original timeline anchors `(created_ms, anchor_after_message_id)` for local
+    /// optimistic / failed user rows so failed messages stay at their send-time
+    /// position instead of floating to the bottom underneath newer replies (r45f Fix 16B).
+    pub local_failed_anchors: HashMap<String, (i64, Option<String>)>,
+    /// User-dismissed failed input/message IDs filtered from timeline display without
+    /// mutating Core's authoritative Evidence store (r45f Fix 16B).
+    pub dismissed_failed_inputs: std::collections::HashSet<String>,
 }
 
 /// Complete client-side conversation state for one multi-Bot Group Chat.
@@ -521,6 +528,13 @@ pub enum AppCommand {
     RetryDelivery(String),
     Recover(String, delivery::Recovery),
     RetryInput(String, String),
+    RemoveFailedInput {
+        workspace_id: String,
+        input_id: String,
+    },
+    ClearAllFailedInputs {
+        workspace_id: String,
+    },
     RetryBotTurn {
         workspace_id: String,
         turn_id: String,
@@ -960,6 +974,8 @@ pub struct RuntimeBridge {
     pub(crate) settings_loaded: Mutex<Option<std::time::Instant>>,
     notices: Mutex<std::collections::VecDeque<crate::ui::controls::feedback::NoticeEvent>>,
     pub(crate) decision_rpc_hops: std::sync::atomic::AtomicU64,
+    dismissed_store_path: Mutex<Option<PathBuf>>,
+    persisted_dismissals: Mutex<HashMap<String, std::collections::HashSet<String>>>,
 }
 
 static BRIDGE: OnceLock<Arc<RuntimeBridge>> = OnceLock::new();
@@ -1001,6 +1017,8 @@ impl RuntimeBridge {
             settings_loaded: Mutex::new(None),
             notices: Default::default(),
             decision_rpc_hops: Default::default(),
+            dismissed_store_path: Mutex::new(None),
+            persisted_dismissals: Default::default(),
         })
     }
 
@@ -1380,7 +1398,202 @@ impl RuntimeBridge {
         *self.worker_tx.lock().unwrap() = Some(tx);
         rx
     }
+
+    pub(crate) fn load_persisted_dismissals(&self, data_home: &std::path::Path) {
+        let path = data_home
+            .join("desktop-ui-state")
+            .join("dismissed-failures.json");
+        if let Ok(mut guard) = self.dismissed_store_path.lock() {
+            *guard = Some(path.clone());
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(map) =
+            serde_json::from_slice::<HashMap<String, std::collections::HashSet<String>>>(&bytes)
+        else {
+            return;
+        };
+        if let Ok(mut guard) = self.persisted_dismissals.lock() {
+            *guard = map.clone();
+        }
+        self.update_snapshot(|s| {
+            for (ws, ids) in map {
+                let conv = s.conversations.entry(ws).or_default();
+                conv.dismissed_failed_inputs.extend(ids);
+            }
+        });
+    }
+
+    fn persist_dismissals(&self) {
+        let path = self
+            .dismissed_store_path
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(path) = path else {
+            return;
+        };
+        let snapshot_map = self
+            .persisted_dismissals
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_vec(&snapshot_map) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    fn apply_persisted_dismissals_for(
+        &self,
+        workspace_id: &str,
+        conv: &mut ConversationThreadState,
+    ) {
+        if let Ok(guard) = self.persisted_dismissals.lock()
+            && let Some(ids) = guard.get(workspace_id)
+        {
+            conv.dismissed_failed_inputs.extend(ids.iter().cloned());
+        }
+    }
+
+    /// Frame-0 removes a single failed user message and any linked failure card,
+    /// persisting its dismissal so switches, refreshes, and restarts never resurrect it.
+    pub fn remove_failed_input(&self, workspace_id: &str, input_id: &str) {
+        let mut newly_dismissed = Vec::new();
+        self.update_snapshot(|s| {
+            if let Some(conv) = s.conversations.get_mut(workspace_id) {
+                let mut targets = std::collections::HashSet::new();
+                targets.insert(input_id.to_owned());
+                for m in &conv.messages {
+                    if m.id == input_id || m.input_id.as_deref() == Some(input_id) {
+                        targets.insert(m.id.clone());
+                        if let Some(id) = &m.input_id {
+                            targets.insert(id.clone());
+                        }
+                    }
+                }
+                conv.messages.retain(|m| {
+                    if targets.contains(&m.id)
+                        || m.input_id.as_ref().is_some_and(|id| targets.contains(id))
+                    {
+                        return false;
+                    }
+                    if m.role == ConversationRole::Assistant
+                        && m.cards
+                            .iter()
+                            .any(|c| matches!(c, ConversationCard::Failure(_)))
+                        && !m.reply_to.is_empty()
+                        && m.reply_to.iter().all(|id| targets.contains(id))
+                    {
+                        return false;
+                    }
+                    true
+                });
+                for id in &targets {
+                    conv.local_failed_anchors.remove(id);
+                }
+                for id in targets {
+                    if conv.dismissed_failed_inputs.insert(id.clone()) {
+                        newly_dismissed.push(id);
+                    }
+                }
+            }
+        });
+        if !newly_dismissed.is_empty() {
+            if let Ok(mut map) = self.persisted_dismissals.lock() {
+                map.entry(workspace_id.to_owned())
+                    .or_default()
+                    .extend(newly_dismissed);
+            }
+            self.persist_dismissals();
+        }
+    }
+
+    /// Frame-0 clears every failed (`NeedsRecovery` / failure card) message in a conversation
+    /// and persists all dismissals.
+    pub fn clear_all_failed_inputs(&self, workspace_id: &str) {
+        let mut newly_dismissed = Vec::new();
+        self.update_snapshot(|s| {
+            if let Some(conv) = s.conversations.get_mut(workspace_id) {
+                let mut targets = std::collections::HashSet::new();
+                for m in &conv.messages {
+                    let user_failed = m.role == ConversationRole::User
+                        && (m.delivery_state == DeliveryReceiptState::NeedsRecovery
+                            || m.cards
+                                .iter()
+                                .any(|c| matches!(c, ConversationCard::Failure(_))));
+                    let assistant_failure = m.role == ConversationRole::Assistant
+                        && m.cards
+                            .iter()
+                            .any(|c| matches!(c, ConversationCard::Failure(_)));
+                    if user_failed {
+                        targets.insert(m.id.clone());
+                        if let Some(id) = &m.input_id {
+                            targets.insert(id.clone());
+                        }
+                    } else if assistant_failure {
+                        targets.insert(m.id.clone());
+                        for r in &m.reply_to {
+                            targets.insert(r.clone());
+                        }
+                    }
+                }
+                conv.messages.retain(|m| {
+                    if targets.contains(&m.id)
+                        || m.input_id.as_ref().is_some_and(|id| targets.contains(id))
+                    {
+                        return false;
+                    }
+                    if m.role == ConversationRole::Assistant
+                        && m.cards
+                            .iter()
+                            .any(|c| matches!(c, ConversationCard::Failure(_)))
+                        && !m.reply_to.is_empty()
+                        && m.reply_to.iter().all(|id| targets.contains(id))
+                    {
+                        return false;
+                    }
+                    true
+                });
+                for id in &targets {
+                    conv.local_failed_anchors.remove(id);
+                }
+                for id in targets {
+                    if conv.dismissed_failed_inputs.insert(id.clone()) {
+                        newly_dismissed.push(id);
+                    }
+                }
+            }
+        });
+        if !newly_dismissed.is_empty() {
+            if let Ok(mut map) = self.persisted_dismissals.lock() {
+                map.entry(workspace_id.to_owned())
+                    .or_default()
+                    .extend(newly_dismissed);
+            }
+            self.persist_dismissals();
+        }
+    }
+
     pub fn send_worker_command(&self, cmd: AppCommand) {
+        if let AppCommand::RemoveFailedInput {
+            workspace_id,
+            input_id,
+        } = &cmd
+        {
+            self.remove_failed_input(workspace_id, input_id);
+            return;
+        }
+        if let AppCommand::ClearAllFailedInputs { workspace_id } = &cmd {
+            self.clear_all_failed_inputs(workspace_id);
+            return;
+        }
         if let AppCommand::OwnerRemoveCheckout(_, _, _, request) = &cmd {
             let sent = self
                 .worker_tx
@@ -1397,34 +1610,35 @@ impl RuntimeBridge {
             }
             return;
         }
-        if let AppCommand::SendBotMessage {
-            workspace_id,
-            input_id,
-            ..
-        } = &cmd
-            && let Some((_, worker)) = self.read_client.get()
-        {
-            let (weak, ws, input) = (self.owner.clone(), workspace_id.clone(), input_id.clone());
-            worker.spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
-                if let Some(b) = weak.upgrade() {
-                    b.update_snapshot(|s| {
-                        if let Some(c) = s.conversations.get_mut(&ws)
-                            && let Some(m) = c.messages.find_mut(|m| m.id == input)
-                            && m.delivery_state == DeliveryReceiptState::Sending
-                        {
-                            m.delivery_state = DeliveryReceiptState::NeedsRecovery;
-                            m.cards =
-                                vec![ConversationCard::Failure(crate::rpc::FailureCardModel {
-                                    cause_code: "SUBMIT_TIMEOUT".into(),
-                                    stage_label: "project.bot.submitInput".into(),
-                                    retryable: false,
-                                    ..Default::default()
-                                })];
-                        }
-                    });
+        if let AppCommand::RetryInput(workspace_id, id) = &cmd {
+            let local_retry = self.snapshot.lock().ok().and_then(|s| {
+                let conv = s.conversations.get(workspace_id)?;
+                let msg = conv.messages.iter().find(|m| {
+                    m.role == ConversationRole::User
+                        && (m.id == *id || m.input_id.as_deref() == Some(id.as_str()))
+                })?;
+                if is_local_submit_failure(msg) {
+                    Some((
+                        msg.input_id.clone().unwrap_or_else(|| msg.id.clone()),
+                        msg.content.clone(),
+                        msg.quote.clone(),
+                        msg.attachments.clone(),
+                    ))
+                } else {
+                    None
                 }
             });
+            if let Some((input_id, text, quote, attachments)) = local_retry {
+                self.send_worker_command(AppCommand::SendBotMessage {
+                    workspace_id: workspace_id.clone(),
+                    input_id,
+                    text,
+                    quote,
+                    attachments,
+                    runtime_override: None,
+                });
+                return;
+            }
         }
         let pick = runtime_picks::previews(&cmd);
         if let Ok(guard) = self.worker_tx.lock()
@@ -1661,7 +1875,7 @@ impl RuntimeBridge {
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
+                    .worker_threads(4)
                     .thread_stack_size(8 * 1024 * 1024)
                     .enable_all()
                     .build()
@@ -1684,6 +1898,7 @@ impl RuntimeBridge {
                         let b=login_bridge.upgrade();
                         async move{Ok(match b {Some(b) if !b.is_embedded_capture()=>b.login.reverse(plan).await,_=>serde_json::json!({"opened":false})})}
                     });
+                    bridge.load_persisted_dismissals(&data_home);
                     let cfg = build_client_config(data_home, handler);
                     let daemon=matches!(cfg.transport,peer_core_rpc::TransportMode::Daemon);
                     let Some((rpc,mut events,snap))=first_paint::connect(cfg,&bridge).await else{return};
@@ -1698,7 +1913,7 @@ impl RuntimeBridge {
                     } else {
                         config.public_key.clear();
                     }
-                    let mut host=startup::publish(&bridge,&rpc,snap);
+                    let host = Arc::new(tokio::sync::Mutex::new(startup::publish(&bridge,&rpc,snap)));
                     if let Some(raw)=raw {
                         config.channel_preference = crate::updater::UpdateChannelPreference::from_wire(raw.update_channel.as_deref().unwrap_or("auto"));
                         config.auto_check_enabled = raw.update_auto_check.unwrap_or(true) && !bridge.is_embedded_capture();
@@ -1729,7 +1944,7 @@ impl RuntimeBridge {
 
                     let mut leases = HashMap::<String, crate::rpc::editor::Lease>::new();
                     let failed=|cn:&str,en:&str|bridge.update_snapshot(|s|s.command_error=Some(if s.locale.starts_with("zh"){cn}else{en}.into()));
-                    let mut echoes=runtime_picks::Echoes::default();
+                    let echoes = Arc::new(Mutex::new(runtime_picks::Echoes::default()));
                     let mut dirty=decisions::index::Dirty::default();
 
                     loop {
@@ -1747,22 +1962,37 @@ impl RuntimeBridge {
                                             ConnectionState::Connected{..}=>{}
                                             _=>continue,
                                         }
-                                        match rpc.bootstrap().await {
-                                            Ok(snap)=>hydrate_bootstrap_and_sidecars(&rpc,&bridge,snap).await,
-                                            Err(err)=>bridge.update_snapshot(|s|s.command_error=Some(startup::reason(&err,s.locale.starts_with("zh")).into()))
-                                        }
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move {
+                                            match rpc_c.bootstrap().await {
+                                                Ok(snap)=>hydrate_bootstrap_and_sidecars(&rpc_c,&bridge_c,snap).await,
+                                                Err(err)=>bridge_c.update_snapshot(|s|s.command_error=Some(startup::reason(&err,s.locale.starts_with("zh")).into()))
+                                            }
+                                        });
                                     }
                                     Some(AppCommand::WakeProbe) => {
-                                        let _ = rpc.probe_now().await;
-                                        let _ = rpc.verify_or_rebind_bundle().await;
+                                        let rpc_c = rpc.clone();
+                                        tokio::spawn(async move {
+                                            let _ = rpc_c.probe_now().await;
+                                            let _ = rpc_c.verify_or_rebind_bundle().await;
+                                        });
                                     }
                                     Some(AppCommand::RequestProjection(workspace_id)) => {
-                                        hydrate_single_projection(&rpc, &bridge, &workspace_id).await;
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move {
+                                            hydrate_single_projection(&rpc_c, &bridge_c, &workspace_id).await;
+                                        });
                                     }
                                     Some(AppCommand::RequestConversation { workspace_id, before }) => {
                                         bridge.visit(pages::Page::Bot(workspace_id.clone()));
-                                        hydrate_conversation_window(&rpc, &bridge, &workspace_id, before.clone()).await;
-                                        if before.is_none(){hydrate_single_projection(&rpc, &bridge, &workspace_id).await;}
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move {
+                                            hydrate_conversation_window(&rpc_c, &bridge_c, &workspace_id, before.clone()).await;
+                                            if before.is_none(){hydrate_single_projection(&rpc_c, &bridge_c, &workspace_id).await;}
+                                        });
                                     }
                                     Some(AppCommand::SendBotMessage {
                                         workspace_id,
@@ -1772,110 +2002,218 @@ impl RuntimeBridge {
                                         attachments,
                                         runtime_override,
                                     }) => {
-                                        if bridge.snapshot().conversations.get(&workspace_id).and_then(|c|c.messages.iter().find(|m|m.id==input_id)).is_some_and(|m|m.delivery_state==DeliveryReceiptState::NeedsRecovery) { continue; }
-                                        let quote_refs = quote
-                                            .as_ref()
-                                            .map(|q| vec![q.message_id.clone(), q.excerpt.clone()])
-                                            .unwrap_or_default();
-
-                                        let host_active=tokio::time::timeout(std::time::Duration::from_secs(3),host.ensure(&rpc,&bridge,&workspace_id)).await.unwrap_or(false);
-                                        let attachments = attachments
-                                            .into_iter()
-                                            .map(|mut att| {
-                                                // Never send untrusted client path once Core has staged the file
-                                                // or the attachment already carries an inline body.
-                                                if (att.kind == AttachmentKind::File
-                                                    && att.blob_digest.is_some())
-                                                    || att.draft_blob_digest.is_some()
-                                                    || att.data_url.is_some()
-                                                    || att.text.is_some()
-                                                {
-                                                    att.local_path = None;
+                                        // Concurrent high-priority send dispatch (r45f Fix 16A):
+                                        // NEVER queue behind slow projections/hydrations or block `events.recv()`.
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        let host_c = Arc::clone(&host);
+                                        tokio::spawn(async move {
+                                            let snap_now = bridge_c.snapshot();
+                                            let need_host_ensure = snap_now.host_activating
+                                                || snap_now.host_error.is_some()
+                                                || snap_now
+                                                    .host_status
+                                                    .get(&workspace_id)
+                                                    .is_some_and(|st| st.is_disabled());
+                                            let host_active = if need_host_ensure {
+                                                let mut h = host_c.lock().await;
+                                                tokio::time::timeout(
+                                                    std::time::Duration::from_secs(3),
+                                                    h.ensure(&rpc_c, &bridge_c, &workspace_id),
+                                                )
+                                                .await
+                                                .unwrap_or(false)
+                                            } else {
+                                                true
+                                            };
+                                            let quote_refs = quote
+                                                .as_ref()
+                                                .map(|q| vec![q.message_id.clone(), q.excerpt.clone()])
+                                                .unwrap_or_default();
+                                            let attachments = attachments
+                                                .into_iter()
+                                                .map(|mut att| {
+                                                    // Never send untrusted client path once Core has staged the file
+                                                    // or the attachment already carries an inline body.
+                                                    if (att.kind == AttachmentKind::File
+                                                        && att.blob_digest.is_some())
+                                                        || att.draft_blob_digest.is_some()
+                                                        || att.data_url.is_some()
+                                                        || att.text.is_some()
+                                                    {
+                                                        att.local_path = None;
+                                                    }
+                                                    att
+                                                })
+                                                .collect();
+                                            let req = SubmitInputRequest {
+                                                workspace_id: workspace_id.clone(),
+                                                input_id: input_id.clone(),
+                                                surface: "desktop".to_owned(),
+                                                text,
+                                                quote_refs,
+                                                attachments,
+                                                runtime_override: runtime_override.map(|b| b.sanitized_for_rpc()),
+                                                answer_to: None,
+                                            };
+                                            let deadline = std::time::Duration::from_secs(25);
+                                            let mut response = tokio::time::timeout(deadline, rpc_c.submit_input(&req))
+                                                .await
+                                                .unwrap_or_else(|_| Err(peer_core_rpc::LocalCoreError::Timeout {
+                                                    method: "project.bot.submitInput".into(),
+                                                    timeout: deadline,
+                                                }));
+                                            // Auto-reconnect and issue one idempotent retry if the local transport
+                                            // dropped transiently (Core deduplicates by `input_id`).
+                                            if matches!(response, Err(peer_core_rpc::LocalCoreError::Disconnected { .. })) {
+                                                let _ = rpc_c.probe_now().await;
+                                                response = tokio::time::timeout(deadline, rpc_c.submit_input(&req))
+                                                    .await
+                                                    .unwrap_or_else(|_| Err(peer_core_rpc::LocalCoreError::Timeout {
+                                                        method: "project.bot.submitInput".into(),
+                                                        timeout: deadline,
+                                                    }));
+                                            }
+                                            bridge_c.settle_draft(&input_id, response.as_ref().is_ok_and(|v| v.ok));
+                                            match response {
+                                                Ok(resp) if resp.ok => {
+                                                    bridge_c.update_snapshot(|s| {
+                                                        if let Some(conv) = s.conversations.get_mut(&workspace_id) {
+                                                            conv.local_failed_anchors.remove(&input_id);
+                                                            if let Some(msg) = conv.messages.find_mut(|m| {
+                                                                m.id == input_id || m.input_id.as_deref() == Some(input_id.as_str())
+                                                            }) {
+                                                                if !matches!(
+                                                                    msg.delivery_state,
+                                                                    DeliveryReceiptState::Responding
+                                                                        | DeliveryReceiptState::Replied
+                                                                ) {
+                                                                    msg.delivery_state = if host_active {
+                                                                        DeliveryReceiptState::Queued
+                                                                    } else {
+                                                                        DeliveryReceiptState::Blocked
+                                                                    };
+                                                                }
+                                                                msg.cards.retain(|c| !matches!(c, ConversationCard::Failure(_)));
+                                                                msg.turn_id = resp.turn_id.clone();
+                                                            }
+                                                        }
+                                                    });
+                                                    hydrate_single_projection(&rpc_c, &bridge_c, &workspace_id).await;
                                                 }
-                                                att
-                                            })
-                                            .collect();
-                                        let req = SubmitInputRequest {
-                                            workspace_id: workspace_id.clone(),
-                                            input_id: input_id.clone(),
-                                            surface: "desktop".to_owned(),
-                                            text,
-                                            quote_refs,
-                                            attachments,
-                                            runtime_override: runtime_override.map(|b| b.sanitized_for_rpc()),
-                                            answer_to: None,
-                                        };
-                                        let deadline=std::time::Duration::from_secs(7);
-                                        let response=tokio::time::timeout(deadline,rpc.submit_input(&req)).await
-                                            .unwrap_or_else(|_|Err(peer_core_rpc::LocalCoreError::Timeout{method:"project.bot.submitInput".into(),timeout:deadline}));
-                                        bridge.settle_draft(&input_id,response.as_ref().is_ok_and(|v|v.ok));
-                                        match response {
-                                            Ok(resp) if resp.ok => {
-                                                bridge.update_snapshot(|s| {
-                                                    if let Some(conv) = s.conversations.get_mut(&workspace_id)
-                                                        && let Some(msg) = conv.messages.find_mut(|m| m.id == input_id)
-                                                    {
-                                                        msg.delivery_state = if host_active{DeliveryReceiptState::Queued}else{DeliveryReceiptState::Blocked};
-                                                        msg.turn_id = resp.turn_id.clone();
-                                                    }
-                                                });
-                                                hydrate_single_projection(&rpc,&bridge,&workspace_id).await;
+                                                other => {
+                                                    bridge_c.update_snapshot(|s| {
+                                                        use peer_core_rpc::LocalCoreError as E;
+                                                        let code = match &other {
+                                                            Err(E::Rpc(r)) => format!("SUBMIT_RPC_{}", r.code),
+                                                            Err(E::Timeout { .. }) => "SUBMIT_TIMEOUT".into(),
+                                                            Err(E::Protocol { .. }) => "SUBMIT_PROTOCOL_ERROR".into(),
+                                                            Err(E::Backpressure { .. }) => "SUBMIT_BACKPRESSURE".into(),
+                                                            Err(_) => "SUBMIT_DISCONNECTED".into(),
+                                                            Ok(v) => v.code.as_deref()
+                                                                .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                                                                .unwrap_or("SUBMIT_FAILED")
+                                                                .to_owned(),
+                                                        };
+                                                        if let Some(conv) = s.conversations.get_mut(&workspace_id) {
+                                                            // If Core already accepted/started this turn via live event or refresh,
+                                                            // never regress it back into a local failure card.
+                                                            let already_live = conv.live_turn.as_ref().is_some_and(|t| {
+                                                                t.reply_to.iter().any(|r| r == &input_id)
+                                                            });
+                                                            if already_live {
+                                                                return;
+                                                            }
+                                                            if let Some(msg) = conv.messages.find_mut(|m| {
+                                                                m.id == input_id || m.input_id.as_deref() == Some(input_id.as_str())
+                                                            }) {
+                                                                if matches!(
+                                                                    msg.delivery_state,
+                                                                    DeliveryReceiptState::Queued
+                                                                        | DeliveryReceiptState::WaitingForTurn
+                                                                        | DeliveryReceiptState::Responding
+                                                                        | DeliveryReceiptState::Replied
+                                                                ) {
+                                                                    return;
+                                                                }
+                                                                let retryable = code.starts_with("SUBMIT_")
+                                                                    || matches!(
+                                                                        code.as_str(),
+                                                                        "INPUT_QUEUE_UNAVAILABLE" | "PROJECT_IO_BUSY"
+                                                                    );
+                                                                msg.delivery_state = DeliveryReceiptState::NeedsRecovery;
+                                                                msg.cards = vec![ConversationCard::Failure(
+                                                                    crate::rpc::FailureCardModel {
+                                                                        cause_code: code,
+                                                                        stage_label: "submit".into(),
+                                                                        retryable,
+                                                                        ..Default::default()
+                                                                    },
+                                                                )];
+                                                            }
+                                                        }
+                                                    });
+                                                }
                                             }
-                                            other => {
-                                                bridge.update_snapshot(|s| {
-                                                    use peer_core_rpc::LocalCoreError as E;
-                                                    let code=match &other{
-                                                        Err(E::Rpc(r))=>format!("SUBMIT_RPC_{}",r.code),
-                                                        Err(E::Timeout{..})=>"SUBMIT_TIMEOUT".into(),
-                                                        Err(E::Protocol{..})=>"SUBMIT_PROTOCOL_ERROR".into(),
-                                                        Err(E::Backpressure{..})=>"SUBMIT_BACKPRESSURE".into(),
-                                                        Err(_)=>"SUBMIT_DISCONNECTED".into(),
-                                                        Ok(v)=>v.code.as_deref().filter(|c|c.len()<=64 && c.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_')).unwrap_or("SUBMIT_FAILED").to_owned()
-                                                    };
-                                                    if let Some(conv) = s.conversations.get_mut(&workspace_id)
-                                                        && let Some(msg) = conv.messages.find_mut(|m| m.id == input_id)
-                                                    {
-                                                        msg.delivery_state = DeliveryReceiptState::NeedsRecovery;
-
-                                                        msg.cards=vec![ConversationCard::Failure(crate::rpc::FailureCardModel{cause_code:code,stage_label:"project.bot.submitInput".into(),retryable:false,..Default::default()})];
-                                                    }
-                                                });
-                                            }
-                                        }
+                                        });
                                     }
                                     Some(AppCommand::StopBotResponse {
                                         workspace_id,
                                         turn_id,
                                     }) => {
-                                        let scope=delivery::Scope::bot(&bridge.snapshot(),&workspace_id);let result = if let Some(tid) = turn_id.as_deref() {
-                                            rpc.stop_turn(&workspace_id, tid).await
-                                        } else {
-                                            rpc.stop_response(&workspace_id).await
-                                        };
-                                        scope.check(&bridge,result);
-                                        hydrate_conversation_window(&rpc, &bridge, &workspace_id, None).await;
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move {
+                                            let scope=delivery::Scope::bot(&bridge_c.snapshot(),&workspace_id);
+                                            let result = if let Some(tid) = turn_id.as_deref() {
+                                                rpc_c.stop_turn(&workspace_id, tid).await
+                                            } else {
+                                                rpc_c.stop_response(&workspace_id).await
+                                            };
+                                            scope.check(&bridge_c,result);
+                                            hydrate_conversation_window(&rpc_c, &bridge_c, &workspace_id, None).await;
+                                        });
                                     }
                                     Some(AppCommand::RetryInput(ws,id))=>{
-                                        let current=bridge.snapshot();
-                                        if !host.ensure(&rpc,&bridge,&ws).await || !receipts::retry_input(&rpc,&current,&ws,&id).await{
-                                            bridge.update_snapshot(|s|s.chat_error=Some((delivery::Scope::bot(&current,&ws),if s.locale.starts_with("zh"){"重试状态已变更，正在刷新对话。"}else{"Retry state changed. Refreshing the conversation."}.into())));
-                                        }
-                                        hydrate_conversation_window(&rpc,&bridge,&ws,None).await;
-                                        hydrate_single_projection(&rpc,&bridge,&ws).await;
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        let host_c = Arc::clone(&host);
+                                        tokio::spawn(async move {
+                                            let current=bridge_c.snapshot();
+                                            let ensured = host_c.lock().await.ensure(&rpc_c,&bridge_c,&ws).await;
+                                            if !ensured || !receipts::retry_input(&rpc_c,&current,&ws,&id).await{
+                                                bridge_c.update_snapshot(|s|s.chat_error=Some((delivery::Scope::bot(&current,&ws),if s.locale.starts_with("zh"){"重试状态已变更，正在刷新对话。"}else{"Retry state changed. Refreshing the conversation."}.into())));
+                                            }
+                                            hydrate_conversation_window(&rpc_c,&bridge_c,&ws,None).await;
+                                            hydrate_single_projection(&rpc_c,&bridge_c,&ws).await;
+                                        });
                                     }
+                                    Some(AppCommand::RemoveFailedInput { .. } | AppCommand::ClearAllFailedInputs { .. }) => {}
                                     Some(AppCommand::RetryDelivery(ws))=>{
-                                        let _ = delivery::recover(&rpc,&bridge,&ws,delivery::Recovery::Retry).await;
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move {
+                                            let _ = delivery::recover(&rpc_c,&bridge_c,&ws,delivery::Recovery::Retry).await;
+                                        });
                                     }
                                     Some(AppCommand::Recover(ws,action))=>{
-                                        delivery::bounded(&rpc,&bridge,&ws,action).await;
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move {
+                                            delivery::bounded(&rpc_c,&bridge_c,&ws,action).await;
+                                        });
                                     }
                                     Some(AppCommand::RetryBotTurn {
                                         workspace_id,
                                         turn_id,
                                     }) => {
                                         if turn_id.trim().is_empty(){continue;}
-                                        delivery::Scope::bot(&bridge.snapshot(),&workspace_id).check(&bridge,rpc.retry_turn(&workspace_id,&turn_id).await);
-                                        hydrate_conversation_window(&rpc, &bridge, &workspace_id, None).await;
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move {
+                                            delivery::Scope::bot(&bridge_c.snapshot(),&workspace_id).check(&bridge_c,rpc_c.retry_turn(&workspace_id,&turn_id).await);
+                                            hydrate_conversation_window(&rpc_c, &bridge_c, &workspace_id, None).await;
+                                        });
                                     }
                                     Some(AppCommand::NewBotConversation(workspace_id)) => {
                                         if delivery::Scope::bot(&bridge.snapshot(),&workspace_id).check(&bridge,rpc.new_conversation(&workspace_id).await.map(|v|serde_json::json!({"ok":v.ok,"code":v.code}))) {
@@ -1940,41 +2278,49 @@ impl RuntimeBridge {
                                         conversation_id,
                                         binding,
                                     }) => {
-                                        let scope=delivery::Scope::bot(&bridge.snapshot(),&workspace_id);let clean_binding = binding.sanitized_for_rpc();
-                                        let deadline=std::time::Duration::from_secs(10);
-                                        let reply=tokio::time::timeout(deadline,rpc.set_conversation_runtime(&SetConversationRuntimeRequest{
-                                            workspace_id:workspace_id.clone(),
-                                            conversation_id:conversation_id.clone(),
-                                            runtime_binding:clean_binding.clone(),
-                                        })).await.unwrap_or_else(|_|Err(peer_core_rpc::LocalCoreError::Timeout{method:"project.conversation.setRuntime".into(),timeout:deadline}));
-                                        match reply {
-                                            Ok(v) if v.ok => {
-                                                let actual = v
-                                                    .runtime_binding
-                                                    .or(v.runtime_candidate)
-                                                    .or_else(|| {
-                                                        v.thread_runtime.and_then(|t| {
-                                                            t.runtime_binding
-                                                                .or(t.runtime_candidate).or(t.locked_runtime)
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        let echoes_c = Arc::clone(&echoes);
+                                        pick = false;
+                                        tokio::spawn(async move {
+                                            let scope=delivery::Scope::bot(&bridge_c.snapshot(),&workspace_id);let clean_binding = binding.sanitized_for_rpc();
+                                            let deadline=std::time::Duration::from_secs(10);
+                                            let reply=tokio::time::timeout(deadline,rpc_c.set_conversation_runtime(&SetConversationRuntimeRequest{
+                                                workspace_id:workspace_id.clone(),
+                                                conversation_id:conversation_id.clone(),
+                                                runtime_binding:clean_binding.clone(),
+                                            })).await.unwrap_or_else(|_|Err(peer_core_rpc::LocalCoreError::Timeout{method:"project.conversation.setRuntime".into(),timeout:deadline}));
+                                            match reply {
+                                                Ok(v) if v.ok => {
+                                                    let actual = v
+                                                        .runtime_binding
+                                                        .or(v.runtime_candidate)
+                                                        .or_else(|| {
+                                                            v.thread_runtime.and_then(|t| {
+                                                                t.runtime_binding
+                                                                    .or(t.runtime_candidate).or(t.locked_runtime)
+                                                            })
                                                         })
-                                                    })
-                                                    .unwrap_or(clean_binding);
-                                                echoes.record(&workspace_id);
-                                                bridge.update_snapshot(|s|runtime_picks::bind(s,&workspace_id,conversation_id.as_deref(),&actual));
+                                                        .unwrap_or(clean_binding);
+                                                    if let Ok(mut e) = echoes_c.lock() {
+                                                        e.record(&workspace_id);
+                                                    }
+                                                    bridge_c.update_snapshot(|s|runtime_picks::bind(s,&workspace_id,conversation_id.as_deref(),&actual));
+                                                    bridge_c.settle_pick();
+                                                }
+                                                other=>{
+                                                    bridge_c.settle_pick();
+                                                    bridge_c.update_snapshot(|s|{
+                                                        let reason=match &other{
+                                                            Ok(v)=>runtime_picks::rejection(v.code.as_deref().unwrap_or("SWITCH_REJECTED"),s.locale.starts_with("zh")),
+                                                            Err(e)=>delivery::error(e, s.locale.starts_with("zh")),
+                                                        };
+                                                        s.chat_error=Some((scope,reason));
+                                                    });
+                                                    if other.is_err(){hydrate_conversation_window(&rpc_c,&bridge_c,&workspace_id,None).await;}
+                                                }
                                             }
-                                            other=>{
-                                                bridge.settle_pick();
-                                                pick=false;
-                                                bridge.update_snapshot(|s|{
-                                                    let reason=match &other{
-                                                        Ok(v)=>runtime_picks::rejection(v.code.as_deref().unwrap_or("SWITCH_REJECTED"),s.locale.starts_with("zh")),
-                                                        Err(e)=>crate::rpc::diagnostic("project.conversation.setRuntime",e),
-                                                    };
-                                                    s.chat_error=Some((scope,reason));
-                                                });
-                                                if other.is_err(){hydrate_conversation_window(&rpc,&bridge,&workspace_id,None).await;}
-                                            }
-                                        }
+                                        });
                                     }
                                     Some(AppCommand::SetAccessLevel { workspace_id, level, revision }) => {
                                         save_access(&rpc, &bridge, &workspace_id, level, revision).await;
@@ -2182,8 +2528,16 @@ impl RuntimeBridge {
                                             hydrate_bootstrap_and_sidecars(&rpc, &bridge, snap).await;
                                         }
                                     }
-                                    Some(AppCommand::CheckChanges(ws))=>workbench::refresh_changes(&rpc,&bridge,&ws).await,
-                                    Some(AppCommand::MoreMatterEvents(ws,id))=>workbench::more_events(&rpc,&bridge,&ws,&id).await,
+                                    Some(AppCommand::CheckChanges(ws))=>{
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move { workbench::refresh_changes(&rpc_c,&bridge_c,&ws).await; });
+                                    }
+                                    Some(AppCommand::MoreMatterEvents(ws,id))=>{
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move { workbench::more_events(&rpc_c,&bridge_c,&ws,&id).await; });
+                                    }
                                     Some(AppCommand::MarkBotRead(ws))=>{
                                         if delivery::check(&bridge,rpc.mark_read(&ws).await){
                                             bridge.update_snapshot(|s|if let Some(b)=s.bots.iter_mut().find(|b|b.workspace_id==ws){b.state.unread=0;});
@@ -2208,7 +2562,11 @@ impl RuntimeBridge {
                                         workspace_id,
                                         matter_id,
                                     }) => {
-                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move {
+                                            hydrate_matter_detail(&rpc_c, &bridge_c, &workspace_id, &matter_id).await;
+                                        });
                                     }
                                     Some(AppCommand::CloseMatter {
                                         expected_revision,
@@ -2240,8 +2598,12 @@ impl RuntimeBridge {
                                         hydrate_single_projection(&rpc, &bridge, &workspace_id).await;
                                     }
                                     Some(AppCommand::RequestCheckouts(ws))=>{
-                                        refresh_checkouts(&rpc,&bridge,&ws).await;
-                                        bridge.checkout_requests.lock().unwrap_or_else(|e|e.into_inner()).remove(&ws);
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move {
+                                            refresh_checkouts(&rpc_c,&bridge_c,&ws).await;
+                                            bridge_c.checkout_requests.lock().unwrap_or_else(|e|e.into_inner()).remove(&ws);
+                                        });
                                     }
                                     Some(AppCommand::OwnerRemoveCheckout(ws,id,action,request))=>{
                                         remove_checkout(&rpc,&bridge,&ws,&id,action,request).await;
@@ -2449,10 +2811,22 @@ impl RuntimeBridge {
  hydrate_single_projection(&rpc,&bridge,&workspace_id).await;
                                         hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
                                     }
-                                    Some(AppCommand::LoadDirectory(ws,path))=>{workbench::load(&rpc,&bridge,&ws,&path).await;}
-                                    Some(AppCommand::LoadPage(ws,id))=>{workbench::page(&rpc,&bridge,&ws,&id).await;}
+                                    Some(AppCommand::LoadDirectory(ws,path))=>{
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move { workbench::load(&rpc_c,&bridge_c,&ws,&path).await; });
+                                    }
+                                    Some(AppCommand::LoadPage(ws,id))=>{
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move { workbench::page(&rpc_c,&bridge_c,&ws,&id).await; });
+                                    }
                                     Some(AppCommand::OpenWorkspaceFile { workspace_id, path }) => {
-                                        handle_open_workspace_file_rpc(&rpc, &bridge, &workspace_id, &path, false).await;
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move {
+                                            handle_open_workspace_file_rpc(&rpc_c, &bridge_c, &workspace_id, &path, false).await;
+                                        });
                                     }
                                     Some(AppCommand::ApproveExternalPreview {
                                         workspace_id,
@@ -2666,16 +3040,29 @@ impl RuntimeBridge {
                                         | AppCommand::QuitApplication),
                                     ) => bridge.send_ui_command(cmd),
                                     Some(wave4_cmd) => {
-                                        Box::pin(crate::state_wave4::handle_wave4_worker_command(
-                                            &rpc, &bridge, wave4_cmd,
-                                        ))
-                                        .await;
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        let settle_after = pick;
+                                        pick = false;
+                                        tokio::spawn(async move {
+                                            Box::pin(crate::state_wave4::handle_wave4_worker_command(
+                                                &rpc_c, &bridge_c, wave4_cmd,
+                                            ))
+                                            .await;
+                                            if settle_after {
+                                                bridge_c.settle_pick();
+                                            }
+                                        });
                                     }
                                 }
                                 if pick{bridge.settle_pick();}
                             }
                             ev = events.recv() => {
-                                if !matches!(ev,Ok(LocalCoreEvent::Notification{..})){echoes=Default::default();}
+                                if !matches!(ev,Ok(LocalCoreEvent::Notification{..}))
+                                    && let Ok(mut e) = echoes.lock()
+                                {
+                                    *e = Default::default();
+                                }
                                 match ev {
                                     Ok(LocalCoreEvent::ResyncRequired { lagged }) => {
                                         let _=bridge.stream_updates.send(String::new());
@@ -2683,10 +3070,14 @@ impl RuntimeBridge {
                                         bridge.update_snapshot(|s| {
                                             s.resync_count = s.resync_count.saturating_add(lagged.max(1));
                                         });
-                                        match rpc.bootstrap().await {
-                                            Ok(snap)=>resync_open_conversations(&rpc,&bridge,snap).await,
-                                            Err(err)=>bridge.update_snapshot(|s|s.command_error=Some(startup::reason(&err,s.locale.starts_with("zh")).into()))
-                                        }
+                                        let rpc_c = rpc.clone();
+                                        let bridge_c = Arc::clone(&bridge);
+                                        tokio::spawn(async move {
+                                            match rpc_c.bootstrap().await {
+                                                Ok(snap)=>resync_open_conversations(&rpc_c,&bridge_c,snap).await,
+                                                Err(err)=>bridge_c.update_snapshot(|s|s.command_error=Some(startup::reason(&err,s.locale.starts_with("zh")).into()))
+                                            }
+                                        });
                                     }
                                     Ok(LocalCoreEvent::StateChanged(state)) => match state {
                                         ConnectionState::Connected {
@@ -2695,7 +3086,7 @@ impl RuntimeBridge {
                                             server_version,
                                             ..
                                         } => {
-                                            host.begin(&rpc,&bridge);
+                                            host.lock().await.begin(&rpc,&bridge);
                                             bridge.update_snapshot(|s| {
                                                 s.connected = true;
                                                 s.reconnecting = false;
@@ -2704,13 +3095,17 @@ impl RuntimeBridge {
                                                 s.server_version = server_version;
                                                 s.last_error = None;
                                             });
-                                            match rpc.bootstrap().await {
-                                                Ok(snap)=>resync_open_conversations(&rpc,&bridge,snap).await,
-                                                Err(err)=>bridge.update_snapshot(|s|s.command_error=Some(startup::reason(&err,s.locale.starts_with("zh")).into()))
-                                            }
+                                            let rpc_c = rpc.clone();
+                                            let bridge_c = Arc::clone(&bridge);
+                                            tokio::spawn(async move {
+                                                match rpc_c.bootstrap().await {
+                                                    Ok(snap)=>resync_open_conversations(&rpc_c,&bridge_c,snap).await,
+                                                    Err(err)=>bridge_c.update_snapshot(|s|s.command_error=Some(startup::reason(&err,s.locale.starts_with("zh")).into()))
+                                                }
+                                            });
                                         }
                                         ConnectionState::Reconnecting { attempt } => {
-                                            host.reset();
+                                            host.lock().await.reset();
                                             bridge.drop_subscriptions();
                                             bridge.update_snapshot(|s| {
                                                 s.connected = false;
@@ -2745,12 +3140,17 @@ impl RuntimeBridge {
                                             let _=bridge.stream_updates.send(params["conversationId"].as_str().unwrap_or_default().to_owned());
                                         }
                                         if method=="project.bot.changed" && params["changeKind"]=="subagent_roster"{
-                                            if let Some(ws)=params["workspaceIds"][0].as_str(){
-                                              subagent_roster::load(&rpc,&bridge,ws,None,params.get("rosterReceipt")).await;
+                                            if let Some(ws)=params["workspaceIds"][0].as_str().map(str::to_owned){
+                                                let rpc_c = rpc.clone();
+                                                let bridge_c = Arc::clone(&bridge);
+                                                let receipt = params.get("rosterReceipt").cloned();
+                                                tokio::spawn(async move {
+                                                    subagent_roster::load(&rpc_c,&bridge_c,&ws,None,receipt.as_ref()).await;
+                                                });
                                             }
                                             continue;
                                         }
-                                        if echoes.consume(&method,&params){continue;}
+                                        if echoes.lock().is_ok_and(|mut e| e.consume(&method,&params)){continue;}
                                         if method=="settings.changed" && params["partial"].as_object().is_some_and(|m|m.len()==1 && (m.contains_key("desktopRosterPins")||m.contains_key("desktopColumnWidths"))){
                                             if let Ok(partial) = serde_json::from_value::<peer_contract::responses::UserSettings>(params["partial"].clone()) {
                                                 bridge.update_snapshot(|s| layout::apply(s, &partial));
@@ -2771,26 +3171,54 @@ impl RuntimeBridge {
                                             continue;
                                         }
                                         if method=="settings.changed" && params["partial"].as_object().is_some_and(|m|m.len()==1 && m.contains_key("modelRouting")){
-                                            if let Ok(raw)=rpc.model_routing_get().await{
-                                                bridge.update_snapshot(|s|s.model_routing=crate::rpc::decode_model_routing(&raw,&s.model_routing));
-                                            }
+                                            let rpc_c = rpc.clone();
+                                            let bridge_c = Arc::clone(&bridge);
+                                            tokio::spawn(async move {
+                                                if let Ok(raw)=rpc_c.model_routing_get().await{
+                                                    bridge_c.update_snapshot(|s|s.model_routing=crate::rpc::decode_model_routing(&raw,&s.model_routing));
+                                                }
+                                            });
                                             continue;
                                         }
                                         if matches!(method.as_str(),"project.bot.obligationGrants"|"project.bot.approvalChanged"|"project.bot.approvals"){
-                                            if let Some(ws)=params["workspaceId"].as_str(){approvals::refresh(&rpc,&bridge,ws).await;}
+                                            if let Some(ws)=params["workspaceId"].as_str().map(str::to_owned){
+                                                let rpc_c = rpc.clone();
+                                                let bridge_c = Arc::clone(&bridge);
+                                                tokio::spawn(async move { approvals::refresh(&rpc_c,&bridge_c,&ws).await; });
+                                            }
                                             continue;
                                         }
                                         if method == crate::rpc::BOT_CHANGED {
-                                            if let Ok(bots)=rpc.roster_with_paths(&bridge.snapshot().bots,None).await {
-                                                bridge.update_snapshot(|s|s.bots=bots);
-                                            }
-                                            delivery::changed(&rpc,&bridge,&params).await;
+                                            let rpc_c = rpc.clone();
+                                            let bridge_c = Arc::clone(&bridge);
+                                            let params_c = params.clone();
+                                            tokio::spawn(async move {
+                                                if let Ok(bots)=rpc_c.roster_with_paths(&bridge_c.snapshot().bots,None).await {
+                                                    bridge_c.update_snapshot(|s|s.bots=bots);
+                                                }
+                                                delivery::changed(&rpc_c,&bridge_c,&params_c).await;
+                                            });
                                         }
-                                        if let Err(err)=notifications::dispatch(&rpc,&bridge,&method,params).await {
-                                            tracing::warn!(method=%method,error=%err,"invalid Core notification");
-                                            if let Ok(snap) = rpc.bootstrap().await {
-                                                resync_open_conversations(&rpc, &bridge, snap).await;
+                                        if matches!(
+                                            method.as_str(),
+                                            peer_contract::registry::PROJECT_BOT_ACTIVITY
+                                                | peer_contract::registry::PROJECT_BOT_PROJECTION_DELTA
+                                                | peer_contract::registry::PROJECT_BOT_CONVERSATION_CHANGED
+                                        ) {
+                                            if let Err(err)=notifications::dispatch(&rpc,&bridge,&method,params).await {
+                                                tracing::warn!(method=%method,error=%err,"invalid Core notification");
                                             }
+                                        } else {
+                                            let rpc_c = rpc.clone();
+                                            let bridge_c = Arc::clone(&bridge);
+                                            tokio::spawn(async move {
+                                                if let Err(err)=notifications::dispatch(&rpc_c,&bridge_c,&method,params).await {
+                                                    tracing::warn!(method=%method,error=%err,"invalid Core notification");
+                                                    if let Ok(snap) = rpc_c.bootstrap().await {
+                                                        resync_open_conversations(&rpc_c, &bridge_c, snap).await;
+                                                    }
+                                                }
+                                            });
                                         }
                                     }
                                     Err(_) => {
@@ -2945,6 +3373,23 @@ fn conversation_request(workspace_id: &str, before: Option<String>) -> ReadConve
     }
 }
 
+pub(crate) fn is_local_submit_failure(msg: &ConversationMessage) -> bool {
+    msg.role == ConversationRole::User
+        && msg.delivery_state == DeliveryReceiptState::NeedsRecovery
+        && msg.cards.iter().any(|card| match card {
+            ConversationCard::Failure(f) => {
+                f.stage_label == "submit"
+                    || f.stage_label == "project.bot.submitInput"
+                    || f.cause_code.starts_with("SUBMIT_")
+                    || matches!(
+                        f.cause_code.as_str(),
+                        "INPUT_QUEUE_UNAVAILABLE" | "PROJECT_IO_BUSY"
+                    )
+            }
+            _ => false,
+        })
+}
+
 pub(crate) fn optimistic_input(
     s: &mut RuntimeSnapshot,
     workspace_id: &str,
@@ -2954,6 +3399,39 @@ pub(crate) fn optimistic_input(
     attachments: &[ComposerAttachmentPayload],
 ) {
     let conv = s.conversations.entry(workspace_id.to_owned()).or_default();
+    conv.dismissed_failed_inputs.remove(input_id);
+    // In-place retry: reuse the existing user row slot so retrying NEVER stacks duplicate bubbles.
+    if let Some(existing) = conv.messages.find_mut(|m| {
+        m.role == ConversationRole::User
+            && (m.id == input_id || m.input_id.as_deref() == Some(input_id))
+    }) {
+        existing.delivery_state = DeliveryReceiptState::Sending;
+        existing
+            .cards
+            .retain(|c| !matches!(c, ConversationCard::Failure(_)));
+        existing.content = text.to_owned();
+        existing.quote = quote;
+        existing.attachments = attachments.to_vec();
+        return;
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let anchor_after_id = conv
+        .messages
+        .iter()
+        .rev()
+        .find(|m| {
+            !matches!(
+                m.delivery_state,
+                DeliveryReceiptState::NeedsRecovery | DeliveryReceiptState::Sending
+            ) && !m.id.starts_with("live:")
+        })
+        .map(|m| m.id.clone());
+    conv.local_failed_anchors
+        .insert(input_id.to_owned(), (now_ms, anchor_after_id));
+    let details = crate::rpc::conversation::ReplyDetails {
+        created_ms: Some(now_ms),
+        ..Default::default()
+    };
     conv.messages.push(ConversationMessage {
         id: input_id.to_owned(),
         turn_id: None,
@@ -2971,7 +3449,7 @@ pub(crate) fn optimistic_input(
         streaming: false,
         runtime_kind: None,
         runtime_manifest_id: None,
-        details: Default::default(),
+        details,
         reply_to: Vec::new(),
     });
 }
@@ -2988,7 +3466,8 @@ async fn hydrate_conversation_window(
     {
         let ws = workspace_id.to_owned();
         bridge.update_snapshot(|s| {
-            let conv = s.conversations.entry(ws).or_default();
+            let conv = s.conversations.entry(ws.clone()).or_default();
+            bridge.apply_persisted_dismissals_for(&ws, conv);
             merge_conversation_page(conv, page, prepend);
         });
         if !prepend {
@@ -3185,16 +3664,34 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, mut act: BotActivityNo
 
     for i in 0..conv.messages.len() {
         let row = &conv.messages[i];
-        if row.role == ConversationRole::User
-            && row.delivery_state != DeliveryReceiptState::Responding
-            && !act.finished
+        let matches_reply = row.role == ConversationRole::User
             && (act.reply_to.contains(&row.id)
                 || row
                     .input_id
                     .as_ref()
-                    .is_some_and(|id| act.reply_to.contains(id)))
-        {
-            conv.messages[i].delivery_state = DeliveryReceiptState::Responding;
+                    .is_some_and(|id| act.reply_to.contains(id)));
+        if matches_reply {
+            // Late-receipt auto-reconciliation (r45f Fix 16A): if Core actually accepted
+            // and started replying to an input that had previously timed out locally,
+            // seamlessly clear the local failure card and converge into the live turn.
+            if is_local_submit_failure(row) {
+                let row_id = row.id.clone();
+                let inp_id = row.input_id.clone();
+                conv.messages[i]
+                    .cards
+                    .retain(|c| !matches!(c, ConversationCard::Failure(_)));
+                conv.messages[i].delivery_state = if act.finished {
+                    DeliveryReceiptState::Replied
+                } else {
+                    DeliveryReceiptState::Responding
+                };
+                conv.local_failed_anchors.remove(&row_id);
+                if let Some(id) = inp_id {
+                    conv.local_failed_anchors.remove(&id);
+                }
+            } else if !act.finished && row.delivery_state != DeliveryReceiptState::Responding {
+                conv.messages[i].delivery_state = DeliveryReceiptState::Responding;
+            }
         }
     }
 
@@ -3347,6 +3844,45 @@ fn position_replies(rows: &mut [Arc<ConversationMessage>]) {
     }
 }
 
+/// Inserts a retained local (e.g. `NeedsRecovery` / `Sending`) user row back into its
+/// original timeline position using its recorded `(created_ms, anchor_after_message_id)`
+/// rather than blindly pinning old failed messages underneath newer replies (r45f Fix 16B).
+fn insert_anchored_local_row(
+    messages: &mut Vec<ConversationMessage>,
+    row: ConversationMessage,
+    anchor: Option<&(i64, Option<String>)>,
+) {
+    let row_ts = anchor.map(|(ts, _)| *ts).or(row.details.created_ms);
+    if let Some((_, Some(after_id))) = anchor
+        && let Some(pos) = messages
+            .iter()
+            .position(|m| m.id == *after_id || m.input_id.as_deref() == Some(after_id.as_str()))
+    {
+        let mut idx = pos + 1;
+        while idx < messages.len() {
+            let next = &messages[idx];
+            if next.role == ConversationRole::Assistant
+                && next.reply_to.iter().any(|r| r == after_id)
+            {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        messages.insert(idx, row);
+        return;
+    }
+    if let Some(ts) = row_ts
+        && let Some(idx) = messages
+            .iter()
+            .position(|m| m.details.created_ms.is_some_and(|t| t > ts))
+    {
+        messages.insert(idx, row);
+        return;
+    }
+    messages.push(row);
+}
+
 /// Losslessly merges a fetched conversation page into `conv` (supporting both
 /// top-prepend pagination and full `ResyncRequired` snapshots without duplication).
 pub fn merge_conversation_page(
@@ -3364,6 +3900,7 @@ pub fn merge_conversation_page(
             }
             conv.pending = Arc::default();
             conv.messages.clear();
+            conv.local_failed_anchors.clear();
             conv.decisions.clear();
             conv.needs_you_banner = None;
             conv.decision_stamp = None;
@@ -3455,9 +3992,12 @@ pub fn merge_conversation_page(
             if row.role == ConversationRole::User
                 && let Some(confirmed) = messages.iter_mut().find(|m| {
                     m.role == row.role
-                        && m.input_id.is_some()
-                        && m.input_id == row.input_id
-                        && m.id != m.input_id.as_deref().unwrap_or_default()
+                        && ((m.input_id.is_some()
+                            && m.input_id == row.input_id
+                            && m.id != m.input_id.as_deref().unwrap_or_default())
+                            || (is_local_submit_failure(&row)
+                                && (m.id == row.id
+                                    || (m.input_id.is_some() && m.input_id == row.input_id))))
                 })
             {
                 if confirmed.attachments.is_empty() {
@@ -3471,6 +4011,10 @@ pub fn merge_conversation_page(
                 }
                 if confirmed.quote.is_none() {
                     confirmed.quote = row.quote;
+                }
+                conv.local_failed_anchors.remove(&row.id);
+                if let Some(id) = &row.input_id {
+                    conv.local_failed_anchors.remove(id);
                 }
                 continue;
             }
@@ -3487,27 +4031,39 @@ pub fn merge_conversation_page(
                 }
                 pending.attachments = row.attachments;
                 pending.quote = row.quote;
+                conv.local_failed_anchors.remove(&row.id);
+                if let Some(id) = &row.input_id {
+                    conv.local_failed_anchors.remove(id);
+                }
                 continue;
             }
             if row.role == ConversationRole::User
                 && row.input_id.as_ref().is_some_and(|id| {
-                    (page.pending_input_ids.contains(id)
-                        || matches!(
-                            row.delivery_state,
-                            DeliveryReceiptState::Sending
-                                | DeliveryReceiptState::Queued
-                                | DeliveryReceiptState::WaitingForTurn
-                                | DeliveryReceiptState::Responding
-                                | DeliveryReceiptState::NeedsRecovery
-                                | DeliveryReceiptState::Blocked
-                                | DeliveryReceiptState::Uncertain
-                        ))
+                    !conv.dismissed_failed_inputs.contains(id)
+                        && !conv.dismissed_failed_inputs.contains(&row.id)
+                        && (page.pending_input_ids.contains(id)
+                            || matches!(
+                                row.delivery_state,
+                                DeliveryReceiptState::Sending
+                                    | DeliveryReceiptState::Queued
+                                    | DeliveryReceiptState::WaitingForTurn
+                                    | DeliveryReceiptState::Responding
+                                    | DeliveryReceiptState::NeedsRecovery
+                                    | DeliveryReceiptState::Blocked
+                                    | DeliveryReceiptState::Uncertain
+                            ))
                         && !messages
                             .iter()
                             .any(|m| m.input_id.as_ref() == Some(id) || m.id == *id)
                 })
             {
-                messages.push(row);
+                let anchor = row
+                    .input_id
+                    .as_ref()
+                    .and_then(|id| conv.local_failed_anchors.get(id))
+                    .or_else(|| conv.local_failed_anchors.get(&row.id))
+                    .cloned();
+                insert_anchored_local_row(&mut messages, row, anchor.as_ref());
             }
         }
         if let Some(live) = &active_live {
@@ -4593,6 +5149,8 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         }],
         live_turn: None,
         pending: Default::default(),
+        local_failed_anchors: Default::default(),
+        dismissed_failed_inputs: Default::default(),
         messages: vec![
             ConversationMessage {
                 id: "msg-user-1".to_owned(),

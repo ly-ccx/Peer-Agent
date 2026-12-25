@@ -28,6 +28,12 @@ pub(crate) struct MountProbe {
     pub shell_mounts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub prefix_block_mounts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub trace_row_mounts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub center_scroll_mounts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub composer_mounts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub context_ring_mounts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub context_popover_mounts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub runtime_capsule_mounts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub picker_popover_mounts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Clone, Copy)]
@@ -207,6 +213,12 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
         }
         bot.active_sessions.clear();
         bot.active_session_total = live_worker_count;
+        // Strip ticking `elapsed_sec` from roster_frame's worker rows: the leaf
+        // `worker_elapsed` signal owns 1s timer ticks so `fields.roster` never
+        // rebuilds the left sidebar every second (r45f Fix 15).
+        for w in &mut bot.active_workers {
+            w.elapsed_sec = 0;
+        }
         if foreground {
             bot.state.running = bot.state.running.max(1);
         }
@@ -571,19 +583,27 @@ impl RuntimeFields {
         let owner = self.owner;
         // 1. Update leaf elapsed timers, per-bot active_workers & exact per-matter signals
         // without touching roster/projection layout structure or unrelated matters.
+        // Strip ticking `elapsed_sec` from `bot_active_workers` so 1s timer ticks
+        // ONLY update the leaf `worker_elapsed` text signal (r45f Fix 15).
         self.bot_active_workers.with(|map| {
             let mut present = std::collections::HashSet::new();
             for bot in &latest.bots {
                 present.insert(bot.workspace_id.as_str());
+                let structural: Vec<peer_contract::common::ActiveWorkerRow> = bot
+                    .active_workers
+                    .iter()
+                    .map(|w| {
+                        let mut row = w.clone();
+                        row.elapsed_sec = 0;
+                        row
+                    })
+                    .collect();
                 if let Some(sig) = map.get(&bot.workspace_id) {
-                    if sig.with_untracked(|old| old != &bot.active_workers) {
-                        sig.set(bot.active_workers.clone());
+                    if sig.with_untracked(|old| old != &structural) {
+                        sig.set(structural);
                     }
                 } else {
-                    map.insert(
-                        bot.workspace_id.clone(),
-                        owned_signal(owner, bot.active_workers.clone()),
-                    );
+                    map.insert(bot.workspace_id.clone(), owned_signal(owner, structural));
                 }
             }
             for (ws, sig) in map.iter() {

@@ -1078,6 +1078,8 @@ pub fn failure_card(
     let zh = strings.locale.is_zh();
     let explanation =
         crate::state::failure::present(&fail.cause_code, &fail.diagnostic_id, false, zh);
+    let is_local_submit =
+        fail.stage_label == "submit" || fail.cause_code.to_ascii_uppercase().starts_with("SUBMIT_");
     let unsupported = fail
         .cause_code
         .to_ascii_uppercase()
@@ -1091,9 +1093,16 @@ pub fn failure_card(
     ));
     let tid = fail.turn_id.clone();
     let recover = anchor
-        .filter(|_| !fail.retryable && !explanation.unknown)
+        .clone()
+        .filter(|_| !explanation.unknown)
         .zip(use_context::<super::recovery::Restore>());
-    let settings = use_context::<super::recovery::EngineSettings>();
+    let failed_actions = anchor
+        .clone()
+        .filter(|_| !explanation.unknown)
+        .zip(use_context::<super::recovery::FailedInputActions>());
+    let settings = (!is_local_submit)
+        .then(use_context::<super::recovery::EngineSettings>)
+        .flatten();
 
     crate::ui::surface_effects::sheet(theme)
         .w_full()
@@ -1107,6 +1116,95 @@ pub fn failure_card(
             let turn_id = tid.clone();
 
             let expl = explanation.clone();
+            let mut action_row = view().flex_row().flex_wrap().items_center().gap(px(8.0));
+            if fail.retryable {
+                let retry_label = if is_local_submit {
+                    if zh { "原地重试" } else { "Retry in place" }
+                } else {
+                    strings.action_retry
+                };
+                action_row = action_row.child(
+                    primary_button(theme, retry_label, Some(PeerIconName::Refresh), move || {
+                        retry_cb(turn_id.clone())
+                    })
+                    .test_id("retry-failed-input"),
+                );
+            }
+            let restore_notice = recover.as_ref().map(|(_, r)| r.1);
+            if let Some((id, restore)) = recover.clone() {
+                let restore_label = if zh && unsupported {
+                    "移除不支持附件并填回草稿"
+                } else if zh {
+                    "填回输入框"
+                } else {
+                    "Restore to input"
+                };
+                let restore_btn = if fail.retryable {
+                    secondary_button(theme, restore_label, None, move || (restore.0)(id.clone()))
+                } else {
+                    primary_button(theme, restore_label, None, move || (restore.0)(id.clone()))
+                };
+                action_row = action_row.child(restore_btn.test_id("restore-failed-input"));
+            }
+            if let Some((id, actions)) = failed_actions.clone() {
+                let rm_cb = Rc::clone(&actions.remove);
+                let rm_id = id.clone();
+                action_row = action_row.child(
+                    secondary_button(
+                        theme,
+                        if zh { "移除" } else { "Remove" },
+                        Some(PeerIconName::Trash),
+                        move || rm_cb(rm_id.clone()),
+                    )
+                    .test_id("remove-failed-input"),
+                );
+                if actions.failed_count.get() >= 2 {
+                    let clear_cb = Rc::clone(&actions.clear_all);
+                    action_row = action_row.child(
+                        secondary_button(
+                            theme,
+                            if zh {
+                                "清理全部失败项"
+                            } else {
+                                "Clear all failed"
+                            },
+                            None,
+                            move || clear_cb(),
+                        )
+                        .test_id("clear-all-failed-inputs"),
+                    );
+                }
+            }
+            if let Some(open_settings) = settings.clone() {
+                action_row = action_row.child(
+                    secondary_button(
+                        theme,
+                        if zh {
+                            "检查引擎设置"
+                        } else {
+                            "Check engine settings"
+                        },
+                        None,
+                        move || (open_settings.0)(),
+                    )
+                    .test_id("check-engine-settings"),
+                );
+            }
+            action_row = action_row.child(secondary_button(
+                theme,
+                if open {
+                    strings.failure_hide_reason
+                } else {
+                    strings.failure_view_reason
+                },
+                Some(if open {
+                    PeerIconName::ChevronDown
+                } else {
+                    PeerIconName::ChevronRight
+                }),
+                move || diag_open.update(|v| *v = !*v),
+            ));
+
             let col = view()
                 .w_full()
                 .flex_col()
@@ -1140,72 +1238,14 @@ pub fn failure_card(
                             )
                         }),
                 )
-                .when_some(recover.clone(), |col, (id, restore)| {
-                    let mut row = view().flex_row().flex_wrap().gap(px(8.)).child(
-                        primary_button(
-                            theme,
-                            if zh && unsupported {
-                                "移除不支持附件并填回草稿"
-                            } else if zh {
-                                "填回输入框重发"
-                            } else {
-                                "Restore draft"
-                            },
-                            None,
-                            move || (restore.0)(id.clone()),
-                        )
-                        .test_id("restore-failed-input"),
-                    );
-                    if let Some(open) = settings.clone() {
-                        row = row.child(
-                            secondary_button(
-                                theme,
-                                if zh {
-                                    "检查引擎设置"
-                                } else {
-                                    "Check engine settings"
-                                },
-                                None,
-                                move || (open.0)(),
-                            )
-                            .test_id("check-engine-settings"),
-                        );
-                    }
-                    col.child(row).child(dynamic(move || {
-                        restore
-                            .1
+                .child(action_row)
+                .when_some(restore_notice, |col, notice| {
+                    col.child(dynamic(move || {
+                        notice
                             .get()
                             .map(|msg| text(msg).text_color(p.graphite_soft))
                     }))
-                })
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .when(fail.retryable, |r| {
-                            r.child(primary_button(
-                                theme,
-                                strings.action_retry,
-                                Some(PeerIconName::Refresh),
-                                move || retry_cb(turn_id.clone()),
-                            ))
-                        })
-                        .child(secondary_button(
-                            theme,
-                            if open {
-                                strings.failure_hide_reason
-                            } else {
-                                strings.failure_view_reason
-                            },
-                            Some(if open {
-                                PeerIconName::ChevronDown
-                            } else {
-                                PeerIconName::ChevronRight
-                            }),
-                            move || diag_open.update(|v| *v = !*v),
-                        )),
-                );
+                });
 
             col.child(peer_collapse(
                 move || diag_open.get(),

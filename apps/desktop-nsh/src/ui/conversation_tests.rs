@@ -1952,17 +1952,29 @@ fn r20_restores_failure_without_sending_or_overwriting() {
     app.wait_for_gone("id:bot-drawer", Duration::from_secs(1))
         .unwrap();
     let mut worker = b.test_worker();
-    app.press("填回输入框重发").unwrap();
-    app.wait(Duration::from_millis(100)).unwrap();
+    // 1. Non-empty draft is protected: restore refuses to overwrite and keeps the failed card.
+    app.type_text("id:message-editor", "已有草稿").unwrap();
+    app.wait(Duration::from_millis(60)).unwrap();
+    app.press("填回输入框").unwrap();
+    app.wait_for("请先保存或清空当前草稿。").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:message-editor").unwrap(),
+        Some("已有草稿")
+    );
+    // 2. Clear draft -> restore fills original text AND auto-removes the failed bubble (zero stacking).
+    for _ in 0..8 {
+        app.press_key("Backspace").unwrap();
+    }
+    app.wait(Duration::from_millis(60)).unwrap();
+    app.press("填回输入框").unwrap();
+    app.wait(Duration::from_millis(120)).unwrap();
     assert_eq!(
         app.screen().input_text("id:message-editor").unwrap(),
         Some("原始输入")
     );
-    app.press("填回输入框重发").unwrap();
-    app.wait_for("请先保存或清空当前草稿。").unwrap();
-    assert_eq!(
-        app.screen().input_text("id:message-editor").unwrap(),
-        Some("原始输入")
+    assert!(
+        !app.shows("填回输入框"),
+        "restoring to empty draft must immediately remove the failed message and card"
     );
     while let Ok(cmd) = worker.try_recv() {
         assert!(!matches!(
@@ -2699,4 +2711,505 @@ fn r35_inline_reminder_locates_and_dispatches_one_versioned_answer() {
     app.wait_for("已拍板 · 继续只读核查").unwrap();
     app.wait_for_gone("去拍板", Duration::from_secs(2)).unwrap();
     assert_eq!(b.snapshot().conversations[&ws].messages.len(), 1);
+}
+
+#[test]
+fn r45f_long_thinking_turn_60s_never_triggers_false_send_receipt_timeout() {
+    use crate::rpc::{
+        BotActivityNotification, ConversationMessage, ConversationRole, DeliveryReceiptState,
+        ReadConversationResponse,
+    };
+    use crate::state::{
+        AppCommand, RuntimeBridge, merge_bot_activity, merge_conversation_page, optimistic_input,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let bridge = RuntimeBridge::new_isolated();
+        let mut worker = bridge.test_worker();
+        let ws = "ws-r45f-long-think".to_owned();
+        bridge.update_snapshot(|s| {
+            s.connected = true;
+            s.ready = true;
+            s.conversations
+                .entry(ws.clone())
+                .or_default()
+                .logical_conversation_id = "cid-long".into();
+        });
+
+        // 1. User sends a message -> SendBotMessage goes straight out (no 12s blind death timer!).
+        let input_id = "inp-long-60s".to_owned();
+        bridge.send_worker_command(AppCommand::SendBotMessage {
+            workspace_id: ws.clone(),
+            input_id: input_id.clone(),
+            text: "请用 Codex 6.3 astra high 做深度架构分析".into(),
+            quote: None,
+            attachments: Vec::new(),
+            runtime_override: None,
+        });
+        assert!(matches!(
+            worker.try_recv(),
+            Ok(AppCommand::SendBotMessage { ref input_id, .. }) if input_id == "inp-long-60s"
+        ));
+
+        // 2. Core admits the message instantaneously (<50ms) and starts a 60s deep-thinking turn.
+        bridge.update_snapshot(|s| {
+            let conv = s.conversations.get_mut(&ws).unwrap();
+            let row = conv
+                .messages
+                .find_mut(|m| m.id == input_id)
+                .expect("optimistic row");
+            row.delivery_state = DeliveryReceiptState::Queued;
+            row.turn_id = Some("turn-long-60s".into());
+        });
+
+        // 3. Simulate 65 seconds of deep thinking (13 × 5s activity heartbeats with zero text yet).
+        for step in 1..=13u64 {
+            let act = BotActivityNotification::from_params(&json!({
+                "workspaceId": ws,
+                "status": "active",
+                "activity": {
+                    "turnId": "turn-long-60s",
+                    "conversationId": "cid-long",
+                    "phase": "thinking",
+                    "revision": step,
+                    "replyText": "",
+                    "replyTo": [input_id],
+                    "timing": {
+                        "startedAt": "2026-12-25T10:00:00Z",
+                        "elapsedMs": step * 5_000
+                    }
+                }
+            }))
+            .unwrap();
+            bridge.update_snapshot(|s| merge_bot_activity(s, act));
+            let snap = bridge.presentation_snapshot();
+            let row = snap.conversations[&ws]
+                .messages
+                .iter()
+                .find(|m| m.id == input_id)
+                .unwrap();
+            assert_eq!(
+                row.delivery_state,
+                DeliveryReceiptState::Responding,
+                "step {step} ({}s) must stay Responding, never false SUBMIT_TIMEOUT",
+                step * 5
+            );
+            assert!(
+                row.cards.is_empty(),
+                "no failure card may appear during 65s deep thinking"
+            );
+        }
+
+        // 4. Final answer arrives after 65s -> converges cleanly to Replied with zero failure cards.
+        let page = ReadConversationResponse {
+            ok: true,
+            logical_conversation_id: Some("cid-long".into()),
+            messages: vec![
+                ConversationMessage {
+                    id: "input-inp-long-60s".into(),
+                    input_id: Some("inp-long-60s".into()),
+                    role: ConversationRole::User,
+                    content: "请用 Codex 6.3 astra high 做深度架构分析".into(),
+                    delivery_state: DeliveryReceiptState::Replied,
+                    ..Default::default()
+                },
+                ConversationMessage {
+                    id: "reply-long-60s".into(),
+                    turn_id: Some("turn-long-60s".into()),
+                    role: ConversationRole::Assistant,
+                    content: "架构方案已完成。".into(),
+                    reply_to: vec!["input-inp-long-60s".into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        bridge.update_snapshot(|s| {
+            merge_conversation_page(s.conversations.get_mut(&ws).unwrap(), page, false);
+        });
+        let final_snap = bridge.presentation_snapshot();
+        let rows = &final_snap.conversations[&ws].messages;
+        assert_eq!(
+            rows.iter()
+                .filter(|m| m.role == ConversationRole::User)
+                .count(),
+            1,
+            "exactly 1 user bubble"
+        );
+        assert!(rows.iter().all(|m| m.cards.is_empty()));
+        let _ = optimistic_input;
+    });
+}
+
+#[test]
+fn r45f_failed_message_remove_single_and_clear_all_and_fill_back_no_duplicate() {
+    use crate::rpc::{
+        ConversationCard, ConversationRole, DeliveryReceiptState, FailureCardModel,
+        ReadConversationResponse,
+    };
+    use crate::state::{AppCommand, merge_conversation_page, optimistic_input};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"u0","role":"user","content":"正常历史消息"}]}),
+        900.,
+    );
+    let mut worker = b.test_worker();
+
+    let push_local_failed =
+        |b: &std::sync::Arc<crate::state::RuntimeBridge>, id: &str, txt: &str| {
+            b.update_snapshot(|s| {
+                optimistic_input(s, &ws, id, txt, None, &[]);
+                let conv = s.conversations.get_mut(&ws).unwrap();
+                let row = conv.messages.find_mut(|m| m.id == id).unwrap();
+                row.delivery_state = DeliveryReceiptState::NeedsRecovery;
+                row.cards = vec![ConversationCard::Failure(FailureCardModel {
+                    cause_code: "SUBMIT_TIMEOUT".into(),
+                    stage_label: "submit".into(),
+                    retryable: true,
+                    ..Default::default()
+                })];
+            });
+        };
+
+    // Seed 2 local failed messages -> single [移除], [原地重试], [填回输入框], AND batch [清理全部失败项] must all appear.
+    push_local_failed(&b, "fail-1", "第一条失败消息");
+    push_local_failed(&b, "fail-2", "第二条失败消息");
+    app.wait_for("清理全部失败项").unwrap();
+    assert!(app.shows("原地重试"));
+    assert!(app.shows("填回输入框"));
+    assert!(app.shows("移除"));
+
+    // 1. In-place retry on fail-1 reuses the EXACT same input_id & row slot (ZERO duplicate bubble!).
+    b.send_worker_command(AppCommand::RetryInput(ws.clone(), "fail-1".into()));
+    let retried = worker
+        .try_recv()
+        .expect("in-place retry dispatches SendBotMessage");
+    assert!(
+        matches!(retried, AppCommand::SendBotMessage { ref input_id, ref text, .. } if input_id == "fail-1" && text == "第一条失败消息")
+    );
+    {
+        let snap = b.snapshot();
+        let rows = &snap.conversations[&ws].messages;
+        assert_eq!(
+            rows.iter().filter(|m| m.id == "fail-1").count(),
+            1,
+            "in-place retry must NOT duplicate bubble"
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|m| m.id == "fail-1")
+                .unwrap()
+                .delivery_state,
+            DeliveryReceiptState::Sending
+        );
+    }
+
+    // Put fail-1 back into failed state to test [填回输入框] auto-removal (zero stacking).
+    // Press the bottom-most visible failed card (`bubble-fail-2`) inside the viewport.
+    push_local_failed(&b, "fail-1", "第一条失败消息");
+    app.wait_for("清理全部失败项").unwrap();
+    app.press("id:bubble-fail-2 >> 填回输入框").unwrap();
+    app.wait(Duration::from_millis(120)).unwrap();
+    assert_eq!(
+        app.screen().input_text("id:message-editor").unwrap(),
+        Some("第二条失败消息")
+    );
+    assert!(
+        !b.snapshot().conversations[&ws]
+            .messages
+            .iter()
+            .any(|m| m.id == "fail-2"),
+        "restore to input must immediately remove the failed message to prevent stacking"
+    );
+    // Only 1 failed item remains (`fail-1`) -> [清理全部失败项] disappears.
+    app.wait_for_gone("清理全部失败项", Duration::from_secs(1))
+        .unwrap();
+
+    // 2. Single [移除] on fail-1 removes it at Frame-0 AND survives subsequent conversation refresh!
+    app.press("移除").unwrap();
+    app.wait_for_gone("第一条失败消息", Duration::from_secs(1))
+        .unwrap();
+    assert!(
+        !b.snapshot().conversations[&ws]
+            .messages
+            .iter()
+            .any(|m| m.id == "fail-1")
+    );
+
+    // Simulate a server refresh that still has only u0 + a Core-returned failed row matching dismissed fail-1:
+    let page = ReadConversationResponse {
+        ok: true,
+        messages: vec![
+            crate::rpc::ConversationMessage {
+                id: "u0".into(),
+                role: ConversationRole::User,
+                content: "正常历史消息".into(),
+                ..Default::default()
+            },
+            crate::rpc::ConversationMessage {
+                id: "fail-1".into(),
+                input_id: Some("fail-1".into()),
+                role: ConversationRole::User,
+                content: "第一条失败消息".into(),
+                delivery_state: DeliveryReceiptState::NeedsRecovery,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    b.update_snapshot(|s| {
+        merge_conversation_page(s.conversations.get_mut(&ws).unwrap(), page, false);
+    });
+    assert!(
+        !b.snapshot().conversations[&ws]
+            .display_rows()
+            .iter()
+            .any(|m| m.id == "fail-1"),
+        "removed failed message must NEVER resurrect after refresh"
+    );
+
+    // 3. Batch [清理全部失败项] clears >= 2 failed messages in one click at Frame-0!
+    push_local_failed(&b, "fail-3", "第三条失败消息");
+    push_local_failed(&b, "fail-4", "第四条失败消息");
+    app.wait_for("清理全部失败项").unwrap();
+    app.press("id:bubble-fail-4 >> 清理全部失败项").unwrap();
+    app.wait_for_gone("第三条失败消息", Duration::from_secs(1))
+        .unwrap();
+    app.wait_for_gone("第四条失败消息", Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(
+        b.snapshot().conversations[&ws]
+            .display_rows()
+            .iter()
+            .filter(|m| m.role == ConversationRole::User)
+            .count(),
+        1,
+        "only the normal historical message u0 remains"
+    );
+}
+
+#[test]
+fn r45f_failed_message_stays_at_original_timeline_position_not_pinned_to_bottom() {
+    use crate::rpc::conversation::ReplyDetails;
+    use crate::rpc::{
+        ConversationCard, ConversationMessage, ConversationRole, DeliveryReceiptState,
+        FailureCardModel, ReadConversationResponse,
+    };
+    use crate::state::{ConversationThreadState, merge_conversation_page};
+
+    let mut conv = ConversationThreadState {
+        logical_conversation_id: "cid-anchor".into(),
+        ..Default::default()
+    };
+    let msg = |id: &str, role: ConversationRole, text: &str, ms: i64, reply_to: Vec<&str>| {
+        let d = ReplyDetails {
+            created_ms: Some(ms),
+            ..Default::default()
+        };
+        ConversationMessage {
+            id: id.into(),
+            input_id: (role == ConversationRole::User).then(|| id.into()),
+            role,
+            content: text.into(),
+            details: d,
+            reply_to: reply_to.into_iter().map(str::to_owned).collect(),
+            delivery_state: DeliveryReceiptState::Replied,
+            ..Default::default()
+        }
+    };
+
+    // Initial state at T=1200: Turn 1 (u1, a1) + failed message u_fail anchored right after a1!
+    let mut u_fail = msg(
+        "u_fail",
+        ConversationRole::User,
+        "失败的那条",
+        1_200,
+        vec![],
+    );
+    u_fail.delivery_state = DeliveryReceiptState::NeedsRecovery;
+    u_fail.cards = vec![ConversationCard::Failure(FailureCardModel {
+        cause_code: "SUBMIT_TIMEOUT".into(),
+        stage_label: "submit".into(),
+        retryable: true,
+        ..Default::default()
+    })];
+    conv.messages.replace(vec![
+        msg("u1", ConversationRole::User, "第一句", 1_000, vec![]),
+        msg(
+            "a1",
+            ConversationRole::Assistant,
+            "第一句回复",
+            1_100,
+            vec!["u1"],
+        ),
+        u_fail,
+    ]);
+    conv.local_failed_anchors
+        .insert("u_fail".into(), (1_200, Some("a1".into())));
+
+    // Server later delivers Turn 2 (T=2000..2100) and Turn 3 (T=3000..3100).
+    let page = ReadConversationResponse {
+        ok: true,
+        logical_conversation_id: Some("cid-anchor".into()),
+        messages: vec![
+            msg("u1", ConversationRole::User, "第一句", 1_000, vec![]),
+            msg(
+                "a1",
+                ConversationRole::Assistant,
+                "第一句回复",
+                1_100,
+                vec!["u1"],
+            ),
+            msg("u2", ConversationRole::User, "第二句", 2_000, vec![]),
+            msg(
+                "a2",
+                ConversationRole::Assistant,
+                "第二句回复",
+                2_100,
+                vec!["u2"],
+            ),
+            msg("u3", ConversationRole::User, "第三句", 3_000, vec![]),
+            msg(
+                "a3",
+                ConversationRole::Assistant,
+                "第三句回复",
+                3_100,
+                vec!["u3"],
+            ),
+        ],
+        ..Default::default()
+    };
+
+    merge_conversation_page(&mut conv, page, false);
+    let displayed = conv.display_rows();
+    let ids: Vec<&str> = displayed.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["u1", "a1", "u_fail", "u2", "a2", "u3", "a3"],
+        "failed message must stay anchored at T=1200 after a1, NEVER pinned to the bottom below a3"
+    );
+}
+
+#[test]
+fn r45f_late_receipt_auto_reconciles_timed_out_local_send() {
+    use crate::rpc::{
+        BotActivityNotification, ConversationCard, ConversationRole, DeliveryReceiptState,
+        FailureCardModel, ReadConversationResponse,
+    };
+    use crate::state::{
+        RuntimeSnapshot, merge_bot_activity, merge_conversation_page, optimistic_input,
+    };
+
+    let ws = "ws-late-reconcile".to_owned();
+    let mut snap = RuntimeSnapshot::default();
+    snap.conversations
+        .entry(ws.clone())
+        .or_default()
+        .logical_conversation_id = "cid-late".into();
+
+    // Path A: local SUBMIT_TIMEOUT followed by a late streaming activity event for the same input_id.
+    optimistic_input(&mut snap, &ws, "inp-late-a", "测试迟到流式回执", None, &[]);
+    {
+        let row = snap
+            .conversations
+            .get_mut(&ws)
+            .unwrap()
+            .messages
+            .find_mut(|m| m.id == "inp-late-a")
+            .unwrap();
+        row.delivery_state = DeliveryReceiptState::NeedsRecovery;
+        row.cards = vec![ConversationCard::Failure(FailureCardModel {
+            cause_code: "SUBMIT_TIMEOUT".into(),
+            stage_label: "submit".into(),
+            retryable: true,
+            ..Default::default()
+        })];
+    }
+    let act = BotActivityNotification::from_params(&json!({
+        "workspaceId": ws,
+        "status": "active",
+        "activity": {
+            "turnId": "turn-late-a",
+            "conversationId": "cid-late",
+            "phase": "responding",
+            "revision": 1,
+            "replyText": "已收到并正在处理。",
+            "replyTo": ["inp-late-a"],
+        }
+    }))
+    .unwrap();
+    merge_bot_activity(&mut snap, act);
+    {
+        let conv = &snap.conversations[&ws];
+        let row = conv.messages.iter().find(|m| m.id == "inp-late-a").unwrap();
+        assert_eq!(row.delivery_state, DeliveryReceiptState::Responding);
+        assert!(
+            row.cards.is_empty(),
+            "late stream event must clear stale local SUBMIT_TIMEOUT card"
+        );
+    }
+
+    // Path B: local SUBMIT_TIMEOUT followed by a late server conversation page persisting the input.
+    optimistic_input(&mut snap, &ws, "inp-late-b", "测试迟到落盘回执", None, &[]);
+    {
+        let row = snap
+            .conversations
+            .get_mut(&ws)
+            .unwrap()
+            .messages
+            .find_mut(|m| m.id == "inp-late-b")
+            .unwrap();
+        row.delivery_state = DeliveryReceiptState::NeedsRecovery;
+        row.cards = vec![ConversationCard::Failure(FailureCardModel {
+            cause_code: "SUBMIT_TIMEOUT".into(),
+            stage_label: "submit".into(),
+            retryable: true,
+            ..Default::default()
+        })];
+    }
+    let page = ReadConversationResponse {
+        ok: true,
+        logical_conversation_id: Some("cid-late".into()),
+        messages: vec![
+            crate::rpc::ConversationMessage {
+                id: "input-inp-late-b".into(),
+                input_id: Some("inp-late-b".into()),
+                role: ConversationRole::User,
+                content: "测试迟到落盘回执".into(),
+                delivery_state: DeliveryReceiptState::Replied,
+                ..Default::default()
+            },
+            crate::rpc::ConversationMessage {
+                id: "reply-late-b".into(),
+                turn_id: Some("turn-late-b".into()),
+                role: ConversationRole::Assistant,
+                content: "服务端已落盘并回复。".into(),
+                reply_to: vec!["input-inp-late-b".into()],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    merge_conversation_page(snap.conversations.get_mut(&ws).unwrap(), page, false);
+    let conv = &snap.conversations[&ws];
+    let matching_b: Vec<_> = conv
+        .messages
+        .iter()
+        .filter(|m| {
+            m.role == ConversationRole::User
+                && (m.id == "inp-late-b" || m.input_id.as_deref() == Some("inp-late-b"))
+        })
+        .collect();
+    assert_eq!(
+        matching_b.len(),
+        1,
+        "late server persistence must replace local failure with 1 confirmed bubble (zero duplicates)"
+    );
+    assert_eq!(matching_b[0].id, "input-inp-late-b");
+    assert!(matching_b[0].cards.is_empty());
 }

@@ -46,6 +46,28 @@ mod imp {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        run_on_runtime(runtime, operation)
+    }
+
+    pub(crate) fn run_multi_thread<T, F: Future<Output = T>>(
+        operation: impl FnOnce(CancellationToken) -> F,
+    ) -> io::Result<T> {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 16))
+            .unwrap_or(4);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .max_blocking_threads(64)
+            .thread_stack_size(8 * 1024 * 1024)
+            .enable_all()
+            .build()?;
+        run_on_runtime(runtime, operation)
+    }
+
+    fn run_on_runtime<T, F: Future<Output = T>>(
+        runtime: tokio::runtime::Runtime,
+        operation: impl FnOnce(CancellationToken) -> F,
+    ) -> io::Result<T> {
         // Keep registrations scoped to this invocation, without a timer polling a flag.
         let (reader, writer) = std::os::unix::net::UnixStream::pair()?;
         reader.set_nonblocking(true)?;
@@ -117,6 +139,28 @@ mod imp {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        run_on_runtime(runtime, operation)
+    }
+
+    pub(crate) fn run_multi_thread<T, F: Future<Output = T>>(
+        operation: impl FnOnce(CancellationToken) -> F,
+    ) -> io::Result<T> {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 16))
+            .unwrap_or(4);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .max_blocking_threads(64)
+            .thread_stack_size(8 * 1024 * 1024)
+            .enable_all()
+            .build()?;
+        run_on_runtime(runtime, operation)
+    }
+
+    fn run_on_runtime<T, F: Future<Output = T>>(
+        runtime: tokio::runtime::Runtime,
+        operation: impl FnOnce(CancellationToken) -> F,
+    ) -> io::Result<T> {
         let result = runtime.block_on(async {
             let cancel = CancellationToken::new();
             let stop = cancel.clone();
@@ -135,4 +179,4 @@ mod imp {
     }
 }
 
-pub(crate) use imp::{run, run_blocking};
+pub(crate) use imp::{run, run_blocking, run_multi_thread};

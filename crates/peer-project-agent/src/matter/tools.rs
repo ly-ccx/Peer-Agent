@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub(crate) const CANCEL_CAPABILITY: &str = "local.matter.matter_cancel";
 pub(crate) const WORKER_MATTER_LIST_CAPABILITY: &str = "local.matter.list";
 pub(crate) const WORKER_MATTER_READ_CAPABILITY: &str = "local.matter.read";
+pub(crate) const WORKER_MATTER_DIAGNOSTICS_CAPABILITY: &str = "local.matter.diagnostics";
 pub(crate) const FORCE_CLEANUP_REVIEW: &str =
     "Force-delete the managed worktree and discard its uncommitted changes.";
 
@@ -26,9 +27,11 @@ pub(crate) fn bound_capability(id: &str) -> bool {
             | "local.delegation.post_reply"
             | WORKER_MATTER_LIST_CAPABILITY
             | WORKER_MATTER_READ_CAPABILITY
+            | WORKER_MATTER_DIAGNOSTICS_CAPABILITY
             | "local.matter.matter_dispatch"
             | "local.matter.update_matter"
             | "local.matter.matter_read"
+            | "local.matter.matter_diagnostics"
             | "local.matter.matter_post"
             | "local.matter.matter_submit"
             | "local.matter.matter_resolve"
@@ -43,7 +46,9 @@ pub(crate) fn bound_capability(id: &str) -> bool {
 pub(crate) fn bound_arguments(id: &str, capability: &str, args: &Value) -> bool {
     if matches!(
         capability,
-        WORKER_MATTER_LIST_CAPABILITY | WORKER_MATTER_READ_CAPABILITY
+        WORKER_MATTER_LIST_CAPABILITY
+            | WORKER_MATTER_READ_CAPABILITY
+            | WORKER_MATTER_DIAGNOSTICS_CAPABILITY
     ) {
         return true;
     }
@@ -80,7 +85,7 @@ pub(crate) fn bound_arguments(id: &str, capability: &str, args: &Value) -> bool 
         && matches_target(id, args)
 }
 
-pub(crate) const CAPABILITIES: [&str; 14] = [
+pub(crate) const CAPABILITIES: [&str; 15] = [
     "local.matter.create_matter",
     "local.matter.update_matter",
     "local.matter.comment_matter",
@@ -90,6 +95,7 @@ pub(crate) const CAPABILITIES: [&str; 14] = [
     "local.matter.cancel_empty_draft_matter",
     "local.matter.matter_dispatch",
     "local.matter.matter_read",
+    "local.matter.matter_diagnostics",
     "local.matter.matter_post",
     "local.matter.matter_submit",
     "local.matter.matter_resolve",
@@ -291,6 +297,12 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
             &["matterId"],
         ),
         (
+            "matter_diagnostics",
+            "Read redacted, workspace-scoped host execution diagnostics for a Matter/Run (or workspace-wide recent anomalies when matterId is omitted): run states, control_operations, fail-open diagnostics.jsonl error chains (exact stage, exitCode, redacted Git stderr/denials), and worktree snapshot.",
+            json!({"matterId":text,"runId":text,"limit":{"type":"integer","minimum":1,"maximum":50}}),
+            &[],
+        ),
+        (
             "matter_post",
             "Append progress, question, reply, needs_you, or revision_request. Questions wake the parent. A reply or revision continues the same Run.",
             json!({"matterId":text,"operationId":text,"kind":{"enum":["progress","question","reply","needs_you","revision_request"]},"body":text,"expectedRevision":revision,"detailMarkdown":text,"blocking":{"type":"boolean"},"replyTo":text,"mustFix":{"type":"array","items":text},"options":{"type":"array","items":text,"maxItems":8},"recommended":text}),
@@ -405,6 +417,7 @@ impl MatterService {
             capability,
             "local.matter.matter_dispatch"
                 | "local.matter.matter_read"
+                | "local.matter.matter_diagnostics"
                 | "local.matter.matter_post"
                 | "local.matter.matter_submit"
                 | "local.matter.matter_resolve"
@@ -616,7 +629,9 @@ impl MatterService {
                 &state.conversation_id,
                 args,
             )?,
-            "local.matter.matter_read" | "local.matter.matter_submit" => {
+            "local.matter.matter_read"
+            | "local.matter.matter_diagnostics"
+            | "local.matter.matter_submit" => {
                 self.execute_primitive(&state.workspace_id, capability, args)?
             }
             _ => return Err(invalid()),
@@ -737,6 +752,27 @@ impl peer_runtime::providers::CapabilityProvider for WorkerMatterReadProvider {
                     }
                 }),
             ),
+            (
+                "matter_diagnostics".into(),
+                json!({
+                    "capabilityId": WORKER_MATTER_DIAGNOSTICS_CAPABILITY,
+                    "displayName": "matter_diagnostics",
+                    "description": "Read redacted, workspace-scoped host execution diagnostics (run states, control_operations, fail-open diagnostics.jsonl error chains with exact stage/exitCode/stderr, and worktree snapshot) in one call.",
+                    "riskLevel": "L1_local_read",
+                    "modeScopes": ["chat"],
+                    "inputSchema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "matter_id": {"type": "string", "maxLength": 128},
+                            "matterId": {"type": "string", "maxLength": 128},
+                            "run_id": {"type": "string", "maxLength": 128},
+                            "runId": {"type": "string", "maxLength": 128},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+                        }
+                    }
+                }),
+            ),
         ]
     }
 
@@ -751,21 +787,17 @@ impl peer_runtime::providers::CapabilityProvider for WorkerMatterReadProvider {
         peer_runtime::capability::CapabilityError,
     > {
         use peer_runtime::capability::CapabilityError;
-        if !matches!(
-            capability,
-            WORKER_MATTER_LIST_CAPABILITY | WORKER_MATTER_READ_CAPABILITY
-        ) {
-            return Err(CapabilityError("tool_not_projected"));
-        }
+        let canonical = match capability {
+            WORKER_MATTER_LIST_CAPABILITY => WORKER_MATTER_LIST_CAPABILITY,
+            WORKER_MATTER_READ_CAPABILITY => WORKER_MATTER_READ_CAPABILITY,
+            WORKER_MATTER_DIAGNOSTICS_CAPABILITY => WORKER_MATTER_DIAGNOSTICS_CAPABILITY,
+            _ => return Err(CapabilityError("tool_not_projected")),
+        };
         if !args.is_object() {
             return Err(CapabilityError("tool_arguments_invalid"));
         }
         Ok(Box::new(WorkerMatterReadEffect {
-            capability: if capability == WORKER_MATTER_LIST_CAPABILITY {
-                WORKER_MATTER_LIST_CAPABILITY
-            } else {
-                WORKER_MATTER_READ_CAPABILITY
-            },
+            capability: canonical,
             args,
             home: self.home.clone(),
             workspace_id: self.workspace_id.clone(),
@@ -833,6 +865,8 @@ impl peer_runtime::providers::PreparedEffect for WorkerMatterReadEffect {
                     .unwrap_or(false);
                 let limit = self.args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as u32;
                 service.matter_list_worker_reference(&self.workspace_id, include_closed, limit)
+            } else if self.capability == WORKER_MATTER_DIAGNOSTICS_CAPABILITY {
+                service.matter_diagnostics(&self.workspace_id, &self.args)
             } else {
                 let mut normalized = json!({
                     "matterId": self.args["matterId"]
@@ -1081,7 +1115,8 @@ async fn native_worker_matter_read_provider_supports_same_bot_history_and_blocks
         manifest_caps,
         vec![
             WORKER_MATTER_LIST_CAPABILITY.to_owned(),
-            WORKER_MATTER_READ_CAPABILITY.to_owned()
+            WORKER_MATTER_READ_CAPABILITY.to_owned(),
+            WORKER_MATTER_DIAGNOSTICS_CAPABILITY.to_owned(),
         ]
     );
     // Any write capability is rejected at prepare time.

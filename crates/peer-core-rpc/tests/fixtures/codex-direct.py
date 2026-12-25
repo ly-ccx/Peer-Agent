@@ -76,7 +76,17 @@ def check_control_read(discover_only=False):
         assert names
         return
     assert "workspace_read" in names and names.issubset(
-        {"workspace_read", "memory_read", "matter_read", "matter_list"}
+        {
+            "workspace_read",
+            "workspace_list",
+            "workspace_search",
+            "git_query",
+            "readonly_exec",
+            "memory_read",
+            "matter_read",
+            "matter_list",
+            "matter_diagnostics",
+        }
     ), names
     denied = request("tools/call", {"name": "workspace_read", "arguments": {"path": "../peer-private"}})
     assert "RESOURCE_DENIED" in json.dumps(denied)

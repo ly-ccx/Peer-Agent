@@ -1,6 +1,9 @@
 //! Recovery is scoped to the mounted conversation. No prior attempt or file grant is replayed.
 use crate::{
-    rpc::{AttachmentKind, ComposerAttachmentPayload, ConversationMessage, ConversationRole},
+    rpc::{
+        AttachmentKind, ComposerAttachmentPayload, ConversationCard, ConversationMessage,
+        ConversationRole, DeliveryReceiptState,
+    },
     state::RuntimeBridge,
     ui::composer::attachments::{attachment_id, inline_key},
 };
@@ -11,6 +14,81 @@ use std::{rc::Rc, sync::Arc};
 pub(crate) struct EngineSettings(pub Rc<dyn Fn()>);
 #[derive(Clone)]
 pub(super) struct Restore(pub Rc<dyn Fn(String)>, pub Signal<Option<String>>);
+
+/// Scoped actions for removing one or all failed messages in the current conversation (r45f Fix 16B).
+#[derive(Clone)]
+pub(super) struct FailedInputActions {
+    pub remove: Rc<dyn Fn(String)>,
+    pub clear_all: Rc<dyn Fn()>,
+    pub failed_count: Memo<usize>,
+}
+
+fn count_failed_messages(rows: &crate::state::History<ConversationMessage>) -> usize {
+    let mut user_failed_ids = std::collections::HashSet::new();
+    let mut count = 0usize;
+    for m in rows.iter() {
+        let user_failed = m.role == ConversationRole::User
+            && (m.delivery_state == DeliveryReceiptState::NeedsRecovery
+                || m.cards
+                    .iter()
+                    .any(|c| matches!(c, ConversationCard::Failure(_))));
+        if user_failed {
+            count += 1;
+            user_failed_ids.insert(m.id.as_str());
+            if let Some(id) = m.input_id.as_deref() {
+                user_failed_ids.insert(id);
+            }
+        }
+    }
+    for m in rows.iter() {
+        if m.role == ConversationRole::Assistant
+            && m.cards
+                .iter()
+                .any(|c| matches!(c, ConversationCard::Failure(_)))
+            && !m
+                .reply_to
+                .iter()
+                .any(|id| user_failed_ids.contains(id.as_str()))
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn remove_from_local_signal(
+    messages: Signal<crate::state::History<ConversationMessage>>,
+    target_id: &str,
+) {
+    messages.update(|rows| {
+        let mut targets = std::collections::HashSet::new();
+        targets.insert(target_id.to_owned());
+        for m in rows.iter() {
+            if m.id == target_id || m.input_id.as_deref() == Some(target_id) {
+                targets.insert(m.id.clone());
+                if let Some(id) = &m.input_id {
+                    targets.insert(id.clone());
+                }
+            }
+        }
+        rows.retain(|m| {
+            if targets.contains(&m.id) || m.input_id.as_ref().is_some_and(|id| targets.contains(id))
+            {
+                return false;
+            }
+            if m.role == ConversationRole::Assistant
+                && m.cards
+                    .iter()
+                    .any(|c| matches!(c, ConversationCard::Failure(_)))
+                && !m.reply_to.is_empty()
+                && m.reply_to.iter().all(|id| targets.contains(id))
+            {
+                return false;
+            }
+            true
+        });
+    });
+}
 
 pub(super) fn install(
     ws: String,
@@ -24,6 +102,61 @@ pub(super) fn install(
     let pending = signal(false);
     let zh = use_context::<crate::ui::runtime_fields::RuntimeFields>()
         .is_none_or(|f| f.live.with_untracked(|s| s.locale.starts_with("zh")));
+
+    let ws_rm = ws.clone();
+    let bridge_rm = bridge.clone();
+    let remove_one: Rc<dyn Fn(String)> = Rc::new(move |id: String| {
+        if let Some(b) = &bridge_rm {
+            b.remove_failed_input(&ws_rm, &id);
+        }
+        remove_from_local_signal(messages, &id);
+    });
+
+    let ws_clear = ws.clone();
+    let bridge_clear = bridge.clone();
+    let clear_all: Rc<dyn Fn()> = Rc::new(move || {
+        if let Some(b) = &bridge_clear {
+            b.clear_all_failed_inputs(&ws_clear);
+        }
+        messages.update(|rows| {
+            let mut targets = std::collections::HashSet::new();
+            for m in rows.iter() {
+                if m.role == ConversationRole::User
+                    && (m.delivery_state == DeliveryReceiptState::NeedsRecovery
+                        || m.cards
+                            .iter()
+                            .any(|c| matches!(c, ConversationCard::Failure(_))))
+                {
+                    targets.insert(m.id.clone());
+                    if let Some(id) = &m.input_id {
+                        targets.insert(id.clone());
+                    }
+                } else if m.role == ConversationRole::Assistant
+                    && m.cards
+                        .iter()
+                        .any(|c| matches!(c, ConversationCard::Failure(_)))
+                {
+                    targets.insert(m.id.clone());
+                    for r in &m.reply_to {
+                        targets.insert(r.clone());
+                    }
+                }
+            }
+            rows.retain(|m| {
+                !targets.contains(&m.id)
+                    && m.input_id.as_ref().is_none_or(|id| !targets.contains(id))
+            });
+        });
+    });
+
+    let failed_count = computed(move || messages.with(count_failed_messages));
+    provide_context(FailedInputActions {
+        remove: Rc::clone(&remove_one),
+        clear_all,
+        failed_count,
+    });
+
+    let remove_after_restore = Rc::clone(&remove_one);
     provide_context(Restore(
         Rc::new(move |id| {
             if pending.get_untracked() {
@@ -49,6 +182,8 @@ pub(super) fn install(
             };
             let ws = ws.clone();
             let bridge = bridge.clone();
+            let remove_cb = Rc::clone(&remove_after_restore);
+            let target_id = id.clone();
             pending.set(true);
             notice.set(None);
             let _task = spawn(async move {
@@ -119,6 +254,9 @@ pub(super) fn install(
                     draft.set(input.content);
                     attachments.set(ready);
                 });
+                // Remove the old failed message & failure card immediately so editing and
+                // pressing Enter produces one clean message with zero duplicate stacking.
+                remove_cb(target_id);
                 editor.focus();
             });
         }),

@@ -478,6 +478,280 @@ impl MatterKernelV10 {
         Ok(scopes)
     }
 
+    /// Read-only, workspace-scoped host diagnostics snapshot for `matter_diagnostics`
+    /// (r45f Fix 13). Never touches credentials/vault and returns redacted structured data.
+    pub fn read_diagnostics_snapshot(
+        &self,
+        scope: &str,
+        matter_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Value> {
+        let cap = limit.clamp(1, 50) as i64;
+        let mut runs = Vec::new();
+        let mut worktrees = Vec::new();
+        if let Some(mid) = matter_id {
+            let mut stmt = self.db.prepare(
+                "SELECT r.run_id, r.session_id, r.epoch, r.attempt_no, r.execution_mode,
+                        r.isolation, r.delivery_contract, r.state, r.started_at, r.ended_at,
+                        res.execution_outcome, res.verification_status, res.finalization_status,
+                        res.finalization_summary, res.finalization_error_json,
+                        rr.worktree_cleanup_state, rr.resource_json
+                 FROM matter_runs r
+                 LEFT JOIN matter_results res ON res.run_id = r.run_id
+                 LEFT JOIN run_resources rr ON rr.run_id = r.run_id
+                 WHERE r.scope = ?1 AND r.matter_id = ?2
+                 ORDER BY r.epoch DESC, r.attempt_no DESC
+                 LIMIT ?3",
+            )?;
+            let mapped = stmt.query_map(params![scope, mid, cap], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<String>>(12)?,
+                    row.get::<_, Option<String>>(13)?,
+                    row.get::<_, Option<String>>(14)?,
+                    row.get::<_, Option<String>>(15)?,
+                    row.get::<_, Option<String>>(16)?,
+                ))
+            })?;
+            for entry in mapped {
+                let (
+                    run_id,
+                    session_id,
+                    epoch,
+                    attempt_no,
+                    execution_mode,
+                    isolation,
+                    delivery_contract,
+                    state,
+                    started_at,
+                    ended_at,
+                    outcome,
+                    verification,
+                    finalization,
+                    finalization_summary,
+                    finalization_err,
+                    cleanup_state,
+                    resource_json,
+                ) = entry?;
+                let fin_err_val = finalization_err
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .map(super::diagnostics::redact_json_value);
+                runs.push(json!({
+                    "runId": run_id,
+                    "sessionId": session_id,
+                    "epoch": epoch,
+                    "attemptNo": attempt_no,
+                    "executionMode": execution_mode,
+                    "isolation": isolation,
+                    "deliveryContract": delivery_contract,
+                    "state": state,
+                    "startedAt": started_at,
+                    "endedAt": ended_at,
+                    "executionOutcome": outcome,
+                    "verificationStatus": verification,
+                    "finalizationStatus": finalization,
+                    "finalizationSummary": finalization_summary
+                        .as_deref()
+                        .map(super::diagnostics::redact_diagnostic_text),
+                    "finalizationError": fin_err_val,
+                }));
+                if let Some(raw_res) = resource_json
+                    && let Ok(res_val) = serde_json::from_str::<Value>(&raw_res)
+                {
+                    let wt_path = res_val["worktreePath"]
+                        .as_str()
+                        .or_else(|| res_val["executionRoot"].as_str())
+                        .map(str::to_owned);
+                    let exists = wt_path.as_deref().is_some_and(|p| Path::new(p).exists());
+                    worktrees.push(json!({
+                        "runId": run_id,
+                        "cleanupState": cleanup_state,
+                        "branch": res_val.get("branch").cloned().unwrap_or(Value::Null),
+                        "baseSha": res_val
+                            .get("baselineCommit")
+                            .or_else(|| res_val.get("baseSha"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        "exists": exists,
+                        "uncommittedCount": res_val.get("uncommittedCount").cloned().unwrap_or(Value::Null),
+                        "fencedReason": res_val.get("fencedReason").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+            }
+        }
+
+        let mut control_ops = Vec::new();
+        if let Some(mid) = matter_id {
+            let mut stmt = self.db.prepare(
+                "SELECT operation_id, principal, method, state, subject_id, updated_at_ms, receipt_json
+                 FROM control_operations
+                 WHERE scope = ?1 AND (subject_id = ?2 OR state IN ('pending','unknown'))
+                 ORDER BY updated_at_ms DESC
+                 LIMIT ?3",
+            )?;
+            let mapped = stmt.query_map(params![scope, mid, cap], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })?;
+            for row in mapped {
+                let (op_id, principal, method, state, subject_id, updated_at_ms, receipt_json) =
+                    row?;
+                let receipt_summary = receipt_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .map(|v| {
+                        let mut out = serde_json::Map::new();
+                        for k in [
+                            "ok",
+                            "status",
+                            "code",
+                            "error",
+                            "errorCode",
+                            "stage",
+                            "reason",
+                        ] {
+                            if let Some(val) = v.get(k) {
+                                out.insert(
+                                    k.into(),
+                                    super::diagnostics::redact_json_value(val.clone()),
+                                );
+                            }
+                        }
+                        Value::Object(out)
+                    });
+                control_ops.push(json!({
+                    "operationId": op_id,
+                    "principal": principal,
+                    "method": method,
+                    "state": state,
+                    "subjectId": subject_id,
+                    "updatedAtMs": updated_at_ms,
+                    "hasReceipt": receipt_json.is_some(),
+                    "receiptSummary": receipt_summary,
+                }));
+            }
+        } else {
+            let mut stmt = self.db.prepare(
+                "SELECT operation_id, principal, method, state, subject_id, updated_at_ms, receipt_json
+                 FROM control_operations
+                 WHERE scope = ?1
+                 ORDER BY CASE WHEN state IN ('unknown','pending') THEN 0 ELSE 1 END, updated_at_ms DESC
+                 LIMIT ?2",
+            )?;
+            let mapped = stmt.query_map(params![scope, cap], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })?;
+            for row in mapped {
+                let (op_id, principal, method, state, subject_id, updated_at_ms, receipt_json) =
+                    row?;
+                control_ops.push(json!({
+                    "operationId": op_id,
+                    "principal": principal,
+                    "method": method,
+                    "state": state,
+                    "subjectId": subject_id,
+                    "updatedAtMs": updated_at_ms,
+                    "hasReceipt": receipt_json.is_some(),
+                }));
+            }
+        }
+
+        let mut turn_attempts = Vec::new();
+        {
+            let mut stmt = self.db.prepare(
+                "SELECT ta.attempt_id, ta.attempt_kind, ta.state, ta.failure_stage,
+                        ta.failure_cause_code, ta.user_safe_message, ta.retryable,
+                        ta.diagnostic_json, ta.created_at, ta.updated_at
+                 FROM turn_attempts ta
+                 JOIN logical_conversations lc USING(logical_conversation_id)
+                 WHERE lc.workspace_id = ?1
+                   AND ta.state IN ('failed','effect_unknown','cancelled','deferred')
+                 ORDER BY ta.updated_at DESC
+                 LIMIT ?2",
+            )?;
+            let mapped = stmt.query_map(params![scope, cap], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                ))
+            })?;
+            for row in mapped {
+                let (
+                    attempt_id,
+                    kind,
+                    state,
+                    stage,
+                    cause_code,
+                    safe_msg,
+                    retryable,
+                    diag_json,
+                    created_at,
+                    updated_at,
+                ) = row?;
+                let diag = diag_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .map(super::diagnostics::redact_json_value);
+                turn_attempts.push(json!({
+                    "attemptId": attempt_id,
+                    "attemptKind": kind,
+                    "state": state,
+                    "failureStage": stage,
+                    "failureCauseCode": cause_code,
+                    "userSafeMessage": safe_msg
+                        .as_deref()
+                        .map(super::diagnostics::redact_diagnostic_text),
+                    "retryable": retryable != 0,
+                    "diagnostic": diag,
+                    "createdAt": created_at,
+                    "updatedAt": updated_at,
+                }));
+            }
+        }
+
+        Ok(json!({
+            "runs": runs,
+            "worktrees": worktrees,
+            "controlOperations": control_ops,
+            "turnAttempts": turn_attempts,
+        }))
+    }
+
     pub fn logical_for_bot(&self, workspace: &str, bot: &str) -> Result<Option<String>> {
         Ok(self.db.query_row("SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=? AND bot_id=?", params![workspace,bot],|r|r.get(0)).optional()?)
     }

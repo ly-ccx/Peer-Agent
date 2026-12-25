@@ -151,6 +151,7 @@ impl ControlTool {
                 | Self::GlobalBotInspect
                 | Self::MatterList
                 | Self::MatterRead
+                | Self::MatterDiagnostics
         )
     }
 }

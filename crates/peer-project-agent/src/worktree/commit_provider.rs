@@ -22,6 +22,8 @@ pub(crate) struct TaskCommitProvider {
     binding: Value,
     run_id: String,
     attempt_id: String,
+    workspace_id: String,
+    matter_id: Option<String>,
 }
 
 impl TaskCommitProvider {
@@ -30,12 +32,30 @@ impl TaskCommitProvider {
         binding: Value,
         runtime: &peer_protocol::runtime_harness::RuntimeFrozenIdentity,
     ) -> Self {
+        let workspace_id = binding["workspaceId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let matter_id = binding["matterId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         Self {
             adapter,
             binding,
             run_id: runtime.run_id.clone(),
             attempt_id: runtime.attempt_id.clone(),
+            workspace_id,
+            matter_id,
         }
+    }
+
+    pub(crate) fn with_scope(mut self, workspace_id: String, matter_id: Option<String>) -> Self {
+        self.workspace_id = workspace_id;
+        if matter_id.is_some() {
+            self.matter_id = matter_id;
+        }
+        self
     }
 
     fn path(&self, field: &str) -> Result<&Path, HostError> {
@@ -217,6 +237,35 @@ struct TaskCommit {
     admission: Option<EffectAdmission>,
 }
 
+struct CommitFailure {
+    stage: &'static str,
+    code: &'static str,
+    exit_code: Option<i32>,
+    cause: String,
+    retryable: bool,
+    hint: &'static str,
+}
+
+impl CommitFailure {
+    fn new(
+        stage: &'static str,
+        code: &'static str,
+        exit_code: Option<i32>,
+        cause: impl Into<String>,
+        retryable: bool,
+        hint: &'static str,
+    ) -> Self {
+        Self {
+            stage,
+            code,
+            exit_code,
+            cause: cause.into(),
+            retryable,
+            hint,
+        }
+    }
+}
+
 impl TaskCommit {
     fn run(
         &self,
@@ -225,18 +274,68 @@ impl TaskCommit {
         runtime: &tokio::runtime::Handle,
         call: &ProviderCall,
     ) -> EffectOutcome {
-        let result = (|| -> Result<Value, HostError> {
-            let common = self.provider.path("repoCommonDir")?;
-            let _locked = self
-                .provider
-                .adapter
-                .common_lock(common)
-                .map_err(|error| HostError(error.code))?;
-            self.provider.check_tree()?;
-            let tree = self.provider.path("executionRoot")?;
-            let paths = commit_paths(&self.args)?;
-            let before =
-                resolve_commit(tree, "HEAD").ok_or(HostError("worktree_identity_mismatch"))?;
+        let home = &self.provider.adapter.data_home;
+        let result = (|| -> Result<Value, CommitFailure> {
+            let common = self.provider.path("repoCommonDir").map_err(|e| {
+                CommitFailure::new(
+                    "worktree_resolve",
+                    e.0,
+                    None,
+                    "missing repoCommonDir in worktree binding",
+                    false,
+                    "Verify the bound managed worktree via matter_diagnostics.",
+                )
+            })?;
+            let _locked = self.provider.adapter.common_lock(common).map_err(|error| {
+                CommitFailure::new(
+                    "preflight",
+                    error.code,
+                    None,
+                    format!("git common-dir lock unavailable: {}", error.code),
+                    true,
+                    "Another Git write is in progress on this repository; retry shortly.",
+                )
+            })?;
+            self.provider.check_tree().map_err(|e| {
+                CommitFailure::new(
+                    "worktree_resolve",
+                    e.0,
+                    None,
+                    format!("worktree preflight failed: {}", e.0),
+                    e.0 == "worktree_git_operation_pending",
+                    "Inspect worktree state and ensure no rebase/merge/lock is pending.",
+                )
+            })?;
+            let tree = self.provider.path("executionRoot").map_err(|e| {
+                CommitFailure::new(
+                    "worktree_resolve",
+                    e.0,
+                    None,
+                    "missing executionRoot in worktree binding",
+                    false,
+                    "Verify the bound managed worktree via matter_diagnostics.",
+                )
+            })?;
+            let paths = commit_paths(&self.args).map_err(|e| {
+                CommitFailure::new(
+                    "preflight",
+                    e.0,
+                    None,
+                    "one or more paths are invalid or protected",
+                    false,
+                    "Pass 1-32 relative non-sensitive paths inside the task worktree.",
+                )
+            })?;
+            let before = resolve_commit(tree, "HEAD").ok_or_else(|| {
+                CommitFailure::new(
+                    "worktree_resolve",
+                    "worktree_identity_mismatch",
+                    None,
+                    "failed to resolve HEAD commit in bound worktree",
+                    false,
+                    "Verify the task worktree has a valid HEAD commit.",
+                )
+            })?;
             let staged = || {
                 local_checkout_git(
                     tree,
@@ -248,60 +347,208 @@ impl TaskCommit {
                         "--no-textconv",
                     ],
                 )
-                .map_err(|_| HostError("worktree_git_index_unavailable"))
+                .map_err(|err| {
+                    CommitFailure::new(
+                        "git_stage",
+                        "worktree_git_index_unavailable",
+                        None,
+                        format!("git diff --cached failed: {err:?}"),
+                        false,
+                        "Check git index integrity in the task worktree.",
+                    )
+                })
             };
             if !staged()?.is_empty() {
-                return Err(HostError("worktree_git_index_not_empty"));
+                return Err(CommitFailure::new(
+                    "git_stage",
+                    "worktree_git_index_not_empty",
+                    None,
+                    "worktree git index already contains staged entries",
+                    false,
+                    "Unstage pre-existing index changes or check git_query status before committing.",
+                ));
             }
             if cancel.is_cancelled() {
-                return Err(HostError("CANCELLED"));
+                return Err(CommitFailure::new(
+                    "preflight",
+                    "CANCELLED",
+                    None,
+                    "operation cancelled before commit",
+                    false,
+                    "The turn was cancelled.",
+                ));
             }
-            runtime.block_on(port.check())?;
+            runtime.block_on(port.check()).map_err(|e| {
+                CommitFailure::new(
+                    "approval_gate",
+                    e.0,
+                    None,
+                    format!("execution admission check failed: {}", e.0),
+                    false,
+                    "Verify host lease and approval validity.",
+                )
+            })?;
             let git_add = ["--literal-pathspecs", "add", "--all", "--"]
                 .into_iter()
                 .chain(paths)
                 .collect::<Vec<_>>();
-            let home = &self.provider.adapter.data_home;
-            let dir = tempfile::tempdir_in(home)
-                .map_err(|_| HostError("worktree_git_index_unavailable"))?;
+            let dir = tempfile::tempdir_in(home).map_err(|e| {
+                CommitFailure::new(
+                    "git_stage",
+                    "worktree_git_index_unavailable",
+                    None,
+                    format!("failed to create staging tempdir: {e}"),
+                    true,
+                    "Check local disk space and permissions in data home.",
+                )
+            })?;
             let private = dir.path().join("index");
-            let git_dir = git_path(tree, "--absolute-git-dir")
-                .ok_or(HostError("worktree_identity_mismatch"))?;
+            let git_dir = git_path(tree, "--absolute-git-dir").ok_or_else(|| {
+                CommitFailure::new(
+                    "worktree_resolve",
+                    "worktree_identity_mismatch",
+                    None,
+                    "failed to resolve --absolute-git-dir for worktree",
+                    false,
+                    "Verify the bound worktree .git metadata.",
+                )
+            })?;
             let index = git_dir.join("index");
-            let original_index =
-                fs::read(&index).map_err(|_| HostError("worktree_git_index_unavailable"))?;
+            let original_index = fs::read(&index).map_err(|e| {
+                CommitFailure::new(
+                    "git_stage",
+                    "worktree_git_index_unavailable",
+                    None,
+                    format!("failed to read worktree git index: {e}"),
+                    false,
+                    "Verify the worktree git index file exists and is readable.",
+                )
+            })?;
             if !index.symlink_metadata().is_ok_and(|meta| meta.is_file()) || !staged()?.is_empty() {
-                return Err(HostError("worktree_git_index_not_empty"));
+                return Err(CommitFailure::new(
+                    "git_stage",
+                    "worktree_git_index_not_empty",
+                    None,
+                    "worktree git index became dirty or non-regular before staging",
+                    false,
+                    "Ensure no concurrent git add/staging is modifying the worktree.",
+                ));
             }
-            let branch = local_checkout_git(tree, &["symbolic-ref", "HEAD"])
-                .map_err(|_| HostError("worktree_identity_mismatch"))?;
-            let expected_branch = self.provider.binding["branch"]
-                .as_str()
-                .ok_or(HostError("worktree_identity_mismatch"))?;
+            let branch = local_checkout_git(tree, &["symbolic-ref", "HEAD"]).map_err(|e| {
+                CommitFailure::new(
+                    "worktree_resolve",
+                    "worktree_identity_mismatch",
+                    None,
+                    format!("HEAD is detached or symbolic-ref failed: {e:?}"),
+                    false,
+                    "Keep the worktree on its bound task branch.",
+                )
+            })?;
+            let expected_branch = self.provider.binding["branch"].as_str().ok_or_else(|| {
+                CommitFailure::new(
+                    "worktree_resolve",
+                    "worktree_identity_mismatch",
+                    None,
+                    "missing bound branch name",
+                    false,
+                    "Verify worktree binding metadata.",
+                )
+            })?;
             if branch != format!("refs/heads/{expected_branch}") {
-                return Err(HostError("worktree_identity_mismatch"));
+                return Err(CommitFailure::new(
+                    "worktree_resolve",
+                    "worktree_identity_mismatch",
+                    None,
+                    format!(
+                        "HEAD branch {branch} does not match bound refs/heads/{expected_branch}"
+                    ),
+                    false,
+                    "Switch back to the bound task branch before committing.",
+                ));
             }
             let private_objects = dir.path().join("objects");
             let shared_objects = common.join("objects");
-            fs::create_dir(&private_objects)
-                .map_err(|_| HostError("worktree_git_candidate_unavailable"))?;
+            fs::create_dir(&private_objects).map_err(|e| {
+                CommitFailure::new(
+                    "git_stage",
+                    "worktree_git_candidate_unavailable",
+                    None,
+                    format!("failed to create private object overlay: {e}"),
+                    true,
+                    "Check local disk space and permissions.",
+                )
+            })?;
             if shared_objects.canonicalize().as_deref().ok() != Some(shared_objects.as_path()) {
-                return Err(HostError("worktree_git_candidate_unavailable"));
+                return Err(CommitFailure::new(
+                    "worktree_resolve",
+                    "worktree_git_candidate_unavailable",
+                    None,
+                    "shared git objects directory canonical path drifted",
+                    false,
+                    "Inspect repository .git/objects path via matter_diagnostics.",
+                ));
             }
             let environment = GitEnvironment {
                 publish: false,
                 index: Some(&private),
                 object_overlay: Some((&private_objects, &shared_objects)),
             };
-            let private_git = |args: &[&str]| {
-                local_checkout_output_with_environment(tree, args, environment)
-                    .and_then(git_result)
-                    .map_err(|_| HostError("worktree_git_candidate_unavailable"))
+            let private_git = |stage: &'static str,
+                               args: &[&str]|
+             -> Result<String, CommitFailure> {
+                let output = local_checkout_output_with_environment(tree, args, environment)
+                    .map_err(|e| {
+                        CommitFailure::new(
+                            stage,
+                            "worktree_git_candidate_unavailable",
+                            None,
+                            format!(
+                                "failed to spawn git {}: {e}",
+                                args.first().copied().unwrap_or("")
+                            ),
+                            false,
+                            "Ensure git is available and the worktree is intact.",
+                        )
+                    })?;
+                if !output.status.success() {
+                    let exit_code = output.status.code();
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    let detail = if !stderr.is_empty() {
+                        stderr
+                    } else if !stdout.is_empty() {
+                        stdout
+                    } else {
+                        format!(
+                            "git {} exited with status {:?}",
+                            args.first().copied().unwrap_or(""),
+                            exit_code
+                        )
+                    };
+                    return Err(CommitFailure::new(
+                        stage,
+                        "worktree_git_candidate_unavailable",
+                        exit_code,
+                        detail,
+                        false,
+                        "Inspect the git stderr returned here (or via matter_diagnostics) and fix the path/tree issue.",
+                    ));
+                }
+                git_result(output).map_err(|e| {
+                    CommitFailure::new(
+                        stage,
+                        "worktree_git_candidate_unavailable",
+                        None,
+                        format!("git output decode failed: {e}"),
+                        false,
+                        "Inspect git stderr via matter_diagnostics.",
+                    )
+                })
             };
-            private_git(&["read-tree", &before])?;
-            let base_tree = private_git(&["write-tree"])?;
-            private_git(&git_add)?;
-            let candidate = private_git(&["write-tree"])?;
+            private_git("git_stage", &["read-tree", &before])?;
+            let base_tree = private_git("git_stage", &["write-tree"])?;
+            private_git("git_stage", &git_add)?;
+            let candidate = private_git("git_stage", &["write-tree"])?;
             if base_tree == candidate {
                 return Ok(json!({"status":"nothing_to_commit","commitSha":before}));
             }
@@ -316,9 +563,16 @@ impl TaskCommit {
                     .chain([message.as_bytes()])
                     .collect::<Vec<_>>()
             });
-            let owner = port
-                .execution_owner()
-                .ok_or(HostError("execution_admission_closed"))?;
+            let owner = port.execution_owner().ok_or_else(|| {
+                CommitFailure::new(
+                    "approval_gate",
+                    "execution_admission_closed",
+                    None,
+                    "execution admission closed before PreCommit hook",
+                    false,
+                    "Retry in a fresh authorized turn.",
+                )
+            })?;
             let lease = format!("{}:{}", owner.host_id, owner.acquired_at);
             RuntimeSandboxFacade::check_hook(
                 home,
@@ -338,34 +592,119 @@ impl TaskCommit {
                 },
                 cancel,
             )
-            .map_err(HostError)?;
-            self.provider.check_tree()?;
-            private_git(&git_add)?;
-            if private_git(&["write-tree"])? != candidate {
-                return Err(HostError("worktree_git_candidate_changed"));
+            .map_err(|code| {
+                CommitFailure::new(
+                    "approval_gate",
+                    code,
+                    None,
+                    format!("PreCommit lifecycle hook rejected commit: {code}"),
+                    false,
+                    "Remove secrets or hook-blocked content before committing.",
+                )
+            })?;
+            self.provider.check_tree().map_err(|e| {
+                CommitFailure::new(
+                    "worktree_resolve",
+                    e.0,
+                    None,
+                    format!("worktree changed after hook scan: {}", e.0),
+                    true,
+                    "Ensure no concurrent git operation is running on this worktree.",
+                )
+            })?;
+            private_git("git_stage", &git_add)?;
+            if private_git("git_stage", &["write-tree"])? != candidate {
+                return Err(CommitFailure::new(
+                    "git_stage",
+                    "worktree_git_candidate_changed",
+                    None,
+                    "working tree files changed during commit staging",
+                    true,
+                    "Retry commit_task_changes once edits have settled.",
+                ));
             }
-            let commit = private_git(&["commit-tree", &candidate, "-p", &before, "-m", message])?;
+            let commit = private_git(
+                "git_commit_exec",
+                &["commit-tree", &candidate, "-p", &before, "-m", message],
+            )?;
             if !valid_oid(&commit) {
-                return Err(HostError("worktree_git_candidate_unavailable"));
+                return Err(CommitFailure::new(
+                    "git_commit_exec",
+                    "worktree_git_candidate_unavailable",
+                    None,
+                    format!("commit-tree returned invalid object id: {commit}"),
+                    false,
+                    "Inspect git repository health via matter_diagnostics.",
+                ));
             }
-            runtime.block_on(port.check())?;
-            let mut lock = tempfile::NamedTempFile::new_in(&git_dir)
-                .map_err(|_| HostError("worktree_git_index_unavailable"))?;
+            runtime.block_on(port.check()).map_err(|e| {
+                CommitFailure::new(
+                    "approval_gate",
+                    e.0,
+                    None,
+                    format!("execution admission lost before index lock: {}", e.0),
+                    false,
+                    "Verify lease and approval state.",
+                )
+            })?;
+            let mut lock = tempfile::NamedTempFile::new_in(&git_dir).map_err(|e| {
+                CommitFailure::new(
+                    "git_commit_exec",
+                    "worktree_git_index_unavailable",
+                    None,
+                    format!("failed to create temporary index lock file: {e}"),
+                    true,
+                    "Check permissions and disk space in the worktree git dir.",
+                )
+            })?;
             io::copy(
-                &mut fs::File::open(&private)
-                    .map_err(|_| HostError("worktree_git_index_unavailable"))?,
+                &mut fs::File::open(&private).map_err(|e| {
+                    CommitFailure::new(
+                        "git_commit_exec",
+                        "worktree_git_index_unavailable",
+                        None,
+                        format!("failed to open private index: {e}"),
+                        false,
+                        "Retry commit_task_changes.",
+                    )
+                })?,
                 &mut lock,
             )
-            .map_err(|_| HostError("worktree_git_index_unavailable"))?;
-            lock.as_file()
-                .sync_all()
-                .map_err(|_| HostError("worktree_git_index_unavailable"))?;
+            .map_err(|e| {
+                CommitFailure::new(
+                    "git_commit_exec",
+                    "worktree_git_index_unavailable",
+                    None,
+                    format!("failed to copy private index to lock file: {e}"),
+                    false,
+                    "Retry commit_task_changes.",
+                )
+            })?;
+            lock.as_file().sync_all().map_err(|e| {
+                CommitFailure::new(
+                    "git_commit_exec",
+                    "worktree_git_index_unavailable",
+                    None,
+                    format!("failed to sync temporary index lock file: {e}"),
+                    true,
+                    "Check local disk health and retry.",
+                )
+            })?;
             let index_lock = git_dir.join("index.lock");
             let lock = lock
                 .into_temp_path()
                 .persist_noclobber(&index_lock)
                 .map(|()| IndexLock(index_lock))
-                .map_err(|_| HostError("worktree_git_operation_pending"))?;
+                .map_err(|e| {
+                    CommitFailure::new(
+                        "git_commit_exec",
+                        "worktree_git_operation_pending",
+                        None,
+                        format!("failed to acquire git index.lock: {e}"),
+                        true,
+                        "Another git process holds index.lock; wait briefly and retry.",
+                    )
+                })?;
             if !verify_binding(&self.provider.binding)
                 || fs::read(&index).ok().as_ref() != Some(&original_index)
                 || local_checkout_git(tree, &["symbolic-ref", "HEAD"])
@@ -374,19 +713,66 @@ impl TaskCommit {
                     != Some(&branch)
                 || resolve_commit(tree, "HEAD").as_ref() != Some(&before)
             {
-                return Err(HostError("worktree_git_candidate_changed"));
+                return Err(CommitFailure::new(
+                    "git_commit_exec",
+                    "worktree_git_candidate_changed",
+                    None,
+                    "worktree HEAD, branch, or index changed concurrently before commit publish",
+                    true,
+                    "Retry commit_task_changes once concurrent worktree edits stop.",
+                ));
             }
-            runtime.block_on(port.check())?;
+            runtime.block_on(port.check()).map_err(|e| {
+                CommitFailure::new(
+                    "approval_gate",
+                    e.0,
+                    None,
+                    format!("execution admission lost before object publish: {}", e.0),
+                    false,
+                    "Verify lease and retry if needed.",
+                )
+            })?;
             if cancel.is_cancelled() {
-                return Err(HostError("CANCELLED"));
+                return Err(CommitFailure::new(
+                    "git_commit_exec",
+                    "CANCELLED",
+                    None,
+                    "operation cancelled before publishing git objects",
+                    false,
+                    "The turn was cancelled.",
+                ));
             }
-            publish_loose_objects(&private_objects, &shared_objects)
-                .map_err(|_| HostError("worktree_git_object_publish_failed"))?;
-            runtime.block_on(port.check())?;
+            publish_loose_objects(&private_objects, &shared_objects).map_err(|e| {
+                CommitFailure::new(
+                    "git_commit_exec",
+                    "worktree_git_object_publish_failed",
+                    None,
+                    format!("failed to promote git loose objects into shared store: {e}"),
+                    false,
+                    "Check shared .git/objects permissions and disk space.",
+                )
+            })?;
+            runtime.block_on(port.check()).map_err(|e| {
+                CommitFailure::new(
+                    "approval_gate",
+                    e.0,
+                    None,
+                    format!("execution admission lost before update-ref: {}", e.0),
+                    false,
+                    "Verify lease before retrying.",
+                )
+            })?;
             if cancel.is_cancelled() {
-                return Err(HostError("CANCELLED"));
+                return Err(CommitFailure::new(
+                    "git_commit_exec",
+                    "CANCELLED",
+                    None,
+                    "operation cancelled before update-ref",
+                    false,
+                    "The turn was cancelled.",
+                ));
             }
-            local_checkout_git(
+            let update_out = local_checkout_output_with_environment(
                 tree,
                 &[
                     "update-ref",
@@ -396,13 +782,60 @@ impl TaskCommit {
                     &commit,
                     &before,
                 ],
+                GitEnvironment {
+                    publish: true,
+                    index: None,
+                    object_overlay: None,
+                },
             )
-            .map_err(|_| HostError("execution_outcome_unknown"))?;
-            lock.install(&index)?;
+            .map_err(|e| {
+                CommitFailure::new(
+                    "git_commit_exec",
+                    "execution_outcome_unknown",
+                    None,
+                    format!("failed to spawn git update-ref: {e}"),
+                    false,
+                    "Inspect git HEAD via git_query or matter_diagnostics before retrying.",
+                )
+            })?;
+            if !update_out.status.success() {
+                let stderr = String::from_utf8_lossy(&update_out.stderr)
+                    .trim()
+                    .to_owned();
+                return Err(CommitFailure::new(
+                    "git_commit_exec",
+                    "execution_outcome_unknown",
+                    update_out.status.code(),
+                    if stderr.is_empty() {
+                        format!("git update-ref exited with {:?}", update_out.status.code())
+                    } else {
+                        stderr
+                    },
+                    false,
+                    "Inspect git HEAD via git_query or matter_diagnostics before retrying.",
+                ));
+            }
+            lock.install(&index).map_err(|e| {
+                CommitFailure::new(
+                    "receipt_settle",
+                    e.0,
+                    None,
+                    "failed to atomically rename index.lock onto git index after update-ref",
+                    false,
+                    "Inspect git status and HEAD via git_query or matter_diagnostics.",
+                )
+            })?;
             if self.provider.check_tree().is_err()
                 || resolve_commit(tree, "HEAD").as_ref() != Some(&commit)
             {
-                return Err(HostError("execution_outcome_unknown"));
+                return Err(CommitFailure::new(
+                    "receipt_settle",
+                    "execution_outcome_unknown",
+                    None,
+                    "post-commit HEAD verification did not match published commit SHA",
+                    false,
+                    "Inspect git HEAD and worktree state via matter_diagnostics.",
+                ));
             }
             Ok(json!({"status":"committed","commitSha":commit}))
         })();
@@ -417,10 +850,52 @@ impl TaskCommit {
                 materialization: None,
                 not_dispatched: false,
             },
-            Err(HostError("execution_outcome_unknown")) => {
-                EffectOutcome::failed("execution_outcome_unknown")
+            Err(failure) => {
+                let redacted_cause =
+                    peer_store::matter::diagnostics::redact_diagnostic_text(&failure.cause);
+                let op_id = call.tool_call_id().to_owned();
+                let workspace_id = if !self.provider.workspace_id.is_empty() {
+                    self.provider.workspace_id.clone()
+                } else {
+                    "unknown".into()
+                };
+                peer_store::matter::diagnostics::append_fail_open(
+                    home,
+                    &peer_store::matter::diagnostics::DiagnosticRecord {
+                        ts: peer_store::matter::diagnostics::now_rfc3339(),
+                        workspace_id,
+                        operation_id: op_id.clone(),
+                        matter_id: self.provider.matter_id.clone(),
+                        run_id: Some(self.provider.run_id.clone()),
+                        tool: "commit_task_changes".into(),
+                        stage: failure.stage.into(),
+                        error_code: failure.code.into(),
+                        exit_code: failure.exit_code,
+                        redacted_cause: redacted_cause.clone(),
+                        retryable: failure.retryable,
+                        actionable_hint: failure.hint.into(),
+                    },
+                );
+                let mut outcome = if failure.code == "execution_outcome_unknown" {
+                    EffectOutcome::failed("execution_outcome_unknown")
+                } else {
+                    EffectOutcome::not_dispatched(failure.code)
+                };
+                outcome.output = json!({
+                    "ok": false,
+                    "operationId": op_id,
+                    "matterId": self.provider.matter_id,
+                    "runId": self.provider.run_id,
+                    "stage": failure.stage,
+                    "errorCode": failure.code,
+                    "exitCode": failure.exit_code,
+                    "redactedStderrOrCause": redacted_cause,
+                    "retryable": failure.retryable,
+                    "actionableHint": failure.hint,
+                    "diagnosticsRecorded": true,
+                });
+                outcome
             }
-            Err(error) => EffectOutcome::not_dispatched(error.0),
         }
     }
 }

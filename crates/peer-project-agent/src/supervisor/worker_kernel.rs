@@ -355,6 +355,7 @@ impl WorkerExecutionPlan {
                 binding.clone(),
                 frozen,
             )
+            .with_scope(self.workspace_id.clone(), self.matter_id.clone())
         })
     }
 

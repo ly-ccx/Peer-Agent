@@ -116,6 +116,20 @@ pub(crate) fn control_model_call(
             }
             ("peer_control_matter_read", arguments)
         }
+        ControlCall::MatterDiagnostics {
+            matter_id,
+            run_id,
+            limit,
+        } => {
+            let mut arguments = json!({"limit": limit});
+            if let Some(matter_id) = matter_id {
+                arguments["matterId"] = json!(matter_id);
+            }
+            if let Some(run_id) = run_id {
+                arguments["runId"] = json!(run_id);
+            }
+            ("peer_control_matter_diagnostics", arguments)
+        }
         ControlCall::MatterDispatch {
             operation_id,
             title,
@@ -405,6 +419,7 @@ pub fn project_control_capabilities(scope: &McpScopeSpec) -> Vec<String> {
             ControlTool::MatterUpdate => Some("local.peer_control.matter_progress"),
             ControlTool::MatterList => Some("local.peer_control.matter_list"),
             ControlTool::MatterRead => Some("local.peer_control.matter_read"),
+            ControlTool::MatterDiagnostics => Some("local.peer_control.matter_diagnostics"),
             ControlTool::MatterDispatch => Some("local.peer_control.matter_dispatch"),
             ControlTool::MatterPost => Some("local.peer_control.matter_post"),
             ControlTool::MatterSubmit => Some("local.peer_control.matter_submit"),
@@ -431,6 +446,9 @@ pub struct ControlBroker {
 }
 
 struct Request {
+    workspace_id: String,
+    matter_id: Option<String>,
+    run_id: String,
     call: ControlCall,
     cancel: CancellationToken,
     reply: oneshot::Sender<Result<ControlResult, ControlError>>,
@@ -492,17 +510,77 @@ fn dispatch_actionable_hint(code: &str) -> Option<&'static str> {
     }
 }
 
+fn classify_host_error(code: &str) -> (&'static str, bool, &'static str) {
+    match code {
+        "write_scope_changed" | "worktree_identity_mismatch" | "runtime_scope_mismatch" => (
+            "worktree_resolve",
+            false,
+            "Bound workspace or worktree scope changed or did not match. Inspect via matter_diagnostics before retrying.",
+        ),
+        "worktree_git_operation_pending" => (
+            "preflight",
+            true,
+            "Another Git operation or index lock is active on the worktree. Wait briefly and retry.",
+        ),
+        "worktree_git_index_not_empty" => (
+            "git_stage",
+            false,
+            "The worktree Git index already has staged entries. Inspect git status via git_query before committing.",
+        ),
+        "worktree_git_candidate_changed" => (
+            "git_commit_exec",
+            true,
+            "Tracked files changed during commit preparation. Re-run commit_task_changes once edits settle.",
+        ),
+        "worktree_git_candidate_unavailable"
+        | "worktree_git_index_unavailable"
+        | "worktree_git_object_publish_failed" => (
+            "git_commit_exec",
+            false,
+            "Managed Git commit failed while staging or publishing Git objects. Call matter_diagnostics to inspect exact Git exit code and stderr.",
+        ),
+        "lifecycle_hook_denied"
+        | "runtime_approval_unavailable"
+        | "permission_policy_changed"
+        | "permission_denied"
+        | "permission_grant_invalid"
+        | "PERMISSION_DENIED" => (
+            "approval_gate",
+            false,
+            "Authorization or safety hook denied this tool call. Inspect policy rules via matter_diagnostics.",
+        ),
+        "execution_outcome_unknown" => (
+            "receipt_settle",
+            false,
+            "The host could not confirm whether the write settled. Call matter_diagnostics to inspect git HEAD and worktree state before retrying.",
+        ),
+        "tool_arguments_invalid" | "INVALID_ARGUMENTS" => (
+            "preflight",
+            false,
+            "Check tool arguments (paths, message, or target identifiers) and retry with valid inputs.",
+        ),
+        _ => (
+            "preflight",
+            false,
+            "Host rejected or failed the operation. Call matter_diagnostics with this operationId for full redacted details.",
+        ),
+    }
+}
+
 #[async_trait::async_trait]
 impl PeerControlHost for ControlBroker {
     async fn dispatch(
         &self,
-        _: &McpScopeSpec,
+        scope: &McpScopeSpec,
         call: ControlCall,
         cancel: &CancellationToken,
     ) -> Result<ControlResult, ControlError> {
         let (reply, answer) = oneshot::channel();
         self.sender
             .try_send(Request {
+                workspace_id: scope.workspace_id.clone(),
+                matter_id: scope.matter_id.clone(),
+                run_id: scope.run_id.clone(),
                 call,
                 reply,
                 cancel: cancel.clone(),
@@ -557,26 +635,92 @@ impl Request {
         }
         let (name, arguments) = control_model_call(&self.call)?;
         let id = format!("mcp-{}", uuid::Uuid::new_v4());
-        let mut result = Box::pin(tools.execute_control_with_id(
-            id,
+        let data_home = tools.data_home().to_path_buf();
+        let exec_res = Box::pin(tools.execute_control_with_id(
+            id.clone(),
             ModelToolCall {
                 name: name.into(),
                 arguments,
                 native_chat: None,
             },
         ))
-        .await
-        .map_err(|error| match error.0 {
-            crate::sandbox_runtime::POST_HOOK_BLOCKED => ControlError::PostHookBlocked,
-            "lifecycle_hook_denied"
-            | "runtime_approval_unavailable"
-            | "permission_policy_changed"
-            | "permission_denied"
-            | "permission_grant_invalid" => ControlError::PolicyBlocked,
-            "CANCELLED" | "runtime_authority_changed" => ControlError::ScopeRevoked,
-            "execution_outcome_unknown" => ControlError::OutcomeUnknown,
-            _ => ControlError::HostExecutionFailed,
-        })?;
+        .await;
+        let mut result = match exec_res {
+            Ok(result) => result,
+            Err(error) => {
+                let (stage, retryable, hint) = classify_host_error(error.0);
+                let redacted_cause = peer_store::matter::diagnostics::redact_diagnostic_text(
+                    &format!("host preflight/execution error: {}", error.0),
+                );
+                peer_store::matter::diagnostics::append_fail_open(
+                    &data_home,
+                    &peer_store::matter::diagnostics::DiagnosticRecord {
+                        ts: peer_store::matter::diagnostics::now_rfc3339(),
+                        workspace_id: self.workspace_id.clone(),
+                        operation_id: id.clone(),
+                        matter_id: self.matter_id.clone(),
+                        run_id: (!self.run_id.is_empty()).then(|| self.run_id.clone()),
+                        tool: name.into(),
+                        stage: stage.into(),
+                        error_code: error.0.into(),
+                        exit_code: None,
+                        redacted_cause: redacted_cause.clone(),
+                        retryable,
+                        actionable_hint: hint.into(),
+                    },
+                );
+                match error.0 {
+                    crate::sandbox_runtime::POST_HOOK_BLOCKED => {
+                        return Err(ControlError::PostHookBlocked);
+                    }
+                    "lifecycle_hook_denied"
+                    | "runtime_approval_unavailable"
+                    | "permission_policy_changed"
+                    | "permission_denied"
+                    | "permission_grant_invalid" => {
+                        return Err(ControlError::PolicyBlocked);
+                    }
+                    "CANCELLED" | "runtime_authority_changed" => {
+                        return Err(ControlError::ScopeRevoked);
+                    }
+                    "execution_outcome_unknown" => {
+                        return Err(ControlError::OutcomeUnknown);
+                    }
+                    _ if matches!(
+                        self.call,
+                        ControlCall::CommitTaskChanges { .. }
+                            | ControlCall::MatterList { .. }
+                            | ControlCall::MatterRead { .. }
+                            | ControlCall::MatterDiagnostics { .. }
+                            | ControlCall::MatterDispatch { .. }
+                            | ControlCall::MatterPost { .. }
+                            | ControlCall::MatterSubmit { .. }
+                            | ControlCall::MatterCancel { .. }
+                            | ControlCall::MatterResolve { .. }
+                            | ControlCall::MatterHandoffRun { .. }
+                    ) =>
+                    {
+                        return Ok(ControlResult::HostResult(json!({
+                            "ok": false,
+                            "operationId": id,
+                            "matterId": self.matter_id,
+                            "runId": (!self.run_id.is_empty()).then_some(&self.run_id),
+                            "stage": stage,
+                            "errorCode": error.0,
+                            "code": error.0,
+                            "reason": error.0,
+                            "error": error.0,
+                            "exitCode": Value::Null,
+                            "redactedStderrOrCause": redacted_cause,
+                            "retryable": retryable,
+                            "actionableHint": hint,
+                            "effect": "not_dispatched",
+                        })));
+                    }
+                    _ => return Err(ControlError::HostExecutionFailed),
+                }
+            }
+        };
         if result.result["evidence"]["postHook"]["decision"] == "deny" {
             return Ok(ControlResult::HostResult(json!({
                 "ok":false,
@@ -587,13 +731,41 @@ impl Request {
         }
         match result.result["status"].as_str() {
             Some("success") => {}
-            Some("denied") => return Err(ControlError::HostDenied),
+            Some("denied") => {
+                let reason = result.result["error"]["message"]
+                    .as_str()
+                    .or_else(|| result.result["error"]["code"].as_str())
+                    .unwrap_or("permission_denied");
+                peer_store::matter::diagnostics::append_fail_open(
+                    &data_home,
+                    &peer_store::matter::diagnostics::DiagnosticRecord {
+                        ts: peer_store::matter::diagnostics::now_rfc3339(),
+                        workspace_id: self.workspace_id.clone(),
+                        operation_id: id.clone(),
+                        matter_id: self.matter_id.clone(),
+                        run_id: (!self.run_id.is_empty()).then(|| self.run_id.clone()),
+                        tool: name.into(),
+                        stage: "approval_gate".into(),
+                        error_code: "PERMISSION_DENIED".into(),
+                        exit_code: None,
+                        redacted_cause: peer_store::matter::diagnostics::redact_diagnostic_text(
+                            reason,
+                        ),
+                        retryable: false,
+                        actionable_hint:
+                            "Tool call was denied by local permission policy or approval gate."
+                                .into(),
+                    },
+                );
+                return Err(ControlError::HostDenied);
+            }
             Some("failed")
                 if matches!(
                     self.call,
                     ControlCall::Orchestration { .. }
                         | ControlCall::MatterList { .. }
                         | ControlCall::MatterRead { .. }
+                        | ControlCall::MatterDiagnostics { .. }
                         | ControlCall::MatterDispatch { .. }
                         | ControlCall::MatterPost { .. }
                         | ControlCall::MatterSubmit { .. }
@@ -604,16 +776,61 @@ impl Request {
                 ) =>
             {
                 if let Some(code) = result.result["error"]["code"].as_str() {
+                    let output = &result.result["output"];
+                    let (default_stage, default_retryable, default_hint) =
+                        classify_host_error(code);
+                    let stage = output["stage"].as_str().unwrap_or(default_stage).to_owned();
+                    let exit_code = output["exitCode"].as_i64().map(|v| v as i32);
+                    let redacted_cause = output["redactedStderrOrCause"]
+                        .as_str()
+                        .or_else(|| result.result["error"]["message"].as_str())
+                        .map(peer_store::matter::diagnostics::redact_diagnostic_text)
+                        .unwrap_or_else(|| format!("operation failed: {code}"));
+                    let retryable = output["retryable"].as_bool().unwrap_or(default_retryable);
+                    let actionable_hint = output["actionableHint"]
+                        .as_str()
+                        .or_else(|| dispatch_actionable_hint(code))
+                        .unwrap_or(default_hint)
+                        .to_owned();
+                    let op_id = output["operationId"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| id.clone());
+                    if output["diagnosticsRecorded"].as_bool() != Some(true) {
+                        peer_store::matter::diagnostics::append_fail_open(
+                            &data_home,
+                            &peer_store::matter::diagnostics::DiagnosticRecord {
+                                ts: peer_store::matter::diagnostics::now_rfc3339(),
+                                workspace_id: self.workspace_id.clone(),
+                                operation_id: op_id.clone(),
+                                matter_id: self.matter_id.clone(),
+                                run_id: (!self.run_id.is_empty()).then(|| self.run_id.clone()),
+                                tool: name.into(),
+                                stage: stage.clone(),
+                                error_code: code.into(),
+                                exit_code,
+                                redacted_cause: redacted_cause.clone(),
+                                retryable,
+                                actionable_hint: actionable_hint.clone(),
+                            },
+                        );
+                    }
                     let mut failure = json!({
                         "ok": false,
+                        "operationId": op_id,
+                        "matterId": self.matter_id,
+                        "runId": (!self.run_id.is_empty()).then_some(&self.run_id),
+                        "stage": stage,
+                        "errorCode": code,
                         "code": code,
                         "reason": code,
                         "error": code,
+                        "exitCode": exit_code,
+                        "redactedStderrOrCause": redacted_cause,
+                        "retryable": retryable,
+                        "actionableHint": actionable_hint,
                         "evidenceRef": result.evidence_ref,
                     });
-                    if let Some(hint) = dispatch_actionable_hint(code) {
-                        failure["actionableHint"] = json!(hint);
-                    }
                     failure["effect"] = json!(match result.result["evidence"]["dispatchOutcome"]
                         .as_str()
                     {

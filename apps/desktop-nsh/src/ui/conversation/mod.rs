@@ -489,59 +489,77 @@ pub fn bot_conversation_view(
                     bot.workspace_id.clone(),
                     None,
                 ))
-                .child(dynamic(move || {
-                    let fields = live?;
-                    let show = fields.live.with(|s| {
-                        s.ready
-                            && !s.runtime_directory.entries.is_empty()
-                            && crate::state::onboarding_gate::ready_brain_count(s) == 0
+                .child({
+                    let show_zero_brain = computed(move || {
+                        let Some(fields) = live else {
+                            return false;
+                        };
+                        let has_entries = fields.directory.with(|d| !d.entries.is_empty());
+                        if !has_entries {
+                            return false;
+                        }
+                        let ready_ext = fields
+                            .directory
+                            .with(|d| d.entries.iter().any(|e| !e.is_builtin && e.admitted));
+                        let ready_peer = fields.catalog.with(|c| {
+                            c.engines
+                                .iter()
+                                .any(|e| e.kind.eq_ignore_ascii_case("peer") && !e.models.is_empty())
+                        });
+                        !(ready_ext || ready_peer)
+                            && fields.live.with_untracked(|s| s.ready)
                     });
-                    if !show {
-                        return None;
-                    }
-                    let p = theme.get().palette();
-                    let dispatch = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
-                    Some(
-                        view()
-                            .test_id("conversation-zero-brain-pill")
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(crate::ui::theme::RADIUS_SHEET))
-                            .border_curve(crate::ui::theme::CURVE)
-                            .bg(p.paper_sunken)
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.0))
-                            .child(
-                                text(if zh {
-                                    "还未接入执行大脑，接入任意引擎或模型即可开始对话。"
-                                } else {
-                                    "No execution brain connected yet. Connect an engine or model to start."
-                                })
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(crate::ui::theme::FONT_SIZE_META))
-                                .text_color(p.graphite_soft),
-                            )
-                            .child(
-                                crate::ui::controls::secondary_button(
-                                    theme,
-                                    if zh { "快速接入" } else { "Quick setup" },
-                                    Some(crate::ui::icons::PeerIconName::Bolt),
-                                    move || {
-                                        if let Some(ref d) = dispatch {
-                                            (d.0)(crate::state::AppCommand::OpenOnboardingWizard {
-                                                return_mode: crate::state::ShellViewMode::Main,
-                                            });
-                                        }
-                                    },
+                    when(
+                        move || show_zero_brain.get(),
+                        move || {
+                            let p = theme.get().palette();
+                            let dispatch =
+                                use_context::<crate::ui::shell_wave4::SettingsDispatch>();
+                            view()
+                                .test_id("conversation-zero-brain-pill")
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(crate::ui::theme::RADIUS_SHEET))
+                                .border_curve(crate::ui::theme::CURVE)
+                                .bg(p.paper_sunken)
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    text(if zh {
+                                        "还未接入执行大脑，接入任意引擎或模型即可开始对话。"
+                                    } else {
+                                        "No execution brain connected yet. Connect an engine or model to start."
+                                    })
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(crate::ui::theme::FONT_SIZE_META))
+                                    .text_color(p.graphite_soft),
                                 )
-                                .test_id("conversation-zero-brain-setup-btn"),
-                            ),
+                                .child(
+                                    crate::ui::controls::secondary_button(
+                                        theme,
+                                        if zh { "快速接入" } else { "Quick setup" },
+                                        Some(crate::ui::icons::PeerIconName::Bolt),
+                                        move || {
+                                            if let Some(ref d) = dispatch {
+                                                (d.0)(
+                                                    crate::state::AppCommand::OpenOnboardingWizard {
+                                                        return_mode:
+                                                            crate::state::ShellViewMode::Main,
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .test_id("conversation-zero-brain-setup-btn"),
+                                )
+                                .into_element()
+                        },
                     )
-                }))
+                })
                 .child(composer),
         );
 

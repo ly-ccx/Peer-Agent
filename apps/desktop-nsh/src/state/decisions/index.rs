@@ -3,6 +3,29 @@ use super::*;
 impl ConversationThreadState {
     pub(crate) fn display_rows(&self) -> History<ConversationMessage> {
         let mut rows = self.messages.clone();
+        if !self.dismissed_failed_inputs.is_empty() {
+            rows.retain(|m| {
+                if self.dismissed_failed_inputs.contains(&m.id)
+                    || m.input_id
+                        .as_ref()
+                        .is_some_and(|id| self.dismissed_failed_inputs.contains(id))
+                {
+                    return false;
+                }
+                if m.role == ConversationRole::Assistant
+                    && m.cards
+                        .iter()
+                        .any(|c| matches!(c, ConversationCard::Failure(_)))
+                    && !m.reply_to.is_empty()
+                    && m.reply_to
+                        .iter()
+                        .all(|id| self.dismissed_failed_inputs.contains(id))
+                {
+                    return false;
+                }
+                true
+            });
+        }
         let mut placements = Vec::new();
         for g in &self.decisions {
             let is_open = matches!(
@@ -13,8 +36,7 @@ impl ConversationThreadState {
                     | DecisionGateStatus::Staged
             );
             let turn = g.source_turn.as_ref().and_then(|id| {
-                self.messages
-                    .iter()
+                rows.iter()
                     .enumerate()
                     .rev()
                     .find(|(_, m)| m.turn_id.as_ref() == Some(id))
@@ -37,16 +59,12 @@ impl ConversationThreadState {
                     .and_then(crate::local_time::instant)
                     .map(|dt| dt.timestamp_millis())
                     .map(|stamp| {
-                        self.messages
-                            .iter()
+                        rows.iter()
                             .position(|m| m.details.created_ms.is_some_and(|t| t > stamp))
-                            .unwrap_or(self.messages.len())
+                            .unwrap_or(rows.len())
                     })
             };
-            let Some(index) = turn
-                .or(time_pos)
-                .or_else(|| is_open.then_some(self.messages.len()))
-            else {
+            let Some(index) = turn.or(time_pos).or_else(|| is_open.then_some(rows.len())) else {
                 // Unanchored legacy settled receipts stay in Matter detail history,
                 // never pinned permanently at the bottom of the main chat.
                 continue;

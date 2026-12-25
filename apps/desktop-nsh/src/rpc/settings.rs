@@ -1427,6 +1427,41 @@ pub fn decode_runtime_directory(
             efforts: crate::rpc::runtime::normalize_and_dedup_efforts(&raw_efforts),
         });
     }
+    // Deduplicate identical engine products (e.g. duplicate `grok_build` instances)
+    // keeping the most complete/configured/admitted entry (r45f Fix 14).
+    let mut deduped: Vec<RuntimeDirectoryEntry> = Vec::with_capacity(state.entries.len());
+    for entry in state.entries {
+        let key = crate::rpc::runtime::canonical_engine_dedup_key(
+            &entry.kind,
+            entry.acp_product_id.as_deref(),
+            Some(entry.instance_id.as_str()),
+            &entry.display_name,
+        );
+        if let Some(existing) = deduped.iter_mut().find(|e| {
+            crate::rpc::runtime::canonical_engine_dedup_key(
+                &e.kind,
+                e.acp_product_id.as_deref(),
+                Some(e.instance_id.as_str()),
+                &e.display_name,
+            ) == key
+        }) {
+            let score = |e: &RuntimeDirectoryEntry| {
+                (
+                    u8::from(e.is_default),
+                    u8::from(e.admitted),
+                    u8::from(e.probe_state != "unconfigured"),
+                    e.models.len(),
+                    u8::from(!e.instance_id.starts_with("nsh-engine-")),
+                )
+            };
+            if score(&entry) > score(existing) {
+                *existing = entry;
+            }
+        } else {
+            deduped.push(entry);
+        }
+    }
+    state.entries = deduped;
     state.entries.sort_by_key(|e| !e.is_builtin);
 
     if let Some(pool) = pool_val {

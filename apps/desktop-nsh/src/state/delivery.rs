@@ -10,6 +10,11 @@ pub struct Status {
     blocker: Value,
     failure: Option<String>,
 }
+impl Status {
+    pub(super) fn is_disabled(&self) -> bool {
+        self.enabled == Some(false)
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Recovery {
     Activate,

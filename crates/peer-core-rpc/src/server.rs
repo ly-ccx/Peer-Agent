@@ -746,7 +746,7 @@ impl RpcPeer {
                         .collect()
                 })
                 .unwrap_or_default();
-            crate::vnext_projection::ordered::publish(recipients, method, &params).await;
+            crate::vnext_projection::ordered::schedule_publish(recipients, method, &params);
         }
         self.hub.broadcast_notification(method, params).await
     }

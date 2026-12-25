@@ -30,6 +30,7 @@ pub enum ControlTool {
     GlobalBotCreate,
     MatterList,
     MatterRead,
+    MatterDiagnostics,
     MatterDispatch,
     MatterPost,
     MatterSubmit,
@@ -100,7 +101,7 @@ impl ControlTool {
             .all(|d| d.availability == Availability::Available)
     }
 
-    pub const ALL: [Self; 62] = [
+    pub const ALL: [Self; 63] = [
         Self::WorkspaceRead,
         Self::WorkspaceList,
         Self::WorkspaceSearch,
@@ -117,6 +118,7 @@ impl ControlTool {
         Self::GlobalBotCreate,
         Self::MatterList,
         Self::MatterRead,
+        Self::MatterDiagnostics,
         Self::MatterDispatch,
         Self::MatterPost,
         Self::MatterSubmit,
@@ -223,6 +225,7 @@ impl ControlTool {
             Self::GlobalBotCreate => "global_bot_create",
             Self::MatterList => "matter_list",
             Self::MatterRead => "matter_read",
+            Self::MatterDiagnostics => "matter_diagnostics",
             Self::MatterDispatch => "matter_dispatch",
             Self::MatterPost => "matter_post",
             Self::MatterSubmit => "matter_submit",
@@ -267,6 +270,7 @@ impl ControlTool {
                 | Self::MemoryRead
                 | Self::MatterList
                 | Self::MatterRead
+                | Self::MatterDiagnostics
                 | Self::GlobalBotsList
                 | Self::GlobalBotInspect
         )
@@ -420,6 +424,9 @@ impl ControlTool {
             }
             Self::MatterRead => {
                 "Read Matter lifecycle, waiting owner, events and latest Run state. Workers may omit matter_id for their bound Matter or pass another same-Bot matter_id (e.g. '#30') for read-only history lookup. Request bounded report or spec text with include_report or include_spec."
+            }
+            Self::MatterDiagnostics => {
+                "Read redacted host self-diagnostics for a same-Bot Matter/Run (or workspace summary): run states, control_operations trace, fail-open diagnostics.jsonl (exact stage, error_code, exit_code, redacted stderr/cause), worktree snapshot, and recent host anomalies."
             }
             Self::MatterDispatch => {
                 "Create a Matter, publish spec.md, and dispatch one background Worker Run (supports Peer, Codex, Claude Code, OpenCode, or ACP via runtime_spec). Pass a concise worker_title (10-28 chars) stating what this worker run will actually do (never '执行现场' or UUIDs); keep title for the Matter itself. When dispatching multiple independent read-only investigations in the same turn, pass parallel_split=true or a distinct subgoalId to avoid active_dispatch deduplication. Use workspace_binding='in_place' for general/ops/cleanup/research/non-Git/multi-repo/Global Bot work and 'git_worktree' for isolated parallel Git code edits. Write goal, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can inspect them read-only via matter_list/matter_read), and external reference paths into spec_body; summarize key external specs when not in FullLocal."
@@ -631,6 +638,14 @@ impl ControlTool {
                     required,
                 )
             }
+            Self::MatterDiagnostics => (
+                json!({
+                    "matter_id":{"type":"string","maxLength":128,"description":"Optional Matter UUID or number (e.g. '89' or '#89'). Omit for workspace-wide diagnostic summary."},
+                    "run_id":{"type":"string","maxLength":128,"description":"Optional specific Run ID to filter diagnostics."},
+                    "limit":{"type":"integer","minimum":1,"maximum":50}
+                }),
+                json!([]),
+            ),
             Self::MatterDispatch => (
                 json!({
                     "operation_id":{"type":"string","pattern":"^[A-Za-z0-9_:.-]{1,160}$","maxLength":160,"maxBytes":160},
@@ -853,6 +868,11 @@ pub enum ControlCall {
         include_spec: bool,
         report_offset: u64,
         spec_offset: u64,
+    },
+    MatterDiagnostics {
+        matter_id: Option<String>,
+        run_id: Option<String>,
+        limit: u32,
     },
     MatterDispatch {
         operation_id: String,
@@ -1661,6 +1681,44 @@ pub(super) fn call(
                 include_spec: include("include_spec")?,
                 report_offset: offset("report_offset")?,
                 spec_offset: offset("spec_offset")?,
+            }
+        }
+        ControlTool::MatterDiagnostics => {
+            check_allowed_keys(&input, &["matter_id", "run_id", "limit"])?;
+            let matter_id = match input.get("matter_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || trimmed.len() > 128 {
+                        return Err(ControlError::InvalidArguments);
+                    }
+                    Some(trimmed.to_owned())
+                }
+                Some(_) => return Err(ControlError::InvalidArguments),
+            };
+            let run_id = match input.get("run_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || trimmed.len() > 128 {
+                        return Err(ControlError::InvalidArguments);
+                    }
+                    Some(trimmed.to_owned())
+                }
+                Some(_) => return Err(ControlError::InvalidArguments),
+            };
+            let limit = match input.get("limit") {
+                None | Some(Value::Null) => 20,
+                Some(value) => value
+                    .as_u64()
+                    .filter(|n| (1..=50).contains(n))
+                    .map(|n| n as u32)
+                    .ok_or(ControlError::InvalidArguments)?,
+            };
+            ControlCall::MatterDiagnostics {
+                matter_id,
+                run_id,
+                limit,
             }
         }
         ControlTool::MatterDispatch => {

@@ -242,12 +242,15 @@ impl RuntimeCatalogState {
         }
         if b.kind.eq_ignore_ascii_case("acp")
             && let Some(prod) = b.acp_product_id.as_deref()
-            && let Some(found) = self
-                .engines
-                .iter()
-                .find(|e| e.acp_product_id.as_deref() == Some(prod))
         {
-            return Some(found);
+            let norm = normalize_engine_product_token(prod);
+            if let Some(found) = self.engines.iter().find(|e| {
+                e.acp_product_id
+                    .as_deref()
+                    .is_some_and(|p| normalize_engine_product_token(p) == norm)
+            }) {
+                return Some(found);
+            }
         }
         self.engines
             .iter()
@@ -379,6 +382,121 @@ pub fn decode_runtime_catalog(
     probes: &[ProbeResult],
 ) -> RuntimeCatalogState {
     decode_runtime_catalog_with_llm(list, instances, None, probes, None, None)
+}
+
+/// Canonicalizes an engine product / manifest identifier so `"grok_build"` and
+/// `"grok-build"` collapse onto the exact same identity key (r45f Fix 14).
+pub(crate) fn normalize_engine_product_token(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+fn is_auto_or_default_instance_id(instance_id: Option<&str>, norm_prod: &str) -> bool {
+    let Some(raw) = instance_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("nsh-engine-")
+        || lower.starts_with("discovered:")
+        || lower.starts_with("local:")
+        || lower == "peer-builtin"
+        || lower.ends_with("-default")
+        || lower.ends_with("_default")
+    {
+        return true;
+    }
+    let norm_id = normalize_engine_product_token(raw);
+    !norm_prod.is_empty() && norm_id == norm_prod
+}
+
+/// Computes a stable deduplication key for an execution engine row.
+/// Official / default / auto-discovered duplicate instances (e.g. `nsh-engine-*` +
+/// `grok-build-default` both referencing `grok_build` / `Grok Build`) collapse into
+/// a single row while distinct user-named multi-account installations (e.g. `alpha`
+/// vs `beta`) and custom ACP servers remain separate.
+pub(crate) fn canonical_engine_dedup_key(
+    kind: &str,
+    acp_product_id: Option<&str>,
+    instance_id: Option<&str>,
+    display_name: &str,
+) -> (String, String, String) {
+    let norm_kind = normalize_engine_product_token(kind);
+    let norm_prod = acp_product_id
+        .map(normalize_engine_product_token)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| norm_kind.clone());
+    let norm_name = display_name.trim().to_ascii_lowercase();
+    if is_auto_or_default_instance_id(instance_id, &norm_prod) {
+        if norm_prod == "custom-acp" {
+            (norm_kind, norm_prod, norm_name)
+        } else {
+            (norm_kind, norm_prod, String::new())
+        }
+    } else {
+        let norm_id = instance_id
+            .map(normalize_engine_product_token)
+            .unwrap_or_default();
+        (norm_kind, norm_prod, format!("inst:{norm_id}"))
+    }
+}
+
+fn engine_completeness_score(e: &RuntimeEngineOption) -> (u8, usize, usize, u8) {
+    let has_models = usize::from(!e.models.is_empty());
+    let is_named_default = u8::from(
+        e.instance_id
+            .as_deref()
+            .is_some_and(|id| !id.starts_with("nsh-engine-")),
+    );
+    (
+        u8::from(e.admitted),
+        e.models.len() + has_models,
+        e.supported_efforts.len(),
+        is_named_default,
+    )
+}
+
+pub(crate) fn dedup_runtime_engines(engines: Vec<RuntimeEngineOption>) -> Vec<RuntimeEngineOption> {
+    let mut out: Vec<RuntimeEngineOption> = Vec::with_capacity(engines.len());
+    let mut index_by_key: HashMap<(String, String, String), usize> = HashMap::new();
+    for eng in engines {
+        let key = canonical_engine_dedup_key(
+            &eng.kind,
+            eng.acp_product_id.as_deref(),
+            eng.instance_id.as_deref().or(Some(eng.id.as_str())),
+            &eng.display_name,
+        );
+        if let Some(&pos) = index_by_key.get(&key) {
+            let existing = &mut out[pos];
+            if engine_completeness_score(&eng) > engine_completeness_score(existing) {
+                let mut winner = eng;
+                if winner.models.is_empty() && !existing.models.is_empty() {
+                    winner.models = std::mem::take(&mut existing.models);
+                }
+                if winner.supported_efforts.is_empty() && !existing.supported_efforts.is_empty() {
+                    winner.supported_efforts = std::mem::take(&mut existing.supported_efforts);
+                }
+                if winner.acp_product_id.is_none() {
+                    winner.acp_product_id = existing.acp_product_id.take();
+                }
+                winner.admitted = winner.admitted || existing.admitted;
+                *existing = winner;
+            } else {
+                existing.admitted = existing.admitted || eng.admitted;
+                if existing.models.is_empty() && !eng.models.is_empty() {
+                    existing.models = eng.models;
+                }
+                if existing.supported_efforts.is_empty() && !eng.supported_efforts.is_empty() {
+                    existing.supported_efforts = eng.supported_efforts;
+                }
+                if existing.acp_product_id.is_none() {
+                    existing.acp_product_id = eng.acp_product_id;
+                }
+            }
+        } else {
+            index_by_key.insert(key, out.len());
+            out.push(eng);
+        }
+    }
+    out
 }
 
 pub fn decode_runtime_catalog_with_llm(
@@ -679,6 +797,10 @@ pub fn decode_runtime_catalog_with_llm(
             );
         }
     }
+
+    // Deduplicate engines by canonical product identity (e.g. `grok_build` / `grok-build`
+    // with duplicate instance rows) keeping the most complete/admitted entry (r45f Fix 14).
+    let mut engines = dedup_runtime_engines(engines);
 
     // Keep Peer Core pinned first so the default engine always leads cleanly.
     if let Some(pos) = engines

@@ -25,21 +25,24 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "The reply was interrupted. Retry the message.",
         ),
         "submit_timeout" => (
-            "未按时收到本机服务的发送回执，请先核对消息状态。",
-            "Timed out waiting for a local delivery receipt.",
+            "发送请求暂时未收到本机服务回执，可原地重试或移除。",
+            "No local delivery receipt arrived in time. Retry in place or remove.",
         ),
         "submit_protocol_error" => (
-            "本机服务的发送回执格式异常，请先核对消息状态。",
+            "本机服务的发送回执格式异常，可原地重试或移除。",
             "The local delivery receipt could not be decoded.",
         ),
         "submit_disconnected" => (
-            "与本机服务的连接断开，请先核对消息状态。",
-            "Disconnected from the local service.",
+            "与本机服务的连接断开，消息尚未发出。",
+            "Disconnected from the local service. The message was not sent.",
         ),
-        "submit_backpressure" => ("本机服务繁忙，请稍后重试。", "The local service is busy."),
+        "submit_backpressure" => (
+            "本机服务正忙，可原地重试。",
+            "The local service is busy. Retry in place.",
+        ),
         value if value.starts_with("submit_rpc_") => (
-            "本机服务拒绝了发送请求，请查看错误码。",
-            "The local service rejected the request.",
+            "本机服务拒绝了这次发送请求。",
+            "The local service rejected this send request.",
         ),
         "git_path_not_found"
         | "directory_unavailable"
@@ -245,6 +248,54 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "执行已结束，但未提交可验收的交付报告。请核对过程记录后决定是否补交或重跑。"
         } else {
             "Execution ended without a delivery report. Check the trace before retrying."
+        }
+    } else if matches!(key.as_str(), "submit_timeout" | "submit_backpressure") {
+        if zh {
+            "发送阶段：本机服务短暂繁忙，尚未返回入队确认。若服务稍后已接单，界面会自动收敛；否则可点击「原地重试」复用原消息发送。"
+        } else {
+            "Send stage: the local service was briefly busy and did not return an enqueue receipt. If it already accepted the message, the thread will reconcile automatically; otherwise retry in place."
+        }
+    } else if matches!(
+        key.as_str(),
+        "submit_disconnected" | "submit_protocol_error"
+    ) {
+        if zh {
+            "连接阶段：桌面端与本机服务的通道已中断，消息未能入队。重连后可点击「原地重试」或「填回输入框」。"
+        } else {
+            "Connection stage: the link to the local service was interrupted before the message was queued. Retry in place or restore to the input box once reconnected."
+        }
+    } else if key.starts_with("submit_rpc_") || key == "submit_failed" {
+        if zh {
+            "入队阶段：本机服务未接受当前发送请求。请检查工作区状态、附件或引擎配置后重试。"
+        } else {
+            "Admission stage: the local service declined the send request. Check workspace status, attachments, or engine settings before retrying."
+        }
+    } else if matches!(
+        key.as_str(),
+        "model_auth_rejected"
+            | "oauth_failed"
+            | "runtime_acp_auth_required"
+            | "runtime_auth_required"
+            | "model_mismatch"
+    ) {
+        if zh {
+            "引擎授权阶段：所选外部引擎或模型凭据未就绪。请打开「检查引擎设置」确认登录状态与可用模型。"
+        } else {
+            "Engine auth stage: the selected external engine or model credentials are not ready. Open engine settings to verify sign-in and model availability."
+        }
+    } else if matches!(
+        key.as_str(),
+        "model_timeout"
+            | "upstream_timeout"
+            | "runtime_protocol_timeout"
+            | "model_transport_failed"
+            | "model_stream_interrupted"
+            | "model_http_rejected"
+    ) {
+        if zh {
+            "模型通道阶段：消息已送达本机服务，但在等待上游模型响应时发生异常。请检查网络或模型渠道后重试。"
+        } else {
+            "Model channel stage: the local service received your message, but upstream model execution failed. Check network or model channel settings and retry."
         }
     } else if matches!(
         key.as_str(),

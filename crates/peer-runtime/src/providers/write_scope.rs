@@ -154,13 +154,23 @@ impl WriteScope {
         Ok(())
     }
 
-    pub(crate) fn check_current(&self) -> Result<(), HostError> {
+    pub fn check_current(&self) -> Result<(), HostError> {
         if identity(&self.root)? != self.root_identity
             || identity(&self.temporary)? != self.temporary_identity
-            || self
-                .read_roots
-                .iter()
-                .any(|root| fs::canonicalize(root).as_deref().ok() != Some(root.as_path()))
+            || self.read_roots.iter().any(|root| {
+                // An unrelated read-only sibling worktree cleaned up by background GC
+                // (`NotFound`) cannot be traversed/written and must not invalidate the
+                // worker's own intact `root` / `temporary` write scope (r45f #89 root cause).
+                // If the path still exists, strictly verify no symlink/canonical drift occurred.
+                match fs::symlink_metadata(root) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                    Ok(meta) => {
+                        meta.file_type().is_symlink()
+                            || fs::canonicalize(root).as_deref().ok() != Some(root.as_path())
+                    }
+                }
+            })
         {
             return Err(HostError("write_scope_changed"));
         }

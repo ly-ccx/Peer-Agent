@@ -74,7 +74,10 @@ impl McpScopeSpec {
         }
         if matches!(
             tool,
-            ControlTool::MatterList | ControlTool::MatterRead | ControlTool::MatterPost
+            ControlTool::MatterList
+                | ControlTool::MatterRead
+                | ControlTool::MatterDiagnostics
+                | ControlTool::MatterPost
         ) && matches!(self.role, HarnessRole::Worker)
             && self.matter_id.is_none()
         {
@@ -531,8 +534,8 @@ mod visibility_tests {
     #[test]
     fn managed_mapping_has_no_orphans() {
         use peer_protocol::orchestration::{MANAGED, managed_route};
-        assert_eq!(MANAGED.len(), 62);
-        assert_eq!(MANAGED.iter().filter(|r| r.available()).count(), 61);
+        assert_eq!(MANAGED.len(), 63);
+        assert_eq!(MANAGED.iter().filter(|r| r.available()).count(), 62);
         for tool in ControlTool::ALL {
             let r = MANAGED.iter().find(|r| r.wire == tool.wire_name()).unwrap();
             assert_eq!(r.available(), tool != ControlTool::BrowserUse);
@@ -554,17 +557,17 @@ mod visibility_tests {
         );
         server.mode = Some(crate::harness::ControlSurfaceMode::ThinReadOnlyMcp);
         let list = server.list();
-        assert_eq!(list["tools"].as_array().unwrap().len(), 10, "{list}");
+        assert_eq!(list["tools"].as_array().unwrap().len(), 11, "{list}");
         eprintln!("Thin result bytes = {}", list.to_string().len());
-        assert!(list.to_string().len() <= 6000);
+        assert!(list.to_string().len() <= 6800);
         let spec = Arc::get_mut(&mut server.scope).unwrap();
         spec.spec.group_principal = Some("workspace".into());
         spec.spec.bot_id = "workspace".into();
         spec.spec.session_id = None;
         let twelve = server.list();
-        assert_eq!(twelve["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(twelve["tools"].as_array().unwrap().len(), 13);
         eprintln!("Thin twelve bytes = {}", twelve.to_string().len());
-        assert!(twelve.to_string().len() <= 7000);
+        assert!(twelve.to_string().len() <= 7800);
         for t in ControlTool::ALL {
             assert_eq!(server.visible(t), t.thin_read());
             if !t.thin_read() {

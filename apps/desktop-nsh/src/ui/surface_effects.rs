@@ -500,15 +500,24 @@ pub fn popover(theme: Signal<FrostTheme>, panel: Panel) -> View {
     let t = theme.get();
     let policy = SurfaceEffectPolicy::current(t);
     let tint = policy.tint(t);
-    let card = view().rounded(px(RADIUS_POPOVER)).border_curve(CURVE);
+    let card = view()
+        .rounded(px(RADIUS_POPOVER))
+        .border_curve(CURVE)
+        .cursor(nsh_core::Cursor::Default);
     // Standalone popups already have a window shadow; floating glass panels use
     // the lighter 0.5pt hairline lift per `#6571`.
     let card = if panel == Panel::Tray {
         card
     } else if policy.glass() {
-        card.style_with(move |s| s.shadow(glass_pill_shadow(theme.get())))
+        card.style_with(move |s| {
+            s.shadow(glass_pill_shadow(theme.get()))
+                .cursor(nsh_core::Cursor::Default)
+        })
     } else {
-        card.style_with(move |s| s.shadow(popover_shadow(theme.get())))
+        card.style_with(move |s| {
+            s.shadow(popover_shadow(theme.get()))
+                .cursor(nsh_core::Cursor::Default)
+        })
     };
     if !policy.native_panel(panel) {
         return card

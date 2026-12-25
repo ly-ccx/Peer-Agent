@@ -17,7 +17,16 @@ use std::{
 const WINDOW: usize = 32;
 const MAX_SUBSCRIPTIONS: usize = 32;
 #[derive(Default)]
-pub(crate) struct Journals(Mutex<HashMap<String, Stream>>);
+struct PublishCoalescer {
+    in_flight: bool,
+    dirty: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Journals {
+    streams: Mutex<HashMap<String, Stream>>,
+    publish: Mutex<HashMap<String, PublishCoalescer>>,
+}
 struct Stream {
     query: Query,
     history: VecDeque<Page>,
@@ -203,14 +212,23 @@ pub(super) fn read(ctx: &ServerContext, mut q: Query) -> Result<Value, RpcError>
     }
     q.cursor = None;
     let after = q.after_seq.take();
-    let mut streams = ctx.journals.0.lock().map_err(|_| unavailable())?;
+    // Layer 2 & 4 concurrency invariant (r45f): NEVER hold `ctx.journals.streams`
+    // across SQLite WAL or conversation I/O. Fetch baseline + tail lock-free first,
+    // then hold the in-memory journal lock only for microseconds of diff/advance.
     let next = baseline(ctx, &q)?;
+    let tail_result = if ordered {
+        Some(tail(ctx, &q, 8)?)
+    } else {
+        None
+    };
+    let mut streams = ctx.journals.streams.lock().map_err(|_| unavailable())?;
     if let Some(stream) = streams
         .get_mut(&q.workspace_id)
         .filter(|s| s.query == q && s.subscribed == ordered)
     {
-        let reset = if ordered {
-            refresh_stream(ctx, stream, next)?.is_some_and(|d| d.projection.reset_required)
+        let reset = if let Some((rows, more)) = tail_result {
+            apply_refresh_locked(stream, next, rows, more)
+                .is_some_and(|d| d.projection.reset_required)
         } else {
             stream
                 .advance(next, false)
@@ -237,7 +255,7 @@ pub(super) fn read(ctx: &ServerContext, mut q: Query) -> Result<Value, RpcError>
             return Err(unavailable());
         }
     }
-    let messages = if ordered { tail(ctx, &q, 8)?.0 } else { vec![] };
+    let messages = tail_result.map(|(rows, _)| rows).unwrap_or_default();
     let mut page = next.clone();
     page.reset_required = after.is_some();
     streams.insert(
@@ -256,34 +274,59 @@ pub(super) fn read(ctx: &ServerContext, mut q: Query) -> Result<Value, RpcError>
 // Action receipts must use the same sequence space as this connection's
 // subscription. A raw database sequence can predate message-only deltas.
 pub(super) fn recovery_snapshot(ctx: &ServerContext, query: &Query) -> Result<Page, RpcError> {
-    let mut streams = ctx.journals.0.lock().map_err(|_| unavailable())?;
-    let Some(stream) = streams.get_mut(&query.workspace_id).filter(|s| {
-        s.subscribed
-            && s.query.bot_id == query.bot_id
-            && s.query.logical_conversation_id == query.logical_conversation_id
-    }) else {
-        drop(streams);
+    let subscribed_query = {
+        let streams = ctx.journals.streams.lock().map_err(|_| unavailable())?;
+        streams
+            .get(&query.workspace_id)
+            .filter(|s| {
+                s.subscribed
+                    && s.query.bot_id == query.bot_id
+                    && s.query.logical_conversation_id == query.logical_conversation_id
+            })
+            .map(|s| s.query.clone())
+    };
+    let Some(stream_query) = subscribed_query else {
         return baseline(ctx, query);
     };
-    let page = baseline(ctx, &stream.query)?;
-    refresh_stream(ctx, stream, page)?;
+    let page = baseline(ctx, &stream_query)?;
+    let (rows, more) = tail(ctx, &stream_query, 8)?;
+    let mut streams = ctx.journals.streams.lock().map_err(|_| unavailable())?;
+    let Some(stream) = streams
+        .get_mut(&query.workspace_id)
+        .filter(|s| s.subscribed && s.query == stream_query)
+    else {
+        return Ok(page);
+    };
+    let _ = apply_refresh_locked(stream, page, rows, more);
     Ok(stream.current().clone())
 }
 
 fn refresh(ctx: &ServerContext, workspace: &str) -> Result<Option<Delta>, RpcError> {
-    let mut streams = ctx.journals.0.lock().map_err(|_| unavailable())?;
-    let Some(stream) = streams.get_mut(workspace).filter(|s| s.subscribed) else {
+    let query = {
+        let streams = ctx.journals.streams.lock().map_err(|_| unavailable())?;
+        let Some(stream) = streams.get(workspace).filter(|s| s.subscribed) else {
+            return Ok(None);
+        };
+        stream.query.clone()
+    };
+    // Perform SQLite WAL read-only snapshot + tail read completely outside the lock.
+    let page = baseline(ctx, &query)?;
+    let (rows, more) = tail(ctx, &query, 8)?;
+    let mut streams = ctx.journals.streams.lock().map_err(|_| unavailable())?;
+    let Some(stream) = streams
+        .get_mut(workspace)
+        .filter(|s| s.subscribed && s.query == query)
+    else {
         return Ok(None);
     };
-    let page = baseline(ctx, &stream.query)?;
-    refresh_stream(ctx, stream, page)
+    Ok(apply_refresh_locked(stream, page, rows, more))
 }
-fn refresh_stream(
-    ctx: &ServerContext,
+fn apply_refresh_locked(
     stream: &mut Stream,
     page: Page,
-) -> Result<Option<Delta>, RpcError> {
-    let (rows, more) = tail(ctx, &stream.query, 8)?;
+    rows: Vec<Interaction>,
+    more: bool,
+) -> Option<Delta> {
     let old = &stream.tail;
     let id = |row: &Interaction| row.id.clone().or_else(|| row.message_id.clone());
     let mut deleted = Vec::new();
@@ -311,9 +354,7 @@ fn refresh_stream(
         .filter(|row| !old.contains(row))
         .cloned()
         .collect();
-    let Some(mut projection) = stream.advance(page, rows != *old) else {
-        return Ok(None);
-    };
+    let mut projection = stream.advance(page, rows != *old)?;
     projection.reset_required |= reset;
     projection.tombstones.extend(deleted);
     stream.tail = rows;
@@ -327,7 +368,7 @@ fn refresh_stream(
     if stream.frames.len() > WINDOW {
         stream.frames.pop_front();
     }
-    Ok(Some(frame))
+    Some(frame)
 }
 
 pub(crate) type Recipient = (Weak<ServerContext>, FrameWriter);
@@ -363,57 +404,110 @@ fn affected_workspaces<'a>(method: &str, params: &'a Value) -> Vec<&'a str> {
     }
 }
 
-pub(crate) async fn publish(recipients: Vec<Recipient>, method: &str, params: &Value) {
-    let ids = affected_workspaces(method, params);
+pub(crate) fn schedule_publish(recipients: Vec<Recipient>, method: &str, params: &Value) {
+    let ids: Vec<String> = affected_workspaces(method, params)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     if ids.is_empty() {
         return;
     }
     for (weak, writer) in recipients {
         let Some(ctx) = weak.upgrade() else { continue };
-        // Most clients never requested an ordered feed. Avoid scheduling a
-        // blocking task on every legacy activity broadcast for those clients.
-        if ctx.journals.0.try_lock().is_ok_and(|streams| {
-            !ids.iter()
-                .any(|ws| streams.get(*ws).is_some_and(|s| s.subscribed))
-        }) {
+        let subscribed_ids: Vec<String> = {
+            let Ok(streams) = ctx.journals.streams.lock() else {
+                continue;
+            };
+            ids.iter()
+                .filter(|ws| streams.get(ws.as_str()).is_some_and(|s| s.subscribed))
+                .cloned()
+                .collect()
+        };
+        if subscribed_ids.is_empty() {
             continue;
         }
-        for ws in &ids {
+        for workspace in subscribed_ids {
+            // Coalesce burst notifications per (client, workspace): at most one
+            // in-flight refresh runs per workspace; concurrent arrivals mark `dirty`
+            // and trigger exactly one trailing catch-up pass instead of storming CPU.
+            let should_spawn = {
+                let Ok(mut state) = ctx.journals.publish.lock() else {
+                    continue;
+                };
+                let entry = state.entry(workspace.clone()).or_default();
+                if entry.in_flight {
+                    entry.dirty = true;
+                    false
+                } else {
+                    entry.in_flight = true;
+                    entry.dirty = false;
+                    true
+                }
+            };
+            if !should_spawn {
+                continue;
+            }
             let ctx = Arc::clone(&ctx);
-            let workspace = ws.to_string();
-            let result = tokio::task::spawn_blocking(move || refresh(&ctx, &workspace)).await;
-            match result {
-                Ok(Ok(Some(delta))) => {
-                    if !matches!(
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            emit::<ProjectBotProjectionDelta>(&writer, delta)
-                        )
-                        .await,
-                        Ok(Ok(()))
-                    ) {
-                        eprintln!("Projection delivery interrupted");
+            let writer = writer.clone();
+            tokio::spawn(async move {
+                loop {
+                    let ctx_run = Arc::clone(&ctx);
+                    let ws_run = workspace.clone();
+                    let result =
+                        tokio::task::spawn_blocking(move || refresh(&ctx_run, &ws_run)).await;
+                    match result {
+                        Ok(Ok(Some(delta))) => {
+                            if !matches!(
+                                tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    emit::<ProjectBotProjectionDelta>(&writer, delta)
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
+                                eprintln!("Projection delivery interrupted");
+                            }
+                        }
+                        Ok(Ok(None)) => {}
+                        _ => {
+                            eprintln!("Projection refresh failed");
+                            let reset = Delta {
+                                workspace_id: workspace.clone(),
+                                projection: Page {
+                                    reset_required: true,
+                                    ..Default::default()
+                                },
+                                positions: Default::default(),
+                                messages: vec![],
+                            };
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                emit::<ProjectBotProjectionDelta>(&writer, reset),
+                            )
+                            .await;
+                        }
+                    }
+                    let rerun = ctx
+                        .journals
+                        .publish
+                        .lock()
+                        .ok()
+                        .and_then(|mut state| {
+                            let entry = state.get_mut(&workspace)?;
+                            if entry.dirty {
+                                entry.dirty = false;
+                                Some(true)
+                            } else {
+                                entry.in_flight = false;
+                                Some(false)
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !rerun {
+                        break;
                     }
                 }
-                Ok(Ok(None)) => {}
-                _ => {
-                    eprintln!("Projection refresh failed");
-                    let reset = Delta {
-                        workspace_id: ws.to_string(),
-                        projection: Page {
-                            reset_required: true,
-                            ..Default::default()
-                        },
-                        positions: Default::default(),
-                        messages: vec![],
-                    };
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        emit::<ProjectBotProjectionDelta>(&writer, reset),
-                    )
-                    .await;
-                }
-            }
+            });
         }
     }
 }

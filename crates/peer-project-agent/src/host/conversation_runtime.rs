@@ -256,6 +256,11 @@ impl NativeProjectHost {
         let (mut row, uploads) =
             self.inputs
                 .prepare_input(req, ConversationThreadTarget::MainChat, requested)?;
+        let same_locked_runtime = frozen.is_some();
+        let has_images = row
+            .attachments
+            .as_ref()
+            .is_some_and(|items| items.iter().any(|i| i["kind"] == "image"));
         let mut selection = if let Some(selection) = frozen {
             selection
         } else {
@@ -268,20 +273,18 @@ impl NativeProjectHost {
         if explicit.is_none()
             && profile.runtime_binding.is_none()
             && selection.instance.kind() != RuntimeKind::Peer
-            && row
-                .attachments
-                .as_ref()
-                .is_some_and(|items| items.iter().any(|i| i["kind"] == "image"))
+            && has_images
             && cached_image_input_support(&selection.instance) == Some(false)
         {
             selection = self.new_direct_runtime(&profile, None, false)?;
         }
-        self.check_direct_input(
-            &profile,
-            &selection,
-            &row,
-            probe_external && (requested.is_some() || current.is_none()),
-        )?;
+        // Only run an external CLI probe when locking a brand-new external runtime
+        // or validating uncached image support; reusing an already-locked thread
+        // runtime must admit input immediately (<50ms) without re-spawning the CLI.
+        let need_external_probe = probe_external
+            && (!same_locked_runtime
+                || (has_images && cached_image_input_support(&selection.instance).is_none()));
+        self.check_direct_input(&profile, &selection, &row, need_external_probe)?;
         if current.is_some_and(|r| r.binding != selection.exact_binding()) {
             return Err(ProjectError::code("CONVERSATION_RUNTIME_CONFLICT"));
         }

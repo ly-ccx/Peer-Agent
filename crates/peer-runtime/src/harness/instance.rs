@@ -36,9 +36,11 @@ pub(super) fn auth_key(instance: &FrozenRuntimeInstance) -> Option<String> {
 pub(super) fn reject_account(key: Option<&str>, code: &&'static str) {
     if *code == "runtime_acp_auth_required"
         && let Some(key) = key
-        && let Ok(mut denied) = AUTH_REJECTIONS.lock()
     {
-        denied.insert(key.to_owned());
+        if let Ok(mut denied) = AUTH_REJECTIONS.lock() {
+            denied.insert(key.to_owned());
+        }
+        invalidate_verified_admission_all();
     }
 }
 pub(super) fn recheck_account(instance: &FrozenRuntimeInstance) {
@@ -47,9 +49,122 @@ pub(super) fn recheck_account(instance: &FrozenRuntimeInstance) {
     {
         denied.remove(&key);
     }
+    invalidate_verified_admission(instance);
 }
 fn rejected(instance: &FrozenRuntimeInstance) -> bool {
     auth_key(instance).is_some_and(|key| AUTH_REJECTIONS.lock().is_ok_and(|d| d.contains(&key)))
+}
+
+/// Short-TTL cache for verified direct runtime admissions (r45f Fix 16A).
+/// Avoids re-spawning external CLI `--version` + ACP `initialize`/`session/new`
+/// handshakes (2.5s–7.5s) on every `project.bot.submitInput` once an instance has
+/// already passed live admission with the exact same settings and binary mtime.
+const VERIFIED_ADMISSION_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[derive(Clone)]
+struct CachedVerifiedAdmission {
+    recorded_at: std::time::Instant,
+    binary_stamp: Option<(String, Option<std::time::SystemTime>)>,
+    probe_json: serde_json::Value,
+}
+
+static VERIFIED_ADMISSION_CACHE: LazyLock<Mutex<HashMap<String, CachedVerifiedAdmission>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn verified_admission_cache_key(instance: &FrozenRuntimeInstance) -> Option<String> {
+    peer_protocol::javascript_json_digest(&serde_json::json!(&instance.instance.settings)).ok()
+}
+
+fn binary_stamp(path: Option<&str>) -> Option<(String, Option<std::time::SystemTime>)> {
+    let p = path?.trim();
+    if p.is_empty() {
+        return None;
+    }
+    let mtime = std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
+    Some((p.to_owned(), mtime))
+}
+
+fn invalidate_verified_admission(instance: &FrozenRuntimeInstance) {
+    if let Some(key) = verified_admission_cache_key(instance)
+        && let Ok(mut cache) = VERIFIED_ADMISSION_CACHE.lock()
+    {
+        cache.remove(&key);
+    }
+}
+
+fn invalidate_verified_admission_all() {
+    if let Ok(mut cache) = VERIFIED_ADMISSION_CACHE.lock() {
+        cache.clear();
+    }
+}
+
+fn record_verified_admission(instance: &FrozenRuntimeInstance, probe: &RuntimeInstanceProbeResult) {
+    if instance.kind() == RuntimeKind::Peer || !instance.instance.settings.enabled {
+        return;
+    }
+    let Some(key) = verified_admission_cache_key(instance) else {
+        return;
+    };
+    let Ok(probe_json) = serde_json::to_value(probe) else {
+        return;
+    };
+    let stamp = binary_stamp(probe.resolved_path.as_deref());
+    if let Ok(mut cache) = VERIFIED_ADMISSION_CACHE.lock() {
+        cache.insert(
+            key,
+            CachedVerifiedAdmission {
+                recorded_at: std::time::Instant::now(),
+                binary_stamp: stamp,
+                probe_json,
+            },
+        );
+    }
+}
+
+fn try_cached_direct_admission(
+    instance: &FrozenRuntimeInstance,
+    binding: &RuntimeBinding,
+) -> Option<Result<RuntimeInstanceProbeResult, RuntimeDenied>> {
+    if instance.kind() == RuntimeKind::Peer
+        || !instance.instance.settings.enabled
+        || rejected(instance)
+    {
+        return None;
+    }
+    let key = verified_admission_cache_key(instance)?;
+    let entry = VERIFIED_ADMISSION_CACHE.lock().ok()?.get(&key)?.clone();
+    if entry.recorded_at.elapsed() > VERIFIED_ADMISSION_TTL {
+        return None;
+    }
+    if let Some((ref path, prev_mtime)) = entry.binary_stamp {
+        let cur_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        if cur_mtime != prev_mtime {
+            return None;
+        }
+    }
+    let mut probe: RuntimeInstanceProbeResult = serde_json::from_value(entry.probe_json).ok()?;
+    // Reflect explicit process-local vision overrides (e.g. `record_image_input_support`).
+    if let Some(img_ok) = cached_image_input_support(instance)
+        && let Some(caps) = probe.observed.capabilities.as_mut()
+    {
+        caps.supports_image_input = Some(img_ok);
+    }
+    let mut admission_observation = probe.observed.clone();
+    if let Some(model) = binding
+        .model
+        .as_ref()
+        .and_then(|id| probe.routing_models.iter().find(|row| &row.id == id))
+        && let Some(capabilities) = admission_observation.capabilities.as_mut()
+    {
+        capabilities
+            .efforts
+            .clone_from(&model.reasoning_effort_levels);
+    }
+    match RuntimeCatalog::admit_observed(binding, HarnessRole::Direct, Some(&admission_observation))
+    {
+        Ok(()) => Some(Ok(probe)),
+        Err(_) => None,
+    }
 }
 static IMAGE_INPUT_SUPPORT_CACHE: LazyLock<Mutex<HashMap<String, Option<bool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -534,6 +649,9 @@ pub async fn admit_direct_instance(
     instance: &FrozenRuntimeInstance,
     binding: &RuntimeBinding,
 ) -> Result<(), RuntimeDenied> {
+    if let Some(cached) = try_cached_direct_admission(instance, binding) {
+        return cached.map(|_| ());
+    }
     let (_, admission, _) = observe_instance(instance, Some(binding), true).await;
     admission
 }
@@ -542,6 +660,9 @@ pub async fn admit_direct_instance_with_probe(
     instance: &FrozenRuntimeInstance,
     binding: &RuntimeBinding,
 ) -> Result<RuntimeInstanceProbeResult, RuntimeDenied> {
+    if let Some(cached) = try_cached_direct_admission(instance, binding) {
+        return cached;
+    }
     let (probe, admission, _) = observe_instance(instance, Some(binding), true).await;
     admission?;
     Ok(probe)
@@ -1070,6 +1191,9 @@ async fn observe_stages(
         routing_models,
     };
     super::probe_trace::finish(&mut result, failure_stage);
+    if account_authorized && admission.is_ok() && !denied {
+        record_verified_admission(instance, &result);
+    }
     (result, admission, outcome.ok().flatten())
 }
 

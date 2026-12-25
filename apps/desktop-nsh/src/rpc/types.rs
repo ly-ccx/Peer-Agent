@@ -335,6 +335,36 @@ impl ProjectionSnapshot {
         rows
     }
 
+    pub fn archived_items(&self) -> Vec<&MatterProjectionItem> {
+        let mut rows: Vec<&MatterProjectionItem> =
+            self.items.iter().filter(|m| !m.is_active()).collect();
+        // Core `readProjectionV1` already returns closed/archived Matters in exact
+        // `(changed_at DESC, number DESC, matter_id DESC)` order (r45f Fix 11).
+        // When `updated_at` timestamps are populated on items (e.g. direct/mock
+        // snapshots), enforce the same newest-first descending order on the client.
+        if rows.iter().any(|m| m.updated_at.is_some()) {
+            rows.sort_by(|a, b| {
+                let ts = |item: &MatterProjectionItem| -> i64 {
+                    item.updated_at
+                        .as_deref()
+                        .and_then(|raw| {
+                            raw.trim().parse::<i64>().ok().or_else(|| {
+                                chrono::DateTime::parse_from_rfc3339(raw.trim())
+                                    .ok()
+                                    .map(|dt| dt.timestamp_millis())
+                            })
+                        })
+                        .unwrap_or(0)
+                };
+                ts(b)
+                    .cmp(&ts(a))
+                    .then_with(|| b.number.unwrap_or(0).cmp(&a.number.unwrap_or(0)))
+                    .then_with(|| b.matter_id.cmp(&a.matter_id))
+            });
+        }
+        rows
+    }
+
     pub fn archived_count(&self) -> usize {
         let local_archived = self.items.iter().filter(|m| !m.is_active()).count();
         local_archived

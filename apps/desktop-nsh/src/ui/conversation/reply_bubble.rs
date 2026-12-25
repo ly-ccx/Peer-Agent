@@ -422,6 +422,14 @@ fn user_footer(
         },
     };
 
+    let failed_remove = (msg.delivery_state == DeliveryReceiptState::NeedsRecovery)
+        .then(use_context::<super::recovery::FailedInputActions>)
+        .flatten()
+        .map(|actions| {
+            let target = msg.input_id.clone().unwrap_or_else(|| msg.id.clone());
+            (target, Rc::clone(&actions.remove))
+        });
+
     let mut result = view().items_end().child(
         view()
             .flex_row()
@@ -455,7 +463,32 @@ fn user_footer(
                     strings.action_copy,
                 ))
             })
-            .child(actions::quote_button(theme, strings, quote_ref, quote_cb)),
+            .child(actions::quote_button(theme, strings, quote_ref, quote_cb))
+            .when_some(failed_remove, |r, (target, remove_cb)| {
+                let tip = if strings.locale.is_zh() {
+                    "移除失败消息"
+                } else {
+                    "Remove failed message"
+                };
+                r.child(
+                    crate::ui::controls::peer_pressable(theme, tip, move || {
+                        remove_cb(target.clone())
+                    })
+                    .test_id("bubble-remove-failed")
+                    .cursor_pointer()
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
+                    .items_center()
+                    .justify_center()
+                    .hover(move |s| s.bg(p.paper_hover))
+                    .child(peer_icon(
+                        PeerIconName::Trash,
+                        12.0,
+                        p.graphite_mute,
+                    )),
+                )
+            }),
     );
     for card in &msg.cards {
         if let crate::rpc::ConversationCard::Failure(fail) = card {

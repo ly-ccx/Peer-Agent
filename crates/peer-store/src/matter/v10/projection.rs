@@ -869,7 +869,7 @@ impl MatterKernelV10 {
 
         let mut selected_ids: Vec<String> = Vec::with_capacity(active_ids.len() + closed_ids.len());
         selected_ids.extend(active_ids.iter().cloned());
-        selected_ids.extend(closed_ids);
+        selected_ids.extend(closed_ids.iter().cloned());
 
         let mut hydrated = hydrate_selected_matters(
             &tx,
@@ -881,10 +881,27 @@ impl MatterKernelV10 {
             opts.owner_decisions,
         )?;
         // SQL hydrates in Matter-number order, potentially across several batches.
-        // Restore the active partition before the API applies the shared page cursor.
-        hydrated
-            .matters
-            .sort_by_key(|m| !active_ids.contains(&m.matter_id));
+        // Restore the active partition first, and restore closed/archived Matters in
+        // exact descending `(changed_at DESC, number DESC, matter_id DESC)` order
+        // matching `select_closed_matter_ids` and `read_archived_matters_page` (r45f Fix 11).
+        let closed_order: BTreeMap<&str, usize> = closed_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| (id.as_str(), idx))
+            .collect();
+        hydrated.matters.sort_by_key(|m| {
+            if active_ids.contains(&m.matter_id) {
+                (0u8, 0usize)
+            } else {
+                (
+                    1u8,
+                    closed_order
+                        .get(m.matter_id.as_str())
+                        .copied()
+                        .unwrap_or(usize::MAX),
+                )
+            }
+        });
         let active_terminal_count = hydrated
             .matters
             .iter()
@@ -1894,4 +1911,105 @@ pub(super) fn attach_failure_origin(tx: &Connection, l: &str, row: &mut Value) -
         row["failedAt"] = json!(crate::lease::stamp(updated).map_err(|_| Error::Corrupt)?);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod r45f_archive_order_tests {
+    use super::super::*;
+
+    #[test]
+    fn r45f_archived_matters_sorted_newest_first_desc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut k = MatterKernelV10::open_isolated(dir.path()).unwrap();
+        let f = Fence {
+            workspace: "w",
+            owner: "host",
+            generation: 1,
+            now: 1_000,
+        };
+        let logical = k.initialize_workspace(f, 100_000, "b").unwrap();
+
+        // Seed 1 active Matter (#90) and 70 closed/archived Matters (#19..=#88) with
+        // monotonically increasing ended/changed_at timestamps so #88 ended last and #60 earlier.
+        {
+            let tx = k.db.unchecked_transaction().unwrap();
+            for seq in 19u64..=88u64 {
+                let mid = format!("matter-{seq:03}");
+                let changed_at = 1_700_000_000_000i64 + (seq as i64) * 10_000;
+                let brief = json!({
+                    "title": format!("Historical task #{seq}"),
+                    "goal": "archive ordering test",
+                    "doneMeans": "done",
+                });
+                let delivery = json!({
+                    "summary": format!("Delivered #{seq}"),
+                });
+                tx.execute(
+                    "INSERT INTO matters(
+                        matter_id, scope, owner_bot_id, logical_conversation_id, number,
+                        brief_revision, brief_json, status, delivery_contract,
+                        revision, changed_at, created_at, delivery_json
+                     ) VALUES (?1, 'w', 'b', ?2, ?3, 1, ?4, 'delivered', 'research_report', 2, ?5, ?5, ?6)",
+                    params![
+                        mid,
+                        logical,
+                        seq as i64,
+                        brief.to_string(),
+                        changed_at,
+                        delivery.to_string()
+                    ],
+                )
+                .unwrap();
+            }
+            let active_brief = json!({
+                "title": "Active task #90",
+                "goal": "stays in active partition",
+                "doneMeans": "done",
+            });
+            tx.execute(
+                "INSERT INTO matters(
+                    matter_id, scope, owner_bot_id, logical_conversation_id, number,
+                    brief_revision, brief_json, status, delivery_contract,
+                    revision, changed_at, created_at
+                 ) VALUES ('matter-090', 'w', 'b', ?1, 90, 1, ?2, 'in_progress', 'research_report', 1, 1700999000000, 1700999000000)",
+                params![logical, active_brief.to_string()],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let snap = k
+            .read_bot_projection_snapshot_with_options(
+                "w",
+                "b",
+                &logical,
+                None,
+                ProjectionSnapshotOptions {
+                    closed_matter_limit: 70,
+                    ..ProjectionSnapshotOptions::for_read_projection_v1()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(snap.active_matter_count, 1);
+        assert_eq!(snap.archived_total, 70);
+        // Active Matter #90 stays in Partition 1 at index 0.
+        assert_eq!(snap.matters[0].matter_id, "matter-090");
+        assert_eq!(snap.matters[0].number, 90);
+        // Archived Matters (Partition 2) are strictly newest-ended first: #88, #87, ..., #60, ..., #19!
+        let archived_nums: Vec<i64> = snap.matters[1..].iter().map(|m| m.number).collect();
+        assert_eq!(archived_nums.len(), 70);
+        assert_eq!(archived_nums[0], 88, "newest archived #88 must be first");
+        assert_eq!(archived_nums[1], 87);
+        assert_eq!(
+            *archived_nums.last().unwrap(),
+            19,
+            "oldest archived must be last"
+        );
+        assert!(
+            archived_nums.windows(2).all(|w| w[0] > w[1]),
+            "archived matters must be strictly descending: {:?}",
+            &archived_nums[..10]
+        );
+    }
 }

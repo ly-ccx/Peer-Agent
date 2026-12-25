@@ -173,6 +173,7 @@ pub(super) async fn invoke(argv: &[String], op: &mut Option<String>) -> Reply<Va
                 | "matter_cancel"
                 | "matter_handoff_run"
                 | "matter_read"
+                | "matter_diagnostics"
                 | "matter_list"
         )
         && !tail.iter().any(|v| {

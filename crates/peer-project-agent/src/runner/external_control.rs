@@ -32,6 +32,7 @@ const PROPOSE: &str = "local.peer_control.memory_propose";
 const PROGRESS: &str = "local.peer_control.matter_progress";
 const MATTER_LIST: &str = "local.peer_control.matter_list";
 const MATTER_READ: &str = "local.peer_control.matter_read";
+const MATTER_DIAGNOSTICS: &str = "local.peer_control.matter_diagnostics";
 const MATTER_DISPATCH: &str = "local.peer_control.matter_dispatch";
 const MATTER_POST: &str = "local.peer_control.matter_post";
 const MATTER_SUBMIT: &str = "local.peer_control.matter_submit";
@@ -163,6 +164,7 @@ impl CapabilityProvider for ExternalControlProvider {
             ("peer_control_matter_progress", PROGRESS),
             ("peer_control_matter_list", MATTER_LIST),
             ("peer_control_matter_read", MATTER_READ),
+            ("peer_control_matter_diagnostics", MATTER_DIAGNOSTICS),
             ("peer_control_matter_dispatch", MATTER_DISPATCH),
             ("peer_control_matter_post", MATTER_POST),
             ("peer_control_matter_submit", MATTER_SUBMIT),
@@ -176,7 +178,7 @@ impl CapabilityProvider for ExternalControlProvider {
             ("peer_control_routine_manage", ROUTINE),
         ].into_iter().map(|(name, id)| (name.into(), json!({
             "capabilityId":id,"displayName":name,"description":"Peer control for the active external attempt.",
-            "sideEffectLevel":if matches!(id, WORKSPACE | WORKSPACE_LIST | WORKSPACE_SEARCH | GIT_QUERY | READONLY_EXEC | READ | MATTER_LIST | MATTER_READ | GLOBAL_LIST | GLOBAL_INSPECT) {"L1"} else {"L2"},
+            "sideEffectLevel":if matches!(id, WORKSPACE | WORKSPACE_LIST | WORKSPACE_SEARCH | GIT_QUERY | READONLY_EXEC | READ | MATTER_LIST | MATTER_READ | MATTER_DIAGNOSTICS | GLOBAL_LIST | GLOBAL_INSPECT) {"L1"} else {"L2"},
             "modeScopes":["project_agent"],"inputSchema":{"type":"object"},
         }))).chain(crate::orchestration::services::manifests());
         match &self.task_commit {
@@ -459,6 +461,12 @@ impl CapabilityProvider for ExternalControlProvider {
                 }
                 Effect::MatterList
             }
+            MATTER_DIAGNOSTICS => {
+                if !matches!(self.role, HarnessRole::Direct) && self.matter_id.is_none() {
+                    return Err(CapabilityError("runtime_scope_mismatch"));
+                }
+                Effect::MatterDiagnostics
+            }
             MATTER_READ => {
                 crate::matter::normalize_matter_read_offsets(&mut args);
                 if args["matterId"]
@@ -537,6 +545,7 @@ enum Effect {
     Progress,
     MatterList,
     MatterRead,
+    MatterDiagnostics,
     MatterDispatch,
     MatterPost,
     MatterSubmit,
@@ -691,7 +700,7 @@ impl PreparedEffect for ControlEffect {
     fn permission(&self) -> ProviderPermission {
         if matches!(
             self.kind,
-            Effect::Read | Effect::MatterList | Effect::MatterRead
+            Effect::Read | Effect::MatterList | Effect::MatterRead | Effect::MatterDiagnostics
         ) {
             ProviderPermission::Read
         } else {
@@ -1024,6 +1033,9 @@ impl ControlEffect {
                 }
                 Ok(output)
             }
+            Effect::MatterDiagnostics => MatterService::new(&self.home)
+                .matter_diagnostics(workspace, &self.args)
+                .map_err(|error| ProjectError::code(error_code(&error))),
             Effect::MatterDispatch => {
                 let host = self.live_matter_host()?;
                 let turn = LiveDispatch {

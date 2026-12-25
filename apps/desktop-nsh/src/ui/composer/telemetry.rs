@@ -221,7 +221,7 @@ fn tone(n: f64) -> StatusTone {
         StatusTone::Success
     }
 }
-fn panel(theme: Signal<FrostTheme>, zh: bool, s: Summary) -> View {
+fn panel_body(theme: Signal<FrostTheme>, zh: bool, s: Summary) -> View {
     let p = surface_effects::panel_palette(theme.get(), Panel::Composer);
     let tr = move |c: &'static str, e: &'static str| if zh { c } else { e };
     let pair = move |label: &str, value: nsh_core::element::Text| {
@@ -251,7 +251,7 @@ fn panel(theme: Signal<FrostTheme>, zh: bool, s: Summary) -> View {
             .text_color(p.graphite_base)
     };
     let d = &s.last;
-    let mut card = surface_effects::popover(theme, Panel::Composer)
+    let mut card = view()
         .w_full()
         .p(px(16.))
         .gap(px(10.))
@@ -482,114 +482,161 @@ pub(super) fn indicator(
             });
         }
     });
-    dynamic(move || {
-        let s = data.get()?;
-        let p = theme.get().palette();
-        let mut control = crate::ui::controls::peer_pressable(
-            theme,
-            if zh {
-                "上下文用量"
-            } else {
-                "Context usage"
-            },
-            move || {
-                open.set(true);
-                air.set_open(SLOT, true);
-            },
-        )
-        .element_ref(&anchor)
-        .test_id("context-usage")
-        .h(px(28.))
-        .px(px(4.))
-        .rounded(px(crate::ui::theme::RADIUS_CHIP))
-        .flex_row()
-        .items_center()
-        .gap(px(4.));
-        if let Some((used, size)) = s.window {
-            let n = used as f64 * 100. / size as f64;
-            let length = std::f64::consts::TAU * 8.;
-            let arc = length * n.clamp(0., 100.) / 100.;
-            let src = ImageSrc::svg_markup(&format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx="10" cy="10" r="8" opacity=".2"/><circle cx="10" cy="10" r="8" transform="rotate(-90 10 10)" stroke-dasharray="{arc} {length}"/></svg>"#
-            ));
-            control = control
-                .child(
-                    svg(src)
-                        .w(px(16.))
-                        .h(px(16.))
-                        .text_color(p.dot_color(tone(n))),
-                )
-                .child(
-                    text(format!("{n:.0}%"))
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_soft)
-                        .whitespace_nowrap(),
-                );
-        } else {
-            let hint = if zh {
-                "暂未上报上下文占用"
-            } else {
-                "Context usage not reported yet"
-            };
-            let ring = ImageSrc::svg_markup(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx="10" cy="10" r="8" opacity=".35"/></svg>"#,
-            );
-            control = control
-                .tooltip(
+    // Gate button mounting strictly on `has_data: bool` so streaming token/telemetry
+    // updates NEVER destroy & remount the 3% ring button (preserving hover state) and
+    // NEVER tear down an open context usage popover (r45f Fix 15).
+    let has_data = computed(move || data.with(Option::is_some));
+    let ring_pct = computed(move || {
+        data.with(|opt| {
+            opt.as_ref()
+                .and_then(|s| s.window)
+                .map(|(used, size)| (used as f64 * 100. / size.max(1) as f64).round() as u32)
+        })
+    });
+    when(
+        move || has_data.get(),
+        move || {
+            #[cfg(test)]
+            if let Some(probe) = use_context::<crate::ui::runtime_fields::MountProbe>() {
+                probe
+                    .context_ring_mounts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let control = crate::ui::controls::peer_pressable(
+                theme,
+                if zh {
+                    "上下文用量"
+                } else {
+                    "Context usage"
+                },
+                move || {
+                    let next = !open.get_untracked();
+                    open.set(next);
+                    air.set_open(SLOT, next);
+                },
+            )
+            .element_ref(&anchor)
+            .test_id("context-usage")
+            .h(px(28.))
+            .px(px(4.))
+            .rounded(px(crate::ui::theme::RADIUS_CHIP))
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(dynamic(move || {
+                let p = theme.get().palette();
+                if let Some(pct) = ring_pct.get() {
+                    let n = pct as f64;
+                    let length = std::f64::consts::TAU * 8.;
+                    let arc = length * n.clamp(0., 100.) / 100.;
+                    let src = ImageSrc::svg_markup(&format!(
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx="10" cy="10" r="8" opacity=".2"/><circle cx="10" cy="10" r="8" transform="rotate(-90 10 10)" stroke-dasharray="{arc} {length}"/></svg>"#
+                    ));
                     view()
-                        .px(px(8.))
-                        .py(px(5.))
-                        .rounded(px(crate::ui::theme::RADIUS_CHIP))
-                        .bg(p.paper_raised)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
                         .child(
-                            text(hint)
-                                .text_color(p.graphite_base)
-                                .text_size(px(FONT_SIZE_MICRO)),
-                        ),
-                )
-                .child(svg(ring).w(px(16.)).h(px(16.)).text_color(p.graphite_soft));
-        }
-        Some(control.child(when(
-            move || presence.mounted.get(),
-            move || {
-                let s = s.clone();
-                overlay()
-                    .pointer_events(move || presence.pointer())
-                    .accessibility_elements_hidden(move || !presence.interactive.get())
-                    .w_full()
-                    .h_full()
-                    .on_cancel(close)
-                    .child(
-                        crate::ui::controls::PeerOverlayBackdrop::transparent(close)
-                            .interactive_when(move || presence.interactive.get())
-                            .build(),
-                    )
-                    .child(
-                        presence
-                            .bind(view())
-                            .absolute()
-                            .w(px(296.))
-                            .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
-                                height.set(b.size.height.0)
-                            })
-                            .left(move || {
-                                px(bounds.get().map_or(10., |m| {
-                                    (m.page.x.0 - 148.).clamp(
-                                        10.,
-                                        (nsh_core::element::window().width.0 - 306.).max(10.),
-                                    )
-                                }))
-                            })
-                            .top(move || {
-                                px(bounds
-                                    .get()
-                                    .map_or(10., |m| (m.page.y.0 - height.get() - 8.).max(10.)))
-                            })
-                            .child(panel(theme, zh, s)),
-                    )
-            },
-        )))
-    })
+                            svg(src)
+                                .w(px(16.))
+                                .h(px(16.))
+                                .text_color(p.dot_color(tone(n))),
+                        )
+                        .child(
+                            text(format!("{pct}%"))
+                                .test_id("context-usage-pct")
+                                .text_size(px(FONT_SIZE_MICRO))
+                                .text_color(p.graphite_soft)
+                                .whitespace_nowrap(),
+                        )
+                } else {
+                    let hint = if zh {
+                        "暂未上报上下文占用"
+                    } else {
+                        "Context usage not reported yet"
+                    };
+                    let ring = ImageSrc::svg_markup(
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx="10" cy="10" r="8" opacity=".35"/></svg>"#,
+                    );
+                    view()
+                        .tooltip(
+                            view()
+                                .px(px(8.))
+                                .py(px(5.))
+                                .rounded(px(crate::ui::theme::RADIUS_CHIP))
+                                .bg(p.paper_raised)
+                                .child(
+                                    text(hint)
+                                        .text_color(p.graphite_base)
+                                        .text_size(px(FONT_SIZE_MICRO)),
+                                ),
+                        )
+                        .child(svg(ring).w(px(16.)).h(px(16.)).text_color(p.graphite_soft))
+                }
+            }));
+
+            let pop = when(
+                move || presence.mounted.get(),
+                move || {
+                    #[cfg(test)]
+                    if let Some(probe) = use_context::<crate::ui::runtime_fields::MountProbe>() {
+                        probe
+                            .context_popover_mounts
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    overlay()
+                        .pointer_events(move || presence.pointer())
+                        .accessibility_elements_hidden(move || !presence.interactive.get())
+                        .w_full()
+                        .h_full()
+                        .on_cancel(close)
+                        .child(
+                            crate::ui::controls::PeerOverlayBackdrop::transparent(close)
+                                .interactive_when(move || presence.interactive.get())
+                                .build(),
+                        )
+                        .child(
+                            presence
+                                .bind(view())
+                                .absolute()
+                                .w(px(296.))
+                                .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
+                                    height.set(b.size.height.0)
+                                })
+                                .left(move || {
+                                    px(bounds.get().map_or(10., |m| {
+                                        (m.page.x.0 - 148.).clamp(
+                                            10.,
+                                            (nsh_core::element::window().width.0 - 306.).max(10.),
+                                        )
+                                    }))
+                                })
+                                .top(move || {
+                                    px(bounds
+                                        .get()
+                                        .map_or(10., |m| (m.page.y.0 - height.get() - 8.).max(10.)))
+                                })
+                                .child(
+                                    surface_effects::popover(theme, Panel::Composer)
+                                        .test_id("context-usage-popover")
+                                        .w_full()
+                                        .child(dynamic(move || {
+                                            data.get().map(|s| panel_body(theme, zh, s))
+                                        })),
+                                ),
+                        )
+                        .into_element()
+                },
+            );
+
+            view()
+                .flex_row()
+                .items_center()
+                .child(control)
+                .child(pop)
+                .into_element()
+        },
+    )
 }
 
 fn missing_cache(live: bool, zh: bool) -> &'static str {

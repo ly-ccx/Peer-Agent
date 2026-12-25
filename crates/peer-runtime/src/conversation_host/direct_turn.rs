@@ -90,6 +90,12 @@ pub struct DirectTurnToolExecutor<'a> {
     host: Host<'a>,
 }
 
+impl DirectTurnToolExecutor<'_> {
+    pub(crate) fn data_home(&self) -> &Path {
+        &self.host.home
+    }
+}
+
 impl NativeConversationRuntime {
     pub async fn begin_direct_turn<'a>(
         &self,

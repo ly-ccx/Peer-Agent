@@ -50,6 +50,12 @@ pub fn virtualized_message_list(
     on_load_older: Rc<dyn Fn()>,
     callbacks: MessageRowCallbacks,
 ) -> View {
+    #[cfg(test)]
+    if let Some(probe) = use_context::<crate::ui::runtime_fields::MountProbe>() {
+        probe
+            .center_scroll_mounts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     const ROW_INSET: f32 = 6.;
     const END_GAP: f32 = 16.;
     const BOTTOM_MARGIN: f32 = 14.;

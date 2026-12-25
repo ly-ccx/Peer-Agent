@@ -172,7 +172,7 @@ pub fn arguments(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<Valu
                 args["scope"] = p["scope"].clone();
             }
         }
-        "matter_list" | "matter_read" | "mail_inbox" | "mail_reply" => (),
+        "matter_list" | "matter_read" | "matter_diagnostics" | "mail_inbox" | "mail_reply" => (),
         _ => return Err(denied()),
     }
     Ok(args)

@@ -1,6 +1,7 @@
 //! ADR 159 collaboration primitives. Files stay on disk; SQLite stores pointers,
 //! events and run leases. Document and input failures stay recoverable.
 
+mod diagnostics;
 mod successor;
 use super::contract::*;
 use super::spec_files::validate_artifact_text;
@@ -129,6 +130,7 @@ impl MatterService {
         match capability {
             "local.matter.matter_dispatch" => self.matter_dispatch(scope, args),
             "local.matter.matter_read" => self.matter_read(scope, args),
+            "local.matter.matter_diagnostics" => self.matter_diagnostics(scope, args),
             "local.matter.matter_post" => self.matter_post(scope, args, "parent_bot"),
             "local.matter.matter_submit" => self.matter_submit(scope, args, false),
             "local.matter.matter_resolve" => self.matter_resolve(scope, args),

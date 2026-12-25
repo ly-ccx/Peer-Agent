@@ -1078,6 +1078,7 @@ fn all_four_engines_readonly_capability_and_context_parity_gate() {
         ControlTool::WorkspaceSearch,
         ControlTool::GitQuery,
         ControlTool::ReadOnlyExec,
+        ControlTool::MatterDiagnostics,
     ];
     let scope = McpScopeSpec {
         group_principal: None,
@@ -1123,6 +1124,7 @@ fn all_four_engines_readonly_capability_and_context_parity_gate() {
         "file.search",
         "git.query.10_ops",
         "shell.readonly_exec",
+        "matter.diagnostics",
     ]
     .into_iter()
     .collect();
@@ -1164,6 +1166,7 @@ fn all_four_engines_readonly_capability_and_context_parity_gate() {
                 ControlTool::WorkspaceSearch => "file.search",
                 ControlTool::GitQuery => "git.query.10_ops",
                 ControlTool::ReadOnlyExec => "shell.readonly_exec",
+                ControlTool::MatterDiagnostics => "matter.diagnostics",
                 _ => unreachable!(),
             })
             .collect();
@@ -1295,4 +1298,175 @@ fn all_four_engines_readonly_capability_and_context_parity_gate() {
         None,
     );
     assert!(verifier_p.contains(git_rule) && verifier_p.contains(anti_lazy));
+    assert!(
+        git_rule.contains("matter_diagnostics"),
+        "single-source prompt rule must guide all 4 engines to matter_diagnostics"
+    );
+}
+
+#[tokio::test]
+async fn r45f_managed_git_commit_failure_preserves_full_error_chain_and_fail_open_diagnostics() {
+    use peer_runtime::providers::WriteScope;
+
+    let f = R44Fixture::new();
+    let ws = &f.workspace_id;
+
+    // 1. Reproduce #89 root cause: a read-only sibling worktree (like #88) is garbage-collected
+    //    while #89 is still running. `WriteScope::check_current()` MUST still pass instead of
+    //    aborting `commit_task_changes` with opaque `write_scope_changed`!
+    let ephemeral_sibling = f._dir.path().join("ephemeral-sibling-88");
+    fs::create_dir_all(&ephemeral_sibling).unwrap();
+    let canon_ephemeral = ephemeral_sibling.canonicalize().unwrap();
+    let scope = WriteScope::open_for_read_roots(
+        &f.data_home,
+        &f.managed_wt,
+        "run-89-test",
+        std::slice::from_ref(&canon_ephemeral),
+    )
+    .unwrap();
+    assert!(scope.check_current().is_ok());
+    // Simulate background `auto-gc` deleting #88's settled worktree!
+    fs::remove_dir_all(&canon_ephemeral).unwrap();
+    assert!(
+        scope.check_current().is_ok(),
+        "#89 regression: GC of a read-only sibling worktree must NOT invalidate active WriteScope"
+    );
+
+    // 2. Verify a real symlink swap on an existing read root IS still strictly rejected!
+    let live_sibling = f._dir.path().join("live-sibling");
+    fs::create_dir_all(&live_sibling).unwrap();
+    let canon_live = live_sibling.canonicalize().unwrap();
+    let scope2 = WriteScope::open_for_read_roots(
+        &f.data_home,
+        &f.managed_wt,
+        "run-89-symlink",
+        std::slice::from_ref(&canon_live),
+    )
+    .unwrap();
+    fs::remove_dir_all(&canon_live).unwrap();
+    std::os::unix::fs::symlink(&f.fake_home, &canon_live).unwrap();
+    assert!(
+        scope2.check_current().is_err(),
+        "symlink drift on an existing read root must remain strictly rejected"
+    );
+
+    // 3. Fault-inject a managed git commit failure with an embedded secret AND a permission denial,
+    //    verifying full structured error chain + fail-open `runs/<run_id>/diagnostics.jsonl`
+    //    even with zero DB write, and 1-call readout + secret redaction across ALL engines!
+    let run_id = "run-diag-89";
+    let secret = "sk-test-secret123456";
+    let commit_op = "op-commit-fail-89";
+    peer_store::matter::diagnostics::append_fail_open(
+        &f.data_home,
+        &peer_store::matter::diagnostics::DiagnosticRecord {
+            ts: peer_store::matter::diagnostics::now_rfc3339(),
+            workspace_id: ws.clone(),
+            operation_id: commit_op.into(),
+            matter_id: Some(f.matter_68_id.clone()),
+            run_id: Some(run_id.into()),
+            tool: "commit_task_changes".into(),
+            stage: "git_commit_exec".into(),
+            error_code: "worktree_git_candidate_unavailable".into(),
+            exit_code: Some(128),
+            redacted_cause: format!("fatal: cannot lock ref HEAD using token {secret} in worktree"),
+            retryable: false,
+            actionable_hint: "Inspect git stderr and worktree ref lock via matter_diagnostics."
+                .into(),
+        },
+    );
+    peer_store::matter::diagnostics::append_fail_open(
+        &f.data_home,
+        &peer_store::matter::diagnostics::DiagnosticRecord {
+            ts: peer_store::matter::diagnostics::now_rfc3339(),
+            workspace_id: ws.clone(),
+            operation_id: "op-deny-89".into(),
+            matter_id: Some(f.matter_68_id.clone()),
+            run_id: Some(run_id.into()),
+            tool: "peer_control_workspace_read".into(),
+            stage: "approval_gate".into(),
+            error_code: "PERMISSION_DENIED".into(),
+            exit_code: None,
+            redacted_cause: format!("protected runtime path denied (key={secret})"),
+            retryable: false,
+            actionable_hint: "Use matter_diagnostics instead of raw data-home file reads.".into(),
+        },
+    );
+
+    // Confirm fail-open file exists directly on disk under runs/<run_id>/diagnostics.jsonl.
+    let diag_file = peer_store::matter::diagnostics::run_diagnostics_path(
+        &f.data_home,
+        &f.matter_68_id,
+        run_id,
+    )
+    .unwrap();
+    assert!(
+        diag_file.is_file(),
+        "fail-open diagnostics.jsonl must exist"
+    );
+    let raw_jsonl = fs::read_to_string(&diag_file).unwrap();
+    assert!(
+        !raw_jsonl.contains(secret),
+        "secret must be redacted BEFORE writing to diagnostics.jsonl: {raw_jsonl}"
+    );
+    assert!(raw_jsonl.contains("[REDACTED]"));
+
+    // 4a. Built-in Peer Core engine (`WorkerMatterReadProvider` through real DirectTurnToolExecutor).
+    let mut provider = crate::matter::tools::WorkerMatterReadProvider::new(
+        f.data_home.clone(),
+        ws.clone(),
+        f.matter_68_id.clone(),
+    );
+    assert!(
+        provider
+            .manifests()
+            .iter()
+            .any(|(name, m)| name == "matter_diagnostics"
+                && m["capabilityId"] == crate::matter::tools::WORKER_MATTER_DIAGNOSTICS_CAPABILITY)
+    );
+    let effect = provider
+        .prepare(
+            crate::matter::tools::WORKER_MATTER_DIAGNOSTICS_CAPABILITY,
+            json!({"matterId": f.matter_68_id, "runId": run_id, "limit": 10}),
+            &f.main_repo,
+            &f.data_home,
+        )
+        .unwrap();
+    assert!(matches!(
+        effect.permission(),
+        peer_runtime::capability::ProviderPermission::Read
+    ));
+
+    // 4b. Direct MatterService readout (shared by external `thin_read` MCP + `peer control` CLI + built-in).
+    let diag_out = crate::matter::MatterService::new(&f.data_home)
+        .matter_diagnostics(ws, &json!({"matterId": "#1", "runId": run_id, "limit": 10}))
+        .unwrap();
+    let diag_str = diag_out.to_string();
+    assert_eq!(diag_out["ok"], true);
+    assert!(
+        !diag_str.contains(secret),
+        "secret leaked in diagnostics output: {diag_str}"
+    );
+    assert!(diag_str.contains("[REDACTED]"), "{diag_str}");
+    let run_rows = diag_out["runDiagnostics"].as_array().unwrap();
+    assert_eq!(run_rows.len(), 2, "{diag_out}");
+    assert_eq!(run_rows[0]["operationId"], commit_op);
+    assert_eq!(run_rows[0]["stage"], "git_commit_exec");
+    assert_eq!(run_rows[0]["exitCode"], 128);
+    assert_eq!(run_rows[1]["errorCode"], "PERMISSION_DENIED");
+    assert_eq!(run_rows[1]["stage"], "approval_gate");
+
+    // 4c. External MCP thin_read + CLI subcommand parity.
+    assert!(ControlTool::MatterDiagnostics.is_read_only());
+    assert!(ControlTool::MatterDiagnostics.mounted());
+    assert_eq!(
+        ControlTool::MatterDiagnostics.wire_name(),
+        "matter_diagnostics"
+    );
+    assert!(peer_protocol::orchestration::MANAGED.iter().any(|item| {
+        item.wire == "matter_diagnostics"
+            && item
+                .paths
+                .iter()
+                .any(|p| p.as_slice() == ["matter", "diagnostics"])
+    }));
 }

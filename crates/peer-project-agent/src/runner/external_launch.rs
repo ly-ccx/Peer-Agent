@@ -245,6 +245,7 @@ impl ExternalTurn<'_> {
         if is_direct {
             allowed_tools.insert(ControlTool::MatterList);
             allowed_tools.insert(ControlTool::MatterRead);
+            allowed_tools.insert(ControlTool::MatterDiagnostics);
             if permission_tier != RuntimePermissionLevel::Readonly && lead_write {
                 allowed_tools.insert(ControlTool::MatterDispatch);
                 allowed_tools.insert(ControlTool::MatterPost);
@@ -255,6 +256,7 @@ impl ExternalTurn<'_> {
         } else if self.matter.is_some() {
             allowed_tools.insert(ControlTool::MatterList);
             allowed_tools.insert(ControlTool::MatterRead);
+            allowed_tools.insert(ControlTool::MatterDiagnostics);
         }
         if permission_tier != RuntimePermissionLevel::Readonly {
             if policy.allows_collection() && (!is_direct || lead_write) {

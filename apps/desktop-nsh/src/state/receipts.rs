@@ -206,14 +206,16 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
                 settled.insert(id.to_owned());
                 settled.insert(row.id.clone());
             } else if matches!(a.state, AttemptState::Preparing | AttemptState::Running)
-                && !matches!(
+                && (!matches!(
                     row.delivery_state,
                     Replied | Stopped | Uncertain | NeedsRecovery
-                )
+                ) || crate::state::is_local_submit_failure(row))
             {
                 pending = Some((id.to_owned(), row.id.clone()));
             }
             if replied {
+                row.cards
+                    .retain(|c| !matches!(c, ConversationCard::Failure(_)));
                 row.delivery_state = Replied;
                 continue;
             }
@@ -238,11 +240,23 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
                 continue;
             }
             row.delivery_state = match a.state {
-                AttemptState::Queued => Queued,
-                AttemptState::Preparing | AttemptState::Running => Responding,
+                AttemptState::Queued => {
+                    row.cards
+                        .retain(|c| !matches!(c, ConversationCard::Failure(_)));
+                    Queued
+                }
+                AttemptState::Preparing | AttemptState::Running => {
+                    row.cards
+                        .retain(|c| !matches!(c, ConversationCard::Failure(_)));
+                    Responding
+                }
                 AttemptState::EffectUnknown => Uncertain,
                 AttemptState::Cancelled => Stopped,
-                AttemptState::Answered => Replied,
+                AttemptState::Answered => {
+                    row.cards
+                        .retain(|c| !matches!(c, ConversationCard::Failure(_)));
+                    Replied
+                }
                 AttemptState::Failed => {
                     row.cards
                         .retain(|c| !matches!(c, ConversationCard::Failure(_)));
