@@ -19,7 +19,6 @@ use std::{
 
 use nsh_core::{
     element::{View, input},
-    file_dialog::OpenDialog,
     geometry::px,
     prelude::*,
 };
@@ -477,8 +476,8 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                                 move || {
                                     let ws = ws_for_pick.clone();
                                     let _pick = spawn(async move {
-                                        if let Ok(Some(paths)) =
-                                            pick_paths(OpenDialog::files().multiple(true)).await
+                                        if let Ok(paths) = file_dialog().open_files().await
+                                            && !paths.is_empty()
                                         {
                                             let (picked, pick_err) =
                                                 attachments_from_local_paths(&paths, "pick");

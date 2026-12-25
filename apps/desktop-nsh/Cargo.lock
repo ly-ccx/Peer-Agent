@@ -2982,9 +2982,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "265ec0e2f37cf71719f59a79d64e295cdf4e4adfbb34c2911d938d3713ee2059"
+checksum = "18e38a6f4836e9b9fce877570f4fa155694b3a4881c60e9cf5f4fc4ca929cde3"
 dependencies = [
  "chrono",
  "html5ever",
@@ -3014,9 +3014,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1899531bfae6353441adb749ea2a1bb1029ee33cb54e84652b4591d70692af3"
+checksum = "b98c4d93718f23d64b8c4a3908b897fb934ea8ed2e8dc61f51c6f325888b0e0a"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -3056,9 +3056,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cbde9ae777187460fcbab1f6562d1c9dc7fd10074b1605fed47845f857152ad"
+checksum = "50b6c77c3a652b644850ad3fb2565e4ef26c53bd9e6ad09b88c35aa53c513d47"
 dependencies = [
  "crossbeam-channel",
  "env_filter",
@@ -3076,9 +3076,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-macros"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ce2ae5d1cade993724f7a48b0e2c81dc9eae1a2942f172513948ce19a7d2e81"
+checksum = "99bdc0b86122c4fdbed6ccf294fe56adbd49051c89b998c1e1c34ce6ad6dacef"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -3090,9 +3090,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-package"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c710d737f614acb39e14c3ddc0526c0cc491471e456f0c1e9d1307293a7298e"
+checksum = "e291a08562685770200b63576f1406ec44ffb5367c8bb7c00495111521b348e6"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 3.0.0",
@@ -3101,13 +3101,14 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
+ "zstd",
 ]
 
 [[package]]
 name = "nsh-platform-apple"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "331bb562035030816e8c9eaafc2dd563467cd4aab38ed9a6f101145926a408d9"
+checksum = "ddf0489e8931cfcbfca96db238d5570488dff5a1bd8861925730ceffe8a9ffcc"
 dependencies = [
  "block2",
  "cc",
@@ -3132,9 +3133,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-linux"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5eee2b4d013b1859e8ba19232bda05c1e4c22b3f7b91b622d1830ffd5a3aa8a"
+checksum = "6dab20d8031ca495521818935f4657e7b1c5e681332c4c363a30a866a0880a9c"
 dependencies = [
  "crossbeam-channel",
  "gtk4",
@@ -3153,9 +3154,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-macos"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2e187e48d44cab9f73ca41b2f68c8f531d268358be4c1ccd54adc73a6d12fe0"
+checksum = "bf871d70af90339be4b008449a386ed380cac71a38fa83e9e1435fa89bf9eea5"
 dependencies = [
  "block2",
  "crossbeam-channel",
@@ -3183,10 +3184,11 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-windows"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "284c5b95833ae3dc81a8bd19579da5c2649fe59919dad9bd1fdc3e84cf9efe8f"
+checksum = "1aee8da78da814e4e4c302709c1fa8004aff486861c35dc3ef38de46c1298855"
 dependencies = [
+ "cc",
  "crossbeam-channel",
  "image",
  "log",
@@ -3196,6 +3198,8 @@ dependencies = [
  "rustc-hash 2.1.5",
  "serde_json",
  "skrifa",
+ "unicode-bidi",
+ "unicode-properties",
  "url",
  "webview2-com",
  "windows 0.62.2",
@@ -3205,9 +3209,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-testing"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f6363f108ea0fb2abb88b6df0860a246abaecb516da0930a50cab57df84cd7d"
+checksum = "384dc7bf27292aa2688b28701a0c270db7f4ad39f0f34ccc497f140ca9f61355"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -3219,9 +3223,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-updater"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ead79b100d931ac19e5f5fd4a0b5e95b2ef9494c99d2bccf1736c4fa7539d4bd"
+checksum = "76a06bbe629e5f53ac734da209ab420263efc52c0f2e4d32275010000c9aa2de"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 3.0.0",
@@ -5411,9 +5415,9 @@ dependencies = [
 
 [[package]]
 name = "taffy"
-version = "0.16.1"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b"
+checksum = "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"
 dependencies = [
  "serde",
  "slotmap",

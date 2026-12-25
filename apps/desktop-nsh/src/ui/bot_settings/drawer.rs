@@ -393,7 +393,7 @@ pub fn bot_settings_drawer_overlay(
                                     secondary_button(theme,if zh{"更改目录"}else{"Change folder"},Some(PeerIconName::FolderOpen),move||{
                                         let dispatch=dispatch.clone();let id=id.clone();
                                         let _task=spawn(async move{
-                                            if let Ok(Some(paths))=pick_paths(nsh_core::file_dialog::OpenDialog::folders()).await && let Some(path)=paths.first() && let Some(cb)=dispatch{(cb.0)(crate::state::AppCommand::RebindFolder(id,path.to_string_lossy().into_owned()))}
+                                            if let Ok(Some(path))=file_dialog().open_folder().await && let Some(cb)=dispatch{(cb.0)(crate::state::AppCommand::RebindFolder(id,path.to_string_lossy().into_owned()))}
                                         });
                                     })
                                 }))

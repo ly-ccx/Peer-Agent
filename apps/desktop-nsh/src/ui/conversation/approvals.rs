@@ -402,12 +402,10 @@ pub(crate) fn approval_card(
             let (b, row, action, id) = (b.clone(), row.clone(), action.clone(), id.clone());
             spawn(async move {
                 let path = if row.upload && action == "allow_once" {
-                    let Ok(Some(paths)) =
-                        pick_paths(nsh_core::file_dialog::OpenDialog::files()).await
-                    else {
+                    let Ok(Some(path)) = file_dialog().open_file().await else {
                         return;
                     };
-                    paths.first().and_then(|p| p.to_str()).map(str::to_owned)
+                    path.to_str().map(str::to_owned)
                 } else {
                     None
                 };

@@ -1,6 +1,6 @@
 //! `BotOnboarding` Frost v2 wizard modal opened from sidebar `+` (`new_bot`) or zero-Bot
 //! first-run onboarding:
-//! - Bind an existing local project directory (`pick_paths(OpenDialog::folders())`) OR
+//! - Bind an existing local project directory (`file_dialog().open_folder()`) OR
 //!   create a managed project Bot;
 //! - Quick-connect first model channel (reuse active provider or open Settings -> Providers);
 //! - Pick/shuffle a live Cat Avatar (`cat_avatar.rs`) and create + activate in one click.
@@ -11,7 +11,6 @@ use std::rc::Rc;
 
 use nsh_core::{
     element::{AnyElement, overlay},
-    file_dialog::OpenDialog,
     geometry::px,
     prelude::*,
 };
@@ -191,10 +190,7 @@ pub fn bot_onboarding_modal_overlay(
                             Some(PeerIconName::FolderOpen),
                             move || {
                                 let _task = spawn(async move {
-                                    if let Ok(Some(paths)) =
-                                        pick_paths(OpenDialog::folders()).await
-                                        && let Some(first) = paths.first()
-                                    {
+                                    if let Ok(Some(first)) = file_dialog().open_folder().await {
                                         let s = first.to_string_lossy().to_string();
                                         folder_sig.set(s);
                                         if name_sig.get_untracked().trim().is_empty()

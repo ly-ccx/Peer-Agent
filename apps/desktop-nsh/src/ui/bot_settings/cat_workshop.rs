@@ -10,7 +10,7 @@
 
 use std::rc::Rc;
 
-use nsh_core::{element::View, file_dialog::OpenDialog, geometry::px, prelude::*};
+use nsh_core::{element::View, geometry::px, prelude::*};
 
 use crate::ui::{
     cat_avatar::{
@@ -228,9 +228,8 @@ pub fn cat_avatar_workshop_view(
                                             move || {
                                                 let cb = Rc::clone(&upload_cb);
                                                 let _task = spawn(async move {
-                                                    if let Ok(Some(paths)) =
-                                                        pick_paths(OpenDialog::files()).await
-                                                        && let Some(path) = paths.first()
+                                                    if let Ok(Some(path)) =
+                                                        file_dialog().open_file().await
                                                     {
                                                         let path =
                                                             path.to_string_lossy().into_owned();
