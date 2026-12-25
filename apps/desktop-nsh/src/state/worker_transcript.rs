@@ -59,6 +59,77 @@ fn tool_call_ids(row: &Value) -> std::collections::HashSet<&str> {
         .filter_map(|s| s["toolCallId"].as_str())
         .collect()
 }
+
+fn merge_segments_monotonically(old_segs: &[Value], new_segs: &[Value]) -> Vec<Value> {
+    let mut merged: Vec<Value> = new_segs.to_vec();
+    let mut index_by_tool: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (idx, seg) in merged.iter().enumerate() {
+        if seg["type"] == "tool-call"
+            && let Some(tid) = seg["toolCallId"].as_str().filter(|s| !s.is_empty())
+        {
+            index_by_tool.insert(tid.to_owned(), idx);
+        }
+    }
+    // Preserve any tool-call steps already observed in memory that a stale
+    // background snapshot omitted so step counters never regress (`54 -> 53 -> 54`).
+    for old_seg in old_segs {
+        if old_seg["type"] != "tool-call" {
+            continue;
+        }
+        let Some(tid) = old_seg["toolCallId"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some(&idx) = index_by_tool.get(tid) {
+            if merged[idx]["result"].is_null() && !old_seg["result"].is_null() {
+                merged[idx] = old_seg.clone();
+            }
+        } else {
+            index_by_tool.insert(tid.to_owned(), merged.len());
+            merged.push(old_seg.clone());
+        }
+    }
+    // If incoming snapshot dropped prose text while old row already had prose, preserve it.
+    let new_has_text = merged.iter().any(|s| {
+        s["type"] == "text" && s["content"].as_str().is_some_and(|t| !t.trim().is_empty())
+    });
+    if !new_has_text {
+        for old_seg in old_segs {
+            if old_seg["type"] == "text"
+                && old_seg["content"]
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty())
+            {
+                merged.push(old_seg.clone());
+            }
+        }
+    }
+    merged
+}
+
+fn merge_row_monotonically(old: &Value, incoming: &Value) -> Value {
+    let mut next = incoming.clone();
+    let old_segs = old["segments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let new_segs = incoming["segments"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if !old_segs.is_empty() {
+        let merged = merge_segments_monotonically(old_segs, new_segs);
+        next["segments"] = Value::Array(merged);
+    }
+    let old_content = old["content"].as_str().unwrap_or_default();
+    let new_content = next["content"].as_str().unwrap_or_default();
+    if old_content.len() > new_content.len() && old_content.starts_with(new_content) {
+        next["content"] = Value::String(old_content.to_owned());
+    }
+    if source_time(&next).is_none()
+        && let Some(at) = source_time(old)
+    {
+        next["createdAt"] = json!(at);
+    }
+    next
+}
 impl Transcript {
     pub fn apply(&mut self, page: Value, tail: Value, older: bool) {
         self.error = None;
@@ -87,7 +158,10 @@ impl Transcript {
                 }
                 if let Some(old) = self.rows.iter_mut().find(|r| r["id"] == id) {
                     if !older {
-                        *old = Arc::new(v.clone());
+                        let merged = merge_row_monotonically(old, &v);
+                        if **old != merged {
+                            *old = Arc::new(merged);
+                        }
                     }
                 } else if !past.iter().any(|r: &Arc<Value>| r["id"] == id) {
                     past.push(Arc::new(v.clone()));
@@ -184,12 +258,32 @@ impl Transcript {
                     })
             })
         });
-        let at = prior
-            .filter(|v| v["id"] == id)
-            .and_then(|v| source_time(&v))
+        let prior_same_turn = prior.as_ref().filter(|v| {
+            v["id"] == id
+                || (v["turnId"].is_string()
+                    && !v["turnId"].as_str().unwrap_or_default().is_empty()
+                    && v["turnId"] == tail["turnId"])
+        });
+        if let Some(prev) = prior_same_turn
+            && let Some(prev_segs) = prev["segments"].as_array()
+        {
+            parts = merge_segments_monotonically(prev_segs, &parts);
+        }
+        let mut live_text = tail["accumulatedText"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(prev) = prior_same_turn {
+            let prev_text = prev["content"].as_str().unwrap_or_default();
+            if prev_text.len() > live_text.len() && prev_text.starts_with(&live_text) {
+                live_text = prev_text.to_owned();
+            }
+        }
+        let at = prior_same_turn
+            .and_then(|v| source_time(v))
             .or_else(|| source_time(&tail));
         self.live = Some(Arc::new(
-            json!({"createdAt":at,"streamFailure":tail["streamFailure"],"id":id,"turnId":tail["turnId"],"role":"assistant","content":tail["accumulatedText"],"segments":parts,"live":tail["isStreaming"],"interrupted":tail["interrupted"]}),
+            json!({"createdAt":at,"streamFailure":tail["streamFailure"],"id":id,"turnId":tail["turnId"],"role":"assistant","content":live_text,"segments":parts,"live":tail["isStreaming"],"interrupted":tail["interrupted"]}),
         ));
     }
 }

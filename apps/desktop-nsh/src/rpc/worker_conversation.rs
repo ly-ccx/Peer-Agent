@@ -46,6 +46,35 @@ impl RunKey {
         })
     }
 
+    /// Lightweight incremental tail poll used after initial session verification
+    /// so stream deltas never re-invoke `project.bot.getSession`.
+    pub async fn load_tail_only(
+        &self,
+        rpc: &super::PeerRpcClient,
+        cid: &str,
+    ) -> Result<Option<ClassicChatReattachResult>, String> {
+        let deadline = std::time::Duration::from_secs(3);
+        let res = tokio::time::timeout(
+            deadline,
+            rpc.call::<ClassicChatReattach>(&ClassicChatReattachParams {
+                conversation_id: Some(cid.to_owned()),
+                stream_id: None,
+            }),
+        )
+        .await
+        .map_err(|_| "同步执行进展稍慢，正在继续重试".to_owned())?
+        .map_err(|_| "暂时无法同步执行进展，正在重试".to_owned())?;
+        let Some(tail) = res else {
+            return Ok(None);
+        };
+        if tail.conversation_id.as_deref() != Some(cid)
+            || !tail.stream_id.as_deref().is_some_and(is_worker_stream_id)
+        {
+            return Err("实时会话身份校验未通过".to_owned());
+        }
+        Ok(Some(tail))
+    }
+
     pub async fn load_typed(
         &self,
         rpc: &super::PeerRpcClient,
@@ -69,11 +98,11 @@ impl RunKey {
             }),
         )
         .await
-        .map_err(|_| "project.bot.getSession · TIMEOUT")?
-        .map_err(|e| super::diagnostic("project.bot.getSession", &e))?;
+        .map_err(|_| "同步执行记录稍慢，正在重试".to_owned())?
+        .map_err(|_| "暂时无法读取执行信息，请稍后重试".to_owned())?;
         let s = session_resp
             .session
-            .ok_or_else(|| "无法读取执行信息（getSession 返回为空）".to_owned())?;
+            .ok_or_else(|| "执行记录尚未就绪，请稍后重试".to_owned())?;
         let cid = self
             .verified_session(&s)
             .ok_or_else(|| "该轮历史身份校验未通过（已切换为只读）".to_owned())?;
@@ -89,9 +118,9 @@ impl RunKey {
                     full: None,
                 })
                 .await
-                .map_err(|e| super::diagnostic("classic.conversations.get", &e))?
+                .map_err(|_| "暂时无法读取会话历史，正在重试".to_owned())?
             else {
-                return Err("会话历史结构不可用（conversations.get 返回为空）".to_owned());
+                return Err("会话历史尚未就绪".to_owned());
             };
             let meta_ok = page.meta.as_ref().is_some_and(|m| m.id == cid);
             let rows_ok = page.window.is_some();
@@ -101,9 +130,7 @@ impl RunKey {
                     .as_deref()
                     .is_some_and(|c| Some(c) != before.as_deref());
             if !meta_ok || !rows_ok || !cursor_ok {
-                return Err(format!(
-                    "会话历史结构不可用（meta_ok={meta_ok} rows_ok={rows_ok} cursor_ok={cursor_ok}）"
-                ));
+                return Err("会话历史结构暂不可用，请稍后重试".to_owned());
             }
             Ok(Some(page))
         };
@@ -117,14 +144,14 @@ impl RunKey {
                     stream_id: None,
                 })
                 .await
-                .map_err(|e| super::diagnostic("classic.chat.reattach", &e))?
+                .map_err(|_| "暂时无法同步实时输出，正在重试".to_owned())?
             else {
                 return Ok(None);
             };
             if tail.conversation_id.as_deref() != Some(cid.as_str())
                 || !tail.stream_id.as_deref().is_some_and(is_worker_stream_id)
             {
-                return Err("实时会话身份不匹配（streamId）".to_owned());
+                return Err("实时会话身份校验未通过".to_owned());
             }
             Ok(Some(tail))
         };
@@ -132,8 +159,8 @@ impl RunKey {
             tokio::time::timeout(deadline, history),
             tokio::time::timeout(deadline, live)
         );
-        let page = history.unwrap_or_else(|_| Err("classic.conversations.get · TIMEOUT".into()));
-        let live = live.unwrap_or_else(|_| Err("classic.chat.reattach · TIMEOUT".into()));
+        let page = history.unwrap_or_else(|_| Err("读取会话历史稍慢，正在重试".into()));
+        let live = live.unwrap_or_else(|_| Err("同步实时进展稍慢，正在重试".into()));
         let active = !matches!(
             s.status.as_deref(),
             Some("completed" | "failed" | "cancelled" | "stopped" | "succeeded")

@@ -11,6 +11,198 @@ pub(crate) enum Destination {
     Image,
     Document,
 }
+
+/// Internal in-app navigation target parsed from Markdown links pointing at
+/// Matters, runs, or `<PEER_AGENT_HOME>/.../matters/<id>/...` paths.
+#[derive(PartialEq, Eq, Debug, Clone)]
+pub(crate) enum InternalLinkTarget {
+    MatterById {
+        matter_id: String,
+        run_id: Option<String>,
+    },
+    MatterByNumber {
+        number: u64,
+        run_id: Option<String>,
+    },
+    RunById {
+        run_id: String,
+    },
+}
+
+fn is_safe_link_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 160
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn looks_sensitive_path(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("..")
+        || lower.contains("/.ssh")
+        || lower.contains("/etc/")
+        || lower.starts_with("/etc")
+        || lower.contains(".sqlite")
+        || lower.contains("credentials.json")
+        || lower.contains("credential-vault")
+        || lower.contains("/.env")
+        || lower.ends_with(".env")
+        || lower.ends_with(".key")
+        || lower.ends_with(".pem")
+}
+
+fn strip_file_line_and_fragment(raw: &str) -> String {
+    let s = raw.trim();
+    let without_query = s.split('?').next().unwrap_or(s);
+    // Keep leading `#` for `#86` / `#matter-86` links; strip `#L10` anchors elsewhere.
+    let without_frag = if without_query.starts_with('#') {
+        without_query
+    } else {
+        without_query.split('#').next().unwrap_or(without_query)
+    };
+    let without_line = without_frag
+        .rsplit_once(':')
+        .filter(|(left, line)| {
+            left.contains('.') && !line.is_empty() && line.bytes().all(|c| c.is_ascii_digit())
+        })
+        .map_or(without_frag, |(left, _)| left);
+    without_line.trim_end_matches('/').to_owned()
+}
+
+fn parse_matter_ref_token(raw: &str) -> Option<InternalLinkTarget> {
+    let trimmed = raw.trim().trim_start_matches('/').trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('/').filter(|p| !p.is_empty());
+    let first = parts.next()?;
+    let mut run_id: Option<String> = None;
+    let rest: Vec<&str> = parts.collect();
+    if rest.len() >= 2 && rest[0].eq_ignore_ascii_case("runs") && is_safe_link_token(rest[1]) {
+        run_id = Some(rest[1].to_owned());
+    }
+    let num_candidate = first
+        .strip_prefix('#')
+        .or_else(|| first.strip_prefix("matter-"))
+        .unwrap_or(first);
+    if !num_candidate.is_empty() && num_candidate.bytes().all(|b| b.is_ascii_digit()) {
+        let number = num_candidate.parse::<u64>().ok().filter(|n| *n > 0)?;
+        return Some(InternalLinkTarget::MatterByNumber { number, run_id });
+    }
+    is_safe_link_token(first).then(|| InternalLinkTarget::MatterById {
+        matter_id: first.to_owned(),
+        run_id,
+    })
+}
+
+/// Parses internal Matter / Run deep links and `<PEER_AGENT_HOME>/.../matters/<id>/...`
+/// paths so clicking them in chat, sub-worker transcripts, or Matter specs routes in-app
+/// instead of triggering a false out-of-workspace file denial.
+pub(crate) fn parse_internal_link(raw: &str) -> Option<InternalLinkTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 8192
+        || trimmed.chars().any(char::is_control)
+        || looks_sensitive_path(trimmed)
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // 1. Direct `#86` or `#matter-86` anchors
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        let digits = rest
+            .strip_prefix("matter-")
+            .or_else(|| rest.strip_prefix("MATTER-"))
+            .unwrap_or(rest);
+        if !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(number) = digits.parse::<u64>()
+            && number > 0
+        {
+            return Some(InternalLinkTarget::MatterByNumber {
+                number,
+                run_id: None,
+            });
+        }
+        return None;
+    }
+
+    // 2. Explicit internal schemes: `matter:`, `matter://`, `peer://matter/`, `item:`, `run:`, `run://`, `session:`, `peer://run/`
+    for prefix in ["matter://", "matter:", "peer://matter/", "item:"] {
+        if lower.starts_with(prefix) {
+            let tail = &trimmed[prefix.len()..];
+            let clean = strip_file_line_and_fragment(tail);
+            return parse_matter_ref_token(&clean);
+        }
+    }
+    for prefix in ["run://", "run:", "session://", "session:", "peer://run/"] {
+        if lower.starts_with(prefix) {
+            let tail = &trimmed[prefix.len()..];
+            let clean = strip_file_line_and_fragment(tail);
+            let token = clean
+                .trim_start_matches('/')
+                .split('/')
+                .next()
+                .unwrap_or("");
+            if is_safe_link_token(token) {
+                return Some(InternalLinkTarget::RunById {
+                    run_id: token.to_owned(),
+                });
+            }
+            return None;
+        }
+    }
+
+    // 3. Paths pointing into Peer Agent's managed matters directory (with or without `file://`,
+    //    line numbers `#L10` / `:10`, or `~/` home shorthand):
+    //    - `~/.peer-agent/.../matters/<matter_id>`
+    //    - `/Users/.../.peer-agent/project-runtime/matters/<matter_id>/spec.md`
+    //    - `file:///.../project-runtime/<ws>/matters/<matter_id>/runs/<run_id>/report.md#L12`
+    let cleaned = strip_file_line_and_fragment(trimmed);
+    let path_str = if cleaned
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file:///"))
+    {
+        reqwest::Url::parse(&cleaned)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .and_then(|p| p.into_os_string().into_string().ok())?
+    } else {
+        cleaned
+    };
+    if looks_sensitive_path(&path_str) {
+        return None;
+    }
+    let norm = path_str.replace('\\', "/");
+    let norm_lower = norm.to_ascii_lowercase();
+    let is_peer_matter_root = norm_lower.contains("/.peer-agent/")
+        || norm_lower.contains("/project-runtime/matters/")
+        || (norm_lower.contains("/project-runtime/") && norm_lower.contains("/matters/"));
+    if !is_peer_matter_root {
+        return None;
+    }
+    let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let matters_idx = segments
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case("matters"))?;
+    let matter_seg = *segments.get(matters_idx + 1)?;
+    if !is_safe_link_token(matter_seg) {
+        return None;
+    }
+    let run_id = segments
+        .get(matters_idx + 2)
+        .filter(|s| s.eq_ignore_ascii_case("runs"))
+        .and_then(|_| segments.get(matters_idx + 3))
+        .copied()
+        .filter(|tok| is_safe_link_token(tok))
+        .map(str::to_owned);
+    Some(InternalLinkTarget::MatterById {
+        matter_id: matter_seg.to_owned(),
+        run_id,
+    })
+}
 const DENIED: &str = "该文件不在当前助手绑定的工作区目录内，无法直接打开。";
 const PRIVATE: &str = "该路径属于受保护的敏感文件（如密钥或系统配置），无法直接预览。";
 const UNBOUND: &str = "当前助手尚未绑定项目工作区，无法解析相对路径。";
@@ -194,6 +386,41 @@ async fn embed(rpc: &PeerRpcClient, scope: &Scope, path: &str, mut html: String)
     html
 }
 impl RuntimeBridge {
+    pub(crate) async fn resolve_matter_id_by_number(
+        &self,
+        ws: String,
+        number: u64,
+    ) -> Option<String> {
+        let (rpc, worker) = self.read_client.get()?;
+        let rpc = rpc.clone();
+        worker
+            .spawn(async move {
+                let res = rpc
+                    .call::<peer_contract::registry::ProjectMatterList>(
+                        &peer_contract::params::ProjectMatterListParams {
+                            version: Some(1),
+                            workspace_id: Some(ws),
+                            page: Some(peer_contract::params::MatterListPageParams {
+                                limit: Some(200),
+                                delivered_limit: Some(200),
+                                needs_you_cursor: None,
+                            }),
+                        },
+                    )
+                    .await
+                    .ok()?;
+                [res.needs_you, res.active, res.delivered, res.cancelled]
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .find(|m| m.number == Some(number))
+                    .map(|m| m.matter_id)
+            })
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub(crate) async fn open_link_file(
         &self,
         ws: String,
@@ -488,4 +715,110 @@ async fn r30_project_bot_main_chat_opens_real_core_documents_without_cached_rost
     }
     assert_eq!(open("../../etc/passwd".into()).await, Err(DENIED));
     task.abort();
+}
+
+#[test]
+fn r45f_internal_link_parses_all_seven_forms_and_rejects_sensitive_paths() {
+    let mid = "31a7a66a-b1e3-4a7d-b992-220bb3812f62";
+    let rid = "3e19ed47-e000-4ac4-bf71-4a6e73324087";
+
+    // 1. `matter:<uuid>` (exact owner 15:38 DaPi message href)
+    assert_eq!(
+        parse_internal_link(&format!("matter:{mid}")),
+        Some(InternalLinkTarget::MatterById {
+            matter_id: mid.into(),
+            run_id: None
+        })
+    );
+    // 2. `matter://<seq>` and `peer://matter/<seq>`
+    assert_eq!(
+        parse_internal_link("matter://86"),
+        Some(InternalLinkTarget::MatterByNumber {
+            number: 86,
+            run_id: None
+        })
+    );
+    assert_eq!(
+        parse_internal_link("peer://matter/86"),
+        Some(InternalLinkTarget::MatterByNumber {
+            number: 86,
+            run_id: None
+        })
+    );
+    // 3. `#86`, `#matter-86`, `item:86`
+    assert_eq!(
+        parse_internal_link("#86"),
+        Some(InternalLinkTarget::MatterByNumber {
+            number: 86,
+            run_id: None
+        })
+    );
+    assert_eq!(
+        parse_internal_link("#matter-86"),
+        Some(InternalLinkTarget::MatterByNumber {
+            number: 86,
+            run_id: None
+        })
+    );
+    assert_eq!(
+        parse_internal_link("item:86"),
+        Some(InternalLinkTarget::MatterByNumber {
+            number: 86,
+            run_id: None
+        })
+    );
+    // 4. `run:<id>` and `session:<id>`
+    assert_eq!(
+        parse_internal_link(&format!("run:{rid}")),
+        Some(InternalLinkTarget::RunById { run_id: rid.into() })
+    );
+    assert_eq!(
+        parse_internal_link(&format!("session:{rid}")),
+        Some(InternalLinkTarget::RunById { run_id: rid.into() })
+    );
+    // 5. `<PEER_AGENT_HOME>/.../matters/<id>/spec.md#L10`
+    assert_eq!(
+        parse_internal_link(&format!(
+            "/Users/alice/.peer-agent/project-runtime/matters/{mid}/spec.md#L10"
+        )),
+        Some(InternalLinkTarget::MatterById {
+            matter_id: mid.into(),
+            run_id: None
+        })
+    );
+    // 6. `file:///.../matters/<id>/runs/<run_id>/report.md:42`
+    assert_eq!(
+        parse_internal_link(&format!(
+            "file:///Users/alice/.peer-agent/project-runtime/ws-1/matters/{mid}/runs/{rid}/report.md:42"
+        )),
+        Some(InternalLinkTarget::MatterById {
+            matter_id: mid.into(),
+            run_id: Some(rid.into())
+        })
+    );
+    // 7. `~/.peer-agent/.../matters/<id>/artifacts/out.md`
+    assert_eq!(
+        parse_internal_link(&format!(
+            "~/.peer-agent/project-runtime/matters/{mid}/artifacts/out.md"
+        )),
+        Some(InternalLinkTarget::MatterById {
+            matter_id: mid.into(),
+            run_id: None
+        })
+    );
+    // Security guard: sensitive or traversal paths MUST NEVER route as internal links.
+    for bad in [
+        "/etc/passwd",
+        "~/.ssh/id_rsa",
+        "/Users/alice/.peer-agent/project-runtime/matters.sqlite",
+        "/Users/alice/.peer-agent/project-runtime/matters/../../.ssh/id_rsa",
+        "/Users/alice/.peer-agent/project-runtime/matters/abc/.env",
+        "src/ui/shell.rs",
+    ] {
+        assert_eq!(
+            parse_internal_link(bad),
+            None,
+            "path must not match internal matter router: {bad}"
+        );
+    }
 }

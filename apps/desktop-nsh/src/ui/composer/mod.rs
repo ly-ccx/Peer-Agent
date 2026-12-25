@@ -307,122 +307,151 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     .text_color(pal.state_danger),
             )
         }))
-        // Multiline native editor with strict CJK IME guard & clipboard paste
-        .child(
-            continuity::editor(
-                (workspace_id.clone(), conversation_id.clone()),
-                draft,
-                quote,
-                attachments,
-            )
-            .w_full()
-            .min_h(px(36.0))
-            .max_h(px(140.0))
-            .multiline(true)
-            .submit_behavior(SubmitBehavior::Submit)
-            .test_id("message-editor")
-            .element_ref(&editor)
-            .paste_behavior(nsh_core::PasteBehavior::Report)
-            .paste_max_size(MAX_ATTACHMENT_BYTES)
-            .text_size(px(FONT_SIZE_BODY))
-            .text_color(p.graphite_base)
-            .placeholder(placeholder.clone())
-            .placeholder_color(p.graphite_fade)
-            .caret_color(p.graphite_base)
-            .value(move || draft.get())
-            .on_composition_change(move |comp: &Composition| {
-                ime_guard.update(|g| g.on_composition_change(comp, now_ms()));
-            })
-            .on_paste(move |ev: &PasteEvent| {
-                let (pasted, too_big) = attachments_from_paste(ev, "clip");
-                let text = attachments::paste_text(ev, &pasted);
-                if !text.is_empty() {
-                    editor.insert_text(text);
-                }
-                if too_big {
-                    attachment_notice.set(Some(strings.composer_attachment_too_large));
-                } else if !pasted.is_empty() {
-                    attachment_notice.set(None);
-                }
-                if !pasted.is_empty() {
-                    attachments.update(|list| list.extend(pasted.clone()));
-                    stage_local_attachments(
-                        ws_for_paste.clone(),
-                        &pasted,
+        // Multiline native editor with strict CJK IME guard, clipboard paste, and
+        // dedicated offset placeholder overlay so macOS NSTextView's x=0 caret
+        // never collides with the first placeholder glyph (`给`).
+        .child({
+            let composing = signal(false);
+            let placeholder_overlay = placeholder.clone();
+            view()
+                .w_full()
+                .relative()
+                .child(
+                    continuity::editor(
+                        (workspace_id.clone(), conversation_id.clone()),
+                        draft,
+                        quote,
                         attachments,
-                        attachment_notice,
-                        strings,
-                    );
-                }
-            })
-            .on_change(move |next: &str| {
-                let next_owned = next.to_owned();
-                draft.set(next_owned.clone());
-                let ver = {
-                    let mut v = 0i64;
-                    pred_state.update(|ps| v = ps.on_draft_changed());
-                    v
-                };
-                cancel_pred_change(cid_for_pred.clone());
-
-                // Schedule a single one-shot debounce for ADR 115 input prediction
-                // only while non-empty and not generating (zero idle ticker).
-                if !generating.get_untracked() && !next_owned.trim().is_empty() {
-                    let req_cb = Rc::clone(&req_pred_cb);
-                    let ws = ws_for_pred.clone();
-                    let conv = conv_for_pred.clone();
-                    let cid = cid_for_pred.clone();
-                    let quote_id = quote.get_untracked().map(|q| q.message_id);
-                    let _one_shot = spawn(async move {
-                        nsh_core::element::timer(Duration::from_millis(450)).await;
-                        let cur_ver = pred_state.with_untracked(|ps| ps.draft_version);
-                        if cur_ver != ver {
-                            return;
+                    )
+                    .w_full()
+                    .min_h(px(36.0))
+                    .max_h(px(140.0))
+                    .multiline(true)
+                    .submit_behavior(SubmitBehavior::Submit)
+                    .test_id("message-editor")
+                    .element_ref(&editor)
+                    .paste_behavior(nsh_core::PasteBehavior::Report)
+                    .paste_max_size(MAX_ATTACHMENT_BYTES)
+                    .text_size(px(FONT_SIZE_BODY))
+                    .text_color(p.graphite_base)
+                    .placeholder("")
+                    .placeholder_color(p.graphite_fade)
+                    .caret_color(p.graphite_base)
+                    .value(move || draft.get())
+                    .on_composition_change(move |comp: &Composition| {
+                        composing.set(comp.composing || !comp.text.is_empty());
+                        ime_guard.update(|g| g.on_composition_change(comp, now_ms()));
+                    })
+                    .on_paste(move |ev: &PasteEvent| {
+                        let (pasted, too_big) = attachments_from_paste(ev, "clip");
+                        let text = attachments::paste_text(ev, &pasted);
+                        if !text.is_empty() {
+                            editor.insert_text(text);
                         }
-                        let cur_text = draft.get_untracked();
-                        let utf16_len = cur_text.encode_utf16().count();
-                        req_cb(InputPredictionRequest {
-                            request_id: format!("pred-{ver}"),
-                            workspace_id: ws,
-                            conversation_id: conv,
-                            composer_instance_id: cid,
-                            surface: "desktop_bot".to_owned(),
-                            mode: "continuation".to_owned(),
-                            draft_version: ver,
-                            draft_text: cur_text,
-                            selection_start: utf16_len,
-                            selection_end: utf16_len,
-                            quote_message_id: quote_id,
-                        });
-                    });
-                }
-            })
-            .on_key_down(move |ev: &KeyEvent| {
-                if ev.key == "Tab" {
-                    let mut accepted = None;
-                    let cur = draft.get_untracked();
-                    pred_state.update(|ps| {
-                        accepted = ps.accept(&cur);
-                    });
-                    if let Some(next_text) = accepted {
-                        draft.set(next_text);
-                    }
-                } else if ev.key == "Escape" {
-                    pred_state.update(GhostPredictionState::dismiss);
-                    cancel_pred_key(cid_key.clone());
-                    runtime_popover_open.set(false);
-                    airspace.set_open(OVERLAY_RUNTIME_CAPSULE, false);
-                }
-            })
-            .on_submit(move |_text: &str| {
-                let allow =
-                    ime_guard.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()));
-                if allow {
-                    send_on_submit();
-                }
-            })
-            .label(placeholder),
-        )
+                        if too_big {
+                            attachment_notice.set(Some(strings.composer_attachment_too_large));
+                        } else if !pasted.is_empty() {
+                            attachment_notice.set(None);
+                        }
+                        if !pasted.is_empty() {
+                            attachments.update(|list| list.extend(pasted.clone()));
+                            stage_local_attachments(
+                                ws_for_paste.clone(),
+                                &pasted,
+                                attachments,
+                                attachment_notice,
+                                strings,
+                            );
+                        }
+                    })
+                    .on_change(move |next: &str| {
+                        let next_owned = next.to_owned();
+                        draft.set(next_owned.clone());
+                        let ver = {
+                            let mut v = 0i64;
+                            pred_state.update(|ps| v = ps.on_draft_changed());
+                            v
+                        };
+                        cancel_pred_change(cid_for_pred.clone());
+
+                        // Schedule a single one-shot debounce for ADR 115 input prediction
+                        // only while non-empty and not generating (zero idle ticker).
+                        if !generating.get_untracked() && !next_owned.trim().is_empty() {
+                            let req_cb = Rc::clone(&req_pred_cb);
+                            let ws = ws_for_pred.clone();
+                            let conv = conv_for_pred.clone();
+                            let cid = cid_for_pred.clone();
+                            let quote_id = quote.get_untracked().map(|q| q.message_id);
+                            let _one_shot = spawn(async move {
+                                nsh_core::element::timer(Duration::from_millis(450)).await;
+                                let cur_ver = pred_state.with_untracked(|ps| ps.draft_version);
+                                if cur_ver != ver {
+                                    return;
+                                }
+                                let cur_text = draft.get_untracked();
+                                let utf16_len = cur_text.encode_utf16().count();
+                                req_cb(InputPredictionRequest {
+                                    request_id: format!("pred-{ver}"),
+                                    workspace_id: ws,
+                                    conversation_id: conv,
+                                    composer_instance_id: cid,
+                                    surface: "desktop_bot".to_owned(),
+                                    mode: "continuation".to_owned(),
+                                    draft_version: ver,
+                                    draft_text: cur_text,
+                                    selection_start: utf16_len,
+                                    selection_end: utf16_len,
+                                    quote_message_id: quote_id,
+                                });
+                            });
+                        }
+                    })
+                    .on_key_down(move |ev: &KeyEvent| {
+                        if ev.key == "Tab" {
+                            let mut accepted = None;
+                            let cur = draft.get_untracked();
+                            pred_state.update(|ps| {
+                                accepted = ps.accept(&cur);
+                            });
+                            if let Some(next_text) = accepted {
+                                draft.set(next_text);
+                            }
+                        } else if ev.key == "Escape" {
+                            pred_state.update(GhostPredictionState::dismiss);
+                            cancel_pred_key(cid_key.clone());
+                            runtime_popover_open.set(false);
+                            airspace.set_open(OVERLAY_RUNTIME_CAPSULE, false);
+                        }
+                    })
+                    .on_submit(move |_text: &str| {
+                        let allow = ime_guard
+                            .with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()));
+                        if allow {
+                            send_on_submit();
+                        }
+                    })
+                    .label(placeholder),
+                )
+                .child(when(
+                    move || draft.with(String::is_empty) && !composing.get(),
+                    move || {
+                        view()
+                            .test_id("message-editor-placeholder")
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(6.0))
+                            .right(px(0.0))
+                            .pointer_events(nsh_core::PointerEvents::None)
+                            .child(
+                                text(placeholder_overlay.clone())
+                                    .truncate()
+                                    .text_size(px(FONT_SIZE_BODY))
+                                    .text_color(theme.get().palette().graphite_fade),
+                            )
+                            .into_element()
+                    },
+                ))
+        })
         // Subtle ADR 115 ghost prediction inline hint (Tab to accept, Esc to dismiss)
         .child(dynamic(move || {
             let preview_opt = pred_state.with(|ps| ps.preview_text().map(str::to_owned));

@@ -56,7 +56,50 @@ pub struct ObligationRunFact {
     pub settled_result: bool,
 }
 
+/// Sanitized audit summary for a single orphaned `control_operations` row
+/// deterministically reconciled under fail-closed zero-live-execution checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciledControlOp {
+    pub principal: String,
+    pub operation_id: String,
+    pub method: String,
+    pub subject_id: String,
+    pub reason: &'static str,
+}
+
 impl MatterKernelV10 {
+    /// Read-only list of retained managed worktree paths recorded for `scope`
+    /// in v10 `run_resources` (excluding already-cleaned worktrees). Used by
+    /// read-only Markdown link resolution without scanning legacy `goal-plans/`.
+    pub fn workspace_managed_worktrees(&self, scope: &str) -> Result<Vec<PathBuf>> {
+        let mut stmt = self.db.prepare(
+            "SELECT COALESCE(
+                        NULLIF(trim(x.resource_json->>'$.deliveryBinding.worktreePath'), ''),
+                        NULLIF(trim(x.resource_json->>'$.git.worktreePath'), '')
+                    ) AS wt
+             FROM matter_runs r
+             JOIN run_resources x USING(run_id)
+             WHERE r.scope = ?1
+               AND r.isolation = 'worktree'
+               AND x.worktree_cleanup_state != 'cleaned'
+             ORDER BY r.rowid DESC",
+        )?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in stmt.query_map(params![scope], |r| r.get::<_, Option<String>>(0))? {
+            if let Some(raw) = row?
+                && !raw.is_empty()
+                && seen.insert(raw.clone())
+            {
+                let p = PathBuf::from(raw);
+                if p.is_absolute() {
+                    out.push(p);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn lookup_obligation_run_fact(
         &self,
         workspace: &str,
@@ -364,4 +407,207 @@ pub(super) fn recover_unstarted_finalizers(
         recovered += 1;
     }
     Ok(recovered)
+}
+
+impl crate::matter::MatterStore {
+    /// Fail-closed reconciliation of orphaned `control_operations` rows
+    /// (`state IN ('pending','unknown')`, `receipt_json IS NULL`) whose subjects
+    /// have ZERO live execution (no non-settled runs, no active leases, no fenced
+    /// stop-fences, no pending/unknown preparations, no active mailbox messages,
+    /// and no active `ExecutionResourceStore` claims). Preserves audit history by
+    /// transitioning eligible rows to `committed` with a structured receipt JSON
+    /// without altering `v10/schema.sql`.
+    pub fn reconcile_orphaned_control_operations(
+        &self,
+        scope: &str,
+        now_ms: i64,
+        active_claim_subjects: &std::collections::HashSet<String>,
+    ) -> crate::matter::MatterStoreResult<Vec<ReconciledControlOp>> {
+        use crate::matter::MatterStoreError as E;
+        if !self.path.try_exists().map_err(|_| E::Unavailable)? {
+            return Ok(Vec::new());
+        }
+        self.write(scope, |tx| {
+            let Some(fence) = tx.fence else {
+                return Err(E::Unavailable);
+            };
+            fence.check(tx.db).map_err(|_| E::Unavailable)?;
+            crate::matter::erasure::check_pending(tx.db)?;
+            let mut blocked = tx.db.prepare(
+                "SELECT 1 FROM data_migration_markers
+                   WHERE workspace_id = ?1 AND state IN ('copying','quarantined')
+                 UNION ALL
+                 SELECT 1 FROM legacy_map
+                   WHERE workspace_id = ?1 AND disposition = 'unknown'",
+            )?;
+            if blocked.exists(params![scope])? {
+                return Ok(Vec::new());
+            }
+
+            let mut query = tx.db.prepare(
+                "SELECT c.principal, c.operation_id, c.method, COALESCE(c.subject_id, ''),
+                        c.state, x.request_json
+                 FROM control_operations c
+                 LEFT JOIN execution_requests x
+                   ON x.scope = c.scope
+                  AND x.principal = c.principal
+                  AND x.operation_id = c.operation_id
+                 WHERE c.scope = ?1
+                   AND c.state IN ('pending', 'unknown')
+                   AND c.receipt_json IS NULL
+                 ORDER BY c.updated_at_ms ASC",
+            )?;
+            let candidates: Vec<(String, String, String, String, String, Option<String>)> = query
+                .query_map(params![scope], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+
+            let mut reconciled = Vec::new();
+            for (principal, operation_id, method, subject_id, prev_state, request_json) in
+                candidates
+            {
+                if subject_id.is_empty() || active_claim_subjects.contains(&subject_id) {
+                    continue;
+                }
+                // Hard fail-closed guards: never touch any subject with any live or
+                // effect_unknown run, lease, fence, preparation, or unsettled mailbox item.
+                let has_live_activity: bool = tx.db.query_row(
+                    "SELECT
+                        EXISTS(
+                            SELECT 1 FROM matter_runs
+                            WHERE scope = ?1
+                              AND (matter_id = ?2 OR run_id = ?2 OR session_id = ?2)
+                              AND state != 'settled'
+                        )
+                     OR EXISTS(
+                            SELECT 1 FROM matter_run_leases l
+                            JOIN matter_runs r ON r.run_id = l.run_id
+                            WHERE r.scope = ?1
+                              AND (r.matter_id = ?2 OR r.run_id = ?2 OR r.session_id = ?2)
+                              AND l.state = 'active'
+                        )
+                     OR EXISTS(
+                            SELECT 1 FROM worker_fences f
+                            LEFT JOIN matter_runs r ON r.run_id = f.run_id AND r.scope = f.scope
+                            WHERE f.scope = ?1
+                              AND f.fenced = 1
+                              AND (f.run_id = ?2 OR f.session_id = ?2 OR r.matter_id = ?2)
+                        )
+                     OR EXISTS(
+                            SELECT 1 FROM dispatch_preparations
+                            WHERE scope = ?1
+                              AND (matter_id = ?2 OR session_id = ?2 OR run_id = ?2)
+                              AND state IN ('unknown', 'blocked')
+                        )
+                     OR EXISTS(
+                            SELECT 1 FROM worker_mailbox b
+                            LEFT JOIN matter_runs r ON r.run_id = b.run_id AND r.scope = ?1
+                            WHERE (b.matter_id = ?2 OR b.run_id = ?2 OR r.session_id = ?2)
+                              AND b.state IN ('pending', 'leased', 'unknown')
+                        )",
+                    params![scope, &subject_id],
+                    |r| r.get(0),
+                )?;
+                if has_live_activity {
+                    continue;
+                }
+
+                let matter_row: Option<(String, Option<String>)> = tx
+                    .db
+                    .query_row(
+                        "SELECT status, active_run_id FROM matters
+                         WHERE scope = ?1 AND matter_id = ?2",
+                        params![scope, &subject_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+
+                let reason: Option<&'static str> = match matter_row {
+                    Some((ref status, _)) if matches!(status.as_str(), "delivered" | "cancelled") => {
+                        Some("terminal_matter_orphaned_control_op")
+                    }
+                    Some((ref status, None))
+                        if status == "pending"
+                            && matches!(method.as_str(), "dispatch_run" | "project.worker.start") =>
+                    {
+                        let zero_runs_and_preps: bool = tx.db.query_row(
+                            "SELECT NOT EXISTS(
+                                SELECT 1 FROM matter_runs WHERE scope = ?1 AND matter_id = ?2
+                             ) AND NOT EXISTS(
+                                SELECT 1 FROM dispatch_preparations WHERE scope = ?1 AND matter_id = ?2
+                             )",
+                            params![scope, &subject_id],
+                            |r| r.get(0),
+                        )?;
+                        if !zero_runs_and_preps {
+                            None
+                        } else {
+                            let parsed_req = request_json
+                                .as_deref()
+                                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+                            let is_read_only = parsed_req.as_ref().is_some_and(|req| {
+                                matches!(
+                                    req["executionMode"].as_str(),
+                                    Some("read_only_research" | "read_only_review" | "read_only")
+                                ) || req["executionContract"]["accessMode"].as_str()
+                                    == Some("read_only")
+                            });
+                            if is_read_only {
+                                Some("read_only_dispatch_never_started")
+                            } else if method == "project.worker.start" {
+                                Some("orphaned_start_never_prepared")
+                            } else {
+                                Some("orphaned_dispatch_never_prepared")
+                            }
+                        }
+                    }
+                    None if matches!(
+                        method.as_str(),
+                        "project.worker.stop" | "project.worker.abandon" | "stop_run"
+                    ) =>
+                    {
+                        Some("settled_subject_orphaned_stop_op")
+                    }
+                    _ => None,
+                };
+
+                let Some(reason) = reason else {
+                    continue;
+                };
+                let receipt = json!({
+                    "reconciled": true,
+                    "reason": reason,
+                    "previousState": prev_state,
+                    "reconciledAtMs": now_ms,
+                })
+                .to_string();
+                let updated = tx.db.execute(
+                    "UPDATE control_operations
+                     SET state = 'committed', receipt_json = ?1, updated_at_ms = ?2
+                     WHERE scope = ?3 AND principal = ?4 AND operation_id = ?5
+                       AND state IN ('pending', 'unknown')
+                       AND receipt_json IS NULL",
+                    params![receipt, now_ms, scope, &principal, &operation_id],
+                )?;
+                if updated == 1 {
+                    reconciled.push(ReconciledControlOp {
+                        principal,
+                        operation_id,
+                        method,
+                        subject_id,
+                        reason,
+                    });
+                }
+            }
+            Ok(reconciled)
+        })
+    }
 }

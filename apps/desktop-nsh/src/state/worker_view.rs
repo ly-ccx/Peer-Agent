@@ -28,6 +28,25 @@ impl RuntimeBridge {
             live_warning,
         ))
     }
+
+    pub(crate) async fn worker_tail_only(
+        &self,
+        key: crate::rpc::worker_conversation::RunKey,
+        cid: String,
+    ) -> Result<Value, String> {
+        let (rpc, worker) = self
+            .read_client
+            .get()
+            .ok_or_else(|| "尚未连接".to_owned())?;
+        let rpc = rpc.clone();
+        let tail = worker
+            .spawn(async move { key.load_tail_only(&rpc, &cid).await })
+            .await
+            .map_err(|_| "读取中断".to_owned())??;
+        Ok(tail
+            .and_then(|t| serde_json::to_value(t).ok())
+            .unwrap_or(Value::Null))
+    }
     pub(crate) async fn task_patch(&self, request: Value) -> Option<Value> {
         let (rpc, worker) = self.read_client.get()?;
         let rpc = rpc.clone();

@@ -6,10 +6,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::{cell::RefCell, collections::HashSet, rc::Rc, time::Duration};
 
 use nsh_core::{
-    element::{View, input},
+    PointerEvents,
+    element::{Spawned, View, input, timer},
     geometry::px,
     prelude::*,
 };
@@ -36,8 +37,29 @@ pub(crate) const RAIL_WIDTH: f32 = 34.0;
 /// breathing gutter, adding `42pt` over the default `20pt` symmetric padding).
 pub(crate) const SCRUBBER_CONTENT_RIGHT_INSET: f32 = 62.0;
 
+pub(crate) const SCRUBBER_HOVER_DWELL_MS: u64 = 140;
+pub(crate) const SCRUBBER_CLOSE_GRACE_MS: u64 = 110;
+
 #[derive(Clone, Copy)]
 pub(crate) struct ScrubberVisible(pub Memo<bool>);
+
+/// Shared shell-level handle to the active scrubber preview lens state so
+/// `Escape` and clicks outside the center column (sidebar / right panel / header)
+/// dismiss the lens on Frame-0.
+#[derive(Clone, Copy)]
+pub(crate) struct ScrubberLensState {
+    pub open: Signal<bool>,
+    pub inside_press: Signal<bool>,
+}
+
+impl ScrubberLensState {
+    pub fn new() -> Self {
+        Self {
+            open: signal(false),
+            inside_press: signal(false),
+        }
+    }
+}
 
 pub(crate) fn has_scrubber_turns(messages: &History<ConversationMessage>) -> bool {
     let mut count = 0_usize;
@@ -419,7 +441,110 @@ pub fn scrubber_overlay(
         messages.with_untracked(|hist| build_turn_index_iter(hist.iter()))
     });
     let focus = signal(if capture_lens { 13_usize } else { usize::MAX });
-    let hover_open = signal(capture_lens);
+    let shell_lens = use_context::<ScrubberLensState>();
+    let hover_open = shell_lens.map_or_else(|| signal(capture_lens), |s| s.open);
+    if capture_lens {
+        hover_open.set(true);
+    } else if shell_lens.is_some() {
+        hover_open.set(false);
+    }
+    let rail_hovered = signal(false);
+    let lens_hovered = signal(false);
+    let open_timer: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
+    let close_timer: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
+    {
+        let ot = Rc::clone(&open_timer);
+        let ct = Rc::clone(&close_timer);
+        cleanup(move || {
+            if let Some(t) = ot.borrow_mut().take() {
+                t.cancel();
+            }
+            if let Some(t) = ct.borrow_mut().take() {
+                t.cancel();
+            }
+            if !capture_lens {
+                let _ = hover_open.try_set(false);
+            }
+        });
+    }
+
+    let dismiss_lens_now: Rc<dyn Fn()> = {
+        let ot = Rc::clone(&open_timer);
+        let ct = Rc::clone(&close_timer);
+        Rc::new(move || {
+            if let Some(t) = ot.borrow_mut().take() {
+                t.cancel();
+            }
+            if let Some(t) = ct.borrow_mut().take() {
+                t.cancel();
+            }
+            rail_hovered.set(false);
+            lens_hovered.set(false);
+            if !capture_lens {
+                hover_open.set(false);
+            }
+        })
+    };
+
+    let schedule_hover_open: Rc<dyn Fn()> = {
+        let ot = Rc::clone(&open_timer);
+        let ct = Rc::clone(&close_timer);
+        Rc::new(move || {
+            if capture_lens {
+                return;
+            }
+            if let Some(t) = ct.borrow_mut().take() {
+                t.cancel();
+            }
+            if hover_open.get_untracked() {
+                return;
+            }
+            if let Some(t) = ot.borrow_mut().take() {
+                t.cancel();
+            }
+            let slot = Rc::clone(&ot);
+            let task = spawn(async move {
+                timer(Duration::from_millis(SCRUBBER_HOVER_DWELL_MS)).await;
+                if rail_hovered.get_untracked() || lens_hovered.get_untracked() {
+                    let _ = hover_open.try_set(true);
+                }
+                let _ = slot.borrow_mut().take();
+            });
+            *ot.borrow_mut() = Some(task);
+        })
+    };
+
+    let schedule_hover_close: Rc<dyn Fn()> = {
+        let ot = Rc::clone(&open_timer);
+        let ct = Rc::clone(&close_timer);
+        Rc::new(move || {
+            if capture_lens {
+                return;
+            }
+            if let Some(t) = ot.borrow_mut().take() {
+                t.cancel();
+            }
+            if let Some(t) = ct.borrow_mut().take() {
+                t.cancel();
+            }
+            let slot = Rc::clone(&ct);
+            let task = spawn(async move {
+                timer(Duration::from_millis(SCRUBBER_CLOSE_GRACE_MS)).await;
+                if !rail_hovered.get_untracked() && !lens_hovered.get_untracked() {
+                    let _ = hover_open.try_set(false);
+                }
+                let _ = slot.borrow_mut().take();
+            });
+            *ct.borrow_mut() = Some(task);
+        })
+    };
+
+    let mark_inside_press = move || {
+        if let Some(state) = shell_lens {
+            state.inside_press.set(true);
+        }
+    };
+
     let query = signal(if capture_search {
         "Frost".to_owned()
     } else {
@@ -442,7 +567,8 @@ pub fn scrubber_overlay(
         })
     });
 
-    let jump_to_turn = move |turn_idx: usize| {
+    let dismiss_on_jump = Rc::clone(&dismiss_lens_now);
+    let jump_to_turn: Rc<dyn Fn(usize)> = Rc::new(move |turn_idx: usize| {
         let target = turns.with_untracked(|list| list.get(turn_idx).cloned());
         if let Some(entry) = target
             && let Ok(idx_u32) = u32::try_from(entry.message_index)
@@ -450,11 +576,9 @@ pub fn scrubber_overlay(
             focus.set(turn_idx);
             list_ref.scroll_to_index(idx_u32, percentage(0.35), px(0.0), true);
             highlighted_id.set(Some(entry.message_id));
-            if !capture_lens {
-                hover_open.set(false);
-            }
+            dismiss_on_jump();
         }
-    };
+    });
 
     let jump_to_hit = move |hit_idx: usize| {
         let target = hits.with_untracked(|list| list.get(hit_idx).cloned());
@@ -576,30 +700,48 @@ pub fn scrubber_overlay(
         },
     );
 
-    // Right-edge scrubber rail + attached 7-row hover preview lens inside ONE hover
-    // wrapper so moving the pointer from the rail into the lens never flickers or
-    // needs a background timer.
+    // Transparent outside-click dismissal layer mounted ONLY while the preview lens
+    // is open, strictly BEHIND the compact pill & lens card so clicking any blank
+    // canvas area closes the lens on Frame-0.
+    let dismiss_backdrop_cb = Rc::clone(&dismiss_lens_now);
+    let outside_backdrop = when(
+        move || hover_open.get() && !capture_lens,
+        move || {
+            let dismiss = Rc::clone(&dismiss_backdrop_cb);
+            crate::ui::controls::PeerOverlayBackdrop::transparent(move || dismiss())
+                .build()
+                .test_id("scrubber-outside-backdrop")
+                .into_element()
+        },
+    );
+
+    // Right-edge scrubber rail + attached 7-row hover preview lens:
+    // Outer positioning column is strictly `PointerEvents::BoxNone` with ZERO mouse
+    // listeners so empty space above/below the compact pill passes 100% through.
+    let open_for_rail = Rc::clone(&schedule_hover_open);
+    let close_for_rail = Rc::clone(&schedule_hover_close);
+    let jump_for_rail = Rc::clone(&jump_to_turn);
+    let dismiss_for_search = Rc::clone(&dismiss_lens_now);
+    let open_for_lens = Rc::clone(&open_timer);
+    let close_for_lens_cancel = Rc::clone(&close_timer);
+    let close_for_lens = Rc::clone(&schedule_hover_close);
+    let jump_for_lens = Rc::clone(&jump_to_turn);
     let rail_and_lens = when(
         move || turns.with(|t| should_show_scrubber(t.len())),
         move || {
-            let hover_zone = view()
+            let rail_anchor = view()
                 .absolute()
                 .top(px(56.0))
                 .bottom(px(24.0))
                 .right(px(RAIL_RIGHT_INSET))
                 .justify_center()
                 .items_end()
-                .on_mouse_enter(move |_: &nsh_core::MouseEvent| {
-                    if !capture_lens {
-                        hover_open.set(true);
-                    }
-                })
-                .on_mouse_leave(move |_: &nsh_core::MouseEvent| {
-                    if !capture_lens {
-                        hover_open.set(false);
-                    }
-                });
+                .pointer_events(PointerEvents::BoxNone);
 
+            let open_r = Rc::clone(&open_for_rail);
+            let close_r = Rc::clone(&close_for_rail);
+            let jump_r = Rc::clone(&jump_for_rail);
+            let dismiss_s = Rc::clone(&dismiss_for_search);
             let rail = dynamic(move || {
                 let t = theme.get();
                 let p = t.palette();
@@ -638,11 +780,16 @@ pub fn scrubber_overlay(
                         TickTier::Near1 | TickTier::Near2 => p.graphite_soft,
                         _ => p.graphite_mute,
                     };
+                    let jump_tick = Rc::clone(&jump_r);
+                    let open_tick = Rc::clone(&open_r);
                     ticks_col = ticks_col.child(
                         crate::ui::controls::peer_pressable(
                             theme,
                             format!("{}", turn_idx + 1),
-                            move || jump_to_turn(turn_idx),
+                            move || {
+                                mark_inside_press();
+                                jump_tick(turn_idx);
+                            },
                         )
                         .w(px(26.0))
                         .h(px(11.0))
@@ -651,7 +798,8 @@ pub fn scrubber_overlay(
                         .justify_center()
                         .on_mouse_enter(move |_: &nsh_core::MouseEvent| {
                             focus.set(turn_idx);
-                            hover_open.set(true);
+                            rail_hovered.set(true);
+                            open_tick();
                         })
                         .child(
                             view()
@@ -663,7 +811,12 @@ pub fn scrubber_overlay(
                     );
                 }
 
+                let open_pill = Rc::clone(&open_r);
+                let close_pill = Rc::clone(&close_r);
+                let dismiss_on_search = Rc::clone(&dismiss_s);
                 view()
+                    .test_id("scrubber-rail-pill")
+                    .pointer_events(PointerEvents::Auto)
                     .w(px(RAIL_WIDTH))
                     .py(px(8.0))
                     .px(px(3.0))
@@ -673,6 +826,17 @@ pub fn scrubber_overlay(
                     .flex_col()
                     .items_center()
                     .gap(px(8.0))
+                    .on_mouse_up(move |_: &nsh_core::MouseEvent| {
+                        mark_inside_press();
+                    })
+                    .on_mouse_enter(move |_: &nsh_core::MouseEvent| {
+                        rail_hovered.set(true);
+                        open_pill();
+                    })
+                    .on_mouse_leave(move |_: &nsh_core::MouseEvent| {
+                        rail_hovered.set(false);
+                        close_pill();
+                    })
                     .child(crate::ui::controls::icon_button(
                         theme,
                         PeerIconName::Search,
@@ -685,9 +849,12 @@ pub fn scrubber_overlay(
                         },
                         move || s_open,
                         move || {
+                            mark_inside_press();
                             let next = !search_open.get_untracked();
                             search_open.set(next);
-                            if !next {
+                            if next {
+                                dismiss_on_search();
+                            } else {
                                 query.set(String::new());
                                 active_hit.set(None);
                             }
@@ -711,6 +878,10 @@ pub fn scrubber_overlay(
                     )
             });
 
+            let ot_lens = Rc::clone(&open_for_lens);
+            let ct_lens = Rc::clone(&close_for_lens_cancel);
+            let close_l = Rc::clone(&close_for_lens);
+            let jump_l = Rc::clone(&jump_for_lens);
             let lens = when(
                 move || hover_open.get(),
                 move || {
@@ -718,6 +889,10 @@ pub fn scrubber_overlay(
                     let p = t.palette();
                     let hover_bg = p.scrubber_search_btn_hover_bg;
                     let active_bg = p.scrubber_lens_active_bg;
+                    let ot_l = Rc::clone(&ot_lens);
+                    let ct_l = Rc::clone(&ct_lens);
+                    let cl_l = Rc::clone(&close_l);
+                    let jp_l = Rc::clone(&jump_l);
                     dynamic(move || {
                         let rows = turns.get();
                         if rows.is_empty() {
@@ -725,20 +900,42 @@ pub fn scrubber_overlay(
                         }
                         let cur_focus = focus.get().min(rows.len() - 1);
                         let window = lens_window(rows.len(), cur_focus);
+                        let ot_card = Rc::clone(&ot_l);
+                        let ct_card = Rc::clone(&ct_l);
+                        let cl_card = Rc::clone(&cl_l);
                         let mut card = crate::ui::surface_effects::popover(
                             theme,
                             crate::ui::surface_effects::Panel::Search,
                         )
+                        .test_id("scrubber-lens-popover")
+                        .pointer_events(PointerEvents::Auto)
                         .w(px(376.0))
                         .p(px(8.0))
                         .flex_col()
-                        .gap(px(2.0));
+                        .gap(px(2.0))
+                        .on_mouse_up(move |_: &nsh_core::MouseEvent| {
+                            mark_inside_press();
+                        })
+                        .on_mouse_enter(move |_: &nsh_core::MouseEvent| {
+                            lens_hovered.set(true);
+                            if let Some(t) = ot_card.borrow_mut().take() {
+                                t.cancel();
+                            }
+                            if let Some(t) = ct_card.borrow_mut().take() {
+                                t.cancel();
+                            }
+                        })
+                        .on_mouse_leave(move |_: &nsh_core::MouseEvent| {
+                            lens_hovered.set(false);
+                            cl_card();
+                        });
                         for (turn_idx, dist) in window {
                             let Some(entry) = rows.get(turn_idx) else {
                                 continue;
                             };
                             let op = lens_row_opacity(dist);
                             let is_active = dist == 0;
+                            let jump_row = Rc::clone(&jp_l);
                             let mut row = crate::ui::controls::PeerSelectableRow::new(
                                 theme,
                                 crate::ui::controls::RowSurface::Paper,
@@ -746,7 +943,10 @@ pub fn scrubber_overlay(
                             )
                             .selected(is_active)
                             .radius(RADIUS_ROW)
-                            .on_press(move || jump_to_turn(turn_idx))
+                            .on_press(move || {
+                                mark_inside_press();
+                                jump_row(turn_idx);
+                            })
                             .build()
                             .px(px(if is_active { 12.0 } else { 11.0 }))
                             .py(px(match dist {
@@ -832,12 +1032,13 @@ pub fn scrubber_overlay(
                 },
             );
 
-            hover_zone
+            rail_anchor
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
+                        .pointer_events(PointerEvents::BoxNone)
                         .child(lens)
                         .child(rail),
                 )
@@ -845,13 +1046,20 @@ pub fn scrubber_overlay(
         },
     );
 
+    let dismiss_key = Rc::clone(&dismiss_lens_now);
     view()
         .absolute()
         .top(px(0.0))
         .right(px(0.0))
         .bottom(px(0.0))
         .left(px(0.0))
-        .pointer_events(nsh_core::PointerEvents::BoxNone)
+        .pointer_events(PointerEvents::BoxNone)
+        .on_key_down(move |ev: &KeyEvent| {
+            if ev.key.as_str() == "Escape" && hover_open.get_untracked() {
+                dismiss_key();
+            }
+        })
+        .child(outside_backdrop)
         .child(search_pill)
         .child(rail_and_lens)
 }
@@ -993,5 +1201,184 @@ mod tests {
         assert_eq!(cycle_match(Some(0), 2, false), Some(1));
         assert_eq!(cycle_match(Some(1), 2, true), Some(0));
         assert_eq!(cycle_match(None, 0, true), None);
+    }
+
+    #[test]
+    fn r45f_timeline_scrubber_strict_pill_hitbox_and_outside_click_dismiss() {
+        #[component]
+        fn ScrubberHarness() -> impl IntoElement {
+            let theme = signal(FrostTheme::Paper);
+            let strings = UiStrings::for_locale(crate::ui::i18n::Locale::ZhCn);
+            let mut rows = Vec::new();
+            for i in 1..=22 {
+                rows.push(msg(
+                    &format!("u-{i}"),
+                    ConversationRole::User,
+                    &format!("第 {i} 轮：排查消息时间轴悬浮与点击关闭"),
+                    "16:20",
+                ));
+                rows.push(msg(
+                    &format!("a-{i}"),
+                    ConversationRole::Assistant,
+                    &format!("回复 {i}"),
+                    "16:20",
+                ));
+            }
+            let messages: Signal<History<ConversationMessage>> = signal(rows.into());
+            let list_ref = nsh_core::element::element_ref();
+            let highlighted = signal(None::<String>);
+            let search_open = signal(false);
+            let lens_state = ScrubberLensState::new();
+            provide_context(lens_state);
+
+            // Background probes positioned in the SAME right column (right=8, w=34)
+            // strictly ABOVE (top=70) and BELOW (bottom=40) the vertically-centered compact pill,
+            // plus a blank canvas probe on the left side.
+            view()
+                .w_full()
+                .h_full()
+                .relative()
+                .on_key_down(move |ev: &KeyEvent| {
+                    if ev.key.as_str() == "Escape" && lens_state.open.get_untracked() {
+                        lens_state.open.set(false);
+                    }
+                })
+                .child(view().test_id("blank-chat-canvas").absolute().inset_0())
+                .child(
+                    view()
+                        .test_id("scrubber-col-empty-above")
+                        .absolute()
+                        .top(px(70.0))
+                        .right(px(RAIL_RIGHT_INSET))
+                        .w(px(RAIL_WIDTH))
+                        .h(px(28.0)),
+                )
+                .child(
+                    view()
+                        .test_id("scrubber-col-empty-below")
+                        .absolute()
+                        .bottom(px(40.0))
+                        .right(px(RAIL_RIGHT_INSET))
+                        .w(px(RAIL_WIDTH))
+                        .h(px(28.0)),
+                )
+                .child(scrubber_overlay(
+                    theme,
+                    strings,
+                    messages,
+                    list_ref,
+                    highlighted,
+                    search_open,
+                ))
+        }
+
+        let mut cfg =
+            nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<ScrubberHarness>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.environment.os_version = (26, 0);
+        cfg.viewport = nsh_core::geometry::size(px(1100.0), px(820.0));
+        cfg.clock = nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = nsh_testing::Headless::start(cfg).unwrap();
+        app.set_viewport(nsh_core::geometry::size(px(1100.0), px(820.0)))
+            .unwrap();
+        app.wait_for("id:scrubber-rail-pill").unwrap();
+
+        // 1. Assert compact pill geometry (never full-height column!).
+        let pill_bounds = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("scrubber-rail-pill"))
+            .expect("compact scrubber pill must exist")
+            .bounds;
+        assert!(
+            pill_bounds.size.height.0 < 820.0 * 0.65,
+            "scrubber pill must be compact fit-content, got height={}",
+            pill_bounds.size.height.0
+        );
+        // Verify our empty-above & empty-below column probes sit strictly outside pill vertical span!
+        let above_bounds = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("scrubber-col-empty-above"))
+            .unwrap()
+            .bounds;
+        let below_bounds = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("scrubber-col-empty-below"))
+            .unwrap()
+            .bounds;
+        assert!(
+            above_bounds.origin.y.0 + above_bounds.size.height.0 + 30.0 <= pill_bounds.origin.y.0,
+            "above probe must be >= 30pt above pill top"
+        );
+        assert!(
+            below_bounds.origin.y.0 >= pill_bounds.origin.y.0 + pill_bounds.size.height.0 + 30.0,
+            "below probe must be >= 30pt below pill bottom"
+        );
+
+        // 2. Hover empty column space above AND below the pill past dwell time -> lens MUST NOT open!
+        app.hover("id:scrubber-col-empty-above").unwrap();
+        app.wait(Duration::from_millis(SCRUBBER_HOVER_DWELL_MS + 120))
+            .unwrap();
+        assert!(
+            !app.shows("id:scrubber-lens-popover"),
+            "hovering empty space above the scrubber pill must NOT open the preview lens"
+        );
+        app.hover("id:scrubber-col-empty-below").unwrap();
+        app.wait(Duration::from_millis(SCRUBBER_HOVER_DWELL_MS + 120))
+            .unwrap();
+        assert!(
+            !app.shows("id:scrubber-lens-popover"),
+            "hovering empty space below the scrubber pill must NOT open the preview lens"
+        );
+
+        // 3. Hover the compact pill itself: stays closed during quick sweep (< dwell), opens after dwell!
+        app.hover("id:scrubber-rail-pill").unwrap();
+        app.wait(Duration::from_millis(50)).unwrap();
+        assert!(
+            !app.shows("id:scrubber-lens-popover"),
+            "fast horizontal sweep (< 140ms dwell) must NOT flash open the preview lens"
+        );
+        app.wait(Duration::from_millis(SCRUBBER_HOVER_DWELL_MS))
+            .unwrap();
+        app.wait_for("id:scrubber-lens-popover").unwrap();
+
+        let lens_bounds = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("scrubber-lens-popover"))
+            .expect("preview lens must be visible")
+            .bounds;
+        assert!(lens_bounds.origin.x.0 > 200.0);
+
+        // 4. Click outside blank area strictly outside both pill_bounds and lens_bounds -> Frame-0 dismiss!
+        app.press_at(
+            "id:scrubber-outside-backdrop",
+            nsh_core::geometry::point(px(120.0), px(200.0)),
+        )
+        .unwrap();
+        assert!(
+            !app.shows("id:scrubber-lens-popover"),
+            "clicking outside blank area must immediately dismiss the preview lens"
+        );
+
+        // 5. Re-open by hovering pill, then press Escape -> Frame-0 dismiss!
+        app.hover("id:blank-chat-canvas").unwrap();
+        app.wait(Duration::from_millis(SCRUBBER_CLOSE_GRACE_MS + 30))
+            .unwrap();
+        app.hover("id:scrubber-rail-pill").unwrap();
+        app.wait(Duration::from_millis(SCRUBBER_HOVER_DWELL_MS + 60))
+            .unwrap();
+        app.wait_for("id:scrubber-lens-popover").unwrap();
+        app.press_key("Escape").unwrap();
+        assert!(
+            !app.shows("id:scrubber-lens-popover"),
+            "pressing Escape must immediately dismiss the preview lens"
+        );
     }
 }

@@ -33,7 +33,7 @@ pub(crate) fn copy_button(
         Action::Copy(Box::new(move || content.clone())),
     )
 }
-pub(super) fn quote_button(
+pub(crate) fn quote_button(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     mut quote: QuoteReference,

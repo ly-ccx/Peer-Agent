@@ -32,8 +32,17 @@ pub use detail_view::{MatterDetailCallbacks, matter_detail_card};
 pub use focus_slot::{DeliveryReviewKind, MatterFocusSlot, select_matter_focus_slot};
 pub use task_workspace::{TaskWorkspaceCallbacks, task_workspace_card};
 
+/// Live signal for the active `MatterDetailSnapshot` passed into `task_workspace_card`
+/// so header status capsules and the optional detail drawer update in-place without
+/// unmounting `task_workspace_card` or `worker_stream::live` on every step update.
+#[derive(Clone, Copy)]
+pub(crate) struct MatterDetailSignal(pub Option<Signal<Option<crate::rpc::MatterDetailSnapshot>>>);
+
 pub(crate) mod fixture;
 pub(crate) mod matter_composer;
 mod worker_stream;
 mod worker_tool;
 mod worker_transcript;
+
+#[cfg(test)]
+pub(crate) use worker_stream::{TestTranscriptOverride, WorkerMountProbe};

@@ -341,6 +341,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let fields = super::runtime_fields::RuntimeFields::new(&initial);
     provide_context(fields);
     let notice_bus = super::controls::NoticeBus::provide();
+    let scrubber_lens = super::conversation::scrubber::ScrubberLensState::new();
+    provide_context(scrubber_lens);
     {
         let last_review_seq = signal(0u64);
         effect(move || {
@@ -431,6 +433,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     });
     let workbench_tab = signal(WorkbenchTabId::Files);
     let workbench_doc_mode = signal(DocumentViewMode::Diff);
+    let highlighted_matter_id = signal(Option::<String>::None);
     let links_bridge = bridge.clone();
     let link_generation = signal(0u64);
     let local_link = super::action_feedback::LocalLink(Rc::new(move |raw| {
@@ -448,6 +451,200 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         let b = links_bridge.clone();
         let gen_id = link_generation.get_untracked().wrapping_add(1);
         link_generation.set(gen_id);
+        if let Some(internal) = crate::state::workspace_link::parse_internal_link(&raw) {
+            let ws_open = ws.clone();
+            let b_open = b.clone();
+            let open_matter_or_run =
+                move |snap: &RuntimeSnapshot, mid: String, run_hint: Option<String>| {
+                    if let Some(target_run) = run_hint {
+                        if let Some(detail) = snap
+                            .matter_details
+                            .get(&mid)
+                            .filter(|d| d.workspace_id == ws_open)
+                            && let Some(run) = detail
+                                .runs
+                                .iter()
+                                .find(|r| r.run_id == target_run || r.session_id == target_run)
+                        {
+                            let route_key = run.route_key(&ws_open);
+                            right_route.set(RightPanelRoute::MatterDetail(mid.clone()));
+                            task_workspace.set(Some(TaskWorkspaceTarget::MatterRun {
+                                matter_id: mid.clone(),
+                                route_key,
+                            }));
+                            work_panel_open.set(true);
+                            highlighted_matter_id.set(Some(mid.clone()));
+                            b_open.send_worker_command(AppCommand::LoadMatterDetail {
+                                workspace_id: ws_open.clone(),
+                                matter_id: mid,
+                            });
+                            return;
+                        }
+                        if let Some(worker) = snap
+                            .bots
+                            .iter()
+                            .find(|bot| bot.workspace_id == ws_open)
+                            .and_then(|bot| {
+                                bot.active_workers
+                                    .iter()
+                                    .find(|w| w.run_id == target_run || w.session_id == target_run)
+                            })
+                        {
+                            let route_key = crate::rpc::matter::worker_route_key(
+                                &ws_open,
+                                &worker.session_id,
+                                worker.follow_up_epoch,
+                                &worker.run_id,
+                            );
+                            right_route.set(RightPanelRoute::MatterDetail(mid.clone()));
+                            task_workspace.set(Some(TaskWorkspaceTarget::MatterRun {
+                                matter_id: mid.clone(),
+                                route_key,
+                            }));
+                            work_panel_open.set(true);
+                            highlighted_matter_id.set(Some(mid.clone()));
+                            b_open.send_worker_command(AppCommand::LoadMatterDetail {
+                                workspace_id: ws_open.clone(),
+                                matter_id: mid,
+                            });
+                            return;
+                        }
+                    }
+                    task_workspace.set(None);
+                    right_route.set(RightPanelRoute::MatterDetail(mid.clone()));
+                    work_panel_open.set(true);
+                    highlighted_matter_id.set(Some(mid.clone()));
+                    b_open.send_worker_command(AppCommand::LoadMatterDetail {
+                        workspace_id: ws_open.clone(),
+                        matter_id: mid,
+                    });
+                };
+            match internal {
+                crate::state::workspace_link::InternalLinkTarget::MatterById {
+                    matter_id,
+                    run_id,
+                } => {
+                    open_matter_or_run(&snap, matter_id, run_id);
+                    return;
+                }
+                crate::state::workspace_link::InternalLinkTarget::MatterByNumber {
+                    number,
+                    run_id,
+                } => {
+                    let cached_id = snap
+                        .projections
+                        .get(&ws)
+                        .and_then(|p| p.items.iter().find(|m| m.number == Some(number)))
+                        .map(|m| m.matter_id.clone())
+                        .or_else(|| {
+                            snap.matter_details
+                                .values()
+                                .find(|d| d.workspace_id == ws && u64::from(d.number) == number)
+                                .map(|d| d.matter_id.clone())
+                        });
+                    if let Some(mid) = cached_id {
+                        open_matter_or_run(&snap, mid, run_id);
+                        return;
+                    }
+                    let b_lookup = b.clone();
+                    let ws_lookup = ws.clone();
+                    let _lookup = spawn(async move {
+                        let Some(mid) = b_lookup
+                            .resolve_matter_id_by_number(ws_lookup, number)
+                            .await
+                        else {
+                            return super::action_feedback::notice(
+                                &b_lookup,
+                                &format!("未找到任务 #{number}，请检查链接。"),
+                                &format!("Task #{number} was not found."),
+                            );
+                        };
+                        if link_generation.try_get() != Some(gen_id)
+                            || selection.try_get() != Some(sel)
+                        {
+                            return;
+                        }
+                        let fresh = b_lookup.snapshot();
+                        open_matter_or_run(&fresh, mid, run_id);
+                    });
+                    return;
+                }
+                crate::state::workspace_link::InternalLinkTarget::RunById { run_id } => {
+                    if let Some((mid, route_key)) = snap
+                        .matter_details
+                        .values()
+                        .filter(|d| d.workspace_id == ws)
+                        .find_map(|d| {
+                            d.runs
+                                .iter()
+                                .find(|r| r.run_id == run_id || r.session_id == run_id)
+                                .map(|r| (d.matter_id.clone(), r.route_key(&ws)))
+                        })
+                    {
+                        right_route.set(RightPanelRoute::MatterDetail(mid.clone()));
+                        task_workspace.set(Some(TaskWorkspaceTarget::MatterRun {
+                            matter_id: mid.clone(),
+                            route_key,
+                        }));
+                        work_panel_open.set(true);
+                        highlighted_matter_id.set(Some(mid.clone()));
+                        b.send_worker_command(AppCommand::LoadMatterDetail {
+                            workspace_id: ws.clone(),
+                            matter_id: mid,
+                        });
+                        return;
+                    }
+                    if let Some(worker) = snap
+                        .bots
+                        .iter()
+                        .find(|bot| bot.workspace_id == ws)
+                        .and_then(|bot| {
+                            bot.active_workers
+                                .iter()
+                                .find(|w| w.run_id == run_id || w.session_id == run_id)
+                        })
+                    {
+                        if let Some(mid) = worker.matter_id.clone().filter(|s| !s.is_empty()) {
+                            let route_key = crate::rpc::matter::worker_route_key(
+                                &ws,
+                                &worker.session_id,
+                                worker.follow_up_epoch,
+                                &worker.run_id,
+                            );
+                            right_route.set(RightPanelRoute::MatterDetail(mid.clone()));
+                            task_workspace.set(Some(TaskWorkspaceTarget::MatterRun {
+                                matter_id: mid.clone(),
+                                route_key,
+                            }));
+                            work_panel_open.set(true);
+                            highlighted_matter_id.set(Some(mid.clone()));
+                            b.send_worker_command(AppCommand::LoadMatterDetail {
+                                workspace_id: ws.clone(),
+                                matter_id: mid,
+                            });
+                            return;
+                        }
+                        task_workspace.set(Some(TaskWorkspaceTarget::StandaloneWorker {
+                            workspace_id: ws.clone(),
+                            session_id: worker.session_id.clone(),
+                            follow_up_epoch: worker.follow_up_epoch,
+                            worker_conversation_id: worker.worker_conversation_id.clone(),
+                            title: worker.title.clone(),
+                            runtime_id: worker.runtime_id.clone(),
+                            model_id: worker.model_id.clone(),
+                            status: worker.status.clone(),
+                        }));
+                        work_panel_open.set(true);
+                        return;
+                    }
+                    return super::action_feedback::notice(
+                        &b,
+                        "未找到该执行线程，可能已归档或尚未加载。",
+                        "Execution thread was not found.",
+                    );
+                }
+            }
+        }
         let _job = spawn(async move {
             let route = right_route.get_untracked();
             let active_task = task_workspace.get_untracked();
@@ -554,7 +751,6 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let show_canvas = signal(false);
     let pin_order = signal(initial_pins);
     let expanded_subtasks = signal(HashSet::<String>::new());
-    let highlighted_matter_id = signal(Option::<String>::None);
     let peek_state = signal(RosterPeekState::new());
     let peek_anchor = signal(52f32);
     let peek_position = PeekPosition::new(peek_anchor);
@@ -1565,11 +1761,22 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                     capabilities_open.set(false);
                 } else if bot_drawer_open.get_untracked() {
                     bot_drawer_open.set(false);
+                } else if scrubber_lens.open.get_untracked() {
+                    scrubber_lens.open.set(false);
+                } else if notice_bus.current().with_untracked(Option::is_some) {
+                    notice_bus.clear();
                 } else if wide.get_untracked() {
                     wide.set(false);
                 } else if task_workspace.get_untracked().is_some() {
                     task_workspace.set(None);
                 }
+            }
+        })
+        .on_mouse_up(move |_: &nsh_core::MouseEvent| {
+            if scrubber_lens.inside_press.get_untracked() {
+                scrubber_lens.inside_press.set(false);
+            } else if scrubber_lens.open.get_untracked() {
+                scrubber_lens.open.set(false);
             }
         })
         // Lifetime-persistent steady-state three-pane shell: once `boot.ready` flips
@@ -3489,120 +3696,153 @@ pub(super) fn right_panel_host(
                     .or_else(|| snap.matter_details.get(&matter_id).cloned());
                 let fallback_session_run = signal(None::<crate::rpc::MatterRunItem>);
                 let fallback_requested = signal(false);
+                let ws_for_key = ws_owned.clone();
+                let run_id_for_key = run_id.clone();
+                let fallback_detail_for_key = fallback_detail.clone();
+                let b_key = b_task.clone();
+                // Structural mount gate (Fix 8 Layer 1): ONLY remount `task_workspace_card`
+                // when `(matter_id, route_key)` availability actually changes — NEVER on
+                // routine `detail_sig` step/status/timer updates!
+                let mount_key = computed(move || {
+                    let detail_opt = detail_sig
+                        .as_ref()
+                        .and_then(Signal::get)
+                        .or_else(|| fallback_detail_for_key.clone())
+                        .filter(|d| d.workspace_id == ws_for_key);
+                    let matched = detail_opt.as_ref().and_then(|detail| {
+                        detail
+                            .runs
+                            .iter()
+                            .find(|r| {
+                                r.route_key(&ws_for_key) == run_id_for_key
+                                    || (b_key.is_embedded_capture()
+                                        && run_id_for_key == "capture-run"
+                                        && r.session_id == "r28-run")
+                            })
+                            .map(|r| r.route_key(&ws_for_key))
+                            .or_else(|| {
+                                fallback_session_run.get().map(|r| r.route_key(&ws_for_key))
+                            })
+                    });
+                    if let Some(detail) = detail_opt.as_ref()
+                        && matched.is_none()
+                        && !fallback_requested.get_untracked()
+                        && let Some(summary) = detail.worker_runs.iter().find(|w| {
+                            crate::rpc::matter::worker_route_key(
+                                &ws_for_key,
+                                &w.session_id,
+                                w.follow_up_epoch,
+                                &w.run_id,
+                            ) == run_id_for_key
+                        })
+                    {
+                        fallback_requested.set(true);
+                        fallback_session_run.set(Some(crate::rpc::MatterRunItem {
+                            run_id: summary.run_id.clone(),
+                            session_id: summary.session_id.clone(),
+                            follow_up_epoch: summary.follow_up_epoch,
+                            worker_conversation_id: summary.worker_conversation_id.clone(),
+                            role_label: summary.title.clone(),
+                            state: summary.status.clone(),
+                            host_status: summary.host_status.clone(),
+                            executor_kind: summary.runtime_id.clone(),
+                            model: summary.model_id.clone(),
+                            effort: summary.reasoning_effort.clone(),
+                            is_read_only: summary.is_read_only,
+                            ..Default::default()
+                        }));
+                    }
+                    detail_opt
+                        .zip(matched)
+                        .map(|(detail, rk)| (detail.matter_id, rk))
+                });
                 return view()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
                     .flex_row()
                     .child(dynamic(move || {
-                        let detail_opt = detail_sig
-                            .as_ref()
-                            .and_then(Signal::get)
-                            .or_else(|| fallback_detail.clone())
-                            .filter(|d| d.workspace_id == ws_owned);
-                        let matched_run = detail_opt.as_ref().and_then(|detail| {
-                            detail
-                                .runs
-                                .iter()
-                                .find(|r| {
-                                    r.route_key(&ws_owned) == run_id
-                                        || (b_task.is_embedded_capture()
-                                            && run_id == "capture-run"
-                                            && r.session_id == "r28-run")
-                                })
-                                .cloned()
-                                .or_else(|| fallback_session_run.get())
-                        });
-                        if let Some(detail) = detail_opt.as_ref()
-                            && matched_run.is_none()
-                            && !fallback_requested.get_untracked()
-                            && let Some(summary) = detail.worker_runs.iter().find(|w| {
-                                crate::rpc::matter::worker_route_key(
-                                    &ws_owned,
-                                    &w.session_id,
-                                    w.follow_up_epoch,
-                                    &w.run_id,
-                                ) == run_id
-                            })
-                        {
-                            fallback_requested.set(true);
-                            // Hydrate exact RunKey straight into `task_workspace_card`, whose
-                            // mounted `worker_stream::live` executes verified `ProjectBotGetSession`
-                            // + history + stream reattach without stalling on the loading screen.
-                            fallback_session_run.set(Some(crate::rpc::MatterRunItem {
-                                run_id: summary.run_id.clone(),
-                                session_id: summary.session_id.clone(),
-                                follow_up_epoch: summary.follow_up_epoch,
-                                worker_conversation_id: summary.worker_conversation_id.clone(),
-                                role_label: summary.title.clone(),
-                                state: summary.status.clone(),
-                                host_status: summary.host_status.clone(),
-                                executor_kind: summary.runtime_id.clone(),
-                                model: summary.model_id.clone(),
-                                effort: summary.reasoning_effort.clone(),
-                                is_read_only: summary.is_read_only,
-                                ..Default::default()
-                            }));
-                        }
-                        if let Some(detail) = detail_opt
-                            && let Some(run) = matched_run
-                        {
-                            let back_mid = matter_id.clone();
-                            let back_mid_close = matter_id.clone();
-                            let diff_mid = matter_id.clone();
-                            let diff_run = run_id.clone();
-                            let cbs = build_matter_detail_callbacks(
-                                &detail,
-                                b_task.clone(),
-                                right_route,
-                                task_workspace,
-                                workbench_tab,
-                                workbench_doc_mode,
-                                work_panel_open,
-                                strings,
-                            );
-                            return task_workspace_card(
-                                theme,
-                                locale,
-                                &detail,
-                                &run,
-                                &ws_path_owned,
-                                airspace,
-                                cbs,
-                                TaskWorkspaceCallbacks {
-                                    bot_name: bots_for_name
-                                        .iter()
-                                        .find(|b| b.workspace_id == detail.workspace_id)
-                                        .map(|b| b.display_name().to_owned())
-                                        .unwrap_or_else(|| "Bot".into()),
-                                    on_back_to_matter: Rc::new(move || {
-                                        task_workspace.set(None);
-                                        wide.set(false);
-                                        right_route
-                                            .set(RightPanelRoute::MatterDetail(back_mid.clone()));
-                                        work_panel_open.set(true);
-                                    }),
-                                    on_close_panel: Rc::new(move || {
-                                        task_workspace.set(None);
-                                        wide.set(false);
-                                        right_route.set(RightPanelRoute::MatterDetail(
-                                            back_mid_close.clone(),
-                                        ));
-                                        work_panel_open.set(true);
-                                    }),
-                                    on_open_diff_in_workbench: Rc::new(move |file| {
-                                        task_workspace.set(None);
-                                        right_route.set(RightPanelRoute::MatterChanges {
-                                            matter_id: diff_mid.clone(),
-                                            run_id: Some(diff_run.clone()),
-                                            file,
-                                        });
-                                    }),
-                                    on_open_target: Some(super::action_feedback::open_target(
-                                        b_task.clone(),
-                                    )),
-                                },
-                            );
+                        if mount_key.get().is_some() {
+                            let detail_opt = detail_sig
+                                .as_ref()
+                                .and_then(Signal::get_untracked)
+                                .or_else(|| fallback_detail.clone())
+                                .filter(|d| d.workspace_id == ws_owned);
+                            let matched_run = detail_opt.as_ref().and_then(|detail| {
+                                detail
+                                    .runs
+                                    .iter()
+                                    .find(|r| {
+                                        r.route_key(&ws_owned) == run_id
+                                            || (b_task.is_embedded_capture()
+                                                && run_id == "capture-run"
+                                                && r.session_id == "r28-run")
+                                    })
+                                    .cloned()
+                                    .or_else(|| fallback_session_run.get_untracked())
+                            });
+                            if let Some(detail) = detail_opt
+                                && let Some(run) = matched_run
+                            {
+                                provide_context(super::matter::MatterDetailSignal(detail_sig));
+                                let back_mid = matter_id.clone();
+                                let back_mid_close = matter_id.clone();
+                                let diff_mid = matter_id.clone();
+                                let diff_run = run_id.clone();
+                                let cbs = build_matter_detail_callbacks(
+                                    &detail,
+                                    b_task.clone(),
+                                    right_route,
+                                    task_workspace,
+                                    workbench_tab,
+                                    workbench_doc_mode,
+                                    work_panel_open,
+                                    strings,
+                                );
+                                return task_workspace_card(
+                                    theme,
+                                    locale,
+                                    &detail,
+                                    &run,
+                                    &ws_path_owned,
+                                    airspace,
+                                    cbs,
+                                    TaskWorkspaceCallbacks {
+                                        bot_name: bots_for_name
+                                            .iter()
+                                            .find(|b| b.workspace_id == detail.workspace_id)
+                                            .map(|b| b.display_name().to_owned())
+                                            .unwrap_or_else(|| "Bot".into()),
+                                        on_back_to_matter: Rc::new(move || {
+                                            task_workspace.set(None);
+                                            wide.set(false);
+                                            right_route.set(RightPanelRoute::MatterDetail(
+                                                back_mid.clone(),
+                                            ));
+                                            work_panel_open.set(true);
+                                        }),
+                                        on_close_panel: Rc::new(move || {
+                                            task_workspace.set(None);
+                                            wide.set(false);
+                                            right_route.set(RightPanelRoute::MatterDetail(
+                                                back_mid_close.clone(),
+                                            ));
+                                            work_panel_open.set(true);
+                                        }),
+                                        on_open_diff_in_workbench: Rc::new(move |file| {
+                                            task_workspace.set(None);
+                                            right_route.set(RightPanelRoute::MatterChanges {
+                                                matter_id: diff_mid.clone(),
+                                                run_id: Some(diff_run.clone()),
+                                                file,
+                                            });
+                                        }),
+                                        on_open_target: Some(super::action_feedback::open_target(
+                                            b_task.clone(),
+                                        )),
+                                    },
+                                );
+                            }
                         }
                         // Never fall back to a 352pt work_panel_card while MainStage takeover is active.
                         let back_mid = matter_id.clone();
@@ -4033,4 +4273,152 @@ fn project_chat_links_and_composer_share_workspace_even_without_cached_path() {
         assert_eq!(active_bot(&snap, &sel).unwrap().workspace_id, "repo");
     }
     assert!(link_workspace(&snap, &Some(RosterSelection::Bot("missing".into()))).is_none());
+}
+
+#[test]
+fn r45f_chat_matter_link_click_opens_detail_with_zero_error_toast() {
+    #[component]
+    fn ShellLinkHarness() -> impl IntoElement {
+        let bridge = RuntimeBridge::new_isolated();
+        let mid_88 = "31a7a66a-b1e3-4a7d-b992-220bb3812f62".to_owned();
+        let mid_87 = "1ecc5fe1-35db-4904-9f94-ddfad04ac7b3".to_owned();
+        let mut snap = RuntimeSnapshot {
+            ready: true,
+            connected: true,
+            locale: "zh-CN".into(),
+            ..Default::default()
+        };
+        snap.bots.push(BotListItem {
+            workspace_id: "ws-dapi".into(),
+            bot_id: "bot-dapi".into(),
+            name: Some("大皮".into()),
+            path: "/tmp/Peer-Agent".into(),
+            logical_conversation_id: "conv-dapi".into(),
+            ..Default::default()
+        });
+        snap.conversations.insert(
+            "ws-dapi".into(),
+            crate::state::ConversationThreadState {
+                logical_conversation_id: "conv-dapi".into(),
+                messages: vec![crate::rpc::ConversationMessage {
+                    id: "msg-1538".into(),
+                    role: crate::rpc::ConversationRole::Assistant,
+                    content: format!(
+                        "[重新启动修复工作](matter:{mid_88})\n\n[#87 系统级排查](#87)"
+                    ),
+                    ..Default::default()
+                }]
+                .into(),
+                ..Default::default()
+            },
+        );
+        snap.projections.insert(
+            "ws-dapi".into(),
+            crate::rpc::ProjectionSnapshot {
+                items: vec![
+                    crate::rpc::MatterProjectionItem {
+                        matter_id: mid_88.clone(),
+                        number: Some(88),
+                        title: "承接 #86 修复失败消息排序和移除".into(),
+                        presentation: Some(crate::rpc::MatterPresentationV1 {
+                            phase: crate::rpc::MatterPresentationPhase::Running,
+                            badge_label: crate::rpc::LocalizedText::new("执行中", "Running"),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    crate::rpc::MatterProjectionItem {
+                        matter_id: mid_87.clone(),
+                        number: Some(87),
+                        title: "追查任务列表与详情状态冲突及多次执行中断".into(),
+                        presentation: Some(crate::rpc::MatterPresentationV1 {
+                            phase: crate::rpc::MatterPresentationPhase::Queued,
+                            badge_label: crate::rpc::LocalizedText::new("未启动", "Not started"),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        snap.matter_details.insert(
+            mid_88.clone(),
+            crate::rpc::MatterDetailSnapshot {
+                workspace_id: "ws-dapi".into(),
+                matter_id: mid_88.clone(),
+                number: 88,
+                title: "承接 #86 修复失败消息排序和移除".into(),
+                goal: "承接 #86 未启动的聊天时间线修复".into(),
+                status: "in_progress".into(),
+                ..Default::default()
+            },
+        );
+        snap.matter_details.insert(
+            mid_87.clone(),
+            crate::rpc::MatterDetailSnapshot {
+                workspace_id: "ws-dapi".into(),
+                matter_id: mid_87.clone(),
+                number: 87,
+                title: "追查任务列表与详情状态冲突及多次执行中断".into(),
+                goal: "排查状态冲突".into(),
+                status: "pending".into(),
+                ..Default::default()
+            },
+        );
+        bridge.update_snapshot(|s| *s = snap.clone());
+        let theme = signal(FrostTheme::Paper);
+        provide_context(bridge.clone());
+        let props = ShellProps {
+            initial_snapshot: Some(snap),
+            initial_work_panel_open: false,
+            shared_theme: Some(theme),
+            subscribe_bridge: false,
+            ..Default::default()
+        };
+        peer_shell_with_bridge(props, bridge)
+    }
+
+    let root = nsh_testing::windowed_root::<ShellLinkHarness>();
+    let mut cfg = nsh_engine::EngineConfig::new(root);
+    cfg.viewport = nsh_core::geometry::size(px(1280.0), px(860.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.set_viewport(nsh_core::geometry::size(px(1280.0), px(860.0)))
+        .unwrap();
+    app.wait_for("重新启动修复工作").unwrap();
+    // Click `matter:<uuid>` link directly via real TextView link hit-test!
+    app.press("重新启动修复工作").unwrap();
+    app.wait_for("#88 承接 #86 修复失败消息排序和移除").unwrap();
+    assert!(
+        !app.shows("该文件不在当前助手绑定的工作区目录内，无法直接打开。"),
+        "matter: link must route in-app with zero out-of-workspace error toast"
+    );
+    assert!(
+        !app.shows("id:peer-feedback-toast"),
+        "zero toast should appear on valid matter: link click"
+    );
+    // Also click `#87` number-ref link and assert it navigates cleanly to #87 with zero toast!
+    app.press("#87 系统级排查").unwrap();
+    app.wait_for("#87 追查任务列表与详情状态冲突及多次执行中断")
+        .unwrap();
+    assert!(!app.shows("id:peer-feedback-toast"));
+    // Also verify composer placeholder sits clear of x=0 caret!
+    let editor_node = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("message-editor"))
+        .expect("composer editor must exist");
+    let ph_node = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("message-editor-placeholder"))
+        .expect("composer placeholder overlay must exist");
+    assert!(
+        ph_node.bounds.origin.x.0 >= editor_node.bounds.origin.x.0 + 5.0,
+        "placeholder must be offset >= 5pt right of editor x=0 caret: editor_x={}, ph_x={}",
+        editor_node.bounds.origin.x.0,
+        ph_node.bounds.origin.x.0
+    );
 }

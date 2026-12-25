@@ -25,6 +25,7 @@ use std::{
 mod legacy_claims;
 mod zero_effect;
 pub use zero_effect::AutoResolvedGrant;
+pub(crate) use zero_effect::collect_active_claim_subjects_fail_closed;
 
 pub const OBLIGATION_FORMAT_VERSION: u64 = 11;
 pub const OBLIGATION_GRANT_TTL_MS: i64 = 15 * 60 * 1000;
@@ -1033,7 +1034,7 @@ impl<'a> ExecutionObligationService<'a> {
             .take(200)
             .collect();
 
-        json!({
+        let mut view = json!({
             "sessionId": session_id,
             "planId": plan_id,
             "operationId": operation_id,
@@ -1069,7 +1070,22 @@ impl<'a> ExecutionObligationService<'a> {
             "disposition": disposition,
             "controlRevision": control_rev,
             "claimRevision": first_claim.and_then(|c| c["revision"].as_u64()).unwrap_or(0),
-        })
+        });
+        if !view["classes"].as_array().is_none_or(Vec::is_empty)
+            && let Some(reason) = zero_effect::classify_zero_effect_inspect_item(
+                self.data_home,
+                workspace_id,
+                &view,
+                plan,
+            )
+        {
+            view["classes"] = json!([]);
+            view["allowedActions"] = json!([]);
+            view["closeClaimAvailable"] = json!(false);
+            view["zeroEffectSettled"] = json!(true);
+            view["zeroEffectReason"] = json!(reason);
+        }
+        view
     }
 
     async fn live_proof_for_plan(&self, plan: &Value, coord_state: &Value) -> String {

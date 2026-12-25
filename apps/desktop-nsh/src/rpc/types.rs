@@ -316,7 +316,23 @@ impl From<&peer_contract::projection::MatterProjectionV2> for MatterProjectionIt
 }
 impl ProjectionSnapshot {
     pub fn active_items(&self) -> Vec<&MatterProjectionItem> {
-        self.items.iter().filter(|m| m.is_active()).collect()
+        let mut rows: Vec<&MatterProjectionItem> =
+            self.items.iter().filter(|m| m.is_active()).collect();
+        rows.sort_by(|a, b| {
+            let tier =
+                |item: &MatterProjectionItem| match item.presentation.as_ref().map(|p| p.phase) {
+                    Some(MatterPresentationPhase::NeedsUser) => 0u8,
+                    Some(MatterPresentationPhase::Running | MatterPresentationPhase::Settling) => {
+                        1u8
+                    }
+                    Some(MatterPresentationPhase::Queued) => 2u8,
+                    _ => 3u8,
+                };
+            tier(a)
+                .cmp(&tier(b))
+                .then_with(|| b.number.unwrap_or(0).cmp(&a.number.unwrap_or(0)))
+        });
+        rows
     }
 
     pub fn archived_count(&self) -> usize {
@@ -492,5 +508,34 @@ mod tone_tests {
             ..Default::default()
         };
         assert_eq!(failed.tone(), StatusTone::Error);
+    }
+
+    #[test]
+    fn r45f_active_items_pins_needs_user_then_running_then_queued_newest_first() {
+        let mk = |id: &str, num: u64, phase: MatterPresentationPhase| MatterProjectionItem {
+            matter_id: id.into(),
+            number: Some(num),
+            presentation: Some(MatterPresentationV1 {
+                phase,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let snap = ProjectionSnapshot {
+            items: vec![
+                mk("m86", 86, MatterPresentationPhase::Queued),
+                mk("m87", 87, MatterPresentationPhase::Queued),
+                mk("m88", 88, MatterPresentationPhase::Running),
+                mk("m80", 80, MatterPresentationPhase::NeedsUser),
+                mk("m89", 89, MatterPresentationPhase::Done),
+            ],
+            ..Default::default()
+        };
+        let ordered: Vec<&str> = snap
+            .active_items()
+            .into_iter()
+            .map(|m| m.matter_id.as_str())
+            .collect();
+        assert_eq!(ordered, vec!["m80", "m88", "m87", "m86"]);
     }
 }

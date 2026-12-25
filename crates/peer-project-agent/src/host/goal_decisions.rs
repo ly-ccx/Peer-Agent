@@ -203,6 +203,21 @@ impl NativeProjectHost {
                                 {
                                     counts.resolved_grants = resolved;
                                 }
+                                if let Some(active_claims) =
+                                    crate::obligation::collect_active_claim_subjects_fail_closed(
+                                        &self.data_home,
+                                        workspace_id,
+                                    )
+                                    && let Ok(ops) =
+                                        crate::supervisor::checkpoint::worker_store(&self.data_home)
+                                            .reconcile_orphaned_control_operations(
+                                                workspace_id,
+                                                parse_iso_ms(&now_iso()).unwrap_or_default(),
+                                                &active_claims,
+                                            )
+                                {
+                                    counts.reconciled_control_ops = ops;
+                                }
                                 if let Some(ref conv_id) = conv_id_opt {
                                     self.pump_matter_async(workspace_id, Some(conv_id), cancel)
                                         .await;

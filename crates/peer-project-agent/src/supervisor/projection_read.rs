@@ -153,7 +153,7 @@ impl SessionSupervisor {
         }
         all
     }
-    pub(super) fn projected_classic_summaries(&self) -> Arc<Vec<WorkSessionSummary>> {
+    pub(crate) fn projected_classic_summaries(&self) -> Arc<Vec<WorkSessionSummary>> {
         type CatalogEntry = (
             PathBuf,
             Arc<Mutex<Option<(String, Arc<Vec<WorkSessionSummary>>)>>>,

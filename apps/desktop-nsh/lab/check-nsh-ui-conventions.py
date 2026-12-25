@@ -75,8 +75,9 @@ FORBIDDEN_INTERNAL_TERMS_RE = re.compile(
     re.I,
 )
 FORBIDDEN_UI_RPC_NAMES_RE = re.compile(
-    r"(?:\boauth\.prompt\b|\bclassic\.(?:llm|usage|skills|mcp)\.[A-Za-z0-9_.]+"
+    r"(?:\boauth\.prompt\b|\bclassic\.(?:llm|usage|skills|mcp|conversations|chat)\.[A-Za-z0-9_.]+"
     r"|\bproject\.(?:bot|profile|matter|git|files|documents|terminal)\.[A-Za-z0-9_.]+"
+    r"|\bgetSession\b|·\s*TIMEOUT\b"
     r"|\busage\.channelBudget\b|\bmodel_routing\.[A-Za-z0-9_.]+"
     r"|\bremoteAccess\.[A-Za-z0-9_.]+|\bcomputerUse\.[A-Za-z0-9_.]+"
     r"|\bvault\.(?:rules|summary|global_rules)\b|\bsandbox\.hooks\b)",

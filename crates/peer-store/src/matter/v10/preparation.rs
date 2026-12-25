@@ -674,6 +674,48 @@ impl crate::matter::MatterStore {
         }
         Ok(records)
     }
+
+    /// O(1) indexed lookup for a single worker session in v10 `matters.sqlite`,
+    /// avoiding full `goal-plans/` scans on `project.bot.getSession`.
+    pub fn worker_inventory_by_session(&self, session_id: &str) -> Stored<Vec<Value>> {
+        if session_id.trim().is_empty() || !self.path.try_exists().map_err(|_| E::Unavailable)? {
+            return Ok(vec![]);
+        }
+        let mut kernel = self.kernel()?;
+        kernel.admit(None)?;
+        let tx = kernel.db.transaction()?;
+        crate::matter::erasure::check_pending(&tx)?;
+        let sql = format!("{WORKER_INVENTORY} AND p.session_id=?2");
+        let mut q = tx.prepare(&sql)?;
+        let mut records = vec![];
+        let mut owners = std::collections::HashMap::new();
+        for row in q.query_map(params![Option::<String>::None, session_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (scope, bot, raw) = row?;
+            if let Some(lookup) = self.registration {
+                let home = self
+                    .path
+                    .parent()
+                    .and_then(Path::parent)
+                    .ok_or(E::Invalid)?;
+                if owners
+                    .entry(scope.clone())
+                    .or_insert_with(|| lookup(home, &scope))
+                    .as_ref()
+                    != Some(&bot)
+                {
+                    continue;
+                }
+            }
+            records.push(serde_json::from_str(&raw).map_err(|_| E::Invalid)?);
+        }
+        Ok(records)
+    }
 }
 
 impl MatterWrite<'_> {

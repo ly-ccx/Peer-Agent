@@ -353,6 +353,30 @@ pub fn floating_tinted(card: View, theme: FrostTheme, tint: Hsla) -> View {
     }
 }
 
+/// Like [`floating_tinted`], but uses passive non-interactive glass so
+/// macOS 26/27 `HitTarget::InteractiveGlass` never intercepts clicks on
+/// embedded action/close buttons (e.g. feedback toast `×`).
+pub fn floating_tinted_passive(card: View, theme: FrostTheme, tint: Hsla) -> View {
+    if SurfaceEffectPolicy::current(theme).glass() {
+        card.overflow_hidden()
+            .bg(white().opacity(0.))
+            .border_curve(CURVE)
+            .glass_effect(GlassEffect::Regular)
+            .glass_tint_color(Some(panel_glass_tint(theme).into()))
+            .backdrop_blur(px(24.0))
+            .child(
+                view()
+                    .test_id("floating-tint-veil")
+                    .absolute()
+                    .inset_0()
+                    .bg(tint)
+                    .pointer_events(nsh_core::PointerEvents::None),
+            )
+    } else {
+        card.bg(theme.palette().paper_raised.blend(tint))
+    }
+}
+
 pub(super) fn pin_highlight(dark: bool, selected: bool) -> Hsla {
     white().opacity(if !selected {
         0.

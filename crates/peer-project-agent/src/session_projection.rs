@@ -2619,6 +2619,10 @@ pub fn list_sessions_projected(
 }
 
 /// Project one delegated session (with optional `report` view) matching `session-supervisor.mjs#get`.
+///
+/// Fast path (r45f): queries v10 `matters.sqlite` by `session_id` in O(1) before ever touching
+/// legacy `goal-plans/`. Falls back to the process-cached `projected_classic_summaries()` only
+/// for legacy non-Matter sessions so active sub-worker polling stays strictly `< 100ms`.
 pub fn get_session_projected(
     data_home: &Path,
     session_id: &str,
@@ -2629,17 +2633,45 @@ pub fn get_session_projected(
         return None;
     }
     let supervisor = SessionSupervisor::new(data_home, None);
-    let all_summaries = supervisor.all_delegated_summaries();
-    let summary = all_summaries
-        .iter()
-        .filter(|s| s.session_id == trimmed)
-        .max_by(|a, b| a.updated_at.cmp(&b.updated_at))?;
+    let v10_rows = crate::supervisor::checkpoint::worker_store(data_home)
+        .worker_inventory_by_session(trimmed)
+        .unwrap_or_default();
+    let (summary, plan, dep_summaries): (WorkSessionSummary, Value, Vec<WorkSessionSummary>) =
+        if !v10_rows.is_empty() {
+            let (best_summary, best_plan) = v10_rows
+                .into_iter()
+                .map(|row| {
+                    let plan = crate::supervisor::checkpoint::project(row);
+                    let summary = supervisor.summarize(&plan);
+                    (summary, plan)
+                })
+                .filter(|(s, _)| s.session_id == trimmed)
+                .max_by(|(a, _), (b, _)| a.updated_at.cmp(&b.updated_at))?;
+            let has_deps = best_plan["delegationOrigin"]["dependsOn"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty());
+            let deps = if has_deps {
+                supervisor.list_sessions(&best_summary.workspace_id)
+            } else {
+                vec![best_summary.clone()]
+            };
+            (best_summary, best_plan, deps)
+        } else {
+            let classic = supervisor.projected_classic_summaries();
+            let best_summary = classic
+                .iter()
+                .filter(|s| s.session_id == trimmed)
+                .max_by(|a, b| a.updated_at.cmp(&b.updated_at))?
+                .clone();
+            let best_plan = supervisor.read_plan(&best_summary.plan_id).ok()?;
+            let deps = classic.as_ref().clone();
+            (best_summary, best_plan, deps)
+        };
     if crate::coordination_log::coordination_erasure_pending(data_home, &summary.workspace_id) {
         return None;
     }
     let generation = supervisor.coordination_trace_generation(&summary.workspace_id);
-    let plan = supervisor.read_plan(&summary.plan_id).ok()?;
-    if let Some(owner) = supervisor.project_matter_owner(summary, Some(&plan))
+    if let Some(owner) = supervisor.project_matter_owner(&summary, Some(&plan))
         && !owner.run_available
     {
         let mut restricted = json!(owner);
@@ -2660,9 +2692,9 @@ pub fn get_session_projected(
     let mut session = project_session_value(
         &supervisor,
         &plan,
-        summary,
+        &summary,
         buckets.as_ref(),
-        &SessionDependencies::new(&all_summaries),
+        &SessionDependencies::new(&dep_summaries),
         SessionMaterialization {
             messages: &child_msgs,
             index: supervisor.conversation_index().as_deref(),

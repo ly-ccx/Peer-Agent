@@ -149,6 +149,15 @@ impl MatterService {
         scope: &str,
     ) -> Result<Vec<Value>> {
         supervisor.recover_worker_fences(scope);
+        if let Some(active_claims) =
+            crate::obligation::collect_active_claim_subjects_fail_closed(&self.home, scope)
+        {
+            let _ = self.store.reconcile_orphaned_control_operations(
+                scope,
+                crate::parse_iso_ms(&crate::now_iso()).unwrap_or_default(),
+                &active_claims,
+            );
+        }
         let mut changed = self.resume_handoffs(supervisor, scope)?;
         let mut operations = None;
         for intent in self.outbox(scope)? {

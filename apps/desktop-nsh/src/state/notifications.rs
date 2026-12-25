@@ -102,20 +102,69 @@ pub(super) async fn dispatch(
             let change = decode_notification::<ProjectMatterChanged>(method, params)?;
             let ws = &change.workspace_id;
             hydrate_matter_detail(rpc, bridge, ws, &change.matter_id).await;
-            if !bridge.subscribed(ws) {
+            let needs_projection_sync = !bridge.subscribed(ws) || {
+                let snap = bridge.snapshot();
+                let proj_item = snap
+                    .projections
+                    .get(ws)
+                    .and_then(|p| p.items.iter().find(|m| m.matter_id == change.matter_id));
+                match proj_item {
+                    None => true,
+                    Some(item) => {
+                        let detail_running = snap
+                            .matter_details
+                            .get(&change.matter_id)
+                            .is_some_and(|d| d.runs.iter().any(|r| r.is_active()));
+                        let proj_running = item.presentation.as_ref().is_some_and(|p| {
+                            p.phase == crate::rpc::MatterPresentationPhase::Running
+                        });
+                        detail_running != proj_running
+                    }
+                }
+            };
+            if needs_projection_sync {
                 hydrate_single_projection(rpc, bridge, ws).await;
             }
         }
         PROJECT_BOT_CHANGED => {
             decode_notification::<ProjectBotChanged>(method, params)?;
             if let Ok(snap) = rpc.bootstrap().await {
+                let prev = bridge.snapshot();
+                let mut stale_projection_workspaces: Vec<String> = Vec::new();
+                for bot in &snap.bots {
+                    let prev_workers = prev
+                        .bots
+                        .iter()
+                        .find(|b| b.workspace_id == bot.workspace_id)
+                        .map(|b| &b.active_workers);
+                    let workers_changed = prev_workers != Some(&bot.active_workers);
+                    let worker_missing_in_proj = bot.active_workers.iter().any(|w| {
+                        let Some(mid) = w.matter_id.as_deref().filter(|s| !s.is_empty()) else {
+                            return false;
+                        };
+                        prev.projections.get(&bot.workspace_id).is_none_or(|p| {
+                            !p.items.iter().any(|m| {
+                                m.matter_id == mid
+                                    && m.presentation.as_ref().is_some_and(|pr| {
+                                        pr.phase == crate::rpc::MatterPresentationPhase::Running
+                                    })
+                            })
+                        })
+                    });
+                    if workers_changed || worker_missing_in_proj {
+                        stale_projection_workspaces.push(bot.workspace_id.clone());
+                    }
+                }
                 let stable = snap
                     .bots
                     .iter()
                     .take(6)
                     .all(|b| bridge.subscribed(&b.workspace_id));
                 if stable {
-                    apply_bootstrap(bridge, snap)
+                    apply_bootstrap(bridge, snap);
+                    for ws in stale_projection_workspaces {
+                        hydrate_single_projection(rpc, bridge, &ws).await;
+                    }
                 } else {
                     Box::pin(hydrate_bootstrap_and_sidecars(rpc, bridge, snap)).await
                 }

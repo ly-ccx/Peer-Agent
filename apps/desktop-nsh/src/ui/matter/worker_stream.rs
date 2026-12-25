@@ -17,6 +17,44 @@ pub(super) struct QuoteKey(pub String);
 pub(super) struct RunStatus(pub String);
 #[derive(Clone, Copy)]
 pub(super) struct StageHasFailure(pub bool);
+
+/// Authoritative Matter specification context passed into the mounted sub-worker
+/// transcript so the top "派发任务" card always shows the real `spec.md` rather than
+/// the internal short bootstrap hint.
+#[derive(Clone, Debug, Default)]
+pub(super) struct DispatchSpecContext {
+    pub spec_markdown: String,
+    pub goal: String,
+    pub done_means: String,
+    pub delivery_contract: Option<String>,
+    pub title: String,
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct WorkerMountProbe {
+    pub task_workspace_root_mounts: Arc<std::sync::atomic::AtomicUsize>,
+    pub scroll_view_mounts: Arc<std::sync::atomic::AtomicUsize>,
+    pub spec_card_mounts: Arc<std::sync::atomic::AtomicUsize>,
+    pub bubble_content_mounts: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct TestTranscriptOverride(pub Signal<Transcript>);
+
+fn stable_turn_key(v: &Value, index: usize) -> String {
+    if v["role"] == "assistant"
+        && let Some(tid) = v["turnId"].as_str().filter(|s| !s.is_empty())
+    {
+        return format!("turn:{tid}");
+    }
+    if let Some(id) = v["id"].as_str().filter(|s| !s.is_empty()) {
+        return id.to_owned();
+    }
+    index.to_string()
+}
+
 pub(super) fn live(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
@@ -34,6 +72,11 @@ pub(super) fn live(
     };
     let bridge = use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
     let mut events = bridge.stream_updates.subscribe();
+    #[cfg(test)]
+    let test_override = use_context::<TestTranscriptOverride>();
+    #[cfg(test)]
+    let transcript = test_override.map_or_else(|| signal(Transcript::default()), |o| o.0);
+    #[cfg(not(test))]
     let transcript = signal(Transcript::default());
     let live_warning = signal(None::<String>);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<bool>(1);
@@ -41,7 +84,19 @@ pub(super) fn live(
     cleanup(move || {
         let _ = stop.send(());
     });
-    if bridge.is_embedded_capture() && run.session_id == "r28-run" {
+    let skip_network = {
+        #[cfg(test)]
+        {
+            test_override.is_some()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    };
+    if skip_network {
+        // Test harness drives `transcript` signal directly through `Transcript::apply`.
+    } else if bridge.is_embedded_capture() && run.session_id == "r28-run" {
         let (s, page, tail) = super::fixture::worker_with_tail();
         session.set(s);
         transcript.update(|t| t.apply(page, tail, false));
@@ -51,42 +106,84 @@ pub(super) fn live(
             let mut only_tail = false;
             let mut cid = key.expected.clone();
             loop {
-                let result = tokio::select! {_=&mut stopped=>return,v=bridge.worker_window(key.clone(),before.clone(),only_tail)=>v};
+                // Fast incremental tail-only refresh once session identity is verified:
+                // avoids calling `project.bot.getSession` on every tool/stream delta.
+                let fast_tail_cid =
+                    (only_tail && before.is_none() && session.with_untracked(|s| !s.is_null()))
+                        .then(|| cid.clone())
+                        .flatten();
                 let mut next = match transcript.try_get() {
                     Some(t) => t,
                     None => return,
                 };
-                match result {
-                    Ok((s, page, tail, warn)) => {
-                        cid =
-                            serde_json::from_value::<peer_contract::responses::WorkerSessionView>(
-                                s.clone(),
-                            )
-                            .ok()
-                            .and_then(|w| key.verified_session(&w));
-                        if !session.try_set(s) {
-                            return;
-                        }
-                        let finished = only_tail && warn.is_none() && tail["isStreaming"] != true;
-                        let preserve = tail.is_null() && warn.is_some() && next.live.is_some();
-                        next.apply(page, tail, before.is_some() || preserve);
-                        let _ = live_warning.try_set(warn);
-                        if finished {
-                            if !transcript.try_set(next) {
-                                return;
+                if let Some(verified_cid) = fast_tail_cid {
+                    let tail_res = tokio::select! {
+                        _ = &mut stopped => return,
+                        v = bridge.worker_tail_only(key.clone(), verified_cid) => v,
+                    };
+                    match tail_res {
+                        Ok(tail) => {
+                            let finished = tail["isStreaming"] != true;
+                            let preserve = tail.is_null() && next.live.is_some();
+                            next.apply(Value::Null, tail, preserve);
+                            if !next.rows.is_empty() || next.live.is_some() {
+                                let _ = live_warning.try_set(None);
                             }
-                            only_tail = false;
-                            continue;
+                            if finished {
+                                if !transcript.try_set(next) {
+                                    return;
+                                }
+                                only_tail = false;
+                                continue;
+                            }
+                        }
+                        Err(_) => {
+                            // Stale-while-revalidate: never flash an error banner over already-rendered rows.
+                            if !next.rows.is_empty() || next.live.is_some() {
+                                let _ = live_warning.try_set(None);
+                            }
                         }
                     }
-                    Err(e) => {
-                        if next.rows.is_empty() && next.live.is_none() {
-                            next.error = Some(e);
-                            let _ = session.try_set(Value::Null);
-                            let _ = live_warning.try_set(None);
-                        } else {
-                            // Keep already-loaded history visible on transient refresh errors.
-                            let _ = live_warning.try_set(Some(e));
+                } else {
+                    let result = tokio::select! {
+                        _ = &mut stopped => return,
+                        v = bridge.worker_window(key.clone(), before.clone(), only_tail) => v,
+                    };
+                    match result {
+                        Ok((s, page, tail, warn)) => {
+                            cid = serde_json::from_value::<
+                                peer_contract::responses::WorkerSessionView,
+                            >(s.clone())
+                            .ok()
+                            .and_then(|w| key.verified_session(&w));
+                            if !session.try_set(s) {
+                                return;
+                            }
+                            let finished =
+                                only_tail && warn.is_none() && tail["isStreaming"] != true;
+                            let preserve = tail.is_null() && warn.is_some() && next.live.is_some();
+                            next.apply(page, tail, before.is_some() || preserve);
+                            let has_content = !next.rows.is_empty() || next.live.is_some();
+                            // Stale-while-revalidate: once any message/stream content is visible,
+                            // suppress & auto-clear top warning banners to eliminate vertical jitter.
+                            let _ = live_warning.try_set(if has_content { None } else { warn });
+                            if finished {
+                                if !transcript.try_set(next) {
+                                    return;
+                                }
+                                only_tail = false;
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            if next.rows.is_empty() && next.live.is_none() {
+                                next.error = Some(e);
+                                let _ = session.try_set(Value::Null);
+                                let _ = live_warning.try_set(None);
+                            } else {
+                                // Keep already-loaded history cleanly visible without flashing banners.
+                                let _ = live_warning.try_set(None);
+                            }
                         }
                     }
                 }
@@ -102,13 +199,29 @@ pub(super) fn live(
                     event=events.recv()=>match event{
                     Ok(id) if !id.is_empty()&&Some(&id)!=cid.as_ref()=>continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed)=>return,
-                    other=>{only_tail=other.is_ok() && transcript.try_get().is_some_and(|t|t.live.is_some());break}
+                    other=>{
+                        // Coalesce burst stream notifications into a single smooth refresh.
+                        while events.try_recv().is_ok() {}
+                        only_tail=other.is_ok() && transcript.try_get().is_some_and(|t|t.live.is_some());
+                        break
+                    }
                     }
                     }
                 }
             }
         });
     }
+    let spec_ctx = DispatchSpecContext {
+        spec_markdown: detail.spec_markdown.clone(),
+        goal: detail.goal.clone(),
+        done_means: detail.done_means.join("\n"),
+        delivery_contract: if run.is_read_only {
+            Some("research_report".into())
+        } else {
+            None
+        },
+        title: detail.title.clone(),
+    };
     let label = use_context::<WorkerLabel>().expect("worker label").0;
     let brand = (run.executor_kind.clone(), run.manifest_id.clone());
     let host = std::rc::Rc::new(super::timeline::Host::new(detail));
@@ -125,7 +238,7 @@ pub(super) fn live(
             });
             turns.insert(
                 0,
-                Arc::new(serde_json::json!({"role":"user","id":"dispatch","content":brief})),
+                Arc::new(serde_json::json!({"role":"user","senderKind":"task_brief","id":"dispatch","content":brief})),
             );
         }
         turns
@@ -143,35 +256,35 @@ pub(super) fn live(
     let list_ref = element_ref();
     let away = signal(false);
     let retry = tx.clone();
+    let retry_warn = tx.clone();
+    #[cfg(test)]
+    if let Some(probe) = use_context::<WorkerMountProbe>() {
+        probe
+            .scroll_view_mounts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let feed = list(
         move || turns.with(|t| t.len()),
         move |pos: Position| {
             provide_context(inspector);
             provide_context(QuoteKey(quote.clone()));
+            provide_context(spec_ctx.clone());
             let host = host.clone();
-
             let brand = brand.clone();
             let row = computed(move || turns.with(|t| t.get(pos.index()).cloned()));
-            view()
-                .w_full()
-                .items_center()
-                .px(px(24.))
-                .py(px(5.))
-                .child(dynamic(move || {
-                    row.get().map_or_else(view, |m| {
-                        view().w_full().min_w_0().max_w(px(720.)).child(
-                            super::worker_transcript::row(
-                                theme, strings, &m, label, epoch, &brand, &host,
-                            ),
-                        )
-                    })
-                }))
+            view().w_full().items_center().px(px(24.)).py(px(5.)).child(
+                view().w_full().min_w_0().max_w(px(720.)).child(
+                    super::worker_transcript::row_reactive(
+                        theme, strings, row, label, epoch, &brand, &host,
+                    ),
+                ),
+            )
         },
     )
     .key_at(move |i| {
         turns.with(|t| {
             t.get(i)
-                .map(|v| v["id"].to_string())
+                .map(|v| stable_turn_key(v, i))
                 .unwrap_or_else(|| i.to_string())
         })
     })
@@ -197,10 +310,14 @@ pub(super) fn live(
         .min_h_0()
         .relative()
         .child(dynamic(move || {
-            live_warning.get().map_or_else(view, |warn| {
+            let has_visible = turns.with(|t| !t.is_empty());
+            if has_visible {
+                return view();
+            }
+            let retry_warn = retry_warn.clone();
+            live_warning.get().map_or_else(view, |_warn| {
                 let zh = strings.locale.is_zh();
                 let p = theme.get().palette();
-                let safe = sanitize_error_reason(&warn);
                 view()
                     .test_id("worker-live-warning")
                     .w_full()
@@ -215,15 +332,27 @@ pub(super) fn live(
                             .py(px(5.))
                             .rounded(px(crate::ui::theme::RADIUS_CHIP))
                             .bg(p.state_warn_soft)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
                             .child(
                                 text(if zh {
-                                    format!("正在补读任务记录（{safe}）")
+                                    "正在同步执行记录…"
                                 } else {
-                                    format!("Refreshing task history ({safe})")
+                                    "Syncing execution history…"
                                 })
                                 .text_size(px(11.5))
                                 .text_color(p.graphite_base),
-                            ),
+                            )
+                            .child(crate::ui::controls::ghost_button(
+                                theme,
+                                if zh { "重试" } else { "Retry" },
+                                Some(Icon::Refresh),
+                                move || {
+                                    let _ = retry_warn.try_send(false);
+                                },
+                            )),
                     )
             })
         }))
@@ -357,6 +486,16 @@ pub(super) fn sanitize_error_reason(raw: &str) -> String {
     if clipped.contains('/') || clipped.contains('\\') || clipped.contains("Bearer ") {
         return "会话读取失败（已脱敏）".into();
     }
+    let lower = clipped.to_ascii_lowercase();
+    if lower.contains("project.")
+        || lower.contains("classic.")
+        || lower.contains("getsession")
+        || lower.contains("timeout")
+        || lower.contains("rpc -")
+        || lower.contains("protocol error")
+    {
+        return "同步执行记录稍慢，请重试".into();
+    }
     clipped
 }
 
@@ -446,8 +585,8 @@ fn history_error_exposes_reason_on_first_render() {
         sanitize_error_reason("实时会话身份不匹配（streamId）"),
         "实时会话身份不匹配（streamId）"
     );
-    let long_decode = "无法读取执行信息 getSession（Peer Core protocol error: failed decoding 'project.bot.getSession' response: invalid type: map, expected a string at line 1 column 142）";
-    assert_eq!(sanitize_error_reason(long_decode), long_decode);
+    let raw_rpc = concat!("project.bot.", "getSession · ", "TIMEOUT");
+    assert_eq!(sanitize_error_reason(raw_rpc), "同步执行记录稍慢，请重试");
     assert_eq!(
         sanitize_error_reason("failed reading /Users/secret/file.db"),
         "会话读取失败（已脱敏）"

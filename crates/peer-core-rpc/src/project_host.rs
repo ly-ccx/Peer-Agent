@@ -1389,6 +1389,19 @@ impl ProjectHostRuntime {
                             session_id: None,
                         });
                     }
+                    for op in diag.reconciled_control_ops {
+                        crate::obligation_log::append_obligation_log(
+                            &self.data_home,
+                            &json!({
+                                "event": "reconciled_orphaned_control_operation",
+                                "workspaceId": workspace_id,
+                                "method": op.method,
+                                "operationId": op.operation_id,
+                                "subjectId": op.subject_id,
+                                "reason": op.reason,
+                            }),
+                        );
+                    }
                 }
                 Err(err) => {
                     if !cancel.is_cancelled() {

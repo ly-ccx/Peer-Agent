@@ -850,7 +850,11 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
                 actions: vec![reconcile_and_close_matter(), open_detail()],
             };
         }
-        if input.matter_status == "pending"
+        let active_running_run = matches!(
+            input.run_state.as_deref(),
+            Some("running" | "preparing" | "stopping" | "working" | "verifying" | "waiting")
+        );
+        if (input.matter_status == "pending" && !active_running_run)
             || matches!(input.run_state.as_deref(), Some("reserved" | "queued"))
         {
             let genuinely_queued =
@@ -1898,11 +1902,32 @@ fn item(
     data_home: Option<&std::path::Path>,
     actions: &mut Vec<NeedsYouActionProjection>,
 ) -> Result<MatterProjectionV2> {
-    let run = s.runs.iter().find(|r| {
-        r.matter_id == m.matter_id && m.active_run_id.as_ref().is_none_or(|id| id == &r.run_id)
-    });
+    let active_non_settled = |r: &db::RunRecord| {
+        r.matter_id == m.matter_id
+            && matches!(
+                r.state.as_str(),
+                "running" | "reserved" | "queued" | "waiting" | "stopping" | "effect_unknown"
+            )
+    };
+    let run = s
+        .runs
+        .iter()
+        .find(|r| {
+            r.matter_id == m.matter_id && m.active_run_id.as_ref().is_some_and(|id| id == &r.run_id)
+        })
+        .filter(|r| r.state != "settled" || !s.runs.iter().any(active_non_settled))
+        .or_else(|| s.runs.iter().find(|r| active_non_settled(r)))
+        .or_else(|| {
+            s.runs.iter().find(|r| {
+                r.matter_id == m.matter_id
+                    && m.active_run_id.as_ref().is_none_or(|id| id == &r.run_id)
+            })
+        });
     let r = s.results.iter().find(|r| {
-        r.matter_id == m.matter_id && m.active_run_id.as_ref().is_none_or(|id| id == &r.run_id)
+        r.matter_id == m.matter_id
+            && run
+                .map(|ar| ar.run_id == r.run_id)
+                .unwrap_or_else(|| m.active_run_id.as_ref().is_none_or(|id| id == &r.run_id))
     });
     let verification = verification(r)?;
     let status = state(r.map_or("pending", |r| &r.finalization_status))?;
@@ -2829,5 +2854,34 @@ mod tests {
         });
         let wt_detail = wt.detail_line.as_ref().expect("worktree detail line");
         assert!(wt_detail.zh.contains("隔离工作区保留了未合入改动"));
+    }
+
+    #[test]
+    fn r45f_pending_matter_with_active_running_run_projects_running_not_unstarted() {
+        for run_state in ["running", "preparing", "stopping", "working", "verifying"] {
+            let p = build_matter_presentation(&MatterPresentationInput {
+                matter_id: "m-86".into(),
+                number: 86,
+                matter_status: "pending".into(),
+                run_state: Some(run_state.into()),
+                ..Default::default()
+            });
+            assert_eq!(
+                p.phase,
+                MatterPresentationPhase::Running,
+                "active run_state={run_state} must override outer pending status"
+            );
+            assert_eq!(p.badge_label.zh, "执行中");
+        }
+        // Genuine pending matter with NO active run still renders 未启动.
+        let unstarted = build_matter_presentation(&MatterPresentationInput {
+            matter_id: "m-87".into(),
+            number: 87,
+            matter_status: "pending".into(),
+            run_state: None,
+            ..Default::default()
+        });
+        assert_eq!(unstarted.phase, MatterPresentationPhase::Queued);
+        assert_eq!(unstarted.badge_label.zh, "未启动");
     }
 }

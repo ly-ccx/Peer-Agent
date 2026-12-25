@@ -23,6 +23,54 @@ pub struct AutoResolvedGrant {
     pub reasons: Vec<String>,
 }
 
+/// Fail-closed collection of all subject identifiers (`matterId`, `sessionId`,
+/// `runId`, `planId`) currently protected by an unreleased claim in
+/// `execution-resources.sqlite`. Returns `None` if the database exists but
+/// cannot be opened or read so callers fail closed and skip reconciliation.
+pub(crate) fn collect_active_claim_subjects_fail_closed(
+    data_home: &Path,
+    workspace_id: &str,
+) -> Option<std::collections::HashSet<String>> {
+    let resource_db = data_home.join("project-runtime/execution-resources.sqlite");
+    if !resource_db.try_exists().ok()? {
+        return Some(std::collections::HashSet::new());
+    }
+    let claims = match ExecutionResourceStore::open_existing(data_home) {
+        Ok(store) => store.snapshot().ok()?,
+        Err(ResourceError::Missing) => return Some(std::collections::HashSet::new()),
+        Err(_) => return None,
+    };
+    let mut subjects = std::collections::HashSet::new();
+    for claim in claims {
+        if claim["workspaceId"].as_str() != Some(workspace_id)
+            || claim["state"].as_str() == Some("released")
+        {
+            continue;
+        }
+        for val in [
+            claim["execution"]["sessionId"].as_str(),
+            claim["execution"]["matterId"].as_str(),
+            claim["execution"]["runId"].as_str(),
+            claim["execution"]["planId"].as_str(),
+            claim["resourceRef"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                subjects.insert(trimmed.to_owned());
+                if let Some(mid) = trimmed.strip_prefix("plan-matter-")
+                    && !mid.is_empty()
+                {
+                    subjects.insert(mid.to_owned());
+                }
+            }
+        }
+    }
+    Some(subjects)
+}
+
 struct ZeroEffectProbe {
     active_claims: Vec<Value>,
     kernel: Option<MatterKernelV10>,
@@ -137,6 +185,7 @@ fn classify_item(
 
     let actions: Vec<&str> = item["actions"]
         .as_array()
+        .or_else(|| item["allowedActions"].as_array())
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
@@ -201,6 +250,66 @@ fn classify_item(
         return Some("dispatch_registration_absent_no_writable_run");
     }
 
+    None
+}
+
+/// Evaluates whether an `inspect` / `inspect_async` item backed by v10
+/// `matters.sqlite` is deterministically read-only, already settled, or
+/// governed by unified `ActionSubject::Matter` reconciliation, with zero
+/// unreleased `ExecutionResourceStore` claims. Returns `None` for non-Matter
+/// classic sessions or whenever any write side effect remains uncertain.
+pub(crate) fn classify_zero_effect_inspect_item(
+    data_home: &Path,
+    workspace_id: &str,
+    item: &Value,
+    plan: &Value,
+) -> Option<&'static str> {
+    let probe = ZeroEffectProbe::open(data_home, workspace_id)?;
+    let session_id = item["sessionId"].as_str().unwrap_or("").trim();
+    if session_id.is_empty() {
+        return None;
+    }
+    let operation_id = item["operationId"].as_str().unwrap_or("").trim();
+    let matter_id = plan["delegationOrigin"]["matterId"]
+        .as_str()
+        .or_else(|| operation_id.strip_prefix("plan-matter-"))
+        .filter(|s| !s.is_empty());
+    // Require an authoritative v10 Matter / Run fact so classic non-Matter
+    // inspection semantics and fail-closed tests stay completely untouched.
+    let fact = probe.run_fact(workspace_id, session_id, matter_id).ok()??;
+    let plan_id = item["planId"].as_str().or_else(|| plan["planId"].as_str());
+    let resource_ref = item["resource"]["resourceRef"].as_str();
+    if probe.has_active_claim(session_id, plan_id, resource_ref) {
+        return None;
+    }
+    if item_unknown_evidence_present(item) {
+        return None;
+    }
+    if fact.read_only {
+        return Some("read_only_execution");
+    }
+    if fact.run_state.as_deref() == Some("settled")
+        || fact.settled_result
+        || matches!(
+            fact.matter_status.as_str(),
+            "delivered" | "cancelled" | "completed" | "archived" | "closed"
+        )
+    {
+        return Some("already_settled");
+    }
+    let allowed: Vec<&str> = item["allowedActions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !allowed.contains(&"close_claim")
+        && fact.matter_status == "in_progress"
+        && fact.is_active_run
+        && fact.run_state.as_deref() == Some("effect_unknown")
+    {
+        return Some("superseded_by_matter_reconcile");
+    }
     None
 }
 
@@ -601,5 +710,135 @@ mod tests {
         let listed = list_persisted_obligation_grants_enriched(home.path(), &ws_id, Some(&conv_id));
         assert_eq!(listed["grants"].as_array().unwrap().len(), 1);
         assert_eq!(listed["grants"][0]["grantId"], "grant-real-write-claim");
+    }
+
+    #[test]
+    fn r45f_reconcile_orphaned_control_ops_unblocks_pending_readonly_matter_and_preserves_claimed()
+    {
+        let home = tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
+        let ws = tempdir().unwrap();
+        let host = NativeProjectHost::new(home.path(), "0.2.0-test", Some(1)).unwrap();
+        let (entry, prof) = host.bind_workspace(ws.path(), Some("DaPiBot")).unwrap();
+        let ws_id = entry.workspace_id.clone();
+        let _conv_id = host.logical_main(&prof).unwrap();
+        host.ensure_lease(&ws_id).unwrap();
+
+        let svc = crate::matter::MatterService::new(home.path());
+        let created = svc
+            .create_user(
+                &ws_id,
+                "create-87",
+                serde_json::from_value(json!({
+                    "title": "系统级排查 #87",
+                    "goal": "只读排查任务列表与详情状态",
+                    "doneMeans": "定位根因",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let m87 = created.receipt["matterId"]
+            .as_str()
+            .or_else(|| created.receipt["matter"]["matterId"].as_str())
+            .unwrap()
+            .to_owned();
+        let created_claimed = svc
+            .create_user(
+                &ws_id,
+                "create-claimed",
+                serde_json::from_value(json!({
+                    "title": "受保护写入任务",
+                    "goal": "写入修改",
+                    "doneMeans": "提交补丁",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let m_claimed = created_claimed.receipt["matterId"]
+            .as_str()
+            .or_else(|| created_claimed.receipt["matter"]["matterId"].as_str())
+            .unwrap()
+            .to_owned();
+
+        // Inject exact #87 failure signature: orphaned unknown `dispatch_run` (read_only_research)
+        // and `project.worker.start` on a pending zero-run Matter, plus a claimed Matter.
+        {
+            let db = rusqlite::Connection::open(home.path().join(MATTER_DATABASE)).unwrap();
+            db.execute(
+                "INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,state,subject_id,receipt_json,updated_at_ms)
+                 VALUES(?1,'matter-execution','op-dispatch-87','dispatch_run','fp-1','unknown',?2,NULL,1798131606537)",
+                rusqlite::params![&ws_id, &m87],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO execution_requests(scope,principal,operation_id,request_json)
+                 VALUES(?1,'matter-execution','op-dispatch-87',?2)",
+                rusqlite::params![
+                    &ws_id,
+                    json!({
+                        "briefRevision": 1,
+                        "executionMode": "read_only_research",
+                        "operationId": "op-dispatch-87",
+                        "executionContract": {"accessMode": "read_only", "workspaceBinding": "in_place"}
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,state,subject_id,receipt_json,updated_at_ms)
+                 VALUES(?1,'bot:test','start-87-after-lock','project.worker.start','fp-2','unknown',?2,NULL,1798131606538)",
+                rusqlite::params![&ws_id, &m87],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,state,subject_id,receipt_json,updated_at_ms)
+                 VALUES(?1,'matter-execution','op-dispatch-claimed','dispatch_run','fp-3','unknown',?2,NULL,1798131606539)",
+                rusqlite::params![&ws_id, &m_claimed],
+            )
+            .unwrap();
+        }
+
+        let store = crate::supervisor::checkpoint::worker_store(home.path());
+        // Before reconciliation, #87 has a blocking dispatch intent!
+        let blocked_before = store
+            .read(&ws_id, |r| r.unwrap().has_dispatch_intent(&m87))
+            .unwrap();
+        assert!(
+            blocked_before,
+            "#87 should be blocked before reconciliation"
+        );
+
+        let mut active_claims = std::collections::HashSet::new();
+        active_claims.insert(m_claimed.clone());
+
+        let reconciled = store
+            .reconcile_orphaned_control_operations(&ws_id, 1798185000000, &active_claims)
+            .unwrap();
+        assert_eq!(reconciled.len(), 2, "must reconcile both #87 orphaned ops");
+        assert!(
+            reconciled.iter().all(
+                |op| op.subject_id == m87 && op.reason != "terminal_matter_orphaned_control_op"
+            )
+        );
+
+        let blocked_after = store
+            .read(&ws_id, |r| r.unwrap().has_dispatch_intent(&m87))
+            .unwrap();
+        assert!(
+            !blocked_after,
+            "#87 dispatch intent must be cleared after reconciliation"
+        );
+
+        // Claimed subject MUST remain untouched (fail-closed)!
+        let db = rusqlite::Connection::open(home.path().join(MATTER_DATABASE)).unwrap();
+        let claimed_state: String = db
+            .query_row(
+                "SELECT state FROM control_operations WHERE scope=?1 AND operation_id='op-dispatch-claimed'",
+                rusqlite::params![&ws_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(claimed_state, "unknown", "claimed subject must stay fenced");
     }
 }

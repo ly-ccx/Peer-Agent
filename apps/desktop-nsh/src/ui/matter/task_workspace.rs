@@ -43,6 +43,13 @@ pub fn task_workspace_card(
     mut detail_callbacks: super::MatterDetailCallbacks,
     callbacks: TaskWorkspaceCallbacks,
 ) -> View {
+    #[cfg(test)]
+    if let Some(probe) = use_context::<super::WorkerMountProbe>() {
+        probe
+            .task_workspace_root_mounts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let live_detail_sig = use_context::<super::MatterDetailSignal>().and_then(|s| s.0);
     let strings = UiStrings::for_locale(locale);
     let p = theme.get().palette();
 
@@ -155,7 +162,24 @@ pub fn task_workspace_card(
                 ),
         )
         .justify_between();
-    let (capsule_tone, capsule_label) = run_status_capsule(run, active);
+    let (initial_capsule_tone, initial_capsule_label) = run_status_capsule(run, active);
+    let run_id_for_capsule = run.run_id.clone();
+    let initial_run_for_capsule = run.clone();
+    let live_capsule = computed(move || {
+        if let Some(sig) = live_detail_sig
+            && let Some(d) = sig.get()
+            && let Some(r) = d.runs.iter().find(|r| r.run_id == run_id_for_capsule)
+        {
+            return run_status_capsule(r, r.is_active() && !d.is_terminal());
+        }
+        let sess_status = session.with(|s| s["status"].as_str().map(str::to_owned));
+        if let Some(st) = sess_status {
+            let mut r = initial_run_for_capsule.clone();
+            r.state = st;
+            return run_status_capsule(&r, r.is_active());
+        }
+        (initial_capsule_tone, initial_capsule_label)
+    });
     let matter_scope: std::sync::Arc<str> = format!("matter-run-{}", detail.matter_id).into();
     let run_shared_key: std::sync::Arc<str> = format!("run-capsule-{}", run.run_id).into();
     let capsule_transition =
@@ -173,7 +197,10 @@ pub fn task_workspace_card(
             .px(px(10.))
             .py(px(5.))
             .bg(p.control_hover)
-            .child(status_dot(capsule_tone, 6., None, p))
+            .child(dynamic(move || {
+                let (tone, _) = live_capsule.get();
+                status_dot(tone, 6., None, theme.get().palette())
+            }))
             .child(executor_brand_icon(
                 &run.executor_kind,
                 run.manifest_id.as_deref(),
@@ -187,9 +214,12 @@ pub fn task_workspace_card(
                     .child(super::worker_transcript::identity_view(theme, identity)),
             )
             .child(
-                view()
-                    .flex_shrink_0()
-                    .child(label(capsule_label.to_owned())),
+                view().flex_shrink_0().child(
+                    text(move || live_capsule.get().1)
+                        .truncate()
+                        .text_size(px(12.5))
+                        .text_color(p.graphite_base),
+                ),
             ),
     );
     tools = tools
@@ -596,6 +626,7 @@ pub fn task_workspace_card(
     }));
     detail_callbacks.on_back_to_overview = Rc::new(move || info.set(false));
     detail_callbacks.on_close_panel = callbacks.on_close_panel.clone();
+    let side_detail_fallback = detail.clone();
     let side = view()
         .flex_shrink_0()
         .min_h_0()
@@ -610,13 +641,21 @@ pub fn task_workspace_card(
                 s
             }
         })
-        .child(view().flex_1().min_h_0().child(super::matter_detail_card(
-            theme,
-            locale,
-            detail,
-            airspace,
-            detail_callbacks,
-        )))
+        .child(view().flex_1().min_h_0().child(dynamic(move || {
+            if !info.get() || trace.open.get() {
+                return view();
+            }
+            let current_detail = live_detail_sig
+                .and_then(|s| s.get())
+                .unwrap_or_else(|| side_detail_fallback.clone());
+            super::matter_detail_card(
+                theme,
+                locale,
+                &current_detail,
+                airspace,
+                detail_callbacks.clone(),
+            )
+        })))
         .child(secondary_button(
             theme,
             "执行操作",
@@ -1007,5 +1046,288 @@ fn r41_status_capsule_and_subbar_matrix() {
     assert_eq!(
         format_worktree_subbar("", "main", "隔离工作区"),
         "main / 隔离工作区"
+    );
+}
+
+#[test]
+fn r45f_subworker_step_progression_zero_remount_and_zero_flicker() {
+    use serde_json::json;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_PROBE: Mutex<Option<super::WorkerMountProbe>> = Mutex::new(None);
+
+    let probe = super::WorkerMountProbe::default();
+    *TEST_PROBE.lock().unwrap() = Some(probe.clone());
+
+    #[component]
+    fn FlickerHarness() -> impl IntoElement {
+        let probe = TEST_PROBE
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("probe initialized");
+        let long_spec = "# #88 承接 #86 修复失败消息排序和移除\n\n\
+## 目标\n恢复聊天时间线按时间顺序展示，失败消息不再占据底部且允许用户安全移除。\n\n\
+## 必查范围\n- 核查聊天时间线排序逻辑与失败输入插入位点\n- 核查本地持久化与重试/移除闭环\n- 核查回归测试与双主题截图验证\n\n\
+## 验收标准\n1. 发送失败的消息保留在原始发送时间位置，不得固定置顶到最底部。\n\
+2. 用户可安全移除失败消息草稿，刷新后不再复现。\n\
+3. 附完整单元测试与无头点击验证证据。";
+        let detail_seed = MatterDetailSnapshot {
+            workspace_id: "ws-dapi".into(),
+            matter_id: "31a7a66a-b1e3-4a7d-b992-220bb3812f62".into(),
+            number: 88,
+            title: "承接 #86 修复失败消息排序和移除".into(),
+            goal: "承接 #86 未启动的聊天时间线修复".into(),
+            spec_markdown: long_spec.into(),
+            status: "in_progress".into(),
+            revision: 2,
+            runs: vec![MatterRunItem {
+                run_id: "3e19ed47-e000-4ac4-bf71-4a6e73324087".into(),
+                session_id: "3e19ed47-e000-4ac4-bf71-4a6e73324087".into(),
+                follow_up_epoch: 0,
+                worker_conversation_id: Some("worker-conv-88".into()),
+                executor_kind: "codex".into(),
+                model: Some("gpt-6.3-astra".into()),
+                effort: Some("medium".into()),
+                state: "running".into(),
+                host_status: Some("running".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let theme = signal(FrostTheme::Paper);
+        let detail_sig = signal(Some(detail_seed.clone()));
+        let mut init_t = crate::state::worker_transcript::Transcript::default();
+        init_t.apply(
+            json!({
+                "window": [
+                    {
+                        "id": "brief-0",
+                        "role": "user",
+                        "senderKind": "task_brief",
+                        "content": "Delegated Task: 承接 #86\ndeliveryContract=\"code_patch\"\nAuthoritative specification: /tmp/spec.md"
+                    },
+                    {
+                        "id": "a1",
+                        "turnId": "turn-88-1",
+                        "role": "assistant",
+                        "createdAt": "2026-12-25T07:38:00Z",
+                        "content": "我先用 Peer Control 读取完整规格并核对摘要，再按规格检查当前工作树。",
+                        "segments": [
+                            {
+                                "type": "text",
+                                "content": "我先用 Peer Control 读取完整规格并核对摘要，再按规格检查当前工作树。"
+                            },
+                            {
+                                "type": "tool-call",
+                                "toolCallId": "call-step-1",
+                                "tool": "read_file",
+                                "args": {"path": "apps/desktop-nsh/src/file_1.rs"},
+                                "result": {"ok": true}
+                            }
+                        ]
+                    }
+                ]
+            }),
+            serde_json::Value::Null,
+            false,
+        );
+        let transcript_sig = signal(init_t);
+
+        let bridge = crate::state::RuntimeBridge::new_isolated();
+        provide_context(bridge);
+        provide_context(probe);
+        provide_context(super::MatterDetailSignal(Some(detail_sig)));
+        provide_context(super::TestTranscriptOverride(transcript_sig));
+        super::matter_composer::provide();
+
+        let step_tick = std::sync::Arc::new(AtomicUsize::new(1));
+        let detail_for_btn = detail_seed.clone();
+        let advance_btn = view()
+            .test_id("r45f-advance-step")
+            .h(px(24.0))
+            .on_press(move || {
+                let next_step = step_tick.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut updated = detail_for_btn.clone();
+                updated.revision = 2 + next_step as u64;
+                updated.runs[0].elapsed_label = Some(format!("{next_step}s"));
+                detail_sig.set(Some(updated));
+
+                let mut segs = vec![json!({
+                    "type": "text",
+                    "content": "我先用 Peer Control 读取完整规格并核对摘要，再按规格检查当前工作树。"
+                })];
+                for i in 1..=next_step {
+                    segs.push(json!({
+                        "type": "tool-call",
+                        "toolCallId": format!("call-step-{i}"),
+                        "tool": "read_file",
+                        "args": {"path": format!("apps/desktop-nsh/src/file_{i}.rs")},
+                        "result": {"ok": true}
+                    }));
+                }
+                transcript_sig.update(|t| {
+                    t.apply(
+                        json!({
+                            "window": [{
+                                "id": "a1",
+                                "turnId": "turn-88-1",
+                                "role": "assistant",
+                                "createdAt": "2026-12-25T07:38:00Z",
+                                "content": "我先用 Peer Control 读取完整规格并核对摘要，再按规格检查当前工作树。",
+                                "segments": segs
+                            }]
+                        }),
+                        serde_json::Value::Null,
+                        false,
+                    );
+                    if next_step == 10 {
+                        let stale_segs = segs[..8].to_vec();
+                        t.apply(
+                            json!({
+                                "window": [{
+                                    "id": "a1",
+                                    "turnId": "turn-88-1",
+                                    "role": "assistant",
+                                    "createdAt": "2026-12-25T07:38:00Z",
+                                    "content": "我先用 Peer Control 读取完整规格并核对摘要，再按规格检查当前工作树。",
+                                    "segments": stale_segs
+                                }]
+                            }),
+                            serde_json::Value::Null,
+                            false,
+                        );
+                    }
+                });
+            })
+            .child(text("advance-step"));
+
+        let run = detail_seed.runs[0].clone();
+        let detail_cbs = super::MatterDetailCallbacks {
+            selected_run: None,
+            on_selected_trace: None,
+            on_back_to_overview: Rc::new(|| {}),
+            on_close_panel: Rc::new(|| {}),
+            on_open_in_window: Rc::new(|_| {}),
+            on_export_markdown: Rc::new(|_| {}),
+            on_select_run: Rc::new(|_| {}),
+            on_open_evidence_file: Rc::new(|_| {}),
+            on_load_more_events: Rc::new(|| {}),
+            on_open_external_url: Rc::new(|_| {}),
+            on_expand_canvas: None,
+            focus: super::FocusCardCallbacks {
+                on_answer_decision: Rc::new(|_, _, _, _, _| {}),
+                on_draft_rerun: Rc::new(|| {}),
+                on_accept_delivery: Rc::new(|| {}),
+                on_merge_worktree: Rc::new(|| {}),
+                on_resolve_conflicts: Rc::new(|| {}),
+                on_open_diff: Rc::new(|_| {}),
+                on_stop_run: Rc::new(|_| {}),
+                on_retry_finalization: Rc::new(|| {}),
+                on_review_exit: Rc::new(|_| {}),
+                on_request_force_close: Rc::new(|_| {}),
+                on_reopen: Rc::new(|| {}),
+            },
+        };
+        let ws_cbs = TaskWorkspaceCallbacks {
+            bot_name: "大皮".into(),
+            on_back_to_matter: Rc::new(|| {}),
+            on_close_panel: Rc::new(|| {}),
+            on_open_diff_in_workbench: Rc::new(|_| {}),
+            on_open_target: None,
+        };
+        view()
+            .w_full()
+            .h_full()
+            .flex_col()
+            .child(advance_btn)
+            .child(task_workspace_card(
+                theme,
+                Locale::ZhCn,
+                &detail_seed,
+                &run,
+                "/tmp/repo",
+                OverlayAirspaceCoordinator::default(),
+                detail_cbs,
+                ws_cbs,
+            ))
+    }
+
+    let root = nsh_testing::windowed_root::<FlickerHarness>();
+    let mut cfg = nsh_engine::EngineConfig::new(root);
+    cfg.viewport = nsh_core::geometry::size(px(1100.0), px(860.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.set_viewport(nsh_core::geometry::size(px(1100.0), px(860.0)))
+        .unwrap();
+    app.wait_for("我先用 Peer Control 读取完整规格并核对摘要，再按规格检查当前工作树。")
+        .unwrap();
+    app.wait_for("1 步").unwrap();
+    assert!(
+        !app.shows("请查看任务书详情"),
+        "spec card must NEVER show internal placeholder '请查看任务书详情'"
+    );
+    assert!(
+        app.shows("展开规格"),
+        "long 1423B-class spec must show real collapse/expand toggle"
+    );
+    // Verify expanding reveals full spec text and collapsing restores preview cleanly.
+    app.press("展开规格").unwrap();
+    app.wait_for("收起规格").unwrap();
+    assert!(app.shows("附完整单元测试与无头点击验证证据。"));
+    app.press("收起规格").unwrap();
+    app.wait_for("展开规格").unwrap();
+    assert!(!app.shows("附完整单元测试与无头点击验证证据。"));
+
+    let initial_y = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("worker-bubble-prose-a1"))
+        .expect("assistant prose bubble must be mounted")
+        .bounds
+        .origin
+        .y
+        .0;
+
+    for expected in 2..=20 {
+        app.press("id:r45f-advance-step").unwrap();
+        app.wait_for(&format!("{expected} 步")).unwrap();
+        assert!(!app.shows("id:worker-live-warning"));
+        let cur_y = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("worker-bubble-prose-a1"))
+            .expect("assistant prose bubble must remain mounted")
+            .bounds
+            .origin
+            .y
+            .0;
+        assert!(
+            (cur_y - initial_y).abs() < 0.01,
+            "vertical jump detected at step {expected}: initial_y={initial_y}, cur_y={cur_y}"
+        );
+    }
+
+    assert_eq!(
+        probe.task_workspace_root_mounts.load(Ordering::Relaxed),
+        1,
+        "task_workspace_root_mounts must stay strictly 1 across 20 steps"
+    );
+    assert_eq!(
+        probe.scroll_view_mounts.load(Ordering::Relaxed),
+        1,
+        "scroll_view_mounts must stay strictly 1 across 20 steps"
+    );
+    assert_eq!(
+        probe.spec_card_mounts.load(Ordering::Relaxed),
+        1,
+        "spec_card_mounts must stay strictly 1 across 20 steps"
+    );
+    assert_eq!(
+        probe.bubble_content_mounts.load(Ordering::Relaxed),
+        1,
+        "bubble_content_mounts must stay strictly 1 (bubble_content_remounts == 0)"
     );
 }

@@ -193,21 +193,48 @@ fn resolve_file(
         return Ok(found);
     }
     let mut matches = Vec::new();
-    for plan in plans() {
-        let Some(tree) = worktree(&plan, ws) else {
-            continue;
-        };
-        if tree.starts_with(&home) && !tree.starts_with(home.join("goal-plans/worktrees")) {
-            continue;
-        }
-        if let Some(doc) = check(tree)? {
-            if task["planId"].is_string()
-                && task["planId"] == plan["planId"]
-                && task["sessionId"] == plan["delegationOrigin"]["sessionId"]
-            {
-                return Ok(doc);
+    // Fast O(1) v10 managed worktree lookup from `matters.sqlite` for `ws` before
+    // falling back to scanning legacy `goal-plans/`. Still enforces canonical
+    // containment, `sensitive()`, and `goal-plans/worktrees` confinement.
+    if home.join(peer_store::matter::MATTER_DATABASE).is_file()
+        && let Ok(kernel) = peer_store::matter::v10::MatterKernelV10::open_live_readonly(&home)
+        && let Ok(trees) = kernel.workspace_managed_worktrees(ws)
+    {
+        for tree in trees {
+            if tree.starts_with(&home) && !tree.starts_with(home.join("goal-plans/worktrees")) {
+                continue;
             }
-            matches.push(doc);
+            if let Some(doc) = check(&tree)?
+                && !matches
+                    .iter()
+                    .any(|m: &ResolvedDocument| m.target == doc.target)
+            {
+                matches.push(doc);
+            }
+        }
+    }
+    if matches.is_empty() || !task.is_null() {
+        for plan in plans() {
+            let Some(tree) = worktree(&plan, ws) else {
+                continue;
+            };
+            if tree.starts_with(&home) && !tree.starts_with(home.join("goal-plans/worktrees")) {
+                continue;
+            }
+            if let Some(doc) = check(tree)? {
+                if task["planId"].is_string()
+                    && task["planId"] == plan["planId"]
+                    && task["sessionId"] == plan["delegationOrigin"]["sessionId"]
+                {
+                    return Ok(doc);
+                }
+                if !matches
+                    .iter()
+                    .any(|m: &ResolvedDocument| m.target == doc.target)
+                {
+                    matches.push(doc);
+                }
+            }
         }
     }
     if !task.is_null()
