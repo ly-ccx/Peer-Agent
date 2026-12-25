@@ -1,5 +1,5 @@
 //! Never include a server-provided value or a dynamic key in diagnostics.
-use super::{LocalCoreError, ProjectionSnapshot, Value};
+use super::{LocalCoreError, ProjectionSnapshot};
 
 pub(super) fn invalid(method: &'static str, reason: &'static str) -> LocalCoreError {
     eprintln!("RPC_DECODE method={method} reason={reason}");
@@ -23,7 +23,7 @@ pub(super) fn projection(
 }
 
 pub(super) fn response<E: peer_contract::RpcEndpoint>(
-    value: Value,
+    value: super::Value,
 ) -> Result<E::Response, LocalCoreError> {
     serde_json::from_value(value).map_err(|err| {
         // Serde error text may contain a secret value or a dynamic map key.
