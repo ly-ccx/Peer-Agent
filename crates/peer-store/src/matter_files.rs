@@ -414,6 +414,17 @@ impl MatterFiles {
             cursor.push(dir);
             if create {
                 mkdir_private(&cursor)?;
+            } else {
+                match fs::symlink_metadata(&cursor) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(MatterFileError::Escape);
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(MatterFileError::NotFound);
+                    }
+                    Err(err) => return Err(MatterFileError::Io(err)),
+                }
             }
             ensure_real_child(&matter, &cursor)?;
         }
@@ -607,5 +618,41 @@ mod tests {
             .read_artifact_slice("m1", "runs/run/report.v2.md", 0, MAX_MATTER_ARTIFACT_BYTES)
             .unwrap();
         assert_eq!(versioned.total_bytes, text.len() as u64);
+    }
+
+    #[test]
+    fn read_artifact_slice_returns_not_found_when_intermediate_run_dir_is_absent() {
+        let home = tempfile::tempdir().unwrap();
+        let files = MatterFiles::new(home.path());
+        assert!(matches!(
+            files.read_artifact_slice(
+                "matter-missing-run",
+                "runs/absent-run/report.md",
+                0,
+                MAX_MATTER_ARTIFACT_BYTES,
+            ),
+            Err(MatterFileError::NotFound)
+        ));
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let runs = home
+                .path()
+                .join("project-runtime")
+                .join("matters")
+                .join("matter-missing-run")
+                .join("runs");
+            std::fs::create_dir_all(&runs).unwrap();
+            std::os::unix::fs::symlink(outside.path(), runs.join("symlink-run")).unwrap();
+            assert!(matches!(
+                files.read_artifact_slice(
+                    "matter-missing-run",
+                    "runs/symlink-run/report.md",
+                    0,
+                    MAX_MATTER_ARTIFACT_BYTES,
+                ),
+                Err(MatterFileError::Escape)
+            ));
+        }
     }
 }

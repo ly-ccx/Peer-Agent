@@ -271,6 +271,7 @@ pub struct MatterPresentationInput {
     pub run_id: Option<String>,
     pub result_id: Option<String>,
     pub is_git_worktree: bool,
+    pub is_read_only: bool,
     pub legacy_compat: bool,
     pub has_open_gate: bool,
     pub open_gate_id: Option<String>,
@@ -310,6 +311,7 @@ impl Default for MatterPresentationInput {
             run_id: None,
             result_id: None,
             is_git_worktree: false,
+            is_read_only: false,
             legacy_compat: false,
             has_open_gate: false,
             open_gate_id: None,
@@ -344,6 +346,7 @@ impl Default for MatterPresentationInput {
 pub struct MatterPresentationBundle {
     pub presentation: MatterPresentationV1,
     pub is_git_worktree: bool,
+    pub is_read_only: bool,
     pub legacy_compat: bool,
     pub evidence_facts: Option<ExecutionEvidenceFact>,
     pub worktree_facts: Option<WorktreeFacts>,
@@ -561,14 +564,37 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
             .as_ref()
             .map_or(0, |ev| ev.tool_call_count);
         let detail = if input.is_git_worktree {
-            loc(
-                format!(
-                    "执行中断，已保留隔离目录和 {tool_calls} 条命令记录。核对后交由主 Bot 继续，不会自动合并。"
-                ),
-                format!(
-                    "Interrupted. Isolated changes and {tool_calls} commands retained. Return to the bot for review without merging."
-                ),
-            )
+            if tool_calls > 0 {
+                loc(
+                    format!(
+                        "执行中断，隔离工作区保留了未合入改动（已保留 {tool_calls} 条命令记录），请核对后交由主 Bot 继续处理。"
+                    ),
+                    format!(
+                        "Interrupted. Unmerged changes remain in the isolated worktree ({tool_calls} commands preserved). Review and hand back to the bot."
+                    ),
+                )
+            } else {
+                loc(
+                    "执行中断，隔离工作区保留了未合入改动，请核对后交由主 Bot 继续处理。",
+                    "Interrupted. Unmerged changes remain in the isolated worktree. Review and hand back to the bot.",
+                )
+            }
+        } else if input.is_read_only {
+            if tool_calls > 0 {
+                loc(
+                    format!(
+                        "只读任务执行中断，未写入工作区文件（已保留 {tool_calls} 条只读记录），核对后可交由主 Bot 继续处理。"
+                    ),
+                    format!(
+                        "Read-only task was interrupted with no workspace writes ({tool_calls} read-only steps preserved). Review to hand back to the bot."
+                    ),
+                )
+            } else {
+                loc(
+                    "只读任务执行中断，未写入工作区文件，核对后可交由主 Bot 继续处理。",
+                    "Read-only task was interrupted with no workspace writes. Review to hand back to the bot.",
+                )
+            }
         } else if tool_calls > 0 {
             loc(
                 format!("执行中途失联，已保留崩溃前 {tool_calls} 条命令记录"),
@@ -1307,6 +1333,7 @@ pub fn build_matter_presentation_from_records_with_home(
             .or_else(|| m.active_run_id.clone()),
         result_id: r.map(|x| x.result_id.clone()),
         is_git_worktree,
+        is_read_only: run.is_some_and(|x| x.execution_mode == "read_only"),
         legacy_compat,
         has_open_gate: !records.open_gates.is_empty(),
         open_gate_id: records.open_gates.first().map(|g| g.gate_id.clone()),
@@ -1340,6 +1367,7 @@ pub fn build_matter_presentation_from_records_with_home(
     Ok(MatterPresentationBundle {
         presentation,
         is_git_worktree,
+        is_read_only: run.is_some_and(|x| x.execution_mode == "read_only"),
         legacy_compat,
         evidence_facts,
         worktree_facts: extracted.worktree_facts,
@@ -1980,6 +2008,7 @@ fn item(
             .or_else(|| m.active_run_id.clone()),
         result_id: r.map(|x| x.result_id.clone()),
         is_git_worktree,
+        is_read_only: run.is_some_and(|x| x.execution_mode == "read_only"),
         legacy_compat,
         has_open_gate,
         open_gate_id: open_gates.first().map(|g| g.gate_id.clone()),
@@ -2769,5 +2798,36 @@ mod tests {
         });
         assert_eq!(user_p.phase, MatterPresentationPhase::Cancelled);
         assert_eq!(user_p.badge_label.zh, "已取消");
+    }
+
+    #[test]
+    fn r45e_readonly_effect_unknown_never_claims_unconfirmed_writes_while_worktree_preserves_changes_copy()
+     {
+        let ro = build_matter_presentation(&MatterPresentationInput {
+            matter_id: "m-78".into(),
+            number: 78,
+            matter_status: "in_progress".into(),
+            run_state: Some("effect_unknown".into()),
+            is_git_worktree: false,
+            is_read_only: true,
+            ..Default::default()
+        });
+        let ro_detail = ro.detail_line.as_ref().expect("readonly detail line");
+        assert!(ro_detail.zh.contains("只读任务"));
+        assert!(ro_detail.zh.contains("未写入工作区文件"));
+        assert!(!ro_detail.zh.contains("写入结果尚未确认"));
+        assert!(!ro_detail.zh.contains("保留改动"));
+
+        let wt = build_matter_presentation(&MatterPresentationInput {
+            matter_id: "m-80".into(),
+            number: 80,
+            matter_status: "in_progress".into(),
+            run_state: Some("effect_unknown".into()),
+            is_git_worktree: true,
+            is_read_only: false,
+            ..Default::default()
+        });
+        let wt_detail = wt.detail_line.as_ref().expect("worktree detail line");
+        assert!(wt_detail.zh.contains("隔离工作区保留了未合入改动"));
     }
 }

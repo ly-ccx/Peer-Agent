@@ -775,8 +775,23 @@ pub fn tool_approval_card(
     let id2 = appr.approval_id.clone();
     let id3 = appr.approval_id.clone();
     let is_ob = appr.is_obligation;
-    let submitted = signal(false);
+    let target_summary = {
+        let raw = sanitize_visible_prose(&appr.target_summary);
+        let trimmed = raw.trim();
+        if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        {
+            if strings.locale.is_zh() {
+                "上次操作在执行中途中断，确认工作区现场无误后即可继续后续对话。".to_owned()
+            } else {
+                "A previous action was interrupted mid-run. Confirm the workspace looks right to continue.".to_owned()
+            }
+        } else {
+            raw
+        }
+    };
 
+    let submitted = signal(false);
     crate::ui::surface_effects::sheet(theme)
         .w_full()
         .p(px(14.0))
@@ -806,7 +821,7 @@ pub fn tool_approval_card(
                         .text_color(p.graphite_base),
                 )
                 .child(
-                    text(sanitize_visible_prose(&appr.target_summary))
+                    text(target_summary)
                         .text_size(px(FONT_SIZE_META))
                         .text_color(p.graphite_soft),
                 ),
@@ -865,24 +880,31 @@ pub fn tool_approval_card(
                     )
                 })
                 .child(
-                    PeerButton::secondary(theme, strings.deny_action)
-                        .disabled_when(move || submitted.get())
-                        .on_press(move || {
-                            if submitted.get_untracked() {
-                                return;
-                            }
-                            submitted.set(true);
-                            cb_deny(
-                                id3.clone(),
-                                is_ob,
-                                if is_ob {
-                                    "revoke".to_owned()
-                                } else {
-                                    "deny".to_owned()
-                                },
-                            );
-                        })
-                        .build(),
+                    PeerButton::secondary(
+                        theme,
+                        if is_ob {
+                            strings.dismiss_obligation
+                        } else {
+                            strings.deny_action
+                        },
+                    )
+                    .disabled_when(move || submitted.get())
+                    .on_press(move || {
+                        if submitted.get_untracked() {
+                            return;
+                        }
+                        submitted.set(true);
+                        cb_deny(
+                            id3.clone(),
+                            is_ob,
+                            if is_ob {
+                                "revoke".to_owned()
+                            } else {
+                                "deny".to_owned()
+                            },
+                        );
+                    })
+                    .build(),
                 ),
         )
 }

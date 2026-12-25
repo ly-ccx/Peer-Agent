@@ -122,6 +122,7 @@ impl Host {
     pub(super) fn begin(&mut self, rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>) {
         self.reset();
         if !bridge.is_embedded_capture() {
+            bridge.update_snapshot(|s| s.host_activating = true);
             let bridge = bridge.clone();
             let rpc = rpc.clone();
             self.pending = Some(tokio::spawn(async move { activate(&rpc, &bridge).await }));
@@ -146,7 +147,28 @@ impl Host {
 }
 pub(super) async fn activate(rpc: &PeerRpcClient, bridge: &RuntimeBridge) -> bool {
     let outcome = rpc.activate_bot_host().await;
+    if outcome.is_ok() {
+        // Refresh any projections and pending obligation/approval caches that hydrated
+        // before `hostConfigure` finished startup worker recovery and zero-effect retirement.
+        let targets: Vec<String> = {
+            let snap = bridge.snapshot();
+            let mut ids: Vec<String> = snap
+                .projections
+                .keys()
+                .chain(snap.conversations.keys())
+                .cloned()
+                .collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        };
+        for ws in targets {
+            hydrate_single_projection(rpc, bridge, &ws).await;
+            approvals::refresh(rpc, bridge, &ws).await;
+        }
+    }
     bridge.update_snapshot(|s| {
+        s.host_activating = false;
         s.host_error = outcome.as_ref().err().map(|e| match e {
             LocalCoreError::Protocol { message } if message == "Bot host inactive" => {
                 if s.locale.starts_with("zh") {

@@ -168,9 +168,9 @@ pub use objectives::{
     WatchReconcileReport, objective_action_card_id,
 };
 pub use obligation::{
-    ExecutionObligationService, OBLIGATION_FORMAT_VERSION, OBLIGATION_GRANT_TTL_MS,
-    ObligationClassification, canonical_grant_key, classify_execution_obligation,
-    host_resource_plan_from_plan, inspect_unknown_outcome_advisory,
+    AutoResolvedGrant, ExecutionObligationService, OBLIGATION_FORMAT_VERSION,
+    OBLIGATION_GRANT_TTL_MS, ObligationClassification, canonical_grant_key,
+    classify_execution_obligation, host_resource_plan_from_plan, inspect_unknown_outcome_advisory,
     list_persisted_obligation_grants_enriched, obligation_display_title, obligation_id_for,
     read_coordination_read_model_buckets, read_coordination_snapshot_readonly,
     read_persisted_obligation_grants, reconcile_unknown_outcome, select_pending_grants,

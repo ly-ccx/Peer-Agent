@@ -1007,20 +1007,25 @@ impl<'a> BotShellState<'a> {
                     number: num,
                     card_id,
                     kind: if zh {
-                        "执行处置授权"
+                        "上次操作中途中断，待你确认"
                     } else {
-                        "Obligation"
+                        "Interrupted action"
                     }
                     .to_owned(),
                     title,
                     summary: if zh {
-                        "确认收尾/释放未settled执行跟随或占用".to_owned()
+                        "确认工作区现场无误后即可继续后续对话。".to_owned()
                     } else {
-                        "Confirm disposition or claim closure for unsettled session".to_owned()
+                        "Confirm the workspace looks right to continue.".to_owned()
                     },
                     actions: vec![
-                        if zh { "确认授权" } else { "Confirm" }.to_owned(),
-                        if zh { "拒绝" } else { "Revoke" }.to_owned(),
+                        if zh {
+                            "确认并继续"
+                        } else {
+                            "Confirm & continue"
+                        }
+                        .to_owned(),
+                        if zh { "暂不处理" } else { "Not now" }.to_owned(),
                     ],
                 });
                 card_actions.push(vec![
@@ -1400,9 +1405,9 @@ impl<'a> BotShellState<'a> {
                     Ok(_) => {
                         self.notice = Some(
                             if confirm {
-                                "已确认执行处置授权，正在恢复处理…"
+                                "已确认，正在恢复后续处理…"
                             } else {
-                                "已拒绝该执行处置授权。"
+                                "已暂不处理该中断确认。"
                             }
                             .to_owned(),
                         );
@@ -1411,8 +1416,8 @@ impl<'a> BotShellState<'a> {
                             self.trigger_background_tick();
                         }
                     }
-                    Err(err) => {
-                        self.notice = Some(format!("处理处置授权失败（{}）。", err.code));
+                    Err(_) => {
+                        self.notice = Some("提交确认状态失败，请稍后重试。".to_owned());
                     }
                 }
                 None

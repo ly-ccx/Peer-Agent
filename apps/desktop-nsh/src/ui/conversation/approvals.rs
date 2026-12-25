@@ -88,6 +88,96 @@ pub(crate) fn pending(
     })
 }
 
+fn looks_like_json_payload(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || serde_json::from_str::<serde_json::Value>(trimmed)
+            .is_ok_and(|v| v.is_object() || v.is_array())
+}
+
+pub(crate) fn format_obligation_copy(
+    row: &crate::state::approvals::Pending,
+    zh: bool,
+) -> (String, String) {
+    let readable: Vec<&str> = row
+        .obligation_titles
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty() && !looks_like_json_payload(s))
+        .collect();
+    if readable.len() == 1 {
+        let item_title = readable[0];
+        let body = if zh {
+            format!("「{item_title}」在执行中途中断，确认工作区现场无误后即可继续后续对话。")
+        } else {
+            format!(
+                "\"{item_title}\" was interrupted mid-run. Confirm the workspace looks right to continue."
+            )
+        };
+        return (item_title.to_owned(), body);
+    }
+    if readable.len() > 1 {
+        let preview: Vec<&str> = readable.iter().copied().take(3).collect();
+        let joined = if zh {
+            preview.join("、")
+        } else {
+            preview.join(", ")
+        };
+        let suffix = if readable.len() > 3 {
+            if zh {
+                format!(" 等 {} 项", readable.len())
+            } else {
+                format!(" and {} more", readable.len() - 3)
+            }
+        } else {
+            String::new()
+        };
+        let title = if zh {
+            format!("{} 项操作中断待确认", readable.len())
+        } else {
+            format!("{} interrupted actions", readable.len())
+        };
+        let body = if zh {
+            format!(
+                "以下操作在执行中途中断：{joined}{suffix}。确认工作区现场无误后即可继续后续对话。"
+            )
+        } else {
+            format!(
+                "These actions were interrupted mid-run: {joined}{suffix}. Confirm the workspace looks right to continue."
+            )
+        };
+        return (title, body);
+    }
+    let fallback_title = (!row.title.trim().is_empty() && !looks_like_json_payload(&row.title))
+        .then(|| row.title.trim().to_owned());
+    match fallback_title {
+        Some(t) => {
+            let body = if zh {
+                format!("「{t}」在执行中途中断，确认工作区现场无误后即可继续后续对话。")
+            } else {
+                format!(
+                    "\"{t}\" was interrupted mid-run. Confirm the workspace looks right to continue."
+                )
+            };
+            (t, body)
+        }
+        None => (
+            if zh {
+                "中断操作待确认".into()
+            } else {
+                "Interrupted action".into()
+            },
+            if zh {
+                "上次操作在执行中途中断，确认工作区现场无误后即可继续后续对话。".into()
+            } else {
+                "A previous action was interrupted mid-run. Confirm the workspace looks right to continue."
+                    .into()
+            },
+        ),
+    }
+}
+
 pub(crate) fn approval_card(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
@@ -97,10 +187,14 @@ pub(crate) fn approval_card(
 ) -> nsh_core::element::View {
     let mut actions = view().flex_row().flex_wrap().gap(px(6.));
     let zh = strings.locale.is_zh();
-    let review = serde_json::from_str::<serde_json::Value>(&row.review).unwrap_or_default();
+    let review = if row.obligation {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str::<serde_json::Value>(&row.review).unwrap_or_default()
+    };
     let plan = &review["fileReview"];
-    let cleanup = plan["method"] == "trash";
-    let write = plan["method"] == "write";
+    let cleanup = !row.obligation && plan["method"] == "trash";
+    let write = !row.obligation && plan["method"] == "write";
     let remember = signal(false);
     let can_remember = write && row.actions.iter().any(|a| a == "allow_always");
     let size = |v: &serde_json::Value| {
@@ -124,123 +218,152 @@ pub(crate) fn approval_card(
     };
     let total = size(&plan["totalBytes"]);
     let group = &review["groupReview"];
-    let is_group = group["version"] == 1;
+    let is_group = !row.obligation && group["version"] == 1;
     let mut tech_detail: Option<String> = None;
-    let summary = if is_group {
-        let members = group["members"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let display = |m: &serde_json::Value| {
-            let n = m["name"].as_str().unwrap_or_default();
-            if members.iter().filter(|v| v["name"] == n).count() > 1 {
-                format!("{n} ({})", m["botId"].as_str().unwrap_or_default())
+    let (title, mut summary) = if row.obligation {
+        format_obligation_copy(row, zh)
+    } else {
+        let summary = if is_group {
+            let members = group["members"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let display = |m: &serde_json::Value| {
+                let n = m["name"].as_str().unwrap_or_default();
+                if members.iter().filter(|v| v["name"] == n).count() > 1 {
+                    format!("{n} ({})", m["botId"].as_str().unwrap_or_default())
+                } else {
+                    n.to_owned()
+                }
+            };
+            let name = |key: &str| {
+                members
+                    .iter()
+                    .find(|m| m["botId"] == group[key])
+                    .map(display)
+            };
+            let who = name("actorBotId").unwrap_or_default();
+            let all = members.iter().map(display).collect::<Vec<_>>().join(" · ");
+            let target = match (zh, name("replyToBotId")) {
+                (true, Some(n)) => format!("请{n}先回应"),
+                (false, Some(n)) => format!("Ask {n} to respond first"),
+                (true, None) => "不请求回应".into(),
+                (false, None) => "No reply requested".into(),
+            };
+            let body = group["text"].as_str().unwrap_or(if zh {
+                "不发送开场白"
             } else {
-                n.to_owned()
-            }
-        };
-        let name = |key: &str| {
-            members
-                .iter()
-                .find(|m| m["botId"] == group[key])
-                .map(display)
-        };
-        let who = name("actorBotId").unwrap_or_default();
-        let all = members.iter().map(display).collect::<Vec<_>>().join(" · ");
-        let target = match (zh, name("replyToBotId")) {
-            (true, Some(n)) => format!("请{n}先回应"),
-            (false, Some(n)) => format!("Ask {n} to respond first"),
-            (true, None) => "不请求回应".into(),
-            (false, None) => "No reply requested".into(),
-        };
-        let body = group["text"].as_str().unwrap_or(if zh {
-            "不发送开场白"
-        } else {
-            "No opening message"
-        });
-        if zh {
-            format!("发起人  {who}    ·    {target}\n群成员  {all}\n\n{body}")
-        } else {
-            format!("From  {who}    ·    {target}\nMembers  {all}\n\n{body}")
-        }
-    } else if cleanup || write {
-        let mut lines = plan["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|i| {
-                format!(
-                    "{}   ·   {}",
-                    i["path"].as_str().unwrap_or_default(),
-                    size(&i["bytes"])
-                )
-            })
-            .collect::<Vec<_>>();
-        if cleanup {
-            lines.push(if zh {
-                "清空废纸篓后才会释放空间。".into()
-            } else {
-                "Space is freed only after emptying the Trash.".into()
+                "No opening message"
             });
-        }
-        if write {
-            if let Some(args) = review.get("arguments").filter(|v| !v.is_null()) {
-                tech_detail =
-                    Some(serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string()));
-            }
-            lines.push(if zh {
-                "写入范围已列在上方，确认后再执行。".into()
+            if zh {
+                format!("发起人  {who}    ·    {target}\n群成员  {all}\n\n{body}")
             } else {
-                "Write targets are listed above. Confirm before running.".into()
-            });
-        }
-        lines.join("\n")
-    } else if review.is_object() {
-        tech_detail =
-            Some(serde_json::to_string_pretty(&review).unwrap_or_else(|_| row.review.clone()));
-        let mut parts = Vec::new();
-        if let Some(op) = review["operation"]
-            .as_str()
-            .or_else(|| review["action"].as_str())
-        {
-            parts.push(op.to_owned());
-        }
-        if let Some(path) = review["path"]
-            .as_str()
-            .or_else(|| review["target"].as_str())
-        {
-            parts.push(path.to_owned());
-        }
-        if parts.is_empty() {
+                format!("From  {who}    ·    {target}\nMembers  {all}\n\n{body}")
+            }
+        } else if cleanup || write {
+            let mut lines = plan["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|i| {
+                    format!(
+                        "{}   ·   {}",
+                        i["path"].as_str().unwrap_or_default(),
+                        size(&i["bytes"])
+                    )
+                })
+                .collect::<Vec<_>>();
+            if cleanup {
+                lines.push(if zh {
+                    "清空废纸篓后才会释放空间。".into()
+                } else {
+                    "Space is freed only after emptying the Trash.".into()
+                });
+            }
+            if write {
+                if let Some(args) = review.get("arguments").filter(|v| !v.is_null()) {
+                    tech_detail = Some(
+                        serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string()),
+                    );
+                }
+                lines.push(if zh {
+                    "写入范围已列在上方，确认后再执行。".into()
+                } else {
+                    "Write targets are listed above. Confirm before running.".into()
+                });
+            }
+            lines.join("\n")
+        } else if review.is_object() {
+            tech_detail =
+                Some(serde_json::to_string_pretty(&review).unwrap_or_else(|_| row.review.clone()));
+            let mut parts = Vec::new();
+            if let Some(op) = review["operation"]
+                .as_str()
+                .or_else(|| review["action"].as_str())
+            {
+                parts.push(op.to_owned());
+            }
+            if let Some(path) = review["path"]
+                .as_str()
+                .or_else(|| review["target"].as_str())
+            {
+                parts.push(path.to_owned());
+            }
+            if parts.is_empty() {
+                if zh {
+                    "此操作需要你确认后才会继续，可在下方展开查看技术详情。".into()
+                } else {
+                    "This action needs your confirmation before continuing. Expand below for technical details.".into()
+                }
+            } else {
+                parts.join(" · ")
+            }
+        } else if review.is_array() || looks_like_json_payload(&row.review) {
+            tech_detail =
+                Some(serde_json::to_string_pretty(&review).unwrap_or_else(|_| row.review.clone()));
             if zh {
                 "此操作需要你确认后才会继续，可在下方展开查看技术详情。".into()
             } else {
                 "This action needs your confirmation before continuing. Expand below for technical details.".into()
             }
         } else {
-            parts.join(" · ")
-        }
-    } else {
-        row.review.clone()
-    };
-    let title = if is_group {
-        let action = match (zh, group["action"] == "group_create") {
-            (true, true) => "创建群聊",
-            (true, false) => "发送群消息",
-            (false, true) => "Create group",
-            (false, false) => "Post to group",
+            row.review.clone()
         };
-        format!(
-            "{action}   ·   {}",
-            group["title"].as_str().unwrap_or_default()
-        )
-    } else if cleanup && zh {
-        "移入废纸篓".into()
-    } else if write && zh {
-        "写入文件".into()
-    } else {
-        row.title.clone()
+        let title = if is_group {
+            let action = match (zh, group["action"] == "group_create") {
+                (true, true) => "创建群聊",
+                (true, false) => "发送群消息",
+                (false, true) => "Create group",
+                (false, false) => "Post to group",
+            };
+            format!(
+                "{action}   ·   {}",
+                group["title"].as_str().unwrap_or_default()
+            )
+        } else if cleanup && zh {
+            "移入废纸篓".into()
+        } else if write && zh {
+            "写入文件".into()
+        } else {
+            row.title.clone()
+        };
+        (title, summary)
     };
+    if !row.obligation
+        && let Some(scope) = row
+            .rule_scope_label
+            .as_deref()
+            .filter(|s| !s.is_empty() && !looks_like_json_payload(s))
+    {
+        if !summary.is_empty() {
+            summary.push('\n');
+        }
+        summary.push_str(&if zh {
+            format!("长期允许范围：{scope}")
+        } else {
+            format!("Remembered scope: {scope}")
+        });
+    }
     let key = (ws.to_owned(), row.id.clone());
     let fields = use_context::<RuntimeFields>();
     let busy = computed(move || {
@@ -255,7 +378,8 @@ pub(crate) fn approval_card(
             "allow_once" => strings.approve_once,
             "allow_always" => strings.approve_always,
             "confirm" => strings.confirm_obligation,
-            "deny" | "revoke" => strings.deny_action,
+            "revoke" => strings.dismiss_obligation,
+            "deny" => strings.deny_action,
             _ => continue,
         };
         let label = match (cleanup, zh, decision.as_str()) {
@@ -384,4 +508,94 @@ pub(crate) fn approval_card(
             })
             .child(actions),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::approvals::decode_obligation_grant;
+    use serde_json::json;
+
+    #[test]
+    fn obligation_card_never_renders_raw_json_or_internal_jargon_for_owner_payload() {
+        let wire_grant = json!({
+            "grantId": "c61c300b-54b6-4924-8503-8c70fc83e812",
+            "status": "pending",
+            "principal": {
+                "workspaceId": "2aa592a1-9726-40eb-9bb7-6c0ce6830049",
+                "parentConversationId": "89009eb5-db6a-4cfe-a9ad-0f2336ea096c"
+            },
+            "items": [{
+                "sessionId": "9c9c024f-bee0-4650-bf16-532c4f02becd",
+                "actions": ["acknowledge_unknown"],
+                "operationId": "plan-matter-430ee99d-9586-4f19-9e27-7ad9b2e200de",
+                "title": "核验会话历史和提供商解码修复",
+                "displayTitle": "核验会话历史和提供商解码修复",
+                "gaps": ["no_recorder_tuple", "dispatch_registration_absent"],
+                "evidenceRevision": "e710433e837422c75a38b67a5084dde0530b6707f6d3693b5958b5473016faa0",
+                "controlRevision": 0,
+                "claimRevision": 0
+            }]
+        });
+        let row = decode_obligation_grant(
+            &wire_grant,
+            "2aa592a1-9726-40eb-9bb7-6c0ce6830049",
+            "89009eb5-db6a-4cfe-a9ad-0f2336ea096c",
+        )
+        .expect("structured grant decodes cleanly");
+        assert!(row.review.is_empty(), "must never serialize raw items JSON");
+
+        let strings_zh = UiStrings::for_locale(crate::ui::i18n::Locale::ZhCn);
+        let (title_zh, body_zh) = format_obligation_copy(&row, true);
+        let rendered_zh = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            strings_zh.obligation_heading,
+            title_zh,
+            body_zh,
+            strings_zh.confirm_obligation,
+            strings_zh.dismiss_obligation
+        );
+        assert!(rendered_zh.contains("上次操作中途中断，待你确认"));
+        assert!(rendered_zh.contains("核验会话历史和提供商解码修复"));
+        assert!(rendered_zh.contains("确认并继续"));
+        assert!(rendered_zh.contains("暂不处理"));
+
+        let forbidden = [
+            "义务确认授权",
+            "确认授权",
+            "{\"",
+            "[{\"",
+            "sessionId",
+            "operationId",
+            "evidenceRevision",
+            "controlRevision",
+            "claimRevision",
+            "no_recorder_tuple",
+            "dispatch_registration_absent",
+            "acknowledge_unknown",
+        ];
+        for needle in forbidden {
+            assert!(
+                !rendered_zh.contains(needle),
+                "obligation card leaked forbidden internal token `{needle}`: {rendered_zh}"
+            );
+        }
+
+        let strings_en = UiStrings::for_locale(crate::ui::i18n::Locale::En);
+        let (title_en, body_en) = format_obligation_copy(&row, false);
+        let rendered_en = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            strings_en.obligation_heading,
+            title_en,
+            body_en,
+            strings_en.confirm_obligation,
+            strings_en.dismiss_obligation
+        );
+        for needle in forbidden {
+            assert!(
+                !rendered_en.contains(needle),
+                "english obligation card leaked forbidden token `{needle}`: {rendered_en}"
+            );
+        }
+    }
 }

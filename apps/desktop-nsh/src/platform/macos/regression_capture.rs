@@ -788,7 +788,8 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
                 {"path":"/Users/demo/Library/Caches/Build/archive.zip","bytes":2400000000_u64},
                 {"path":"/Users/demo/Library/Caches/Preview/index.bin","bytes":1600000000},
                 {"path":"/Users/demo/Library/Caches/Render/model.bin","bytes":800000000}
-            ]}}).to_string()
+            ]}}).to_string(),
+            ..Default::default()
         }]);
         return;
     }
@@ -1588,6 +1589,7 @@ fn r26(s: &mut crate::state::RuntimeSnapshot, suite: &str) {
                     actions: vec!["allow_once".into(), "allow_always".into(), "deny".into()],
                     obligation: false,
                     upload: false,
+                    ..Default::default()
                 }]);
                 if let Some(mut row) = c.messages.last().cloned() {
                     row.content = "请确认发布选项和文件写入权限。".into();
@@ -2536,7 +2538,8 @@ fn prepare_groups(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str
     if approval {
         c.pending=std::sync::Arc::new(vec![crate::state::approvals::Pending{
             id:"capture-group".into(),session:String::new(),created_at:String::new(),title:"local.group.create".into(),policy:json!(1),actions:vec!["allow_once".into(),"deny".into()],obligation:false,upload:false,
-            review:json!({"groupReview":{"version":1,"action":"group_create","digest":"capture","actorBotId":a,"members":members,"title":title,"text":opening,"replyToBotId":b}}).to_string()
+            review:json!({"groupReview":{"version":1,"action":"group_create","digest":"capture","actorBotId":a,"members":members,"title":title,"text":opening,"replyToBotId":b}}).to_string(),
+            ..Default::default()
         }]);
         return;
     }

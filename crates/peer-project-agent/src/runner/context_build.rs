@@ -909,31 +909,30 @@ impl ProjectAgentRunner {
                 };
                 let plan_ids: Vec<_> = sessions.iter().map(|s| s.plan_id.clone()).collect();
                 move || {
-                    let has_obligations =
-                        crate::read_persisted_obligation_grants(&home, &owner.workspace_id)
-                            .is_ok_and(|grants| !grants.is_empty())
-                            || peer_store::ExecutionResourceStore::open_existing(&home)
-                                .ok()
-                                .is_some_and(|rstore| {
-                                    plan_ids.iter().any(|plan_id| {
-                                        supervisor
-                                            .read_plan(plan_id)
-                                            .ok()
-                                            .and_then(|plan| {
-                                                crate::host_resource_plan_from_plan(&plan)
-                                            })
-                                            .is_some_and(|hp| {
-                                                !rstore
-                                                    .claims_for(&hp)
+                    let has_obligations = crate::list_persisted_obligation_grants_enriched(
+                        &home,
+                        &owner.workspace_id,
+                        Some(&owner.conversation_id),
+                    )["grants"]
+                        .as_array()
+                        .is_some_and(|grants| !grants.is_empty())
+                        || peer_store::ExecutionResourceStore::open_existing(&home)
+                            .ok()
+                            .is_some_and(|rstore| {
+                                plan_ids.iter().any(|plan_id| {
+                                    supervisor
+                                        .read_plan(plan_id)
+                                        .ok()
+                                        .and_then(|plan| crate::host_resource_plan_from_plan(&plan))
+                                        .is_some_and(|hp| {
+                                            !rstore.claims_for(&hp).unwrap_or_default().is_empty()
+                                                || !rstore
+                                                    .retained_unknowns(&hp)
                                                     .unwrap_or_default()
                                                     .is_empty()
-                                                    || !rstore
-                                                        .retained_unknowns(&hp)
-                                                        .unwrap_or_default()
-                                                        .is_empty()
-                                            })
-                                    })
-                                });
+                                        })
+                                })
+                            });
                     let has_interactive_results = supervisor.is_interactive_publishing_available()
                         || InteractiveResultStore::new(&home)
                             .list_for_owner(&owner)

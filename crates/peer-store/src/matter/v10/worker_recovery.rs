@@ -45,7 +45,99 @@ pub struct UnconfirmedWorker {
     pub binding: Option<String>,
 }
 
+/// Read-only authoritative fact about a Matter / Run referenced by an ObligationGrant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObligationRunFact {
+    pub matter_status: String,
+    pub is_active_run: bool,
+    pub run_state: Option<String>,
+    pub read_only: bool,
+    pub started: bool,
+    pub settled_result: bool,
+}
+
 impl MatterKernelV10 {
+    pub fn lookup_obligation_run_fact(
+        &self,
+        workspace: &str,
+        session_id: &str,
+        matter_id: Option<&str>,
+    ) -> Result<Option<ObligationRunFact>> {
+        if !session_id.is_empty()
+            && let Some(row) = self
+                .db
+                .query_row(
+                    "SELECT m.status,
+                            m.active_run_id = r.run_id,
+                            r.state,
+                            r.execution_mode = 'read_only',
+                            r.started_at IS NOT NULL,
+                            EXISTS(
+                                SELECT 1 FROM matter_results res
+                                WHERE res.run_id = r.run_id
+                                  AND res.execution_outcome IN ('completed','cancelled','failed','interrupted')
+                            )
+                     FROM matter_runs r
+                     JOIN matters m USING(scope, matter_id)
+                     WHERE r.scope = ?1 AND r.session_id = ?2
+                     ORDER BY r.epoch DESC, r.attempt_no DESC
+                     LIMIT 1",
+                    params![workspace, session_id],
+                    |row| {
+                        Ok(ObligationRunFact {
+                            matter_status: row.get(0)?,
+                            is_active_run: row.get::<_, Option<bool>>(1)?.unwrap_or(false),
+                            run_state: Some(row.get(2)?),
+                            read_only: row.get(3)?,
+                            started: row.get(4)?,
+                            settled_result: row.get(5)?,
+                        })
+                    },
+                )
+                .optional()?
+        {
+            return Ok(Some(row));
+        }
+        if let Some(mid) = matter_id.filter(|s| !s.is_empty()) {
+            let row = self
+                .db
+                .query_row(
+                    "SELECT m.status,
+                            m.active_run_id IS NOT NULL AND m.active_run_id = r.run_id,
+                            r.state,
+                            COALESCE(r.execution_mode = 'read_only', 0),
+                            r.started_at IS NOT NULL,
+                            CASE
+                                WHEN r.run_id IS NULL THEN 0
+                                ELSE EXISTS(
+                                    SELECT 1 FROM matter_results res
+                                    WHERE res.run_id = r.run_id
+                                      AND res.execution_outcome IN ('completed','cancelled','failed','interrupted')
+                                )
+                            END
+                     FROM matters m
+                     LEFT JOIN matter_runs r
+                       ON r.scope = m.scope AND r.matter_id = m.matter_id AND r.run_id = m.active_run_id
+                     WHERE m.scope = ?1 AND m.matter_id = ?2
+                     LIMIT 1",
+                    params![workspace, mid],
+                    |row| {
+                        Ok(ObligationRunFact {
+                            matter_status: row.get(0)?,
+                            is_active_run: row.get::<_, Option<bool>>(1)?.unwrap_or(false),
+                            run_state: row.get(2)?,
+                            read_only: row.get(3)?,
+                            started: row.get(4)?,
+                            settled_result: row.get(5)?,
+                        })
+                    },
+                )
+                .optional()?;
+            return Ok(row);
+        }
+        Ok(None)
+    }
+
     pub fn unconfirmed_workers(
         &self,
         workspace: &str,

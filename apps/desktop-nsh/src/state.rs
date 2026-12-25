@@ -189,6 +189,7 @@ pub struct RuntimeSnapshot {
     pub global_pinned: bool,
     pub pin_order: Vec<String>,
     pub column_widths: Option<[u16; 2]>,
+    pub host_activating: bool,
     pub host_error: Option<String>,
     pub host_status: HashMap<String, delivery::Status>,
     // A pending verification only controls visibility. Core revalidates each confirmation.
@@ -331,6 +332,7 @@ impl Default for RuntimeSnapshot {
             global_pinned: true,
             pin_order: Vec::new(),
             column_widths: None,
+            host_activating: false,
             host_error: None,
             host_status: HashMap::new(),
             recovering: Default::default(),

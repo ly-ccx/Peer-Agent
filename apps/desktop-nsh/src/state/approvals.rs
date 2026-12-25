@@ -4,7 +4,7 @@ use super::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pending {
     pub created_at: String,
     pub id: String,
@@ -15,6 +15,95 @@ pub struct Pending {
     pub actions: Vec<String>,
     pub obligation: bool,
     pub upload: bool,
+    pub obligation_titles: Vec<String>,
+    pub rule_scope_label: Option<String>,
+}
+
+fn looks_like_raw_json(text: &str) -> bool {
+    let trimmed = text.trim();
+    (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+}
+
+fn looks_like_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, &b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+fn clean_human_label(raw: Option<&str>) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty() || looks_like_raw_json(text) || looks_like_uuid(text) {
+        return None;
+    }
+    Some(text.chars().take(160).collect())
+}
+
+fn format_rule_scope_label(scope: &Value) -> Option<String> {
+    if let Some(path) = clean_human_label(
+        scope["path"]
+            .as_str()
+            .or_else(|| scope["directory"].as_str()),
+    ) {
+        return Some(path);
+    }
+    clean_human_label(scope["label"].as_str())
+}
+
+pub(crate) fn decode_obligation_grant(v: &Value, ws: &str, conversation: &str) -> Option<Pending> {
+    if v["status"] != "pending" || conversation.is_empty() {
+        return None;
+    }
+    if v["principal"]["parentConversationId"] != conversation {
+        return None;
+    }
+    if !v["principal"]["workspaceId"].is_null() && v["principal"]["workspaceId"] != ws {
+        return None;
+    }
+    let items = v["items"].as_array().filter(|items| !items.is_empty())?;
+    let valid_items = items.iter().all(|item| {
+        item.as_str().is_some_and(|s| !s.trim().is_empty())
+            || (item["sessionId"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+                && item["actions"].as_array().is_some_and(|a| !a.is_empty()))
+    });
+    if !valid_items {
+        return None;
+    }
+    let id = v["grantId"].as_str().filter(|s| !s.is_empty())?;
+    let mut obligation_titles = Vec::new();
+    for item in items {
+        let candidate = item
+            .as_str()
+            .and_then(|s| clean_human_label(Some(s)))
+            .or_else(|| clean_human_label(item["displayTitle"].as_str()))
+            .or_else(|| clean_human_label(item["title"].as_str()));
+        if let Some(label) = candidate
+            && !obligation_titles.contains(&label)
+        {
+            obligation_titles.push(label);
+        }
+    }
+    let title = clean_human_label(v["title"].as_str())
+        .or_else(|| obligation_titles.first().cloned())
+        .unwrap_or_default();
+    Some(Pending {
+        created_at: v["createdAt"].as_str().unwrap_or_default().into(),
+        id: id.into(),
+        session: String::new(),
+        title,
+        review: String::new(),
+        policy: Value::Null,
+        actions: vec!["confirm".into(), "revoke".into()],
+        obligation: true,
+        upload: false,
+        obligation_titles,
+        rule_scope_label: None,
+    })
 }
 fn decode(v: &Value, ws: &str, conversation: &str) -> Option<Pending> {
     let direct = v["refs"].is_object();
@@ -59,7 +148,7 @@ fn decode(v: &Value, ws: &str, conversation: &str) -> Option<Pending> {
     if id.is_empty() || actions.is_empty() {
         return None;
     }
-    let mut summary = if review.is_null() {
+    let summary = if review.is_null() {
         v["summary"].as_str().unwrap_or_default().into()
     } else {
         review.to_string()
@@ -83,6 +172,7 @@ fn decode(v: &Value, ws: &str, conversation: &str) -> Option<Pending> {
                     })
         });
     }
+    let mut rule_scope_label = None;
     if let Some(plan) = review.get("fileReview") {
         if plan["version"] != 1
             || !matches!(plan["method"].as_str(), Some("write" | "trash"))
@@ -100,7 +190,7 @@ fn decode(v: &Value, ws: &str, conversation: &str) -> Option<Pending> {
             actions.retain(|a| a != "allow_always");
         }
     } else if actions.iter().any(|a| a == "allow_always") {
-        summary.push_str(&format!("\n{}", v["suggestedRuleScope"]));
+        rule_scope_label = format_rule_scope_label(&v["suggestedRuleScope"]);
     }
     Some(Pending {
         created_at: v["createdAt"].as_str().unwrap_or_default().into(),
@@ -112,6 +202,8 @@ fn decode(v: &Value, ws: &str, conversation: &str) -> Option<Pending> {
         actions,
         obligation: false,
         upload,
+        obligation_titles: Vec::new(),
+        rule_scope_label,
     })
 }
 
@@ -171,33 +263,8 @@ pub(super) async fn refresh(rpc: &PeerRpcClient, b: &RuntimeBridge, ws: &str) {
         }
     }
     for v in g["grants"].as_array().into_iter().flatten() {
-        if v["status"] == "pending"
-            && !conversation.is_empty()
-            && v["principal"]["parentConversationId"] == conversation
-            && (v["principal"]["workspaceId"].is_null() || v["principal"]["workspaceId"] == ws)
-            && v["items"].as_array().is_some_and(|items| {
-                !items.is_empty()
-                    && items.iter().all(|item| {
-                        item.as_str().is_some_and(|s| !s.trim().is_empty())
-                            || (item["sessionId"]
-                                .as_str()
-                                .is_some_and(|s| !s.trim().is_empty())
-                                && item["actions"].as_array().is_some_and(|a| !a.is_empty()))
-                    })
-            })
-            && let Some(id) = v["grantId"].as_str().filter(|s| !s.is_empty())
-        {
-            rows.push(Pending {
-                created_at: v["createdAt"].as_str().unwrap_or_default().into(),
-                id: id.into(),
-                session: String::new(),
-                title: v["title"].as_str().unwrap_or_default().into(),
-                review: v["items"].to_string(),
-                actions: vec!["confirm".into(), "revoke".into()],
-                policy: Value::Null,
-                obligation: true,
-                upload: false,
-            });
+        if let Some(row) = decode_obligation_grant(v, ws, &conversation) {
+            rows.push(row);
         }
     }
     b.update_snapshot(|s| {
@@ -294,4 +361,22 @@ fn policy_and_scope_bound_actions() {
     assert_eq!(decode(&raw, "w", "c").unwrap().actions.len(), 3);
     raw["policyRevision"] = Value::Null;
     assert_eq!(decode(&raw, "w", "c").unwrap().actions, ["deny"]);
+}
+
+#[test]
+fn allow_always_rule_scope_stays_structured_instead_of_appending_raw_json() {
+    let raw = json!({
+        "refs": {"approvalId": "a-2", "conversationId": "c", "capabilityId": "local.file.write"},
+        "resolvedState": "open",
+        "policyRevision": 4,
+        "allowedDecisions": ["allow_once", "allow_always", "deny"],
+        "approvalReview": {"operation": "write", "path": "notes.md"},
+        "suggestedRuleScope": {"kind": "external_directory_v1", "path": "/tmp/docs"}
+    });
+    let row = decode(&raw, "w", "c").expect("approval decodes");
+    assert_eq!(row.rule_scope_label.as_deref(), Some("/tmp/docs"));
+    assert!(
+        serde_json::from_str::<Value>(&row.review).is_ok(),
+        "review must remain valid JSON rather than concatenated with raw scope JSON"
+    );
 }

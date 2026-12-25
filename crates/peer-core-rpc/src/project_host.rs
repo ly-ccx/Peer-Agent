@@ -1256,6 +1256,8 @@ impl ProjectHostRuntime {
                     .supervisor()
                     .has_due_coordination_wakes(ws, now_ms)
                 || self.host.has_due_delivery(ws, now_ms)
+                || peer_project_agent::read_persisted_obligation_grants(&self.data_home, ws)
+                    .is_ok_and(|grants| !grants.is_empty())
             {
                 due.insert(ws.clone());
             }
@@ -1367,7 +1369,27 @@ impl ProjectHostRuntime {
                 .recover_workspace_barrier(workspace_id, cancel)
                 .await
             {
-                Ok(_) => self.set_recovery_ready(workspace_id),
+                Ok(diag) => {
+                    self.set_recovery_ready(workspace_id);
+                    for grant in diag.resolved_grants {
+                        crate::obligation_log::append_obligation_log(
+                            &self.data_home,
+                            &json!({
+                                "event": "auto_resolved_zero_effect_grant",
+                                "workspaceId": workspace_id,
+                                "grantId": grant.grant_id,
+                                "reason": grant.reasons,
+                            }),
+                        );
+                        self.emit_obligation_grants(peer_contract::events::Grants {
+                            workspace_id: workspace_id.to_owned(),
+                            turn_id: None,
+                            grant_id: Some(grant.grant_id),
+                            decision: Some("auto_resolved".into()),
+                            session_id: None,
+                        });
+                    }
+                }
                 Err(err) => {
                     if !cancel.is_cancelled() {
                         self.set_recovery_failed(workspace_id, &err);

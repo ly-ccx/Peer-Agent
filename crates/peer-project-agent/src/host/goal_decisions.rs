@@ -197,6 +197,12 @@ impl NativeProjectHost {
                                 self.recover_worker_results(workspace_id)?;
                                 let _ = self.heal_stranded_answered_gates(workspace_id);
                                 let _ = self.obligation_service().suspend_live(workspace_id);
+                                if let Ok(resolved) = self
+                                    .obligation_service()
+                                    .auto_resolve_zero_effect_grants(workspace_id)
+                                {
+                                    counts.resolved_grants = resolved;
+                                }
                                 if let Some(ref conv_id) = conv_id_opt {
                                     self.pump_matter_async(workspace_id, Some(conv_id), cancel)
                                         .await;

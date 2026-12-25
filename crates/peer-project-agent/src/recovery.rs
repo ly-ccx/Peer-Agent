@@ -29,6 +29,8 @@ pub struct RecoveryDiagnostic {
     pub watch_signals: usize,
     #[serde(default)]
     pub flushed_digest: bool,
+    #[serde(skip)]
+    pub resolved_grants: Vec<crate::obligation::AutoResolvedGrant>,
 }
 
 #[derive(Debug, Default)]
@@ -36,6 +38,7 @@ pub struct RecoveryRunCounts {
     pub recovered_sessions: usize,
     pub watch_signals: usize,
     pub flushed_digest: bool,
+    pub resolved_grants: Vec<crate::obligation::AutoResolvedGrant>,
 }
 
 #[derive(Default)]
@@ -123,6 +126,7 @@ impl ProjectRecoveryBarrier {
                 recovered_sessions: 0,
                 watch_signals: 0,
                 flushed_digest: false,
+                resolved_grants: Vec::new(),
             },
         );
     }
@@ -196,6 +200,7 @@ impl ProjectRecoveryBarrier {
             recovered_sessions: counts.recovered_sessions,
             watch_signals: counts.watch_signals,
             flushed_digest: counts.flushed_digest,
+            resolved_grants: counts.resolved_grants,
         };
         self.persist_diagnostic(workspace_id, diag.clone())?;
         if !holds_lease(workspace_id) {

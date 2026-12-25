@@ -1093,6 +1093,7 @@ fn r43_same_layout_ignores_all_non_skeleton_mutations() {
         obligation: false,
         upload: false,
         review: String::new(),
+        ..Default::default()
     }]);
     conv.decisions.push(Default::default());
     conv.needs_you_banner = Some(Default::default());

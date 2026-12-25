@@ -69,7 +69,9 @@ SEGMENT_OR_BADGE_FN_RE = re.compile(
 BORDER_CALL_RE = re.compile(r"\.border(?:_[0-9]+|_color|_width)?\s*\(")
 STRING_LITERAL_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 FORBIDDEN_INTERNAL_TERMS_RE = re.compile(
-    r"(?:\bADR[\s_-]*\d+\b|\bFrost\s+v2\b|19°|\bnsh-updater\b|\bItem\s*#\d+\b)",
+    r"(?:\bADR[\s_-]*\d+\b|\bFrost\s+v2\b|19°|\bnsh-updater\b|\bItem\s*#\d+\b"
+    r"|义务确认授权|\bno_recorder_tuple\b|\bdispatch_registration_absent\b"
+    r"|\backnowledge_unknown\b|\bevidenceRevision\b|\bcontrolRevision\b|\bclaimRevision\b)",
     re.I,
 )
 FORBIDDEN_UI_RPC_NAMES_RE = re.compile(

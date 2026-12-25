@@ -23,6 +23,8 @@ use std::{
 };
 
 mod legacy_claims;
+mod zero_effect;
+pub use zero_effect::AutoResolvedGrant;
 
 pub const OBLIGATION_FORMAT_VERSION: u64 = 11;
 pub const OBLIGATION_GRANT_TTL_MS: i64 = 15 * 60 * 1000;
@@ -1405,6 +1407,33 @@ impl<'a> ExecutionObligationService<'a> {
                 .as_array()
                 .is_some_and(|a| a.iter().any(|v| v == "close_claim"))
         });
+        if !closes
+            && rejected.is_empty()
+            && let Some(reasons) = zero_effect::classify_zero_effect_card_items(
+                self.data_home,
+                workspace_id,
+                &card,
+                &HashMap::new(),
+            )
+        {
+            return Ok(json!({
+                "ok": true,
+                "grantId": grant_id,
+                "status": "auto_resolved",
+                "autoResolved": true,
+                "reasons": reasons,
+                "items": card,
+                "rejected": rejected,
+                "consequences": {
+                    "willBeMarkedCancelled": false,
+                    "resourceWillRemain": false,
+                    "requiresAcknowledge": false,
+                    "retainsUnknown": false,
+                    "hostIssued": true,
+                },
+            }));
+        }
+
         let stored_items: Vec<Value> = card
             .iter()
             .map(|c| {
@@ -1547,6 +1576,36 @@ impl<'a> ExecutionObligationService<'a> {
         let Some(map) = state["obligationGrants"].as_object() else {
             return Vec::new();
         };
+        let candidates: HashSet<&str> = map
+            .values()
+            .filter(|g| g["status"] == "pending" && g["principal"]["workspaceId"] == workspace_id)
+            .filter_map(|g| g["items"].as_array())
+            .flatten()
+            .filter_map(|item| item["sessionId"].as_str())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let plans: Vec<Value> = if candidates.is_empty() {
+            Vec::new()
+        } else {
+            self.supervisor
+                .projected_delegated_summaries()
+                .iter()
+                .filter(|summary| {
+                    summary.workspace_id == workspace_id
+                        && candidates.contains(summary.session_id.as_str())
+                })
+                .filter_map(|summary| self.supervisor.read_plan(&summary.plan_id).ok())
+                .collect()
+        };
+        let plan_by_session: HashMap<&str, &Value> = plans
+            .iter()
+            .filter_map(|p| {
+                p["delegationOrigin"]["sessionId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|sid| (sid, p))
+            })
+            .collect();
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         map.values()
             .filter(|g| {
@@ -1563,6 +1622,13 @@ impl<'a> ExecutionObligationService<'a> {
                         .as_str()
                         .and_then(parse_iso_ms)
                         .is_none_or(|exp| exp > now_ms)
+                    && zero_effect::classify_zero_effect_grant(
+                        self.data_home,
+                        workspace_id,
+                        g,
+                        &plan_by_session,
+                    )
+                    .is_none()
             })
             .cloned()
             .collect()
@@ -2534,7 +2600,7 @@ pub fn list_persisted_obligation_grants_enriched(
         })
         .collect();
 
-    let (selected, reasons) = select_pending_grants(&raw, parent_conversation_id, |grant| {
+    let (selected, mut reasons) = select_pending_grants(&raw, parent_conversation_id, |grant| {
         let Some(pcid) = parent_conversation_id else {
             return false;
         };
@@ -2551,7 +2617,24 @@ pub fn list_persisted_obligation_grants_enriched(
         })
     });
 
-    let enriched: Vec<Value> = selected
+    let mut actionable = Vec::with_capacity(selected.len());
+    for grant in selected {
+        if zero_effect::classify_zero_effect_grant(
+            data_home,
+            workspace_id,
+            &grant,
+            &plan_by_session,
+        )
+        .is_some()
+        {
+            let gid = grant["grantId"].as_str().unwrap_or("");
+            reasons.push(format!("auto_suppressed_zero_effect:{gid}"));
+            continue;
+        }
+        actionable.push(grant);
+    }
+
+    let enriched: Vec<Value> = actionable
         .into_iter()
         .map(|mut grant| {
             if let Some(items) = grant.get_mut("items").and_then(Value::as_array_mut) {

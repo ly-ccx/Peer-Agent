@@ -55,6 +55,18 @@ impl RuntimeBridge {
         } else {
             None
         };
+        let has_isolated_changes = self.snapshot().projections.get(&ws).is_some_and(|p| {
+            p.items
+                .iter()
+                .find(|i| i.matter_id == mid)
+                .and_then(|i| i.presentation.as_ref())
+                .and_then(|pr| pr.detail_line.as_ref())
+                .is_some_and(|t| {
+                    t.zh.contains("隔离工作区")
+                        || t.zh.contains("隔离目录")
+                        || t.en.to_ascii_lowercase().contains("worktree")
+                })
+        });
         let success = result
             .as_ref()
             .is_some_and(|v| v.status.as_deref() == Some("committed"));
@@ -66,11 +78,19 @@ impl RuntimeBridge {
             matter_id: mid,
         });
         if success {
-            self.push_notice_localized(
-                NoticeTone::Success,
-                "已交由主 Bot 继续核查，隔离改动已保留。",
-                "Sent to the bot for review. Isolated changes are preserved.",
-            );
+            if has_isolated_changes {
+                self.push_notice_localized(
+                    NoticeTone::Success,
+                    "已交由主 Bot 继续核查，隔离工作区改动已保留。",
+                    "Sent to the bot for review. Isolated worktree changes are preserved.",
+                );
+            } else {
+                self.push_notice_localized(
+                    NoticeTone::Success,
+                    "已交由主 Bot 继续核查。",
+                    "Sent to the bot for review.",
+                );
+            }
         } else {
             self.push_notice_localized(
                 NoticeTone::Warning,
