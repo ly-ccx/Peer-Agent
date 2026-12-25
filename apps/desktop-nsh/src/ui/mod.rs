@@ -95,15 +95,28 @@ use nsh_core::{
     },
     element::{
         Root, Spawned,
-        desktop::{on_app_quit, on_reopen, quit, window},
+        desktop::{main_window, on_app_quit, on_reopen, quit, window},
         next_notification_press, next_second_instance, next_url_scheme_open,
     },
     geometry::{Bounds, Point, Points, Size, point, px, size},
     prelude::*,
 };
 
-/// Builds the Window Model v2 `TitleBarOptions` matching Electron
-/// `apps/desktop/electron/main/native-window-chrome.mjs:11` (`height=48`, `controls_offset=(16, 18)`).
+/// Reopens, unminimizes, and focuses the main Peer Agent window (`longbridge/nsh#6571`).
+/// Ensures clicking the macOS Dock icon, Tray menu, notification, or deep-link restores
+/// an already-open minimized or background window instead of being a reactive no-op.
+fn focus_main_window(main_open: Signal<bool>) {
+    main_open.set(true);
+    let main = main_window();
+    if main.state().is_some_and(|s| s.minimized) {
+        main.restore();
+    }
+    main.show();
+    main.focus();
+}
+
+/// Builds the Window Model v2 `TitleBarOptions` (`height=48`, optically equidistant
+/// `controls_offset=(17, 17)` per `longbridge/nsh#6571`).
 pub fn main_window_title_bar() -> TitleBarOptions {
     let mut opts = TitleBarOptions::default();
     opts.style = TitleBarStyle::Hidden;
@@ -162,14 +175,14 @@ fn dispatch_tray_action(
     match action {
         TrayAction::OpenMain => {
             on_hide();
-            main_open.set(true);
+            focus_main_window(main_open);
         }
         TrayAction::OpenBot {
             workspace_id,
             matter_id,
         } => {
             on_hide();
-            main_open.set(true);
+            focus_main_window(main_open);
             bridge.send_ui_command(AppCommand::SelectWorkspace(workspace_id.clone()));
             if let Some(mid) = matter_id {
                 bridge.send_ui_command(AppCommand::SetRightPanelRoute(
@@ -184,13 +197,13 @@ fn dispatch_tray_action(
         }
         TrayAction::OpenSettings => {
             on_hide();
-            main_open.set(true);
+            focus_main_window(main_open);
             bridge.send_ui_command(AppCommand::OpenSettingsSection(SettingsSection::General));
             bridge.send_worker_command(AppCommand::HydrateWave4Domains);
         }
         TrayAction::OpenUpdates => {
             on_hide();
-            main_open.set(true);
+            focus_main_window(main_open);
             bridge.send_ui_command(AppCommand::OpenSettingsSection(SettingsSection::Updates));
             bridge.send_worker_command(AppCommand::HydrateWave4Domains);
         }
@@ -200,12 +213,12 @@ fn dispatch_tray_action(
         }
         TrayAction::OpenUsage => {
             on_hide();
-            main_open.set(true);
+            focus_main_window(main_open);
             bridge.send_ui_command(AppCommand::SetUsageModalOpen(true));
         }
         TrayAction::OpenAutomations => {
             on_hide();
-            main_open.set(true);
+            focus_main_window(main_open);
             bridge.send_ui_command(AppCommand::SetAutomationsOpen(true));
         }
         TrayAction::ToggleAutomations(paused) => {
@@ -213,7 +226,7 @@ fn dispatch_tray_action(
         }
         TrayAction::NewConversation => {
             on_hide();
-            main_open.set(true);
+            focus_main_window(main_open);
             bridge.send_ui_command(AppCommand::StartCurrentConversation);
         }
         TrayAction::Dismiss => {
@@ -241,7 +254,7 @@ pub fn multi_window_app_view(
 ) -> impl IntoElement {
     set_quit_mode(QuitMode::Platform);
     on_reopen(move || {
-        main_open.set(true);
+        focus_main_window(main_open);
     });
 
     let recording_shortcut = signal(false);
@@ -963,7 +976,7 @@ mod tests {
         let tb = main_window_title_bar();
         assert_eq!(tb.style, TitleBarStyle::Hidden);
         assert_eq!(tb.height, Some(px(48.0)));
-        assert_eq!(tb.controls_offset, Some(point(px(16.0), px(18.0))));
+        assert_eq!(tb.controls_offset, Some(point(px(17.0), px(17.0))));
         assert_eq!(tb.controls, TitleBarControls::System);
     }
 

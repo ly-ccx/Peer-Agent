@@ -20,8 +20,9 @@ use nsh_core::{
 use crate::{
     rpc::{DiffLineKind, DiffLineRow, DiffSplitRow, build_split_rows, parse_unified_diff},
     ui::{
-        controls::{neutral_badge, segmented_control},
+        controls::{PeerButton, neutral_badge, segmented_glass_on_change},
         i18n::UiStrings,
+        icons::PeerIconName,
         theme::{FONT_SIZE_MICRO, FONT_STACK_MONO, FrostTheme, RADIUS_CHIP},
         workbench::feedback::ActiveSelectionDraft,
     },
@@ -58,6 +59,18 @@ pub fn virtualized_diff_view(
     let parsed = computed(move || parse_unified_diff(&patch.get()));
     let split_rows = computed(move || build_split_rows(&parsed.with(|d| d.rows.clone())));
     let list_ref = element_ref();
+
+    let copied = signal(false);
+    let zh = strings.locale.is_zh();
+    let copy_full_patch = move || {
+        let content = patch.get_untracked();
+        if content.is_empty() {
+            return;
+        }
+        let bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
+            .unwrap_or_else(crate::state::RuntimeBridge::global);
+        crate::ui::action_feedback::copy_with_feedback(bridge, content, Some(copied));
+    };
 
     let header_file = file_label.clone();
     let header_bar = view()
@@ -103,14 +116,48 @@ pub fn virtualized_diff_view(
                 )
                 .child(neutral_badge(theme, format!("{total} lines")))
         }))
-        .child(segmented_control(
-            theme,
-            mode,
-            vec![
-                (DiffDisplayMode::Unified, strings.wb_diff_unified.to_owned()),
-                (DiffDisplayMode::Split, strings.wb_diff_split.to_owned()),
-            ],
-        ));
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .flex_shrink_0()
+                .child(dynamic(move || {
+                    let is_copied = copied.get();
+                    PeerButton::ghost(
+                        theme,
+                        if is_copied {
+                            if zh { "已复制" } else { "Copied" }
+                        } else if zh {
+                            "复制补丁"
+                        } else {
+                            "Copy patch"
+                        },
+                    )
+                    .height(26.0)
+                    .padding_x(8.0)
+                    .icon_leading(
+                        if is_copied {
+                            PeerIconName::Check
+                        } else {
+                            PeerIconName::Copy
+                        },
+                        12.5,
+                    )
+                    .on_press(copy_full_patch)
+                    .build()
+                    .test_id("diff-copy-full-patch")
+                }))
+                .child(segmented_glass_on_change(
+                    theme,
+                    mode,
+                    vec![
+                        (DiffDisplayMode::Unified, strings.wb_diff_unified.to_owned()),
+                        (DiffDisplayMode::Split, strings.wb_diff_split.to_owned()),
+                    ],
+                    Rc::new(|_| {}),
+                )),
+        );
 
     let fallback_file = file_label;
     let body = dynamic(move || match mode.get() {
@@ -138,6 +185,39 @@ pub fn virtualized_diff_view(
         .w_full()
         .flex_col()
         .gap(px(6.0))
+        .on_key_down(move |ev: &KeyEvent| {
+            // Full unmounted-lines copy parity (`#7388`): Cmd/Ctrl+C copies complete patch
+            // (or selected range across virtualized rows) even for offscreen lines.
+            if (ev.modifiers.cmd || ev.modifiers.ctrl)
+                && !ev.modifiers.shift
+                && !ev.modifiers.alt
+                && ev.key.eq_ignore_ascii_case("c")
+            {
+                let content = match selected_range.get_untracked() {
+                    Some((a, b)) => {
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        parsed.with_untracked(|d| {
+                            d.rows
+                                .get(lo..=hi.min(d.rows.len().saturating_sub(1)))
+                                .map(|slice| {
+                                    slice
+                                        .iter()
+                                        .map(|r| r.text.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                })
+                                .unwrap_or_default()
+                        })
+                    }
+                    None => patch.get_untracked(),
+                };
+                if !content.is_empty() {
+                    let bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
+                        .unwrap_or_else(crate::state::RuntimeBridge::global);
+                    crate::ui::action_feedback::copy_with_feedback(bridge, content, Some(copied));
+                }
+            }
+        })
         .child(header_bar)
         .child(body)
 }
@@ -495,4 +575,49 @@ fn render_split_row(
                     .text_color(r_fg),
             ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::Size;
+    use nsh_testing::Headless;
+
+    #[component]
+    fn DiffHarness() -> impl IntoElement {
+        let theme = signal(FrostTheme::Paper);
+        let strings = crate::ui::i18n::UiStrings::for_locale(crate::ui::i18n::Locale::ZhCn);
+        let mut lines = vec![
+            "--- a/src/demo.rs".to_owned(),
+            "+++ b/src/demo.rs".to_owned(),
+            "@@ -1,2 +1,120 @@".to_owned(),
+        ];
+        for i in 1..=120 {
+            lines.push(format!("+let line_{i} = {i};"));
+        }
+        let patch = signal(lines.join("\n"));
+        let mode = signal(DiffDisplayMode::Unified);
+        let selected_range = signal(None);
+        virtualized_diff_view(
+            theme,
+            strings,
+            "src/demo.rs".into(),
+            patch,
+            mode,
+            selected_range,
+            Rc::new(|_| {}),
+        )
+    }
+
+    #[test]
+    fn virtualized_diff_view_mounts_full_patch_copy_control_and_glass_mode_switch() {
+        let mut cfg = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<DiffHarness>());
+        cfg.viewport = Size::new(px(720.0), px(480.0));
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.environment.os_version = (26, 0);
+        let mut app = Headless::start(cfg).unwrap();
+        app.wait_for("id:diff-copy-full-patch").unwrap();
+        app.wait_for("text:复制补丁").unwrap();
+        app.wait_for("text:src/demo.rs").unwrap();
+    }
 }

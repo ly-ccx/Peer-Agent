@@ -21,11 +21,11 @@ use crate::{
     ui::{
         controls::{
             frost_slider, frost_switch_on_change, neutral_badge, recessed_input, secondary_button,
-            segmented_control_on_change, settings_row, settings_section_card,
+            segmented_glass_on_change, settings_row, settings_section_card,
         },
         icons::{PeerIconName, peer_icon},
         theme::{
-            FONT_SIZE_BODY, FONT_SIZE_DISPLAY, FONT_SIZE_META, FrostTheme, RADIUS_CONTROL,
+            CURVE, FONT_SIZE_BODY, FONT_SIZE_DISPLAY, FONT_SIZE_META, FrostTheme, RADIUS_CONTROL,
             RADIUS_ROW,
         },
     },
@@ -464,7 +464,7 @@ pub fn appearance_settings_view(
                     }
                     .to_owned(),
                 ),
-                segmented_control_on_change(
+                segmented_glass_on_change(
                     theme,
                     mode_sig,
                     vec![
@@ -500,7 +500,7 @@ pub fn appearance_settings_view(
                 },
                 None,
             )
-            .child(segmented_control_on_change(
+            .child(segmented_glass_on_change(
                 theme,
                 style,
                 if zh {
@@ -655,7 +655,7 @@ pub fn appearance_settings_view(
                     "Default diff layout"
                 },
                 None,
-                segmented_control_on_change(
+                segmented_glass_on_change(
                     theme,
                     diff_sig,
                     vec![
@@ -993,6 +993,104 @@ pub(super) fn key_names(accel: &str, mac: bool) -> Vec<String> {
         .collect()
 }
 
+/// Converts a Peer canonical accelerator (`CmdOrCtrl+Shift+L`, `CmdOrCtrl+,`) into
+/// the platform NSH keymap string consumed by `nsh_base::shortcut_input` (`cmd+shift+l` / `ctrl+shift+l`).
+pub(crate) fn peer_accel_to_nsh_keystroke(accel: &str, mac: bool) -> String {
+    accel
+        .split('+')
+        .filter_map(|raw| {
+            let t = raw.trim();
+            if t.is_empty() {
+                return None;
+            }
+            Some(match t.to_ascii_lowercase().as_str() {
+                "cmdorctrl" | "commandorcontrol" | "mod" => {
+                    if mac { "cmd" } else { "ctrl" }.to_owned()
+                }
+                "command" | "cmd" | "meta" | "super" => "cmd".to_owned(),
+                "control" | "ctrl" => "ctrl".to_owned(),
+                "option" | "opt" | "alt" => "alt".to_owned(),
+                "shift" => "shift".to_owned(),
+                "comma" => ",".to_owned(),
+                "period" => ".".to_owned(),
+                other => other.to_owned(),
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Converts an `nsh_base::shortcut_input` recorded keystroke (`cmd+shift+l`, `ctrl+,`)
+/// back into Peer's cross-platform canonical accelerator (`CmdOrCtrl+Shift+L`, `CmdOrCtrl+,`).
+/// Returns `None` when cleared (`""`) or lacking a non-modifier trigger key.
+pub(crate) fn nsh_keystroke_to_peer_accel(stroke: &str) -> Option<String> {
+    let trimmed = stroke.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut has_primary = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut trigger: Option<String> = None;
+
+    for raw in trimmed.split('+') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        match token.to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" | "ctrl" | "control" => has_primary = true,
+            "alt" | "option" | "opt" => has_alt = true,
+            "shift" => has_shift = true,
+            other => {
+                let normalized = if other.len() == 1 {
+                    other.to_ascii_uppercase()
+                } else {
+                    match other {
+                        "comma" => ",".to_owned(),
+                        "period" => ".".to_owned(),
+                        "space" => "Space".to_owned(),
+                        "enter" => "Enter".to_owned(),
+                        "up" => "ArrowUp".to_owned(),
+                        "down" => "ArrowDown".to_owned(),
+                        "left" => "ArrowLeft".to_owned(),
+                        "right" => "ArrowRight".to_owned(),
+                        k if k.starts_with('f') && k[1..].chars().all(|c| c.is_ascii_digit()) => {
+                            k.to_ascii_uppercase()
+                        }
+                        k => {
+                            let mut chars = k.chars();
+                            match chars.next() {
+                                Some(first) => {
+                                    format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+                                }
+                                None => String::new(),
+                            }
+                        }
+                    }
+                };
+                if !normalized.is_empty() {
+                    trigger = Some(normalized);
+                }
+            }
+        }
+    }
+
+    let key = trigger?;
+    let mut parts = Vec::with_capacity(4);
+    if has_primary {
+        parts.push("CmdOrCtrl".to_owned());
+    }
+    if has_alt {
+        parts.push("Alt".to_owned());
+    }
+    if has_shift {
+        parts.push("Shift".to_owned());
+    }
+    parts.push(key);
+    Some(parts.join("+"))
+}
+
 #[test]
 fn shortcut_labels_are_native() {
     assert_eq!(key_names("CmdOrCtrl+Shift+n", true), ["⌘", "⇧", "N"]);
@@ -1000,6 +1098,20 @@ fn shortcut_labels_are_native() {
         key_names("CmdOrCtrl+Shift+n", false),
         ["Ctrl", "Shift", "N"]
     );
+    assert_eq!(
+        peer_accel_to_nsh_keystroke("CmdOrCtrl+Shift+L", true),
+        "cmd+shift+l"
+    );
+    assert_eq!(peer_accel_to_nsh_keystroke("CmdOrCtrl+,", false), "ctrl+,");
+    assert_eq!(
+        nsh_keystroke_to_peer_accel("cmd+shift+l").as_deref(),
+        Some("CmdOrCtrl+Shift+L")
+    );
+    assert_eq!(
+        nsh_keystroke_to_peer_accel("ctrl+,").as_deref(),
+        Some("CmdOrCtrl+,")
+    );
+    assert_eq!(nsh_keystroke_to_peer_accel(""), None);
 }
 
 pub fn shortcuts_settings_view(
@@ -1014,45 +1126,12 @@ pub fn shortcuts_settings_view(
     let recording_id = signal(Option::<String>::None);
     let conflict_notice = signal(Option::<String>::None);
     let save_cb = Rc::clone(&on_save);
+    let is_mac = cfg!(target_os = "macos");
 
     view()
         .w_full()
         .flex_col()
         .gap(px(24.0))
-        .on_key_down(move |ev: &KeyEvent| {
-            let Some(active_id) = recording_id.get_untracked() else {
-                return;
-            };
-            if ev.key == "Escape" {
-                recording_id.set(None);
-                recording_shortcut.set(false);
-                conflict_notice.set(None);
-                return;
-            }
-            if let Some(accel) = format_recorded_shortcut(ev) {
-                let conflict = draft.with_untracked(|d| {
-                    find_shortcut_conflict(&d.shortcuts, &active_id, &accel)
-                });
-                if let Some(other) = conflict {
- let accel=key_names(&accel,cfg!(target_os="macos")).join(" ");
-                    conflict_notice.set(Some(if zh {
-                        format!("快捷键 {accel} 与「{other}」冲突，请换一个组合键。")
-                    } else {
-                        format!("Shortcut {accel} conflicts with '{other}'.")
-                    }));
-                } else {
-                    draft.update(|d| {
-                        if let Some(item) = d.shortcuts.iter_mut().find(|s| s.id == active_id) {
-                            item.accelerator = accel.clone();
-                        }
-                    });
-                    save_cb(draft.get_untracked());
-                    conflict_notice.set(None);
-                }
-                recording_id.set(None);
-                recording_shortcut.set(false);
-            }
-        })
         .child(
             view()
                 .w_full()
@@ -1121,6 +1200,7 @@ pub fn shortcuts_settings_view(
         }))
         .child(dynamic(move || {
             let pal = theme.get().palette();
+            let dark = theme.get().is_dark();
             let active_rec = recording_id.get();
             let list = draft.with(|d| d.shortcuts.clone());
             let mut card = settings_section_card(
@@ -1143,84 +1223,104 @@ pub fn shortcuts_settings_view(
             );
 
             for sc in list {
-                let sid = sc.id.clone();
-                let is_rec = active_rec.as_deref() == Some(sid.as_str());
+                let sid_focus = sc.id.clone();
+                let sid_blur = sc.id.clone();
+                let sid_change = sc.id.clone();
+                let save_row = Rc::clone(&save_cb);
                 let title = if zh { sc.label_zh } else { sc.label_en };
-                let btn_label = if is_rec {
-                    if zh {
-                        "请按下组合键…".to_owned()
-                    } else {
-                        "Press keys…".to_owned()
-                    }
+                let nsh_value = peer_accel_to_nsh_keystroke(&sc.accelerator, is_mac);
+                let placeholder = if zh {
+                    "请按下组合键…"
                 } else {
-                    key_names(&sc.accelerator,cfg!(target_os="macos")).join(" ")
+                    "Press keys…"
                 };
                 let hover_bg = pal.control_hover;
-                let _ring = pal.focus_ring;
+                let active_bg = pal.control_active;
+                let ring = pal.focus_ring;
+                let base_bg = if dark {
+                    pal.control_fill
+                } else {
+                    pal.paper_raised
+                };
+
+                // Native `nsh_base::shortcut_input` (`#6972`): owns `KeyCapture::All`,
+                // `suspend_shortcuts()`, physical key code resolution, and native platform glyphs.
+                let recorder = nsh_base::shortcut_input()
+                    .value(Some(nsh_value.into()))
+                    .placeholder(Some(placeholder.into()))
+                    .accessibility_label(Some(title.clone().into()))
+                    .on_focus(move || {
+                        conflict_notice.set(None);
+                        recording_id.set(Some(sid_focus.clone()));
+                        recording_shortcut.set(true);
+                    })
+                    .on_blur(move || {
+                        if recording_id.get_untracked().as_deref() == Some(sid_blur.as_str()) {
+                            recording_id.set(None);
+                            recording_shortcut.set(false);
+                        }
+                    })
+                    .on_change(move |recorded: &SharedString| {
+                        let Some(accel) = nsh_keystroke_to_peer_accel(recorded.as_str()) else {
+                            return;
+                        };
+                        let conflict = draft.with_untracked(|d| {
+                            find_shortcut_conflict(&d.shortcuts, &sid_change, &accel)
+                        });
+                        if let Some(other) = conflict {
+                            let display = key_names(&accel, is_mac).join(" ");
+                            conflict_notice.set(Some(if zh {
+                                format!("快捷键 {display} 与「{other}」冲突，请换一个组合键。")
+                            } else {
+                                format!("Shortcut {display} conflicts with '{other}'.")
+                            }));
+                        } else {
+                            draft.update(|d| {
+                                if let Some(item) =
+                                    d.shortcuts.iter_mut().find(|s| s.id == sid_change)
+                                {
+                                    item.accelerator = accel.clone();
+                                }
+                            });
+                            save_row(draft.get_untracked());
+                            conflict_notice.set(None);
+                        }
+                        recording_id.set(None);
+                        recording_shortcut.set(false);
+                    })
+                    .h(px(28.0))
+                    .min_w(px(74.0))
+                    .px(px(10.0))
+                    .rounded(px(crate::ui::theme::RADIUS_SM))
+                    .border_curve(CURVE)
+                    .border_1() // physical keycap edge cue (R12 allowlisted)
+                    .border_color(pal.hairline)
+                    .bg(base_bg)
+                    .hover(move |s| s.bg(hover_bg))
+                    .focus(move |s| {
+                        s.bg(active_bg)
+                            .outline(px(2.0))
+                            .outline_offset(px(1.0))
+                            .outline_color(ring)
+                    })
+                    .style_with(move |s| {
+                        s.shadow(crate::ui::theme::segment_active_shadow(theme.get()))
+                    })
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(FONT_SIZE_BODY))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.graphite_base);
 
                 card = card.child(settings_row(
                     theme,
                     title,
                     Some(if zh {
-                        format!("默认：{}", key_names(&sc.default_accelerator,cfg!(target_os="macos")).join(" "))
+                        format!("默认：{}", key_names(&sc.default_accelerator, is_mac).join(" "))
                     } else {
-                        format!("Default: {}", key_names(&sc.default_accelerator,cfg!(target_os="macos")).join(" "))
+                        format!("Default: {}", key_names(&sc.default_accelerator, is_mac).join(" "))
                     }),
-                    crate::ui::controls::peer_pressable(theme, btn_label.clone(), move || {
-                        if is_rec {
-                            recording_id.set(None);
-                            recording_shortcut.set(false);
-                        } else {
-                            conflict_notice.set(None);
-                            recording_id.set(Some(sid.clone()));
-                            recording_shortcut.set(true);
-                        }
-                    })
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(4.))
-                    .p(px(4.))
-                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
-                    .bg(if is_rec {
-                        pal.control_fill
-                    } else {
-                        pal.control_fill.opacity(0.)
-                    })
-                    .hover(move |s| if is_rec { s } else { s.bg(hover_bg) })
-                    .children(
-                        if is_rec {
-                            vec![btn_label]
-                        } else {
-                            key_names(&sc.accelerator, cfg!(target_os = "macos"))
-                        }
-                        .into_iter()
-                        .map(move |key| {
-                            view()
-                                .h(px(24.))
-                                .min_w(px(24.))
-                                .px(px(5.))
-                                .rounded(px(crate::ui::theme::RADIUS_SM))
-                                .border_1() // physical keycap edge cue (R12 allowlisted)
-                                .border_color(pal.hairline)
-                                .bg(if theme.get().is_dark() {
-                                    pal.control_fill
-                                } else {
-                                    pal.paper_raised
-                                })
-                                .style_with(move |s| {
-                                    s.shadow(crate::ui::theme::segment_active_shadow(theme.get()))
-                                })
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    text(key)
-                                        .text_size(px(FONT_SIZE_BODY))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.graphite_base),
-                                )
-                        }),
-                    ),
+                    view().child(recorder),
                 ));
             }
             card
@@ -1383,5 +1483,39 @@ mod slider_tests {
             app.wait_for(&format!("text:preview={expected} saves={count}"))
                 .unwrap();
         }
+    }
+
+    #[component]
+    fn ShortcutsHarness() -> impl IntoElement {
+        let theme = signal(FrostTheme::Paper);
+        let draft = signal(FullSettingsState {
+            shortcuts: default_shortcut_bindings(),
+            ..FullSettingsState::default()
+        });
+        let recording = signal(false);
+        view()
+            .flex_col()
+            .child(text(move || format!("recording={}", recording.get())))
+            .child(shortcuts_settings_view(
+                theme,
+                true,
+                draft,
+                signal(false),
+                recording,
+                Rc::new(|_| {}),
+            ))
+    }
+
+    #[test]
+    fn shortcuts_settings_mounts_native_shortcut_input_controls() {
+        let mut cfg =
+            nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<ShortcutsHarness>());
+        cfg.viewport = Size::new(px(720.0), px(680.0));
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.environment.os_version = (26, 0);
+        let mut app = Headless::start(cfg).unwrap();
+        app.wait_for("text:快捷键").unwrap();
+        app.wait_for("text:recording=false").unwrap();
+        app.wait_for("text:恢复默认").unwrap();
     }
 }

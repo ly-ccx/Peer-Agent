@@ -15,10 +15,12 @@ use nsh_core::{
 pub const TITLE_BAR_HEIGHT: f32 = 48.0;
 /// Shared floating card header height (`--shell-card-header-height: 48px`).
 pub const CARD_HEADER_HEIGHT: f32 = 48.0;
-/// macOS traffic-light origin X matching `native-window-chrome.mjs:11`.
-pub const TRAFFIC_LIGHTS_OFFSET_X: f32 = 16.0;
-/// macOS traffic-light origin Y matching `native-window-chrome.mjs:11`.
-pub const TRAFFIC_LIGHTS_OFFSET_Y: f32 = 18.0;
+/// macOS traffic-light origin X optically equidistant for 48pt hidden title bar:
+/// `(48 - 14) / 2 = 17.0pt` (aligned with `longbridge/nsh#6571`).
+pub const TRAFFIC_LIGHTS_OFFSET_X: f32 = 17.0;
+/// macOS traffic-light origin Y optically centered inside 48pt hidden title bar:
+/// `(48 - 14) / 2 = 17.0pt`.
+pub const TRAFFIC_LIGHTS_OFFSET_Y: f32 = 17.0;
 /// Left inset reserved for macOS traffic lights inside the custom title bar
 /// (`10px` column gutter + `74px` utilbar inset = `84px`).
 pub const TRAFFIC_LIGHTS_CLEARANCE: f32 = 84.0;
@@ -403,7 +405,10 @@ pub const OBSIDIAN_DIFF_ADD_FG_HEX: u32 = 0xA7D8BC;
 pub const OBSIDIAN_DIFF_DEL_BG_HEX: u32 = 0x2B1D21;
 pub const OBSIDIAN_DIFF_DEL_FG_HEX: u32 = 0xE6B0BE;
 
+/// Continuous Apple superellipse corner curve for cards, panels, popovers, menus, and sheets.
 pub const CURVE: nsh_core::element::BorderCurve = nsh_core::element::BorderCurve::Continuous;
+/// Circular corner curve for full-rounded pills, capsules, and circular controls (`#6571`).
+pub const CURVE_PILL: nsh_core::element::BorderCurve = nsh_core::element::BorderCurve::Circular;
 
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
@@ -761,6 +766,49 @@ pub fn segment_active_shadow(theme: FrostTheme) -> [BoxShadow; 1] {
     }]
 }
 
+/// Restrained floating glass shadow per `longbridge/nsh#6571`:
+/// 0.5pt hairline edge + gentle atmospheric lift so shadows never look muddy through glass.
+pub fn glass_pill_shadow(theme: FrostTheme) -> [BoxShadow; 2] {
+    match theme {
+        FrostTheme::Paper => [
+            BoxShadow {
+                color: rgba(0x00000029).into(),
+                offset_x: px(0.0),
+                offset_y: px(0.0),
+                blur: px(0.0),
+                spread: px(0.5),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba(0x1A1D2112).into(),
+                offset_x: px(0.0),
+                offset_y: px(4.0),
+                blur: px(14.0),
+                spread: px(0.0),
+                inset: false,
+            },
+        ],
+        FrostTheme::Obsidian => [
+            BoxShadow {
+                color: rgba(0xFFFFFF1A).into(),
+                offset_x: px(0.0),
+                offset_y: px(0.0),
+                blur: px(0.0),
+                spread: px(0.5),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba(0x00000038).into(),
+                offset_x: px(0.0),
+                offset_y: px(4.0),
+                blur: px(14.0),
+                spread: px(0.0),
+                inset: false,
+            },
+        ],
+    }
+}
+
 pub(crate) fn rim(theme: FrostTheme) -> [BoxShadow; 1] {
     [BoxShadow {
         color: c(0xffffff)
@@ -964,8 +1012,8 @@ mod tests {
     fn window_chrome_constants_match_electron_baseline() {
         assert_eq!(TITLE_BAR_HEIGHT, 48.0);
         assert_eq!(CARD_HEADER_HEIGHT, 48.0);
-        assert_eq!(TRAFFIC_LIGHTS_OFFSET_X, 16.0);
-        assert_eq!(TRAFFIC_LIGHTS_OFFSET_Y, 18.0);
+        assert_eq!(TRAFFIC_LIGHTS_OFFSET_X, 17.0);
+        assert_eq!(TRAFFIC_LIGHTS_OFFSET_Y, 17.0);
         assert_eq!(TRAFFIC_LIGHTS_CLEARANCE, 84.0);
         assert_eq!(SIDEBAR_WIDTH, 264.0);
         assert_eq!(WORK_PANEL_WIDTH, 352.0);

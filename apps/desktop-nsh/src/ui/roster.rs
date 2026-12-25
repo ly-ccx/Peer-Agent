@@ -675,6 +675,7 @@ fn pinned_hero_tile(
         crate::ui::controls::RowSurface::ChromeGlass,
         title.clone(),
     )
+    .inside_glass(true)
     .selected(is_selected)
     .radius(RADIUS_PANEL)
     .on_press(move || on_select(ws_id.clone()))
@@ -767,6 +768,7 @@ fn pinned_grid_tile(
         crate::ui::controls::RowSurface::ChromeGlass,
         title.clone(),
     )
+    .inside_glass(true)
     .selected(is_selected)
     .radius(RADIUS_INSET)
     .on_press(move || on_select(ws_id.clone()))

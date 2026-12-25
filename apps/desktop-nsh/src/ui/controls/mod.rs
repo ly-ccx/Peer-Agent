@@ -53,9 +53,10 @@ use crate::ui::{
     icons::{PeerIconName, peer_icon},
     motion::{DURATION_HOVER_IN, reduced},
     theme::{
-        FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostPalette, FrostTheme,
-        RADIUS_CHIP, RADIUS_CONTROL, RADIUS_DETAIL, RADIUS_INSET, RADIUS_PANEL, RADIUS_PILL,
-        RADIUS_ROW, RADIUS_SHEET, StatusTone, popover_shadow, rim, segment_active_shadow,
+        CURVE, CURVE_PILL, FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE,
+        FrostPalette, FrostTheme, RADIUS_CHIP, RADIUS_CONTROL, RADIUS_DETAIL, RADIUS_INSET,
+        RADIUS_PANEL, RADIUS_PILL, RADIUS_ROW, RADIUS_SHEET, StatusTone, glass_pill_shadow,
+        popover_shadow, rim, segment_active_shadow,
     },
 };
 
@@ -171,6 +172,23 @@ pub fn segmented_control_on_change<T: Copy + Eq + 'static>(
     segmented_with_palette(theme, FrostTheme::palette, selected, options, on_change)
 }
 
+thread_local! {
+    static NEXT_SEGMENT_GLASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Borderless segmented control for opaque paper surfaces (Settings / Workbench) whose
+/// sliding active thumb uses single-layer interactive Liquid Glass on macOS 26+ (`#6571`).
+/// Never use inside a `popover` / `popover_card` (those already own a glass surface).
+pub fn segmented_glass_on_change<T: Copy + Eq + 'static>(
+    theme: Signal<FrostTheme>,
+    selected: Signal<T>,
+    options: Vec<(T, String)>,
+    on_change: Rc<dyn Fn(T)>,
+) -> View {
+    NEXT_SEGMENT_GLASS.with(|c| c.set(true));
+    segmented_with_palette(theme, FrostTheme::palette, selected, options, on_change)
+}
+
 pub fn segmented_with_palette<T: Copy + Eq + 'static>(
     theme: Signal<FrostTheme>,
     palette: fn(FrostTheme) -> FrostPalette,
@@ -178,11 +196,24 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
     options: Vec<(T, String)>,
     on_change: Rc<dyn Fn(T)>,
 ) -> View {
+    let glass_thumb = NEXT_SEGMENT_GLASS.with(|c| c.replace(false));
+    static NEXT_SEG_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let scope_id: std::sync::Arc<str> = format!(
+        "seg-{}",
+        NEXT_SEG_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+    .into();
+    let thumb_key: std::sync::Arc<str> = "active-thumb".into();
+    let morph =
+        nsh_core::LayoutTransition::new(nsh_core::LayoutCurve::bezier(0.22, 1.0, 0.36, 1.0), 200.0);
+
     let mut track = view()
         .self_start()
         .max_w(percentage(1.0))
         .p(px(3.0))
         .rounded(px(RADIUS_CONTROL))
+        .border_curve(CURVE)
+        .shared_scope(Some(scope_id))
         .bg(move || palette(theme.get()).segment_track)
         .flex_row()
         .items_center()
@@ -190,14 +221,11 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
 
     for (value, label_text) in options {
         let cb = Rc::clone(&on_change);
-        let highlight = super::motion::follow(
-            move || if selected.get() == value { 1. } else { 0. },
-            super::motion::DURATION_FAST,
-        );
+        let key = std::sync::Arc::clone(&thumb_key);
         let hover_ms = move || if reduced() { 0.0 } else { DURATION_HOVER_IN };
         let chip = view()
+            .relative()
             .role(AccessibilityRole::Button)
-            .bind_opacity(&highlight.interpolate(&[0., 1.], &[0.86, 1.]))
             .px(px(if label_text.chars().count() >= 5 {
                 14.
             } else {
@@ -205,6 +233,7 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
             }))
             .py(px(4.0))
             .rounded(px(RADIUS_CHIP))
+            .border_curve(CURVE)
             .cursor_pointer()
             .origin_center()
             .transition_colors()
@@ -212,18 +241,11 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
             .ease_out()
             .disabled(false)
             .disabled_style(|s| s.opacity(0.45).cursor(Cursor::Default))
-            .bg(move || {
-                let p = palette(theme.get());
-                if selected.get() == value {
-                    p.segment_active_bg
-                } else {
-                    p.segment_track.opacity(0.0)
-                }
-            })
+            .bg(move || palette(theme.get()).segment_track.opacity(0.0))
             .hover(move |s| {
                 let p = palette(theme.get());
                 if selected.get() == value {
-                    s.bg(p.segment_active_bg)
+                    s
                 } else {
                     s.bg(p.control_hover)
                 }
@@ -242,18 +264,41 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
                 selected: selected.get() == value,
                 ..AccessibilityState::default()
             })
-            .style_with(move |s| {
-                if selected.get() == value {
-                    s.shadow(segment_active_shadow(theme.get()))
-                } else {
-                    s
-                }
-            })
             .on_press(move || {
                 selected.set(value);
                 cb(value);
             })
             .label(label_text.clone())
+            .child(when(
+                move || selected.get() == value,
+                move || {
+                    let t = theme.get();
+                    let p = palette(t);
+                    let pill = view()
+                        .test_id("segment-active-thumb")
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(RADIUS_CHIP))
+                        .border_curve(CURVE)
+                        .pointer_events(nsh_core::PointerEvents::None)
+                        .shared_bounds(Some(std::sync::Arc::clone(&key)))
+                        .shared_transition(Some(morph));
+                    if glass_thumb
+                        && crate::ui::surface_effects::SurfaceEffectPolicy::current(t).glass()
+                    {
+                        pill.glass_effect(crate::ui::surface_effects::interactive_regular_glass())
+                            .glass_tint_color(Some(
+                                crate::ui::surface_effects::interactive_glass_tint(t).into(),
+                            ))
+                            .shadow(glass_pill_shadow(t))
+                            .into_element()
+                    } else {
+                        pill.bg(p.segment_active_bg)
+                            .shadow(segment_active_shadow(t))
+                            .into_element()
+                    }
+                },
+            ))
             .child(
                 text(label_text)
                     .text_size(px(FONT_SIZE_META))
@@ -304,6 +349,7 @@ pub fn choice_strip_on_change<T: Copy + Eq + 'static>(
             .px(px(12.0))
             .py(px(5.0))
             .rounded(px(RADIUS_PILL))
+            .border_curve(CURVE_PILL)
             .cursor_pointer()
             .origin_center()
             .transition_colors()
@@ -432,6 +478,7 @@ pub fn frost_switch_on_change(
                 .h(px(20.0))
                 .p(px(2.0))
                 .rounded(px(RADIUS_PILL))
+                .border_curve(CURVE_PILL)
                 .flex_row()
                 .items_center()
                 .bind_background(&slide.interpolate_colors(
@@ -443,6 +490,7 @@ pub fn frost_switch_on_change(
                         .w(px(16.))
                         .h(px(16.))
                         .rounded(px(RADIUS_PILL))
+                        .border_curve(CURVE_PILL)
                         .bg(move || theme.get().palette().switch_thumb)
                         .bind_translate_x(&slide.interpolate(&[0., 1.], &[0., 16.])),
                 ),
@@ -684,6 +732,7 @@ pub fn status_dot(
         .w(px(size_pt))
         .h(px(size_pt))
         .rounded(px(RADIUS_PILL))
+        .border_curve(CURVE_PILL)
         .flex_shrink_0()
         .bg(palette.dot_color(tone));
     let dot = if tone == StatusTone::Running
@@ -718,6 +767,7 @@ pub fn neutral_badge(theme: Signal<FrostTheme>, label_text: impl Into<String>) -
         .px(px(7.0))
         .py(px(2.0))
         .rounded(px(RADIUS_PILL))
+        .border_curve(CURVE_PILL)
         .bg(move || theme.get().palette().badge_neutral_bg)
         .items_center()
         .justify_center()

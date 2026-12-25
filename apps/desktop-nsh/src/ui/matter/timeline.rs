@@ -817,18 +817,17 @@ pub(super) fn feed(
             .w_full()
             .flex_shrink_0()
             .flex_row()
-            .justify_end()
+            .justify_center()
             .items_center()
-            .pr(px(16.))
             .h(px(36.))
             .child(when(
                 move || jump_motion.mounted.get(),
                 move || {
                     jump_motion
                         .bind(
-                            crate::ui::surface_effects::island(
+                            crate::ui::surface_effects::interactive_glass_pill(
+                                view().relative().rounded(px(crate::ui::theme::RADIUS_PILL)),
                                 theme.get(),
-                                crate::ui::theme::RADIUS_PILL,
                             )
                             .test_id("matter-jump-bottom")
                             .child(icon_button(
@@ -896,6 +895,7 @@ fn decision_badge(theme: Signal<FrostTheme>, selected: bool) -> View {
         .px(px(9.))
         .py(px(4.))
         .rounded(px(crate::ui::theme::RADIUS_PILL))
+        .border_curve(crate::ui::theme::CURVE_PILL)
         .bg(p.state_warn_soft)
         .child(
             text(if selected {

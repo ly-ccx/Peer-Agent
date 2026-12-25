@@ -35,7 +35,9 @@ use crate::{
             runtime_brand_label,
         },
         surface_effects::{Panel, popover},
-        theme::{FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_PILL, RADIUS_ROW},
+        theme::{
+            CURVE, CURVE_PILL, FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_PILL, RADIUS_ROW,
+        },
     },
 };
 
@@ -188,6 +190,7 @@ pub fn unified_runtime_capsule_trigger(
             .h(px(if has_slot { 34. } else { 30. }))
             .px(px(if compact { 8.0 } else { 10.0 }))
             .rounded(px(if has_slot { RADIUS_ROW } else { RADIUS_PILL }))
+            .border_curve(if has_slot { CURVE } else { CURVE_PILL })
             .element_ref(&button)
             .bg(if selected && popover_open.get() {
                 p.control_active

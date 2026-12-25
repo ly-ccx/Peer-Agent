@@ -21,7 +21,7 @@ use crate::{
         },
         i18n::UiStrings,
         icons::{PeerIconName, peer_icon},
-        theme::{FONT_SIZE_META, FrostTheme, RADIUS_PILL, RADIUS_ROW, popover_shadow},
+        theme::{FONT_SIZE_META, FrostTheme, RADIUS_PILL, RADIUS_ROW},
     },
 };
 
@@ -410,9 +410,6 @@ pub fn virtualized_message_list(
         move || {
             let t = theme.get();
             let p = t.palette();
-            let tint = p
-                .paper_raised
-                .opacity(if t.is_dark() { 0.45 } else { 0.65 });
             let btn =
                 crate::ui::controls::peer_pressable(theme, strings.back_to_bottom, move || {
                     list_ref.scroll_to_end(true);
@@ -423,12 +420,12 @@ pub fn virtualized_message_list(
                 .px(px(12.0))
                 .py(px(6.0))
                 .rounded(px(RADIUS_PILL))
-                .style_with(move |s| s.shadow(popover_shadow(t)))
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
                 .test_id("back-to-bottom");
-            let pill = crate::ui::surface_effects::floating_tinted(btn, t, tint)
+            let pill = crate::ui::surface_effects::interactive_glass_pill(btn, t)
+                .pointer_events(nsh_core::PointerEvents::Auto)
                 .child(peer_icon(PeerIconName::ArrowDown, 13.0, p.graphite_base))
                 .child(
                     text(strings.back_to_bottom)
@@ -440,16 +437,12 @@ pub fn virtualized_message_list(
             view()
                 .test_id("back-to-bottom-anchor")
                 .absolute()
+                .left(px(0.0))
+                .right(px(0.0))
                 .bottom(move || px(dock.map_or(14., |h| h.0.get() + BOTTOM_MARGIN + 10.)))
-                .style_with(move |s| {
-                    let right = if scrubber_visible.is_some_and(|v| v.0.get()) {
-                        super::scrubber::SCRUBBER_CONTENT_RIGHT_INSET
-                    } else {
-                        20.0
-                    };
-                    s.right(px(right))
-                })
+                .pointer_events(nsh_core::PointerEvents::BoxNone)
                 .flex_row()
+                .justify_center()
                 .child(pill)
                 .into_element()
         },
@@ -496,7 +489,6 @@ mod r45_back_to_bottom_tests {
                     move || {
                         let t = theme.get();
                         let p = t.palette();
-                        let tint = p.paper_raised.opacity(0.45);
                         let btn = crate::ui::controls::peer_pressable(theme, "回到底部", || {})
                             .relative()
                             .flex_shrink_0()
@@ -507,7 +499,8 @@ mod r45_back_to_bottom_tests {
                             .items_center()
                             .gap(px(5.0))
                             .test_id("back-to-bottom");
-                        let pill = crate::ui::surface_effects::floating_tinted(btn, t, tint)
+                        let pill = crate::ui::surface_effects::interactive_glass_pill(btn, t)
+                            .pointer_events(nsh_core::PointerEvents::Auto)
                             .child(peer_icon(PeerIconName::ArrowDown, 13.0, p.graphite_base))
                             .child(
                                 text("回到底部")
@@ -519,9 +512,12 @@ mod r45_back_to_bottom_tests {
                         view()
                             .test_id("back-to-bottom-anchor")
                             .absolute()
+                            .left(px(0.0))
+                            .right(px(0.0))
                             .bottom(px(80.0))
-                            .right(px(super::super::scrubber::SCRUBBER_CONTENT_RIGHT_INSET))
+                            .pointer_events(nsh_core::PointerEvents::BoxNone)
                             .flex_row()
+                            .justify_center()
                             .child(pill)
                             .into_element()
                     },
@@ -553,12 +549,12 @@ mod r45_back_to_bottom_tests {
                 && (pill.origin.x.0 + pill.size.width.0) <= (col.origin.x.0 + col.size.width.0),
             "pill {pill:?} escaped chat column {col:?}"
         );
-        let right_gap =
-            (col.origin.x.0 + col.size.width.0) - (anchor.origin.x.0 + anchor.size.width.0);
+        let _ = anchor;
+        let col_cx = col.origin.x.0 + col.size.width.0 * 0.5;
+        let pill_cx = pill.origin.x.0 + pill.size.width.0 * 0.5;
         assert!(
-            (right_gap - super::super::scrubber::SCRUBBER_CONTENT_RIGHT_INSET).abs() <= 2.0,
-            "expected right inset ~{}, got {right_gap}",
-            super::super::scrubber::SCRUBBER_CONTENT_RIGHT_INSET
+            (pill_cx - col_cx).abs() <= 2.0,
+            "back-to-bottom pill must be horizontally centered above composer (col_cx={col_cx:.1}, pill_cx={pill_cx:.1})"
         );
     }
 }

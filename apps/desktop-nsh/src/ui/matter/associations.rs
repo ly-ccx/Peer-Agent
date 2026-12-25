@@ -323,6 +323,11 @@ pub(super) fn strip(
         };
         let expanded = signal(false);
         let ws_id = d.workspace_id.clone();
+        let matter_scope: std::sync::Arc<str> = format!("matter-run-{}", d.matter_id).into();
+        let capsule_transition = nsh_core::LayoutTransition::new(
+            nsh_core::LayoutCurve::bezier(0.22, 1.0, 0.36, 1.0),
+            240.0,
+        );
         let primary_active_id = worker_runs
             .iter()
             .find(|w| w.is_active && w.status != "stopping")
@@ -360,6 +365,7 @@ pub(super) fn strip(
                 let hidden = total.saturating_sub(4);
                 let mut cluster = view()
                     .test_id("worker-capsule-grid")
+                    .shared_scope(Some(std::sync::Arc::clone(&matter_scope)))
                     .flex_row()
                     .flex_wrap()
                     .gap(px(6.));
@@ -396,8 +402,13 @@ pub(super) fn strip(
                         format!("worker-capsule-btn-{}", w.run_id)
                     };
                     // Elevated borderless pill surface readable across Paper/Obsidian x glass/opaque.
+                    // Shares geometry via `shared_bounds` with the TaskWorkspace header status capsule (`#6541`).
+                    let run_shared_key: std::sync::Arc<str> =
+                        format!("run-capsule-{}", w.run_id).into();
                     let mut capsule = view()
                         .test_id(&format!("worker-capsule-{}", w.run_id))
+                        .shared_bounds(Some(run_shared_key))
+                        .shared_transition(Some(capsule_transition))
                         .flex_row()
                         .items_center()
                         .h(px(26.))
@@ -405,7 +416,8 @@ pub(super) fn strip(
                         .flex_1()
                         .px(px(6.))
                         .gap(px(4.))
-                        .rounded(px(crate::ui::theme::RADIUS_CHIP));
+                        .rounded(px(crate::ui::theme::RADIUS_CHIP))
+                        .border_curve(crate::ui::theme::CURVE);
                     capsule = if is_current {
                         capsule.bg(p.control_active)
                     } else if live_tint && w.is_active {

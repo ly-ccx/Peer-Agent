@@ -587,6 +587,7 @@ pub fn bot_conversation_view(
         })
         .when(!empty && floating_header, |v| {
             v.child(super::surface_effects::edge(theme.get(), true))
+                .child(super::surface_effects::header_fade(theme.get()))
         })
         .when(!empty, |v| {
             v.child(scrubber::scrubber_overlay(

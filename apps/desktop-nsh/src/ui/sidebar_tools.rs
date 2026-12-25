@@ -16,8 +16,8 @@ use crate::{
         i18n::UiStrings,
         icons::PeerIconName,
         theme::{
-            FONT_SIZE_MICRO, FrostTheme, RADIUS_CHIP, RADIUS_PILL, SIDEBAR_GUTTER, StatusTone,
-            TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS_CLEARANCE,
+            CURVE_PILL, FONT_SIZE_MICRO, FrostTheme, RADIUS_CHIP, RADIUS_PILL, SIDEBAR_GUTTER,
+            StatusTone, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS_CLEARANCE,
         },
     },
     updater::{UpdaterPhase, UpdaterSnapshot},
@@ -167,6 +167,7 @@ pub fn sidebar_footer_tools(
             .h(px(26.0))
             .px(px(7.0))
             .rounded(px(RADIUS_PILL))
+            .border_curve(CURVE_PILL)
             .bg(move || theme.get().palette().badge_neutral_bg)
             .flex_row()
             .items_center()

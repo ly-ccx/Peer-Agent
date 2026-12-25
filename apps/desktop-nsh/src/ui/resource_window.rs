@@ -267,6 +267,10 @@ pub fn resource_window_attributes() -> WindowAttributes {
     let mut attrs = WindowAttributes::default();
     attrs.title_bar = Some(main_window_title_bar());
     attrs.backdrop = Some(crate::ui::surface_effects::backdrop(false));
+    #[cfg(target_os = "macos")]
+    {
+        attrs.transparent = Some(attrs.backdrop != Some(nsh_core::desktop::Backdrop::None));
+    }
     attrs.min_size = Some(Some(size(px(840.0), px(560.0))));
     attrs
 }

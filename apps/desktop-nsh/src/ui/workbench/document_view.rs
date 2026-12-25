@@ -21,7 +21,7 @@ use crate::{
     rpc::{ResourceEditDraftState, WorkbenchDocumentState},
     ui::{
         airspace::OverlayAirspaceCoordinator,
-        controls::{icon_button, neutral_badge, secondary_button, segmented_control},
+        controls::{icon_button, neutral_badge, secondary_button, segmented_glass_on_change},
         conversation::markdown::rich_markdown_view,
         i18n::{Locale, UiStrings},
         icons::{PeerIconName, peer_icon},
@@ -78,7 +78,7 @@ pub fn workbench_document_view(
     let start_edit_cb = Rc::clone(&callbacks.on_start_edit_draft);
     let open_win_cb = Rc::clone(&callbacks.on_open_in_window);
 
-    let mode_switch = segmented_control(
+    let mode_switch = segmented_glass_on_change(
         theme,
         doc_mode,
         vec![
@@ -86,6 +86,7 @@ pub fn workbench_document_view(
             (DocumentViewMode::Source, strings.wb_doc_source.to_owned()),
             (DocumentViewMode::Diff, strings.wb_doc_diff.to_owned()),
         ],
+        Rc::new(|_| {}),
     );
 
     let header = view()

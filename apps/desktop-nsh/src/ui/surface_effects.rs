@@ -1,6 +1,8 @@
 //! Native window material, local glass and the opaque fallback share one policy.
 #![forbid(unsafe_code)]
-use super::theme::{FrostPalette, FrostTheme, RADIUS_POPOVER, popover_shadow};
+use super::theme::{
+    CURVE, CURVE_PILL, FrostPalette, FrostTheme, RADIUS_POPOVER, glass_pill_shadow, popover_shadow,
+};
 use nsh_core::{
     GlassEffect, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
     color::{Hsla, black, white},
@@ -150,7 +152,7 @@ impl SurfaceEffectPolicy {
         };
         if popup { Backdrop::Popover } else { base }
     }
-    pub(super) fn glass(self) -> bool {
+    pub(crate) fn glass(self) -> bool {
         matches!(self.platform, Platform::Mac((26.., _))) && self.backdrop(false) != Backdrop::None
     }
     pub(super) fn alpha(self) -> f32 {
@@ -160,6 +162,64 @@ impl SurfaceEffectPolicy {
         let s = (self.glass_opacity.clamp(40, 100) as f32 - 40.) / 60.;
         (if self.dark { 0.88 } else { 0.85 }) * (1.0 - s).powf(2.0)
     }
+}
+
+/// Returns `false` when an interactive desktop window is unfocused so its chrome
+/// quietly settles to a calm opaque surface instead of letting background wallpaper
+/// bleed through inactive windows (`longbridge/nsh#6571`). Offscreen capture suites
+/// and headless tests without a host window keep active translucency deterministic.
+pub(crate) fn window_focused() -> bool {
+    if capture() {
+        return true;
+    }
+    window_state().is_none_or(|w| w.focused)
+}
+
+/// Returns a `MacOsBackdrop` strictly on macOS 14–15 (`#6571`).
+/// On macOS 26+ this ALWAYS returns `None` because an explicit `macos.backdrop`
+/// overrides and suppresses `NSGlassEffectView` (`nsh-platform-macos/src/visual.rs`).
+pub(crate) fn pre_liquid_macos_backdrop(
+    policy: SurfaceEffectPolicy,
+    material: MacOsBackdropMaterial,
+    blending: MacOsBackdropBlending,
+) -> Option<MacOsBackdrop> {
+    if policy.backdrop(false) == Backdrop::None
+        || !matches!(policy.platform, Platform::Mac((14..=15, _)))
+    {
+        return None;
+    }
+    let mut effect = MacOsBackdrop::default();
+    effect.material = material;
+    effect.blending = blending;
+    effect.state = MacOsBackdropState::Active;
+    Some(effect)
+}
+
+/// Whisper-light calibrated `glassTintColor` for interactive Liquid Glass capsules
+/// (`#6571`: dark ~0.06 white, light ~0.22 white so refraction & pointer sheen stay vivid).
+pub(crate) fn interactive_glass_tint(theme: FrostTheme) -> Hsla {
+    white().opacity(if theme.is_dark() { 0.06 } else { 0.22 })
+}
+
+/// Interactive Liquid Glass (`GlassEffect::Regular.interactive()`) for live desktop windows
+/// on macOS 26/27+ (enabling native press swell and pointer highlight). Inside offscreen
+/// AppKit `cacheDisplayInRect_toBitmapImageRep` captures (`capture() == true`), falls back
+/// to non-interactive `GlassEffect::Regular` so macOS 27+'s `ClippedGlass` content view
+/// never clears the shared software bitmap of enclosing clipped panes.
+pub(crate) fn interactive_regular_glass() -> nsh_core::Glass {
+    if capture() {
+        GlassEffect::Regular.into()
+    } else {
+        GlassEffect::Regular.interactive()
+    }
+}
+
+/// Calibrated `glassTintColor` for floating glass panels & popovers over dense content
+/// (`#6571`: light ~0.28 material tint to stay airy without turning gray, dark ~0.56).
+pub(crate) fn panel_glass_tint(theme: FrostTheme) -> Hsla {
+    theme
+        .material_tint()
+        .opacity(if theme.is_dark() { 0.56 } else { 0.28 })
 }
 
 pub fn backdrop(popup: bool) -> Backdrop {
@@ -180,7 +240,9 @@ pub fn shell_color(theme: FrostTheme, glass_opacity: u8) -> Hsla {
         glass_opacity,
         ..SurfaceEffectPolicy::current(theme)
     };
-    let _ = window_state();
+    if !window_focused() {
+        return theme.palette().chrome_canvas;
+    }
     theme.palette().chrome_canvas.opacity(policy.alpha())
 }
 
@@ -223,11 +285,44 @@ impl Panel {
 pub fn floating(card: View, theme: FrostTheme) -> View {
     if SurfaceEffectPolicy::current(theme).glass() {
         card.bg(white().opacity(0.))
-            .border_curve(super::theme::CURVE)
-            .glass_effect(GlassEffect::Regular.interactive())
-            .glass_tint_color(None)
+            .border_curve(CURVE)
+            .glass_effect(interactive_regular_glass())
+            .glass_tint_color(Some(interactive_glass_tint(theme).into()))
+            .backdrop_blur(px(24.0))
     } else {
         card
+    }
+}
+
+/// Interactive circular Liquid Glass capsule (`longbridge/nsh#6571`):
+/// - Uses `BorderCurve::Circular` for true pill geometry;
+/// - On macOS 26+: bare `GlassEffect::Regular.interactive()` with whisper-light calibrated
+///   `glassTintColor` (~0.06 dark / ~0.22 light), zero smothering opaque fill, and subtle
+///   0.5pt hairline lift shadow;
+/// - On macOS 14–15, Windows, Linux, and deterministic captures: crisp frosted/solid fallback.
+pub fn interactive_glass_pill(card: View, theme: FrostTheme) -> View {
+    let policy = SurfaceEffectPolicy::current(theme);
+    let card = card.border_curve(CURVE_PILL);
+    if policy.glass() {
+        card.bg(white().opacity(0.))
+            .glass_effect(interactive_regular_glass())
+            .glass_tint_color(Some(interactive_glass_tint(theme).into()))
+            .backdrop_blur(px(24.0))
+            .shadow(glass_pill_shadow(theme))
+    } else if let Some(b) = pre_liquid_macos_backdrop(
+        policy,
+        MacOsBackdropMaterial::Popover,
+        MacOsBackdropBlending::WithinWindow,
+    ) {
+        let p = theme.palette();
+        card.macos_backdrop(Some(b))
+            .bg(p
+                .paper_raised
+                .opacity(if theme.is_dark() { 0.56 } else { 0.72 }))
+            .shadow(popover_shadow(theme))
+    } else {
+        card.bg(theme.palette().paper_raised)
+            .shadow(popover_shadow(theme))
     }
 }
 
@@ -241,9 +336,10 @@ pub fn floating_tinted(card: View, theme: FrostTheme, tint: Hsla) -> View {
     if SurfaceEffectPolicy::current(theme).glass() {
         card.overflow_hidden()
             .bg(white().opacity(0.))
-            .border_curve(super::theme::CURVE)
-            .glass_effect(GlassEffect::Regular.interactive())
-            .glass_tint_color(None)
+            .border_curve(CURVE)
+            .glass_effect(interactive_regular_glass())
+            .glass_tint_color(Some(interactive_glass_tint(theme).into()))
+            .backdrop_blur(px(24.0))
             .child(
                 view()
                     .test_id("floating-tint-veil")
@@ -324,11 +420,11 @@ pub(super) fn pinned_plate(card: View, theme: FrostTheme) -> View {
         return plate.bg(theme.palette().paper_sunken);
     }
     let plate = plate.bg(white().opacity(if theme.is_dark() { 0.08 } else { 0.32 }));
-    if matches!(policy.platform, Platform::Mac(_)) {
-        let mut effect = MacOsBackdrop::default();
-        effect.material = MacOsBackdropMaterial::Sidebar;
-        effect.blending = MacOsBackdropBlending::BehindWindow;
-        effect.state = MacOsBackdropState::Active;
+    if let Some(effect) = pre_liquid_macos_backdrop(
+        policy,
+        MacOsBackdropMaterial::UnderWindowBackground,
+        MacOsBackdropBlending::BehindWindow,
+    ) {
         plate.macos_backdrop(Some(effect))
     } else {
         plate
@@ -377,14 +473,16 @@ pub fn popup_veil(theme: FrostTheme) -> Hsla {
 }
 
 pub fn popover(theme: Signal<FrostTheme>, panel: Panel) -> View {
-    let policy = SurfaceEffectPolicy::current(theme.get());
-    let tint = policy.tint(theme.get());
-    let card = view()
-        .rounded(px(RADIUS_POPOVER))
-        .border_curve(super::theme::CURVE);
-    // Standalone popups already have a window shadow.
+    let t = theme.get();
+    let policy = SurfaceEffectPolicy::current(t);
+    let tint = policy.tint(t);
+    let card = view().rounded(px(RADIUS_POPOVER)).border_curve(CURVE);
+    // Standalone popups already have a window shadow; floating glass panels use
+    // the lighter 0.5pt hairline lift per `#6571`.
     let card = if panel == Panel::Tray {
         card
+    } else if policy.glass() {
+        card.style_with(move |s| s.shadow(glass_pill_shadow(theme.get())))
     } else {
         card.style_with(move |s| s.shadow(popover_shadow(theme.get())))
     };
@@ -395,16 +493,17 @@ pub fn popover(theme: Signal<FrostTheme>, panel: Panel) -> View {
     }
     let frame = if policy.glass() {
         card.glass_effect(GlassEffect::Regular)
-            .glass_tint_color(None)
-    } else if matches!(policy.platform, Platform::Mac(_)) {
-        let mut b = MacOsBackdrop::default();
-        b.material = panel.material();
-        b.blending = if panel == Panel::Tray {
+            .glass_tint_color(Some(panel_glass_tint(t).into()))
+            .backdrop_blur(px(24.0))
+    } else if let Some(b) = pre_liquid_macos_backdrop(
+        policy,
+        panel.material(),
+        if panel == Panel::Tray {
             MacOsBackdropBlending::BehindWindow
         } else {
             MacOsBackdropBlending::WithinWindow
-        };
-        b.state = MacOsBackdropState::Active;
+        },
+    ) {
         card.macos_backdrop(Some(b)).bg(tint)
     } else {
         card.bg(tint)
@@ -480,8 +579,12 @@ fn backing(theme: FrostTheme, radius: f32, kind: Material) -> View {
 }
 
 pub(crate) fn header_island(theme: FrostTheme, right: bool) -> View {
-    island(theme, 18.)
-        .h(px(36.))
+    let base = if SurfaceEffectPolicy::current(theme).glass() {
+        interactive_glass_pill(view().relative().rounded(px(18.)), theme)
+    } else {
+        island(theme, 18.).border_curve(CURVE_PILL)
+    };
+    base.h(px(36.))
         .px(px(if right { 6. } else { 8. }))
         .flex_row()
         .items_center()
@@ -502,7 +605,7 @@ pub(crate) fn island(theme: FrostTheme, radius: f32) -> View {
 
 pub(crate) fn panel_fill(theme: FrostTheme, inspector: bool) -> Hsla {
     let p = theme.palette();
-    if SurfaceEffectPolicy::current(theme).backdrop(false) == Backdrop::None {
+    if SurfaceEffectPolicy::current(theme).backdrop(false) == Backdrop::None || !window_focused() {
         return p.chrome_canvas;
     }
     if theme.is_dark() {
@@ -521,36 +624,21 @@ pub(crate) fn inspector(theme: Signal<FrostTheme>) -> View {
         .relative()
 }
 pub(crate) fn sheet(theme: Signal<FrostTheme>) -> View {
+    // `#6571` Mode 1 & Peer Native OS rule: content reading cards (right Work Panel
+    // matters/workbench/archive cards and structured conversation cards) keep a crisp
+    // opaque reading surface (`paper_raised`) over the translucent glass chrome frame,
+    // never a washed-out translucent glass layer that reduces legibility.
     let t = theme.get();
     let card = view()
         .relative()
         .rounded(px(super::theme::RADIUS_SHEET))
         .border_curve(super::theme::CURVE)
+        .bg(move || theme.get().palette().paper_raised)
         .overflow_hidden();
     if !SurfaceEffectPolicy::current(t).glass() {
-        return card.bg(move || theme.get().palette().paper_raised);
+        return card;
     }
-    card.bg(white().opacity(if t.is_dark() { 0.085 } else { 0.44 }))
-        .shadow(super::theme::rim(t))
-        .child(
-            view()
-                .absolute()
-                .inset_0()
-                .rounded(px(super::theme::RADIUS_SHEET))
-                .glass_effect(GlassEffect::Clear)
-                .glass_tint_color(None)
-                .opacity(0.22)
-                .pointer_events(nsh_core::PointerEvents::None),
-        )
-        .child(
-            view()
-                .absolute()
-                .inset_0()
-                .rounded(px(super::theme::RADIUS_SHEET))
-                .border_t_1()
-                .border_color(white().opacity(if t.is_dark() { 0.14 } else { 0.80 }))
-                .pointer_events(nsh_core::PointerEvents::None),
-        )
+    card.shadow(super::theme::rim(t))
 }
 // Keep the insets even when native material makes the opaque guards unnecessary.
 pub(crate) const HEADER_FADE: f32 = 52.;
@@ -559,6 +647,38 @@ pub(crate) fn edge(theme: FrostTheme, top: bool) -> impl IntoElement {
     when(
         move || material(theme) == Material::Solid,
         move || opaque_edge(theme, top),
+    )
+}
+
+/// Soft vertical gradient fade behind the top floating header islands when native glass
+/// is active so scrolled message text dissolves cleanly before the top window edge
+/// without leaving half-clipped lines above the rounded capsules. Does not emit
+/// `opaque-edge` test id.
+pub(crate) fn header_fade(theme: FrostTheme) -> impl IntoElement {
+    when(
+        move || material(theme) != Material::Solid,
+        move || {
+            let color = theme.palette().paper_sheet;
+            let layer = || {
+                view()
+                    .absolute()
+                    .left(px(0.))
+                    .right(px(0.))
+                    .pointer_events(nsh_core::PointerEvents::None)
+            };
+            layer()
+                .top(px(0.))
+                .h(px(super::theme::CARD_HEADER_HEIGHT))
+                .child(layer().top(px(0.)).h(px(12.)).bg(color))
+                .child(
+                    layer()
+                        .top(px(12.))
+                        .h(px(super::theme::CARD_HEADER_HEIGHT - 12.))
+                        .bg_linear_to_b()
+                        .gradient_from(color.opacity(0.96))
+                        .gradient_to(color.opacity(0.)),
+                )
+        },
     )
 }
 
@@ -643,17 +763,17 @@ pub(crate) fn window_glass(theme: Signal<FrostTheme>) -> View {
             .glass_mounts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
-    let glass_active = SurfaceEffectPolicy::current(theme.get_untracked()).glass();
+    let _ = theme.get_untracked();
+    // Single-layer Liquid Glass rule (`longbridge/nsh#6571`):
+    // The window already owns the native behind-window `Backdrop::Sidebar` / Mica carrier.
+    // Never mount a full-window `glassEffect` beneath leaf glass surfaces (`pinned_plate`,
+    // `sheet`, `island`, `header_island`, `popover`, interactive glass pills) or AppKit
+    // composites double-nested `NSGlassEffectView` rims that gray out transparency.
     view()
         .test_id("window-glass-layer")
         .absolute()
         .inset_0()
         .pointer_events(nsh_core::PointerEvents::None)
-        .when(glass_active, |v| {
-            v.glass_effect(GlassEffect::Clear)
-                .glass_tint_color(None)
-                .opacity(0.20)
-        })
 }
 #[cfg(test)]
 mod tests {
@@ -866,6 +986,172 @@ mod tests {
                 .last()
                 .unwrap()
                 .contains(".inset(")
+        );
+    }
+
+    #[test]
+    fn liquid_glass_never_sets_macos_backdrop_on_macos_26_and_calibrates_tints() {
+        use Platform::*;
+        // `#6571`: macOS 26+ must NEVER attach `macos_backdrop` (it overrides `glassEffect`).
+        assert!(
+            pre_liquid_macos_backdrop(
+                policy(Mac((26, 0))),
+                MacOsBackdropMaterial::UnderWindowBackground,
+                MacOsBackdropBlending::BehindWindow,
+            )
+            .is_none()
+        );
+        // macOS 14-15 fallback retains `NSVisualEffectView` backdrop.
+        for ver in [(14, 0), (15, 6)] {
+            let b = pre_liquid_macos_backdrop(
+                policy(Mac(ver)),
+                MacOsBackdropMaterial::UnderWindowBackground,
+                MacOsBackdropBlending::BehindWindow,
+            );
+            assert!(b.is_some(), "macOS {ver:?} must retain fallback backdrop");
+        }
+        // macOS 13, Windows, Linux, and reduced transparency return None.
+        assert!(
+            pre_liquid_macos_backdrop(
+                policy(Mac((13, 6))),
+                MacOsBackdropMaterial::Popover,
+                MacOsBackdropBlending::BehindWindow,
+            )
+            .is_none()
+        );
+        assert!(
+            pre_liquid_macos_backdrop(
+                policy(Linux),
+                MacOsBackdropMaterial::Popover,
+                MacOsBackdropBlending::BehindWindow,
+            )
+            .is_none()
+        );
+        // `#6571` interactive pill glass tint calibration: dark ~0.06 white, light ~0.22 white.
+        let light_tint = interactive_glass_tint(FrostTheme::Paper);
+        let dark_tint = interactive_glass_tint(FrostTheme::Obsidian);
+        assert!(
+            (light_tint.a - 0.22).abs() < 0.01,
+            "light tint alpha: {}",
+            light_tint.a
+        );
+        assert!(
+            (dark_tint.a - 0.06).abs() < 0.01,
+            "dark tint alpha: {}",
+            dark_tint.a
+        );
+    }
+
+    #[test]
+    fn window_glass_never_nests_glass_effect_under_leaf_surfaces() {
+        use nsh_core::MountItem;
+        use std::time::Duration;
+
+        #[component]
+        fn SingleLayerAudit() -> impl IntoElement {
+            let theme = signal(FrostTheme::Paper);
+            view()
+                .w(px(900.0))
+                .h(px(640.0))
+                .relative()
+                .child(window_glass(theme))
+                .child(pinned_plate(
+                    view().h(px(40.0)).child(text("Pinned")),
+                    FrostTheme::Paper,
+                ))
+                .child(header_island(FrostTheme::Paper, false).child(text("Nav")))
+                .child(interactive_glass_pill(
+                    view().px(px(12.0)).h(px(32.0)).child(text("Bottom")),
+                    FrostTheme::Paper,
+                ))
+                .child(
+                    sheet(theme)
+                        .test_id("reading-sheet")
+                        .h(px(60.0))
+                        .child(text("Card")),
+                )
+                .child(
+                    popover(theme, Panel::Composer)
+                        .h(px(60.0))
+                        .child(text("Menu")),
+                )
+        }
+
+        let mut cfg =
+            nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<SingleLayerAudit>());
+        cfg.environment.os = Os::MacOs;
+        cfg.environment.os_version = (26, 0);
+        let mut app = nsh_testing::Headless::start(cfg).unwrap();
+        let mut styles = std::collections::HashMap::new();
+        let mut batch = app.next_batch(Duration::from_secs(3));
+        while let Some(b) = batch {
+            for item in b.items {
+                if let MountItem::ViewStyle { id, style } = item {
+                    styles.insert(id, style);
+                }
+            }
+            batch = app.next_batch(Duration::from_millis(50));
+        }
+        let nodes = app.screen().layout_nodes();
+        let parent_of: std::collections::HashMap<_, _> =
+            nodes.iter().map(|n| (n.id, n.parent)).collect();
+        let glass_layer = nodes
+            .iter()
+            .find(|n| n.test_id.as_deref() == Some("window-glass-layer"))
+            .expect("window-glass-layer mounted");
+        assert!(
+            styles
+                .get(&glass_layer.id)
+                .is_none_or(|s| s.glass_effect == GlassEffect::None),
+            "window-glass-layer must not attach GlassEffect beneath leaf glass surfaces"
+        );
+        let mut glass_count = 0usize;
+        for (id, style) in &styles {
+            if style.glass_effect != GlassEffect::None {
+                glass_count += 1;
+                // On macOS 26+, glassEffect must never be overridden by macos_backdrop.
+                assert!(
+                    style.macos_backdrop.is_none(),
+                    "node {id:?} set both glass_effect and macos_backdrop on macOS 26+"
+                );
+                // Walk ancestors to enforce single-layer glass rule (`#6571`).
+                let mut cur = parent_of.get(id).copied();
+                while let Some(anc) = cur {
+                    if let Some(anc_style) = styles.get(&anc) {
+                        assert_eq!(
+                            anc_style.glass_effect,
+                            GlassEffect::None,
+                            "nested glass_effect detected: child {id:?} inside ancestor {anc:?}"
+                        );
+                    }
+                    let next = parent_of.get(&anc).copied();
+                    if next == Some(anc) {
+                        break;
+                    }
+                    cur = next;
+                }
+            }
+        }
+        let reading_sheet = nodes
+            .iter()
+            .find(|n| n.test_id.as_deref() == Some("reading-sheet"))
+            .expect("reading-sheet mounted");
+        let sheet_style = styles
+            .get(&reading_sheet.id)
+            .expect("reading-sheet style recorded");
+        assert_eq!(
+            sheet_style.glass_effect,
+            GlassEffect::None,
+            "reading sheet cards must stay crisp solid reading paper (#6571 Mode 1)"
+        );
+        assert_eq!(
+            sheet_style.background_color.0 & 255,
+            255,
+            "reading sheet cards must keep 100% opaque paper fill"
+        );
+        assert!(
+            glass_count >= 4,
+            "expected leaf glass surfaces mounted on macOS 26+, found {glass_count}"
         );
     }
 }

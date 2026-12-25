@@ -156,12 +156,20 @@ pub fn task_workspace_card(
         )
         .justify_between();
     let (capsule_tone, capsule_label) = run_status_capsule(run, active);
-    let mut tools = island(true).child(
+    let matter_scope: std::sync::Arc<str> = format!("matter-run-{}", detail.matter_id).into();
+    let run_shared_key: std::sync::Arc<str> = format!("run-capsule-{}", run.run_id).into();
+    let capsule_transition =
+        nsh_core::LayoutTransition::new(nsh_core::LayoutCurve::bezier(0.22, 1.0, 0.36, 1.0), 240.0);
+    let mut tools = island(true).shared_scope(Some(matter_scope)).child(
         view()
+            .test_id("task-workspace-run-capsule")
+            .shared_bounds(Some(run_shared_key))
+            .shared_transition(Some(capsule_transition))
             .flex_row()
             .items_center()
             .gap(px(6.))
             .rounded(px(crate::ui::theme::RADIUS_SHEET))
+            .border_curve(crate::ui::theme::CURVE)
             .px(px(10.))
             .py(px(5.))
             .bg(p.control_hover)

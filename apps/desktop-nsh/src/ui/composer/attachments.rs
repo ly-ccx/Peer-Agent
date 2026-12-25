@@ -546,14 +546,20 @@ pub(crate) fn thumbnail(
         });
     }
     let image_id = format!("image-{}", a.id);
+    let preview_scope: std::sync::Arc<str> = format!("att-img-{}", a.id).into();
+    let hero_key: std::sync::Arc<str> = "photo".into();
+    let hero_transition =
+        nsh_core::LayoutTransition::new(nsh_core::LayoutCurve::bezier(0.22, 1.0, 0.36, 1.0), 240.0);
     let p = theme.get().palette();
     let preview = signal(false);
     let side = if remove.is_some() { 60. } else { 112. };
+    let thumb_key = std::sync::Arc::clone(&hero_key);
     let mut tile = view()
         .relative()
         .w(px(side))
         .h(px(side))
         .flex_shrink_0()
+        .shared_scope(Some(std::sync::Arc::clone(&preview_scope)))
         .child(
             crate::ui::controls::peer_pressable(theme, a.name.clone(), move || {
                 preview.set(loaded.get_untracked())
@@ -567,18 +573,30 @@ pub(crate) fn thumbnail(
             .items_center()
             .justify_center()
             .child(dynamic(move || match src.get() {
-                Some(url) if !failed.get() => image(url)
-                    .test_id(&image_id)
-                    .on_load(
-                        move |_: &nsh_core::Size<nsh_core::geometry::DevicePixels>| {
-                            loaded.set(true)
-                        },
-                    )
-                    .on_error(move |_: &str| failed.set(true))
-                    .object_fit(nsh_core::ResizeMode::Cover)
+                Some(url) if !failed.get() && !preview.get() => view()
                     .w(px(side))
                     .h(px(side))
+                    .rounded(px(crate::ui::theme::RADIUS_CONTROL))
+                    .border_curve(crate::ui::theme::CURVE)
+                    .overflow_hidden()
+                    .shared_element(Some(std::sync::Arc::clone(&thumb_key)))
+                    .shared_resize(nsh_core::SharedResize::Scale)
+                    .shared_transition(Some(hero_transition))
+                    .child(
+                        image(url)
+                            .test_id(&image_id)
+                            .on_load(
+                                move |_: &nsh_core::Size<nsh_core::geometry::DevicePixels>| {
+                                    loaded.set(true)
+                                },
+                            )
+                            .on_error(move |_: &str| failed.set(true))
+                            .object_fit(nsh_core::ResizeMode::Cover)
+                            .w(px(side))
+                            .h(px(side)),
+                    )
                     .into_element(),
+                Some(_) if preview.get() => view().w(px(side)).h(px(side)).into_element(),
                 _ => peer_icon(
                     PeerIconName::Image,
                     18.,
@@ -625,22 +643,34 @@ pub(crate) fn thumbnail(
                     view()
                         .w_full()
                         .h_full()
+                        .shared_scope(Some(std::sync::Arc::clone(&preview_scope)))
                         .items_center()
                         .justify_center()
                         .child(
-                            image(src.get_untracked().expect("loaded image"))
+                            view()
+                                .shared_element(Some(std::sync::Arc::clone(&hero_key)))
+                                .shared_resize(nsh_core::SharedResize::Scale)
+                                .shared_transition(Some(hero_transition))
+                                .rounded(px(crate::ui::theme::RADIUS_PANEL))
+                                .border_curve(crate::ui::theme::CURVE)
+                                .overflow_hidden()
                                 .w(move || px((nsh_core::element::window().width.0 - 112.).max(1.)))
                                 .h(
                                     move || {
                                         px((nsh_core::element::window().height.0 - 112.).max(1.))
                                     },
                                 )
-                                .object_fit(nsh_core::ResizeMode::Contain)
-                                .on_error(move |_: &str| {
-                                    failed.set(true);
-                                    loaded.set(false);
-                                    close()
-                                }),
+                                .child(
+                                    image(src.get_untracked().expect("loaded image"))
+                                        .w_full()
+                                        .h_full()
+                                        .object_fit(nsh_core::ResizeMode::Contain)
+                                        .on_error(move |_: &str| {
+                                            failed.set(true);
+                                            loaded.set(false);
+                                            close()
+                                        }),
+                                ),
                         )
                         .child(
                             view()

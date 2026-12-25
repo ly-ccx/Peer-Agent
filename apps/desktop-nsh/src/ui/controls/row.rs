@@ -18,7 +18,10 @@ use nsh_core::{AccessibilityState, Cursor, element::View, geometry::px, prelude:
 
 use crate::ui::{
     motion::{DURATION_HOVER_IN, reduced},
-    theme::{FrostTheme, RADIUS_CHIP, RADIUS_CONTROL, RADIUS_ROW},
+    surface_effects::{
+        SurfaceEffectPolicy, interactive_glass_tint, interactive_regular_glass, sidebar,
+    },
+    theme::{CURVE, FrostTheme, RADIUS_CHIP, RADIUS_CONTROL, RADIUS_ROW},
 };
 
 /// Surface family matching Frost v2's three-layer hierarchy.
@@ -49,6 +52,7 @@ pub struct PeerSelectableRow {
     disabled: Rc<dyn Fn() -> bool>,
     disabled_opacity: f32,
     radius: Option<f32>,
+    inside_glass: bool,
     role: AccessibilityRole,
     on_press: Option<Rc<dyn Fn()>>,
 }
@@ -68,9 +72,18 @@ impl PeerSelectableRow {
             disabled: Rc::new(|| false),
             disabled_opacity: 0.45,
             radius: None,
+            inside_glass: false,
             role: AccessibilityRole::Button,
             on_press: None,
         }
+    }
+
+    /// Marks that this row already lives inside a parent `glassEffect` container
+    /// (e.g., `pinned_plate`) so it uses a translucent highlight wash instead of
+    /// nesting a second `glassEffect` (`longbridge/nsh#6571` single-layer rule).
+    pub fn inside_glass(mut self, inside: bool) -> Self {
+        self.inside_glass = inside;
+        self
     }
 
     pub fn density(mut self, density: RowDensity) -> Self {
@@ -124,8 +137,10 @@ impl PeerSelectableRow {
         let selected = self.selected;
         let disabled = self.disabled;
         let disabled_opacity = self.disabled_opacity;
+        let inside_glass = self.inside_glass;
         let sel_bg = Rc::clone(&selected);
         let sel_hover = Rc::clone(&selected);
+        let sel_glass = Rc::clone(&selected);
         let sel_a11y = Rc::clone(&selected);
         let dis_a11y = Rc::clone(&disabled);
         let dis_press = Rc::clone(&disabled);
@@ -140,6 +155,7 @@ impl PeerSelectableRow {
             .role(self.role)
             .w_full()
             .rounded(px(radius))
+            .border_curve(CURVE)
             .cursor_pointer()
             .origin_center()
             .transition_colors()
@@ -151,12 +167,34 @@ impl PeerSelectableRow {
                 selected: sel_a11y(),
                 ..AccessibilityState::default()
             })
+            .style_with(move |s| {
+                let t = theme.get();
+                if surface == RowSurface::ChromeGlass
+                    && !inside_glass
+                    && sel_glass()
+                    && SurfaceEffectPolicy::current(t).glass()
+                {
+                    s.glass_effect(interactive_regular_glass())
+                        .glass_tint_color(Some(interactive_glass_tint(t).into()))
+                } else {
+                    s
+                }
+            })
             .bg(move || {
-                let p = theme.get().palette();
+                let t = theme.get();
                 let is_sel = sel_bg();
+                let glass_chrome = surface == RowSurface::ChromeGlass
+                    && !inside_glass
+                    && SurfaceEffectPolicy::current(t).glass();
+                let p = if surface == RowSurface::ChromeGlass {
+                    sidebar(t)
+                } else {
+                    t.palette()
+                };
                 match (surface, is_sel) {
                     (RowSurface::Chrome, true) => p.row_active_bg,
                     (RowSurface::Chrome, false) => p.chrome_canvas.opacity(0.0),
+                    (RowSurface::ChromeGlass, true) if glass_chrome => p.chrome_canvas.opacity(0.0),
                     (RowSurface::ChromeGlass, true) => p.chrome_glass_row_active,
                     (RowSurface::ChromeGlass, false) => p.chrome_canvas.opacity(0.0),
                     (RowSurface::Paper, true) => p.paper_hover,
@@ -166,11 +204,20 @@ impl PeerSelectableRow {
                 }
             })
             .hover(move |s| {
-                let p = theme.get().palette();
+                let t = theme.get();
                 let is_sel = sel_hover();
+                let glass_chrome = surface == RowSurface::ChromeGlass
+                    && !inside_glass
+                    && SurfaceEffectPolicy::current(t).glass();
+                let p = if surface == RowSurface::ChromeGlass {
+                    sidebar(t)
+                } else {
+                    t.palette()
+                };
                 if is_sel {
                     return match surface {
                         RowSurface::OptionStrip => s.bg(p.control_active),
+                        RowSurface::ChromeGlass if glass_chrome => s,
                         RowSurface::ChromeGlass => s.bg(p.chrome_glass_row_active),
                         RowSurface::Chrome => s.bg(p.row_active_bg),
                         RowSurface::Paper => s.bg(p.paper_hover),

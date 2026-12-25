@@ -24,8 +24,9 @@ use nsh_platform_macos::{
     objc2::{AnyThread, MainThreadMarker, MainThreadOnly, rc::autoreleasepool, runtime::AnyObject},
     objc2_app_kit::{
         NSAppearanceCustomization, NSApplication, NSApplicationActivationPolicy,
-        NSAutoresizingMaskOptions, NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep,
-        NSBitmapImageRepPropertyKey, NSColor, NSDeviceRGBColorSpace, NSEventMask, NSImage, NSView,
+        NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath, NSBitmapImageFileType,
+        NSBitmapImageRep, NSBitmapImageRepPropertyKey, NSColor, NSCompositingOperation,
+        NSDeviceRGBColorSpace, NSEventMask, NSGraphicsContext, NSImage, NSView,
         NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
         NSVisualEffectView, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
     },
@@ -182,18 +183,16 @@ fn create_hidden_offscreen_window(
     window
 }
 
-fn capture_retina_png(view: &NSView, out_path: &Path) -> Result<(isize, isize), String> {
+fn capture_retina_png(
+    view: &NSView,
+    theme: FrostTheme,
+    out_path: &Path,
+) -> Result<(isize, isize), String> {
     let bounds = view.bounds();
     view.layoutSubtreeIfNeeded();
     view.displayIfNeeded();
 
-    let cached = view
-        .bitmapImageRepForCachingDisplayInRect(bounds)
-        .ok_or_else(|| "AppKit returned no bitmapImageRep".to_owned())?;
-
-    let rep = if cached.pixelsWide() == RETINA_WIDTH && cached.pixelsHigh() == RETINA_HEIGHT {
-        cached
-    } else {
+    let alloc_2x = || {
         // SAFETY: Allocates an RGBA8 offscreen NSBitmapImageRep backed by AppKit
         // (null planes instructs AppKit to allocate and own the backing buffer) so
         // 1x CI displays still render native 2x Retina (2560x1720) without upscaling.
@@ -214,10 +213,53 @@ fn capture_retina_png(view: &NSView, out_path: &Path) -> Result<(isize, isize), 
         }
         .ok_or_else(|| "failed allocating 2x Retina NSBitmapImageRep".to_owned())?;
         bitmap.setSize(bounds.size);
-        bitmap
+        Ok::<_, String>(bitmap)
     };
 
-    view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+    let cached = view
+        .bitmapImageRepForCachingDisplayInRect(bounds)
+        .ok_or_else(|| "AppKit returned no bitmapImageRep".to_owned())?;
+    let raw = if cached.pixelsWide() == RETINA_WIDTH && cached.pixelsHigh() == RETINA_HEIGHT {
+        cached
+    } else {
+        alloc_2x()?
+    };
+    view.cacheDisplayInRect_toBitmapImageRep(bounds, &raw);
+
+    // Composite over an opaque neutral window backing (matching WindowServer behind-window
+    // composition on a real desktop) so translucent glass chrome never emits semi-transparent
+    // A<255 background pixels adjacent to A=255 CJK glyphs (which causes premultiplied-alpha
+    // chromatic ringing / stroke hollowing when viewers downscale 2x Retina PNGs).
+    let rep = view
+        .bitmapImageRepForCachingDisplayInRect(bounds)
+        .filter(|b| b.pixelsWide() == RETINA_WIDTH && b.pixelsHigh() == RETINA_HEIGHT)
+        .map(Ok)
+        .unwrap_or_else(alloc_2x)?;
+    let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep).ok_or_else(|| {
+        "failed creating NSGraphicsContext for opaque capture composite".to_owned()
+    })?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&context));
+    let (r, g, b) = if theme.is_dark() {
+        (21.0 / 255.0, 21.0 / 255.0, 24.0 / 255.0)
+    } else {
+        (239.0 / 255.0, 239.0 / 255.0, 241.0 / 255.0)
+    };
+    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0).setFill();
+    NSBezierPath::fillRect(bounds);
+    // SAFETY: Draws the captured view bitmap SourceOver onto the opaque backing rect.
+    unsafe {
+        raw.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+            bounds,
+            NSRect::ZERO,
+            NSCompositingOperation::SourceOver,
+            1.0,
+            false,
+            None,
+        );
+    }
+    context.flushGraphics();
+    NSGraphicsContext::restoreGraphicsState_class();
 
     let props = NSDictionary::<NSBitmapImageRepPropertyKey, AnyObject>::new();
     // SAFETY: Empty NSDictionary requests lossless PNG encoding from `rep`'s backing buffer.
@@ -1818,7 +1860,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         }
 
         let out_path = capture_dir.join(spec.file);
-        let (w, h) = match autoreleasepool(|_| capture_retina_png(&view, &out_path)) {
+        let (w, h) = match autoreleasepool(|_| capture_retina_png(&view, spec.theme, &out_path)) {
             Ok(dims) => dims,
             Err(err) => {
                 eprintln!("{} capture failed: {err}", spec.key);

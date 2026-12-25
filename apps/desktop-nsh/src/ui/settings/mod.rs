@@ -264,12 +264,23 @@ pub fn settings_center_view(
     }
     let open_providers_req = Rc::clone(&request_nav);
     let settings_scroll = nsh_core::element::element_ref();
-    if crate::ui::surface_effects::capture()
+    let keep_usage_bottom_capture = crate::ui::surface_effects::capture()
         && std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref()
-            == Ok("r45-native-settings-usage-bottom")
-    {
+            == Ok("r45-native-settings-usage-bottom");
+    if keep_usage_bottom_capture {
         let _task = set_timeout(std::time::Duration::from_millis(120), move || {
             settings_scroll.scroll_to_end(false);
+        });
+    } else {
+        // Shared Settings Scroll must reset immediately to y = 0 when switching sections
+        // so the user never lands halfway down a newly opened page (`longbridge/nsh#6571`).
+        let last_section = signal(active_section.get_untracked());
+        effect(move || {
+            let next = active_section.get();
+            if last_section.get_untracked() != next {
+                last_section.set(next);
+                settings_scroll.scroll_to_offset(px(0.0), false);
+            }
         });
     }
     let error_strip_retry = retry.clone();

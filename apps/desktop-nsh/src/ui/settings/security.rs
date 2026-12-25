@@ -415,30 +415,55 @@ pub fn security_settings_view(
                 if zh { "急停热键" } else { "Emergency stop hotkey" },
                 Some(if zh{"点击键帽录制新组合，按 Esc 取消。"}else{"Click the keys to record. Press Esc to cancel."}.into()),
                 view().flex_row().items_center().gap(px(8.)).child({
-                    let recording=use_context::<super::session::OtherDraft>().map(|d|d.recording).unwrap_or_else(||signal(false));
-                    crate::ui::controls::peer_pressable(theme, "emergency-stop-hotkey", move || {
-                        recording.set(!recording.get_untracked())
-                    })
-                    .flex_row()
-                    .gap(px(4.))
-                    .p(px(2.))
-                    .rounded(px(crate::ui::theme::RADIUS_SM))
-                    .focusable(true)
-                    .on_key_down(move|ev:&KeyEvent|{
-                        if !recording.get_untracked(){return}
-                        if ev.key=="Escape"{recording.set(false);return}
-                        if let Some(key)=super::personal::format_recorded_shortcut(ev){
+                    let recording = use_context::<super::session::OtherDraft>()
+                        .map(|d| d.recording)
+                        .unwrap_or_else(|| signal(false));
+                    let is_mac = cfg!(target_os = "macos");
+                    let nsh_val = move || {
+                        super::personal::peer_accel_to_nsh_keystroke(&hotkey_sig.get(), is_mac)
+                            .into()
+                    };
+                    let placeholder = if zh { "按下组合键" } else { "Press keys" };
+                    let base_bg = if theme.get().is_dark() {
+                        p.control_fill
+                    } else {
+                        p.paper_raised
+                    };
+                    nsh_base::shortcut_input()
+                        .value(move || Some(nsh_val()))
+                        .placeholder(Some(placeholder.into()))
+                        .accessibility_label(Some("emergency-stop-hotkey".into()))
+                        .on_focus(move || recording.set(true))
+                        .on_blur(move || recording.set(false))
+                        .on_change(move |recorded: &SharedString| {
                             recording.set(false);
-                            save_hotkey_cb(key);
-                        }
-                    })
-                    .child(dynamic(move||{
-                        let keys=if recording.get(){vec![if zh{"按下组合键"}else{"Press keys"}.to_owned()]}else{super::personal::key_names(&hotkey_sig.get(),cfg!(target_os="macos"))};
-                        view().flex_row().gap(px(4.)).children(keys.into_iter().map(move|key|
-                         view().h(px(26.)).min_w(px(26.)).px(px(6.)).rounded(px(crate::ui::theme::RADIUS_SM)).border_1().border_color(p.hairline) // physical keycap edge cue (R12 allowlisted)
-                         .bg(if theme.get().is_dark(){p.control_fill}else{p.paper_raised}).items_center().justify_center()
-                         .child(text(key).text_color(p.graphite_base).text_size(px(FONT_SIZE_BODY)))))
-                    }))
+                            if let Some(key) =
+                                super::personal::nsh_keystroke_to_peer_accel(recorded.as_str())
+                            {
+                                hotkey_sig.set(key.clone());
+                                save_hotkey_cb(key);
+                            }
+                        })
+                        .h(px(28.))
+                        .min_w(px(74.))
+                        .px(px(10.))
+                        .rounded(px(crate::ui::theme::RADIUS_SM))
+                        .border_curve(crate::ui::theme::CURVE)
+                        .border_1() // physical keycap edge cue (R12 allowlisted)
+                        .border_color(p.hairline)
+                        .bg(base_bg)
+                        .hover(move |s| s.bg(p.control_hover))
+                        .focus(move |s| {
+                            s.bg(p.control_active)
+                                .outline(px(2.0))
+                                .outline_offset(px(1.0))
+                                .outline_color(p.focus_ring)
+                        })
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(FONT_SIZE_BODY))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.graphite_base)
                 })
                     .child(primary_button(
                         theme,

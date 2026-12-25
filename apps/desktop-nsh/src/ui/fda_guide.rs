@@ -64,6 +64,10 @@ pub fn fda_guide_popup_attributes() -> WindowAttributes {
     attrs.taskbar = Some(false);
     attrs.workspaces = Some(Workspaces::All);
     attrs.backdrop = Some(crate::ui::surface_effects::backdrop(true));
+    #[cfg(target_os = "macos")]
+    {
+        attrs.transparent = Some(attrs.backdrop != Some(nsh_core::desktop::Backdrop::None));
+    }
     attrs.resizable = Some(false);
     attrs
 }

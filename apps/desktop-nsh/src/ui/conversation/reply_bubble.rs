@@ -46,50 +46,90 @@ pub struct MessageRowCallbacks {
 
 /// Mounted only for an active, empty assistant row. Its reactive owner is
 /// disposed on the first text delta, a terminal update or a conversation switch.
+///
+/// Uses `nsh v0.11.0` native `backgroundClip: "text"` (`.bg_clip_text()`, `#7362`) to sweep
+/// a restrained, strictly neutral monochrome shimmer (Paper graphite-silver / Obsidian
+/// platinum soft-white; zero rainbow/neon/blue) across the status glyphs while keeping the
+/// left engine brand SVG untouched. Falls back immediately to static solid monochrome text
+/// with zero timers under Reduce Motion or when the window is hidden/inactive.
 fn preparing_reply(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     msg: &ConversationMessage,
 ) -> View {
     let p = theme.get().palette();
-    let alpha = signal(1_f32);
-    if !nsh_core::element::reduce_motion() && !crate::ui::surface_effects::capture() {
+    let label = if strings.locale.is_zh() {
+        "正在处理…"
+    } else {
+        "Working…"
+    };
+    let capture_shimmer_preview = crate::ui::surface_effects::capture()
+        && std::env::var("PEER_NSH_CAPTURE_SHIMMER").as_deref() == Ok("1");
+    let animate_shimmer = !crate::ui::motion::reduced() && !crate::ui::surface_effects::capture();
+    let phase = signal(if capture_shimmer_preview {
+        0.5_f32
+    } else {
+        0.0_f32
+    });
+    if animate_shimmer {
         effect(move || {
             if !crate::ui::controls::motion_visible() {
-                alpha.set(1.);
+                phase.set(0.0);
                 return;
             }
             let start = std::time::Instant::now();
             let task = set_interval(std::time::Duration::from_millis(40), move || {
-                let phase = start.elapsed().as_secs_f32() * std::f32::consts::TAU / 2.2;
-                alpha.set(0.7 + 0.25 * phase.cos());
+                let cycle = (start.elapsed().as_secs_f32() / 2.2).fract();
+                phase.set(cycle);
             });
             cleanup(move || task.cancel());
         });
     }
+    let icon_view = view()
+        .opacity(move || {
+            if !animate_shimmer {
+                1.0
+            } else {
+                0.72 + 0.24 * (phase.get() * std::f32::consts::TAU).cos()
+            }
+        })
+        .child(crate::ui::icons::executor_brand_icon(
+            msg.runtime_kind.as_deref().unwrap_or("peer"),
+            msg.runtime_manifest_id.as_deref(),
+            14.,
+            theme.get().is_dark(),
+        ));
+    let label_view = if animate_shimmer || capture_shimmer_preview {
+        // Restrained monochrome metallic sheen strictly from WCAG AA theme tokens
+        // (`graphite_mute` <-> `graphite_base`; RGB spread <= 6, zero blue/rainbow).
+        let base_ink = p.graphite_mute;
+        let sheen_ink = p.graphite_base;
+        let center = move || (phase.get() * 1.5 - 0.25).clamp(0.0, 1.0);
+        text(label)
+            .test_id("thinking-shimmer-text")
+            .text_size(px(FONT_SIZE_MICRO))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(nsh_core::color::transparent_black())
+            .bg_linear_to_r()
+            .gradient_from(base_ink)
+            .gradient_from_position(move || percentage((center() - 0.28).clamp(0.0, 1.0)))
+            .gradient_via(sheen_ink)
+            .gradient_via_position(move || percentage(center()))
+            .gradient_to(base_ink)
+            .gradient_to_position(move || percentage((center() + 0.28).clamp(0.0, 1.0)))
+            .bg_clip_text()
+    } else {
+        text(label)
+            .test_id("thinking-static-text")
+            .text_size(px(FONT_SIZE_MICRO))
+            .text_color(p.graphite_soft)
+    };
     view()
         .flex_row()
         .items_center()
         .gap(px(6.))
-        .child(
-            view()
-                .opacity(move || alpha.get())
-                .child(crate::ui::icons::executor_brand_icon(
-                    msg.runtime_kind.as_deref().unwrap_or("peer"),
-                    msg.runtime_manifest_id.as_deref(),
-                    14.,
-                    theme.get().is_dark(),
-                )),
-        )
-        .child(
-            text(if strings.locale.is_zh() {
-                "正在处理…"
-            } else {
-                "Working…"
-            })
-            .text_size(px(FONT_SIZE_MICRO))
-            .text_color(p.graphite_soft),
-        )
+        .child(icon_view)
+        .child(label_view)
 }
 
 /// Renders a right-aligned human message bubble with optional clickable quote chip,
@@ -652,4 +692,74 @@ pub fn timeline_divider_view(label: &str, p: crate::ui::theme::FrostPalette) -> 
                         .text_color(p.graphite_fade),
                 ),
         )
+}
+
+#[cfg(test)]
+mod shimmer_tests {
+    use super::*;
+    use nsh_core::MountItem;
+    use std::time::Duration;
+
+    #[component]
+    fn PreparingHarness() -> impl IntoElement {
+        let theme = signal(FrostTheme::Paper);
+        let strings = crate::ui::i18n::UiStrings::for_locale(crate::ui::i18n::Locale::ZhCn);
+        let msg = ConversationMessage {
+            id: "pending-1".into(),
+            role: crate::rpc::ConversationRole::Assistant,
+            runtime_kind: Some("claude".into()),
+            ..ConversationMessage::default()
+        };
+        preparing_reply(theme, strings, &msg)
+    }
+
+    #[test]
+    fn preparing_reply_uses_bg_clip_text_shimmer_and_falls_back_under_reduce_motion() {
+        for reduced_motion in [false, true] {
+            let mut cfg =
+                nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<PreparingHarness>());
+            cfg.environment.os = nsh_core::platform::Os::MacOs;
+            cfg.environment.os_version = (26, 0);
+            cfg.environment.reduce_motion = reduced_motion;
+            let mut app = nsh_testing::Headless::start(cfg).unwrap();
+            let mut styles = std::collections::HashMap::new();
+            let mut batch = app.next_batch(Duration::from_secs(2));
+            while let Some(b) = batch {
+                for item in b.items {
+                    if let MountItem::ViewStyle { id, style } = item {
+                        styles.insert(id, style);
+                    }
+                }
+                batch = app.next_batch(Duration::from_millis(40));
+            }
+            let nodes = app.screen().layout_nodes();
+            let shimmer = nodes
+                .iter()
+                .find(|n| n.test_id.as_deref() == Some("thinking-shimmer-text"));
+            let static_node = nodes
+                .iter()
+                .find(|n| n.test_id.as_deref() == Some("thinking-static-text"));
+            if reduced_motion {
+                assert!(shimmer.is_none(), "reduce motion must disable shimmer text");
+                let node = static_node.expect("static thinking label mounted");
+                assert!(
+                    styles
+                        .get(&node.id)
+                        .and_then(|s| s.effects.as_ref())
+                        .is_none_or(|e| !e.background_clip_text)
+                );
+            } else {
+                let node = shimmer.expect("shimmer thinking label mounted");
+                assert!(static_node.is_none());
+                let style = styles.get(&node.id).expect("shimmer text style recorded");
+                assert!(
+                    style
+                        .effects
+                        .as_ref()
+                        .is_some_and(|e| e.background_clip_text),
+                    "shimmer label must enable native background_clip_text (#7362)"
+                );
+            }
+        }
+    }
 }
