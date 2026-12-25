@@ -609,6 +609,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         let mut scene = bridge.snapshot();
         assert!(scene.ready && scene.connected && bridge.is_embedded_capture());
         regression_capture::prepare(&mut scene, capture_dir, &capture_suite);
+        regression_capture::prepare_queues(&bridge, &scene, &capture_suite);
         assert!(bridge.capture_scene.set(Box::new(scene)).is_ok());
         bridge.ui_wake().notify_waiters();
         pump_run_loop(&app, Duration::from_millis(250));
@@ -1733,7 +1734,9 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
             if capture_suite == "tahoe-processing-multiline" {
                 assert!(composer_capture::operate(&view, &window, "multiline-draft"));
             }
-            if capture_suite == "composer-busy-queue" {
+            if capture_suite == "composer-busy-queue"
+                || capture_suite == "r45g-mainchat-queued-tray"
+            {
                 assert!(composer_capture::operate(&view, &window, "queue-draft"));
             }
             if trace_scene {

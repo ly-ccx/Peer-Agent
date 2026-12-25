@@ -302,6 +302,10 @@ pub(super) async fn dispatch(
         WORKSPACE_BOT_TEAMS_CHANGED => {
             decode_notification::<WorkspaceBotTeamsChanged>(method, params)?;
         }
+        WORKER_QUEUE_DELTA => {
+            let delta = decode_notification::<WorkerQueueDelta>(method, params)?;
+            bridge.worker_queues.apply_delta(delta);
+        }
         _ => {}
     }
     Ok(())

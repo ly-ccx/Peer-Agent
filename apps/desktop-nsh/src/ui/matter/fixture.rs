@@ -16,6 +16,8 @@ pub(crate) fn suite(suffix: &str) -> bool {
                                 | "r44-native-task-workspace-siblings"
                                 | "r45-native-task-workspace-siblings"
                         )))
+                || (suffix == "r45g-subworker-followup-and-queue"
+                    && v == "r45g-subworker-followup-and-queue")
                 || (suffix == "task-workspace-completed-delivery"
                     && matches!(
                         v.as_str(),
@@ -87,6 +89,46 @@ pub(super) fn worker_with_tail() -> (Value, Value, Value) {
 }
 
 pub(super) fn worker() -> (Value, Value) {
+    if suite("r45g-subworker-followup-and-queue") {
+        let window = json!([
+            {
+                "id": "brief-r45g",
+                "role": "user",
+                "senderKind": "task_brief",
+                "content": "Delegated Task: 子 Worker 原地续聊与四引擎排队平权核验\nObjective:\ndeliveryContract=\"code_patch\"\n在当前工作树核对 v11 递送队列与原地续聊状态机，输出验证结论。"
+            },
+            {
+                "id": "r45g-t1",
+                "role": "assistant",
+                "createdAt": "2026-12-25T12:20:00Z",
+                "segments": [
+                    {"type": "tool-call", "tool": "read_file", "args": {"path": "crates/peer-store/src/matter/v11/delivery.rs"}, "result": "已读取", "durationMs": 22},
+                    {"type": "text", "content": "第 1 轮核验已完成：`worker_delivery_heads` 与 `worker_deliveries` 的 `running <-> settled` 原子迁移全部通过，10,000-seed DST 零违例。"}
+                ]
+            },
+            {
+                "id": "r45g-user-followup",
+                "role": "user",
+                "senderRole": "user",
+                "createdAt": "2026-12-25T12:22:00Z",
+                "content": "接着在这个子线程里补充核验一下 Codex turn/steer 回合尾端竞态与 Claude/ACP 不静默杀工具的保护。"
+            },
+            {
+                "id": "r45g-t2",
+                "role": "assistant",
+                "createdAt": "2026-12-25T12:22:18Z",
+                "live": true,
+                "segments": [
+                    {"type": "tool-call", "tool": "bash", "args": {"command": "cargo test -p peer-project-agent --lib supervisor::delivery"}, "result": "20/20 cells PASS", "durationMs": 48},
+                    {"type": "text", "content": "已按第 2 轮原地续聊核对完成：Codex `runtime_steer_turn_ended` 竞态无缝回退为原地续聊，Claude Code 与 ACP 处于审批/写工具期时仅置顶排队绝不静默中止。正在收口剩余检查项…"}
+                ]
+            }
+        ]);
+        return (
+            json!({"sessionId": "r28-run", "followUpEpoch": 1}),
+            json!({"window": window}),
+        );
+    }
     let completed =
         suite("task-workspace-completed-delivery") || suite("r36-subagent-done-orca-matter");
     if completed

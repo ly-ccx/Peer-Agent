@@ -807,13 +807,38 @@ pub fn standalone_worker_workspace_card(
                     p.graphite_mute,
                 ))
                 .child(
-                    view().flex_1().min_w_0().px(px(4.)).child(
-                        text(clean_title)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.graphite_base)
-                            .truncate(),
-                    ),
+                    view()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(4.))
+                        .child(
+                            text(clean_title)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.graphite_base)
+                                .truncate(),
+                        )
+                        .child(
+                            view()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(crate::ui::theme::RADIUS_PILL))
+                                .bg(p.control_fill)
+                                .flex_shrink_0()
+                                .child(
+                                    text(if locale.is_zh() {
+                                        "独立子线程"
+                                    } else {
+                                        "Standalone worker"
+                                    })
+                                    .text_size(px(10.5))
+                                    .text_color(p.graphite_mute)
+                                    .whitespace_nowrap(),
+                                ),
+                        ),
                 ),
         )
         .child(
@@ -857,6 +882,15 @@ pub fn standalone_worker_workspace_card(
         trace,
         messages,
     );
+    let composer = super::matter_composer::standalone_worker_composer(
+        theme,
+        locale,
+        workspace_id.to_owned(),
+        session_id.to_owned(),
+        follow_up_epoch,
+        runtime_id,
+        synthetic_run.is_active(),
+    );
     view()
         .test_id("task-workspace")
         .flex_1()
@@ -872,7 +906,8 @@ pub fn standalone_worker_workspace_card(
                 .flex_1()
                 .min_h_0()
                 .flex_col()
-                .child(stream),
+                .child(stream)
+                .child(composer),
         )
 }
 
@@ -1330,4 +1365,149 @@ fn r45f_subworker_step_progression_zero_remount_and_zero_flicker() {
         1,
         "bubble_content_mounts must stay strictly 1 (bubble_content_remounts == 0)"
     );
+}
+
+#[test]
+fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
+    use nsh_core::geometry::Size;
+
+    let bridge = crate::state::RuntimeBridge::new_isolated();
+    static TEST_SW_BRIDGE: std::sync::Mutex<Option<std::sync::Arc<crate::state::RuntimeBridge>>> =
+        std::sync::Mutex::new(None);
+    *TEST_SW_BRIDGE.lock().unwrap() = Some(bridge.clone());
+
+    #[component]
+    fn SubWorkerFollowupHarness() -> impl IntoElement {
+        let bridge = TEST_SW_BRIDGE.lock().unwrap().clone().expect("bridge");
+        let tick = signal(bridge.worker_queues.version());
+        provide_context(crate::state::worker_queue::WorkerQueueTick(tick));
+        {
+            let b_watch = bridge.clone();
+            let wake = b_watch.ui_wake();
+            let _sub = spawn(async move {
+                loop {
+                    let fut = wake.notified();
+                    let rev = b_watch.worker_queues.version();
+                    if tick.try_get().is_some_and(|v| v != rev) {
+                        let _ = tick.try_set(rev);
+                    }
+                    fut.await;
+                }
+            });
+        }
+        provide_context(bridge);
+        super::matter_composer::provide();
+
+        let theme = signal(FrostTheme::Paper);
+        let detail = MatterDetailSnapshot {
+            workspace_id: "ws-wk".into(),
+            matter_id: "m-wk".into(),
+            number: 92,
+            title: "子线程原地续聊与排队验证".into(),
+            status: "in_progress".into(),
+            revision: 1,
+            runs: vec![MatterRunItem {
+                run_id: "run-92".into(),
+                session_id: "sess-92".into(),
+                follow_up_epoch: 0,
+                worker_conversation_id: Some("wc-92".into()),
+                executor_kind: "codex".into(),
+                model: Some("gpt-6.3-astra".into()),
+                state: "running".into(),
+                host_status: Some("running".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let session = signal(serde_json::json!({
+            "workspaceId": "ws-wk",
+            "sessionId": "sess-92",
+            "followUpEpoch": 0
+        }));
+
+        view()
+            .w_full()
+            .h_full()
+            .flex_col()
+            .gap(px(12.0))
+            .child(super::matter_composer::composer(
+                theme,
+                &detail,
+                Some((&detail.runs[0], session)),
+                None,
+            ))
+            .child(standalone_worker_workspace_card(
+                theme,
+                crate::ui::i18n::Locale::ZhCn,
+                "ws-wk",
+                "sw-sess-1",
+                0,
+                Some("sw-conv-1"),
+                "独立排查子线程",
+                "peer",
+                Some("claude-sonnet-4-6"),
+                "running",
+                "大皮".into(),
+                std::rc::Rc::new(|| {}),
+            ))
+    }
+
+    let mut cfg =
+        nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<SubWorkerFollowupHarness>());
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.viewport = Size::new(px(900.0), px(900.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.first_render().unwrap();
+
+    let has_id = |app: &nsh_testing::Headless, id: &str| {
+        app.screen().layout(id).unwrap().is_some_and(|l| !l.hidden)
+    };
+
+    // Matter sub-Worker dock defaults to `发给此子线程` with L3 switcher!
+    assert!(has_id(&app, "id:worker-mode-worker"));
+    assert!(has_id(&app, "id:worker-mode-bot"));
+    assert!(has_id(&app, "id:worker-mode-note"));
+    assert!(has_id(&app, "id:worker-composer-stop"));
+    assert!(!has_id(&app, "id:worker-composer-send"));
+
+    // Typing into active sub-Worker shows `[⏹]` and `[↑]` side-by-side!
+    app.type_text("id:worker-draft", "补充检查边界条件")
+        .unwrap();
+    app.wait(std::time::Duration::from_millis(60)).unwrap();
+    assert!(has_id(&app, "id:worker-composer-stop"));
+    assert!(has_id(&app, "id:worker-composer-send"));
+
+    // Submitting while running clears input Frame-0 and enters `排队消息` tray above dock!
+    app.press("id:worker-composer-send").unwrap();
+    app.wait_for("排队消息").unwrap();
+    assert!(app.shows("智能体完成工作后发送"));
+    assert!(app.shows("补充检查边界条件"));
+    assert_eq!(
+        app.screen().input_text("id:worker-draft").unwrap(),
+        Some("")
+    );
+
+    // Clicking `✎` withdraws text back to `worker-draft` losslessly!
+    app.press("id:queued-row-0-edit").unwrap();
+    app.wait(std::time::Duration::from_millis(60)).unwrap();
+    assert_eq!(
+        app.screen().input_text("id:worker-draft").unwrap(),
+        Some("补充检查边界条件")
+    );
+
+    // Re-send and click `🗑` deletes cleanly!
+    app.press("id:worker-composer-send").unwrap();
+    app.wait_for("排队消息").unwrap();
+    app.press("id:queued-row-0-delete").unwrap();
+    app.wait(std::time::Duration::from_millis(60)).unwrap();
+    assert!(!has_id(&app, "id:queued-messages-tray"));
+
+    // StandaloneWorker card renders `独立子线程` pill and its direct composer queues cleanly!
+    assert!(app.shows("独立子线程"));
+    assert!(has_id(&app, "id:standalone-worker-composer"));
+    app.type_text("id:standalone-worker-draft", "独立线程追问一")
+        .unwrap();
+    app.press("id:standalone-worker-send").unwrap();
+    app.wait_for("独立线程追问一").unwrap();
+    assert!(app.shows("排队消息"));
 }

@@ -1,13 +1,48 @@
-//! Matter-bound messages are queued for the hosting bot. Never synthesize a worker reply.
+//! Matter & sub-Worker composer input state:
+//! - `Mode::Worker`: direct follow-up / queue delivery to the current sub-Worker
+//!   (`worker.delivery.send`, preserves frozen read-only/write contract & notifies lead Bot).
+//! - `Mode::Bot`: queued for the hosting Bot's main chat (`project.bot.submitInput`).
+//! - `Mode::Note` / `Mode::Revision` / `Mode::Decision`: Matter comment, revision, or gate answer.
 use super::{AppCommand, RuntimeBridge};
+use peer_contract::worker_delivery::{
+    WorkerDeliveryEngineKind, WorkerDeliveryIntent, WorkerDeliveryOutcomeKind,
+    WorkerDeliveryTargetKind, WorkerSendRequest, WorkerSendResponse,
+};
 use serde_json::{Value, json};
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum Mode {
     #[default]
     Note,
+    Worker,
     Bot,
     Revision,
     Decision,
+}
+
+pub(crate) fn engine_kind_from_executor(raw: &str) -> WorkerDeliveryEngineKind {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("codex") {
+        WorkerDeliveryEngineKind::Codex
+    } else if lower.contains("claude") {
+        WorkerDeliveryEngineKind::ClaudeCode
+    } else if lower.contains("acp") {
+        WorkerDeliveryEngineKind::Acp
+    } else {
+        WorkerDeliveryEngineKind::Peer
+    }
+}
+
+pub(crate) fn engine_delivery_hint(engine: WorkerDeliveryEngineKind, zh: bool) -> &'static str {
+    match (engine, zh) {
+        (WorkerDeliveryEngineKind::Peer, true) => "回合边界注入 · 原地续聊",
+        (WorkerDeliveryEngineKind::Peer, false) => "Boundary steer · In-place resume",
+        (WorkerDeliveryEngineKind::Codex, true) => "支持实时插话 · 原地续聊",
+        (WorkerDeliveryEngineKind::Codex, false) => "Live steer · In-place resume",
+        (WorkerDeliveryEngineKind::ClaudeCode, true) => "本轮完成后自动续发",
+        (WorkerDeliveryEngineKind::ClaudeCode, false) => "Auto-resume after current turn",
+        (WorkerDeliveryEngineKind::Acp, true) => "本轮完成后自动续发",
+        (WorkerDeliveryEngineKind::Acp, false) => "Auto-resume after current turn",
+    }
 }
 #[derive(Clone, PartialEq, Default)]
 pub(crate) struct Draft {
@@ -38,6 +73,7 @@ impl Draft {
             return None;
         }
         Some(match self.mode {
+            Mode::Worker => return None,
             Mode::Bot => (
                 "project.bot.submitInput",
                 json!({"workspaceId":ws,"matterId":mid,"expectedVersion":(revision>0).then_some(revision),"inputId":self.op,"surface":"desktop","text":text}),
@@ -58,6 +94,69 @@ impl Draft {
     }
 }
 impl RuntimeBridge {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn worker_direct_submit(
+        &self,
+        ws: String,
+        target_kind: WorkerDeliveryTargetKind,
+        target_id: String,
+        matter_id: Option<String>,
+        operation_id: String,
+        text: String,
+        expected_epoch: Option<u64>,
+    ) -> Option<WorkerSendResponse> {
+        let req = WorkerSendRequest {
+            workspace_id: ws.clone(),
+            target_kind,
+            target_id,
+            matter_id: matter_id.clone(),
+            operation_id,
+            text,
+            intent: Some(WorkerDeliveryIntent::Followup),
+            attachments: Vec::new(),
+            expected_epoch,
+            ack_unknown_risk: None,
+            interrupt_current: None,
+        };
+        let resp = self.worker_delivery_send_rpc(req).await;
+        if resp.as_ref().is_some_and(|r| r.ok)
+            && let Some(mid) = matter_id
+        {
+            self.send_worker_command(AppCommand::LoadMatterDetail {
+                workspace_id: ws,
+                matter_id: mid,
+            });
+        }
+        resp
+    }
+
+    pub(crate) fn format_worker_send_status(resp: &WorkerSendResponse) -> String {
+        if !resp.ok {
+            return match resp.outcome {
+                WorkerDeliveryOutcomeKind::SessionSuperseded => {
+                    "该线程已交棒至后续执行，草稿已保留".into()
+                }
+                WorkerDeliveryOutcomeKind::EffectUnknownRequiresAck => {
+                    "上轮写操作结果未知，请确认风险后再续跑".into()
+                }
+                _ => "提交未确认，草稿已保留".into(),
+            };
+        }
+        match resp.outcome {
+            WorkerDeliveryOutcomeKind::SteeredLive => "已实时注入当前回合".into(),
+            WorkerDeliveryOutcomeKind::QueuedTurnBoundary => "已入队 · 下一工具边界生效".into(),
+            WorkerDeliveryOutcomeKind::QueuedForNextTurn => "已加入排队 · 本轮完成后发送".into(),
+            WorkerDeliveryOutcomeKind::ResumedInPlace => {
+                format!("已原地续聊 · 第 {} 轮", resp.target_epoch.saturating_add(1))
+            }
+            WorkerDeliveryOutcomeKind::ContinuedWithContextHandoff => {
+                format!("已摘要续跑 · 第 {} 轮", resp.target_epoch.saturating_add(1))
+            }
+            WorkerDeliveryOutcomeKind::Deduped => "已确认送达".into(),
+            _ => "已提交".into(),
+        }
+    }
+
     pub(crate) async fn matter_submit(
         &self,
         d: Draft,

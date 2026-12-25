@@ -16,6 +16,7 @@ pub mod types;
 pub mod usage;
 pub mod workbench;
 pub(crate) mod worker_conversation;
+pub mod worker_delivery;
 
 #[cfg(test)]
 pub(crate) const READ_INPUT_IMAGE: &str = peer_contract::registry::PROJECT_BOT_READ_INPUT_IMAGE;

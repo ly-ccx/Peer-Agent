@@ -8,6 +8,7 @@ use crate::{
     ui::{
         composer::{ime::ImeCompositionGuard, now_ms},
         controls::{icon_button, secondary_button},
+        i18n::Locale,
         icons::PeerIconName as Icon,
     },
 };
@@ -90,10 +91,33 @@ pub(super) fn composer(
     let bridge = use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
     let session = task.map(|v| v.1);
     let initial = Draft {
-        mode: Mode::Bot,
+        mode: if session.is_some() {
+            Mode::Worker
+        } else {
+            Mode::Bot
+        },
         expanded: true,
         ..Default::default()
     };
+    let worker_run_meta = task.map(|(r, _)| {
+        let engine = crate::state::matter_input::engine_kind_from_executor(&r.executor_kind);
+        let supports_steer = matches!(
+            engine,
+            peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer
+                | peer_contract::worker_delivery::WorkerDeliveryEngineKind::Codex
+        );
+        (
+            r.run_id.clone(),
+            r.session_id.clone(),
+            r.follow_up_epoch,
+            r.is_active() && r.state != "stopping" && !d.is_terminal(),
+            engine,
+            supports_steer,
+        )
+    });
+    let worker_queue_key = worker_run_meta.as_ref().map(|(rid, _, _, _, _, _)| {
+        crate::state::worker_queue::QueueTargetKey::matter_run(ws.clone(), rid.clone())
+    });
     let receipt_key = k.clone();
     let read = k.clone();
     let draft = computed(move || {
@@ -111,12 +135,73 @@ pub(super) fn composer(
     let b = bridge.clone();
     let w = ws.clone();
     let m = mid.clone();
+    let send_worker_meta = worker_run_meta.clone();
+    let send_queue_key = worker_queue_key.clone();
     let send = Rc::new(move || {
         let mut current = draft.get_untracked();
         if current.pending || current.text.trim().is_empty() {
             return;
         }
         let s = session.map(|s| s.get_untracked()).unwrap_or_default();
+        if current.mode == Mode::Worker
+            && let Some((run_id, _sid, epoch, is_running, engine, supports_steer)) =
+                send_worker_meta.clone()
+        {
+            let op_id = if current.op.is_empty() {
+                crate::ui::shell::next_op_id("wk-send")
+            } else {
+                current.op.clone()
+            };
+            let text_to_send = current.text.clone();
+            if is_running && let Some(ref qkey) = send_queue_key {
+                b.worker_queues.optimistic_enqueue(
+                    qkey,
+                    op_id.clone(),
+                    text_to_send.clone(),
+                    Vec::new(),
+                    engine,
+                    supports_steer,
+                    now_ms() as i64,
+                );
+            }
+            let mut cleared = current.clone();
+            cleared.pending = false;
+            cleared.edit(String::new());
+            cleared.status = if is_running {
+                "已加入排队 · 本轮完成后发送".into()
+            } else {
+                "正在原地续聊…".into()
+            };
+            change_send(cleared);
+            if b.has_rpc_client() {
+                let b = b.clone();
+                let w = w.clone();
+                let m = m.clone();
+                let update = change_send.clone();
+                let key = receipt_key.clone();
+                let _job = spawn(async move {
+                    let resp = b
+                        .worker_direct_submit(
+                            w,
+                            peer_contract::worker_delivery::WorkerDeliveryTargetKind::MatterRun,
+                            run_id,
+                            Some(m),
+                            op_id,
+                            text_to_send,
+                            Some(epoch),
+                        )
+                        .await;
+                    if let Some(mut now) = drafts.try_get().and_then(|mut all| all.remove(&key)) {
+                        now.pending = false;
+                        if let Some(r) = resp {
+                            now.status = RuntimeBridge::format_worker_send_status(&r);
+                        }
+                        update(now);
+                    }
+                });
+            }
+            return;
+        }
         if session.is_some() && s.is_null() {
             current.status = "该轮会话暂不可用，草稿已保留".into();
             change_send(current);
@@ -371,80 +456,109 @@ pub(super) fn composer(
             )
             .child({
                 let stopping = signal(false);
-                let stop_btn = stop;
+                let is_active = run.as_ref().is_some_and(|(_, active, _, _)| *active);
+                let has_text = draft.with(|v| !v.text.trim().is_empty());
+                let stop_only = stop;
                 effect(move || {
-                    if !stop_btn && stopping.get_untracked() {
+                    if !is_active && stopping.get_untracked() {
                         stopping.set(false);
                     }
                 });
-                crate::ui::controls::peer_pressable(
-                    theme,
-                    if stop_btn {
-                        "停止子 Agent"
-                    } else {
-                        "发送"
-                    },
-                    move || {
-                        if stop_btn {
+                let mut actions = view().flex_row().items_center().gap(px(6.)).flex_shrink_0();
+                if is_active {
+                    let b_stop = b.clone();
+                    let key_stop = key.clone();
+                    let w_stop = w.clone();
+                    let m_stop = m.clone();
+                    actions = actions.child(
+                        crate::ui::controls::peer_pressable(theme, "停止子 Agent", move || {
                             if !stopping.get_untracked()
-                                && let Some((id, true, _, session)) = &key
+                                && let Some((id, true, _, session)) = &key_stop
                                 && !session.get_untracked().is_null()
                             {
                                 stopping.set(true);
-                                b.send_worker_command(AppCommand::StopMatterSession(
-                                    w.clone(),
-                                    m.clone(),
+                                b_stop.send_worker_command(AppCommand::StopMatterSession(
+                                    w_stop.clone(),
+                                    m_stop.clone(),
                                     id.clone(),
                                 ))
                             }
+                        })
+                        .test_id("worker-composer-stop")
+                        .w(px(30.))
+                        .h(px(30.))
+                        .rounded(px(crate::ui::theme::RADIUS_PILL))
+                        .bg(if has_text {
+                            p.control_fill
                         } else {
-                            send()
-                        }
-                    },
-                )
-                .w(px(32.))
-                .h(px(32.))
-                .rounded(px(crate::ui::theme::RADIUS_PILL))
-                .bg(p.graphite_base)
-                .items_center()
-                .justify_center()
-                .disabled(move || stop_btn && stopping.get())
-                .hover(|s| s.opacity(0.88))
-                .active(move |s| {
-                    let s = s.opacity(0.80);
-                    if crate::ui::motion::reduced() {
-                        s
-                    } else {
-                        s.scale(0.95)
-                    }
-                })
-                .label(move || {
-                    if stop_btn {
-                        if stopping.get() {
-                            "正在停止…"
-                        } else {
-                            "停止子 Agent"
-                        }
-                    } else {
-                        "发送"
-                    }
-                    .to_owned()
-                })
-                .child(dynamic(move || {
-                    if stop_btn && stopping.get() {
-                        crate::ui::controls::delayed_spinner(
-                            move || stopping.get(),
-                            13.,
-                            p.paper_sheet,
-                        )
-                    } else {
-                        crate::ui::icons::peer_icon(
-                            if stop_btn { Icon::Stop } else { Icon::ArrowUp },
-                            16.,
-                            p.paper_sheet,
-                        )
-                    }
-                }))
+                            p.keycap_bg
+                        })
+                        .items_center()
+                        .justify_center()
+                        .disabled(move || stopping.get())
+                        .hover(|s| s.opacity(0.88))
+                        .active(move |s| {
+                            let s = s.opacity(0.80);
+                            if crate::ui::motion::reduced() {
+                                s
+                            } else {
+                                s.scale(0.95)
+                            }
+                        })
+                        .label(move || {
+                            if stopping.get() {
+                                "正在停止…"
+                            } else {
+                                "停止子 Agent"
+                            }
+                            .to_owned()
+                        })
+                        .child(dynamic(move || {
+                            let fg = if has_text {
+                                p.graphite_base
+                            } else {
+                                p.keycap_fg
+                            };
+                            if stopping.get() {
+                                crate::ui::controls::delayed_spinner(
+                                    move || stopping.get(),
+                                    13.,
+                                    fg,
+                                )
+                            } else {
+                                crate::ui::icons::peer_icon(Icon::Stop, 12., fg)
+                            }
+                        })),
+                    );
+                }
+                if !stop_only {
+                    let send_btn = send.clone();
+                    actions = actions.child(
+                        crate::ui::controls::peer_pressable(theme, "发送", move || send_btn())
+                            .test_id("worker-composer-send")
+                            .w(px(30.))
+                            .h(px(30.))
+                            .rounded(px(crate::ui::theme::RADIUS_PILL))
+                            .bg(p.keycap_bg)
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.opacity(0.88))
+                            .active(move |s| {
+                                let s = s.opacity(0.80);
+                                if crate::ui::motion::reduced() {
+                                    s
+                                } else {
+                                    s.scale(0.95)
+                                }
+                            })
+                            .child(crate::ui::icons::peer_icon(
+                                Icon::ArrowUp,
+                                14.5,
+                                p.keycap_fg,
+                            )),
+                    );
+                }
+                actions
             })
     });
     let visible = computed(move || draft.with(|d| d.expanded));
@@ -458,7 +572,11 @@ pub(super) fn composer(
                 .text_size(px(14.))
                 .text_color(p.graphite_base)
                 .test_id("worker-draft")
-                .placeholder("补充备注或说明…")
+                .placeholder(if session.is_some() {
+                    "向此子线程追问或补充要求…"
+                } else {
+                    "补充备注或说明…"
+                })
                 .value(move || draft.with(|d| d.text.clone()))
                 .on_composition_change(move |c: &Composition| {
                     ime.update(|g| g.on_composition_change(c, now_ms()))
@@ -484,73 +602,30 @@ pub(super) fn composer(
                 .gap(px(8.))
                 .items_center()
                 .child(dynamic(move || {
-                    let mut row = view().flex_row().items_center().gap(px(8.));
-                    if session.is_some() && mode.get() != Mode::Decision {
-                        let cb = mode_change.clone();
-                        let name = if mode.get() == Mode::Note {
-                            "仅留备注"
-                        } else {
-                            "发给主持 Bot"
-                        };
-                        row = row.child(
-                            crate::ui::controls::peer_pressable(theme, name, move || {
-                                let mut v = draft.get_untracked();
-                                if !v.pending {
-                                    v.mode = if v.mode == Mode::Note {
-                                        Mode::Bot
-                                    } else {
-                                        Mode::Note
-                                    };
-                                    v.op.clear();
-                                    v.status.clear();
-                                    cb(v);
-                                }
-                            })
+                    let mut row = view().flex_row().items_center().gap(px(6.));
+                    if session.is_some() {
+                        let mut seg = view()
                             .flex_row()
                             .items_center()
-                            .gap(px(5.))
-                            .rounded(px(crate::ui::theme::RADIUS_SHEET))
-                            .px(px(10.))
-                            .py(px(5.))
-                            .bg(p.control_hover)
-                            .child(text(name).text_size(px(12.)).text_color(p.graphite_base))
-                            .child(crate::ui::icons::peer_icon(
-                                Icon::ChevronDown,
-                                12.,
-                                p.graphite_soft,
-                            )),
-                        );
-                    }
-                    for (ty, name) in [
-                        (
-                            Mode::Bot,
-                            if session.is_some() {
-                                "发给主持 Bot"
-                            } else {
-                                "发给机器人"
-                            },
-                        ),
-                        (Mode::Note, "仅留备注"),
-                        (Mode::Revision, "追改清单"),
-                        (Mode::Decision, "答复协调"),
-                    ] {
-                        if (ty == Mode::Decision
-                            && !session
-                                .is_some_and(|s| s.with(|s| s["coordinationDecision"].is_object())))
-                            || (session.is_some()
-                                && (ty == Mode::Revision
-                                    || (mode.get() != Mode::Decision && ty != Mode::Decision)))
-                        {
-                            continue;
-                        }
-                        let cb = mode_change.clone();
-                        row = row.child(
-                            crate::ui::controls::PeerButton::ghost(theme, name)
-                                .height(24.0)
-                                .padding_x(7.0)
-                                .radius(9.0)
-                                .selected_when(move || mode.get() == ty)
-                                .on_press(move || {
+                            .gap(px(2.))
+                            .p(px(2.))
+                            .rounded(px(crate::ui::theme::RADIUS_CONTROL))
+                            .bg(p.segment_track);
+                        let has_decision = session
+                            .is_some_and(|s| s.with(|s| s["coordinationDecision"].is_object()));
+                        for (ty, name, tid) in [
+                            (Mode::Worker, "发给此子线程", "worker-mode-worker"),
+                            (Mode::Bot, "发给主持 Bot", "worker-mode-bot"),
+                            (Mode::Note, "仅留备注", "worker-mode-note"),
+                            (Mode::Decision, "答复协调", "worker-mode-decision"),
+                        ] {
+                            if ty == Mode::Decision && !has_decision {
+                                continue;
+                            }
+                            let cb = mode_change.clone();
+                            let active_seg = mode.get() == ty;
+                            seg = seg.child(
+                                crate::ui::controls::peer_pressable(theme, name, move || {
                                     let mut v = draft.get_untracked();
                                     if !v.pending && v.mode != ty {
                                         v.mode = ty;
@@ -559,8 +634,60 @@ pub(super) fn composer(
                                         cb(v);
                                     }
                                 })
-                                .build(),
-                        );
+                                .test_id(tid)
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(crate::ui::theme::RADIUS_CHIP))
+                                .items_center()
+                                .justify_center()
+                                .bg(if active_seg {
+                                    p.segment_active_bg
+                                } else {
+                                    p.segment_track.opacity(0.0)
+                                })
+                                .child(
+                                    text(name)
+                                        .text_size(px(11.5))
+                                        .font_weight(if active_seg {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if active_seg {
+                                            p.segment_active_fg
+                                        } else {
+                                            p.graphite_soft
+                                        })
+                                        .whitespace_nowrap(),
+                                ),
+                            );
+                        }
+                        row = row.child(seg);
+                    } else {
+                        for (ty, name) in [
+                            (Mode::Bot, "发给机器人"),
+                            (Mode::Note, "仅留备注"),
+                            (Mode::Revision, "追改清单"),
+                        ] {
+                            let cb = mode_change.clone();
+                            row = row.child(
+                                crate::ui::controls::PeerButton::ghost(theme, name)
+                                    .height(24.0)
+                                    .padding_x(7.0)
+                                    .radius(crate::ui::theme::RADIUS_CHIP)
+                                    .selected_when(move || mode.get() == ty)
+                                    .on_press(move || {
+                                        let mut v = draft.get_untracked();
+                                        if !v.pending && v.mode != ty {
+                                            v.mode = ty;
+                                            v.op.clear();
+                                            v.status.clear();
+                                            cb(v);
+                                        }
+                                    })
+                                    .build(),
+                            );
+                        }
                     }
                     row.child(
                         text(status.get())
@@ -570,9 +697,30 @@ pub(super) fn composer(
                 }))
                 .child(view().flex_1().min_w_0().child(controls)),
         );
+    let restore_draft_cb = change.clone();
+    let queue_tray_view = worker_queue_key.map(|qkey| {
+        crate::ui::composer::queue_strip::queue_strip_slot(
+            theme,
+            UiStrings::for_locale(crate::ui::i18n::Locale::ZhCn),
+            qkey,
+            crate::ui::composer::queue_strip::QueueStripCallbacks {
+                on_restore_to_draft: Rc::new(move |restored_text, _atts| {
+                    let mut v = draft.get_untracked();
+                    v.expanded = true;
+                    v.mode = Mode::Worker;
+                    let merged =
+                        crate::state::worker_queue::merge_restored_draft(&v.text, &restored_text);
+                    v.edit(merged);
+                    restore_draft_cb(v);
+                }),
+                on_steered_live: None,
+            },
+        )
+    });
     crate::ui::composer::dock_frame()
         .child(
             crate::ui::composer::dock_column()
+                .when_some(queue_tray_view, |col, tray| col.child(tray))
                 .child(body)
                 .style_with(move |s| if visible.get() { s } else { s.hidden() }),
         )
@@ -589,6 +737,222 @@ pub(super) fn composer(
             )
             .style_with(move |s| if visible.get() { s.hidden() } else { s }),
         )
+}
+
+/// Direct follow-up composer + `排队消息` tray mounted on `StandaloneWorker`
+/// execution stages (locked to `发给此子线程` with honest engine capability hint).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn standalone_worker_composer(
+    theme: Signal<FrostTheme>,
+    locale: Locale,
+    workspace_id: String,
+    session_id: String,
+    follow_up_epoch: u64,
+    runtime_id: &str,
+    is_active: bool,
+) -> View {
+    let p = theme.get().palette();
+    let zh = locale.is_zh();
+    let bridge = use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
+    let engine = crate::state::matter_input::engine_kind_from_executor(runtime_id);
+    let supports_steer = matches!(
+        engine,
+        peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer
+            | peer_contract::worker_delivery::WorkerDeliveryEngineKind::Codex
+    );
+    let qkey = crate::state::worker_queue::QueueTargetKey::standalone_worker(
+        workspace_id.clone(),
+        session_id.clone(),
+    );
+    let draft = signal(String::new());
+    let status = signal(String::new());
+    let ime = signal(ImeCompositionGuard::new());
+
+    let send_action = {
+        let b = Arc::clone(&bridge);
+        let ws = workspace_id.clone();
+        let sid = session_id.clone();
+        let qkey_send = qkey.clone();
+        Rc::new(move || {
+            let text_val = draft.get_untracked();
+            if text_val.trim().is_empty() {
+                return;
+            }
+            let op_id = crate::ui::shell::next_op_id("sw-send");
+            if is_active {
+                b.worker_queues.optimistic_enqueue(
+                    &qkey_send,
+                    op_id.clone(),
+                    text_val.clone(),
+                    Vec::new(),
+                    engine,
+                    supports_steer,
+                    now_ms() as i64,
+                );
+            }
+            draft.set(String::new());
+            status.set(
+                if is_active {
+                    if zh {
+                        "已加入排队 · 本轮完成后发送"
+                    } else {
+                        "Queued for next turn"
+                    }
+                } else if zh {
+                    "正在原地续聊…"
+                } else {
+                    "Resuming in place…"
+                }
+                .into(),
+            );
+            if b.has_rpc_client() {
+                let b_rpc = Arc::clone(&b);
+                let ws_rpc = ws.clone();
+                let sid_rpc = sid.clone();
+                let _job = spawn(async move {
+                    if let Some(resp) = b_rpc
+                        .worker_direct_submit(
+                            ws_rpc,
+                            peer_contract::worker_delivery::WorkerDeliveryTargetKind::StandaloneWorker,
+                            sid_rpc,
+                            None,
+                            op_id,
+                            text_val,
+                            Some(follow_up_epoch),
+                        )
+                        .await
+                    {
+                        let _ = status.try_set(RuntimeBridge::format_worker_send_status(&resp));
+                    }
+                });
+            }
+        })
+    };
+
+    let queue_tray = crate::ui::composer::queue_strip::queue_strip_slot(
+        theme,
+        UiStrings::for_locale(locale),
+        qkey,
+        crate::ui::composer::queue_strip::QueueStripCallbacks {
+            on_restore_to_draft: Rc::new(move |restored_text, _atts| {
+                crate::ui::composer::queue_strip::restore_text_into_draft(draft, &restored_text);
+            }),
+            on_steered_live: None,
+        },
+    );
+
+    let enter_send = Rc::clone(&send_action);
+    let btn_send = Rc::clone(&send_action);
+    let hint_text = crate::state::matter_input::engine_delivery_hint(engine, zh);
+    let mode_label = if zh {
+        "发给此子线程"
+    } else {
+        "Send to worker"
+    };
+    let placeholder_text = if zh {
+        "向此子线程追问或继续对话…"
+    } else {
+        "Follow up with this worker…"
+    };
+
+    let body = crate::ui::composer::dock_card(theme, signal(false))
+        .test_id("standalone-worker-composer")
+        .child(
+            input()
+                .w_full()
+                .h(px(30.))
+                .text_size(px(14.))
+                .text_color(p.graphite_base)
+                .test_id("standalone-worker-draft")
+                .placeholder(placeholder_text)
+                .value(move || draft.get())
+                .on_composition_change(move |c: &Composition| {
+                    ime.update(|g| g.on_composition_change(c, now_ms()))
+                })
+                .on_change(move |s: &str| draft.set(s.to_owned()))
+                .on_submit(move |_: &str| {
+                    if ime.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms())) {
+                        enter_send();
+                    }
+                }),
+        )
+        .child(
+            view()
+                .w_full()
+                .min_w_0()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            view()
+                                .px(px(9.))
+                                .py(px(4.))
+                                .rounded(px(crate::ui::theme::RADIUS_CHIP))
+                                .bg(p.segment_active_bg)
+                                .child(
+                                    text(mode_label)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.segment_active_fg)
+                                        .whitespace_nowrap(),
+                                ),
+                        )
+                        .child(
+                            text(hint_text)
+                                .text_size(px(11.))
+                                .text_color(p.graphite_mute)
+                                .truncate(),
+                        )
+                        .child(
+                            text(move || status.get())
+                                .text_size(px(11.))
+                                .text_color(p.graphite_soft)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    crate::ui::controls::peer_pressable(
+                        theme,
+                        if zh { "发送" } else { "Send" },
+                        move || btn_send(),
+                    )
+                    .test_id("standalone-worker-send")
+                    .w(px(30.))
+                    .h(px(30.))
+                    .rounded(px(crate::ui::theme::RADIUS_PILL))
+                    .bg(p.keycap_bg)
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.opacity(0.88))
+                    .active(move |s| {
+                        let s = s.opacity(0.80);
+                        if crate::ui::motion::reduced() {
+                            s
+                        } else {
+                            s.scale(0.95)
+                        }
+                    })
+                    .child(crate::ui::icons::peer_icon(
+                        Icon::ArrowUp,
+                        14.5,
+                        p.keycap_fg,
+                    )),
+                ),
+        );
+
+    crate::ui::composer::dock_frame().child(
+        crate::ui::composer::dock_column()
+            .child(queue_tray)
+            .child(body),
+    )
 }
 pub(super) fn coordination(
     theme: Signal<FrostTheme>,

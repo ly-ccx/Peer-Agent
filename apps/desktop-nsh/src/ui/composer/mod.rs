@@ -52,6 +52,7 @@ use crate::{
 pub mod attachments;
 pub(crate) mod continuity;
 pub mod ime;
+pub mod queue_strip;
 pub mod runtime_capsule;
 mod telemetry;
 pub mod worktree_pill;
@@ -112,7 +113,7 @@ pub(crate) fn dock_frame() -> View {
         .flex_shrink_0()
 }
 pub(crate) fn dock_column() -> View {
-    view().w_full().max_w(px(680.)).min_w_0()
+    view().w_full().max_w(px(680.)).min_w_0().flex_col()
 }
 pub(crate) fn dock_card(theme: Signal<FrostTheme>, dragging_files: Signal<bool>) -> View {
     super::surface_effects::island(theme.get(), super::theme::RADIUS_DOCK)
@@ -206,10 +207,42 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let ring = p.focus_ring;
     let placeholder = format!("给 {bot_name} {}", strings.composer_placeholder_suffix);
 
+    let queue_target_key = crate::state::worker_queue::QueueTargetKey::main_chat(
+        workspace_id.clone(),
+        conversation_id.clone(),
+    );
+    let active_engine_kind = active_runtime
+        .with_untracked(|rt| {
+            rt.as_ref().map(|b| {
+                let k = b.kind.to_ascii_lowercase();
+                if k.contains("codex") {
+                    peer_contract::worker_delivery::WorkerDeliveryEngineKind::Codex
+                } else if k.contains("claude") {
+                    peer_contract::worker_delivery::WorkerDeliveryEngineKind::ClaudeCode
+                } else if k.contains("acp") {
+                    peer_contract::worker_delivery::WorkerDeliveryEngineKind::Acp
+                } else {
+                    peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer
+                }
+            })
+        })
+        .unwrap_or(peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer);
+    let active_supports_steer = matches!(
+        active_engine_kind,
+        peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer
+            | peer_contract::worker_delivery::WorkerDeliveryEngineKind::Codex
+    );
+    let bridge_for_send = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
+        .unwrap_or_else(crate::state::RuntimeBridge::global);
+
     let send_action = {
         let on_send = Rc::clone(&callbacks.on_send);
         let cancel_pred = Rc::clone(&callbacks.on_cancel_prediction);
         let cid = composer_instance_id.clone();
+        let qkey = queue_target_key.clone();
+        let bridge_send = std::sync::Arc::clone(&bridge_for_send);
+        let ws_send_q = workspace_id.clone();
+        let conv_send_q = conversation_id.clone();
         Rc::new(move || {
             let text_val = draft.get_untracked();
             let atts = attachments.get_untracked();
@@ -219,6 +252,55 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
             let q = quote.get_untracked();
             pred_state.update(GhostPredictionState::dismiss);
             cancel_pred(cid.clone());
+            // Anti-reordering rule: while the agent is actively responding, route the
+            // message strictly into the persistent `排队消息` tray above the composer
+            // and NEVER push it prematurely into the conversation stream (`display_rows`).
+            if generating.get_untracked() {
+                let op_id = crate::ui::shell::next_op_id("qmsg");
+                let queued_atts: Vec<_> = atts
+                    .iter()
+                    .map(crate::state::worker_queue::payload_to_queued_meta)
+                    .collect();
+                bridge_send.worker_queues.optimistic_enqueue(
+                    &qkey,
+                    op_id.clone(),
+                    text_val.clone(),
+                    queued_atts.clone(),
+                    active_engine_kind,
+                    active_supports_steer,
+                    now_ms() as i64,
+                );
+                batch(|| {
+                    draft.set(String::new());
+                    quote.set(None);
+                    attachments.set(Vec::new());
+                    attachment_notice.set(None);
+                });
+                editor.focus();
+                if bridge_send.has_rpc_client() {
+                    let b = std::sync::Arc::clone(&bridge_send);
+                    let req = peer_contract::worker_delivery::WorkerSendRequest {
+                        workspace_id: ws_send_q.clone(),
+                        target_kind:
+                            peer_contract::worker_delivery::WorkerDeliveryTargetKind::MainChat,
+                        target_id: conv_send_q.clone(),
+                        matter_id: None,
+                        operation_id: op_id,
+                        text: text_val,
+                        intent: Some(
+                            peer_contract::worker_delivery::WorkerDeliveryIntent::Followup,
+                        ),
+                        attachments: queued_atts,
+                        expected_epoch: None,
+                        ack_unknown_risk: None,
+                        interrupt_current: None,
+                    };
+                    let _job = spawn(async move {
+                        let _ = b.worker_delivery_send_rpc(req).await;
+                    });
+                }
+                return;
+            }
             batch(|| {
                 on_send(text_val, q, atts);
                 // The bridge retains the sent revision until a matching receipt.
@@ -815,9 +897,40 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         )
     };
 
+    let on_send_steered = Rc::clone(&callbacks.on_send);
+    let queue_tray = queue_strip::queue_strip_slot(
+        theme,
+        strings,
+        queue_target_key,
+        queue_strip::QueueStripCallbacks {
+            on_restore_to_draft: Rc::new(move |restored_text, restored_atts| {
+                queue_strip::restore_text_into_draft(draft, &restored_text);
+                if !restored_atts.is_empty() {
+                    attachments.update(|list| {
+                        for att in restored_atts {
+                            if !list.iter().any(|existing| existing.id == att.id) {
+                                list.push(att);
+                            }
+                        }
+                    });
+                }
+                editor.focus();
+            }),
+            on_steered_live: Some(Rc::new(move |item| {
+                let payloads: Vec<_> = item
+                    .attachments
+                    .iter()
+                    .map(crate::state::worker_queue::queued_meta_to_payload)
+                    .collect();
+                on_send_steered(item.full_text, None, payloads);
+            })),
+        },
+    );
+
     view()
         .w_full()
         .flex_col()
+        .child(queue_tray)
         .child(card)
         .child(view().absolute().w_full().h(px(0.)).child(runtime_pop))
 }

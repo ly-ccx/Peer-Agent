@@ -95,7 +95,7 @@ use crate::{
 
 static OP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(super) fn next_op_id(prefix: &str) -> String {
+pub(crate) fn next_op_id(prefix: &str) -> String {
     let seq = OP_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{}-{seq}", now_epoch_ms())
 }
@@ -913,6 +913,9 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         }
     });
 
+    let queue_tick = signal(bridge.worker_queues.version());
+    provide_context(crate::state::worker_queue::WorkerQueueTick(queue_tick));
+
     // Pure event-driven bridge listener (zero polling timers, zero idle CPU wakeups).
     if props.subscribe_bridge {
         let sub_bridge = bridge.clone();
@@ -926,6 +929,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         });
         let _task = spawn(async move {
             let mut last_snap_ver = 0u64;
+            let mut last_queue_ver = sub_bridge.worker_queues.version();
             let mut first = true;
             loop {
                 let notified = wake.notified();
@@ -1198,6 +1202,11 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                 }
                 for notice in sub_bridge.drain_notices() {
                     notice_bus.push(notice);
+                }
+                let cur_qver = sub_bridge.worker_queues.version();
+                if cur_qver != last_queue_ver {
+                    last_queue_ver = cur_qver;
+                    let _ = queue_tick.try_set(cur_qver);
                 }
                 let cur_ver = sub_bridge.snapshot_version();
                 if first || cur_ver != last_snap_ver {
@@ -4958,4 +4967,276 @@ fn r45f_live_streaming_whole_shell_zero_remount_preserves_hover_and_context_popo
             .is_none_or(|l| l.hidden),
         "Escape must close the context popover cleanly"
     );
+}
+
+#[test]
+fn r45g_mainchat_queue_tray_anti_reordering_edit_delete_send_now_and_zero_remount() {
+    use peer_contract::worker_delivery::{
+        QueuedAttachmentMeta, WorkerDeliveryEngineKind, WorkerDeliveryTargetKind,
+    };
+    use std::sync::atomic::Ordering;
+
+    let probe = crate::ui::runtime_fields::MountProbe::default();
+    let bridge = RuntimeBridge::new_isolated();
+    let ws = "ws-r45g".to_owned();
+    let conv = "conv-r45g".to_owned();
+
+    let mut snap = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh-CN".into(),
+        ..Default::default()
+    };
+    snap.bots.push(BotListItem {
+        workspace_id: ws.clone(),
+        bot_id: "bot-r45g".into(),
+        name: Some("大皮".into()),
+        path: "/tmp/Peer-Agent".into(),
+        logical_conversation_id: conv.clone(),
+        ..Default::default()
+    });
+    snap.conversations.insert(
+        ws.clone(),
+        crate::state::ConversationThreadState {
+            logical_conversation_id: conv.clone(),
+            loaded: true,
+            live_turn: Some(crate::rpc::LiveTurnStreamState {
+                turn_id: "turn-1".into(),
+                reply_text: "正在分析第一问…".into(),
+                finished: false,
+                ..Default::default()
+            }),
+            messages: vec![
+                crate::rpc::ConversationMessage {
+                    id: "u-1".into(),
+                    role: crate::rpc::ConversationRole::User,
+                    content: "问 1：请先梳理主聊防乱序链路".into(),
+                    ..Default::default()
+                },
+                crate::rpc::ConversationMessage {
+                    id: "a-1".into(),
+                    role: crate::rpc::ConversationRole::Assistant,
+                    content: "正在分析第一问…".into(),
+                    streaming: true,
+                    delivery_state: crate::rpc::DeliveryReceiptState::Responding,
+                    ..Default::default()
+                },
+            ]
+            .into(),
+            ..Default::default()
+        },
+    );
+    bridge.update_snapshot(|s| *s = snap.clone());
+
+    static TEST_BRIDGE_R45G: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
+        std::sync::Mutex::new(None);
+    static TEST_PROBE_R45G: std::sync::Mutex<Option<crate::ui::runtime_fields::MountProbe>> =
+        std::sync::Mutex::new(None);
+    *TEST_BRIDGE_R45G.lock().unwrap() = Some(bridge.clone());
+    *TEST_PROBE_R45G.lock().unwrap() = Some(probe.clone());
+
+    #[component]
+    fn QueueTrayHarness() -> impl IntoElement {
+        let bridge = TEST_BRIDGE_R45G.lock().unwrap().clone().expect("bridge");
+        let probe = TEST_PROBE_R45G.lock().unwrap().clone().expect("probe");
+        provide_context(probe);
+        let snap = bridge.snapshot();
+        let theme = signal(FrostTheme::Paper);
+        provide_context(bridge.clone());
+        let props = ShellProps {
+            initial_snapshot: Some(snap),
+            initial_work_panel_open: false,
+            shared_theme: Some(theme),
+            subscribe_bridge: true,
+            ..Default::default()
+        };
+        peer_shell_with_bridge(props, bridge)
+    }
+
+    let mut cfg = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<QueueTrayHarness>());
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.viewport = nsh_core::geometry::Size::new(px(1200.0), px(820.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.first_render().unwrap();
+    app.wait_for("问 1：请先梳理主聊防乱序链路").unwrap();
+
+    let has_id = |app: &nsh_testing::Headless, id: &str| {
+        app.screen().layout(id).unwrap().is_some_and(|l| !l.hidden)
+    };
+
+    // While running with empty draft: `[⏹]` stop is shown, `[↑]` send is NOT shown.
+    assert!(has_id(&app, "id:composer-stop"));
+    assert!(!has_id(&app, "id:composer-send"));
+
+    let qkey = crate::state::worker_queue::QueueTargetKey::main_chat(ws.clone(), conv.clone());
+    let sample_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+    // Enqueue message 1 with an image attachment.
+    bridge.worker_queues.optimistic_enqueue(
+        &qkey,
+        "op-q-1".into(),
+        "第一条带图追问".into(),
+        vec![QueuedAttachmentMeta {
+            id: "att-img-1".into(),
+            kind: "image".into(),
+            name: "screen.png".into(),
+            mime_type: Some("image/png".into()),
+            path: None,
+            data_url: Some(sample_png.into()),
+            size_bytes: Some(68),
+        }],
+        WorkerDeliveryEngineKind::Peer,
+        true,
+        1_700_000_001_000,
+    );
+
+    // Type message 2 in real composer input while generating -> BOTH `[⏹]` AND `[↑]` must appear side-by-side!
+    app.type_text("id:message-editor", "第二条准备编辑")
+        .unwrap();
+    app.wait(std::time::Duration::from_millis(60)).unwrap();
+    assert!(has_id(&app, "id:composer-stop"));
+    assert!(has_id(&app, "id:composer-send"));
+
+    // Click `[↑]` -> Frame-0 clears input, NEVER appends into upper chat stream, lands in tray!
+    app.press("id:composer-send").unwrap();
+    app.wait_for("第二条准备编辑").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:message-editor").unwrap(),
+        Some("")
+    );
+
+    // Send message 3 via composer too -> tray count becomes 3!
+    app.type_text("id:message-editor", "第三条准备删除")
+        .unwrap();
+    app.press("id:composer-send").unwrap();
+    app.wait_for("第三条准备删除").unwrap();
+
+    // Hard anti-reordering check: upper conversation messages MUST NOT contain any of the 3 queued messages!
+    let msgs_in_stream = bridge.snapshot().conversations[&ws].messages.clone();
+    for queued_text in ["第一条带图追问", "第二条准备编辑", "第三条准备删除"] {
+        assert!(
+            !msgs_in_stream
+                .iter()
+                .any(|m| m.content.contains(queued_text)),
+            "anti-reordering violation: `{queued_text}` appeared prematurely in display_rows!"
+        );
+    }
+
+    // Verify 1:1 tray header + count 3 + subtitle + 28x28 thumbnail!
+    assert!(app.shows("排队消息"));
+    assert!(app.shows("智能体完成工作后发送"));
+    assert!(has_id(&app, "id:queued-messages-count"));
+    assert!(has_id(&app, "id:queued-row-thumb"));
+    assert!(has_id(&app, "id:queued-row-0"));
+    assert!(has_id(&app, "id:queued-row-1"));
+    assert!(has_id(&app, "id:queued-row-2"));
+
+    // Stream 30 live deltas while tray is open -> zero remount of ScrollView and Composer!
+    for step in 1..=30u32 {
+        bridge.update_snapshot(|s| {
+            if let Some(c) = s.conversations.get_mut(&ws) {
+                let text = format!("正在分析第一问… 增量片段 #{step}");
+                if let Some(lt) = c.live_turn.as_mut() {
+                    lt.reply_text = text.clone();
+                }
+                if let Some(last) = c.messages.find_mut(|m| m.id == "a-1") {
+                    last.content = text;
+                }
+            }
+        });
+        app.wait(std::time::Duration::from_millis(12)).unwrap();
+    }
+    assert_eq!(probe.center_scroll_mounts.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.composer_mounts.load(Ordering::SeqCst), 1);
+
+    // Action `✎` Edit on row 2 while user already has unsent draft text -> lossless append, tray becomes 2!
+    app.type_text("id:message-editor", "草稿不丢").unwrap();
+    app.press("id:queued-row-1-edit").unwrap();
+    app.wait(std::time::Duration::from_millis(80)).unwrap();
+    let draft_after_edit = app
+        .screen()
+        .input_text("id:message-editor")
+        .unwrap()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        draft_after_edit.contains("草稿不丢") && draft_after_edit.contains("第二条准备编辑"),
+        "edit restore must preserve existing draft and append withdrawn text, got: {draft_after_edit:?}"
+    );
+    assert!(!has_id(&app, "id:queued-row-2"));
+    assert!(has_id(&app, "id:queued-row-1"));
+
+    // Action `🗑` Delete on remaining row 2 (`第三条准备删除`) -> tray count becomes 1!
+    app.press("id:queued-row-1-delete").unwrap();
+    app.wait(std::time::Duration::from_millis(80)).unwrap();
+    assert!(!has_id(&app, "id:queued-row-1"));
+    assert!(has_id(&app, "id:queued-row-0"));
+
+    // Action `→` Send Now on Peer Core row 0 -> leaves tray immediately!
+    app.press("id:queued-row-0-send-now").unwrap();
+    app.wait(std::time::Duration::from_millis(80)).unwrap();
+    assert!(!has_id(&app, "id:queued-messages-tray"));
+
+    // Verify ClaudeCode row `→` never kills turn silently and reveals explicit interrupt confirmation chip!
+    bridge.worker_queues.optimistic_enqueue(
+        &qkey,
+        "op-q-claude".into(),
+        "Claude 队列优先项".into(),
+        Vec::new(),
+        WorkerDeliveryEngineKind::ClaudeCode,
+        false,
+        1_700_000_002_000,
+    );
+    app.wait_for("Claude 队列优先项").unwrap();
+    app.press("id:queued-row-0-send-now").unwrap();
+    app.wait_for("中断当前并立即发").unwrap();
+    assert!(has_id(&app, "id:queued-row-0-interrupt-now"));
+
+    // Simulate turn completion -> FIFO dequeue lands strictly BELOW finished assistant reply (问1 → 答1 → 问2)!
+    bridge
+        .worker_queues
+        .apply_delta(peer_contract::worker_delivery::QueueDeltaNotification {
+            workspace_id: ws.clone(),
+            target_kind: WorkerDeliveryTargetKind::MainChat,
+            target_id: conv.clone(),
+            current_epoch: 1,
+            head_state: "settled".into(),
+            items: Vec::new(),
+            engine_kind: WorkerDeliveryEngineKind::Peer,
+            supports_mid_turn_steer: true,
+            can_steer_live: false,
+            revision: 99,
+        });
+    bridge.update_snapshot(|s| {
+        if let Some(c) = s.conversations.get_mut(&ws) {
+            c.live_turn = None;
+            if let Some(last) = c.messages.find_mut(|m| m.id == "a-1") {
+                last.content = "答 1：第一问已完成".into();
+                last.streaming = false;
+                last.delivery_state = crate::rpc::DeliveryReceiptState::default();
+            }
+            c.messages.push(crate::rpc::ConversationMessage {
+                id: "u-2".into(),
+                role: crate::rpc::ConversationRole::User,
+                content: "Claude 队列优先项".into(),
+                ..Default::default()
+            });
+        }
+    });
+    app.wait_for("答 1：第一问已完成").unwrap();
+    assert!(!has_id(&app, "id:queued-messages-tray"));
+    let final_msgs: Vec<String> = bridge.snapshot().conversations[&ws]
+        .messages
+        .iter()
+        .map(|m| m.content.clone())
+        .collect();
+    assert_eq!(
+        final_msgs,
+        vec![
+            "问 1：请先梳理主聊防乱序链路".to_owned(),
+            "答 1：第一问已完成".to_owned(),
+            "Claude 队列优先项".to_owned(),
+        ]
+    );
+    assert_eq!(probe.center_scroll_mounts.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.composer_mounts.load(Ordering::SeqCst), 1);
 }

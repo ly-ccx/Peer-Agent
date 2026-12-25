@@ -84,6 +84,7 @@ mod startup;
 pub mod subagent_roster;
 pub(crate) mod usage_refresh;
 mod workbench;
+pub mod worker_queue;
 pub(crate) mod worker_recovery;
 mod worker_view;
 
@@ -976,6 +977,7 @@ pub struct RuntimeBridge {
     pub(crate) decision_rpc_hops: std::sync::atomic::AtomicU64,
     dismissed_store_path: Mutex<Option<PathBuf>>,
     persisted_dismissals: Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    pub worker_queues: Arc<worker_queue::WorkerQueueStore>,
 }
 
 static BRIDGE: OnceLock<Arc<RuntimeBridge>> = OnceLock::new();
@@ -988,6 +990,10 @@ impl RuntimeBridge {
     pub(crate) fn new_isolated() -> Arc<Self> {
         let (ui_tx, ui_rx) = unbounded();
         let (native_tx, native_rx) = unbounded();
+        let ui_wake = Arc::new(tokio::sync::Notify::new());
+        let worker_queues = Arc::new(worker_queue::WorkerQueueStore::new());
+        let wake_for_queues = Arc::clone(&ui_wake);
+        worker_queues.set_wake_callback(Arc::new(move || wake_for_queues.notify_one()));
         Arc::new_cyclic(|owner| Self {
             owner: owner.clone(),
             snapshot: Mutex::new(RuntimeSnapshot::default()),
@@ -1001,7 +1007,7 @@ impl RuntimeBridge {
             ui_rx,
             native_tx,
             native_rx,
-            ui_wake: Arc::new(tokio::sync::Notify::new()),
+            ui_wake,
             snapshot_version: std::sync::atomic::AtomicU64::new(1),
             worker_tx: Mutex::new(None),
             started: AtomicBool::new(false),
@@ -1019,7 +1025,16 @@ impl RuntimeBridge {
             decision_rpc_hops: Default::default(),
             dismissed_store_path: Mutex::new(None),
             persisted_dismissals: Default::default(),
+            worker_queues,
         })
+    }
+
+    pub(crate) fn has_rpc_client(&self) -> bool {
+        self.read_client.get().is_some()
+    }
+
+    pub(crate) fn clone_handle(&self) -> Arc<Self> {
+        self.owner.upgrade().unwrap_or_else(Self::global)
     }
 
     pub(crate) fn push_notice(&self, event: crate::ui::controls::feedback::NoticeEvent) {

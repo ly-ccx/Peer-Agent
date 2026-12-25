@@ -1526,38 +1526,40 @@ fn busy_composer_queues_enter_then_click_without_stopping() {
         }
         app.wait_for_gone("id:composer-send", Duration::from_secs(1))
             .unwrap();
-        app.wait_for("排队中").unwrap();
+        app.wait_for("排队消息").unwrap();
+        app.wait_for("智能体完成工作后发送").unwrap();
+        app.wait_for(body).unwrap();
         app.wait_for("id:composer-stop").unwrap();
         while let Ok(cmd) = worker.try_recv() {
-            match cmd {
-                AppCommand::SendBotMessage {
-                    workspace_id,
-                    input_id,
-                    text,
-                    attachments,
-                    ..
-                } => {
-                    assert_eq!(workspace_id, ws);
-                    assert_eq!(text, body);
-                    assert_eq!(attachments.len(), 1);
-                    assert_eq!(attachments[0].name, "clip.png");
-                    ids.push(input_id);
-                }
-                AppCommand::StopBotResponse { .. } => panic!("sending stopped the active reply"),
-                _ => {}
+            if let AppCommand::StopBotResponse { .. } = cmd {
+                panic!("sending stopped the active reply");
             }
         }
-        assert_eq!(ids.len(), i + 1);
+        let conv_id = b
+            .snapshot()
+            .bots
+            .iter()
+            .find(|bot| bot.workspace_id == ws)
+            .map(crate::rpc::BotListItem::effective_conversation_id)
+            .unwrap_or_default();
+        let qkey = crate::state::worker_queue::QueueTargetKey::main_chat(ws.clone(), conv_id);
+        let qstate = b.worker_queues.get(&qkey);
+        assert_eq!(qstate.items.len(), i + 1);
+        let item = &qstate.items[i];
+        assert_eq!(item.full_text, body);
+        assert_eq!(item.attachments.len(), 1);
+        assert_eq!(item.attachments[0].name, "clip.png");
+        ids.push(item.queue_id.clone());
     }
     assert_ne!(ids[0], ids[1]);
     let snap = b.snapshot();
     let thread = &snap.conversations[&ws];
     assert_eq!(thread.live_turn.as_ref().unwrap().turn_id, "running");
-    for id in ids {
+    // Anti-reordering rule (ADR 175): queued items stay in the tray and NEVER appear prematurely in upper display_rows!
+    for body in ["第二条", "第三条"] {
         assert!(
-            thread.messages.iter().any(
-                |m| m.id == id && m.delivery_state == crate::rpc::DeliveryReceiptState::Sending
-            )
+            !thread.messages.iter().any(|m| m.content == body),
+            "queued message `{body}` must not appear prematurely in conversation stream"
         );
     }
 }

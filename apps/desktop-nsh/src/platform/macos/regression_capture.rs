@@ -2,6 +2,14 @@
 use super::*;
 pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
     let (paper, dark) = match suite {
+        "r45g-mainchat-queued-tray" => (
+            "r45g-mainchat-queued-tray-paper-2x.png",
+            "r45g-mainchat-queued-tray-obsidian-2x.png",
+        ),
+        "r45g-subworker-followup-and-queue" => (
+            "r45g-subworker-followup-and-queue-paper-2x.png",
+            "r45g-subworker-followup-and-queue-obsidian-2x.png",
+        ),
         "r45e-first-run-onboarding" => (
             "r45e-first-run-onboarding-paper-2x.png",
             "r45e-first-run-onboarding-obsidian-2x.png",
@@ -641,6 +649,7 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                 || suite == "r38-subagent-model-effort-local-time"
                 || suite == "r44-native-task-workspace-siblings"
                 || suite == "r45-native-task-workspace-siblings"
+                || suite == "r45g-subworker-followup-and-queue"
                 || matches!(
                     suite,
                     "r28-task-workspace-main-stage"
@@ -718,6 +727,14 @@ fn scene(suite: &str) -> &str {
 }
 pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
     let suite = scene(suite);
+    if suite == "r45g-mainchat-queued-tray" {
+        prepare_r45g_mainchat_queued_tray(s, dir);
+        return;
+    }
+    if suite == "r45g-subworker-followup-and-queue" {
+        prepare_r45g_subworker_followup_and_queue(s, dir);
+        return;
+    }
     if suite == "r45e-first-run-onboarding" {
         prepare_r45e_first_run_onboarding(s);
         return;
@@ -2758,6 +2775,196 @@ fn prepare_r44_matter_threads_and_sidebar(s: &mut crate::state::RuntimeSnapshot,
         ];
     }
     s.column_widths = Some([248, 438]);
+}
+
+fn prepare_r45g_mainchat_queued_tray(s: &mut crate::state::RuntimeSnapshot, dir: &Path) {
+    composer_capture::prepare(s, false, dir);
+    s.locale = "zh".into();
+    s.column_widths = Some([248, 320]);
+    let bot = &mut s.bots[1];
+    let ws = bot.workspace_id.clone();
+    bot.name = Some("大皮".into());
+    bot.profile.display_name = "大皮".into();
+    bot.state = crate::rpc::BotStateSummary {
+        running: 1,
+        ..Default::default()
+    };
+    bot.preview = "正在分析主聊排队托盘与并发读写链路…".into();
+    let logical = bot.logical_conversation_id.clone();
+    let thread = s.conversations.entry(ws.clone()).or_default();
+    thread.loaded = true;
+    thread.logical_conversation_id = logical;
+    thread.active_runtime = Some(crate::rpc::RuntimeBinding {
+        kind: "codex".into(),
+        instance_id: Some("local:codex".into()),
+        model: Some("gpt-6.3-astra".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    });
+    thread.draft_attachments.clear();
+    thread.draft_quote = None;
+    thread.messages = crate::rpc::decode_read_conversation(
+        serde_json::from_value(json!({
+            "ok": true,
+            "messages": [
+                {
+                    "id": "r45g-u1",
+                    "kind": "user_input",
+                    "createdAt": "2026-12-25T12:38:00Z",
+                    "content": "请帮我核对 v11 迁移幂等性、open_live_readonly 并发读链路，以及全壳流式零重挂门禁。"
+                },
+                {
+                    "id": "r45g-a1",
+                    "kind": "agent_reply",
+                    "createdAt": "2026-12-25T12:38:12Z",
+                    "content": "收到，我先核查 `matters.sqlite` 的 `v10 -> v11` 增量建表与 `open_live_readonly` 版本门禁，再顺带确认 `CenterColumn`、`ScrollView` 与 `Composer` 在连续增量流和排队托盘展开期保持单次挂载。"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .messages
+    .into();
+    crate::state::merge_bot_activity(
+        s,
+        crate::rpc::BotActivityNotification::from_params(&json!({
+            "workspaceId": ws,
+            "status": "active",
+            "activity": {
+                "turnId": "r45g-live-turn",
+                "conversationId": "",
+                "phase": "responding",
+                "revision": 4,
+                "elapsedMs": 14200,
+                "replyText": "正在逐项核对 `worker_deliveries` 的原子事务与单测覆盖，完成后会自动发送下方排队消息…",
+                "replyTo": ["r45g-u1"],
+                "runtimeContextUsage": { "used": 26400, "size": 258400 }
+            }
+        }))
+        .unwrap(),
+    );
+}
+
+fn prepare_r45g_subworker_followup_and_queue(s: &mut crate::state::RuntimeSnapshot, dir: &Path) {
+    prepare_r44_task_workspace_siblings(s, dir);
+    s.locale = "zh".into();
+    if let Some(d) = s.matter_details.get_mut("r28") {
+        d.number = 92;
+        d.title = "子 Worker 原地续聊与四引擎排队平权核验".into();
+        d.goal = "核验 v11 递送队列、四引擎原地续聊与防乱序托盘交互".into();
+        d.spec_markdown = "# #92 子 Worker 原地续聊与四引擎排队平权核验\n\n\
+## 目标\n在当前工作树核对 `v11` `worker_delivery_heads` / `worker_deliveries` / `worker_epoch_results` 原子迁移、Codex `turn/steer` 竞态回退，以及 Claude Code / ACP 不静默杀工具的排队保护。\n\n\
+## 验收标准\n1. 4 引擎 × 5 状态（20 格）矩阵单测全绿。\n\
+2. 10,000-seed DST（`INV-13..16`）零违例。\n\
+3. 主聊与子 Worker 执行现场共享 1:1 `排队消息` 托盘，零重挂闪烁。".into();
+        d.done_means = vec!["核验 4 引擎原地续聊、20 格矩阵与 10,000-seed DST 全绿。".into()];
+        d.status = "in_progress".into();
+        d.runs[0].role_label = "原地续聊 · 第 2 轮核验".into();
+        d.runs[0].state = "running".into();
+        d.runs[0].host_status = Some("running".into());
+        d.runs[0].follow_up_epoch = 1;
+        d.runs[0].executor_kind = "codex".into();
+        d.runs[0].model = Some("gpt-6.3-astra".into());
+        d.runs[0].effort = Some("high".into());
+        d.runs[0].is_read_only = false;
+        if let Some(first) = d.worker_runs.first_mut() {
+            first.follow_up_epoch = 1;
+            first.title = "原地续聊 · 第 2 轮核验".into();
+            first.status = "running".into();
+            first.is_active = true;
+            first.is_read_only = false;
+        }
+    }
+}
+
+pub(super) fn prepare_queues(
+    bridge: &crate::state::RuntimeBridge,
+    s: &crate::state::RuntimeSnapshot,
+    suite: &str,
+) {
+    use peer_contract::worker_delivery::{QueuedAttachmentMeta, WorkerDeliveryEngineKind};
+    let Some(bot) = s.bots.get(1) else {
+        return;
+    };
+    let ws = bot.workspace_id.clone();
+    if suite == "r45g-mainchat-queued-tray" {
+        let pixels: Vec<u8> = (0..112 * 112)
+            .flat_map(|n| {
+                let (x, y) = ((n % 112) as f32, (n / 112) as f32);
+                let top_bar = y < 22.0;
+                let card = x > 14.0 && x < 98.0 && y > 32.0 && y < 94.0;
+                let accent = x > 22.0 && x < 54.0 && y > 44.0 && y < 74.0;
+                if top_bar {
+                    [236u8, 237, 241, 255]
+                } else if accent {
+                    [62, 128, 118, 255]
+                } else if card {
+                    [250, 250, 252, 255]
+                } else {
+                    [224, 226, 232, 255]
+                }
+            })
+            .collect();
+        use base64::Engine;
+        let thumb_b64 = base64::engine::general_purpose::STANDARD
+            .encode(nsh_core::image::rgba_png(112, 112, &pixels));
+        let qkey = crate::state::worker_queue::QueueTargetKey::main_chat(
+            ws,
+            bot.effective_conversation_id(),
+        );
+        bridge.worker_queues.optimistic_enqueue(
+            &qkey,
+            "cap-q-1".into(),
+            "对照这张界面截图，检查排队消息卡与输入坞圆角间距和图标居中。".into(),
+            vec![QueuedAttachmentMeta {
+                id: "cap-thumb-1".into(),
+                kind: "image".into(),
+                name: "queue-spec.png".into(),
+                mime_type: Some("image/png".into()),
+                path: None,
+                data_url: Some(format!("data:image/png;base64,{thumb_b64}")),
+                size_bytes: Some(4096),
+            }],
+            WorkerDeliveryEngineKind::Codex,
+            true,
+            1_798_202_400_000,
+        );
+        bridge.worker_queues.optimistic_enqueue(
+            &qkey,
+            "cap-q-2".into(),
+            "全部门禁跑绿后生成 r45g 签名包并补全交付证据报告。".into(),
+            Vec::new(),
+            WorkerDeliveryEngineKind::Codex,
+            true,
+            1_798_202_405_000,
+        );
+    } else if suite == "r45g-subworker-followup-and-queue" {
+        let run_id = s
+            .matter_details
+            .get("r28")
+            .and_then(|d| d.runs.first())
+            .map(|r| r.run_id.clone())
+            .unwrap_or_else(|| "capture-run".into());
+        let qkey = crate::state::worker_queue::QueueTargetKey::matter_run(ws, run_id);
+        bridge.worker_queues.optimistic_enqueue(
+            &qkey,
+            "cap-wk-1".into(),
+            "顺手复核只读隔离下的写需求提示，确认不会越权改文件。".into(),
+            Vec::new(),
+            WorkerDeliveryEngineKind::Codex,
+            true,
+            1_798_202_410_000,
+        );
+        bridge.worker_queues.optimistic_enqueue(
+            &qkey,
+            "cap-wk-2".into(),
+            "第 2 轮完成后把结构化结论同步回传给主持 Bot。".into(),
+            Vec::new(),
+            WorkerDeliveryEngineKind::Codex,
+            true,
+            1_798_202_415_000,
+        );
+    }
 }
 
 fn prepare_r44_task_workspace_siblings(s: &mut crate::state::RuntimeSnapshot, dir: &Path) {
