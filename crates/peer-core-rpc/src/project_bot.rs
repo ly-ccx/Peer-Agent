@@ -1244,7 +1244,7 @@ fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value
         .filter(|p| p.is_active())
         .and_then(|p| {
             let b = p.registration_id?;
-            let k = peer_store::matter::v10::MatterKernelV10::open_live(home).ok()?;
+            let k = peer_store::matter::v10::MatterKernelV10::open_live_readonly(home).ok()?;
             let l = k.logical_for_bot(workspace, &b).ok()??;
             if conversation != l && p.agent_conversation_id.as_deref() != Some(conversation) {
                 return None;

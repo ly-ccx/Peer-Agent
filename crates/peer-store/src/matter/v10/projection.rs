@@ -833,8 +833,13 @@ impl MatterKernelV10 {
             return Err(Error::Fenced);
         }
         let s = scheduler::writer(&tx, w)?.ok_or(Error::Fenced)?;
-        let quarantine_reasons = tx
-            .prepare(
+        let quarantine_reasons = if opts.compact_payloads && s.mode != WorkspaceMode::Paused {
+            // `readProjectionV1` (`compact_payloads: true`) only surfaces the
+            // quarantine action when `writer_mode == Paused`; skip scanning tens
+            // of megabytes of `legacy_map` rows on active workspaces (r45f Layer 4).
+            Vec::new()
+        } else {
+            tx.prepare(
                 "SELECT 'legacy_unknown' WHERE EXISTS (
                 SELECT 1 FROM data_migration_markers WHERE workspace_id=?1 AND state='quarantined'
             ) OR EXISTS (
@@ -842,7 +847,8 @@ impl MatterKernelV10 {
             )",
             )?
             .query_map([w], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<rusqlite::Result<_>>()?
+        };
         let segment_no = tx
             .query_row(
                 "SELECT segment_no FROM conversation_segments WHERE logical_conversation_id=? AND state='active'",
@@ -881,26 +887,34 @@ impl MatterKernelV10 {
             opts.owner_decisions,
         )?;
         // SQL hydrates in Matter-number order, potentially across several batches.
-        // Restore the active partition first, and restore closed/archived Matters in
-        // exact descending `(changed_at DESC, number DESC, matter_id DESC)` order
-        // matching `select_closed_matter_ids` and `read_archived_matters_page` (r45f Fix 11).
+        // Restore the active partition first (newest-changed / newest-number first)
+        // and restore closed/archived Matters in exact descending
+        // `(changed_at DESC, number DESC, matter_id DESC)` order matching
+        // `select_closed_matter_ids` and `read_archived_matters_page` (r45f Fix 11).
         let closed_order: BTreeMap<&str, usize> = closed_ids
             .iter()
             .enumerate()
             .map(|(idx, id)| (id.as_str(), idx))
             .collect();
-        hydrated.matters.sort_by_key(|m| {
-            if active_ids.contains(&m.matter_id) {
-                (0u8, 0usize)
-            } else {
-                (
-                    1u8,
-                    closed_order
-                        .get(m.matter_id.as_str())
-                        .copied()
-                        .unwrap_or(usize::MAX),
-                )
-            }
+        hydrated.matters.sort_by(|a, b| {
+            let part = |m: &MatterRecord| -> (u8, usize, Reverse<i64>, Reverse<i64>) {
+                if active_ids.contains(&m.matter_id) {
+                    (0u8, 0usize, Reverse(m.changed_at), Reverse(m.number))
+                } else {
+                    (
+                        1u8,
+                        closed_order
+                            .get(m.matter_id.as_str())
+                            .copied()
+                            .unwrap_or(usize::MAX),
+                        Reverse(m.changed_at),
+                        Reverse(m.number),
+                    )
+                }
+            };
+            part(a)
+                .cmp(&part(b))
+                .then_with(|| b.matter_id.cmp(&a.matter_id))
         });
         let active_terminal_count = hydrated
             .matters
@@ -1603,10 +1617,115 @@ impl MatterKernelV10 {
     ) -> Result<LogicalTimelinePage> {
         let _tx = self.db.unchecked_transaction()?;
         super::super::erasure::check_pending(&self.db).map_err(|_| Error::Fenced)?;
-        let legacy=self.db.prepare("SELECT 1 FROM (SELECT entity_kind FROM timeline_outbox INDEXED BY timeline_durable
-            WHERE target_logical_conversation_id=? AND state IN ('acked','committed') ORDER BY seq DESC LIMIT 512)
-            WHERE entity_kind='legacy' LIMIT 1")?.exists([l])?;
-        self.timeline_page_inner(w, l, None, if legacy { 512 } else { limit.clamp(20, 512) })
+        let tx = &self.db;
+        if !tx
+            .prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND logical_conversation_id=?")?
+            .exists(params![w, l])?
+        {
+            return Err(Error::Fenced);
+        }
+        let legacy = tx
+            .prepare(
+                "SELECT 1 FROM (SELECT entity_kind FROM timeline_outbox INDEXED BY timeline_durable
+                 WHERE target_logical_conversation_id=? AND state IN ('acked','committed') ORDER BY seq DESC LIMIT 512)
+                 WHERE entity_kind='legacy' LIMIT 1",
+            )?
+            .exists([l])?;
+        let window = if legacy { 512 } else { limit.clamp(20, 512) };
+        // `quiet_feed::projection_feeds` only consumes `kind == 'agent_turn'` rows (for silent
+        // background turns) and `kind == 'agent_reply'` `turnId`s (to suppress turns that already
+        // have a visible reply). Filter inside the exact bounded tail window in SQLite first so
+        // `readProjectionV1` never reads/parses/hashes 512 megabytes of regular chat JSONL rows
+        // on disk every call (r45f Layer 3/4 real-DB optimization).
+        let mut q = tx.prepare(
+            "WITH tail AS (
+                SELECT t.seq, t.deterministic_message_id, t.payload_digest, t.payload_json
+                FROM timeline_outbox t INDEXED BY timeline_durable
+                WHERE t.target_logical_conversation_id=?1 AND t.state IN ('acked','committed')
+                ORDER BY t.seq DESC LIMIT ?2
+             )
+             SELECT tail.seq, tail.deterministic_message_id, tail.payload_digest, s.segment_no, i.end_offset,
+                    coalesce((SELECT max(end_offset) FROM message_index p WHERE p.segment_id=i.segment_id AND p.end_offset<i.end_offset), 0)
+             FROM tail
+             LEFT JOIN message_index i ON i.message_id=tail.deterministic_message_id
+             LEFT JOIN conversation_segments s ON s.segment_id=i.segment_id AND s.logical_conversation_id=?1
+             WHERE tail.payload_json->>'$.message.kind'='agent_turn'
+                OR tail.payload_json->>'$.kind'='agent_turn'
+             ORDER BY tail.seq DESC",
+        )?;
+        let mut out = LogicalTimelinePage::default();
+        let mut rows = q.query(params![l, window as i64])?;
+        let mut current: Option<(i64, File)> = None;
+        let mut first = None;
+        let mut saw_agent_turn = false;
+        while let Some(r) = rows.next()? {
+            saw_agent_turn = true;
+            let seq: i64 = r.get(0)?;
+            let number: i64 = r.get(3)?;
+            let end: u64 = r.get(4)?;
+            let start: u64 = r.get(5)?;
+            if !matches!(current, Some((old, _)) if old == number) {
+                current = Some((
+                    number,
+                    File::open(
+                        self.root
+                            .join(hash(l.as_bytes()))
+                            .join(format!("{number}.jsonl")),
+                    )?,
+                ));
+                out.segments_opened_count += 1;
+            }
+            let file = &mut current.as_mut().ok_or(Error::Corrupt)?.1;
+            file.seek(SeekFrom::Start(start))?;
+            let mut bytes = Vec::new();
+            file.take(end - start).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != end - start || bytes.last() != Some(&b'\n') {
+                return Err(Error::Corrupt);
+            }
+            out.bytes_read += end - start;
+            let msg: Value = serde_json::from_slice(&bytes)?;
+            let digest: String = r.get(2)?;
+            if msg["id"] != r.get::<_, String>(1)?
+                || msg["seq"] != seq
+                || msg["conversation"] != l
+                || msg["digest"] != digest
+                || hash(msg["payload"].to_string().as_bytes()) != digest
+            {
+                return Err(Error::DigestConflict);
+            }
+            out.messages.push(msg);
+            first = Some(seq);
+        }
+        if saw_agent_turn {
+            let mut rq = tx.prepare(
+                "WITH tail AS (
+                    SELECT t.payload_json
+                    FROM timeline_outbox t INDEXED BY timeline_durable
+                    WHERE t.target_logical_conversation_id=?1 AND t.state IN ('acked','committed')
+                    ORDER BY t.seq DESC LIMIT ?2
+                 )
+                 SELECT DISTINCT coalesce(tail.payload_json->>'$.message.turnId', tail.payload_json->>'$.turnId')
+                 FROM tail
+                 WHERE (tail.payload_json->>'$.message.kind'='agent_reply'
+                        OR tail.payload_json->>'$.kind'='agent_reply')
+                   AND coalesce(tail.payload_json->>'$.message.turnId', tail.payload_json->>'$.turnId') IS NOT NULL",
+            )?;
+            let mut rrows = rq.query(params![l, window as i64])?;
+            while let Some(r) = rrows.next()? {
+                let tid: String = r.get(0)?;
+                if !tid.is_empty() {
+                    out.messages.push(json!({
+                        "payload": {
+                            "kind": "agent_reply",
+                            "turnId": tid,
+                        }
+                    }));
+                }
+            }
+        }
+        out.next_before_seq = first;
+        out.messages.reverse();
+        Ok(out)
     }
 
     pub fn read_logical_timeline_page(

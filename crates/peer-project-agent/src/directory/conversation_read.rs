@@ -25,7 +25,7 @@ impl BotDirectory {
             && let Some(bot) = profile.registration_id.as_deref()
         {
             use peer_store::matter::v10::MatterKernelV10;
-            let Ok(k) = MatterKernelV10::open_live(&self.data_home) else {
+            let Ok(k) = MatterKernelV10::open_live_readonly(&self.data_home) else {
                 return json!({"ok":false,"code":"MATTER_STORE_UNAVAILABLE"});
             };
             let Ok(Some(l)) = k.logical_for_bot(workspace_id, bot) else {

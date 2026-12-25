@@ -1267,11 +1267,34 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
     }
 }
 
+fn file_stat_stamp(path: &std::path::Path) -> (bool, u64, u128) {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (true, meta.len(), mtime)
+        }
+        Err(_) => (false, 0, 0),
+    }
+}
+
 fn pre_crash_evidence_fallback(
     data_home: Option<&std::path::Path>,
     run: Option<&db::RunRecord>,
     execution_outcome: Option<ProjectionOutcome>,
 ) -> Option<ExecutionEvidenceFact> {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+
+    type EvidenceStamp = ((bool, u64, u128), (bool, u64, u128), (bool, u64, u128));
+    type EvidenceCache = HashMap<(PathBuf, String), (EvidenceStamp, Option<ExecutionEvidenceFact>)>;
+    static CACHE: OnceLock<Mutex<EvidenceCache>> = OnceLock::new();
+
     let home = data_home?;
     let run = run?;
     let is_unknown = matches!(run.state.as_str(), "effect_unknown" | "unknown")
@@ -1286,15 +1309,46 @@ fn pre_crash_evidence_fallback(
     if !is_unknown || run.session_id.trim().is_empty() {
         return None;
     }
-    let rows = peer_store::ToolProvenance::new(home)
-        .list_for_conversation(&run.session_id, None)
-        .ok()?;
-    if rows.is_empty() {
-        return None;
+    let sid = run.session_id.trim();
+    let stamp: EvidenceStamp = (
+        file_stat_stamp(
+            &home
+                .join("conversations")
+                .join("external-provenance")
+                .join(format!("{sid}.jsonl")),
+        ),
+        file_stat_stamp(&home.join("conversations").join(format!("{sid}.jsonl"))),
+        file_stat_stamp(
+            &home
+                .join("conversations")
+                .join(format!("{sid}.execution.json")),
+        ),
+    );
+    let key = (home.to_path_buf(), sid.to_owned());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_stamp, cached_fact)) = guard.get(&key)
+        && *cached_stamp == stamp
+    {
+        return cached_fact.clone();
     }
-    let (facts, _) =
-        crate::supervisor::gate::collect_execution_evidence_from_rows(&rows, None, None, true);
-    (facts.tool_call_count > 0).then_some(facts)
+    let fact = peer_store::ToolProvenance::new(home)
+        .list_for_conversation(sid, None)
+        .ok()
+        .filter(|rows| !rows.is_empty())
+        .and_then(|rows| {
+            let (facts, _) = crate::supervisor::gate::collect_execution_evidence_from_rows(
+                &rows, None, None, true,
+            );
+            (facts.tool_call_count > 0).then_some(facts)
+        });
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 512 && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(key, (stamp, fact.clone()));
+    }
+    fact
 }
 
 pub fn build_matter_presentation_from_records(

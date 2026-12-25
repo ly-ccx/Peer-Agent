@@ -422,7 +422,9 @@ impl MatterKernelV10 {
                 true,
             )?;
             db.busy_timeout(std::time::Duration::from_millis(5000))?;
-            db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA cache_size=-4096;")?;
+            db.execute_batch(
+                "PRAGMA trusted_schema=OFF; PRAGMA cache_size=-16384; PRAGMA mmap_size=268435456;",
+            )?;
             Ok(db)
         })?;
         upgrade::validate_live(&db, &admitted)?;
