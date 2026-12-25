@@ -5,6 +5,9 @@
 //! (`0600` on Unix) containing a per-instance random `authToken` so Desktop and CLI
 //! share one live `CoreEngine` and `ProjectHostRuntime` without lease contention.
 
+#[cfg(unix)]
+mod settings_recovery;
+
 use crate::{
     client::DaemonClient,
     server::{CoreEngine, CoreServerConfig, DaemonRuntimeMeta},
@@ -448,6 +451,9 @@ pub async fn serve_daemon(
     fs::create_dir_all(&config.data_home)?;
     // Hold the same cross-process lock while binding, publishing and draining.
     // Never unlink the lock file: waiters must lock the same file identity.
+    #[cfg(unix)]
+    let lifetime = settings_recovery::Lifetime::acquire(&config.data_home)?;
+    #[cfg(not(unix))]
     let _lifetime_lock = lock_daemon_lifetime(&config.data_home)?;
     let _version_guard = matter_service_guard(&config.data_home)?;
 
@@ -466,6 +472,8 @@ pub async fn serve_daemon(
         let _ = fs::remove_file(daemon_descriptor_path(&config.data_home));
     }
 
+    #[cfg(unix)]
+    lifetime.recover_settings();
     retire_legacy_evidence(&config.data_home);
 
     let (transport, endpoint) =
