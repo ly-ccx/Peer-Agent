@@ -654,7 +654,8 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
                 && !r.is_builtin
                 && !r.cli_missing
                 && target.is_none_or(|id| r.instance_id == id)
-                && matches!(r.probe_state.as_str(), "auth_required" | "error")
+                // A failed probe does not establish a login requirement.
+                && r.probe_state == "auth_required"
                 && dir.configured.iter().any(|v| {
                     v.instance_id.as_deref() == Some(r.instance_id.as_str())
                         && v.enabled == Some(true)

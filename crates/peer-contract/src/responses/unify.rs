@@ -83,9 +83,12 @@ records! {
     ApprovalCardWire {} [refs:ApprovalRefsWire,resolved_state:String,workspace_id:String,state:String,approval_id:String,session_id:String,capability_id:String,policy_revision:WireRevision,approval_review:ApprovalReviewOrText,allowed_decisions:Vec<String>,suggested_rule_scope:ApprovalScopeWire,persistent_rule_blocked_reason:String,summary:String,created_at:String]
     ListApprovalsResult {ok:bool} [code:String,direct_cards:Vec<ApprovalCardWire>,approvals:Vec<ApprovalCardWire>]
     ListObligationGrantsParams {workspace_id:String} [parent_conversation_id:String]
-    ObligationPrincipalWire {} [parent_conversation_id:String]
-    ObligationGrantWire {grant_id:String} [status:String,created_at:String,title:String,items:Vec<String>,principal:ObligationPrincipalWire]
-    ListObligationGrantsResult {ok:bool} [code:String,grants:Vec<ObligationGrantWire>]
+    ObligationPrincipalWire {} [workspace_id:String,parent_conversation_id:String]
+    ObligationReconciliation {} [eligible:bool,verdict:String,evidence_digest:String,reason:String]
+    ObligationOutcome {} [policy_tier:String,reconciliation:ObligationReconciliation]
+    ObligationItem {session_id:String,actions:Vec<String>} [operation_id:String,title:String,display_title:String,short_id:String,gaps:Vec<String>,evidence_revision:WireRevision,control_revision:WireRevision,claim_revision:WireRevision,unknown_call_ids:Vec<String>,resource_ref:String,unknown_outcome:ObligationOutcome]
+    ObligationGrantWire {grant_id:String} [status:String,created_at:String,title:String,items:Vec<ObligationItemWire>,principal:ObligationPrincipalWire]
+    ListObligationGrantsResult {ok:bool} [code:String,#[serde(deserialize_with = "crate::lenient::opt_null_vec")] grants:Vec<ObligationGrantWire>]
     BotHostStatusParams {} [workspace_id:String]
     BotHostStatusFullResult {enabled:bool} [ok:bool,owned_workspaces:Vec<String>,input_delivery_blockers:BTreeMap<String,crate::events::DeliveryBlockerWire>,code:String,message:String]
     ProjectionActionParams {workspace_id:String,bot_id:String,logical_conversation_id:String,operation_id:String,action_id:String,expected_version:u64} [attempt_id:String,confirmed:bool,retry_input:bool,answers:Vec<GateAnswer>]
@@ -241,4 +244,27 @@ fn unexpected_result_fields_survive_round_trip() {
         }
         assert_eq!(serde_json::to_string(&result).unwrap(), raw);
     }
+}
+
+/// A malformed item invalidates its entire grant, never a subset of its actions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ObligationItemWire {
+    Legacy(String),
+    Review(Box<ObligationItem>),
+}
+
+#[test]
+fn obligation_reviews_keep_complete_grants_and_isolate_invalid_siblings() {
+    let wire = serde_json::json!({"ok":true,"grants":[
+        {"grantId":"g","items":[{"sessionId":"s","actions":["close_claim"],"displayTitle":"review","shortId":null,"evidenceRevision":"r","controlRevision":1,"unknownCallIds":["u"]}]},
+        {"grantId":"broken","items":["valid",null]},
+        null,
+        {"grantId":"old","items":["review"]}
+    ]});
+    let decoded: ListObligationGrantsResult = serde_json::from_value(wire).unwrap();
+    let saved = serde_json::to_value(decoded).unwrap();
+    assert_eq!(saved["grants"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["grants"][0]["items"][0]["unknownCallIds"][0], "u");
+    assert_eq!(saved["grants"][1]["grantId"], "old");
 }

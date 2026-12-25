@@ -2904,6 +2904,12 @@ pub fn build_client_config(
         .with_client_info("peer-desktop", env!("CARGO_PKG_VERSION"))
         .with_reverse_host(host_handler);
 
+    // Signed handoff requires an explicit successor version, including
+    // replacements with the same marketing version and a new CDHash.
+    if matches!(cfg.transport, TransportMode::Daemon) {
+        cfg = cfg.with_expected_version(env!("CARGO_PKG_VERSION"));
+    }
+
     if let Ok(bin) = std::env::var("PEER_CORE_BINARY_PATH") {
         let trimmed = bin.trim();
         if !trimmed.is_empty() {

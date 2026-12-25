@@ -172,8 +172,20 @@ pub(super) async fn refresh(rpc: &PeerRpcClient, b: &RuntimeBridge, ws: &str) {
     }
     for v in g["grants"].as_array().into_iter().flatten() {
         if v["status"] == "pending"
+            && !conversation.is_empty()
             && v["principal"]["parentConversationId"] == conversation
-            && let Some(id) = v["grantId"].as_str()
+            && (v["principal"]["workspaceId"].is_null() || v["principal"]["workspaceId"] == ws)
+            && v["items"].as_array().is_some_and(|items| {
+                !items.is_empty()
+                    && items.iter().all(|item| {
+                        item.as_str().is_some_and(|s| !s.trim().is_empty())
+                            || (item["sessionId"]
+                                .as_str()
+                                .is_some_and(|s| !s.trim().is_empty())
+                                && item["actions"].as_array().is_some_and(|a| !a.is_empty()))
+                    })
+            })
+            && let Some(id) = v["grantId"].as_str().filter(|s| !s.is_empty())
         {
             rows.push(Pending {
                 created_at: v["createdAt"].as_str().unwrap_or_default().into(),
