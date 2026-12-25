@@ -2099,7 +2099,9 @@ impl RuntimeBridge {
                                                             }
                                                         }
                                                     });
-                                                    hydrate_single_projection(&rpc_c, &bridge_c, &workspace_id).await;
+                                                    if !bridge_c.subscribed(&workspace_id) {
+                                                        hydrate_single_projection(&rpc_c, &bridge_c, &workspace_id).await;
+                                                    }
                                                 }
                                                 other => {
                                                     bridge_c.update_snapshot(|s| {

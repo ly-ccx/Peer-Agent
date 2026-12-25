@@ -226,7 +226,13 @@ pub(super) fn read(ctx: &ServerContext, mut q: Query) -> Result<Value, RpcError>
         .get_mut(&q.workspace_id)
         .filter(|s| s.query == q && s.subscribed == ordered)
     {
-        let reset = if let Some((rows, more)) = tail_result {
+        // Only absorb `tail` message diffs into `stream.tail` when returning a replay `Delta`
+        // (which carries `messages`). For a snapshot read (`after.is_none()`), returning a bare
+        // `ReadProjectionV1Response` without `messages` must NOT swallow unread tail diffs or
+        // `schedule_publish` would suppress the assistant reply delta.
+        let reset = if after.is_some()
+            && let Some((rows, more)) = tail_result
+        {
             apply_refresh_locked(stream, next, rows, more)
                 .is_some_and(|d| d.projection.reset_required)
         } else {

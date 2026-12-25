@@ -57,20 +57,28 @@ impl OverlayAirspaceCoordinator {
         }
     }
 
-    /// Marks `slot` as open or closed idempotently (never leaks refcounts).
+    /// Marks `slot` as open or closed idempotently (never leaks refcounts or panics on teardown).
     pub fn set_open(&self, slot: &'static str, open: bool) {
-        self.active_slots.update(|set| {
-            if open {
-                set.insert(slot);
+        if let Some(mut set) = self.active_slots.try_get() {
+            let changed = if open {
+                set.insert(slot)
             } else {
-                set.remove(slot);
+                set.remove(slot)
+            };
+            if changed {
+                self.active_slots.set(set);
             }
-        });
+        }
     }
 
     /// Closes all tracked overlay slots at once (e.g. on Bot switch or Escape).
     pub fn clear_all(&self) {
-        self.active_slots.update(|set| set.clear());
+        if let Some(mut set) = self.active_slots.try_get()
+            && !set.is_empty()
+        {
+            set.clear();
+            self.active_slots.set(set);
+        }
     }
 
     /// Returns true while any native popover/modal/menu is open and OS WebViews

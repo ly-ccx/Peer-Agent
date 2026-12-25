@@ -522,7 +522,14 @@ impl ProjectIo {
         params: Value,
         handle: Handler,
     ) -> Reply {
-        let key = format!("{method}:{params}");
+        // Scope `readProjectionV1` coalescing to the caller's `ServerContext` pointer so
+        // per-connection `ordered:v1` stream subscriptions are never shared across distinct peers.
+        let ctx_scope = if method == peer_contract::registry::PROJECT_BOT_READ_PROJECTION_V1 {
+            Arc::as_ptr(&context) as usize
+        } else {
+            0
+        };
+        let key = format!("{ctx_scope}:{method}:{params}");
         loop {
             match self.presence_flight(&key) {
                 PresenceAdmission::Follow(mut receive) => {
@@ -557,13 +564,18 @@ impl ProjectIo {
         params: Value,
         handle: Handler,
     ) -> Reply {
-        if matches!(
-            method.as_ref(),
-            "presence.snapshot"
-                | "project.worktree.listFencedCleanupCandidates"
-                | peer_contract::registry::PROJECT_BOT_READ_PROJECTION_V1
-                | "project.bot.getSession"
-        ) {
+        let is_replay_projection = method.as_ref()
+            == peer_contract::registry::PROJECT_BOT_READ_PROJECTION_V1
+            && params.get("afterSeq").is_some_and(|v| !v.is_null());
+        if !is_replay_projection
+            && matches!(
+                method.as_ref(),
+                "presence.snapshot"
+                    | "project.worktree.listFencedCleanupCandidates"
+                    | peer_contract::registry::PROJECT_BOT_READ_PROJECTION_V1
+                    | "project.bot.getSession"
+            )
+        {
             return self
                 .run_coalesced_read(&method, context, lane, params, handle)
                 .await;

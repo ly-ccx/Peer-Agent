@@ -203,6 +203,48 @@ impl RuntimeBridge {
             return Step::Reset;
         };
         let step = store.step(&delta.projection);
+        // If a concurrent baseline load already advanced `store.seq` to the exact same
+        // `(generation, snapshot_seq)` without carrying `delta.messages`, recover any
+        // missing message rows from this same-seq delta without regressing projection seq.
+        if step == Step::Ignore
+            && delta.projection.generation == store.generation
+            && delta.projection.snapshot_seq == store.seq
+            && !delta.messages.is_empty()
+        {
+            let ws = delta.workspace_id;
+            let incoming = delta.messages;
+            self.update_snapshot(|s| {
+                let conv = s.conversations.entry(ws).or_default();
+                let mut prior: Vec<ConversationMessage> = conv.messages.iter().cloned().collect();
+                for row in incoming {
+                    let Some(row) = crate::rpc::conversation::message(0, row, &prior) else {
+                        continue;
+                    };
+                    if store.messages_by_id.contains_key(&row.id) {
+                        continue;
+                    }
+                    prior.push(row.clone());
+                    store.messages_by_id.insert(row.id.clone(), row.clone());
+                    let existing = conv.messages.iter_mut().find(|m| {
+                        m.id == row.id
+                            || (m.id.starts_with("live:")
+                                && row.turn_id.is_some()
+                                && m.turn_id == row.turn_id
+                                && row.role == ConversationRole::Assistant)
+                            || (row.input_id.is_some()
+                                && m.input_id == row.input_id
+                                && m.role == row.role)
+                    });
+                    if let Some(m) = existing {
+                        *m = row;
+                    } else {
+                        conv.messages.push(row);
+                    }
+                }
+                super::receipts::present(s);
+            });
+            return Step::Apply;
+        }
         if step == Step::Apply || (replay && matches!(step, Step::Replay(..))) {
             // Malformed ordering metadata cannot be allowed to drop rows or panic a client.
             macro_rules! valid {
