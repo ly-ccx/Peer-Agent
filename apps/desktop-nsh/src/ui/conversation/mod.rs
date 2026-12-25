@@ -130,8 +130,7 @@ pub fn bot_conversation_view(
         attachments,
         editor,
     );
-    let generating = thread.live_turn.as_ref().is_some_and(|lt| !lt.finished)
-        || thread.messages.iter().any(|m| m.streaming);
+    let generating = thread.is_turn_active();
     let active_turn_id = thread
         .live_turn
         .as_ref()
@@ -171,7 +170,7 @@ pub fn bot_conversation_view(
                         if active.with_untracked(|old| old != &next_active) {
                             active.set(next_active);
                         }
-                        let next_busy = turn.is_some() || t.messages.iter().any(|m| m.streaming);
+                        let next_busy = t.is_turn_active();
                         if busy.get_untracked() != next_busy {
                             busy.set(next_busy);
                         }

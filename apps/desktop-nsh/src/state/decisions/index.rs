@@ -1,8 +1,20 @@
 use super::*;
 
 impl ConversationThreadState {
+    /// Single authoritative active-turn predicate shared by the stop button `[⏹]`
+    /// and the anti-reordering `排队消息` composer routing.
+    pub(crate) fn is_turn_active(&self) -> bool {
+        self.live_turn.as_ref().is_some_and(|lt| !lt.finished)
+            || self.messages.iter().any(|m| {
+                (m.role == ConversationRole::Assistant && m.streaming)
+                    || (m.role == ConversationRole::User
+                        && m.delivery_state == DeliveryReceiptState::Responding)
+            })
+    }
+
     pub(crate) fn display_rows(&self) -> History<ConversationMessage> {
         let mut rows = self.messages.clone();
+        super::receipts::dedup_processing_rows(&mut rows);
         if !self.dismissed_failed_inputs.is_empty() {
             rows.retain(|m| {
                 if self.dismissed_failed_inputs.contains(&m.id)

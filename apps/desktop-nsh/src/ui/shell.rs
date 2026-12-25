@@ -5240,3 +5240,501 @@ fn r45g_mainchat_queue_tray_anti_reordering_edit_delete_send_now_and_zero_remoun
     assert_eq!(probe.center_scroll_mounts.load(Ordering::SeqCst), 1);
     assert_eq!(probe.composer_mounts.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn r45h_multi_step_tool_turn_strictly_single_processing_indicator() {
+    use std::sync::atomic::Ordering;
+
+    let probe = crate::ui::runtime_fields::MountProbe::default();
+    let bridge = RuntimeBridge::new_isolated();
+    let ws = "ws-r45h-dedup".to_owned();
+    let conv = "conv-r45h-dedup".to_owned();
+
+    let mut snap = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh-CN".into(),
+        ..Default::default()
+    };
+    snap.bots.push(BotListItem {
+        workspace_id: ws.clone(),
+        bot_id: "bot-r45h".into(),
+        name: Some("大皮".into()),
+        path: "/tmp/Peer-Agent".into(),
+        logical_conversation_id: conv.clone(),
+        active_runtime_binding: Some(crate::rpc::RuntimeBinding {
+            kind: "acp".into(),
+            acp_product_id: Some("antigravity-acp".into()),
+            instance_id: Some("antigravity-acp-default".into()),
+            model: Some("gemini-4-neon".into()),
+            effort: Some("xhigh".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    snap.conversations.insert(
+        ws.clone(),
+        crate::state::ConversationThreadState {
+            logical_conversation_id: conv.clone(),
+            loaded: true,
+            active_runtime: Some(crate::rpc::RuntimeBinding {
+                kind: "acp".into(),
+                acp_product_id: Some("antigravity-acp".into()),
+                instance_id: Some("antigravity-acp-default".into()),
+                model: Some("gemini-4-neon".into()),
+                effort: Some("xhigh".into()),
+                ..Default::default()
+            }),
+            messages: vec![crate::rpc::ConversationMessage {
+                id: "inp-r45h-1".into(),
+                input_id: Some("inp-r45h-1".into()),
+                role: crate::rpc::ConversationRole::User,
+                content: "继续清理一下任务书".into(),
+                delivery_state: crate::rpc::DeliveryReceiptState::Sending,
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        },
+    );
+    bridge.update_snapshot(|s| *s = snap.clone());
+
+    static TEST_BRIDGE_R45H_DEDUP: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
+        std::sync::Mutex::new(None);
+    static TEST_PROBE_R45H_DEDUP: std::sync::Mutex<Option<crate::ui::runtime_fields::MountProbe>> =
+        std::sync::Mutex::new(None);
+    *TEST_BRIDGE_R45H_DEDUP.lock().unwrap() = Some(bridge.clone());
+    *TEST_PROBE_R45H_DEDUP.lock().unwrap() = Some(probe.clone());
+
+    #[component]
+    fn DedupProcessingHarness() -> impl IntoElement {
+        let bridge = TEST_BRIDGE_R45H_DEDUP
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("bridge");
+        let probe = TEST_PROBE_R45H_DEDUP
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("probe");
+        provide_context(probe);
+        let snap = bridge.snapshot();
+        let theme = signal(FrostTheme::Paper);
+        provide_context(bridge.clone());
+        let props = ShellProps {
+            initial_snapshot: Some(snap),
+            initial_work_panel_open: false,
+            shared_theme: Some(theme),
+            subscribe_bridge: true,
+            ..Default::default()
+        };
+        peer_shell_with_bridge(props, bridge)
+    }
+
+    let mut cfg =
+        nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<DedupProcessingHarness>());
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.viewport = nsh_core::geometry::Size::new(px(1200.0), px(820.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.first_render().unwrap();
+    app.wait_for("继续清理一下任务书").unwrap();
+
+    let count_processing_nodes = |app: &nsh_testing::Headless| -> usize {
+        app.screen()
+            .layout_nodes()
+            .iter()
+            .filter(|n| {
+                !n.hidden
+                    && n.text
+                        .as_ref()
+                        .is_some_and(|t| t.text.text.contains("正在处理"))
+            })
+            .count()
+    };
+
+    // Step 0: Projection switches to `Preparing` (creates `processing:inp-r45h-1` row).
+    bridge.update_snapshot(|s| {
+        if let Some(c) = s.conversations.get_mut(&ws) {
+            c.messages.push(crate::rpc::ConversationMessage {
+                id: "processing:inp-r45h-1".into(),
+                role: crate::rpc::ConversationRole::Assistant,
+                content: String::new(),
+                streaming: true,
+                delivery_state: crate::rpc::DeliveryReceiptState::Responding,
+                ..Default::default()
+            });
+            if let Some(u) = c.messages.find_mut(|m| m.id == "inp-r45h-1") {
+                u.delivery_state = crate::rpc::DeliveryReceiptState::Responding;
+            }
+        }
+    });
+    app.wait_for("正在处理…").unwrap();
+    assert_eq!(
+        count_processing_nodes(&app),
+        1,
+        "Step 0 (optimistic Preparing) must show strictly 1 正在处理 indicator"
+    );
+
+    // Steps 1..=12: ACP multi-step tool loop with thought chunks, empty intermediate rows,
+    // and interleaved `merge_conversation_page` (`ordered::load`) refreshes.
+    let mut segments: Vec<serde_json::Value> = Vec::new();
+    for step in 1..=12u32 {
+        segments.push(serde_json::json!({
+            "kind": "tool",
+            "id": format!("call-{step}"),
+            "name": format!("peer matter read {} --json", 80 + step),
+            "status": if step == 12 { "running" } else { "completed" },
+            "durationMs": 120 + step * 35,
+            "trace": {
+                "verb": "bash",
+                "commandPreview": format!("peer matter read {} --json", 80 + step),
+            }
+        }));
+        let act = crate::rpc::BotActivityNotification::from_params(&serde_json::json!({
+            "workspaceId": ws,
+            "status": "active",
+            "activity": {
+                "turnId": "turn-r45h-1",
+                "conversationId": conv,
+                "phase": "thinking",
+                "revision": step,
+                "elapsedMs": step * 900,
+                "replyText": "",
+                "replyTo": ["inp-r45h-1"],
+                "segments": segments,
+            }
+        }))
+        .unwrap();
+        bridge.update_snapshot(|s| {
+            crate::state::merge_bot_activity(s, act.clone());
+            // Simulate pathological duplicate empty streaming rows & `ordered::load` snapshots.
+            if step % 3 == 0 {
+                let page = crate::rpc::decode_read_conversation(
+                    serde_json::from_value(serde_json::json!({
+                        "ok": true,
+                        "messages": [
+                            {
+                                "id": "inp-r45h-1",
+                                "inputId": "inp-r45h-1",
+                                "kind": "user_input",
+                                "content": "继续清理一下任务书"
+                            }
+                        ]
+                    }))
+                    .unwrap(),
+                );
+                if let Some(c) = s.conversations.get_mut(&ws) {
+                    crate::state::merge_conversation_page(c, page, false);
+                    c.messages.push(crate::rpc::ConversationMessage {
+                        id: "processing:inp-r45h-1".into(),
+                        role: crate::rpc::ConversationRole::Assistant,
+                        content: String::new(),
+                        streaming: true,
+                        delivery_state: crate::rpc::DeliveryReceiptState::Responding,
+                        ..Default::default()
+                    });
+                }
+            }
+        });
+        app.wait(std::time::Duration::from_millis(30)).unwrap();
+        assert_eq!(
+            count_processing_nodes(&app),
+            1,
+            "Step {step} (multi-step tool loop with empty replyText) must render strictly 1 正在处理 indicator"
+        );
+    }
+
+    // Step 13: First visible reply text streams -> `正在处理` MUST immediately disappear (`count == 0`).
+    let text_act = crate::rpc::BotActivityNotification::from_params(&serde_json::json!({
+        "workspaceId": ws,
+        "status": "active",
+        "activity": {
+            "turnId": "turn-r45h-1",
+            "conversationId": conv,
+            "phase": "responding",
+            "revision": 13,
+            "elapsedMs": 12400,
+            "replyText": "已完成 12 份任务书核对与清理。",
+            "replyTo": ["inp-r45h-1"],
+            "segments": segments,
+        }
+    }))
+    .unwrap();
+    bridge.update_snapshot(|s| crate::state::merge_bot_activity(s, text_act));
+    app.wait_for("已完成 12 份任务书核对与清理。").unwrap();
+    assert_eq!(
+        count_processing_nodes(&app),
+        0,
+        "Step 13 (visible reply text streaming) must render 0 正在处理 indicators"
+    );
+
+    // Turn settled -> strictly 0 `正在处理` indicators and zero remounts!
+    let done_act = crate::rpc::BotActivityNotification::from_params(&serde_json::json!({
+        "workspaceId": ws,
+        "status": "idle",
+        "activity": {
+            "turnId": "turn-r45h-1",
+            "conversationId": conv,
+            "phase": "completed",
+            "revision": 14,
+            "elapsedMs": 13200,
+            "replyText": "已完成 12 份任务书核对与清理。",
+            "replyTo": ["inp-r45h-1"],
+            "finishedAt": "2026-12-26T00:40:15Z",
+            "segments": segments,
+        }
+    }))
+    .unwrap();
+    bridge.update_snapshot(|s| crate::state::merge_bot_activity(s, done_act));
+    app.wait(std::time::Duration::from_millis(40)).unwrap();
+    assert_eq!(
+        count_processing_nodes(&app),
+        0,
+        "Settled turn must render 0 正在处理 indicators"
+    );
+    assert_eq!(probe.center_scroll_mounts.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.composer_mounts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays_in_tray() {
+    use peer_contract::worker_delivery::WorkerDeliveryEngineKind;
+    use std::sync::atomic::Ordering;
+
+    let probe = crate::ui::runtime_fields::MountProbe::default();
+    let bridge = RuntimeBridge::new_isolated();
+    let ws = "ws-r45h-queue-edit".to_owned();
+    let conv = "conv-r45h-queue-edit".to_owned();
+
+    let mut snap = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh-CN".into(),
+        ..Default::default()
+    };
+    snap.bots.push(BotListItem {
+        workspace_id: ws.clone(),
+        bot_id: "bot-r45h-q".into(),
+        name: Some("大皮".into()),
+        path: "/tmp/Peer-Agent".into(),
+        logical_conversation_id: conv.clone(),
+        active_runtime_binding: Some(crate::rpc::RuntimeBinding {
+            kind: "acp".into(),
+            acp_product_id: Some("antigravity-acp".into()),
+            instance_id: Some("antigravity-acp-default".into()),
+            model: Some("gemini-4-neon".into()),
+            effort: Some("xhigh".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let sample_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+    snap.conversations.insert(
+        ws.clone(),
+        crate::state::ConversationThreadState {
+            logical_conversation_id: conv.clone(),
+            loaded: true,
+            active_runtime: Some(crate::rpc::RuntimeBinding {
+                kind: "acp".into(),
+                acp_product_id: Some("antigravity-acp".into()),
+                instance_id: Some("antigravity-acp-default".into()),
+                model: Some("gemini-4-neon".into()),
+                effort: Some("xhigh".into()),
+                ..Default::default()
+            }),
+            live_turn: Some(crate::rpc::LiveTurnStreamState {
+                turn_id: "turn-step-54".into(),
+                reply_text: String::new(),
+                finished: false,
+                ..Default::default()
+            }),
+            draft_attachments: vec![crate::rpc::ComposerAttachmentPayload {
+                id: "shot-0041".into(),
+                name: "screenshot-0041.png".into(),
+                mime_type: "image/png".into(),
+                size_bytes: peer_contract::AttachmentByteSize(Some(68)),
+                kind: crate::rpc::AttachmentKind::Image,
+                local_path: Some("/tmp/untrusted-pasted-screenshot.png".into()),
+                data_url: Some(sample_png.into()),
+                ..Default::default()
+            }],
+            messages: vec![
+                crate::rpc::ConversationMessage {
+                    id: "u-54".into(),
+                    role: crate::rpc::ConversationRole::User,
+                    content: "继续清理一下任务书".into(),
+                    delivery_state: crate::rpc::DeliveryReceiptState::Responding,
+                    ..Default::default()
+                },
+                crate::rpc::ConversationMessage {
+                    id: "live:turn-step-54".into(),
+                    turn_id: Some("turn-step-54".into()),
+                    role: crate::rpc::ConversationRole::Assistant,
+                    content: String::new(),
+                    streaming: true,
+                    delivery_state: crate::rpc::DeliveryReceiptState::Responding,
+                    quiet_steps: (1..=54)
+                        .map(|i| crate::rpc::QuietStepItem {
+                            id: format!("step-{i}"),
+                            tool_name: format!("peer matter read {i} --json"),
+                            status: if i == 54 {
+                                crate::rpc::QuietStepStatus::Running
+                            } else {
+                                crate::rpc::QuietStepStatus::Done
+                            },
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            ]
+            .into(),
+            ..Default::default()
+        },
+    );
+    bridge.update_snapshot(|s| *s = snap.clone());
+
+    static TEST_BRIDGE_R45H_Q: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
+        std::sync::Mutex::new(None);
+    static TEST_PROBE_R45H_Q: std::sync::Mutex<Option<crate::ui::runtime_fields::MountProbe>> =
+        std::sync::Mutex::new(None);
+    *TEST_BRIDGE_R45H_Q.lock().unwrap() = Some(bridge.clone());
+    *TEST_PROBE_R45H_Q.lock().unwrap() = Some(probe.clone());
+
+    #[component]
+    fn QueueEditResendHarness() -> impl IntoElement {
+        let bridge = TEST_BRIDGE_R45H_Q.lock().unwrap().clone().expect("bridge");
+        let probe = TEST_PROBE_R45H_Q.lock().unwrap().clone().expect("probe");
+        provide_context(probe);
+        let snap = bridge.snapshot();
+        let theme = signal(FrostTheme::Paper);
+        provide_context(bridge.clone());
+        let props = ShellProps {
+            initial_snapshot: Some(snap),
+            initial_work_panel_open: false,
+            shared_theme: Some(theme),
+            subscribe_bridge: true,
+            ..Default::default()
+        };
+        peer_shell_with_bridge(props, bridge)
+    }
+
+    let mut cfg =
+        nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<QueueEditResendHarness>());
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.viewport = nsh_core::geometry::Size::new(px(1200.0), px(820.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.first_render().unwrap();
+    app.wait_for("继续清理一下任务书").unwrap();
+
+    let has_id = |app: &nsh_testing::Headless, id: &str| {
+        app.screen().layout(id).unwrap().is_some_and(|l| !l.hidden)
+    };
+    let qkey = crate::state::worker_queue::QueueTargetKey::main_chat(ws.clone(), conv.clone());
+
+    // Step 1: Stop CTA `[⏹]` is active during step 54; type follow-up with the pasted screenshot & send.
+    assert!(has_id(&app, "id:composer-stop"));
+    app.type_text(
+        "id:message-editor",
+        "这个隐藏吧，或者合并到左侧的机器人的名称那里",
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(40)).unwrap();
+    app.press("id:composer-send").unwrap();
+    app.wait_for("排队消息").unwrap();
+
+    // Assert landed in tray with thumbnail intact, local_path stripped (inline data_url kept), and 0 bubbles in display_rows!
+    assert!(has_id(&app, "id:queued-messages-tray"));
+    assert!(has_id(&app, "id:queued-row-thumb"));
+    let first_state = bridge.worker_queues.get(&qkey);
+    assert_eq!(first_state.items.len(), 1);
+    assert_eq!(
+        first_state.items[0].engine_kind,
+        WorkerDeliveryEngineKind::Acp
+    );
+    assert_eq!(first_state.items[0].attachments.len(), 1);
+    assert!(first_state.items[0].attachments[0].data_url.is_some());
+    assert!(first_state.items[0].attachments[0].path.is_none());
+    assert!(
+        !bridge.snapshot().conversations[&ws]
+            .display_rows()
+            .iter()
+            .any(|m| m.content.contains("这个隐藏吧"))
+    );
+
+    // Step 2: Repeat `✎` Edit -> advance ACP tool step (54 -> 55 -> 56 -> 57, zero replyText) -> re-send 3 consecutive times!
+    for round in 1..=3u32 {
+        app.press("id:queued-row-0-edit").unwrap();
+        app.wait(std::time::Duration::from_millis(60)).unwrap();
+        assert!(
+            !has_id(&app, "id:queued-messages-tray"),
+            "round {round}: tray must clear after clicking ✎"
+        );
+        let restored = app
+            .screen()
+            .input_text("id:message-editor")
+            .unwrap()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            restored.contains("这个隐藏吧，或者合并到左侧的机器人的名称那里"),
+            "round {round}: draft must restore text, got {restored:?}"
+        );
+
+        // Advance ACP tool step gap with empty replyText (54 -> 55 -> 56 -> 57).
+        bridge.update_snapshot(|s| {
+            if let Some(c) = s.conversations.get_mut(&ws)
+                && let Some(live) = c.messages.find_mut(|m| m.id == "live:turn-step-54")
+            {
+                live.quiet_steps.push(crate::rpc::QuietStepItem {
+                    id: format!("step-{}", 54 + round),
+                    tool_name: format!("peer worktree list --json #{round}"),
+                    status: crate::rpc::QuietStepStatus::Running,
+                    ..Default::default()
+                });
+            }
+        });
+        app.wait(std::time::Duration::from_millis(40)).unwrap();
+        assert!(has_id(&app, "id:composer-stop"));
+
+        // Re-send alternating `[↑]` button and `Enter` key!
+        if round % 2 == 1 {
+            app.press("id:composer-send").unwrap();
+        } else {
+            app.press_key("Enter").unwrap();
+        }
+        app.wait_for("排队消息").unwrap();
+        app.wait(std::time::Duration::from_millis(40)).unwrap();
+
+        assert!(
+            has_id(&app, "id:queued-messages-tray"),
+            "round {round}: resent message MUST return to 排队消息 tray!"
+        );
+        assert!(
+            has_id(&app, "id:queued-row-thumb"),
+            "round {round}: image thumbnail MUST remain intact!"
+        );
+        let qstate = bridge.worker_queues.get(&qkey);
+        assert_eq!(
+            qstate.items.len(),
+            1,
+            "round {round}: queue count must be 1"
+        );
+        assert_eq!(
+            qstate.items[0].attachments.len(),
+            1,
+            "round {round}: image attachment must stay attached"
+        );
+        assert!(qstate.items[0].attachments[0].data_url.is_some());
+        let stream_rows = bridge.snapshot().conversations[&ws].display_rows();
+        assert!(
+            !stream_rows.iter().any(|m| m.content.contains("这个隐藏吧")
+                || m.delivery_state == crate::rpc::DeliveryReceiptState::Queued),
+            "round {round}: ZERO premature 排队中 bubbles allowed in display_rows!"
+        );
+    }
+
+    assert_eq!(probe.center_scroll_mounts.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.composer_mounts.load(Ordering::SeqCst), 1);
+}

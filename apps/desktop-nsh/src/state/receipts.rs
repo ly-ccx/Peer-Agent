@@ -29,10 +29,57 @@ pub(super) fn end_steps(steps: &mut [crate::rpc::QuietStepItem]) {
     }
 }
 
+pub(in crate::state) fn dedup_processing_rows(rows: &mut History<ConversationMessage>) {
+    let is_preparing = |m: &ConversationMessage| {
+        m.role == ConversationRole::Assistant
+            && m.streaming
+            && m.content.trim().is_empty()
+            && m.cards.is_empty()
+    };
+    let has_live_text = rows.iter().any(|m| {
+        m.role == ConversationRole::Assistant && m.streaming && !m.content.trim().is_empty()
+    });
+    let mut preparing_indices = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if is_preparing(row) {
+            preparing_indices.push(idx);
+        }
+    }
+    if preparing_indices.is_empty() || (preparing_indices.len() == 1 && !has_live_text) {
+        return;
+    }
+    let keeper = if has_live_text {
+        None
+    } else {
+        preparing_indices.iter().copied().max_by_key(|&idx| {
+            let m = &rows[idx];
+            let not_placeholder = usize::from(!m.id.starts_with("processing:"));
+            (not_placeholder, m.quiet_steps.len(), idx)
+        })
+    };
+    let mut idx = 0usize;
+    rows.retain_mut(|m| {
+        let cur = idx;
+        idx += 1;
+        if !is_preparing(m) || keeper == Some(cur) {
+            return true;
+        }
+        if m.id.starts_with("processing:") || m.quiet_steps.is_empty() {
+            return false;
+        }
+        m.streaming = false;
+        end_steps(&mut m.quiet_steps);
+        true
+    });
+}
+
 // replyTo may have been pruned from a paginated view. Retain the original
 // input refs on the stream and prefer the Core turn/attempt identity.
 pub(super) fn reconcile_terminal(c: &mut ConversationThreadState, p: Option<&ProjectionSnapshot>) {
-    let Some(live) = &mut c.live_turn else { return };
+    let Some(live) = &mut c.live_turn else {
+        dedup_processing_rows(&mut c.messages);
+        return;
+    };
     let turn = &live.turn_id;
     let mut refs = live.reply_to.clone();
     for m in &c.messages {
@@ -60,6 +107,7 @@ pub(super) fn reconcile_terminal(c: &mut ConversationThreadState, p: Option<&Pro
         m.role == ConversationRole::Assistant
             && !m.streaming
             && !m.id.starts_with("live:")
+            && !m.id.starts_with("processing:")
             && (m.turn_id.as_ref() == Some(turn)
                 || (!refs.is_empty()
                     && m.reply_to.iter().any(|id| refs.contains(id))
@@ -71,6 +119,7 @@ pub(super) fn reconcile_terminal(c: &mut ConversationThreadState, p: Option<&Pro
     });
     let committed = final_row.is_some();
     if !committed && !terminal {
+        dedup_processing_rows(&mut c.messages);
         return;
     }
     live.finished = true;
@@ -89,6 +138,16 @@ pub(super) fn reconcile_terminal(c: &mut ConversationThreadState, p: Option<&Pro
         {
             m.delivery_state = DeliveryReceiptState::Replied;
         }
+        if m.id.starts_with("processing:")
+            && (refs.is_empty()
+                || m.reply_to.is_empty()
+                || m.reply_to.iter().any(|id| refs.contains(id))
+                || refs
+                    .iter()
+                    .any(|r| m.id.strip_prefix("processing:") == Some(r.as_str())))
+        {
+            return false;
+        }
         if m.id.starts_with("live:") && m.turn_id.as_ref() == Some(turn) {
             if committed || m.content.is_empty() {
                 return false;
@@ -98,6 +157,7 @@ pub(super) fn reconcile_terminal(c: &mut ConversationThreadState, p: Option<&Pro
         }
         true
     });
+    dedup_processing_rows(&mut c.messages);
 }
 
 pub(super) fn bot_binding<'a>(
@@ -151,6 +211,7 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
                     && m.cards.is_empty()
                     && !m.streaming
                     && !m.id.starts_with("live:")
+                    && !m.id.starts_with("processing:")
             })
             .flat_map(|m| m.reply_to.iter().cloned())
             .collect();
@@ -291,6 +352,21 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
             }
         }
         let mut ended = None;
+        let has_real_live = c.messages.iter().any(|m| {
+            m.role == ConversationRole::Assistant
+                && m.streaming
+                && !m.id.starts_with("processing:")
+                && !m
+                    .reply_to
+                    .iter()
+                    .any(|id| settled.contains(id) || committed.contains(id))
+        }) || c.live_turn.as_ref().is_some_and(|t| {
+            !t.finished
+                && !t
+                    .reply_to
+                    .iter()
+                    .any(|id| settled.contains(id) || committed.contains(id))
+        });
         c.messages.retain_mut(|m| {
             if m.role == ConversationRole::User
                 && m.delivery_state == DeliveryReceiptState::Responding
@@ -298,6 +374,17 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
                     || m.input_id.as_ref().is_some_and(|i| committed.contains(i)))
             {
                 m.delivery_state = DeliveryReceiptState::Replied;
+            }
+            if m.id.starts_with("processing:") {
+                if has_real_live {
+                    return false;
+                }
+                let matches_pending = pending
+                    .as_ref()
+                    .is_some_and(|(inp, _)| m.id.strip_prefix("processing:") == Some(inp.as_str()));
+                if !matches_pending {
+                    return false;
+                }
             }
             if m.streaming
                 && m.reply_to
@@ -335,6 +422,7 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
                 ..Default::default()
             });
         }
+        dedup_processing_rows(&mut c.messages);
     }
     // Also cover local submission failures, before a projection exists.
     for c in s.conversations.values_mut() {

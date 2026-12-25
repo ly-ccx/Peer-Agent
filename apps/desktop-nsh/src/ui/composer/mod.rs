@@ -211,27 +211,6 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         workspace_id.clone(),
         conversation_id.clone(),
     );
-    let active_engine_kind = active_runtime
-        .with_untracked(|rt| {
-            rt.as_ref().map(|b| {
-                let k = b.kind.to_ascii_lowercase();
-                if k.contains("codex") {
-                    peer_contract::worker_delivery::WorkerDeliveryEngineKind::Codex
-                } else if k.contains("claude") {
-                    peer_contract::worker_delivery::WorkerDeliveryEngineKind::ClaudeCode
-                } else if k.contains("acp") {
-                    peer_contract::worker_delivery::WorkerDeliveryEngineKind::Acp
-                } else {
-                    peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer
-                }
-            })
-        })
-        .unwrap_or(peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer);
-    let active_supports_steer = matches!(
-        active_engine_kind,
-        peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer
-            | peer_contract::worker_delivery::WorkerDeliveryEngineKind::Codex
-    );
     let bridge_for_send = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
         .unwrap_or_else(crate::state::RuntimeBridge::global);
 
@@ -255,7 +234,30 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
             // Anti-reordering rule: while the agent is actively responding, route the
             // message strictly into the persistent `排队消息` tray above the composer
             // and NEVER push it prematurely into the conversation stream (`display_rows`).
+            // Uses the exact same `generating` signal as the `[⏹]` stop CTA and reads
+            // the live `active_runtime` binding so runtime switches and `✎` edits never drift.
             if generating.get_untracked() {
+                let live_engine_kind = active_runtime
+                    .with_untracked(|rt| {
+                        rt.as_ref().map(|b| {
+                            let k = b.kind.to_ascii_lowercase();
+                            if k.contains("codex") {
+                                peer_contract::worker_delivery::WorkerDeliveryEngineKind::Codex
+                            } else if k.contains("claude") {
+                                peer_contract::worker_delivery::WorkerDeliveryEngineKind::ClaudeCode
+                            } else if k.contains("acp") {
+                                peer_contract::worker_delivery::WorkerDeliveryEngineKind::Acp
+                            } else {
+                                peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer
+                            }
+                        })
+                    })
+                    .unwrap_or(peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer);
+                let live_supports_steer = matches!(
+                    live_engine_kind,
+                    peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer
+                        | peer_contract::worker_delivery::WorkerDeliveryEngineKind::Codex
+                );
                 let op_id = crate::ui::shell::next_op_id("qmsg");
                 let queued_atts: Vec<_> = atts
                     .iter()
@@ -266,8 +268,8 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     op_id.clone(),
                     text_val.clone(),
                     queued_atts.clone(),
-                    active_engine_kind,
-                    active_supports_steer,
+                    live_engine_kind,
+                    live_supports_steer,
                     now_ms() as i64,
                 );
                 batch(|| {

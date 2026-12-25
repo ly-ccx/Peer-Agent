@@ -328,7 +328,12 @@ pub fn payload_to_queued_meta(att: &ComposerAttachmentPayload) -> QueuedAttachme
         name: att.name.clone(),
         kind: kind.into(),
         mime_type: (!att.mime_type.is_empty()).then(|| att.mime_type.clone()),
-        path: att.local_path.clone(),
+        // Never leak untrusted local paths when inline image/file data is present.
+        path: if att.data_url.is_some() {
+            None
+        } else {
+            att.local_path.clone()
+        },
         data_url: att.data_url.clone(),
         size_bytes: att.size_bytes.0,
     }

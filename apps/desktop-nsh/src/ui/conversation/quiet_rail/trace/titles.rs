@@ -1,10 +1,64 @@
 //! ACP may send a human title in place of the tool identifier.
 use super::*;
 
+fn is_managed_peer_bin_token(token: &str) -> bool {
+    let trimmed = token.trim_matches(['\'', '"']);
+    matches!(
+        trimmed,
+        "peer"
+            | "$PEER_CLI_BIN"
+            | "${PEER_CLI_BIN}"
+            | "${PEER_CLI_BIN:-peer}"
+            | "$PEER_CLI_COMMAND"
+            | "${PEER_CLI_COMMAND}"
+            | "${PEER_CLI_COMMAND:-peer}"
+    ) || ((trimmed.starts_with('/') || trimmed.contains("peer-cli-"))
+        && trimmed.rsplit(['/', '\\']).next() == Some("peer"))
+}
+
+fn unwrap_shell_wrapper(cmd: &str) -> &str {
+    let trimmed = cmd.trim();
+    for prefix in [
+        "/bin/zsh -lc ",
+        "/bin/bash -lc ",
+        "/bin/sh -lc ",
+        "/bin/zsh -c ",
+        "/bin/bash -c ",
+        "/bin/sh -c ",
+        "zsh -lc ",
+        "bash -lc ",
+        "sh -lc ",
+        "zsh -c ",
+        "bash -c ",
+        "sh -c ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if rest.len() >= 2
+                && ((rest.starts_with('\'') && rest.ends_with('\''))
+                    || (rest.starts_with('"') && rest.ends_with('"')))
+            {
+                return &rest[1..rest.len() - 1];
+            }
+            return rest;
+        }
+    }
+    trimmed
+}
+
 fn command(cmd: &str) -> String {
-    cmd.split_whitespace()
-        .map(|part| {
+    let unwrapped = unwrap_shell_wrapper(cmd);
+    unwrapped
+        .split_whitespace()
+        .enumerate()
+        .map(|(idx, part)| {
+            if idx == 0 && is_managed_peer_bin_token(part) {
+                return "peer".into();
+            }
             let path = part.trim_matches(['\'', '"']);
+            if is_managed_peer_bin_token(part) {
+                return "peer".into();
+            }
             if path.starts_with('/')
                 || path.starts_with("../")
                 || path.starts_with("./")
@@ -56,8 +110,12 @@ fn pattern(args: &str) -> String {
 }
 fn title(name: &str) -> Option<(String, String)> {
     let clean = sanitize_visible_prose(name.lines().next()?.trim());
-    let (head, tail) = clean.split_once(char::is_whitespace)?;
+    let unwrapped = unwrap_shell_wrapper(&clean);
+    let (head, tail) = unwrapped.split_once(char::is_whitespace)?;
     let args = tail.trim();
+    if is_managed_peer_bin_token(head) {
+        return Some(("bash".into(), command(unwrapped)));
+    }
     let (verb, summary) = match head.to_ascii_lowercase().as_str() {
         "file" | "read" | "view" | "open" => ("read", filename(args)),
         "edit" | "patch" => ("edit", filename(args)),

@@ -2091,6 +2091,26 @@ impl RuntimeBridge {
                                             }
                                             bridge_c.settle_draft(&input_id, response.as_ref().is_ok_and(|v| v.ok));
                                             match response {
+                                                Ok(resp) if resp.ok && resp.status.as_deref() == Some("queued_for_next_turn") => {
+                                                    let target_conv_id = bridge_c.snapshot().bots.iter()
+                                                        .find(|b| b.workspace_id == workspace_id)
+                                                        .map(|b| b.effective_conversation_id())
+                                                        .unwrap_or_else(|| workspace_id.clone());
+                                                    bridge_c.update_snapshot(|s| {
+                                                        if let Some(conv) = s.conversations.get_mut(&workspace_id) {
+                                                            conv.local_failed_anchors.remove(&input_id);
+                                                            conv.messages.retain(|m| {
+                                                                m.id != input_id && m.input_id.as_deref() != Some(input_id.as_str())
+                                                            });
+                                                        }
+                                                    });
+                                                    bridge_c.hydrate_worker_queue(
+                                                        crate::state::worker_queue::QueueTargetKey::main_chat(
+                                                            workspace_id.clone(),
+                                                            target_conv_id,
+                                                        ),
+                                                    );
+                                                }
                                                 Ok(resp) if resp.ok => {
                                                     bridge_c.update_snapshot(|s| {
                                                         if let Some(conv) = s.conversations.get_mut(&workspace_id) {
@@ -3646,6 +3666,7 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, mut act: BotActivityNo
     if conv.messages.iter().any(|m| {
         m.role == ConversationRole::Assistant
             && !m.id.starts_with("live:")
+            && !m.id.starts_with("processing:")
             && m.turn_id.as_ref() == Some(&act.turn_id)
     }) {
         return;
@@ -3747,7 +3768,27 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, mut act: BotActivityNo
 
     // Update or upsert the live streaming Assistant message row in place so
     // switching Bots and switching back reattaches without losing or duplicating text.
+    // Any synthetic `processing:{input}` placeholder is strictly superseded by the
+    // real `live:{turn_id}` stream row (never stack duplicate "正在处理…" indicators).
     let live_msg_id = format!("live:{}", act.turn_id);
+    conv.messages.retain_mut(|m| {
+        if m.id.starts_with("processing:") {
+            return false;
+        }
+        if !act.finished
+            && m.role == ConversationRole::Assistant
+            && m.streaming
+            && m.id != live_msg_id
+            && m.turn_id.as_deref() != Some(act.turn_id.as_str())
+        {
+            if m.content.trim().is_empty() && m.cards.is_empty() && m.quiet_steps.is_empty() {
+                return false;
+            }
+            m.streaming = false;
+            receipts::end_steps(&mut m.quiet_steps);
+        }
+        true
+    });
     let index = conv.messages.iter().position(|m| {
         m.id == live_msg_id
             || m.turn_id.as_deref() == Some(act.turn_id.as_str())
@@ -3774,6 +3815,7 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, mut act: BotActivityNo
         existing.details.timing.update(&details.timing);
         details.timing = std::mem::take(&mut existing.details.timing);
         existing.details = details;
+        receipts::dedup_processing_rows(&mut conv.messages);
         if !reposition {
             return;
         }
@@ -3806,6 +3848,7 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, mut act: BotActivityNo
             reply_to: act.reply_to,
         });
     }
+    receipts::dedup_processing_rows(&mut conv.messages);
     position_replies(conv.messages.edit());
     prune_history(&mut conv.messages);
 }
@@ -3956,20 +3999,32 @@ pub fn merge_conversation_page(
         conv.next_before = page.next_before;
     } else {
         // Preserve any unfinished live streaming row if not yet committed to server messages.
+        // Strictly prefer a real `live:*` stream row over a synthetic `processing:*` placeholder
+        // so refreshes during multi-step tool calls never drop quiet_steps or stack indicators.
         let active_live = conv
             .messages
             .iter()
+            .rev()
             .find(|m| {
-                m.streaming
-                    || (m.id.starts_with("live:")
-                        && !m.content.is_empty()
-                        && conv.live_turn.as_ref().is_some_and(|t| {
-                            t.turn_id == m.turn_id.as_deref().unwrap_or_default()
-                                && matches!(
-                                    t.phase.as_str(),
-                                    "done" | "completed" | "turnCompleted" | "responding"
-                                )
-                        }))
+                m.role == ConversationRole::Assistant
+                    && !m.id.starts_with("processing:")
+                    && (m.streaming
+                        || (m.id.starts_with("live:")
+                            && !m.content.is_empty()
+                            && conv.live_turn.as_ref().is_some_and(|t| {
+                                t.turn_id == m.turn_id.as_deref().unwrap_or_default()
+                                    && matches!(
+                                        t.phase.as_str(),
+                                        "done" | "completed" | "turnCompleted" | "responding"
+                                    )
+                            })))
+            })
+            .or_else(|| {
+                conv.messages.iter().rev().find(|m| {
+                    m.role == ConversationRole::Assistant
+                        && m.id.starts_with("processing:")
+                        && m.streaming
+                })
             })
             .cloned();
         // Pending input summaries omit attachments. Keep the submitted row
@@ -4102,6 +4157,7 @@ pub fn merge_conversation_page(
                 m.role == ConversationRole::Assistant
                     && m.turn_id.as_ref() == Some(&live.turn_id)
                     && !m.id.starts_with("live:")
+                    && !m.id.starts_with("processing:")
             })
         {
             if final_row.reply_to.is_empty() {
@@ -4113,15 +4169,26 @@ pub fn merge_conversation_page(
                 final_row.quiet_steps.clone_from(&live.active_steps);
             }
         }
-        if let Some(live_row) = active_live
-            && !conv.messages.iter().any(|m| {
+        if let Some(live_row) = active_live {
+            let is_placeholder = live_row.id.starts_with("processing:");
+            let superseded_by_committed = is_placeholder
+                && (conv.live_turn.as_ref().is_some_and(|t| t.finished)
+                    || conv.messages.iter().any(|m| {
+                        m.role == ConversationRole::Assistant
+                            && !m.id.starts_with("processing:")
+                            && (m.streaming
+                                || (!live_row.reply_to.is_empty()
+                                    && m.reply_to.iter().any(|id| live_row.reply_to.contains(id))))
+                    }));
+            let already_present = conv.messages.iter().any(|m| {
                 m.id == live_row.id
                     || (m.turn_id.is_some()
                         && m.turn_id == live_row.turn_id
                         && m.role == ConversationRole::Assistant)
-            })
-        {
-            conv.messages.push(live_row);
+            });
+            if !superseded_by_committed && !already_present {
+                conv.messages.push(live_row);
+            }
         }
         if !kept_prefix {
             conv.has_older = page.has_older;
@@ -4129,6 +4196,7 @@ pub fn merge_conversation_page(
         }
     }
     receipts::reconcile_terminal(conv, None);
+    receipts::dedup_processing_rows(&mut conv.messages);
     position_replies(conv.messages.edit());
     prune_history(&mut conv.messages);
     conv.loaded = true;

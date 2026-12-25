@@ -2,6 +2,10 @@
 use super::*;
 pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
     let (paper, dark) = match suite {
+        "r45h-single-processing-multi-step" => (
+            "r45h-single-processing-multi-step-paper-2x.png",
+            "r45h-single-processing-multi-step-obsidian-2x.png",
+        ),
         "r45g-mainchat-queued-tray" => (
             "r45g-mainchat-queued-tray-paper-2x.png",
             "r45g-mainchat-queued-tray-obsidian-2x.png",
@@ -727,6 +731,10 @@ fn scene(suite: &str) -> &str {
 }
 pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
     let suite = scene(suite);
+    if suite == "r45h-single-processing-multi-step" {
+        prepare_r45h_single_processing_multi_step(s, dir);
+        return;
+    }
     if suite == "r45g-mainchat-queued-tray" {
         prepare_r45g_mainchat_queued_tray(s, dir);
         return;
@@ -2775,6 +2783,103 @@ fn prepare_r44_matter_threads_and_sidebar(s: &mut crate::state::RuntimeSnapshot,
         ];
     }
     s.column_widths = Some([248, 438]);
+}
+
+fn prepare_r45h_single_processing_multi_step(s: &mut crate::state::RuntimeSnapshot, dir: &Path) {
+    composer_capture::prepare(s, false, dir);
+    s.locale = "zh".into();
+    s.column_widths = Some([248, 320]);
+    let bot = &mut s.bots[1];
+    let ws = bot.workspace_id.clone();
+    bot.name = Some("大皮".into());
+    bot.profile.display_name = "大皮".into();
+    bot.state = crate::rpc::BotStateSummary {
+        running: 1,
+        ..Default::default()
+    };
+    bot.active_runtime_binding = Some(crate::rpc::RuntimeBinding {
+        kind: "acp".into(),
+        acp_product_id: Some("antigravity-acp".into()),
+        instance_id: Some("antigravity-acp-default".into()),
+        model: Some("gemini-4-neon".into()),
+        effort: Some("xhigh".into()),
+        ..Default::default()
+    });
+    bot.preview = "正在执行 11 步 CLI-First 任务书巡检…".into();
+    let logical = bot.logical_conversation_id.clone();
+    let thread = s.conversations.entry(ws.clone()).or_default();
+    thread.loaded = true;
+    thread.logical_conversation_id = logical.clone();
+    thread.active_runtime = bot.active_runtime_binding.clone();
+    thread.draft_attachments.clear();
+    thread.draft_quote = None;
+    thread.messages = crate::rpc::decode_read_conversation(
+        serde_json::from_value(json!({
+            "ok": true,
+            "messages": [
+                {
+                    "id": "r45h-u1",
+                    "inputId": "r45h-u1",
+                    "kind": "user_input",
+                    "createdAt": "2026-12-26T00:39:00Z",
+                    "content": "继续清理一下任务书"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .messages
+    .into();
+    // Seed a shadow `processing:` row BEFORE merging the live 11-step ACP activity to
+    // prove visually at 2x Retina that `merge_bot_activity` + `display_rows` deduplicate
+    // strictly to ONE `[Antigravity icon] 正在处理…` above `● 11 步 查看过程记录 >`.
+    thread.messages.push(crate::rpc::ConversationMessage {
+        id: "processing:r45h-u1".into(),
+        role: crate::rpc::ConversationRole::Assistant,
+        content: String::new(),
+        streaming: true,
+        delivery_state: crate::rpc::DeliveryReceiptState::Responding,
+        ..Default::default()
+    });
+    let segments: Vec<serde_json::Value> = (1..=11)
+        .map(|i| {
+            let cmd = match i {
+                1 => "peer matter list --json".to_owned(),
+                11 => "peer worktree list --json".to_owned(),
+                n => format!("peer matter read {} --json", 78 + n),
+            };
+            json!({
+                "kind": "tool",
+                "id": format!("r45h-step-{i}"),
+                "name": cmd,
+                "status": if i == 11 { "running" } else { "completed" },
+                "durationMs": 95 + i * 28,
+                "trace": {
+                    "verb": "bash",
+                    "commandPreview": cmd,
+                }
+            })
+        })
+        .collect();
+    crate::state::merge_bot_activity(
+        s,
+        crate::rpc::BotActivityNotification::from_params(&json!({
+            "workspaceId": ws,
+            "status": "active",
+            "activity": {
+                "turnId": "r45h-live-turn",
+                "conversationId": logical,
+                "phase": "thinking",
+                "revision": 11,
+                "elapsedMs": 18400,
+                "replyText": "",
+                "replyTo": ["r45h-u1"],
+                "segments": segments,
+                "runtimeContextUsage": { "used": 14800, "size": 1000000 }
+            }
+        }))
+        .unwrap(),
+    );
 }
 
 fn prepare_r45g_mainchat_queued_tray(s: &mut crate::state::RuntimeSnapshot, dir: &Path) {
