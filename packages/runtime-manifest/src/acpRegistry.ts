@@ -101,7 +101,7 @@ const CAPABILITIES = {
   modelCatalog: true,
   usageAccounting: true,
   mcpInjection: true,
-  managedCliControl: false,
+  managedCliControl: true,
   nativeBrowser: false,
 };
 

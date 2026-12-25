@@ -172,31 +172,125 @@ pub async fn request_managed(name: &str, arguments: Value) -> Result<Value, Valu
 pub async fn managed_discovery(help: Option<&str>) -> Result<Value, Value> {
     managed_transport(None, help).await
 }
+#[cfg(unix)]
+enum UnixFrameOutcome {
+    Response { status: u16, body: bytes::Bytes },
+    ConnectRefusedOrBlocked,
+    Timeout,
+    TransportError,
+}
+
+#[cfg(unix)]
+async fn post_unix_socket_frame(
+    socket_path: &std::path::Path,
+    token: &str,
+    frame: &Value,
+    timeout_secs: u64,
+) -> UnixFrameOutcome {
+    use http::{Method, Request, header};
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use std::time::Duration;
+
+    let deadline = Duration::from_secs(timeout_secs);
+    let stream = match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::UnixStream::connect(socket_path),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
+            return match err.kind() {
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound => {
+                    UnixFrameOutcome::ConnectRefusedOrBlocked
+                }
+                _ => UnixFrameOutcome::TransportError,
+            };
+        }
+        Err(_) => return UnixFrameOutcome::Timeout,
+    };
+
+    let Ok(Ok((mut sender, conn))) = tokio::time::timeout(
+        Duration::from_secs(5),
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+    )
+    .await
+    else {
+        return UnixFrameOutcome::TransportError;
+    };
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = bytes::Bytes::from(frame.to_string());
+    let Ok(req) = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Full::new(payload))
+    else {
+        conn_task.abort();
+        return UnixFrameOutcome::TransportError;
+    };
+    let outcome = match tokio::time::timeout(deadline, async {
+        let resp = sender.send_request(req).await.ok()?;
+        let status = resp.status().as_u16();
+        let body = resp.into_body().collect().await.ok()?.to_bytes();
+        Some((status, body))
+    })
+    .await
+    {
+        Ok(Some((status, body))) => UnixFrameOutcome::Response { status, body },
+        Ok(None) => UnixFrameOutcome::TransportError,
+        Err(_) => UnixFrameOutcome::Timeout,
+    };
+    conn_task.abort();
+    outcome
+}
+
 async fn managed_transport(
     call: Option<(&str, Value)>,
     help: Option<&str>,
 ) -> Result<Value, Value> {
     use peer_protocol::orchestration::failure;
     let denied = || failure("PERMISSION_DENIED");
-    let endpoint = std::env::var("PEER_CONTROL_MCP_ENDPOINT").map_err(|_| denied())?;
-    let token = std::env::var("PEER_CONTROL_MCP_TOKEN").map_err(|_| denied())?;
-    if endpoint
-        .strip_prefix("http://127.0.0.1:")
-        .and_then(|s| s.strip_suffix("/mcp"))
-        .and_then(|s| s.parse::<u16>().ok())
-        .is_none()
-        || token.is_empty()
-    {
+    let token = std::env::var("PEER_CONTROL_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var("PEER_CONTROL_MCP_TOKEN")
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
+        .ok_or_else(denied)?;
+    let endpoint = std::env::var("PEER_CONTROL_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var("PEER_CONTROL_MCP_ENDPOINT")
+                .ok()
+                .filter(|v| !v.is_empty())
+        });
+    let valid_endpoint = endpoint.filter(|ep| {
+        ep.strip_prefix("http://127.0.0.1:")
+            .and_then(|s| s.strip_suffix("/mcp"))
+            .and_then(|s| s.parse::<u16>().ok())
+            .is_some()
+    });
+    #[cfg(unix)]
+    let socket_path = std::env::var("PEER_CONTROL_SOCKET")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute());
+    #[cfg(not(unix))]
+    let socket_path: Option<std::path::PathBuf> = None;
+
+    if valid_endpoint.is_none() && socket_path.is_none() {
         return Err(denied());
     }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|_| denied())?;
-    let mut result = Value::Null;
     let mut frames = vec![
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","peerHelp":help}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
@@ -217,39 +311,96 @@ async fn managed_transport(
     } else {
         frames.truncate(1);
     }
+
+    let mut result = Value::Null;
+    #[cfg(unix)]
+    let mut use_unix = socket_path.is_some();
+    #[cfg(not(unix))]
+    let use_unix = false;
+
+    let mut http_client: Option<reqwest::Client> = None;
     for frame in frames {
-        let response = client
-            .post(&endpoint)
-            .timeout(std::time::Duration::from_secs(if frame["id"] == 2 {
-                315
-            } else {
-                10
-            }))
-            .bearer_auth(&token)
-            .json(&frame)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    failure("RPC_TIMEOUT")
+        let timeout_secs = if frame["id"] == 2 { 315 } else { 10 };
+        #[cfg(unix)]
+        let mut unix_done = false;
+        #[cfg(unix)]
+        if use_unix && let Some(ref sock) = socket_path {
+            match post_unix_socket_frame(sock, &token, &frame, timeout_secs).await {
+                UnixFrameOutcome::Response { status, body } => {
+                    if !(200..300).contains(&status) {
+                        return Err(if matches!(status, 401 | 403) {
+                            denied()
+                        } else {
+                            failure("HOST_UNAVAILABLE")
+                        });
+                    }
+                    if frame.get("id").is_some() {
+                        result = serde_json::from_slice(&body)
+                            .map_err(|_| failure("HOST_UNAVAILABLE"))?;
+                    }
+                    unix_done = true;
+                }
+                UnixFrameOutcome::ConnectRefusedOrBlocked if valid_endpoint.is_some() => {
+                    use_unix = false;
+                }
+                UnixFrameOutcome::Timeout => return Err(failure("RPC_TIMEOUT")),
+                UnixFrameOutcome::ConnectRefusedOrBlocked | UnixFrameOutcome::TransportError => {
+                    return Err(failure("HOST_UNAVAILABLE"));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let unix_done = false;
+
+        if !unix_done {
+            let Some(ref endpoint) = valid_endpoint else {
+                return Err(failure("HOST_UNAVAILABLE"));
+            };
+            let client = match &http_client {
+                Some(c) => c,
+                None => {
+                    let built = reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .connect_timeout(std::time::Duration::from_secs(5))
+                        .timeout(std::time::Duration::from_secs(10))
+                        .build()
+                        .map_err(|_| denied())?;
+                    http_client.insert(built)
+                }
+            };
+            let response = client
+                .post(endpoint)
+                .timeout(std::time::Duration::from_secs(timeout_secs))
+                .bearer_auth(&token)
+                .json(&frame)
+                .send()
+                .await
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        failure("RPC_TIMEOUT")
+                    } else {
+                        failure("HOST_UNAVAILABLE")
+                    }
+                })?;
+            if !response.status().is_success() {
+                return Err(if matches!(response.status().as_u16(), 401 | 403) {
+                    denied()
                 } else {
                     failure("HOST_UNAVAILABLE")
-                }
-            })?;
-        if !response.status().is_success() {
-            return Err(if matches!(response.status().as_u16(), 401 | 403) {
-                denied()
-            } else {
-                failure("HOST_UNAVAILABLE")
-            });
+                });
+            }
+            if frame.get("id").is_none() {
+                continue;
+            }
+            result = response
+                .json()
+                .await
+                .map_err(|_| failure("HOST_UNAVAILABLE"))?;
         }
         if frame.get("id").is_none() {
             continue;
         }
-        result = response
-            .json()
-            .await
-            .map_err(|_| failure("HOST_UNAVAILABLE"))?;
         if let Some(code) = result["error"]["message"].as_str() {
             return Err(match code {
                 "INVALID_ARGUMENTS" => failure("INVALID_INPUT"),

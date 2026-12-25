@@ -406,6 +406,13 @@ fn admit_acp_tool_with_roots(
     {
         return deny("protected_command_denied");
     }
+    if crate::harness::managed_cli::admits_acp_managed_peer_cli(
+        permissions.translator() == RuntimePermissionTranslator::ReadOnly,
+        matches!(class, AcpClass::Execute),
+        tool,
+    ) {
+        return AcpAdmission::Allow;
+    }
     if let Some(schema_dir) = schema_dir
         && is_control_schema_read(workspace, tool, schema_dir, |name| {
             crate::harness::launch_resources::allows_control_tool(&format!(

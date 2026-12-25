@@ -5,8 +5,12 @@ pub fn managed() -> bool {
     [
         "PEER_RUNTIME_CONTAINMENT_ID",
         "PEER_CLI_BIN",
+        "PEER_CLI_COMMAND",
         "PEER_CONTROL_MCP_TOKEN",
+        "PEER_CONTROL_TOKEN",
         "PEER_CONTROL_MCP_ENDPOINT",
+        "PEER_CONTROL_URL",
+        "PEER_CONTROL_SOCKET",
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some())

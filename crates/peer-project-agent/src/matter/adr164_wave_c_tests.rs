@@ -1122,7 +1122,7 @@ async fn r07e_2_partial_execution_with_approval_denial_no_auto_rerun() {
     assert_eq!(
         perm.prompts.len(),
         1,
-        "only the ordinary write may request approval"
+        "only the ordinary write requests approval; destructive rm -rf stays hard-denied"
     );
     assert!(ws.join("step1.ok").exists());
 
@@ -1423,20 +1423,21 @@ fn r07e_4_five_engine_writable_zero_tool_execution_warning() {
     }
 }
 
-/// ADR 156 §5: unverified native Bash stays unavailable in Ask and Session
-/// + `RestrictedLocal` & protected-command 100% hard lockdown.
+/// Non-ReadOnly Claude Code enables native `Bash` behind the Core PreToolUse
+/// approval bridge while keeping `RestrictedLocal` and protected commands locked down.
 #[test]
 fn r07e_5_claude_permission_matrix_and_restricted_lockdown() {
     for tier in [
         RuntimePermissionTranslator::Ask,
         RuntimePermissionTranslator::AutoWorkspace,
+        RuntimePermissionTranslator::FullAccess,
     ] {
         let perms = tier.claude();
         assert_eq!(perms.permission_mode, "dontAsk");
         assert_eq!(perms.allowed_tools, "");
-        assert!(!perms.tools.split(',').any(|t| t == "Bash"), "{tier:?}");
+        assert!(perms.tools.split(',').any(|t| t == "Bash"), "{tier:?}");
         assert!(
-            perms.disallowed_tools.split(',').any(|t| t == "Bash"),
+            !perms.disallowed_tools.split(',').any(|t| t == "Bash"),
             "{tier:?}"
         );
         assert!(
@@ -1570,20 +1571,18 @@ async fn r07e_5_claude_ask_session_restricted_realtime_bash_approval_e2e() {
             .await
             .unwrap();
         assert_eq!(outcome.status, "completed", "{}", outcome.stop);
-        // All three requests must be denied before a user prompt.
-        assert_eq!(perm.prompts.len(), 0, "{:?}", perm.prompts);
-        assert!(!ws.join("bash-ok.sentinel").exists());
+        // Approved Bash runs, denied Bash is rejected, protected `cat .env` is hard-denied without prompt.
+        assert_eq!(perm.prompts.len(), 2, "{:?}", perm.prompts);
+        assert!(ws.join("bash-ok.sentinel").exists());
         assert!(!ws.join("bash-rej.sentinel").exists());
         assert!(!ws.join("bash-prot.sentinel").exists());
 
         let plan = sup.read_plan(plan_id).unwrap();
         let details = sup.inspect_candidate_details(&plan).unwrap();
         assert_eq!(details.evidence_facts.tool_call_count, 3);
-        assert_eq!(details.evidence_facts.denied_tool_count, 3);
+        assert_eq!(details.evidence_facts.denied_tool_count, 2);
         assert!(details.evidence_facts.command_samples.iter().any(|s| {
-            s.summary.contains("approved-bash")
-                && s.outcome == EvidenceCommandOutcome::Denied
-                && s.exit_code.is_none()
+            s.summary.contains("approved-bash") && s.outcome == EvidenceCommandOutcome::Ok
         }));
         assert!(
             details
@@ -1595,7 +1594,7 @@ async fn r07e_5_claude_ask_session_restricted_realtime_bash_approval_e2e() {
         );
     }
 
-    // Session grants cannot enable native Bash either.
+    // SessionLocal gates native Bash through the live Core approval bridge.
     set_access(&home, scope, LocalAccessLevel::SessionLocal);
     host.ensure_lease(scope).unwrap();
     {
@@ -1614,7 +1613,7 @@ async fn r07e_5_claude_ask_session_restricted_realtime_bash_approval_e2e() {
                     "title": "Claude SessionLocal Bash",
                     "goal": "WAVE_C_CLAUDE_SESSION_BASH",
                     "instruction": "WAVE_C_CLAUDE_SESSION_BASH",
-                    "doneMeans": ["Verify SessionLocal denies unverified Bash"],
+                    "doneMeans": ["Verify SessionLocal gates Bash through approval bridge"],
                     "taskKind": "ops",
                     "workspaceBinding": "in_place",
                     "accessMode": "workspace_write",
@@ -1644,10 +1643,10 @@ async fn r07e_5_claude_ask_session_restricted_realtime_bash_approval_e2e() {
         assert_eq!(outcome.status, "completed", "{}", outcome.stop);
         assert_eq!(
             perm.prompts.len(),
-            0,
-            "SessionLocal must deny unverified native Bash"
+            1,
+            "SessionLocal must gate native Bash via approval bridge"
         );
-        assert!(!ws.join("session-bash.sentinel").exists());
+        assert!(ws.join("session-bash.sentinel").exists());
     }
 
     // 3. RestrictedLocal (read_only): Bash is 100% hard-denied with 0 prompts!

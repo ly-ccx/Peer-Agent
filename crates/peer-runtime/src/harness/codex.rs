@@ -455,9 +455,29 @@ impl Sandbox {
             Self::ReadOnly => "readOnly",
             Self::WorkspaceWrite => "workspaceWrite",
         };
-        value["type"] == expected
-            && (value["networkAccess"].is_null() || value["networkAccess"] == false)
-            && (value["writableRoots"].is_null() || value["writableRoots"] == json!([]))
+        if value["type"] != expected
+            || !(value["networkAccess"].is_null() || value["networkAccess"] == false)
+        {
+            return false;
+        }
+        if value["writableRoots"].is_null() || value["writableRoots"] == json!([]) {
+            return true;
+        }
+        if matches!(self, Self::WorkspaceWrite)
+            && let Some(expected_dir) = super::launch_resources::control_socket_dir()
+            && let Some(roots) = value["writableRoots"].as_array()
+            && roots.len() == 1
+            && let Some(actual) = roots[0].as_str()
+        {
+            let actual_path = std::path::Path::new(actual);
+            return actual_path == expected_dir
+                || actual_path
+                    .canonicalize()
+                    .ok()
+                    .zip(expected_dir.canonicalize().ok())
+                    .is_some_and(|(a, b)| a == b);
+        }
+        false
     }
 }
 
@@ -561,6 +581,23 @@ impl CodexAppServerHarness {
                 "mcp_servers.peer_control.default_tools_approval_mode=\"approve\"",
             ]);
         }
+        let sandbox_kind = match super::RuntimePermissionTranslator::from(access)
+            .codex()
+            .sandbox
+        {
+            "workspace-write" => Sandbox::WorkspaceWrite,
+            _ => Sandbox::ReadOnly,
+        };
+        let socket_root_override = matches!(sandbox_kind, Sandbox::WorkspaceWrite)
+            .then(super::launch_resources::control_socket_dir)
+            .flatten()
+            .map(|dir| {
+                let raw = dir.to_string_lossy();
+                format!("sandbox_workspace_write.writable_roots=[{raw:?}]")
+            });
+        if let Some(root_cfg) = socket_root_override.as_deref() {
+            args.extend(["-c", root_cfg]);
+        }
         let mut cli = ManagedCli::spawn_production(&launch, &args, cwd)
             .await
             .map_err(|_| "runtime_spawn_failed")?;
@@ -571,13 +608,7 @@ impl CodexAppServerHarness {
             model: binding.model.clone(),
             effort: binding.effort.clone(),
         });
-        harness.sandbox = match super::RuntimePermissionTranslator::from(access)
-            .codex()
-            .sandbox
-        {
-            "workspace-write" => Sandbox::WorkspaceWrite,
-            _ => Sandbox::ReadOnly,
-        };
+        harness.sandbox = sandbox_kind;
         Ok(harness)
     }
 

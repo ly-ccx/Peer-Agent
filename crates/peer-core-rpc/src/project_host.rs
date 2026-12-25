@@ -966,10 +966,37 @@ impl ProjectHostRuntime {
         });
     }
 
-    pub(crate) fn is_workspace_generating(&self, workspace_id: &str) -> bool {
-        self.active_turns
+    pub(crate) fn is_main_chat_turn_active(
+        &self,
+        workspace_id: &str,
+        conversation_id: Option<&str>,
+    ) -> bool {
+        if self
+            .active_turns
             .lock()
             .is_ok_and(|turns| turns.contains_key(workspace_id))
+        {
+            return true;
+        }
+        if self.parked_turns.contains(workspace_id) {
+            return true;
+        }
+        if self
+            .host
+            .runner()
+            .activity_for(workspace_id)
+            .is_some_and(|act| act.finished_at.is_none())
+        {
+            return true;
+        }
+        peer_store::matter::v10::actor_for(&self.data_home)
+            .ok()
+            .and_then(|actor| {
+                actor
+                    .has_active_foreground_attempt(workspace_id, conversation_id)
+                    .ok()
+            })
+            .unwrap_or(false)
     }
 
     pub(crate) fn stop_active_workspace_turn(&self, workspace_id: &str) {
@@ -2233,16 +2260,37 @@ impl ProjectHostRuntime {
                     || report.wake_turns_run > 0
                     || !report.promoted_session_ids.is_empty()
                 {
-                    let _ = self
-                        .orphan_changes
-                        .send(OrphanSignal::TurnSettled(workspace_id.to_owned()));
+                    let turn_yielded = matches!(
+                        report.last_turn.as_ref().map(|t| &t.end),
+                        Some(peer_project_agent::TurnEndKind::Yielded)
+                    );
+                    let turn_still_active = turn_yielded
+                        || self.parked_turns.contains(workspace_id)
+                        || peer_store::matter::v10::actor_for(&self.data_home)
+                            .ok()
+                            .and_then(|actor| {
+                                actor
+                                    .has_active_foreground_attempt(workspace_id, conv_id)
+                                    .ok()
+                            })
+                            .unwrap_or(false);
+                    if !turn_still_active {
+                        let _ = self
+                            .orphan_changes
+                            .send(OrphanSignal::TurnSettled(workspace_id.to_owned()));
+                    }
                     self.emit_conversation_changed(workspace_id, conv_id);
                     self.emit_changed(vec![workspace_id.to_owned()]);
-                    crate::worker_delivery_rpc::drain_next_main_chat_queued_delivery(
-                        self,
-                        workspace_id,
-                        conv_id,
-                    );
+                    // NEVER settle `worker_delivery_heads` or drain the next queued
+                    // MainChat delivery on a mid-turn `Yielded` slice, parked approval,
+                    // or while an active foreground attempt is still running!
+                    if !turn_still_active {
+                        crate::worker_delivery_rpc::drain_next_main_chat_queued_delivery(
+                            self,
+                            workspace_id,
+                            conv_id,
+                        );
+                    }
                 } else if inbox_advanced {
                     // Policy-settlement events can be reconciled without a Bot response.
                     self.emit_changed(vec![workspace_id.to_owned()]);

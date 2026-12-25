@@ -797,6 +797,40 @@ impl MatterActor {
         })
     }
 
+    pub fn enqueue_main_chat_if_active(
+        &self,
+        cmd: crate::matter::v11::EnqueueDeliveryCmd,
+        logical_conversation_id: Option<String>,
+        hint_active_in_memory: bool,
+    ) -> std::result::Result<Option<crate::matter::v11::EnqueueDeliveryOutcome>, ActorError> {
+        self.write(Durability::Strong, move |conn| {
+            let out = crate::matter::v11::enqueue_main_chat_if_active(
+                conn,
+                &cmd,
+                logical_conversation_id.as_deref(),
+                hint_active_in_memory,
+            )
+            .map_err(ActorError::from_kernel)?;
+            Ok((out, false))
+        })
+    }
+
+    pub fn has_active_foreground_attempt(
+        &self,
+        workspace_id: &str,
+        logical_conversation_id: Option<&str>,
+    ) -> std::result::Result<bool, ActorError> {
+        let conn = self.ro_pool.acquire()?;
+        let res = crate::matter::v11::has_active_foreground_attempt(
+            &conn,
+            workspace_id,
+            logical_conversation_id,
+        )
+        .map_err(ActorError::from_kernel);
+        self.ro_pool.release(conn);
+        res
+    }
+
     pub fn try_settle_or_continue(
         &self,
         cmd: crate::matter::v11::SettleOrContinueCmd,

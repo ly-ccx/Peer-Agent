@@ -114,15 +114,15 @@ impl RuntimePermissionTranslator {
             tools: match self {
                 Self::ReadOnly => "Read,Glob,Grep,LS",
                 Self::Ask | Self::AutoWorkspace | Self::FullAccess => {
-                    "Read,Glob,Grep,LS,Write,Edit"
+                    "Read,Glob,Grep,LS,Write,Edit,Bash"
                 }
             },
-            // No verified launch ticket is available for native shell tools.
+            // Non-ReadOnly turns enable Bash strictly behind the Core PreToolUse hook
+            // (fast-passing pure managed `peer` CLI calls and gating all other shell
+            // commands through `ClaudeApprovalBridge`). `ReadOnly` locks down Bash.
             disallowed_tools: match self {
                 Self::ReadOnly => "Write,Edit,NotebookEdit,Bash,PowerShell",
-                Self::Ask | Self::AutoWorkspace | Self::FullAccess => {
-                    "NotebookEdit,Bash,PowerShell"
-                }
+                Self::Ask | Self::AutoWorkspace | Self::FullAccess => "NotebookEdit,PowerShell",
             },
             policy: self,
         }
@@ -197,7 +197,9 @@ impl ClaudePermissions {
     ) -> bool {
         matches!(
             self.policy,
-            RuntimePermissionTranslator::Ask | RuntimePermissionTranslator::AutoWorkspace
+            RuntimePermissionTranslator::Ask
+                | RuntimePermissionTranslator::AutoWorkspace
+                | RuntimePermissionTranslator::FullAccess
         ) && !command.trim().is_empty()
             && !crate::providers::tool_security::command_accesses_protected_with_attachments(
                 command,
@@ -337,8 +339,8 @@ mod tests {
                 LocalAccessLevel::AskBeforeLocal,
                 "workspace-write",
                 "on-request",
-                "Read,Glob,Grep,LS,Write,Edit",
-                "NotebookEdit,Bash,PowerShell",
+                "Read,Glob,Grep,LS,Write,Edit,Bash",
+                "NotebookEdit,PowerShell",
                 AskDecision,
             ),
             (
@@ -346,8 +348,8 @@ mod tests {
                 LocalAccessLevel::SessionLocal,
                 "workspace-write",
                 "on-request",
-                "Read,Glob,Grep,LS,Write,Edit",
-                "NotebookEdit,Bash,PowerShell",
+                "Read,Glob,Grep,LS,Write,Edit,Bash",
+                "NotebookEdit,PowerShell",
                 CheckGrant,
             ),
             (
@@ -355,8 +357,8 @@ mod tests {
                 LocalAccessLevel::FullLocal,
                 "workspace-write",
                 "on-request",
-                "Read,Glob,Grep,LS,Write,Edit",
-                "NotebookEdit,Bash,PowerShell",
+                "Read,Glob,Grep,LS,Write,Edit,Bash",
+                "NotebookEdit,PowerShell",
                 CheckGrant,
             ),
         ] {

@@ -30,25 +30,108 @@ fn next_delta_revision() -> u64 {
     QUEUE_DELTA_REV.fetch_add(1, Ordering::Relaxed)
 }
 
-fn resolve_workspace_engine(
+pub(crate) fn resolve_workspace_engine(
     host: &ProjectHostRuntime,
     workspace_id: &str,
+    conversation_id: Option<&str>,
 ) -> (DeliveryEngineKind, bool) {
-    let engine = host
-        .host()
-        .profiles()
-        .read(workspace_id)
-        .and_then(|p| p.runtime_binding)
-        .map(|b| match b.kind {
-            peer_protocol::runtime_harness::RuntimeKind::Peer => DeliveryEngineKind::Peer,
-            peer_protocol::runtime_harness::RuntimeKind::Codex => DeliveryEngineKind::Codex,
-            peer_protocol::runtime_harness::RuntimeKind::ClaudeCode => {
-                DeliveryEngineKind::ClaudeCode
-            }
-            peer_protocol::runtime_harness::RuntimeKind::Acp => DeliveryEngineKind::Acp,
+    let map_kind = |kind: peer_protocol::runtime_harness::RuntimeKind| match kind {
+        peer_protocol::runtime_harness::RuntimeKind::Peer => DeliveryEngineKind::Peer,
+        peer_protocol::runtime_harness::RuntimeKind::Codex => DeliveryEngineKind::Codex,
+        peer_protocol::runtime_harness::RuntimeKind::ClaudeCode => DeliveryEngineKind::ClaudeCode,
+        peer_protocol::runtime_harness::RuntimeKind::Acp => DeliveryEngineKind::Acp,
+    };
+    let conv_engine = conversation_id
+        .and_then(|cid| {
+            host.host()
+                .resolve_conversation_runtime_selection(workspace_id, cid)
+                .ok()
+        })
+        .map(|sel| map_kind(sel.binding.kind));
+    let engine = conv_engine
+        .or_else(|| {
+            host.host()
+                .profiles()
+                .read(workspace_id)
+                .and_then(|p| p.runtime_binding)
+                .map(|b| map_kind(b.kind))
         })
         .unwrap_or(DeliveryEngineKind::Peer);
     (engine, engine.default_mid_turn_steer())
+}
+
+pub(crate) fn queued_meta_to_submit_attachment(
+    meta: &peer_contract::worker_delivery::QueuedAttachmentMeta,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), Value::String(meta.id.clone()));
+    obj.insert("name".into(), Value::String(meta.name.clone()));
+    obj.insert("kind".into(), Value::String(meta.kind.clone()));
+    obj.insert(
+        "mimeType".into(),
+        Value::String(meta.mime_type.clone().unwrap_or_default()),
+    );
+    if let Some(size) = meta.size_bytes {
+        obj.insert("size".into(), Value::from(size));
+        obj.insert("sizeBytes".into(), Value::from(size));
+    }
+    if let Some(data_url) = meta.data_url.as_ref().filter(|s| !s.trim().is_empty()) {
+        obj.insert("dataUrl".into(), Value::String(data_url.clone()));
+    } else if let Some(path) = meta.path.as_ref().filter(|s| !s.trim().is_empty()) {
+        obj.insert("localPath".into(), Value::String(path.clone()));
+    }
+    Value::Object(obj)
+}
+
+pub(crate) fn hydrated_value_to_queued_meta(
+    val: &Value,
+) -> peer_contract::worker_delivery::QueuedAttachmentMeta {
+    let id = val
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let name = val
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("attachment")
+        .to_owned();
+    let kind = match val.get("kind").and_then(Value::as_str) {
+        Some("image") => "image".to_owned(),
+        _ => "file".to_owned(),
+    };
+    let mime_type = val
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let data_url = val
+        .get("dataUrl")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let path = if data_url.is_some() {
+        None
+    } else {
+        val.get("localPath")
+            .or_else(|| val.get("path"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let size_bytes = val
+        .get("sizeBytes")
+        .or_else(|| val.get("size"))
+        .and_then(Value::as_u64);
+    peer_contract::worker_delivery::QueuedAttachmentMeta {
+        id,
+        name,
+        kind,
+        mime_type,
+        path,
+        data_url,
+        size_bytes,
+    }
 }
 
 pub(crate) fn build_queue_delta(
@@ -117,7 +200,8 @@ pub(crate) fn sync_main_chat_head(
     let Ok(actor) = actor_for(host.host().data_home()) else {
         return;
     };
-    let (engine_kind, supports_mid_turn_steer) = resolve_workspace_engine(host, workspace_id);
+    let (engine_kind, supports_mid_turn_steer) =
+        resolve_workspace_engine(host, workspace_id, Some(conversation_id));
     let now_ms = chrono::Utc::now().timestamp_millis();
     let _ = actor.sync_delivery_head(SyncHeadCmd {
         scope: workspace_id.to_owned(),
@@ -148,12 +232,18 @@ pub(crate) fn drain_next_main_chat_queued_delivery(
     let conv_id = conversation_id
         .map(str::to_owned)
         .or_else(|| {
-            host.host()
-                .profiles()
-                .read(workspace_id)
-                .and_then(|p| p.agent_conversation_id)
+            host.host().profiles().read(workspace_id).and_then(|p| {
+                host.host()
+                    .logical_main(&p)
+                    .ok()
+                    .or(p.agent_conversation_id)
+            })
         })
         .unwrap_or_else(|| workspace_id.to_owned());
+    // Defense-in-depth: never drain queued deliveries while a foreground attempt is still active.
+    if host.is_main_chat_turn_active(workspace_id, Some(&conv_id)) {
+        return;
+    }
     let Ok(actor) = actor_for(host.host().data_home()) else {
         return;
     };
@@ -178,8 +268,12 @@ pub(crate) fn drain_next_main_chat_queued_delivery(
         match res {
             SettleOrContinueOutcome::ContinueWithClaimed { claimed, .. } => {
                 if let Some(first) = claimed.first() {
-                    let attachments: Vec<Value> =
+                    let parsed_metas: Vec<peer_contract::worker_delivery::QueuedAttachmentMeta> =
                         serde_json::from_str(&first.attachments_json).unwrap_or_default();
+                    let attachments: Vec<Value> = parsed_metas
+                        .iter()
+                        .map(queued_meta_to_submit_attachment)
+                        .collect();
                     let req = SubmitInputRequest {
                         workspace_id,
                         input_id: &first.delivery_id,
@@ -235,9 +329,13 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
     let req: WorkerSendRequest = serde_json::from_value(params)
         .map_err(|e| RpcError::invalid_params(format!("invalid worker.delivery.send: {e}")))?;
 
-    // For MainChat targets, ensure the delivery head reflects active generation state.
+    // For MainChat targets, ensure the delivery head reflects active generation state
+    // (including in-flight `active_turns`, `parked_turns`, unfinished runner activity,
+    // AND persisted active `turn_attempts` across yielded/suspended slices).
     if req.target_kind == WorkerDeliveryTargetKind::MainChat {
-        let running = ctx.project_host.is_workspace_generating(&req.workspace_id);
+        let running = ctx
+            .project_host
+            .is_main_chat_turn_active(&req.workspace_id, Some(&req.target_id));
         sync_main_chat_head(
             &ctx.project_host,
             &req.workspace_id,
@@ -292,7 +390,7 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
                 let attachments: Vec<Value> = req
                     .attachments
                     .iter()
-                    .filter_map(|a| serde_json::to_value(a).ok())
+                    .map(queued_meta_to_submit_attachment)
                     .collect();
                 let submit = SubmitInputRequest {
                     workspace_id: &req.workspace_id,

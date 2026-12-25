@@ -76,9 +76,15 @@ async function fixture(trace, binary) {
       else if(['session/new','session/resume','session/load'].includes(method)){
         session=p.sessionId??randomUUID();
         servers=p.mcpServers;
-        assert.ok(!process.env.PEER_CLI_BIN);
         control=servers?.length ? await discover(servers[0]) : null;
-        record({method,servers:servers?.length,alias:!!process.env.PEER_CLI_BIN});
+        record({
+          method,
+          servers:servers?.length,
+          alias:!!process.env.PEER_CLI_BIN,
+          cliCmd:!!process.env.PEER_CLI_COMMAND,
+          socket:!!process.env.PEER_CONTROL_SOCKET,
+          token:!!process.env.PEER_CONTROL_TOKEN,
+        });
         reply(catalog());
       } else if(method==='session/set_config_option'){
         if(p.configId==='effort')level=p.value;
@@ -88,52 +94,70 @@ async function fixture(trace, binary) {
         let answer='Local fixture finished.';
         if(control && text.includes('[gate:thin]')){
           assert.equal(servers.length,1);
+          assert.ok(!process.env.PEER_CLI_BIN);
           record({G04:await checkThin(control)});
-        } else if(control) {
-          assert.equal(servers.length,1);
-          const {names:wires,rpc}=control;
-          const call=async (name,args={})=>{
-            const {result}=await rpc('tools/call',{name,arguments:args});
-            assert.ok(!result?.isError && result?.structuredContent?.evidenceRef,JSON.stringify([name,result?.structuredContent?.error]));
-            assert.deepEqual(JSON.parse(result.content[0].text),result.structuredContent);
-            return result.structuredContent.output;
+        } else if(!control && process.env.PEER_CLI_BIN) {
+          assert.equal(servers.length, 0, 'CliFirst must mount 0 peer_control MCP servers');
+          assert.ok(process.env.PEER_CLI_COMMAND, 'PEER_CLI_COMMAND required in CliFirst');
+          assert.ok(process.env.PEER_CONTROL_TOKEN, 'PEER_CONTROL_TOKEN required in CliFirst');
+          if (process.platform !== 'win32') {
+            assert.ok(process.env.PEER_CONTROL_SOCKET, 'PEER_CONTROL_SOCKET required on Unix');
+          }
+          const runCli = (cliArgs, stdinJson) => {
+            const res = spawnSync(process.env.PEER_CLI_BIN, [...cliArgs, '--json'], {
+              cwd: process.cwd(),
+              env: process.env,
+              input: stdinJson === undefined ? undefined : JSON.stringify(stdinJson),
+              encoding: 'utf8',
+            });
+            return { status: res.status, out: res.stdout, err: res.stderr };
           };
-          assert.ok(!wires.includes('browser_use')&&!wires.includes('computer_use'));
-          assert.ok(!text.includes('Use the managed peer CLI'));
-          assert.ok(wires.includes('matter_read'));
-          record({G02:true,G03:servers.length,G10:'FullMcp',commands:wires.length,pid:process.pid});
-          if(wires.includes('matter_submit')){
-            assert.ok(!wires.includes('matter_dispatch'));
-            const read=await call('matter_read',{include_spec:true});
-            let content=read.specContent, page=read;
+          const ctxRes = runCli(['agent-context']);
+          assert.equal(ctxRes.status, 0, ctxRes.out + ctxRes.err);
+          const ctxData = JSON.parse(ctxRes.out).data;
+          const wires = (ctxData.commands ?? []).map(c => c.wire ?? c.mcp ?? c.name ?? c);
+          assert.ok(!wires.includes('browser_use') && !wires.includes('computer_use'));
+          assert.ok(text.includes('<peer_cli>'), 'CliFirst must inject <peer_cli> context');
+          record({G02:true,G03:servers.length,G10:'CliFirst',commands:wires.length,pid:process.pid,socket:!!process.env.PEER_CONTROL_SOCKET});
+          if(text.includes('Read the specification and submit a report.')){
+            const readRes = runCli(['matter', 'read', '--json-stdin'], { include_spec: true });
+            assert.equal(readRes.status, 0, readRes.out + readRes.err);
+            let page = JSON.parse(readRes.out).data.output ?? JSON.parse(readRes.out).data;
+            let content = page.specContent;
             while(page.specTruncated){
-              page=await call('matter_read',{include_spec:true,spec_offset:page.specNextOffset});
-              content+=page.specContent;
+              const nextRes = runCli(['matter', 'read', '--json-stdin'], { include_spec: true, spec_offset: page.specNextOffset });
+              assert.equal(nextRes.status, 0, nextRes.out + nextRes.err);
+              page = JSON.parse(nextRes.out).data.output ?? JSON.parse(nextRes.out).data;
+              content += page.specContent;
             }
-            record({length:Buffer.byteLength(content),prefix:content.slice(0,85),end:content.slice(-40),has:content.includes(spec),keys:Object.keys(read)});
+            record({length:Buffer.byteLength(content),prefix:content.slice(0,85),end:content.slice(-40),has:content.includes(spec),keys:Object.keys(page)});
             assert.ok(content.includes(spec));
             writeFileSync(join(process.cwd(),'report.md'),'Verified specification.');
             const report='完整交付\r\n'+fragment;
-            await call('matter_submit',{operation_id:'gate-submit',short_summary:'Fixture report',report_body:report});
-            record({submitted:read.matterId,specSha:sha(spec),reportSha:sha(report)});
+            const subRes = runCli(['matter', 'submit', '--json-stdin'], {operation_id:'gate-submit',short_summary:'Fixture report',report_body:report});
+            assert.equal(subRes.status, 0, subRes.out + subRes.err);
+            record({submitted:page.matterId,specSha:sha(spec),reportSha:sha(report)});
             answer='Fixture report submitted.';
           } else if(text.lastIndexOf('[gate:dispatch]')>text.lastIndexOf('[gate:resolve]')){
-            assert.ok(wires.includes('matter_dispatch'));
-            assert.ok(text.includes('matter_dispatch'));
-            const invalid=await rpc('tools/call',{name:'matter_dispatch',arguments:{operation_id:'gate-invalid',title:'Test',goal:'Verify',done_means:['Checked'],spec_body:'a'.repeat(32769)}});
-            assert.ok(invalid.error || invalid.result?.isError);
+            const invalid = runCli(['matter', 'dispatch', '--json-stdin'], {operation_id:'gate-invalid',title:'Test',goal:'Verify',done_means:['Checked'],spec_body:'a'.repeat(32769)});
+            assert.notEqual(invalid.status, 0);
             const data={title:'Local control verification',goal:'Read and report',done_means:['Report submitted'],
               spec_body:spec,instruction:'Read the specification and submit a report.',access_mode:'workspace_write',
               workspace_binding:'git_worktree',
               runtime_spec:{instance_id:'gate-acp',model,effort:'high'}};
-            const dispatch=await call('matter_dispatch',{...data,operation_id:'gate-dispatch'});
+            const dispRes = runCli(['matter', 'dispatch', '--json-stdin'], {...data,operation_id:'gate-dispatch'});
+            assert.equal(dispRes.status, 0, dispRes.out + dispRes.err);
+            const dispatch = JSON.parse(dispRes.out).data.output ?? JSON.parse(dispRes.out).data;
             assert.ok(dispatch.matterId,JSON.stringify(Object.keys(dispatch)));
             record({dispatch:dispatch.matterId});
           } else if(text.includes('[gate:resolve]')){
             const matter_id=text.match(/\[gate:resolve\] (\S+)/)[1];
-            const read=await call('matter_read',{matter_id,include_report:true});
+            const readRes = runCli(['matter', 'read', '--json-stdin'], {matter_id,include_report:true});
+            assert.equal(readRes.status, 0, readRes.out + readRes.err);
+            const read = JSON.parse(readRes.out).data.output ?? JSON.parse(readRes.out).data;
             assert.ok(read.reportContent?.includes('完整交付'));
-            await call('matter_resolve',{operation_id:'gate-resolve',matter_id,expected_revision:read.revision,outcome:'done',summary:'Verified report'});
+            const resRes = runCli(['matter', 'resolve', '--json-stdin'], {operation_id:'gate-resolve',matter_id,expected_revision:read.revision,outcome:'done',summary:'Verified report'});
+            assert.equal(resRes.status, 0, resRes.out + resRes.err);
             record({resolved:matter_id});
           }
         } else record({noControl:true});
@@ -183,7 +207,7 @@ async function integrated(binary,box,env){
     assert.ok(rows().some(r=>r.G04));
     const launches=rows().filter(r=>r.G02);
     assert.ok(launches.length>=3 && new Set(launches.map(r=>r.pid)).size===launches.length);
-    emit({G01:"authenticated OpenCode 2.6.7 FullMcp",G09: matterId, distinctProcesses:launches.length});
+    emit({G01:"authenticated OpenCode 2.6.7 CliFirst (0 peer_control MCP)",G09: matterId, distinctProcesses:launches.length});
     await accessLevel(project,'full_local');
     mkdirSync(join(env.HOME,'.claude'),{recursive:true});
     for (const engine of ['claude','codex']){
@@ -201,8 +225,11 @@ async function integrated(binary,box,env){
       }
       const mount=rows().findLast(row=>row.native===engine&&row.turn);
       assert.ok(mount,engine);
-      assert.equal(mount.mcp,true);
-      assert.equal(mount.cli,false);
+      assert.equal(mount.mcp,false, `${engine} must mount 0 peer_control MCP tools in CliFirst`);
+      assert.equal(mount.cli,true, `${engine} must inject managed peer CLI in CliFirst`);
+      if (process.platform !== 'win32') {
+        assert.equal(mount.socket,true, `${engine} must inject PEER_CONTROL_SOCKET on Unix`);
+      }
     }
   } finally {
     await core.shutdown();
@@ -319,7 +346,39 @@ async function transport(binary,box,env){
     const elapsed=performance.now()-started;
     assert.ok(elapsed>12000 && peak===2);
     assert.deepEqual([...exitCodes].sort(),[0,1,2,3,4,5]);
-    emit({G05:sha(spec),bytes:Buffer.byteLength(spec),G06:diagnostic.details,exitCodes:[...exitCodes].sort(),G07:'foreign token rejected',G08:{elapsed,peak,replayed:0}});
+    // Verify pure Unix Domain Socket transport (`PEER_CONTROL_SOCKET` alone, NO loopback URL!)
+    if (process.platform !== 'win32') {
+      const sockPath = join(box, 'ctl-test.sock');
+      const udsServer = createServer(async(req, res) => {
+        if (req.headers.authorization !== 'Bearer ' + token) return res.writeHead(403).end();
+        let raw = '';
+        req.setEncoding('utf8');
+        for await (const chunk of req) raw += chunk;
+        const { method, params, id } = JSON.parse(raw);
+        if (method === 'initialize') {
+          return res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: '2025-06-18', peerCommands: ['matter_list'], peerInputRoot: box } }));
+        }
+        if (!id) return res.writeHead(202).end();
+        assert.equal(method, 'tools/call');
+        assert.equal(params.name, 'matter_list');
+        return res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { structuredContent: { ok: true, transport: 'uds', items: [] } } }));
+      });
+      await new Promise(resolve => udsServer.listen(sockPath, resolve));
+      try {
+        const udsRes = spawnSync(binary, ['matter', 'list', '--json'], {
+          cwd: box,
+          env: { ...env, PEER_CONTROL_SOCKET: sockPath, PEER_CONTROL_TOKEN: token },
+          encoding: 'utf8',
+        });
+        assert.equal(udsRes.status, 0, udsRes.stdout + udsRes.stderr);
+        const udsJson = JSON.parse(udsRes.stdout);
+        assert.equal(udsJson.data?.transport, 'uds', udsRes.stdout);
+      } finally {
+        udsServer.closeAllConnections();
+        udsServer.close();
+      }
+    }
+    emit({G05:sha(spec),bytes:Buffer.byteLength(spec),G06:diagnostic.details,exitCodes:[...exitCodes].sort(),G07:'foreign token rejected',G08:{elapsed,peak,replayed:0},udsOnlyVerified:process.platform !== 'win32'});
   }finally{server.closeAllConnections();server.close();}
 }
 
@@ -385,7 +444,7 @@ else if(process.argv[2]==='--native'){
   else {
     const mcp=args.includes('--mcp-config')||args.some(a=>a.includes('mcp_servers.peer_control.'));
     const turn=engine==='claude'?args.includes('--settings'):args[0]==='app-server'&&!args.includes('generate-json-schema');
-    appendFileSync(trace,JSON.stringify({native:engine,turn,flags:args.filter(a=>a.startsWith('--')).map(a=>a.split('=')[0]),cli:!!process.env.PEER_CLI_BIN,mcp})+'\n');
+    appendFileSync(trace,JSON.stringify({native:engine,turn,flags:args.filter(a=>a.startsWith('--')).map(a=>a.split('=')[0]),cli:!!process.env.PEER_CLI_BIN,cliCmd:!!process.env.PEER_CLI_COMMAND,socket:!!process.env.PEER_CONTROL_SOCKET,mcp})+'\n');
     if (mcp) {
       const url=engine==='claude'?JSON.parse(args[args.indexOf('--mcp-config')+1]).mcpServers.peer_control.url:
         JSON.parse(args.find(a=>a.startsWith('mcp_servers.peer_control.url=')).split('=').slice(1).join('='));

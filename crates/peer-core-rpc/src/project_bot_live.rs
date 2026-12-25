@@ -971,9 +971,9 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
             return Ok(ok_fail("MATTER_RUN_UNAVAILABLE"));
         }
     }
-    if params.get("browserSelection").is_some()
-        || input_id.starts_with(peer_protocol::browser::ATTACH_INPUT_PREFIX)
-    {
+    let is_browser_attach = params.get("browserSelection").is_some()
+        || input_id.starts_with(peer_protocol::browser::ATTACH_INPUT_PREFIX);
+    if is_browser_attach {
         if !ctx.daemon_runtime() {
             return Ok(ok_fail("DAEMON_NOT_EXECUTION_HOST"));
         }
@@ -1015,6 +1015,99 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
             return Ok(ok_fail("BROWSER_ATTACH_SELECTION_EXPIRED"));
         }
     }
+    let conversation_id = match params.get("conversationId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if matter_id.is_none() && is_valid_workspace_id(id) => {
+            Some(id.as_str())
+        }
+        _ => return Ok(ok_fail("INVALID_INPUT")),
+    };
+    // ADR 175 single-source anti-reordering gate: when MainChat already has an
+    // active foreground turn in progress, atomically divert ordinary user inputs
+    // into `v11 worker_deliveries` (`排队消息` tray) instead of writing a premature
+    // `排队中` user bubble into `timeline_outbox`.
+    if matter_id.is_none()
+        && answer_to.is_none()
+        && !is_browser_attach
+        && runtime_override.is_none()
+        && (!text.trim().is_empty() || !attachments.is_empty())
+    {
+        let target_conv_id = conversation_id
+            .map(str::to_owned)
+            .or_else(|| {
+                host.profiles()
+                    .read(workspace_id)
+                    .and_then(|p| host.logical_main(&p).ok().or(p.agent_conversation_id))
+            })
+            .unwrap_or_else(|| workspace_id.to_owned());
+        let hint_active = ctx
+            .project_host
+            .is_main_chat_turn_active(workspace_id, Some(&target_conv_id));
+        if let Ok(actor) = peer_store::matter::v10::actor_for(host.data_home()) {
+            let queued_atts: Vec<_> = attachments
+                .iter()
+                .map(crate::worker_delivery_rpc::hydrated_value_to_queued_meta)
+                .collect();
+            let attachments_json =
+                serde_json::to_string(&queued_atts).unwrap_or_else(|_| "[]".to_owned());
+            let (engine_kind, supports_mid_turn_steer) =
+                crate::worker_delivery_rpc::resolve_workspace_engine(
+                    &ctx.project_host,
+                    workspace_id,
+                    Some(&target_conv_id),
+                );
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if let Ok(Some(
+                peer_store::matter::v11::EnqueueDeliveryOutcome::QueuedForNextTurn { .. }
+                | peer_store::matter::v11::EnqueueDeliveryOutcome::QueuedTurnBoundary { .. }
+                | peer_store::matter::v11::EnqueueDeliveryOutcome::Deduped { .. },
+            )) = actor.enqueue_main_chat_if_active(
+                peer_store::matter::v11::EnqueueDeliveryCmd {
+                    delivery_id: input_id.clone(),
+                    scope: workspace_id.to_owned(),
+                    target_kind: peer_store::matter::v11::DeliveryTargetKind::MainChat,
+                    target_id: target_conv_id.clone(),
+                    matter_id: None,
+                    run_id: None,
+                    session_id: Some(target_conv_id.clone()),
+                    sender_kind: peer_store::matter::v11::DeliverySenderKind::User,
+                    sender_ref: format!("owner:{surface}"),
+                    intent: peer_store::matter::v11::DeliveryIntent::Followup,
+                    body_text: text.to_owned(),
+                    attachments_json,
+                    engine_kind,
+                    supports_mid_turn_steer,
+                    ack_unknown_risk: false,
+                    interrupt_requested: false,
+                    write_mode: false,
+                    claim_owner: format!("submit_input:{}", std::process::id()),
+                    claim_ttl_ms: 120_000,
+                    now_ms,
+                },
+                Some(target_conv_id.clone()),
+                hint_active,
+            ) {
+                crate::worker_delivery_rpc::emit_queue_delta(
+                    &ctx.project_host,
+                    workspace_id,
+                    peer_contract::worker_delivery::WorkerDeliveryTargetKind::MainChat,
+                    &target_conv_id,
+                );
+                return Ok(json!({
+                    "ok": true,
+                    "inputId": input_id,
+                    "status": "queued_for_next_turn",
+                    "delivery": "queued_for_next_turn",
+                    "queued": true,
+                    "input": {
+                        "inputId": input_id,
+                        "text": text,
+                        "status": "queued_for_next_turn",
+                    },
+                }));
+            }
+        }
+    }
     let input_request = SubmitInputRequest {
         workspace_id,
         input_id: &input_id,
@@ -1029,13 +1122,6 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         history_ref: None,
         history_snapshot_id: None,
         history_confirmed: None,
-    };
-    let conversation_id = match params.get("conversationId") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(id)) if matter_id.is_none() && is_valid_workspace_id(id) => {
-            Some(id.as_str())
-        }
-        _ => return Ok(ok_fail("INVALID_INPUT")),
     };
     if let Some(id) = matter_id {
         if params["inputId"]

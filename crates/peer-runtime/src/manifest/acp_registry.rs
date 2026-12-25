@@ -239,7 +239,7 @@ fn normalize(
             model_catalog: true,
             usage_accounting: true,
             mcp_injection: true,
-            managed_cli_control: false,
+            managed_cli_control: true,
             native_browser: false,
         },
         managed_install: None,

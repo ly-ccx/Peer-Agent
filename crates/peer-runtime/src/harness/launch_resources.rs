@@ -356,14 +356,45 @@ pub(super) fn cli_environment(
             let paths = std::iter::once(alias.bin().to_owned())
                 .chain(std::env::split_paths(path).filter(|p| p.is_absolute()));
             let path = std::env::join_paths(paths).map_err(std::io::Error::other)?;
-            Ok(vec![
+            let mut env = vec![
                 ("PATH", path),
                 ("PEER_CLI_BIN", alias.path().into_os_string()),
+                ("PEER_CLI_COMMAND", alias.path().into_os_string()),
                 ("PEER_CONTROL_MCP_ENDPOINT", m.http.endpoint().into()),
+                ("PEER_CONTROL_URL", m.http.endpoint().into()),
                 (CONTROL_TOKEN_ENV, m.http.bearer_token().into()),
-            ])
+                ("PEER_CONTROL_TOKEN", m.http.bearer_token().into()),
+            ];
+            if let Some(socket) = m.http.socket_path() {
+                env.push(("PEER_CONTROL_SOCKET", socket.as_os_str().to_os_string()));
+            }
+            Ok(env)
         })
         .unwrap_or_else(|_| Ok(vec![]))
+}
+
+pub(super) fn control_socket_dir() -> Option<PathBuf> {
+    LAUNCH_RESOURCES
+        .try_with(|r| {
+            r.control
+                .as_ref()
+                .filter(|m| m.plan.mode() == ControlSurfaceMode::CliFirst)
+                .and_then(|m| m.http.socket_dir().map(Path::to_path_buf))
+        })
+        .ok()
+        .flatten()
+}
+
+pub(super) fn managed_cli_alias_path() -> Option<PathBuf> {
+    LAUNCH_RESOURCES
+        .try_with(|r| {
+            r.control
+                .as_ref()
+                .filter(|m| m.plan.mode() == ControlSurfaceMode::CliFirst)
+                .and_then(|m| m.plan.alias.as_ref().map(|a| a.path()))
+        })
+        .ok()
+        .flatten()
 }
 /// Require an authenticated initialize/initialized/list exchange on this
 /// exact mount after the product-specific adapter has opened its session.

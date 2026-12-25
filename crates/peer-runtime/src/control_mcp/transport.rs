@@ -1,4 +1,6 @@
 use super::{ControlError, ControlTool, PeerControlMcpServer, tools::empty_arguments};
+#[cfg(unix)]
+use crate::gateway_bridge::loopback::UnixLoopback;
 use crate::gateway_bridge::loopback::{
     HttpRequest, HttpResponse, Loopback, bearer, body, json, read_body,
 };
@@ -22,6 +24,8 @@ const DIRECT_LEAD_INSTRUCTIONS: &str = "When dispatch or handoff is available, s
 
 pub struct ControlHttpMount {
     server: Loopback,
+    #[cfg(unix)]
+    unix: Option<UnixLoopback>,
     control: PeerControlMcpServer,
 }
 
@@ -35,6 +39,28 @@ impl ControlHttpMount {
 
     pub fn endpoint(&self) -> String {
         format!("http://{}/mcp", self.local_addr())
+    }
+
+    pub fn socket_path(&self) -> Option<&std::path::Path> {
+        #[cfg(unix)]
+        {
+            self.unix.as_ref().map(UnixLoopback::socket_path)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    pub fn socket_dir(&self) -> Option<&std::path::Path> {
+        #[cfg(unix)]
+        {
+            self.unix.as_ref().map(UnixLoopback::socket_dir)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     /// Use only in the managed engine's authenticated MCP connection config.
@@ -122,13 +148,27 @@ impl PeerControlMcpServer {
     ) -> io::Result<ControlHttpMount> {
         let session = Arc::new(Mutex::new(Handshake::New));
         let control = self.clone();
+        let tcp_session = session.clone();
         let server = Loopback::bind_scoped(cancel, move |request| {
-            let (control, session) = (control.clone(), session.clone());
+            let (control, session) = (control.clone(), tcp_session.clone());
             async move { control.http(request, &session).await }
         })
         .await?;
+        #[cfg(unix)]
+        let unix = {
+            let control = self.clone();
+            let unix_session = session.clone();
+            UnixLoopback::bind_scoped(cancel, move |request| {
+                let (control, session) = (control.clone(), unix_session.clone());
+                async move { control.http(request, &session).await }
+            })
+            .await
+            .ok()
+        };
         Ok(ControlHttpMount {
             server,
+            #[cfg(unix)]
+            unix,
             control: self.clone(),
         })
     }

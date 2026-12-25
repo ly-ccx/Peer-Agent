@@ -591,6 +591,89 @@ pub fn get_delivery_by_id(db: &Connection, delivery_id: &str) -> Result<Option<W
         .optional()?)
 }
 
+/// Returns `true` when the workspace's hosting Bot foreground conversation has an
+/// active, un-superseded foreground attempt (`preparing`, `running`, `parked`,
+/// `suspended`, or `waiting_children`). Does NOT match offline `queued` inputs.
+pub fn has_active_foreground_attempt(
+    db: &Connection,
+    workspace_id: &str,
+    logical_conversation_id: Option<&str>,
+) -> Result<bool> {
+    if workspace_id.is_empty() {
+        return Ok(false);
+    }
+    let exists: i64 = db.query_row(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM turn_attempts ta
+             JOIN logical_conversations lc ON lc.logical_conversation_id = ta.logical_conversation_id
+             WHERE lc.workspace_id = ?1
+               AND (?2 IS NULL
+                    OR ?2 = ?1
+                    OR ta.logical_conversation_id = ?2
+                    OR EXISTS(
+                        SELECT 1 FROM conversation_segments cs
+                        WHERE cs.logical_conversation_id = ta.logical_conversation_id
+                          AND cs.legacy_conversation_id = ?2
+                    ))
+               AND ta.attempt_kind = 'foreground'
+               AND ta.superseded_by_attempt_id IS NULL
+               AND ta.state IN ('preparing', 'running', 'parked', 'suspended', 'waiting_children')
+         )",
+        params![workspace_id, logical_conversation_id],
+        |r| r.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+/// Atomically checks inside the single-writer transaction whether MainChat has an
+/// active foreground turn (persisted in `turn_attempts` OR reported in memory via
+/// `hint_active_in_memory`). When active, ensures the MainChat delivery head is
+/// `Running` and enqueues the message into `worker_deliveries` (`QueuedForNextTurn`
+/// or `Deduped`) so `project.bot.submitInput` never creates premature `排队中` bubbles.
+/// Returns `Ok(None)` when MainChat is genuinely idle.
+pub fn enqueue_main_chat_if_active(
+    db: &Connection,
+    cmd: &EnqueueDeliveryCmd,
+    logical_conversation_id: Option<&str>,
+    hint_active_in_memory: bool,
+) -> Result<Option<EnqueueDeliveryOutcome>> {
+    if !super::has_v11_schema(db)? {
+        return Ok(None);
+    }
+    let active_in_db = has_active_foreground_attempt(db, &cmd.scope, logical_conversation_id)?;
+    if !active_in_db && !hint_active_in_memory {
+        return Ok(None);
+    }
+    let existing_head =
+        get_delivery_head(db, &cmd.scope, DeliveryTargetKind::MainChat, &cmd.target_id)?;
+    if existing_head
+        .as_ref()
+        .is_none_or(|h| h.state != DeliveryHeadState::Running)
+    {
+        sync_delivery_head(
+            db,
+            &SyncHeadCmd {
+                scope: cmd.scope.clone(),
+                target_kind: DeliveryTargetKind::MainChat,
+                target_id: cmd.target_id.clone(),
+                matter_id: None,
+                run_id: None,
+                session_id: cmd.session_id.clone(),
+                state: DeliveryHeadState::Running,
+                engine_kind: cmd.engine_kind,
+                supports_mid_turn_steer: cmd.supports_mid_turn_steer,
+                active_turn_id: existing_head.and_then(|h| h.active_turn_id),
+                pending_approval: false,
+                superseded_by_run_id: None,
+                now_ms: cmd.now_ms,
+            },
+        )?;
+    }
+    let outcome = enqueue_or_resume_delivery(db, cmd)?;
+    Ok(Some(outcome))
+}
+
 /// Upsert or update a delivery head's live execution state (engine, active turn,
 /// approval status, running/idle/superseded transitions).
 pub fn sync_delivery_head(db: &Connection, cmd: &SyncHeadCmd) -> Result<WorkerDeliveryHead> {

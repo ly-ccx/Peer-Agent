@@ -742,7 +742,6 @@ impl ClaudeStreamJsonDriver {
         request: hook::Request,
         cancel: &CancellationToken,
     ) -> Result<Option<ClaudeToolRequest>, &'static str> {
-        const CLAUDE_NATIVE_SHELL_VERIFIED: bool = false;
         let valid = request.session_id == self.session
             && Path::new(&request.cwd)
                 .canonicalize()
@@ -773,29 +772,43 @@ impl ClaudeStreamJsonDriver {
                 let summary = summarize_claude_input(tool, Some(&sanitized_input));
                 let command = request.tool_input["command"].as_str();
                 if tool == "Bash"
-                    // ADR 156 §5 requires an independently verified OS sandbox.
-                    && CLAUDE_NATIVE_SHELL_VERIFIED
+                    && !self.permissions.is_read_only()
                     && !cancel.is_cancelled()
-                    && let Some(cmd) = command.filter(|cmd| {
-                        self.permissions.admits_bash_for_approval_with_attachments(
-                            cmd,
-                            self.attachment_root.as_deref(),
-                        )
-                    })
-                    && let Some(digest) = param_hash
+                    && let Some(cmd) = command
+                    && let Some(digest) = param_hash.as_deref()
+                    && !crate::providers::tool_security::command_accesses_protected_with_attachments(
+                        cmd,
+                        self.attachment_root.as_deref(),
+                    )
                 {
-                    return Ok(Some(ClaudeToolRequest {
-                        stream,
-                        id: request.tool_use_id,
-                        tool,
-                        kind: ClaudeToolTarget::Shell {
-                            command: cmd.to_owned(),
-                            cwd: self.scope.clone(),
-                        },
-                        input: Some(sanitized_input),
-                        digest,
-                        force_approval: true,
-                    }));
+                    // Fast-pass strictly validated pure managed `peer` CLI invocations;
+                    // the Core control server enforces token, role, policy, and Evidence.
+                    if super::managed_cli::is_pure_managed_peer_cli_command(cmd) {
+                        self.approved
+                            .insert(request.tool_use_id.clone(), (tool, digest.to_owned()));
+                        self.audit(&request.tool_use_id, tool, true, summary.as_deref())?;
+                        hook::reply(stream, true)
+                            .await
+                            .map_err(|_| "runtime_private_hook_unavailable")?;
+                        return Ok(None);
+                    }
+                    if self.permissions.admits_bash_for_approval_with_attachments(
+                        cmd,
+                        self.attachment_root.as_deref(),
+                    ) {
+                        return Ok(Some(ClaudeToolRequest {
+                            stream,
+                            id: request.tool_use_id,
+                            tool,
+                            kind: ClaudeToolTarget::Shell {
+                                command: cmd.to_owned(),
+                                cwd: self.scope.clone(),
+                            },
+                            input: Some(sanitized_input),
+                            digest: digest.to_owned(),
+                            force_approval: true,
+                        }));
+                    }
                 }
                 if self.permissions.is_read_only() {
                     denial_reason = "runtime_shell_permission_tier_denied";

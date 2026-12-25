@@ -211,6 +211,12 @@ impl CodexApprovalBridge {
             harness.resolve_direct_ticket(ticket, false).await?;
             return Ok(Some(declined_codex_item_with_reason(item, reason)));
         }
+        if super::managed_cli::can_fast_pass_codex_peer_cli(self.6, self.3, &item) {
+            return super::managed_cli::fast_pass_codex_managed_peer_cli(
+                harness, ticket, &id, cancel, observe,
+            )
+            .await;
+        }
         let call_id = if host.logical {
             harness.approval_identity(ticket, &item)?
         } else {

@@ -103,6 +103,115 @@ impl Drop for Loopback {
     }
 }
 
+#[cfg(unix)]
+pub(crate) struct UnixLoopback {
+    _dir: tempfile::TempDir,
+    socket_path: std::path::PathBuf,
+    closed: CancellationToken,
+}
+
+#[cfg(unix)]
+impl UnixLoopback {
+    pub(crate) async fn bind_scoped<F, Fut>(
+        cancel: &CancellationToken,
+        dispatch: F,
+    ) -> io::Result<Self>
+    where
+        F: Fn(HttpRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = HttpResponse> + Send + 'static,
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Keep socket path short (< 50 bytes) to stay well below macOS SUN_LEN (104 bytes).
+        let dir = tempfile::Builder::new()
+            .prefix("pctl-")
+            .tempdir_in("/tmp")
+            .or_else(|_| tempfile::Builder::new().prefix("pctl-").tempdir())?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let socket_path = dir.path().join("c.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path)?;
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+        let closing = cancel.child_token();
+        let closed = closing.clone();
+        let dispatch = Arc::new(dispatch);
+        tokio::spawn(async move {
+            let connections = Arc::new(Semaphore::new(128));
+            loop {
+                let (socket, _) = tokio::select! {
+                    biased;
+                    _ = closed.cancelled() => break,
+                    received = listener.accept() => match received {
+                        Ok(value) => value,
+                        Err(_) => break,
+                    },
+                };
+                let Ok(permit) = connections.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let dispatch = dispatch.clone();
+                let closed = closed.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let service = service_fn(move |request: HttpRequest| {
+                        let host_ok = request
+                            .headers()
+                            .get(header::HOST)
+                            .and_then(|h| h.to_str().ok())
+                            .is_some_and(|host| {
+                                matches!(host, "localhost" | "127.0.0.1" | "peer-control.local")
+                                    || host.starts_with("127.0.0.1:")
+                            });
+                        let allowed = host_ok
+                            && !request.headers().contains_key(header::ORIGIN)
+                            && request.uri().scheme().is_none()
+                            && request.uri().authority().is_none();
+                        let dispatch = dispatch.clone();
+                        async move {
+                            Ok::<_, Infallible>(if allowed {
+                                dispatch(request).await
+                            } else {
+                                json(
+                                    StatusCode::FORBIDDEN,
+                                    serde_json::json!({"error":"ORIGIN_DENIED"}),
+                                )
+                            })
+                        }
+                    });
+                    let connection = http1::Builder::new()
+                        .keep_alive(false)
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(5))
+                        .serve_connection(TokioIo::new(socket), service);
+                    tokio::select! {
+                        _ = closed.cancelled() => {}
+                        _ = connection => {}
+                    }
+                });
+            }
+            closed.cancel();
+        });
+        Ok(Self {
+            _dir: dir,
+            socket_path,
+            closed: closing,
+        })
+    }
+
+    pub(crate) fn socket_path(&self) -> &std::path::Path {
+        &self.socket_path
+    }
+
+    pub(crate) fn socket_dir(&self) -> &std::path::Path {
+        self._dir.path()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixLoopback {
+    fn drop(&mut self) {
+        self.closed.cancel();
+    }
+}
+
 pub(crate) fn body(bytes: impl Into<Bytes>) -> HttpBody {
     Full::new(bytes.into())
         .map_err(|never| match never {})

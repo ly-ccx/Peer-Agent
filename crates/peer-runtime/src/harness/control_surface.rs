@@ -82,10 +82,12 @@ impl ControlPlan {
         scope: &McpScopeSpec,
         root: &Path,
     ) -> Result<Self, &'static str> {
-        // No production adapter currently attests native-shell execution,
-        // command approval, environment and loopback for this attempt.
-        // Neither a manifest claim nor a version probe constitutes that proof.
-        Self::resolve(instance.manifest(), scope, root, false)
+        // Production CLI-First: dual-stack UDS + loopback transport, private
+        // attempt-scoped `peer` alias, and AST-verified approval fast-pass are
+        // wired across ACP, Codex, and Claude Code. `Readonly` stays on
+        // `ThinReadOnlyMcp`, and any manifest with `managed_cli_control = false`
+        // falls back cleanly to `FullMcp`.
+        Self::resolve(instance.manifest(), scope, root, true)
     }
     pub(super) fn resolve(
         manifest: &RuntimeManifest,
@@ -194,7 +196,7 @@ mod tests {
                 RuntimePermissionLevel::Readonly,
             ] {
                 spec.permission_tier = tier;
-                let p = build(m, &spec, false);
+                let p = build(m, &spec, true);
                 assert_eq!(
                     p.mode(),
                     if m.category == RuntimeCategory::Builtin {
@@ -202,12 +204,32 @@ mod tests {
                     } else if tier == RuntimePermissionLevel::Readonly {
                         ThinReadOnlyMcp
                     } else {
-                        FullMcp
+                        CliFirst
                     },
-                    "{}",
+                    "{} ({tier:?})",
                     m.id
                 );
-                assert!(p.alias.is_none());
+                assert_eq!(
+                    p.alias.is_some(),
+                    p.mode() == CliFirst,
+                    "{} ({tier:?})",
+                    m.id
+                );
+                // When verified=false (e.g. terminal-less fallback), non-Readonly falls back to FullMcp.
+                let fallback = build(m, &spec, false);
+                assert_eq!(
+                    fallback.mode(),
+                    if m.category == RuntimeCategory::Builtin {
+                        None
+                    } else if tier == RuntimePermissionLevel::Readonly {
+                        ThinReadOnlyMcp
+                    } else {
+                        FullMcp
+                    },
+                    "{} fallback ({tier:?})",
+                    m.id
+                );
+                assert!(fallback.alias.is_none());
             }
         }
         spec.permission_tier = RuntimePermissionLevel::Ask;
@@ -230,7 +252,8 @@ mod tests {
         engine.capabilities.mcp_injection = true;
         let read = build(&engine, &spec, true);
         assert_eq!(read.mode(), ThinReadOnlyMcp);
-        assert_eq!(read.tools().len(), 10);
+        assert_eq!(read.tools().len(), 11);
+        assert!(read.tools().contains(&ControlTool::MatterDiagnostics));
         assert!(read.alias.is_none());
         spec.allowed_tools.clear();
         assert!(ControlPlan::resolve(&engine, &spec, root.path(), true).is_err());

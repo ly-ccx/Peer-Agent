@@ -50,6 +50,8 @@ pub(crate) struct ExternalTurn<'a> {
 /// and starting with `"You are this project's lead."`.
 pub(crate) const DIRECT_LEAD_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use Peer Control MCP tools listed for this turn to inspect, dispatch, steer, cancel, or settle Peer Matters and background workers; do not use private engine task tools (such as manage_task) for Peer Matters. When dispatch or handoff is available, supply a concise worker_title (10-28 chars in the user's language) stating what this specific worker run will actually do (plain text, no UUIDs, no generic labels like '执行现场'), and write clear goals, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can inspect them read-only via listed read tools), and external read-only reference paths into spec_body; summarize key external rules in spec_body when not in FullLocal. Use only tools listed for this turn. Do not invent a tool that is not in that list. Managed goal-plans/worktrees/ belong to their Matter and authorized worker. Use Peer Control to dispatch, inspect, or cancel their work and never directly edit those worktrees with engine file tools.";
 
+pub(crate) const DIRECT_LEAD_CLI_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use the managed peer CLI (\"${PEER_CLI_COMMAND:-peer}\" ... --json) via your terminal to inspect, dispatch, steer, cancel, or settle Peer Matters, background workers, worktrees, and groups; do not call legacy mcp/matter_* tools and do not use private engine task tools (such as manage_task) for Peer Matters. When matter dispatch or handoff is available, supply a concise worker_title (10-28 chars in the user's language) stating what this specific worker run will actually do (plain text, no UUIDs, no generic labels like '执行现场'), and write clear goals, key constraints, referenced same-Bot Matter numbers (e.g. #30 — workers can inspect them read-only), and external read-only reference paths into spec_body; summarize key external rules in spec_body when not in FullLocal. Managed goal-plans/worktrees/ belong to their Matter and authorized worker. Use the managed peer CLI to dispatch, inspect, or cancel their work and never directly edit those worktrees with engine file tools.";
+
 const DIRECT_LEAD_NO_MCP_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list.";
 
 const EXTERNAL_MATTER_CONTEXT_MAX_BYTES: usize = 2048;
@@ -71,6 +73,17 @@ fn direct_context_note(
         ));
     }
     if plan.is_some_and(|p| {
+        p.mode() == peer_runtime::harness::ControlSurfaceMode::CliFirst
+            && p.tools().contains(&ControlTool::MatterDispatch)
+    }) {
+        Some(format!(
+            "{DIRECT_LEAD_CLI_NOTE}\n{}\n{}\n{}\n{}",
+            peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
+            peer_policy::ANTI_LAZY_ESCALATION_RULE,
+            peer_policy::LEAD_ANTI_PASSTHROUGH_RULE,
+            peer_policy::WORKER_FOLLOWUP_DISPATCH_RULE,
+        ))
+    } else if plan.is_some_and(|p| {
         p.mode() == peer_runtime::harness::ControlSurfaceMode::FullMcp
             && p.tools().contains(&ControlTool::MatterDispatch)
     }) {
@@ -839,10 +852,10 @@ mod tests {
         assert!(note.contains("Card layout verification"));
         assert_eq!(
             direct_full.control.unwrap().mode,
-            peer_runtime::harness::ControlSurfaceMode::FullMcp
+            peer_runtime::harness::ControlSurfaceMode::CliFirst
         );
-        assert!(!note.contains("peer agent-context"));
-        assert!(note.contains("Peer Control MCP tools") && note.contains("matter_dispatch"));
+        assert!(note.contains("managed peer CLI"));
+        assert!(note.contains("PEER_CLI_COMMAND"));
 
         // Direct + ReadOnly: only matter_list and matter_read are exposed.
         let direct_ro = ExternalTurn {
@@ -906,7 +919,7 @@ mod tests {
         .await
         .unwrap();
         let note = worker.context_note.unwrap();
-        assert!(note.contains("matter_submit") && !note.contains("matter_dispatch"));
+        assert!(note.contains("matter submit") && !note.contains("matter dispatch"));
         assert!(worker.control.unwrap().has_matter_submit());
     }
 }

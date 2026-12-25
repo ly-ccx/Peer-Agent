@@ -81,12 +81,13 @@ pub(crate) fn external_control_context(plan: &peer_runtime::harness::ControlPlan
                 .map(|p| p.join(" "))
                 .collect::<Vec<_>>();
             let mut text = format!(
-                "Use the managed peer CLI for Peer work. Available commands after peer: {}. Run \"$PEER_CLI_BIN\" agent-context --json to discover commands, or \"$PEER_CLI_BIN\" <command> --help for its accepted arguments. Use --json for one structured result. Pass a single UTF-8 arguments object through --json-stdin. Keep long text out of shell quoting. Use a single command per approval. Never access private Peer files or credentials. Use the returned operationId to reconcile unknown results before retrying. A submitted report still requires independent verification. Never edit another worker's checkout.",
+                "<peer_cli>\nPeer Control for this session is converged to the managed peer CLI (0 peer_control MCP tools mounted). Invoke \"${{PEER_CLI_COMMAND:-peer}}\" <command> --json via your terminal instead of legacy mcp/* tools.\nAvailable commands after peer: {}.\nQuick discovery: \"${{PEER_CLI_COMMAND:-peer}}\" agent-context --json or \"${{PEER_CLI_COMMAND:-peer}}\" <command> --help.\nConventions: always pass --json for structured output; pass complex/multiline payloads via --json-stdin or --spec-file - (using a single-quoted heredoc <<'EOF' so shell quoting never mangles text); prefer batching read-only queries cleanly; never access private Peer files or credentials; use the returned operationId to reconcile unknown results before retrying; a submitted report still requires independent verification; never edit another worker's checkout.",
                 paths.join(", ")
             );
             if names.contains(&"matter_dispatch") {
-                text.push_str(r#" Use "$PEER_CLI_BIN" matter dispatch --json-stdin --json with title, goal, done_means and spec_body. Include constraints and references in the specification. Choose access_mode and workspace_binding explicitly. Keep research read-only."#);
+                text.push_str(r#" For worker dispatch, run "${PEER_CLI_COMMAND:-peer}" matter dispatch --json-stdin --json with title, goal, done_means and spec_body (include constraints, references, access_mode, and workspace_binding explicitly; keep research read_only)."#);
             }
+            text.push_str("\n</peer_cli>");
             text
         }
     };
