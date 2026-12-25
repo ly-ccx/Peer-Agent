@@ -620,6 +620,8 @@ impl SessionSupervisor {
             let image_workspace = workspace_id.to_owned();
             let file_home = self.data_home.clone();
             let file_workspace = workspace_id.to_owned();
+            let self_home_for_steer = self.data_home.clone();
+            let steer_ws = workspace_id.to_owned();
             let input_generation = plan["delegationOrigin"]["executionGeneration"].clone();
             let mut runtime = NativeConversationRuntime::new(&self.data_home, access)
                 .with_capability_overrides(worker_cap_overrides)
@@ -661,25 +663,70 @@ impl SessionSupervisor {
                         return Ok(Vec::new());
                     }
                     let through = origin["pendingSteerSeq"].as_u64().unwrap_or(0);
-                    if through <= after {
-                        return Ok(Vec::new());
-                    }
-                    let pending =
-                        crate::committed_steers(&mailbox, &mailbox_id, epoch, after, through)
-                            .map_err(|e| peer_runtime::capability::CapabilityError(e.code()))?;
-                    Ok(pending
-                        .into_iter()
-                        .map(|mut message| {
+                    let mut collected = Vec::new();
+                    if through > after {
+                        let pending =
+                            crate::committed_steers(&mailbox, &mailbox_id, epoch, after, through)
+                                .map_err(|e| peer_runtime::capability::CapabilityError(e.code()))?;
+                        for mut message in pending {
                             let model_context = crate::direct_handoff::steer_context(
                                 &mut message,
                                 &plan["deliveryBinding"],
                             );
-                            DelegatedInput {
+                            collected.push(DelegatedInput {
                                 message,
                                 model_context,
-                            }
-                        })
-                        .collect())
+                            });
+                        }
+                    }
+                    // ADR 175: Peer Core consumes queued v11 turn-boundary follow-ups inside
+                    // strict `<worker_followup>` factual data fences (never promoted to system instructions).
+                    let canonical_run = crate::matter::spec_files::canonical_matter_run_id(&plan)
+                        .unwrap_or(&mailbox_id)
+                        .to_owned();
+                    let target_kind = if origin["matterId"].is_string() {
+                        peer_store::matter::v11::DeliveryTargetKind::MatterRun
+                    } else {
+                        peer_store::matter::v11::DeliveryTargetKind::StandaloneWorker
+                    };
+                    if let Ok(actor) = peer_store::matter::v10::actor_for(&self_home_for_steer)
+                        && let Ok((_, rows)) =
+                            actor.list_queued_deliveries(&steer_ws, target_kind, &canonical_run)
+                    {
+                        let boundary_rows: Vec<_> = rows
+                            .into_iter()
+                            .filter(|r| {
+                                r.delivery_mode
+                                    == Some(
+                                        peer_store::matter::v11::DeliveryMode::QueuedTurnBoundary,
+                                    )
+                            })
+                            .collect();
+                        if !boundary_rows.is_empty() {
+                            let fenced =
+                                super::delivery_resume::format_followup_data_fence(&boundary_rows);
+                            let ids: Vec<String> = boundary_rows
+                                .iter()
+                                .map(|r| r.delivery_id.clone())
+                                .collect();
+                            let _ = actor.mark_deliveries_delivered(
+                                ids,
+                                peer_store::matter::v11::DeliveryMode::QueuedTurnBoundary,
+                                None,
+                                chrono::Utc::now().timestamp_millis(),
+                            );
+                            collected.push(DelegatedInput {
+                                message: json!({
+                                    "id": format!("v11-steer-{}", uuid::Uuid::new_v4()),
+                                    "role": "user",
+                                    "content": fenced,
+                                    "createdAt": now_iso(),
+                                }),
+                                model_context: None,
+                            });
+                        }
+                    }
+                    Ok(collected)
                 });
             if let Some(worker) = self.parent_coordination_worker(
                 &plan,
@@ -1004,6 +1051,37 @@ impl SessionSupervisor {
                 );
             if committed_already {
                 return Ok(outcome);
+            }
+            if outcome.status == "completed" {
+                let canonical_run = crate::matter::spec_files::canonical_matter_run_id(&updated)
+                    .unwrap_or(session_id)
+                    .to_owned();
+                let target_kind = if origin["matterId"].is_string() {
+                    peer_store::matter::v11::DeliveryTargetKind::MatterRun
+                } else {
+                    peer_store::matter::v11::DeliveryTargetKind::StandaloneWorker
+                };
+                if let Some(
+                    peer_store::matter::v11::SettleOrContinueOutcome::ContinueWithClaimed {
+                        claimed,
+                        ..
+                    },
+                ) = super::delivery_resume::settle_or_drain_worker(
+                    &self.data_home,
+                    workspace_id,
+                    target_kind,
+                    &canonical_run,
+                ) {
+                    let fenced = super::delivery_resume::format_followup_data_fence(&claimed);
+                    updated["delegationOrigin"]["followUpPrompt"] = json!(fenced);
+                    updated["delegationOrigin"]["continueWorkerConversation"] = json!(true);
+                    updated["delegationOrigin"]["phase"] = json!("queued");
+                    updated["runner"]["status"] = json!("running");
+                    updated["updatedAt"] = json!(at);
+                    self.write_plan(&updated)?;
+                    path_lease_guard.keep_alive();
+                    return Ok(outcome);
+                }
             }
             if outcome.status == "completed"
                 && origin["pendingSteerEpoch"].as_u64()

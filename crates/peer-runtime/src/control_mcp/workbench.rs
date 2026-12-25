@@ -5,6 +5,7 @@ pub(super) fn capability(tool: ControlTool) -> Option<&'static str> {
         ControlTool::WorkerShow => "local.workbench.worker_show",
         ControlTool::WorkerRead => "local.workbench.worker_read",
         ControlTool::WorkerStart => "local.workbench.worker_start",
+        ControlTool::WorkerSend => "local.workbench.worker_send",
         ControlTool::WorkerStop => "local.workbench.worker_stop",
         ControlTool::WorkerAbandon => "local.workbench.worker_abandon",
         ControlTool::WorktreeList => "local.workbench.worktree_list",
@@ -25,7 +26,7 @@ fn adr160_only_leads_can_access_workbench_and_no_model_can_force_cleanup() {
         .into_iter()
         .filter(|t| capability(*t).is_some())
         .collect();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
     for tool in tools {
         assert!(tool.is_lead_only());
         let schema = tool.orchestration_schema();

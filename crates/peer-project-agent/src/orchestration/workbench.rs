@@ -291,6 +291,63 @@ impl Request<'_> {
             return match method {
                 "project.worker.get" => Ok(json!({"worker":view})),
                 "project.worker.read" => read_events(&MatterStore::new(self.home), &ws, view, p),
+                "project.worker.send" => {
+                    let body = text(p, "text")?;
+                    if body.chars().count() > 8_000 {
+                        return Err(invalid());
+                    }
+                    if p.get("ackUnknownRisk") == Some(&json!(true))
+                        || p.get("ack_unknown_risk") == Some(&json!(true))
+                    {
+                        return Err(ProjectError::code("EFFECT_UNKNOWN_REQUIRES_USER_ACK"));
+                    }
+                    let intent = match p.get("intent").and_then(Value::as_str) {
+                        None | Some("followup") => {
+                            peer_contract::worker_delivery::WorkerDeliveryIntent::Followup
+                        }
+                        Some("steer") => {
+                            peer_contract::worker_delivery::WorkerDeliveryIntent::Steer
+                        }
+                        Some("amend") => {
+                            peer_contract::worker_delivery::WorkerDeliveryIntent::Amend
+                        }
+                        Some("supplement") => {
+                            peer_contract::worker_delivery::WorkerDeliveryIntent::Supplement
+                        }
+                        _ => return Err(invalid()),
+                    };
+                    let target_kind = if view["matterId"].is_string() {
+                        peer_contract::worker_delivery::WorkerDeliveryTargetKind::MatterRun
+                    } else {
+                        peer_contract::worker_delivery::WorkerDeliveryTargetKind::StandaloneWorker
+                    };
+                    let req = peer_contract::worker_delivery::WorkerSendRequest {
+                        workspace_id: ws.clone(),
+                        target_kind,
+                        target_id: run.to_owned(),
+                        matter_id: view["matterId"].as_str().map(str::to_owned),
+                        operation_id: op.to_owned(),
+                        text: body.to_owned(),
+                        intent: Some(intent),
+                        attachments: Vec::new(),
+                        expected_epoch: p.get("expectedEpoch").and_then(Value::as_u64),
+                        ack_unknown_risk: None,
+                        interrupt_current: None,
+                    };
+                    let resp = supervisor.deliver_worker_message(
+                        &req,
+                        peer_store::matter::v11::DeliverySenderKind::ParentBot,
+                        principal,
+                        true,
+                    )?;
+                    let mut val = serde_json::to_value(&resp)
+                        .map_err(|_| ProjectError::code("OUTCOME_UNKNOWN"))?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("operationId".into(), json!(req.operation_id));
+                        obj.insert("replayed".into(), json!(resp.deduped));
+                    }
+                    Ok(val)
+                }
                 "project.worker.stop" | "project.worker.abandon" => {
                     let reason = text(p, "reason")?;
                     if crate::memory_secret_reason(reason).is_some()

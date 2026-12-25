@@ -39,6 +39,12 @@ pub const LEAD_ANTI_PASSTHROUGH_RULE: &str = "Anti-passthrough gate: If a worker
 /// `DIRECT_LEAD_NOTE` and W1's static prompt prefix.
 pub const WORKER_TITLE_DISPATCH_RULE: &str = "When dispatch or handoff is available, supply a concise worker_title (10-28 chars in the user's language) describing what this specific worker run will actually do (plain text, no UUIDs, no status suffixes, never generic labels like '执行现场' or 'worker').";
 
+/// Single source of truth instructing ALL four lead engines when to use
+/// `worker_send` (in-place follow-up/continuation on an existing run_id)
+/// versus `worker_start` (new task) or `matter_handoff_run` (cross-engine /
+/// read-only to write upgrade).
+pub const WORKER_FOLLOWUP_DISPATCH_RULE: &str = "Worker follow-up boundary: To ask a follow-up question, add instructions, or continue an existing running or settled Worker on the same run_id and workspace, use `worker_send` (same run_id, preserves context and worktree). Use `worker_start` only for a brand-new task or parallel sibling worker, and `matter_handoff_run` only when switching engines, upgrading read-only to write, or deliberately resetting context.";
+
 /// Relative sensitive paths inside a user's `$HOME` directory.
 pub const HOME_SENSITIVE_REL_PATHS: &[&str] = &[
     ".ssh",

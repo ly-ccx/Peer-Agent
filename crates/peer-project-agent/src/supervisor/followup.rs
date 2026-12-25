@@ -270,14 +270,8 @@ impl SessionSupervisor {
         {
             return Err(ProjectError::code("HISTORICAL_SESSION_READ_ONLY"));
         }
-        if origin["matterId"].is_string()
-            && req.intent == "followup"
-            && matter
-                .as_ref()
-                .is_none_or(|binding| origin["matterId"] != binding.matter_id)
-        {
-            return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN"));
-        }
+        // ADR 175 §3: Matter-bound followups are admitted in place on the same run_id.
+        let _ = &matter;
         if let Some(successor) = plan["delegationOrigin"]["supersededBy"].as_str() {
             return Err(ProjectError::new(
                 "session_superseded",

@@ -205,8 +205,8 @@ fn valid_registration(bot: &str) -> bool {
     uuid::Uuid::parse_str(bot).is_ok_and(|u| u.get_version_num() == 4 && u.to_string() == bot)
 }
 pub(super) fn version(db: &Connection) -> Result<()> {
-    let n = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if n != 10 {
+    let n: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !matches!(n, 10 | 11) {
         return Err(Error::Version(n));
     }
     Ok(())
@@ -327,14 +327,20 @@ impl MatterKernelV10 {
         super::MatterStore::new(data_home)
             .admitted_path()
             .map_err(|_| Error::Invalid)?;
-        let (db, active) = open_live_with_header(&path, upgrade::connect)?;
+        let (mut db, active) = open_live_with_header(&path, upgrade::connect)?;
         upgrade::validate_live(&db, &path)?;
+        if super::v11::ensure_migrated(&mut db)? {
+            upgrade::validate_live(&db, &path)?;
+        }
         Self::protected(root, db, guard, Some(active))
     }
 
     fn open_guarded(root: &Path, path: &Path, guard: std::fs::File) -> Result<Self> {
-        let db = upgrade::connect(path)?;
+        let mut db = upgrade::connect(path)?;
         upgrade::validate_full(&db)?;
+        if super::v11::ensure_migrated(&mut db)? {
+            upgrade::validate_full(&db)?;
+        }
         Self::protected(root, db, guard, None)
     }
     fn protected(
@@ -352,7 +358,9 @@ impl MatterKernelV10 {
             CREATE TEMP TRIGGER keep_run BEFORE DELETE ON main.matter_runs
             BEGIN SELECT RAISE(ABORT,'immutable_run'); END;
             CREATE TEMP TRIGGER keep_activity BEFORE DELETE ON main.matter_activities
-            BEGIN SELECT RAISE(ABORT,'immutable_activity'); END;",
+            BEGIN SELECT RAISE(ABORT,'immutable_activity'); END;
+            CREATE TEMP TRIGGER keep_worker_epoch_result BEFORE DELETE ON main.worker_epoch_results
+            BEGIN SELECT RAISE(ABORT,'immutable_worker_epoch_result'); END;",
         )?;
         Ok(Self {
             db,
@@ -360,6 +368,10 @@ impl MatterKernelV10 {
             _guard: guard,
             _active: active,
         })
+    }
+
+    pub fn db_ref(&self) -> &Connection {
+        &self.db
     }
 
     /// Return the owning `<data_home>` directory when this kernel was opened on
@@ -476,6 +488,15 @@ impl MatterKernelV10 {
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             scopes.insert(row.get::<_, String>(0)?);
+        }
+        if super::v11::has_v11_schema(&self.db)? {
+            let mut qstmt = self.db.prepare(
+                "SELECT DISTINCT scope FROM worker_deliveries WHERE delivery_status IN ('queued','claimed')",
+            )?;
+            let mut qrows = qstmt.query([])?;
+            while let Some(row) = qrows.next()? {
+                scopes.insert(row.get::<_, String>(0)?);
+            }
         }
         Ok(scopes)
     }

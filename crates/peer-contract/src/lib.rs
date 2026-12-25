@@ -56,3 +56,4 @@ pub mod runtime_manifest;
 mod tests;
 pub mod vault;
 pub mod wire;
+pub mod worker_delivery;

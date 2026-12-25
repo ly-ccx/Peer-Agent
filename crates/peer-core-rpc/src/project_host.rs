@@ -954,6 +954,32 @@ impl ProjectHostRuntime {
         });
     }
 
+    pub fn emit_worker_queue_delta(
+        &self,
+        delta: peer_contract::worker_delivery::QueueDeltaNotification,
+    ) {
+        let peer = self.peer.clone();
+        self.spawner.spawn_send(async move {
+            let _ = peer
+                .emit::<peer_contract::registry::WorkerQueueDelta>(delta)
+                .await;
+        });
+    }
+
+    pub(crate) fn is_workspace_generating(&self, workspace_id: &str) -> bool {
+        self.active_turns
+            .lock()
+            .is_ok_and(|turns| turns.contains_key(workspace_id))
+    }
+
+    pub(crate) fn stop_active_workspace_turn(&self, workspace_id: &str) {
+        if let Ok(turns) = self.active_turns.lock()
+            && let Some(entry) = turns.get(workspace_id)
+        {
+            entry.cancel.cancel();
+        }
+    }
+
     pub async fn configure(self: &Arc<Self>, params: Value) -> Result<Value, String> {
         let enabled = params
             .get("enabled")
@@ -1983,6 +2009,15 @@ impl ProjectHostRuntime {
                 },
             );
         }
+        if let Some(cid) = conv_id.as_deref() {
+            crate::worker_delivery_rpc::sync_main_chat_head(
+                self,
+                workspace_id,
+                cid,
+                peer_store::matter::v11::DeliveryHeadState::Running,
+                Some(format!("tick-{tick_id}")),
+            );
+        }
         let _turn_guard = ActiveTurnGuard {
             turns: &self.active_turns,
             workspace_id,
@@ -2203,6 +2238,11 @@ impl ProjectHostRuntime {
                         .send(OrphanSignal::TurnSettled(workspace_id.to_owned()));
                     self.emit_conversation_changed(workspace_id, conv_id);
                     self.emit_changed(vec![workspace_id.to_owned()]);
+                    crate::worker_delivery_rpc::drain_next_main_chat_queued_delivery(
+                        self,
+                        workspace_id,
+                        conv_id,
+                    );
                 } else if inbox_advanced {
                     // Policy-settlement events can be reconciled without a Bot response.
                     self.emit_changed(vec![workspace_id.to_owned()]);

@@ -349,7 +349,7 @@ fn r08_cutover_and_rollback() -> Result<()> {
         assert!(matches!(
             legacy.connect(true),
             Err(crate::matter::MatterStoreError::Schema {
-                found: 10,
+                found: 10 | 11,
                 supported: 9
             })
         ));
@@ -718,7 +718,7 @@ fn live_database_guard_and_maintenance() -> Result<()> {
     assert!(matches!(
         crate::matter::MatterStore::new(home.path()).connect(true),
         Err(crate::matter::MatterStoreError::Schema {
-            found: 10,
+            found: 10 | 11,
             supported: 9
         })
     ));
@@ -1127,12 +1127,12 @@ fn w4_readonly_upgrade_idempotence_and_rejection() -> Result<()> {
     }
     assert_eq!(original, fs::read(&source)?);
     fs::set_permissions(&source, permissions)?;
-    for version in [0, 11] {
+    for version in [0, 12] {
         let bad = tmp.path().join(format!("bad-{version}"));
         if version == 0 {
             fs::write(&bad, b"not sqlite")?;
         } else {
-            Connection::open(&bad)?.execute_batch("PRAGMA user_version=11")?;
+            Connection::open(&bad)?.execute_batch("PRAGMA user_version=12")?;
         }
         let before = fs::read(&bad)?;
         let output = tmp.path().join("rejected");

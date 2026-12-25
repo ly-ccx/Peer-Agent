@@ -90,6 +90,9 @@ pub fn arguments(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<Valu
             }
             for (key, field) in [
                 ("runId", "run_id"),
+                ("text", "text"),
+                ("intent", "intent"),
+                ("expectedEpoch", "expected_epoch"),
                 ("worktreeId", "worktree_id"),
                 ("afterSeq", "after_seq"),
                 ("revision", "revision"),

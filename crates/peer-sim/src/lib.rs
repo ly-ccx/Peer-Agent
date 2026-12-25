@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-//! Deterministic Chaos Simulator (DST) verifying all 12 hard mathematical
-//! invariants (`INV-01` .. `INV-12`) across 10,000+ randomized seeds under
-//! virtual time and 8 injected fault classes (ADR 172 §4).
+//! Deterministic Chaos Simulator (DST) verifying all 16 hard mathematical
+//! invariants (`INV-01` .. `INV-16`) across 10,000+ randomized seeds under
+//! virtual time and 10 injected fault classes (ADR 172 §4 + ADR 175 §9).
 //!
 //! Replay any failure deterministically with:
 //! `PEER_DST_SEED=0x<hex> cargo test -p peer-sim -- --nocapture`
@@ -69,6 +69,296 @@ pub enum SimEngineKind {
     Codex,
     Claude,
     Acp,
+}
+
+impl SimEngineKind {
+    pub fn supports_mid_turn_steer(self) -> bool {
+        matches!(self, Self::PeerCore | Self::Codex)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimDeliveryHeadState {
+    Running,
+    Settled,
+    EffectUnknown,
+    Superseded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimDeliveryStatus {
+    Queued,
+    Claimed,
+    Delivered,
+    SteeredLive,
+    Cancelled,
+    Withdrawn,
+}
+
+#[derive(Clone, Debug)]
+pub struct SimDeliveryRow {
+    pub delivery_id: String,
+    pub op_id: String,
+    pub seq: u64,
+    pub priority_rank: i32,
+    pub sender_is_user: bool,
+    pub text: String,
+    pub status: SimDeliveryStatus,
+    pub claim_lease_expires_at: Option<u64>,
+    pub delivered_epoch: Option<u64>,
+    pub payload_hash: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SimDeliveryQueue {
+    pub target_id: String,
+    pub engine: SimEngineKind,
+    pub state: SimDeliveryHeadState,
+    pub active_epoch: u64,
+    pub active_runs_open: u32,
+    pub pending_approval: bool,
+    pub in_flight_tool: bool,
+    pub tool_killed_without_confirm: bool,
+    pub effect_unknown_revived_without_ack: bool,
+    pub retry_total: u32,
+    pub retry_idle: u32,
+    pub owner_retry_resets: u32,
+    pub next_seq: u64,
+    pub rows: Vec<SimDeliveryRow>,
+    pub restored_texts: Vec<String>,
+    pub op_index: BTreeMap<String, (String, u64)>,
+}
+
+impl SimDeliveryQueue {
+    pub fn new(target_id: String, engine: SimEngineKind) -> Self {
+        Self {
+            target_id,
+            engine,
+            state: SimDeliveryHeadState::Running,
+            active_epoch: 0,
+            active_runs_open: 1,
+            pending_approval: false,
+            in_flight_tool: false,
+            tool_killed_without_confirm: false,
+            effect_unknown_revived_without_ack: false,
+            retry_total: 0,
+            retry_idle: 0,
+            owner_retry_resets: 0,
+            next_seq: 0,
+            rows: Vec::new(),
+            restored_texts: Vec::new(),
+            op_index: BTreeMap::new(),
+        }
+    }
+
+    pub fn enqueue_or_resume(
+        &mut self,
+        op_id: String,
+        sender_is_user: bool,
+        text: String,
+        payload_hash: u64,
+        ack_unknown_risk: bool,
+        now_ms: u64,
+    ) -> Result<&'static str, &'static str> {
+        if let Some((_existing_id, existing_hash)) = self.op_index.get(&op_id) {
+            if *existing_hash == payload_hash {
+                return Ok("deduped");
+            }
+            return Err("operation_conflict");
+        }
+        match self.state {
+            SimDeliveryHeadState::Superseded => return Err("session_superseded"),
+            SimDeliveryHeadState::EffectUnknown => {
+                // Only human user with explicit ack_unknown_risk may revive; model NEVER can.
+                if !sender_is_user || !ack_unknown_risk {
+                    return Err("effect_unknown_requires_ack");
+                }
+                self.state = SimDeliveryHeadState::Settled;
+            }
+            SimDeliveryHeadState::Running | SimDeliveryHeadState::Settled => {}
+        }
+        // Only a brand-new user direct follow-up resets retry streaks (INV-16).
+        if sender_is_user {
+            self.retry_total = 0;
+            self.retry_idle = 0;
+            self.owner_retry_resets += 1;
+        }
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let delivery_id = format!("del-{}-{seq}", self.target_id);
+        self.op_index
+            .insert(op_id.clone(), (delivery_id.clone(), payload_hash));
+
+        if self.state == SimDeliveryHeadState::Settled {
+            // Atomic resume in place: single active run open, epoch + 1.
+            self.state = SimDeliveryHeadState::Running;
+            self.active_epoch += 1;
+            self.active_runs_open += 1;
+            self.rows.push(SimDeliveryRow {
+                delivery_id,
+                op_id,
+                seq,
+                priority_rank: 0,
+                sender_is_user,
+                text,
+                status: SimDeliveryStatus::Claimed,
+                claim_lease_expires_at: Some(now_ms + 30_000),
+                delivered_epoch: Some(self.active_epoch),
+                payload_hash,
+            });
+            Ok("resumed_in_place")
+        } else {
+            self.rows.push(SimDeliveryRow {
+                delivery_id,
+                op_id,
+                seq,
+                priority_rank: 0,
+                sender_is_user,
+                text,
+                status: SimDeliveryStatus::Queued,
+                claim_lease_expires_at: None,
+                delivered_epoch: None,
+                payload_hash,
+            });
+            Ok("queued")
+        }
+    }
+
+    /// Atomic `try_settle_or_continue` at the `running <-> settled` 1ms boundary (INV-13).
+    pub fn try_settle_or_continue(
+        &mut self,
+        mark_effect_unknown: bool,
+        now_ms: u64,
+    ) -> &'static str {
+        if self.state != SimDeliveryHeadState::Running {
+            return "noop";
+        }
+        // Mark any claimed rows for the finishing epoch as delivered.
+        for r in &mut self.rows {
+            if r.status == SimDeliveryStatus::Claimed
+                && r.delivered_epoch == Some(self.active_epoch)
+            {
+                r.status = SimDeliveryStatus::Delivered;
+                r.claim_lease_expires_at = None;
+            }
+        }
+        self.in_flight_tool = false;
+        self.pending_approval = false;
+        if mark_effect_unknown {
+            self.state = SimDeliveryHeadState::EffectUnknown;
+            self.active_runs_open = self.active_runs_open.saturating_sub(1);
+            return "effect_unknown";
+        }
+        // Check next FIFO queued row (priority_rank DESC, seq ASC).
+        if let Some(best_idx) = self.next_queued_index() {
+            self.active_epoch += 1;
+            let ep = self.active_epoch;
+            let row = &mut self.rows[best_idx];
+            row.status = SimDeliveryStatus::Claimed;
+            row.claim_lease_expires_at = Some(now_ms + 30_000);
+            row.delivered_epoch = Some(ep);
+            "continued_with_queued"
+        } else {
+            self.state = SimDeliveryHeadState::Settled;
+            self.active_runs_open = self.active_runs_open.saturating_sub(1);
+            "settled"
+        }
+    }
+
+    pub fn next_queued_index(&self) -> Option<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.status == SimDeliveryStatus::Queued)
+            .min_by(|(_, a), (_, b)| {
+                b.priority_rank
+                    .cmp(&a.priority_rank)
+                    .then_with(|| a.seq.cmp(&b.seq))
+            })
+            .map(|(i, _)| i)
+    }
+
+    /// Crash lease reclaim (INV-14): expired claimed deliveries return to `Queued` with zero loss.
+    pub fn reclaim_expired_leases(&mut self, now_ms: u64) {
+        for r in &mut self.rows {
+            if r.status == SimDeliveryStatus::Claimed
+                && r.claim_lease_expires_at.is_some_and(|exp| exp <= now_ms)
+            {
+                r.status = SimDeliveryStatus::Queued;
+                r.claim_lease_expires_at = None;
+                r.delivered_epoch = None;
+            }
+        }
+    }
+
+    /// CAS cancel or withdraw — strictly mutually exclusive with `Claimed`/`Delivered` (INV-15).
+    pub fn cas_cancel_or_withdraw(&mut self, idx: usize, withdraw: bool) -> bool {
+        let Some(row) = self.rows.get_mut(idx) else {
+            return false;
+        };
+        if row.status != SimDeliveryStatus::Queued {
+            return false;
+        }
+        if withdraw {
+            row.status = SimDeliveryStatus::Withdrawn;
+            self.restored_texts.push(row.text.clone());
+        } else {
+            row.status = SimDeliveryStatus::Cancelled;
+        }
+        true
+    }
+
+    /// SendNow action honoring 4-engine parity (INV-16).
+    pub fn send_now(
+        &mut self,
+        idx: usize,
+        interrupt_confirmed: bool,
+        codex_turn_ended_race: bool,
+        now_ms: u64,
+    ) -> &'static str {
+        let Some(row) = self.rows.get(idx) else {
+            return "not_found";
+        };
+        if row.status != SimDeliveryStatus::Queued {
+            return "already_dispatched";
+        }
+        let max_prio = self
+            .rows
+            .iter()
+            .filter(|r| r.status == SimDeliveryStatus::Queued)
+            .map(|r| r.priority_rank)
+            .max()
+            .unwrap_or(0);
+        let can_live = self.state == SimDeliveryHeadState::Running
+            && self.engine.supports_mid_turn_steer()
+            && !self.pending_approval;
+
+        if can_live {
+            if self.engine == SimEngineKind::Codex && codex_turn_ended_race {
+                // Codex turn/steer race (`runtime_steer_turn_ended`): seamlessly fallback
+                // to highest priority queued / in-place resume without losing the message!
+                let row = &mut self.rows[idx];
+                row.priority_rank = max_prio + 1;
+                row.status = SimDeliveryStatus::Queued;
+                return "fallback_to_resume";
+            }
+            let row = &mut self.rows[idx];
+            row.status = SimDeliveryStatus::SteeredLive;
+            row.delivered_epoch = Some(self.active_epoch);
+            row.claim_lease_expires_at = None;
+            "steered_live"
+        } else if interrupt_confirmed && self.state == SimDeliveryHeadState::Running {
+            let row = &mut self.rows[idx];
+            row.priority_rank = max_prio + 1;
+            self.try_settle_or_continue(false, now_ms);
+            "interrupted_and_claimed"
+        } else {
+            // Claude Code / ACP / approval-pending: NEVER kill in-flight tool silently; pin to front!
+            let row = &mut self.rows[idx];
+            row.priority_rank = max_prio + 1;
+            "prioritized_next"
+        }
+    }
 }
 
 /// Port 5: Dual-host lease cluster & policy controller.
@@ -153,6 +443,7 @@ pub struct SimWorld {
     pub watcher: FaultyWatcher,
     pub cluster: SimHostCluster,
     pub matters: Vec<MatterAggregate>,
+    pub delivery_queues: Vec<SimDeliveryQueue>,
     pub audits: BTreeMap<String, RunAuditRecord>,
     pub run_seq: u64,
     pub steps_executed: u64,
@@ -198,6 +489,16 @@ impl SimWorld {
             })
             .collect();
 
+        let delivery_queues = [
+            ("worker-peer", SimEngineKind::PeerCore),
+            ("worker-codex", SimEngineKind::Codex),
+            ("worker-claude", SimEngineKind::Claude),
+            ("worker-acp", SimEngineKind::Acp),
+        ]
+        .into_iter()
+        .map(|(id, eng)| SimDeliveryQueue::new(id.into(), eng))
+        .collect();
+
         Self {
             seed,
             rng,
@@ -207,6 +508,7 @@ impl SimWorld {
             watcher: FaultyWatcher::default(),
             cluster: SimHostCluster::default(),
             matters,
+            delivery_queues,
             audits: BTreeMap::new(),
             run_seq: 0,
             steps_executed: 0,
@@ -545,6 +847,72 @@ impl SimWorld {
             }
         }
 
+        // INV-13..16: Unified worker delivery queue & 4-engine follow-up invariants (ADR 175).
+        for q in &self.delivery_queues {
+            // INV-13: Never >1 concurrent active run; Settled never strands queued deliveries.
+            if q.active_runs_open > 1 {
+                return Err(InvariantViolation {
+                    seed: self.seed,
+                    step: self.steps_executed,
+                    invariant: "INV-13",
+                    detail: format!(
+                        "double-opened run on {} (active_runs_open={})",
+                        q.target_id, q.active_runs_open
+                    ),
+                });
+            }
+            if q.state == SimDeliveryHeadState::Settled
+                && q.rows.iter().any(|r| r.status == SimDeliveryStatus::Queued)
+            {
+                return Err(InvariantViolation {
+                    seed: self.seed,
+                    step: self.steps_executed,
+                    invariant: "INV-13",
+                    detail: format!(
+                        "settled target {} dropped queued deliveries at running<->settled race",
+                        q.target_id
+                    ),
+                });
+            }
+            // INV-14: EffectUnknown never blindly revived without explicit user ack.
+            if q.effect_unknown_revived_without_ack {
+                return Err(InvariantViolation {
+                    seed: self.seed,
+                    step: self.steps_executed,
+                    invariant: "INV-14",
+                    detail: format!("effect_unknown revived without user ack on {}", q.target_id),
+                });
+            }
+            // INV-15: Every delivery row has a unique op_id and withdrawn rows preserve text.
+            let withdrawn_count = q
+                .rows
+                .iter()
+                .filter(|r| r.status == SimDeliveryStatus::Withdrawn)
+                .count();
+            if withdrawn_count != q.restored_texts.len() {
+                return Err(InvariantViolation {
+                    seed: self.seed,
+                    step: self.steps_executed,
+                    invariant: "INV-15",
+                    detail: format!(
+                        "withdraw text loss on {}: withdrawn={} restored={}",
+                        q.target_id,
+                        withdrawn_count,
+                        q.restored_texts.len()
+                    ),
+                });
+            }
+            // INV-16: Claude/ACP never killed in-flight tool without explicit confirmation.
+            if q.tool_killed_without_confirm {
+                return Err(InvariantViolation {
+                    seed: self.seed,
+                    step: self.steps_executed,
+                    invariant: "INV-16",
+                    detail: format!("in-flight tool killed silently on {}", q.target_id),
+                });
+            }
+        }
+
         Ok(())
     }
 
@@ -555,7 +923,7 @@ impl SimWorld {
             self.steps_executed += 1;
             self.clock.advance(500 + (self.rng.next_u64() % 20_000));
             let matter_idx = (self.rng.next_u64() as usize) % self.matters.len();
-            let chaos_kind = self.rng.next_u64() % 12;
+            let chaos_kind = self.rng.next_u64() % 16;
 
             match chaos_kind {
                 // 0: Admit run across Peer Core / Codex / Claude / ACP.
@@ -780,6 +1148,117 @@ impl SimWorld {
                     // Ensure dead PID is reclaimed and never collides with live PID.
                     self.fs.live_pid_descriptors.remove(&2_147_483_646);
                     self.check_all_invariants()?;
+                }
+                // 12: Fault Class 9 — ADR 175 running <-> settled 1ms race & idempotent replay (INV-13/15).
+                12 => {
+                    let q_idx = (self.rng.next_u64() as usize) % self.delivery_queues.len();
+                    let op_id = format!("op-{q_idx}-{}", self.steps_executed);
+                    let sender_is_user = self.rng.next_u64().is_multiple_of(2);
+                    let ack_unknown = sender_is_user && self.rng.next_u64().is_multiple_of(3);
+                    let text = format!("followup-step-{}", self.steps_executed);
+                    let hash = self.steps_executed ^ 0xA5A5;
+                    let now = self.clock.now_ms;
+                    let q = &mut self.delivery_queues[q_idx];
+                    let prev_retry = q.retry_total;
+                    let first = q.enqueue_or_resume(
+                        op_id.clone(),
+                        sender_is_user,
+                        text.clone(),
+                        hash,
+                        ack_unknown,
+                        now,
+                    );
+                    if !sender_is_user && first.is_ok() && q.retry_total < prev_retry {
+                        return Err(InvariantViolation {
+                            seed: self.seed,
+                            step: self.steps_executed,
+                            invariant: "INV-16",
+                            detail: "bot follow-up unlawfully reset retry_total".into(),
+                        });
+                    }
+                    // Duplicate idempotent replay must NEVER enqueue a second row (INV-15).
+                    if first.is_ok() {
+                        let count_before = q.rows.len();
+                        let dup = q.enqueue_or_resume(
+                            op_id,
+                            sender_is_user,
+                            text,
+                            hash,
+                            ack_unknown,
+                            now,
+                        );
+                        if dup != Ok("deduped") || q.rows.len() != count_before {
+                            return Err(InvariantViolation {
+                                seed: self.seed,
+                                step: self.steps_executed,
+                                invariant: "INV-15",
+                                detail: format!("idempotent replay violated: {dup:?}"),
+                            });
+                        }
+                    }
+                    // Simulate 1ms race: settle right after enqueue.
+                    let mark_unknown = self.rng.next_u64().is_multiple_of(7);
+                    q.try_settle_or_continue(mark_unknown, now + 1);
+                    if !sender_is_user {
+                        q.retry_total += 1;
+                    }
+                }
+                // 13: Fault Class 10 — Crash + claimed lease timeout reclaim & effect_unknown guard (INV-14).
+                13 => {
+                    let q_idx = (self.rng.next_u64() as usize) % self.delivery_queues.len();
+                    let now = self.clock.advance(35_000);
+                    let q = &mut self.delivery_queues[q_idx];
+                    q.reclaim_expired_leases(now);
+                    if q.state == SimDeliveryHeadState::EffectUnknown {
+                        // Model attempting ack_unknown_risk=true MUST be rejected (INV-14).
+                        let op = format!("model-bad-ack-{}", self.steps_executed);
+                        if q.enqueue_or_resume(op, false, "sneaky".into(), 99, true, now)
+                            .is_ok()
+                        {
+                            q.effect_unknown_revived_without_ack = true;
+                        }
+                    }
+                }
+                // 14: CAS cancel / withdraw vs claim mutual exclusion (INV-15).
+                14 => {
+                    let q_idx = (self.rng.next_u64() as usize) % self.delivery_queues.len();
+                    let q = &mut self.delivery_queues[q_idx];
+                    if !q.rows.is_empty() {
+                        let row_idx = (self.rng.next_u64() as usize) % q.rows.len();
+                        let was_claimed = q.rows[row_idx].status == SimDeliveryStatus::Claimed;
+                        let withdraw = self.rng.next_u64().is_multiple_of(2);
+                        let changed = q.cas_cancel_or_withdraw(row_idx, withdraw);
+                        if was_claimed && changed {
+                            return Err(InvariantViolation {
+                                seed: self.seed,
+                                step: self.steps_executed,
+                                invariant: "INV-15",
+                                detail: "CAS cancel/withdraw mutated an already-claimed row".into(),
+                            });
+                        }
+                    }
+                }
+                // 15: 4-engine SendNow parity: Codex turn/steer race + Claude/ACP approval & in-flight tool safety (INV-16).
+                15 => {
+                    let q_idx = (self.rng.next_u64() as usize) % self.delivery_queues.len();
+                    let now = self.clock.now_ms;
+                    let q = &mut self.delivery_queues[q_idx];
+                    q.in_flight_tool = self.rng.next_u64().is_multiple_of(2);
+                    q.pending_approval = self.rng.next_u64().is_multiple_of(3);
+                    if let Some(row_idx) = q.next_queued_index() {
+                        let interrupt_confirmed = self.rng.next_u64().is_multiple_of(5);
+                        let codex_race = self.rng.next_u64().is_multiple_of(2);
+                        let had_tool = q.in_flight_tool;
+                        let engine = q.engine;
+                        let out = q.send_now(row_idx, interrupt_confirmed, codex_race, now);
+                        if !engine.supports_mid_turn_steer()
+                            && !interrupt_confirmed
+                            && had_tool
+                            && out != "prioritized_next"
+                        {
+                            q.tool_killed_without_confirm = true;
+                        }
+                    }
                 }
                 // 11: Real policy downgrade vs unauthorized CancelledByUser rejection.
                 _ => {

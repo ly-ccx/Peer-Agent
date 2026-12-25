@@ -160,12 +160,37 @@ fn v10_schema_and_upgrade() -> Result<()> {
     db.execute_batch("DROP TABLE matter_memory_refs")?;
     let dest = d.path().join("candidate.sqlite");
     assert!(upgrade_v9_to_v10_candidate(Some(&source), &dest).is_err());
-    db.execute_batch("PRAGMA user_version=11")?;
+    db.execute_batch("PRAGMA user_version=12")?;
     assert!(matches!(
         upgrade_v9_to_v10_candidate(Some(&source), &dest),
-        Err(Error::Version(11))
+        Err(Error::Version(12))
     ));
     assert!(!dest.exists());
+    // Also verify open_live & open_live_readonly reject future schema version 12.
+    let v12_dir = tempfile::tempdir()?;
+    let k11 = MatterKernelV10::open_live(v12_dir.path())?;
+    assert_eq!(count(&k11.db, "PRAGMA user_version"), 11);
+    assert_eq!(
+        count(
+            &k11.db,
+            "SELECT COUNT(*) FROM schema_migrations WHERE version IN (10,11)"
+        ),
+        2
+    );
+    drop(k11);
+    let ro11 = MatterKernelV10::open_live_readonly(v12_dir.path())?;
+    assert_eq!(count(&ro11.db, "PRAGMA user_version"), 11);
+    drop(ro11);
+    let live_path = v12_dir.path().join(super::super::MATTER_DATABASE);
+    Connection::open(&live_path)?.execute_batch("PRAGMA user_version=12")?;
+    assert!(matches!(
+        MatterKernelV10::open_live(v12_dir.path()),
+        Err(Error::Version(12))
+    ));
+    assert!(matches!(
+        MatterKernelV10::open_live_readonly(v12_dir.path()),
+        Err(Error::Version(12))
+    ));
     fs::write(&dest, b"damaged sqlite header")?;
     assert!(MatterKernelV10::open_isolated(d.path()).is_err());
     assert_eq!(fs::read(&dest)?, b"damaged sqlite header");

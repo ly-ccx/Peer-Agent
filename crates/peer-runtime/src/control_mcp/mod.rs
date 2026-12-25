@@ -534,8 +534,8 @@ mod visibility_tests {
     #[test]
     fn managed_mapping_has_no_orphans() {
         use peer_protocol::orchestration::{MANAGED, managed_route};
-        assert_eq!(MANAGED.len(), 63);
-        assert_eq!(MANAGED.iter().filter(|r| r.available()).count(), 62);
+        assert_eq!(MANAGED.len(), 64);
+        assert_eq!(MANAGED.iter().filter(|r| r.available()).count(), 63);
         for tool in ControlTool::ALL {
             let r = MANAGED.iter().find(|r| r.wire == tool.wire_name()).unwrap();
             assert_eq!(r.available(), tool != ControlTool::BrowserUse);

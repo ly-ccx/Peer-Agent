@@ -1,0 +1,1108 @@
+//! Unified worker follow-up delivery, live-steer registry, and queue controls (ADR 175 §3–§7).
+//!
+//! Single kernel entry point `deliver_worker_message` consumed by:
+//! - Built-in lead Bot (`message_session` / `send_agent_message`)
+//! - External lead Bot Control MCP (`worker_send`)
+//! - Native CLI (`peer worker send`)
+//! - Desktop direct human input (`worker.delivery.send` / `worker.queue.*`)
+
+use super::delivery_resume;
+use super::*;
+use peer_contract::worker_delivery::{
+    QueueActionRequest, QueueActionResponse, QueueListRequest, QueueListResponse,
+    QueuedAttachmentMeta, QueuedMessageItem, WorkerDeliveryEngineKind, WorkerDeliveryIntent,
+    WorkerDeliveryOutcomeKind, WorkerDeliveryTargetKind, WorkerQueueActionKind, WorkerSendRequest,
+    WorkerSendResponse,
+};
+use peer_runtime::harness::worker::WorkerSteerCommand;
+use peer_store::matter::v10::actor_for;
+use peer_store::matter::v11::{
+    DeliveryEngineKind, DeliveryHeadState, DeliveryIntent, DeliveryMode, DeliverySenderKind,
+    DeliveryTargetKind, EnqueueDeliveryCmd, EnqueueDeliveryOutcome, QueueActionCmd,
+    QueueActionKind, QueueActionOutcome, SyncHeadCmd, WorkerDeliveryHead, WorkerDeliveryRow,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::{mpsc, oneshot};
+
+/// Process-local live steer channels for active workers keyed by `(workspace_id, target_id)`.
+type SteerRegistry = HashMap<(String, String), mpsc::UnboundedSender<WorkerSteerCommand>>;
+
+fn live_steer_registry() -> &'static Mutex<SteerRegistry> {
+    static REG: OnceLock<Mutex<SteerRegistry>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) struct LiveSteerGuard {
+    key: (String, String),
+}
+
+impl Drop for LiveSteerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = live_steer_registry().lock() {
+            reg.remove(&self.key);
+        }
+    }
+}
+
+pub(crate) fn register_live_steer_channel(
+    workspace_id: &str,
+    target_id: &str,
+) -> (mpsc::UnboundedReceiver<WorkerSteerCommand>, LiveSteerGuard) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let key = (workspace_id.to_owned(), target_id.to_owned());
+    if let Ok(mut reg) = live_steer_registry().lock() {
+        reg.insert(key.clone(), tx);
+    }
+    (rx, LiveSteerGuard { key })
+}
+
+pub(crate) fn try_dispatch_live_steer(
+    workspace_id: &str,
+    target_id: &str,
+    delivery_id: String,
+    text: String,
+) -> Option<oneshot::Receiver<Result<(), &'static str>>> {
+    let tx = live_steer_registry().lock().ok().and_then(|reg| {
+        reg.get(&(workspace_id.to_owned(), target_id.to_owned()))
+            .cloned()
+    })?;
+    let (ack_tx, ack_rx) = oneshot::channel();
+    let cmd = WorkerSteerCommand {
+        delivery_id,
+        text,
+        images: Vec::new(),
+        ack_tx,
+    };
+    tx.send(cmd).ok()?;
+    Some(ack_rx)
+}
+
+pub fn map_target_kind(k: WorkerDeliveryTargetKind) -> DeliveryTargetKind {
+    match k {
+        WorkerDeliveryTargetKind::MatterRun => DeliveryTargetKind::MatterRun,
+        WorkerDeliveryTargetKind::StandaloneWorker => DeliveryTargetKind::StandaloneWorker,
+        WorkerDeliveryTargetKind::MainChat => DeliveryTargetKind::MainChat,
+    }
+}
+
+pub fn unmap_target_kind(k: DeliveryTargetKind) -> WorkerDeliveryTargetKind {
+    match k {
+        DeliveryTargetKind::MatterRun => WorkerDeliveryTargetKind::MatterRun,
+        DeliveryTargetKind::StandaloneWorker => WorkerDeliveryTargetKind::StandaloneWorker,
+        DeliveryTargetKind::MainChat => WorkerDeliveryTargetKind::MainChat,
+    }
+}
+
+pub fn map_intent(i: Option<WorkerDeliveryIntent>) -> DeliveryIntent {
+    match i.unwrap_or(WorkerDeliveryIntent::Followup) {
+        WorkerDeliveryIntent::Followup => DeliveryIntent::Followup,
+        WorkerDeliveryIntent::Steer => DeliveryIntent::Steer,
+        WorkerDeliveryIntent::Amend => DeliveryIntent::Amend,
+        WorkerDeliveryIntent::Supplement => DeliveryIntent::Supplement,
+    }
+}
+
+pub fn unmap_engine_kind(k: DeliveryEngineKind) -> WorkerDeliveryEngineKind {
+    match k {
+        DeliveryEngineKind::Peer => WorkerDeliveryEngineKind::Peer,
+        DeliveryEngineKind::Codex => WorkerDeliveryEngineKind::Codex,
+        DeliveryEngineKind::ClaudeCode => WorkerDeliveryEngineKind::ClaudeCode,
+        DeliveryEngineKind::Acp => WorkerDeliveryEngineKind::Acp,
+    }
+}
+
+pub fn unmap_delivery_mode(m: DeliveryMode) -> WorkerDeliveryOutcomeKind {
+    match m {
+        DeliveryMode::SteeredLive => WorkerDeliveryOutcomeKind::SteeredLive,
+        DeliveryMode::QueuedTurnBoundary => WorkerDeliveryOutcomeKind::QueuedTurnBoundary,
+        DeliveryMode::QueuedForNextTurn => WorkerDeliveryOutcomeKind::QueuedForNextTurn,
+        DeliveryMode::ResumedInPlace => WorkerDeliveryOutcomeKind::ResumedInPlace,
+        DeliveryMode::ContinuedWithContextHandoff => {
+            WorkerDeliveryOutcomeKind::ContinuedWithContextHandoff
+        }
+    }
+}
+
+pub fn engine_kind_from_str(raw: &str) -> DeliveryEngineKind {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("codex") {
+        DeliveryEngineKind::Codex
+    } else if lower.contains("claude") {
+        DeliveryEngineKind::ClaudeCode
+    } else if lower.contains("acp") {
+        DeliveryEngineKind::Acp
+    } else {
+        DeliveryEngineKind::Peer
+    }
+}
+
+fn preview_for_text(text: &str, attachments: &[QueuedAttachmentMeta]) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        if let Some(first) = attachments.first() {
+            if first.kind == "image" {
+                return "[图片]".into();
+            }
+            return first.name.clone();
+        }
+        return String::new();
+    }
+    let single_line = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out = String::new();
+    for (idx, ch) in single_line.chars().enumerate() {
+        if idx >= 120 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn row_to_queued_item(
+    row: &WorkerDeliveryRow,
+    head: Option<&WorkerDeliveryHead>,
+) -> QueuedMessageItem {
+    let attachments: Vec<QueuedAttachmentMeta> =
+        serde_json::from_str(&row.attachments_json).unwrap_or_default();
+    let engine_kind = head.map_or(DeliveryEngineKind::Peer, |h| h.engine_kind);
+    let supports_mid_turn_steer = head.is_some_and(|h| h.supports_mid_turn_steer);
+    let can_steer_live = head.is_some_and(|h| {
+        h.state == DeliveryHeadState::Running && h.supports_mid_turn_steer && !h.pending_approval
+    });
+    QueuedMessageItem {
+        queue_id: row.delivery_id.clone(),
+        target_kind: unmap_target_kind(row.target_kind),
+        target_id: row.target_id.clone(),
+        seq: row.seq.max(0) as u64,
+        priority_rank: row.priority_rank,
+        preview_text: preview_for_text(&row.body_text, &attachments),
+        full_text: row.body_text.clone(),
+        attachment_count: attachments.len() as u32,
+        attachments,
+        created_at_ms: row.created_at,
+        can_steer_live,
+        supports_mid_turn_steer,
+        engine_kind: unmap_engine_kind(engine_kind),
+        status: row.delivery_status.as_str().to_owned(),
+        version: row.version.max(1) as u64,
+    }
+}
+
+/// Validates every attachment stays within the workspace or canonical attachment root
+/// and scans free text for secrets per ADR 143 D5 / ADR 175 §6.
+fn validate_delivery_security(
+    data_home: &Path,
+    workspace_id: &str,
+    text: &str,
+    attachments: &[QueuedAttachmentMeta],
+) -> Result<(), ProjectError> {
+    if crate::memory_secret_reason(text).is_some() {
+        return Err(ProjectError::code("coordination_sensitive_payload"));
+    }
+    if attachments.len() > peer_store::matter::v11::MAX_COALESCED_ATTACHMENTS {
+        return Err(ProjectError::code("invalid_input"));
+    }
+    let att_root =
+        peer_runtime::providers::canonical_attachment_files_root(data_home, workspace_id);
+    for att in attachments {
+        if let Some(path_str) = att.path.as_deref().filter(|s| !s.trim().is_empty()) {
+            let p = Path::new(path_str);
+            if !peer_policy::classify_path(p).is_allowed() {
+                return Err(ProjectError::code("attachment_not_in_scope"));
+            }
+            if let Some(root) = att_root.as_deref()
+                && p.exists()
+                && let Ok(canon) = p.canonicalize()
+                && !canon.starts_with(root)
+                && !peer_policy::classify_path(&canon).is_allowed()
+            {
+                return Err(ProjectError::code("attachment_not_in_scope"));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl SessionSupervisor {
+    /// Unified single delivery kernel for all 4 callers (built-in lead, MCP `worker_send`,
+    /// CLI `peer worker send`, desktop `worker.delivery.send`).
+    pub fn deliver_worker_message(
+        &self,
+        req: &WorkerSendRequest,
+        sender_kind: DeliverySenderKind,
+        sender_ref: &str,
+        forbid_model_ack_unknown: bool,
+    ) -> Result<WorkerSendResponse, ProjectError> {
+        let trimmed = req.text.trim();
+        if trimmed.is_empty() && req.attachments.is_empty() {
+            return Err(ProjectError::code("invalid_input"));
+        }
+        if req.text.len() > peer_store::matter::v11::MAX_DELIVERY_BODY_BYTES {
+            return Err(ProjectError::code("invalid_input"));
+        }
+        if forbid_model_ack_unknown && req.ack_unknown_risk == Some(true) {
+            return Err(ProjectError::code("EFFECT_UNKNOWN_REQUIRES_USER_ACK"));
+        }
+        validate_delivery_security(
+            &self.data_home,
+            &req.workspace_id,
+            &req.text,
+            &req.attachments,
+        )?;
+
+        let target_kind = map_target_kind(req.target_kind);
+        let mut resolved_target_id = req.target_id.clone();
+        let mut resolved_matter_id = req.matter_id.clone();
+        let mut resolved_run_id: Option<String> = None;
+        let mut resolved_session_id: Option<String> = None;
+        let mut engine_kind = DeliveryEngineKind::Peer;
+        let mut supports_mid_turn_steer = true;
+        let mut write_mode = false;
+        let mut plan_opt: Option<Value> = None;
+
+        // Inspect existing plan metadata for worker targets to bind canonical run/session/engine/state.
+        if matches!(
+            target_kind,
+            DeliveryTargetKind::MatterRun | DeliveryTargetKind::StandaloneWorker
+        ) {
+            let plan = self
+                .find_plan_by_session(&req.workspace_id, &req.target_id)
+                .or_else(|| {
+                    self.list_workspace_plans(&req.workspace_id)
+                        .into_iter()
+                        .find(|p| {
+                            p["planId"].as_str() == Some(req.target_id.as_str())
+                                || crate::matter::spec_files::canonical_matter_run_id(p)
+                                    == Some(req.target_id.as_str())
+                        })
+                });
+            if let Some(p) = plan {
+                if let Some(superseded) = p["delegationOrigin"]["supersededBy"].as_str() {
+                    return Ok(WorkerSendResponse {
+                        ok: false,
+                        delivery_id: req.operation_id.clone(),
+                        target_kind: req.target_kind,
+                        target_id: req.target_id.clone(),
+                        outcome: WorkerDeliveryOutcomeKind::SessionSuperseded,
+                        target_epoch: p["delegationOrigin"]["followUpEpoch"].as_u64().unwrap_or(0),
+                        superseded_by: Some(superseded.to_owned()),
+                        error_code: Some("SESSION_SUPERSEDED".into()),
+                        error_message: Some(format!("supersededBy={superseded}")),
+                        ..Default::default()
+                    });
+                }
+                let current_epoch = p["delegationOrigin"]["followUpEpoch"].as_u64().unwrap_or(0);
+                if let Some(exp) = req.expected_epoch
+                    && exp != current_epoch
+                {
+                    return Err(ProjectError::new(
+                        "follow_up_claimed",
+                        format!("followUpEpoch={current_epoch}"),
+                    ));
+                }
+                resolved_session_id = p["delegationOrigin"]["sessionId"]
+                    .as_str()
+                    .map(str::to_owned);
+                if resolved_matter_id.is_none() {
+                    resolved_matter_id = p["delegationOrigin"]["matterId"]
+                        .as_str()
+                        .map(str::to_owned);
+                }
+                if let Some(rid) = crate::matter::spec_files::canonical_matter_run_id(&p) {
+                    resolved_run_id = Some(rid.to_owned());
+                    if target_kind == DeliveryTargetKind::MatterRun {
+                        resolved_target_id = rid.to_owned();
+                    }
+                }
+                let runtime_kind =
+                    p["delegationOrigin"]["workerRuntimeSelection"]["binding"]["runtimeKind"]
+                        .as_str()
+                        .or_else(|| p["delegationOrigin"]["executorKind"].as_str())
+                        .unwrap_or("peer");
+                engine_kind = engine_kind_from_str(runtime_kind);
+                supports_mid_turn_steer = engine_kind.default_mid_turn_steer();
+                write_mode = p["delegationOrigin"]["readOnly"] != json!(true);
+                plan_opt = Some(p);
+            }
+        }
+
+        let actor = actor_for(&self.data_home)
+            .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        // Ensure delivery head reflects current plan state if head doesn't exist yet or
+        // plan state has progressed externally.
+        if let Some(ref plan) = plan_opt {
+            let derived = delivery_resume::head_state_from_plan(plan);
+            let _ = actor.sync_delivery_head(SyncHeadCmd {
+                scope: req.workspace_id.clone(),
+                target_kind,
+                target_id: resolved_target_id.clone(),
+                matter_id: if target_kind == DeliveryTargetKind::MatterRun {
+                    resolved_matter_id.clone()
+                } else {
+                    None
+                },
+                run_id: resolved_run_id.clone(),
+                session_id: resolved_session_id.clone(),
+                state: derived,
+                engine_kind,
+                supports_mid_turn_steer,
+                active_turn_id: plan["delegationOrigin"]["activeTurnId"]
+                    .as_str()
+                    .map(str::to_owned),
+                pending_approval: plan["delegationOrigin"]["phase"] == "waiting_approval",
+                superseded_by_run_id: plan["delegationOrigin"]["supersededBy"]
+                    .as_str()
+                    .map(str::to_owned),
+                now_ms,
+            });
+        }
+
+        let attachments_json = serde_json::to_string(&req.attachments)
+            .map_err(|_| ProjectError::code("invalid_input"))?;
+        let outcome = actor
+            .enqueue_or_resume_delivery(EnqueueDeliveryCmd {
+                delivery_id: req.operation_id.clone(),
+                scope: req.workspace_id.clone(),
+                target_kind,
+                target_id: resolved_target_id.clone(),
+                matter_id: if target_kind == DeliveryTargetKind::MatterRun {
+                    resolved_matter_id.clone()
+                } else {
+                    None
+                },
+                run_id: resolved_run_id.clone(),
+                session_id: resolved_session_id.clone(),
+                sender_kind,
+                sender_ref: sender_ref.to_owned(),
+                intent: map_intent(req.intent),
+                body_text: req.text.clone(),
+                attachments_json,
+                engine_kind,
+                supports_mid_turn_steer,
+                ack_unknown_risk: req.ack_unknown_risk.unwrap_or(false),
+                interrupt_requested: req.interrupt_current.unwrap_or(false),
+                write_mode,
+                claim_owner: format!("supervisor:{}", std::process::id()),
+                claim_ttl_ms: 120_000,
+                now_ms,
+            })
+            .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
+
+        let queued_count = actor
+            .list_queued_deliveries(&req.workspace_id, target_kind, &resolved_target_id)
+            .map(|(_, rows)| rows.len() as u32)
+            .unwrap_or(0);
+
+        match outcome {
+            EnqueueDeliveryOutcome::Deduped { row, head } => Ok(WorkerSendResponse {
+                ok: true,
+                delivery_id: row.delivery_id,
+                target_kind: req.target_kind,
+                target_id: resolved_target_id,
+                outcome: row
+                    .delivery_mode
+                    .map_or(WorkerDeliveryOutcomeKind::Deduped, unmap_delivery_mode),
+                target_epoch: head.current_epoch.max(0) as u64,
+                queue_seq: Some(row.seq.max(0) as u64),
+                turn_id: row.acked_turn_id,
+                deduped: true,
+                queued_count,
+                ..Default::default()
+            }),
+            EnqueueDeliveryOutcome::QueuedForNextTurn { row, head, reason } => {
+                Ok(WorkerSendResponse {
+                    ok: true,
+                    delivery_id: row.delivery_id,
+                    target_kind: req.target_kind,
+                    target_id: resolved_target_id,
+                    outcome: WorkerDeliveryOutcomeKind::QueuedForNextTurn,
+                    target_epoch: head.current_epoch.max(0) as u64,
+                    queue_seq: Some(row.seq.max(0) as u64),
+                    reason: Some(reason),
+                    deduped: false,
+                    queued_count,
+                    ..Default::default()
+                })
+            }
+            EnqueueDeliveryOutcome::QueuedTurnBoundary { row, head } => Ok(WorkerSendResponse {
+                ok: true,
+                delivery_id: row.delivery_id,
+                target_kind: req.target_kind,
+                target_id: resolved_target_id,
+                outcome: WorkerDeliveryOutcomeKind::QueuedTurnBoundary,
+                target_epoch: head.current_epoch.max(0) as u64,
+                queue_seq: Some(row.seq.max(0) as u64),
+                deduped: false,
+                queued_count,
+                ..Default::default()
+            }),
+            EnqueueDeliveryOutcome::SteerLiveTicket {
+                row,
+                head,
+                expected_turn_id,
+            } => {
+                // Attempt immediate live steer if the worker has an active steer channel;
+                // otherwise leave cleanly rolled back for zero-gap next-turn resume.
+                if let Some(ack_rx) = try_dispatch_live_steer(
+                    &req.workspace_id,
+                    &resolved_target_id,
+                    row.delivery_id.clone(),
+                    row.body_text.clone(),
+                ) {
+                    let actor_bg = Arc::clone(&actor);
+                    let did = row.delivery_id.clone();
+                    let turn_id_clone = expected_turn_id.clone();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let now = chrono::Utc::now().timestamp_millis();
+                            match ack_rx.await {
+                                Ok(Ok(())) => {
+                                    let _ = actor_bg.mark_delivery_steered_live(
+                                        did,
+                                        turn_id_clone,
+                                        now,
+                                    );
+                                }
+                                _ => {
+                                    let _ = actor_bg.fallback_steer_to_resume(did, now);
+                                }
+                            }
+                        });
+                    }
+                    Ok(WorkerSendResponse {
+                        ok: true,
+                        delivery_id: row.delivery_id,
+                        target_kind: req.target_kind,
+                        target_id: resolved_target_id,
+                        outcome: WorkerDeliveryOutcomeKind::SteeredLive,
+                        target_epoch: head.current_epoch.max(0) as u64,
+                        queue_seq: Some(row.seq.max(0) as u64),
+                        turn_id: expected_turn_id,
+                        deduped: false,
+                        queued_count,
+                        ..Default::default()
+                    })
+                } else {
+                    let _ = actor.fallback_steer_to_resume(row.delivery_id.clone(), now_ms);
+                    let refreshed_count = actor
+                        .list_queued_deliveries(&req.workspace_id, target_kind, &resolved_target_id)
+                        .map(|(_, rows)| rows.len() as u32)
+                        .unwrap_or(queued_count);
+                    Ok(WorkerSendResponse {
+                        ok: true,
+                        delivery_id: row.delivery_id,
+                        target_kind: req.target_kind,
+                        target_id: resolved_target_id,
+                        outcome: WorkerDeliveryOutcomeKind::QueuedForNextTurn,
+                        target_epoch: head.current_epoch.max(0) as u64,
+                        queue_seq: Some(row.seq.max(0) as u64),
+                        reason: Some("steer_channel_unavailable".into()),
+                        deduped: false,
+                        queued_count: refreshed_count,
+                        ..Default::default()
+                    })
+                }
+            }
+            EnqueueDeliveryOutcome::ResumedInPlaceClaimed {
+                row,
+                head: _,
+                new_epoch,
+                ..
+            } => {
+                // Prepare in-place resume metadata on the plan so the scheduler picks up the
+                // resumed run on the exact same run_id and workspace (ADR 175 §4).
+                let decision = delivery_resume::prepare_in_place_resume(
+                    self,
+                    plan_opt.as_ref(),
+                    &req.workspace_id,
+                    &resolved_target_id,
+                    new_epoch as u64,
+                    &row.body_text,
+                    engine_kind,
+                );
+                let (outcome_kind, native_session_id, reason, summary_bytes) = match decision {
+                    delivery_resume::ResumePlanDecision::NativeResume { native_session_id } => (
+                        WorkerDeliveryOutcomeKind::ResumedInPlace,
+                        native_session_id,
+                        None,
+                        None,
+                    ),
+                    delivery_resume::ResumePlanDecision::ContextHandoff {
+                        reason,
+                        summary_bytes,
+                    } => (
+                        WorkerDeliveryOutcomeKind::ContinuedWithContextHandoff,
+                        None,
+                        Some(reason),
+                        Some(summary_bytes as u64),
+                    ),
+                };
+                Ok(WorkerSendResponse {
+                    ok: true,
+                    delivery_id: row.delivery_id,
+                    target_kind: req.target_kind,
+                    target_id: resolved_target_id,
+                    outcome: outcome_kind,
+                    target_epoch: new_epoch.max(0) as u64,
+                    queue_seq: Some(row.seq.max(0) as u64),
+                    native_session_id,
+                    reason,
+                    summary_bytes,
+                    deduped: false,
+                    queued_count,
+                    ..Default::default()
+                })
+            }
+            EnqueueDeliveryOutcome::SessionSuperseded {
+                superseded_by_run_id,
+            } => Ok(WorkerSendResponse {
+                ok: false,
+                delivery_id: req.operation_id.clone(),
+                target_kind: req.target_kind,
+                target_id: resolved_target_id,
+                outcome: WorkerDeliveryOutcomeKind::SessionSuperseded,
+                superseded_by: Some(superseded_by_run_id.clone()),
+                error_code: Some("SESSION_SUPERSEDED".into()),
+                error_message: Some(format!("supersededBy={superseded_by_run_id}")),
+                ..Default::default()
+            }),
+            EnqueueDeliveryOutcome::EffectUnknownRequiresAck => Ok(WorkerSendResponse {
+                ok: false,
+                delivery_id: req.operation_id.clone(),
+                target_kind: req.target_kind,
+                target_id: resolved_target_id,
+                outcome: WorkerDeliveryOutcomeKind::EffectUnknownRequiresAck,
+                error_code: Some("EFFECT_UNKNOWN_REQUIRES_ACK".into()),
+                error_message: Some(
+                    "Write-mode run ended with unknown side effects; explicit user acknowledgement is required before continuing."
+                        .into(),
+                ),
+                ..Default::default()
+            }),
+            EnqueueDeliveryOutcome::OperationConflict => Ok(WorkerSendResponse {
+                ok: false,
+                delivery_id: req.operation_id.clone(),
+                target_kind: req.target_kind,
+                target_id: resolved_target_id,
+                outcome: WorkerDeliveryOutcomeKind::OperationConflict,
+                error_code: Some("OPERATION_CONFLICT".into()),
+                error_message: Some(
+                    "Operation ID was already used with a different payload or target.".into(),
+                ),
+                ..Default::default()
+            }),
+        }
+    }
+
+    pub fn list_worker_queue(
+        &self,
+        req: &QueueListRequest,
+    ) -> Result<QueueListResponse, ProjectError> {
+        let actor = actor_for(&self.data_home)
+            .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+        let target_kind = map_target_kind(req.target_kind);
+        let (head, rows) = actor
+            .list_queued_deliveries(&req.workspace_id, target_kind, &req.target_id)
+            .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
+        let items = rows
+            .iter()
+            .map(|r| row_to_queued_item(r, head.as_ref()))
+            .collect();
+        let engine_kind = head
+            .as_ref()
+            .map_or(DeliveryEngineKind::Peer, |h| h.engine_kind);
+        let supports_mid_turn_steer = head.as_ref().is_some_and(|h| h.supports_mid_turn_steer);
+        let can_steer_live = head.as_ref().is_some_and(|h| {
+            h.state == DeliveryHeadState::Running
+                && h.supports_mid_turn_steer
+                && !h.pending_approval
+        });
+        Ok(QueueListResponse {
+            ok: true,
+            workspace_id: req.workspace_id.clone(),
+            target_kind: req.target_kind,
+            target_id: req.target_id.clone(),
+            engine_kind: unmap_engine_kind(engine_kind),
+            supports_mid_turn_steer,
+            can_steer_live,
+            head_state: head
+                .as_ref()
+                .map_or_else(|| "idle".into(), |h| h.state.as_str().to_owned()),
+            current_epoch: head.as_ref().map_or(0, |h| h.current_epoch.max(0) as u64),
+            items,
+        })
+    }
+
+    pub fn execute_worker_queue_action(
+        &self,
+        req: &QueueActionRequest,
+        sender_ref: &str,
+    ) -> Result<QueueActionResponse, ProjectError> {
+        let actor = actor_for(&self.data_home)
+            .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+        let target_kind = map_target_kind(req.target_kind);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        if let WorkerQueueActionKind::Edit = req.action
+            && let Some(new_text) = req.new_text.as_deref()
+            && crate::memory_secret_reason(new_text).is_some()
+        {
+            return Err(ProjectError::code("coordination_sensitive_payload"));
+        }
+
+        let action = match req.action {
+            WorkerQueueActionKind::SendNow => QueueActionKind::SendNow {
+                delivery_id: req
+                    .queue_id
+                    .clone()
+                    .ok_or_else(|| ProjectError::code("invalid_input"))?,
+                expected_version: req.expected_version.unwrap_or(1) as i64,
+                interrupt_current: req.interrupt_current.unwrap_or(false),
+            },
+            WorkerQueueActionKind::SendAll => QueueActionKind::SendAll {
+                coalesced_delivery_id: req
+                    .operation_id
+                    .clone()
+                    .unwrap_or_else(|| format!("coalesce-{}", uuid::Uuid::new_v4())),
+                sender_ref: sender_ref.to_owned(),
+                interrupt_current: req.interrupt_current.unwrap_or(false),
+            },
+            WorkerQueueActionKind::Cancel => QueueActionKind::Cancel {
+                delivery_id: req
+                    .queue_id
+                    .clone()
+                    .ok_or_else(|| ProjectError::code("invalid_input"))?,
+                expected_version: req.expected_version.unwrap_or(1) as i64,
+            },
+            WorkerQueueActionKind::Edit => QueueActionKind::Edit {
+                delivery_id: req
+                    .queue_id
+                    .clone()
+                    .ok_or_else(|| ProjectError::code("invalid_input"))?,
+                expected_version: req.expected_version.unwrap_or(1) as i64,
+                new_body_text: req
+                    .new_text
+                    .clone()
+                    .ok_or_else(|| ProjectError::code("invalid_input"))?,
+            },
+            WorkerQueueActionKind::WithdrawToEdit => QueueActionKind::WithdrawToEdit {
+                delivery_id: req
+                    .queue_id
+                    .clone()
+                    .ok_or_else(|| ProjectError::code("invalid_input"))?,
+                expected_version: req.expected_version.unwrap_or(1) as i64,
+            },
+        };
+
+        let res = actor
+            .apply_queue_action(QueueActionCmd {
+                scope: req.workspace_id.clone(),
+                target_kind,
+                target_id: req.target_id.clone(),
+                claim_owner: format!("supervisor:{}", std::process::id()),
+                claim_ttl_ms: 120_000,
+                now_ms,
+                action,
+            })
+            .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
+
+        let (head_after, remaining_rows) = actor
+            .list_queued_deliveries(&req.workspace_id, target_kind, &req.target_id)
+            .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
+        let items: Vec<QueuedMessageItem> = remaining_rows
+            .iter()
+            .map(|r| row_to_queued_item(r, head_after.as_ref()))
+            .collect();
+
+        match res {
+            QueueActionOutcome::Applied {
+                affected,
+                steer_live_ticket,
+                expected_turn_id,
+                restored_text,
+                restored_attachments_json,
+                remaining_count,
+                ..
+            } => {
+                let mut delivery_mode = affected
+                    .as_ref()
+                    .and_then(|r| r.delivery_mode)
+                    .map(unmap_delivery_mode);
+                if steer_live_ticket
+                    && let Some(ref aff) = affected
+                    && let Some(ack_rx) = try_dispatch_live_steer(
+                        &req.workspace_id,
+                        &req.target_id,
+                        aff.delivery_id.clone(),
+                        aff.body_text.clone(),
+                    )
+                {
+                    delivery_mode = Some(WorkerDeliveryOutcomeKind::SteeredLive);
+                    let actor_bg = Arc::clone(&actor);
+                    let did = aff.delivery_id.clone();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let now = chrono::Utc::now().timestamp_millis();
+                            match ack_rx.await {
+                                Ok(Ok(())) => {
+                                    let _ = actor_bg.mark_delivery_steered_live(
+                                        did,
+                                        expected_turn_id,
+                                        now,
+                                    );
+                                }
+                                _ => {
+                                    let _ = actor_bg.fallback_steer_to_resume(did, now);
+                                }
+                            }
+                        });
+                    }
+                }
+                let restored_attachments: Vec<QueuedAttachmentMeta> = restored_attachments_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or_default();
+                Ok(QueueActionResponse {
+                    ok: true,
+                    status: "applied".into(),
+                    delivery_mode,
+                    restored_text,
+                    restored_attachments,
+                    remaining_count: remaining_count as u32,
+                    items,
+                    ..Default::default()
+                })
+            }
+            QueueActionOutcome::AlreadyDispatched { remaining_count } => Ok(QueueActionResponse {
+                ok: false,
+                status: "already_dispatched".into(),
+                remaining_count: remaining_count as u32,
+                items,
+                error_code: Some("ALREADY_DISPATCHED".into()),
+                error_message: Some("该消息刚开始执行".into()),
+                ..Default::default()
+            }),
+            QueueActionOutcome::LimitExceeded { reason } => Ok(QueueActionResponse {
+                ok: false,
+                status: "limit_exceeded".into(),
+                remaining_count: items.len() as u32,
+                items,
+                error_code: Some("SEND_ALL_LIMIT_EXCEEDED".into()),
+                error_message: Some(reason),
+                ..Default::default()
+            }),
+            QueueActionOutcome::NotFound => Ok(QueueActionResponse {
+                ok: false,
+                status: "not_found".into(),
+                remaining_count: items.len() as u32,
+                items,
+                error_code: Some("NOT_FOUND".into()),
+                error_message: Some("排队消息不存在".into()),
+                ..Default::default()
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use peer_store::matter::v10::actor_for;
+    use peer_store::matter::v11::{
+        DeliveryEngineKind, DeliveryHeadState, DeliveryIntent, DeliveryMode, DeliverySenderKind,
+        DeliveryTargetKind, EnqueueDeliveryCmd, EnqueueDeliveryOutcome, QueueActionCmd,
+        QueueActionKind, QueueActionOutcome, SettleOrContinueCmd, SettleOrContinueOutcome,
+        SyncHeadCmd, WorkerEpochResultRow,
+    };
+
+    /// 4-engine × 5-state (20-cell) parameterized delivery matrix + Codex turn/steer race
+    /// fallback + Claude/ACP in-flight tool safety + EffectUnknown ack gate (ADR 175 §9).
+    #[test]
+    fn r45g_four_engines_five_states_20_cell_delivery_matrix() {
+        use peer_store::matter::v10::{Fence, MatterKernelV10, Operation, Run};
+        let dir = tempfile::tempdir().unwrap();
+        let mut k = MatterKernelV10::open_live(dir.path()).unwrap();
+        let logical = k
+            .initialize_workspace(
+                Fence {
+                    workspace: "ws-matrix",
+                    owner: "test-host",
+                    generation: 1,
+                    now: 900,
+                },
+                60_000,
+                "bot-matrix",
+            )
+            .unwrap();
+        let engines = [
+            ("peer", DeliveryEngineKind::Peer, true),
+            ("codex", DeliveryEngineKind::Codex, true),
+            ("claude", DeliveryEngineKind::ClaudeCode, false),
+            ("acp", DeliveryEngineKind::Acp, false),
+        ];
+        #[derive(Clone, Copy)]
+        enum CellState {
+            RunningIdle,
+            RunningInTool,
+            ApprovalPending,
+            Settled,
+            EffectUnknown,
+        }
+        let states = [
+            CellState::RunningIdle,
+            CellState::RunningInTool,
+            CellState::ApprovalPending,
+            CellState::Settled,
+            CellState::EffectUnknown,
+        ];
+
+        // Seed real matters + matter_runs rows so STRICT v11 foreign-key & triggers are fully exercised.
+        for (eng_name, _, _) in engines {
+            for s_idx in 0..states.len() {
+                let target_id = format!("run-{eng_name}-{s_idx}");
+                let matter_id = format!("m-{eng_name}-{s_idx}");
+                k.initialize_run(
+                    Operation {
+                        fence: Fence {
+                            workspace: "ws-matrix",
+                            owner: "test-host",
+                            generation: 1,
+                            now: 950,
+                        },
+                        key: &format!("init-{eng_name}-{s_idx}"),
+                    },
+                    &logical,
+                    Run {
+                        matter: &matter_id,
+                        run: &target_id,
+                        epoch: 0,
+                        version: 1,
+                    },
+                    &format!("sess-{eng_name}-{s_idx}"),
+                    &serde_json::json!({
+                        "deliveryContract": "code_patch",
+                        "executionMode": "write",
+                        "isolation": "worktree"
+                    }),
+                    60_000,
+                )
+                .unwrap();
+            }
+        }
+        drop(k);
+        let actor = actor_for(dir.path()).unwrap();
+
+        let mut cells_verified = 0usize;
+        for (eng_name, eng, supports_steer) in engines {
+            for (s_idx, cell) in states.iter().enumerate() {
+                let target_id = format!("run-{eng_name}-{s_idx}");
+                let matter_id = format!("m-{eng_name}-{s_idx}");
+                let (head_state, pending_approval) = match cell {
+                    CellState::RunningIdle | CellState::RunningInTool => {
+                        (DeliveryHeadState::Running, false)
+                    }
+                    CellState::ApprovalPending => (DeliveryHeadState::Running, true),
+                    CellState::Settled => (DeliveryHeadState::Settled, false),
+                    CellState::EffectUnknown => (DeliveryHeadState::EffectUnknown, false),
+                };
+                actor
+                    .sync_delivery_head(SyncHeadCmd {
+                        scope: "ws-matrix".into(),
+                        target_kind: DeliveryTargetKind::MatterRun,
+                        target_id: target_id.clone(),
+                        matter_id: Some(matter_id.clone()),
+                        run_id: Some(target_id.clone()),
+                        session_id: Some(format!("sess-{eng_name}-{s_idx}")),
+                        engine_kind: eng,
+                        supports_mid_turn_steer: supports_steer,
+                        state: head_state,
+                        active_turn_id: (head_state == DeliveryHeadState::Running)
+                            .then(|| format!("turn-{eng_name}-{s_idx}")),
+                        pending_approval,
+                        superseded_by_run_id: None,
+                        now_ms: 1000,
+                    })
+                    .unwrap();
+
+                let out = actor
+                    .enqueue_or_resume_delivery(EnqueueDeliveryCmd {
+                        delivery_id: format!("op-{eng_name}-{s_idx}"),
+                        scope: "ws-matrix".into(),
+                        target_kind: DeliveryTargetKind::MatterRun,
+                        target_id: target_id.clone(),
+                        matter_id: Some(matter_id.clone()),
+                        run_id: Some(target_id.clone()),
+                        session_id: Some(format!("sess-{eng_name}-{s_idx}")),
+                        sender_kind: DeliverySenderKind::User,
+                        sender_ref: "user:desktop".into(),
+                        intent: DeliveryIntent::Followup,
+                        body_text: format!("check {eng_name} {s_idx}"),
+                        attachments_json: "[]".into(),
+                        engine_kind: eng,
+                        supports_mid_turn_steer: supports_steer,
+                        ack_unknown_risk: false,
+                        interrupt_requested: false,
+                        write_mode: true,
+                        claim_owner: "test-host".into(),
+                        claim_ttl_ms: 30_000,
+                        now_ms: 1010,
+                    })
+                    .unwrap();
+
+                match cell {
+                    CellState::RunningIdle
+                    | CellState::RunningInTool
+                    | CellState::ApprovalPending => {
+                        // Running turns ALWAYS enqueue first (anti-reordering rule)!
+                        let row = match out {
+                            EnqueueDeliveryOutcome::QueuedForNextTurn { row, .. }
+                            | EnqueueDeliveryOutcome::QueuedTurnBoundary { row, .. } => row,
+                            other => {
+                                panic!("cell {eng_name}/{s_idx} expected Queued, got {other:?}")
+                            }
+                        };
+                        // Verify SendNow behavior per engine + approval state.
+                        let act = actor
+                            .apply_queue_action(QueueActionCmd {
+                                scope: "ws-matrix".into(),
+                                target_kind: DeliveryTargetKind::MatterRun,
+                                target_id: target_id.clone(),
+                                claim_owner: "test-host".into(),
+                                claim_ttl_ms: 30_000,
+                                action: QueueActionKind::SendNow {
+                                    delivery_id: row.delivery_id.clone(),
+                                    expected_version: row.version,
+                                    interrupt_current: false,
+                                },
+                                now_ms: 1020,
+                            })
+                            .unwrap();
+                        let QueueActionOutcome::Applied {
+                            steer_live_ticket,
+                            affected,
+                            ..
+                        } = act
+                        else {
+                            panic!("expected Applied on SendNow for {eng_name}/{s_idx}");
+                        };
+                        if supports_steer && !pending_approval {
+                            assert!(
+                                steer_live_ticket,
+                                "{eng_name} without approval must allow live steer ticket"
+                            );
+                            if eng == DeliveryEngineKind::Codex {
+                                // Simulate `runtime_steer_turn_ended` race fallback -> cleanly requeued at top priority!
+                                let fell = actor
+                                    .fallback_steer_to_resume(row.delivery_id.clone(), 1025)
+                                    .unwrap();
+                                assert!(fell.is_some(), "Codex steer fallback must requeue row");
+                                let next = actor
+                                    .try_settle_or_continue(SettleOrContinueCmd {
+                                        scope: "ws-matrix".into(),
+                                        target_kind: DeliveryTargetKind::MatterRun,
+                                        target_id: target_id.clone(),
+                                        claim_owner: "test-host".into(),
+                                        claim_ttl_ms: 30_000,
+                                        now_ms: 1030,
+                                        max_batch: 1,
+                                    })
+                                    .unwrap();
+                                assert!(matches!(
+                                    next,
+                                    SettleOrContinueOutcome::ContinueWithClaimed { claimed, .. }
+                                    if claimed.len() == 1
+                                ));
+                            }
+                        } else {
+                            // Claude Code / ACP / ApprovalPending MUST NEVER issue silent kill/live steer!
+                            assert!(
+                                !steer_live_ticket,
+                                "{eng_name} (approval={pending_approval}) must NOT live steer"
+                            );
+                            assert_eq!(
+                                affected.as_ref().and_then(|r| r.delivery_mode),
+                                Some(DeliveryMode::QueuedForNextTurn)
+                            );
+                        }
+                    }
+                    CellState::Settled => {
+                        let EnqueueDeliveryOutcome::ResumedInPlaceClaimed { new_epoch, .. } = out
+                        else {
+                            panic!("cell {eng_name}/Settled expected ResumedInPlaceClaimed");
+                        };
+                        assert_eq!(new_epoch, 1);
+                        // Epoch 1 result persists to `worker_epoch_results` & tracks parent_notified!
+                        let res_id = format!("epres-{eng_name}-1");
+                        let saved = actor
+                            .record_worker_epoch_result(WorkerEpochResultRow {
+                                result_id: res_id.clone(),
+                                scope: "ws-matrix".into(),
+                                matter_id: matter_id.clone(),
+                                run_id: target_id.clone(),
+                                session_id: format!("sess-{eng_name}-{s_idx}"),
+                                target_epoch: 1,
+                                triggered_by: "user_direct_followup".into(),
+                                source_delivery_ids_json: "[]".into(),
+                                evidence_digest: "ev-1".into(),
+                                execution_outcome: "completed".into(),
+                                report_artifact_path: Some("report-e1.md".into()),
+                                report_artifact_sha256: None,
+                                delivery_mode: DeliveryMode::ResumedInPlace,
+                                parent_notified: false,
+                                ended_at: 2000,
+                            })
+                            .unwrap();
+                        assert_eq!(saved.target_epoch, 1);
+                        assert!(actor.mark_epoch_result_parent_notified(res_id).unwrap());
+                    }
+                    CellState::EffectUnknown => {
+                        // Without explicit user ack, MUST reject!
+                        assert!(matches!(
+                            out,
+                            EnqueueDeliveryOutcome::EffectUnknownRequiresAck
+                        ));
+                        // With explicit user ack, resumes cleanly!
+                        let acked = actor
+                            .enqueue_or_resume_delivery(EnqueueDeliveryCmd {
+                                delivery_id: format!("op-{eng_name}-{s_idx}-acked"),
+                                scope: "ws-matrix".into(),
+                                target_kind: DeliveryTargetKind::MatterRun,
+                                target_id: target_id.clone(),
+                                matter_id: Some(matter_id.clone()),
+                                run_id: Some(target_id.clone()),
+                                session_id: Some(format!("sess-{eng_name}-{s_idx}")),
+                                sender_kind: DeliverySenderKind::User,
+                                sender_ref: "user:desktop".into(),
+                                intent: DeliveryIntent::Followup,
+                                body_text: "user acked continue".into(),
+                                attachments_json: "[]".into(),
+                                engine_kind: eng,
+                                supports_mid_turn_steer: supports_steer,
+                                ack_unknown_risk: true,
+                                interrupt_requested: false,
+                                write_mode: true,
+                                claim_owner: "test-host".into(),
+                                claim_ttl_ms: 30_000,
+                                now_ms: 1050,
+                            })
+                            .unwrap();
+                        assert!(matches!(
+                            acked,
+                            EnqueueDeliveryOutcome::ResumedInPlaceClaimed { new_epoch: 1, .. }
+                        ));
+                    }
+                }
+                cells_verified += 1;
+            }
+        }
+        assert_eq!(cells_verified, 20);
+    }
+}

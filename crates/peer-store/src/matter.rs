@@ -41,6 +41,7 @@ pub mod decision_gates;
 pub mod diagnostics;
 pub mod event_waits;
 pub mod v10;
+pub mod v11;
 mod verification;
 pub mod worktree_fences;
 
@@ -1812,7 +1813,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            10
+            11
         );
         assert_eq!(
             db.pragma_query_value(None, "quick_check", |r| r.get::<_, String>(0))

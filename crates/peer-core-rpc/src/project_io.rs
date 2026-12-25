@@ -179,6 +179,34 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.worker.start" => (Write, |ctx, p| {
             crate::control::handle(ctx, "project.worker.start", p)
         }),
+        "project.worker.send" => (Write, |ctx, p| {
+            let ws = p["workspaceId"].as_str().map(str::to_owned);
+            let run_id = p["runId"].as_str().map(str::to_owned);
+            let out = crate::control::handle(ctx, "project.worker.send", p);
+            if let (Ok(val), Some(ws), Some(run_id)) = (&out, ws.as_deref(), run_id.as_deref()) {
+                let is_matter =
+                    val.get("targetKind").and_then(Value::as_str) != Some("standalone_worker");
+                crate::worker_delivery_rpc::emit_worker_send_delta_from_control(
+                    ctx, ws, run_id, is_matter,
+                );
+                if matches!(
+                    val.get("outcome").and_then(Value::as_str),
+                    Some("resumed_in_place" | "continued_with_context_handoff")
+                ) {
+                    ctx.project_host.promote_and_spawn_queued_workers(ws);
+                }
+            }
+            out
+        }),
+        peer_contract::registry::WORKER_DELIVERY_SEND => {
+            (Write, crate::worker_delivery_rpc::handle_send)
+        }
+        peer_contract::registry::WORKER_QUEUE_LIST => {
+            (Interactive, crate::worker_delivery_rpc::handle_list)
+        }
+        peer_contract::registry::WORKER_QUEUE_ACTION => {
+            (Write, crate::worker_delivery_rpc::handle_action)
+        }
         "project.worker.stop" => (Write, |ctx, p| {
             crate::control::handle(ctx, "project.worker.stop", p)
         }),

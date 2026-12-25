@@ -1,5 +1,8 @@
 //! Single method dictionary. The concrete wire models are independent of transport.
-use crate::{common::*, conversation::*, events::*, projection::*, responses::*, wire::*, *};
+use crate::{
+    common::*, conversation::*, events::*, projection::*, responses::*, wire::*,
+    worker_delivery::*, *,
+};
 macro_rules! endpoints {
     ($($name:ident $constant:ident $method:literal $request:ty => $response:ty;)*) => {
         #[cfg(test)] #[allow(non_snake_case)] mod rpc_roundtrips {
@@ -222,6 +225,9 @@ ProjectSessionCoordinationLog PROJECT_SESSION_COORDINATION_LOG "project.session.
 ProjectSessionSubmitCoordinationDecision PROJECT_SESSION_SUBMIT_COORDINATION_DECISION "project.session.submit_coordination_decision" SubmitCoordinationDecisionParams => SubmitCoordinationDecisionResult;
 FileResolveDocument FILE_RESOLVE_DOCUMENT "file.resolve_document" DocumentRefLookupParams => ResolveDocumentResult;
 FileReadImageDataUrl FILE_READ_IMAGE_DATA_URL "file.read_image_data_url" DocumentRefLookupParams => ReadImageDataUrlResult;
+WorkerDeliverySend WORKER_DELIVERY_SEND "worker.delivery.send" WorkerSendRequest => WorkerSendResponse;
+WorkerQueueList WORKER_QUEUE_LIST "worker.queue.list" QueueListRequest => QueueListResponse;
+WorkerQueueAction WORKER_QUEUE_ACTION "worker.queue.action" QueueActionRequest => QueueActionResponse;
 }
 notifications! {
 BusEvent BUS_EVENT "bus.event" AuditEvent;
@@ -271,4 +277,5 @@ VaultChangedSpec VAULT_CHANGED "vault.changed" VaultChanged;
 WorkspaceBotTeamsChanged WORKSPACE_BOT_TEAMS_CHANGED "workspace.botTeams.changed" Revision;
 WorkspacesChangedSpec WORKSPACES_CHANGED "workspaces.changed" WorkspacesChanged;
 ProjectBotProjectionDelta PROJECT_BOT_PROJECTION_DELTA "project.bot.projectionDelta" ProjectionDeltaNotification;
+WorkerQueueDelta WORKER_QUEUE_DELTA "worker.queue.delta" QueueDeltaNotification;
 }

@@ -263,6 +263,10 @@ pub enum CodexOperation<'a> {
         images: Vec<super::ExternalImageAttachment>,
     },
     Steer(String),
+    SteerWithImages {
+        input: String,
+        images: Vec<super::ExternalImageAttachment>,
+    },
     Interrupt,
     Next,
     /// Only a trusted host can answer a live, exact item ticket. Session-wide
@@ -758,6 +762,15 @@ impl CodexAppServerHarness {
                             })
                         {
                             "runtime_thread_missing"
+                        } else if method == "turn/steer"
+                            && (error["code"].as_i64() == Some(-32600)
+                                || lower.contains("no active turn")
+                                || lower.contains("expectedturnid")
+                                || lower.contains("expected_turn_id")
+                                || lower.contains("turn already")
+                                || lower.contains("turn not active"))
+                        {
+                            "runtime_steer_turn_ended"
                         } else {
                             "runtime_request_rejected"
                         },
@@ -1454,6 +1467,32 @@ impl CodexAppServerHarness {
             }
             CodexOperation::Steer(input) if self.turn.is_some() && self.pending.is_none() => {
                 self.request("turn/steer",json!({"threadId":self.thread,"expectedTurnId":self.turn,"input":[{"type":"text","text":input}]})).await?;
+                Ok(CodexObservation::Ack)
+            }
+            CodexOperation::SteerWithImages { input, images }
+                if self.turn.is_some() && self.pending.is_none() =>
+            {
+                let mut items = Vec::with_capacity(images.len() + 1);
+                if !input.is_empty() {
+                    items.push(json!({"type":"text","text":input}));
+                }
+                if !images.is_empty() {
+                    let (staged_dir, paths) = super::media::materialize_codex_turn_images(&images)?;
+                    for path in paths {
+                        items.push(json!({"type":"localImage","path":path.to_string_lossy()}));
+                    }
+                    if self.turn_images_dir.is_none() {
+                        self.turn_images_dir = Some(staged_dir);
+                    }
+                }
+                if items.is_empty() {
+                    return Err("runtime_invalid_input");
+                }
+                self.request(
+                    "turn/steer",
+                    json!({"threadId":self.thread,"expectedTurnId":self.turn,"input":items}),
+                )
+                .await?;
                 Ok(CodexObservation::Ack)
             }
             CodexOperation::Interrupt if self.turn.is_some() => {

@@ -157,6 +157,7 @@ pub(super) fn params(
             }
             "--expected-version" => "expectedVersion",
             "--expected-matter-version" => "expectedMatterVersion",
+            "--expected-epoch" => "expectedEpoch",
             "--brief-revision" => "briefRevision",
             "--preview-id" => "previewId",
             "--after-seq" => "afterSeq",
@@ -179,6 +180,29 @@ pub(super) fn params(
     }
     if method == "project.bot.search" && p["scope"].is_null() {
         p["scope"] = "workspace".into();
+    }
+    if method == "project.worker.send" {
+        if let Some(raw_text) = get("--text") {
+            p["text"] = raw_text.into();
+        } else if let Some(path) = get("--text-file") {
+            let content = if path == "-" {
+                let mut s = String::new();
+                io::stdin()
+                    .take((MAX_INPUT_BYTES + 1) as u64)
+                    .read_to_string(&mut s)
+                    .map_err(|_| invalid())?;
+                s
+            } else {
+                std::fs::read_to_string(path).map_err(|_| invalid())?
+            };
+            if content.len() > MAX_INPUT_BYTES || content.trim().is_empty() {
+                return Err(invalid());
+            }
+            p["text"] = content.into();
+        }
+        if p["text"].as_str().is_none_or(|s| s.trim().is_empty()) {
+            return Err(invalid());
+        }
     }
     if method == "project.matter.answer_decision" {
         let args: Vec<_> = args

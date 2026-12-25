@@ -52,6 +52,7 @@ pub enum ControlTool {
     WorkerShow,
     WorkerRead,
     WorkerStart,
+    WorkerSend,
     WorkerStop,
     WorkerAbandon,
     WorktreeList,
@@ -101,7 +102,7 @@ impl ControlTool {
             .all(|d| d.availability == Availability::Available)
     }
 
-    pub const ALL: [Self; 63] = [
+    pub const ALL: [Self; 64] = [
         Self::WorkspaceRead,
         Self::WorkspaceList,
         Self::WorkspaceSearch,
@@ -140,6 +141,7 @@ impl ControlTool {
         Self::WorkerShow,
         Self::WorkerRead,
         Self::WorkerStart,
+        Self::WorkerSend,
         Self::WorkerStop,
         Self::WorkerAbandon,
         Self::WorktreeList,
@@ -183,6 +185,7 @@ impl ControlTool {
             Self::WorkerShow => "worker_show",
             Self::WorkerRead => "worker_read",
             Self::WorkerStart => "worker_start",
+            Self::WorkerSend => "worker_send",
             Self::WorkerStop => "worker_stop",
             Self::WorkerAbandon => "worker_abandon",
             Self::WorktreeList => "worktree_list",
@@ -303,6 +306,7 @@ impl ControlTool {
                 | Self::BotRosterUpsert
                 | Self::BotRosterRemove
                 | Self::WorkerStart
+                | Self::WorkerSend
                 | Self::WorkerStop
                 | Self::WorkerAbandon
                 | Self::WorktreeList
@@ -369,6 +373,9 @@ impl ControlTool {
             Self::WorkerShow => "Read a worker and its stop disposition.",
             Self::WorkerRead => "Read a page of worker events and report pointers.",
             Self::WorkerStart => peer_protocol::orchestration::START_DESCRIPTION,
+            Self::WorkerSend => {
+                "Send a follow-up question, instruction, or in-place continuation to an existing running or settled Worker run on the same run_id and workspace."
+            }
             Self::WorkerStop => {
                 "Stop an attempt. For a fenced worker, request host exit verification with its latest version. exitPending means isolation remains."
             }
@@ -482,6 +489,7 @@ impl ControlTool {
             | Self::BotRosterUpsert
             | Self::BotRosterRemove
             | Self::WorkerStart
+            | Self::WorkerSend
             | Self::WorkerStop
             | Self::WorkerAbandon
             | Self::WorktreeList
@@ -1322,6 +1330,7 @@ pub(super) fn call(
         | ControlTool::BotRosterUpsert
         | ControlTool::BotRosterRemove
         | ControlTool::WorkerStart
+        | ControlTool::WorkerSend
         | ControlTool::WorkerStop
         | ControlTool::WorkerAbandon
         | ControlTool::WorktreeList

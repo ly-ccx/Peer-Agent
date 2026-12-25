@@ -236,6 +236,14 @@ pub struct WorkerEpisode<'a, 'host> {
     pub observe: &'a mut (dyn FnMut(WorkerObservation) + Send),
 }
 
+#[derive(Debug)]
+pub struct WorkerSteerCommand {
+    pub delivery_id: String,
+    pub text: String,
+    pub images: Vec<super::ExternalImageAttachment>,
+    pub ack_tx: tokio::sync::oneshot::Sender<Result<(), &'static str>>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum WorkerCompletion {
     Completed,
@@ -298,6 +306,15 @@ impl WorkerTransport<'_> {
         bridge: &WorkerBridge,
         episode: WorkerEpisode<'_, '_>,
     ) -> Result<WorkerCompletion, &'static str> {
+        self.run_with_steer(bridge, episode, None).await
+    }
+
+    pub async fn run_with_steer(
+        &self,
+        bridge: &WorkerBridge,
+        episode: WorkerEpisode<'_, '_>,
+        steer_rx: Option<tokio::sync::mpsc::UnboundedReceiver<WorkerSteerCommand>>,
+    ) -> Result<WorkerCompletion, &'static str> {
         if episode.transcript.tool_free() != episode.tools.is_none()
             || (episode.tools.is_none()
                 && (self.resume.is_some()
@@ -324,7 +341,9 @@ impl WorkerTransport<'_> {
         };
         let run = async {
             match bridge {
-                WorkerBridge::Codex(bridge) => Box::pin(self.codex(bridge, episode)).await,
+                WorkerBridge::Codex(bridge) => {
+                    Box::pin(self.codex(bridge, episode, steer_rx)).await
+                }
                 WorkerBridge::Claude(bridge) => Box::pin(self.claude(bridge, episode)).await,
                 WorkerBridge::Acp(bridge) => Box::pin(self.acp(bridge, episode)).await,
             }
@@ -367,6 +386,7 @@ impl WorkerTransport<'_> {
         &self,
         bridge: &CodexApprovalBridge,
         mut episode: WorkerEpisode<'_, '_>,
+        mut steer_rx: Option<tokio::sync::mpsc::UnboundedReceiver<WorkerSteerCommand>>,
     ) -> Result<WorkerCompletion, &'static str> {
         let mut lease = tokio::select! {
             _ = episode.cancel.cancelled() => return Ok(WorkerCompletion::Cancelled),
@@ -436,11 +456,42 @@ impl WorkerTransport<'_> {
                 })
                 .await?;
             let mut collector = CodexFactCollector::default();
+            let mut deferred_steers = std::collections::VecDeque::<WorkerSteerCommand>::new();
             loop {
+                while let Some(cmd) = deferred_steers.pop_front() {
+                    let op = if cmd.images.is_empty() {
+                        CodexOperation::Steer(cmd.text)
+                    } else {
+                        CodexOperation::SteerWithImages {
+                            input: cmd.text,
+                            images: cmd.images,
+                        }
+                    };
+                    let res = driver.drive(op).await.map(|_| ());
+                    let _ = cmd.ack_tx.send(res);
+                }
                 let event = tokio::select! {
                     _ = episode.cancel.cancelled() => {
                         driver.cancel_turn().await?;
                         return Ok(WorkerCompletion::Cancelled);
+                    },
+                    Some(cmd) = async {
+                        match steer_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        let op = if cmd.images.is_empty() {
+                            CodexOperation::Steer(cmd.text)
+                        } else {
+                            CodexOperation::SteerWithImages {
+                                input: cmd.text,
+                                images: cmd.images,
+                            }
+                        };
+                        let res = driver.drive(op).await.map(|_| ());
+                        let _ = cmd.ack_tx.send(res);
+                        continue;
                     },
                     event = drive_episode(episode.tools.as_deref_mut(), driver.drive(CodexOperation::Next)) => event?,
                 };
@@ -488,6 +539,11 @@ impl WorkerTransport<'_> {
                             .await?
                         {
                             collector.observe(event, episode.observe);
+                        }
+                        if let Some(rx) = steer_rx.as_mut() {
+                            while let Ok(cmd) = rx.try_recv() {
+                                deferred_steers.push_back(cmd);
+                            }
                         }
                     }
                     // An approved item settles inside review_checked. Unmediated

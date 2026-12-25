@@ -52,7 +52,7 @@ fn argument(word: &str, flag: bool) -> Argument {
     let name = word.trim_start_matches('!');
     let range = match name {
         "limit" => Some([1, 100]),
-        "after-seq" | "follow-up-epoch" => Some([0, MAX_SAFE]),
+        "after-seq" | "follow-up-epoch" | "expected-epoch" => Some([0, MAX_SAFE]),
         "max-turns" => Some([1, 1000]),
         "pr"
         | "attempt"
@@ -94,6 +94,7 @@ fn argument(word: &str, flag: bool) -> Argument {
         "target-kind" => vec!["bot", "group"],
         "misfire" => vec!["skip", "coalesce"],
         "output-mode" => vec!["chat", "page"],
+        "intent" => vec!["followup", "steer", "amend", "supplement"],
         _ => vec![],
     };
     let conflicts = match name {
@@ -525,6 +526,14 @@ pub static CONTROL: LazyLock<Vec<Descriptor>> = LazyLock::new(|| {
             "",
             "write cas !matter !input profile",
             "!specRef profile runtimeSpec accessMode workspaceBinding deliveryContract",
+        ),
+        control(
+            "worker send",
+            "project.worker.send",
+            "worker_send",
+            "worker",
+            "write text text-file intent expected-epoch",
+            "!text intent expectedEpoch",
         ),
         control(
             "worker stop",

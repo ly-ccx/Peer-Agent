@@ -815,8 +815,10 @@ impl SessionSupervisor {
                     }
                     WorkerObservation::ProtocolTerminal(reason) => protocol_stop = Some(reason),
                 };
+                let (steer_rx, _steer_guard) =
+                    super::delivery::register_live_steer_channel(workspace, &canonical_run_id);
                 let res = observer
-                    .observe(launch.run(transport.run(
+                    .observe(launch.run(transport.run_with_steer(
                         &bridge,
                         WorkerEpisode {
                             tools: Some(&mut tools),
@@ -832,6 +834,7 @@ impl SessionSupervisor {
                             freeze: &mut freeze,
                             observe: &mut observe,
                         },
+                        Some(steer_rx),
                     )))
                     .await;
                 drop(stream_tx);
@@ -1118,6 +1121,16 @@ impl SessionSupervisor {
             persist_external_transcript(&transcript_builder, interrupted_note, failure_code);
         }
         *held_lease = lease;
+        let _ = super::delivery_resume::settle_or_drain_worker(
+            &self.data_home,
+            workspace,
+            if matter_id.is_some() {
+                peer_store::matter::v11::DeliveryTargetKind::MatterRun
+            } else {
+                peer_store::matter::v11::DeliveryTargetKind::StandaloneWorker
+            },
+            &canonical_run_id,
+        );
         Ok(result)
     }
 

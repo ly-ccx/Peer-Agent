@@ -57,6 +57,8 @@ mod approval_recovery;
 pub(crate) mod autonomy;
 pub(crate) mod checkpoint;
 mod coordination_erasure;
+pub mod delivery;
+pub mod delivery_resume;
 mod followup;
 mod isolation;
 pub(crate) mod parent_coordination;

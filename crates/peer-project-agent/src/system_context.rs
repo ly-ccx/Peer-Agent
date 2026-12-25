@@ -291,6 +291,7 @@ fn assemble(
          - `matter_dispatch` supports four orthogonal dimensions: `taskKind` (`general`, `research`, `code`, `ops`), `accessMode` (`read_only`, `workspace_write`), `workspaceBinding` (`in_place` for general/ops/cleanup/research/non-Git/multi-repo/Global Bot tasks; `git_worktree` for isolated parallel Git branch coding), and `deliveryContract` (`research_report`, `conditional_fix`, `code_patch`). Delivery grants no write access. It publishes spec.md and starts the worker. Read spec.md with read_file. Do not paste the specification back into the conversation.\n\
          - `matter_read` shows progress and report.md. Workers can also inspect same-Bot historical Matters read-only via `matter_list` / `matter_read`, so cite referenced `#N` numbers and external read-only reference paths in `spec.md` (and summarize key external rules when not in FullLocal). `matter_post` answers, corrects, or continues the same run. `matter_resolve` accepts only when report evidence is already stored. `matter_handoff_run` continues the run on another engine.\n\
          - {worker_title_rule}\n\
+         - {worker_followup_rule}\n\
          - The worker files the report. You read it and accept or send it back. Progress does not wake you. A question does.\n\
          - Claim verification and acceptance only from host Evidence.\n\
          - Whenever the owner must confirm, decide or choose (including after review), register the question on that Matter with `matter_ask` so the main chat shows a structured 需要你 action. Never ask only in chat.\n\
@@ -298,6 +299,7 @@ fn assemble(
          - {anti_lazy}\n\
          - {anti_passthrough}",
             worker_title_rule = peer_policy::WORKER_TITLE_DISPATCH_RULE,
+            worker_followup_rule = peer_policy::WORKER_FOLLOWUP_DISPATCH_RULE,
             git_rule = peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
             anti_lazy = peer_policy::ANTI_LAZY_ESCALATION_RULE,
             anti_passthrough = peer_policy::LEAD_ANTI_PASSTHROUGH_RULE,

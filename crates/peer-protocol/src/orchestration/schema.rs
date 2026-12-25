@@ -87,6 +87,7 @@ pub fn tool_schema(name: &str) -> Value {
         "worker_start" => {
             "!matter_id !revision !spec_ref worker_title profile runtime_spec access_mode workspace_binding delivery_contract !operation_id"
         }
+        "worker_send" => "!run_id !text intent expected_epoch !operation_id",
         "worker_stop" | "worker_abandon" => "!run_id !expected_version !reason !operation_id",
         "worktree_list" | "worktree_ps" => "cursor limit",
         "worktree_show" | "worktree_ports" => "!worktree_id",
@@ -124,6 +125,15 @@ pub fn tool_schema(name: &str) -> Value {
             }
             "text" if name.starts_with("group_") => {
                 json!({"type":"string","minLength":1,"maxLength":4096})
+            }
+            "text" if name == "worker_send" => {
+                json!({"type":"string","minLength":1,"maxLength":8000})
+            }
+            "intent" if name == "worker_send" => {
+                json!({"type":"string","enum":["followup","steer","amend","supplement"]})
+            }
+            "expected_epoch" => {
+                json!({"type":"integer","minimum":0,"maximum":super::MAX_SAFE})
             }
             "expected_revision" if name.starts_with("bot_roster_") => {
                 json!({"type":"integer","minimum":0,"maximum":super::MAX_SAFE})

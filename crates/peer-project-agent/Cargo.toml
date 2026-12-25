@@ -9,6 +9,7 @@ publish = false
 test-fixtures = ["peer-runtime/test-fixtures", "peer-store/test-fixtures"]
 
 [dependencies]
+peer-contract = { path = "../peer-contract" }
 peer-protocol = { path = "../peer-protocol" }
 peer-policy = { path = "../peer-policy" }
 peer-state-kernel = { path = "../peer-state-kernel" }

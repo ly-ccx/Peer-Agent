@@ -4010,12 +4010,40 @@ fn execute_project_capability(
                 .as_str()
                 .ok_or_else(|| ProjectError::code("invalid_input"))?;
             check_quote_scope(&state, supervisor, sid)?;
+            // ADR 175 §3: Matter-bound followups flow through unified delivery instead of
+            // hard-rejecting with `USE_DISPATCH_MATTER_RUN`.
             if intent == "followup"
-                && supervisor
-                    .find_plan_by_session(&state.workspace_id, sid)
-                    .is_some_and(|plan| plan["delegationOrigin"]["matterId"].is_string())
+                && let Some(plan) = supervisor.find_plan_by_session(&state.workspace_id, sid)
+                && plan["delegationOrigin"]["matterId"].is_string()
             {
-                return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN").into());
+                let run_id = crate::matter::spec_files::canonical_matter_run_id(&plan)
+                    .unwrap_or(sid)
+                    .to_owned();
+                let matter_id = plan["delegationOrigin"]["matterId"]
+                    .as_str()
+                    .map(str::to_owned);
+                let resp = supervisor.deliver_worker_message(
+                    &peer_contract::worker_delivery::WorkerSendRequest {
+                        workspace_id: state.workspace_id.clone(),
+                        target_kind:
+                            peer_contract::worker_delivery::WorkerDeliveryTargetKind::MatterRun,
+                        target_id: run_id,
+                        matter_id,
+                        operation_id: format!("lead-msg-{}", uuid::Uuid::new_v4()),
+                        text: text.to_owned(),
+                        intent: Some(
+                            peer_contract::worker_delivery::WorkerDeliveryIntent::Followup,
+                        ),
+                        attachments: Vec::new(),
+                        expected_epoch: args.get("expectedEpoch").and_then(Value::as_u64),
+                        ack_unknown_risk: None,
+                        interrupt_current: None,
+                    },
+                    peer_store::matter::v11::DeliverySenderKind::ParentBot,
+                    &state.conversation_id,
+                    true,
+                )?;
+                return Ok(serde_json::to_value(resp).unwrap_or_else(|_| json!({"ok": true})));
             }
             let autonomous = state.current_input_anchors.is_empty();
             if autonomous && state.kind != "wake" {

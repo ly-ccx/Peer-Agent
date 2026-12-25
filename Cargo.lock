@@ -3224,6 +3224,7 @@ dependencies = [
  "flate2",
  "fs2",
  "git2",
+ "peer-contract",
  "peer-policy",
  "peer-protocol",
  "peer-runtime",

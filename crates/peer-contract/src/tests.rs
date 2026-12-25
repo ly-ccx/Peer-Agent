@@ -706,6 +706,91 @@ fn example(name: &str) -> Value {
         "WorkspaceDiscoveryResult" => {
             json!({"ok":true,"items":[{"path":"/Users/demo/Projects/app","displayPath":"~/Projects/app","name":"app","isGitRepo":true,"sources":["codex","git_root"],"lastActiveMs":1798165183000u64}],"truncated":false,"skippedBoundCount":1})
         }
+        "WorkerSendRequest" => json!({
+            "workspaceId": "ws-1",
+            "targetKind": "matter_run",
+            "targetId": "run-1",
+            "matterId": "m-1",
+            "operationId": "op-send-1",
+            "text": "请补充单测",
+            "intent": "followup"
+        }),
+        "WorkerSendResponse" => json!({
+            "ok": true,
+            "deliveryId": "op-send-1",
+            "targetKind": "matter_run",
+            "targetId": "run-1",
+            "outcome": "queued_for_next_turn",
+            "targetEpoch": 0,
+            "queueSeq": 1,
+            "deduped": false,
+            "queuedCount": 1
+        }),
+        "QueueListRequest" => json!({
+            "workspaceId": "ws-1",
+            "targetKind": "main_chat",
+            "targetId": "conv-1"
+        }),
+        "QueueListResponse" => json!({
+            "ok": true,
+            "workspaceId": "ws-1",
+            "targetKind": "main_chat",
+            "targetId": "conv-1",
+            "engineKind": "codex",
+            "supportsMidTurnSteer": true,
+            "canSteerLive": true,
+            "headState": "running",
+            "currentEpoch": 0,
+            "items": [{
+                "queueId": "q-1",
+                "targetKind": "main_chat",
+                "targetId": "conv-1",
+                "seq": 1,
+                "priorityRank": 0,
+                "previewText": "这个布局有点问题",
+                "fullText": "这个布局有点问题",
+                "attachmentCount": 1,
+                "attachments": [{
+                    "id": "att-1",
+                    "name": "shot.png",
+                    "kind": "image",
+                    "mimeType": "image/png"
+                }],
+                "createdAtMs": 1798165183000i64,
+                "canSteerLive": true,
+                "supportsMidTurnSteer": true,
+                "engineKind": "codex",
+                "status": "queued",
+                "version": 1
+            }]
+        }),
+        "QueueActionRequest" => json!({
+            "workspaceId": "ws-1",
+            "targetKind": "main_chat",
+            "targetId": "conv-1",
+            "action": "withdraw_to_edit",
+            "queueId": "q-1",
+            "expectedVersion": 1
+        }),
+        "QueueActionResponse" => json!({
+            "ok": true,
+            "status": "applied",
+            "restoredText": "这个布局有点问题",
+            "remainingCount": 0,
+            "items": []
+        }),
+        "QueueDeltaNotification" => json!({
+            "workspaceId": "ws-1",
+            "targetKind": "main_chat",
+            "targetId": "conv-1",
+            "engineKind": "codex",
+            "supportsMidTurnSteer": true,
+            "canSteerLive": true,
+            "headState": "running",
+            "currentEpoch": 0,
+            "revision": 2,
+            "items": []
+        }),
         _ => panic!("Missing fixture for {name}"),
     }
 }

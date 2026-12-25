@@ -402,7 +402,9 @@ fn open_writer_conn(data_home: &Path, path: &Path) -> std::result::Result<Connec
          CREATE TEMP TRIGGER IF NOT EXISTS keep_run BEFORE DELETE ON main.matter_runs
          BEGIN SELECT RAISE(ABORT,'immutable_run'); END;
          CREATE TEMP TRIGGER IF NOT EXISTS keep_activity BEFORE DELETE ON main.matter_activities
-         BEGIN SELECT RAISE(ABORT,'immutable_activity'); END;",
+         BEGIN SELECT RAISE(ABORT,'immutable_activity'); END;
+         CREATE TEMP TRIGGER IF NOT EXISTS keep_worker_epoch_result BEFORE DELETE ON main.worker_epoch_results
+         BEGIN SELECT RAISE(ABORT,'immutable_worker_epoch_result'); END;",
     )
     .map_err(ActorError::from_sql)?;
     super::apply_compat_schema(&conn).map_err(ActorError::from_sql)?;
@@ -770,6 +772,172 @@ impl MatterActor {
             message: "writer_reply_type_mismatch".into(),
         })?;
         Ok(value)
+    }
+
+    /// ADR 175 single-writer delivery & queue transactions.
+    pub fn sync_delivery_head(
+        &self,
+        cmd: crate::matter::v11::SyncHeadCmd,
+    ) -> std::result::Result<crate::matter::v11::WorkerDeliveryHead, ActorError> {
+        self.write(Durability::Strong, move |conn| {
+            let head = crate::matter::v11::sync_delivery_head(conn, &cmd)
+                .map_err(ActorError::from_kernel)?;
+            Ok((head, false))
+        })
+    }
+
+    pub fn enqueue_or_resume_delivery(
+        &self,
+        cmd: crate::matter::v11::EnqueueDeliveryCmd,
+    ) -> std::result::Result<crate::matter::v11::EnqueueDeliveryOutcome, ActorError> {
+        self.write(Durability::Strong, move |conn| {
+            let out = crate::matter::v11::enqueue_or_resume_delivery(conn, &cmd)
+                .map_err(ActorError::from_kernel)?;
+            Ok((out, false))
+        })
+    }
+
+    pub fn try_settle_or_continue(
+        &self,
+        cmd: crate::matter::v11::SettleOrContinueCmd,
+    ) -> std::result::Result<crate::matter::v11::SettleOrContinueOutcome, ActorError> {
+        self.write(Durability::Strong, move |conn| {
+            let out = crate::matter::v11::try_settle_or_continue(conn, &cmd)
+                .map_err(ActorError::from_kernel)?;
+            Ok((out, false))
+        })
+    }
+
+    pub fn apply_queue_action(
+        &self,
+        cmd: crate::matter::v11::QueueActionCmd,
+    ) -> std::result::Result<crate::matter::v11::QueueActionOutcome, ActorError> {
+        self.write(Durability::Strong, move |conn| {
+            let out = crate::matter::v11::apply_queue_action(conn, &cmd)
+                .map_err(ActorError::from_kernel)?;
+            Ok((out, false))
+        })
+    }
+
+    pub fn fallback_steer_to_resume(
+        &self,
+        delivery_id: String,
+        now_ms: i64,
+    ) -> std::result::Result<Option<crate::matter::v11::WorkerDeliveryRow>, ActorError> {
+        self.write(Durability::Strong, move |conn| {
+            let out = crate::matter::v11::fallback_steer_to_resume(conn, &delivery_id, now_ms)
+                .map_err(ActorError::from_kernel)?;
+            Ok((out, false))
+        })
+    }
+
+    pub fn mark_delivery_steered_live(
+        &self,
+        delivery_id: String,
+        acked_turn_id: Option<String>,
+        now_ms: i64,
+    ) -> std::result::Result<bool, ActorError> {
+        self.write(Durability::Strong, move |conn| {
+            let ok = crate::matter::v11::mark_delivery_steered_live(
+                conn,
+                &delivery_id,
+                acked_turn_id.as_deref(),
+                now_ms,
+            )
+            .map_err(ActorError::from_kernel)?;
+            Ok((ok, false))
+        })
+    }
+
+    pub fn mark_deliveries_delivered(
+        &self,
+        delivery_ids: Vec<String>,
+        mode: crate::matter::v11::DeliveryMode,
+        acked_turn_id: Option<String>,
+        now_ms: i64,
+    ) -> std::result::Result<usize, ActorError> {
+        self.write(Durability::Strong, move |conn| {
+            let n = crate::matter::v11::mark_deliveries_delivered(
+                conn,
+                &delivery_ids,
+                mode,
+                acked_turn_id.as_deref(),
+                now_ms,
+            )
+            .map_err(ActorError::from_kernel)?;
+            Ok((n, false))
+        })
+    }
+
+    pub fn reclaim_expired_deliveries(
+        &self,
+        now_ms: i64,
+    ) -> std::result::Result<Vec<crate::matter::v11::WorkerDeliveryRow>, ActorError> {
+        self.write(Durability::Strong, move |conn| {
+            let rows = crate::matter::v11::reclaim_expired_claimed_deliveries(conn, now_ms)
+                .map_err(ActorError::from_kernel)?;
+            Ok((rows, false))
+        })
+    }
+
+    pub fn record_worker_epoch_result(
+        &self,
+        row: crate::matter::v11::WorkerEpochResultRow,
+    ) -> std::result::Result<crate::matter::v11::WorkerEpochResultRow, ActorError> {
+        self.write(Durability::Strong, move |conn| {
+            let saved = crate::matter::v11::insert_worker_epoch_result(conn, &row)
+                .map_err(ActorError::from_kernel)?;
+            Ok((saved, false))
+        })
+    }
+
+    pub fn mark_epoch_result_parent_notified(
+        &self,
+        result_id: String,
+    ) -> std::result::Result<bool, ActorError> {
+        self.write(Durability::Strong, move |conn| {
+            let ok = crate::matter::v11::mark_epoch_result_parent_notified(conn, &result_id)
+                .map_err(ActorError::from_kernel)?;
+            Ok((ok, false))
+        })
+    }
+
+    pub fn list_queued_deliveries(
+        &self,
+        scope: &str,
+        target_kind: crate::matter::v11::DeliveryTargetKind,
+        target_id: &str,
+    ) -> std::result::Result<
+        (
+            Option<crate::matter::v11::WorkerDeliveryHead>,
+            Vec<crate::matter::v11::WorkerDeliveryRow>,
+        ),
+        ActorError,
+    > {
+        let conn = self.ro_pool.acquire()?;
+        let res = (|| {
+            let head = crate::matter::v11::get_delivery_head(&conn, scope, target_kind, target_id)
+                .map_err(ActorError::from_kernel)?;
+            let items =
+                crate::matter::v11::list_queued_deliveries(&conn, scope, target_kind, target_id)
+                    .map_err(ActorError::from_kernel)?;
+            Ok((head, items))
+        })();
+        self.ro_pool.release(conn);
+        res
+    }
+
+    pub fn get_delivery_head(
+        &self,
+        scope: &str,
+        target_kind: crate::matter::v11::DeliveryTargetKind,
+        target_id: &str,
+    ) -> std::result::Result<Option<crate::matter::v11::WorkerDeliveryHead>, ActorError> {
+        let conn = self.ro_pool.acquire()?;
+        let res = crate::matter::v11::get_delivery_head(&conn, scope, target_kind, target_id)
+            .map_err(ActorError::from_kernel);
+        self.ro_pool.release(conn);
+        res
     }
 
     /// Submit a raw lease heartbeat update directly against normalized tables

@@ -401,7 +401,8 @@ pub(crate) fn read_matter_presentation_records_batch(
             }
         }
 
-        // 3. Results (active match preferred, else latest by ended_at DESC, result_id ASC)
+        // 3. Results (active match preferred, else latest by (epoch, ended_at) across
+        // matter_results ∪ worker_epoch_results per ADR 175 §5)
         let mut result_by_matter: HashMap<String, ResultRecord> =
             HashMap::with_capacity(ids_vec.len());
         {
@@ -421,6 +422,92 @@ pub(crate) fn read_matter_presentation_records_batch(
                     }
                 } else {
                     result_by_matter.entry(rec.matter_id.clone()).or_insert(rec);
+                }
+            }
+            if super::super::v11::has_v11_schema(db)? {
+                let esql = format!(
+                    "SELECT result_id, scope, matter_id, run_id, session_id, target_epoch,
+                            evidence_digest, execution_outcome, ended_at
+                     FROM worker_epoch_results
+                     WHERE matter_id IN ({m_ph})
+                     ORDER BY target_epoch DESC, ended_at DESC, result_id ASC"
+                );
+                let mut estmt = db.prepare(&esql)?;
+                let mut erows = estmt.query(m_params.as_slice())?;
+                while let Some(r) = erows.next()? {
+                    let result_id: String = r.get(0)?;
+                    let workspace_id: String = r.get(1)?;
+                    let matter_id: String = r.get(2)?;
+                    let run_id: String = r.get(3)?;
+                    let session_id: String = r.get(4)?;
+                    let target_epoch: i64 = r.get(5)?;
+                    let evidence_digest: String = r.get(6)?;
+                    let execution_outcome: String = r.get(7)?;
+                    let ended_at: i64 = r.get(8)?;
+                    let Some(matter) = matters.get(&matter_id) else {
+                        continue;
+                    };
+                    if let Some(active_id) = matter.active_run_id.as_deref()
+                        && run_id != active_id
+                    {
+                        continue;
+                    }
+                    let should_replace = match result_by_matter.get(&matter_id) {
+                        Some(existing) => {
+                            (target_epoch, ended_at) > (existing.epoch, existing.ended_at)
+                        }
+                        None => true,
+                    };
+                    if should_replace {
+                        let base = result_by_matter.remove(&matter_id);
+                        result_by_matter.insert(
+                            matter_id.clone(),
+                            ResultRecord {
+                                result_id,
+                                workspace_id,
+                                matter_id,
+                                brief_revision: base
+                                    .as_ref()
+                                    .map_or(matter.brief_revision, |b| b.brief_revision),
+                                run_id,
+                                session_id,
+                                epoch: target_epoch,
+                                attempt_no: base.as_ref().map_or(1, |b| b.attempt_no),
+                                evidence_digest,
+                                ended_at,
+                                execution_outcome,
+                                verification_status: base.as_ref().map_or_else(
+                                    || "skipped".into(),
+                                    |b| b.verification_status.clone(),
+                                ),
+                                verification_json: base
+                                    .as_ref()
+                                    .map_or_else(|| "{}".into(), |b| b.verification_json.clone()),
+                                review_revision: base.as_ref().map_or(1, |b| b.review_revision),
+                                finalization_status: base.as_ref().map_or_else(
+                                    || "completed".into(),
+                                    |b| b.finalization_status.clone(),
+                                ),
+                                finalization_reply_message_id: base
+                                    .as_ref()
+                                    .and_then(|b| b.finalization_reply_message_id.clone()),
+                                finalization_summary: base
+                                    .as_ref()
+                                    .and_then(|b| b.finalization_summary.clone()),
+                                finalization_error_json: None,
+                                timeline_delivery_status: base.as_ref().map_or_else(
+                                    || "none".into(),
+                                    |b| b.timeline_delivery_status.clone(),
+                                ),
+                                timeline_message_id: base
+                                    .as_ref()
+                                    .and_then(|b| b.timeline_message_id.clone()),
+                                needs_user_action_kind: None,
+                                needs_user_action_json: None,
+                                version: base.as_ref().map_or(1, |b| b.version),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -604,7 +691,7 @@ pub(crate) fn read_matter_presentation_records(
         )
         .optional()?
     };
-    let result = if let Some(active_id) = matter.active_run_id.as_deref() {
+    let mut result = if let Some(active_id) = matter.active_run_id.as_deref() {
         db.query_row(
             "SELECT * FROM matter_results WHERE matter_id=?1 AND run_id=?2 ORDER BY ended_at DESC, result_id LIMIT 1",
             params![matter_id, active_id],
@@ -619,6 +706,63 @@ pub(crate) fn read_matter_presentation_records(
         )
         .optional()?
     };
+    if super::super::v11::has_v11_schema(db)? {
+        let epoch_res = if let Some(active_id) = matter.active_run_id.as_deref() {
+            super::super::v11::latest_epoch_result_for_run(db, active_id)?
+        } else {
+            super::super::v11::latest_epoch_result_for_matter(db, scope, matter_id)?
+        };
+        if let Some(er) = epoch_res {
+            let newer = match result.as_ref() {
+                Some(existing) => {
+                    (er.target_epoch, er.ended_at) > (existing.epoch, existing.ended_at)
+                }
+                None => true,
+            };
+            if newer {
+                let base = result.take();
+                result = Some(ResultRecord {
+                    result_id: er.result_id,
+                    workspace_id: er.scope,
+                    matter_id: er.matter_id,
+                    brief_revision: base
+                        .as_ref()
+                        .map_or(matter.brief_revision, |b| b.brief_revision),
+                    run_id: er.run_id,
+                    session_id: er.session_id,
+                    epoch: er.target_epoch,
+                    attempt_no: base.as_ref().map_or(1, |b| b.attempt_no),
+                    evidence_digest: er.evidence_digest,
+                    ended_at: er.ended_at,
+                    execution_outcome: er.execution_outcome,
+                    verification_status: base
+                        .as_ref()
+                        .map_or_else(|| "skipped".into(), |b| b.verification_status.clone()),
+                    verification_json: base
+                        .as_ref()
+                        .map_or_else(|| "{}".into(), |b| b.verification_json.clone()),
+                    review_revision: base.as_ref().map_or(1, |b| b.review_revision),
+                    finalization_status: base
+                        .as_ref()
+                        .map_or_else(|| "completed".into(), |b| b.finalization_status.clone()),
+                    finalization_reply_message_id: base
+                        .as_ref()
+                        .and_then(|b| b.finalization_reply_message_id.clone()),
+                    finalization_summary: base
+                        .as_ref()
+                        .and_then(|b| b.finalization_summary.clone()),
+                    finalization_error_json: None,
+                    timeline_delivery_status: base
+                        .as_ref()
+                        .map_or_else(|| "none".into(), |b| b.timeline_delivery_status.clone()),
+                    timeline_message_id: base.as_ref().and_then(|b| b.timeline_message_id.clone()),
+                    needs_user_action_kind: None,
+                    needs_user_action_json: None,
+                    version: base.as_ref().map_or(1, |b| b.version),
+                });
+            }
+        }
+    }
     let open_gates = rows(
         db,
         "SELECT * FROM decision_gates WHERE matter_id=?1 AND status='open' ORDER BY updated_at DESC, gate_id",

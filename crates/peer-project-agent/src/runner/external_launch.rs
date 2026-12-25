@@ -75,17 +75,19 @@ fn direct_context_note(
             && p.tools().contains(&ControlTool::MatterDispatch)
     }) {
         Some(format!(
-            "{DIRECT_LEAD_NOTE}\n{}\n{}\n{}",
+            "{DIRECT_LEAD_NOTE}\n{}\n{}\n{}\n{}",
             peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
             peer_policy::ANTI_LAZY_ESCALATION_RULE,
             peer_policy::LEAD_ANTI_PASSTHROUGH_RULE,
+            peer_policy::WORKER_FOLLOWUP_DISPATCH_RULE,
         ))
     } else {
         Some(format!(
-            "{DIRECT_LEAD_NO_MCP_NOTE}\n{}\n{}\n{}",
+            "{DIRECT_LEAD_NO_MCP_NOTE}\n{}\n{}\n{}\n{}",
             peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
             peer_policy::ANTI_LAZY_ESCALATION_RULE,
             peer_policy::LEAD_ANTI_PASSTHROUGH_RULE,
+            peer_policy::WORKER_FOLLOWUP_DISPATCH_RULE,
         ))
     }
 }

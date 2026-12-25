@@ -17,6 +17,10 @@ pub(super) fn fields(method: &str) -> Option<(&'static [&'static str], bool)> {
             ],
             true,
         ),
+        "project.worker.send" => (
+            &["runId", "text", "intent", "expectedEpoch", "operationId"],
+            true,
+        ),
         "project.worker.stop" | "project.worker.abandon" => {
             (&["runId", "expectedVersion", "reason", "operationId"], true)
         }

@@ -951,6 +951,10 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
         _ => return Ok(ok_fail("INVALID_INPUT")),
     };
+    // ADR 175 §3: `project.bot.submitInput` exclusively targets the hosting Bot's
+    // logical main chat `L`. Direct worker follow-up routes through `worker.delivery.send`.
+    // Validate `runRef` when supplied for context without injecting into `task_refs`
+    // (which previously triggered `UPGRADE_REQUIRED` in `vnext/input.rs:53-59`).
     if let Some(run) = params.get("runRef").filter(|run| !run.is_null()) {
         let Some((id, session, epoch)) = matter_id
             .zip(run["sessionId"].as_str())
@@ -965,20 +969,6 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
             .is_err()
         {
             return Ok(ok_fail("MATTER_RUN_UNAVAILABLE"));
-        }
-        if host
-            .supervisor()
-            .find_plan_by_session(workspace_id, session)
-            .is_some_and(|plan| {
-                plan["delegationOrigin"]["followUpEpoch"]
-                    .as_u64()
-                    .unwrap_or_default()
-                    == epoch
-            })
-            && !task_refs.iter().any(|reference| reference == session)
-        {
-            task_refs.insert(0, session.to_owned());
-            task_refs.truncate(5);
         }
     }
     if params.get("browserSelection").is_some()
