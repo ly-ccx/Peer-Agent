@@ -67,7 +67,11 @@ pub enum NavigationTarget {
     CloseSettings,
 }
 
-pub type BudgetCallback = Rc<dyn Fn(String, String, String, Option<String>, String)>;
+pub type BudgetCallback = Rc<
+    dyn Fn(String, String, String, Option<String>, crate::state_wave4::provider_save::ProviderSave),
+>;
+pub type ModelCallback =
+    Rc<dyn Fn(crate::state_wave4::provider_save::ProviderSave, String, Option<String>)>;
 
 /// Callback bundle connecting the 10-section Settings Center to `shell.rs` and `RuntimeBridge`.
 #[derive(Clone)]
@@ -87,7 +91,7 @@ pub struct SettingsCenterCallbacks {
         Rc<dyn Fn(LlmProviderRecord, crate::state_wave4::provider_save::ProviderSave)>,
     pub on_remove_provider: Rc<dyn Fn(String)>,
     pub on_test_provider: Rc<dyn Fn(String)>,
-    pub on_add_provider_model: Rc<dyn Fn(String, String, Option<String>)>,
+    pub on_add_provider_model: ModelCallback,
     pub on_remove_provider_model: Rc<dyn Fn(String, String)>,
     pub on_set_default_provider_model: Rc<dyn Fn(String, String, String)>,
     pub on_fetch_provider_models: Rc<dyn Fn(String, String)>,

@@ -822,7 +822,7 @@ pub enum AppCommand {
     RemoveProvider(String),
     TestProvider(String),
     AddProviderModel {
-        group_id: String,
+        edit: crate::state_wave4::provider_save::ProviderSave,
         model: String,
         label: Option<String>,
     },
@@ -852,7 +852,7 @@ pub enum AppCommand {
         session_id: Option<String>,
     },
     SaveChannelBudget {
-        expected: String,
+        edit: crate::state_wave4::provider_save::ProviderSave,
         provider_id: String,
         monthly_limit: String,
         currency: String,
@@ -1683,12 +1683,22 @@ impl RuntimeBridge {
             }
             return;
         }
-        if let AppCommand::SaveProvider(row, edit) = &cmd {
+        if matches!(
+            &cmd,
+            AppCommand::SaveProvider(..)
+                | AppCommand::AddProviderModel { .. }
+                | AppCommand::SaveChannelBudget { .. }
+        ) {
             use crate::state_wave4::provider_save::{Outcome, Writes};
             let tx = self.worker_tx.lock().ok().and_then(|tx| tx.clone());
             self.update_snapshot(|s| {
-                if Writes::admit(s, row, edit) && !tx.is_some_and(|tx| tx.send(cmd.clone()).is_ok())
-                {
+                let accepted = match &cmd {
+                    AppCommand::SaveProvider(row, edit) => Writes::admit(s, row, edit),
+                    AppCommand::AddProviderModel { edit, .. }
+                    | AppCommand::SaveChannelBudget { edit, .. } => Writes::admit_related(s, edit),
+                    _ => false,
+                };
+                if accepted && !tx.is_some_and(|tx| tx.send(cmd.clone()).is_ok()) {
                     Writes::finish(s, Outcome::Rejected);
                 }
             });
@@ -1697,7 +1707,6 @@ impl RuntimeBridge {
         if matches!(
             cmd,
             AppCommand::RemoveProvider(_)
-                | AppCommand::AddProviderModel { .. }
                 | AppCommand::RemoveProviderModel { .. }
                 | AppCommand::SetDefaultProviderModel { .. }
                 | AppCommand::UpdateModelRouting { .. }

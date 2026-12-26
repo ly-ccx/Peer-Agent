@@ -799,9 +799,24 @@ pub async fn handle_wave4_worker_command(
     Box::pin(dispatch_domain(rpc, bridge, cmd)).await;
 }
 async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: AppCommand) {
-    if let AppCommand::SaveProvider(row, edit) = cmd {
-        provider_save::save(rpc, bridge, *row, edit).await;
-        return;
+    match cmd {
+        AppCommand::SaveProvider(row, edit) => {
+            return provider_save::save(rpc, bridge, *row, edit).await;
+        }
+        AppCommand::AddProviderModel { edit, model, label } => {
+            return provider_save::add_model(rpc, bridge, edit, model, label).await;
+        }
+        AppCommand::SaveChannelBudget {
+            edit,
+            provider_id,
+            monthly_limit,
+            currency,
+            ..
+        } => {
+            return provider_save::budget(rpc, bridge, edit, provider_id, monthly_limit, currency)
+                .await;
+        }
+        _ => {}
     }
     if surfaces::handle(rpc, bridge, &cmd).await {
         return;
@@ -884,7 +899,6 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 | AppCommand::ToggleSkillEnabled { .. }
                 | AppCommand::InstallMarketSkill { .. }
                 | AppCommand::CreateAutomation(_)
-                | AppCommand::SaveChannelBudget { .. }
                 | AppCommand::SetBotMemorySwitches { .. }
                 | AppCommand::SetEmergencyStopHotkey(_)
                 | AppCommand::SetComputerUseEnabled(_)
@@ -1188,28 +1202,6 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     .insert(group_id, json!({"ok":models.is_some(),"models":models}));
             });
         }
-        AppCommand::AddProviderModel {
-            group_id,
-            model,
-            label,
-        } => {
-            let mut patch = json!({"model":model.trim()});
-            if let Some(lbl) = label {
-                patch["modelLabel"] = json!(lbl);
-            }
-            let result = rpc.llm_provider_add_model(&group_id, patch).await;
-            if !result.as_ref().is_ok_and(|a| {
-                a.iter().any(|m| {
-                    m.group_id.as_deref() == Some(group_id.as_str())
-                        && m.model.as_deref() == Some(model.trim())
-                })
-            }) {
-                fail(
-                    "添加未确认，请检查模型标识和渠道配置 / Could not confirm addition. Check the model ID and channel.",
-                )
-            }
-            refresh_providers_and_catalog(rpc, bridge).await;
-        }
         AppCommand::RemoveProviderModel { provider_id, .. } => {
             let result = rpc.llm_provider_remove(&provider_id).await;
             if !result
@@ -1291,87 +1283,6 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 bridge.update_snapshot(|s| s.oauth_session = None)
             } else {
                 fail("取消未确认 / Cancellation unconfirmed")
-            }
-        }
-        AppCommand::SaveChannelBudget {
-            expected,
-            provider_id,
-            monthly_limit,
-            currency,
-            ..
-        } => {
-            let Some((group_id, rev)) = bridge
-                .snapshot()
-                .providers
-                .iter()
-                .find(|p| {
-                    p.group_id == provider_id
-                        && !expected.is_empty()
-                        && p.budget_revision == expected
-                })
-                .map(|p| (p.group_id.clone(), p.budget_revision.clone()))
-            else {
-                fail("未找到渠道，请刷新后重试 / Provider unavailable. Refresh first.");
-                return;
-            };
-            let Some(limit_str) = usd_limit(&monthly_limit, &currency) else {
-                fail(
-                    "请输入大于零的美元金额，最多两位小数 / Enter a positive USD amount with at most two decimal places.",
-                );
-                return;
-            };
-            let Some(config) = rpc
-                .usage_channel_budget(&group_id)
-                .await
-                .ok()
-                .and_then(|prior| serde_json::to_value(prior).ok())
-                .and_then(|prior| edit_budget(&prior, &rev, limit_str))
-            else {
-                fail(
-                    "未能核对原预算，未保存。请刷新后重试 / Could not verify current budget. Refresh first.",
-                );
-                return;
-            };
-            let check = bridge.snapshot();
-            if !source.valid(rpc, &check)
-                || !check
-                    .providers
-                    .iter()
-                    .any(|p| p.group_id == group_id && p.budget_revision == rev)
-            {
-                fail("渠道已变更，请重新选择。 / Channel changed. Choose again.");
-                return;
-            }
-            match rpc.usage_save_channel_budget(&group_id, &rev, config).await {
-                Ok(saved) if !saved.revision.is_empty() => {
-                    let refreshed = rpc
-                        .usage_channel_budget(&group_id)
-                        .await
-                        .ok()
-                        .filter(|v| v.revision == saved.revision);
-                    if refreshed.is_none() {
-                        fail(
-                            "预算已保存，暂时无法回读，请刷新核对 / Budget saved. Refresh to verify.",
-                        );
-                        return;
-                    }
-                    bridge.update_snapshot(|s| {
-                        if source.valid(rpc, s)
-                            && let Some(p) = s
-                                .providers
-                                .iter_mut()
-                                .find(|p| p.group_id == group_id && p.budget_revision == rev)
-                        {
-                            p.budget_revision = saved.revision.clone();
-                            if let Some(ref val) = refreshed {
-                                apply_channel_budget_response(p, val);
-                            }
-                        }
-                    });
-                }
-                _ => fail(
-                    "预算保存未确认，请刷新核对后重试 / Budget save unconfirmed. Refresh and verify before retrying.",
-                ),
             }
         }
         AppCommand::UpdateModelRouting {
@@ -3556,7 +3467,7 @@ fn budget_changes_only_the_explicit_limit() {
     expected["enabled"] = json!(true);
     assert_eq!(edit_budget(&prior, "rev1", "20".into()), Some(expected));
 }
-fn usd_limit(input: &str, currency: &str) -> Option<String> {
+pub(crate) fn usd_limit(input: &str, currency: &str) -> Option<String> {
     let amount = input.trim();
     let (whole, cents) = amount.split_once('.').unwrap_or((amount, ""));
     if currency != "USD"

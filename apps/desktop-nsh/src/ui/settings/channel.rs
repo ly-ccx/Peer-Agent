@@ -31,8 +31,19 @@ pub(super) struct Form {
     pub editing_key: Signal<String>,
     pub new_model_draft: Signal<String>,
     pub budget_draft: Signal<String>,
+    budget_origin: Signal<String>,
     pub dirty: Signal<bool>,
     pub key_version: Signal<u64>,
+}
+impl Form {
+    pub fn budget_changed(self) -> bool {
+        let amount = self.budget_draft.get_untracked();
+        let old = self.budget_origin.get_untracked();
+        amount != old
+            && (crate::state_wave4::usd_limit(&amount, "USD").is_none()
+                || crate::state_wave4::usd_limit(&amount, "USD")
+                    != crate::state_wave4::usd_limit(&old, "USD"))
+    }
 }
 #[derive(Clone, PartialEq)]
 struct Pending {
@@ -42,6 +53,8 @@ struct Pending {
     form: Form,
     key_version: u64,
     first_model: Option<String>,
+    model: String,
+    budget: String,
 }
 #[derive(Clone, Copy)]
 pub(super) struct ChannelDraft {
@@ -89,11 +102,25 @@ impl ChannelDraft {
                 return;
             }
             this.pending.set(None);
-            let Outcome::Confirmed(baseline) = result else {
-                return;
-            };
-            let mut baseline = *baseline;
             let form = sent.form;
+            let mut baseline = match result {
+                Outcome::Confirmed(baseline) => *baseline,
+                Outcome::ModelAdded => {
+                    if form.new_model_draft.get_untracked() == sent.model {
+                        form.new_model_draft.set(String::new());
+                    }
+                    return;
+                }
+                Outcome::Budget(revision) => {
+                    if let Some(mut old) = form.original.get_untracked() {
+                        old.budget = revision;
+                        form.original.set(Some(old));
+                        form.budget_origin.set(sent.budget);
+                    }
+                    return;
+                }
+                Outcome::Unknown | Outcome::Rejected => return,
+            };
             if let Some(old) = form.original.get_untracked() {
                 baseline.budget = old.budget;
             } else {
@@ -188,6 +215,7 @@ impl ChannelDraft {
                 key_version: signal(0),
                 new_model_draft: signal(String::new()),
                 budget_draft: signal(row.monthly_budget_limit.clone().unwrap_or_default()),
+                budget_origin: signal(row.monthly_budget_limit.clone().unwrap_or_default()),
                 dirty: signal(new),
             });
             self.forms
@@ -212,6 +240,26 @@ impl ChannelDraft {
         self.lookup(source, &key)
     }
     pub fn begin(self, form: Form, row: &LlmProviderRecord) -> Option<ProviderSave> {
+        let original = form.original.get_untracked();
+        if original.as_ref().is_some_and(|old| {
+            old.name == row.name && old.url == row.base_url && row.api_key_masked.is_empty()
+        }) {
+            if self.pending.get_untracked().is_none() {
+                form.dirty.set(false);
+            }
+            return None;
+        }
+        self.start(form, row, original)
+    }
+    pub fn related(self, form: Form, row: &LlmProviderRecord) -> Option<ProviderSave> {
+        self.start(form, row, Some(form.original.get_untracked()?))
+    }
+    fn start(
+        self,
+        form: Form,
+        row: &LlmProviderRecord,
+        original: Option<ProviderBaseline>,
+    ) -> Option<ProviderSave> {
         if self.pending.get_untracked().is_some()
             || nsh_core::element::untracked(|| self.active(row)) != Some(form)
         {
@@ -223,13 +271,6 @@ impl ChannelDraft {
         }) {
             return None;
         }
-        let original = form.original.get_untracked();
-        if original.as_ref().is_some_and(|old| {
-            old.name == row.name && old.url == row.base_url && row.api_key_masked.is_empty()
-        }) {
-            form.dirty.set(false);
-            return None;
-        }
         let operation = crate::ui::shell::next_op_id("channel");
         self.pending.set(Some(Pending {
             source,
@@ -237,6 +278,8 @@ impl ChannelDraft {
             id: row.id.clone(),
             form,
             key_version: form.key_version.get_untracked(),
+            model: form.new_model_draft.get_untracked(),
+            budget: form.budget_draft.get_untracked(),
             first_model: original
                 .is_none()
                 .then(|| form.new_model_draft.get_untracked()),

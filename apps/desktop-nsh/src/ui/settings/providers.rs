@@ -73,7 +73,7 @@ pub struct ProvidersCallbacks {
         Rc<dyn Fn(LlmProviderRecord, crate::state_wave4::provider_save::ProviderSave)>,
     pub on_remove_provider: Rc<dyn Fn(String)>,
     pub on_test_provider: Rc<dyn Fn(String)>,
-    pub on_add_model: Rc<dyn Fn(String, String, Option<String>)>,
+    pub on_add_model: super::ModelCallback,
     pub on_remove_model: Rc<dyn Fn(String, String)>,
     pub on_set_default_model: Rc<dyn Fn(String, String, String)>,
     pub on_fetch_models: Rc<dyn Fn(String, String)>,
@@ -486,7 +486,7 @@ pub fn providers_settings_view(
         };
 
         let form=drafts.active(prov).expect("selected above");
-        let Form{original,editing_name,editing_url,editing_key,new_model_draft,budget_draft,dirty,key_version}=form;
+        let Form{original,editing_name,editing_url,editing_key,new_model_draft,budget_draft,dirty,key_version,..}=form;
         let selected=prov.clone();
         let current=computed(move ||rows.get().into_iter().find(|p|super::channel::identity(p)==super::channel::identity(&selected)).unwrap_or_else(||selected.clone()));
         let protocol_label=protocol_display_label(&prov.protocol,zh);
@@ -814,7 +814,7 @@ pub fn providers_settings_view(
 
         // Channel Models management card (with Set Default / Test / Delete / Add Model / Fetch)
         let add_model_cb = Rc::clone(&detail_cbs.on_add_model);
-        let gid_for_add = prov.group_id.clone();
+
 
         let mut models_card = settings_section_card(
             theme,
@@ -992,9 +992,8 @@ pub fn providers_settings_view(
         let add=Rc::new(move|raw:&str|{
             let model=raw.trim();
             if adding.get_untracked().is_some(){return;}
-            if !model.is_empty(){
-                add_model_cb(gid_for_add.clone(),model.to_owned(),None);
-                new_model_draft.set(String::new());
+            if !model.is_empty() && let Some(edit)=drafts.related(form,&current.get_untracked()){
+                add_model_cb(edit,model.to_owned(),None);
             }
         });
         let enter=add.clone();
@@ -1225,11 +1224,13 @@ pub fn providers_settings_view(
                     if zh { "保存预算" } else { "Save budget" },
                     None,
                     move || {
+                        if !form.budget_changed() { return; }
+                        let Some(edit)=drafts.related(form,&current.get_untracked()) else { return; };
                         budget_save_cb(
                             budget_gid.clone(),
                             budget_draft.get_untracked(),
                             "USD".into(),
-                            None,original.get_untracked().map(|b|b.budget).unwrap_or_default(),
+                            None,edit,
                         );
                     },
                 )),

@@ -247,19 +247,13 @@ pub fn build_settings_center_callbacks(
         on_test_provider: Rc::new(move |pid: String| {
             dispatch_wave4(snapshot, &b_test_prov, AppCommand::TestProvider(pid));
         }),
-        on_add_provider_model: Rc::new(
-            move |group_id: String, model: String, label: Option<String>| {
-                dispatch_wave4(
-                    snapshot,
-                    &b_add_model,
-                    AppCommand::AddProviderModel {
-                        group_id,
-                        model,
-                        label,
-                    },
-                );
-            },
-        ),
+        on_add_provider_model: Rc::new(move |edit, model: String, label: Option<String>| {
+            dispatch_wave4(
+                snapshot,
+                &b_add_model,
+                AppCommand::AddProviderModel { edit, model, label },
+            );
+        }),
         on_remove_provider_model: Rc::new(move |provider_id: String, group_id: String| {
             dispatch_wave4(
                 snapshot,
@@ -323,12 +317,12 @@ pub fn build_settings_center_callbacks(
                   monthly_limit: String,
                   currency: String,
                   calibration_note: Option<String>,
-                  expected| {
+                  edit| {
                 dispatch_wave4(
                     snapshot,
                     &b_budget,
                     AppCommand::SaveChannelBudget {
-                        expected,
+                        edit,
                         provider_id,
                         monthly_limit,
                         currency,
