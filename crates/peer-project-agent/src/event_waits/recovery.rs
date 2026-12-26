@@ -167,7 +167,7 @@ fn observed(home: &Path, ws: &str, target: &str, events: &[Value]) -> StoreResul
 pub fn dispatch(host: &crate::NativeProjectHost, ws: &str) -> StoreResult<bool> {
     let home = host.data_home();
     let db = store(home);
-    let events = db.read(ws, |tx| tx.map_or(Ok(vec![]), MatterRead::bot_wakes))?;
+    let events = db.bot_wakes(ws)?;
     if events.is_empty() {
         return Ok(false);
     }

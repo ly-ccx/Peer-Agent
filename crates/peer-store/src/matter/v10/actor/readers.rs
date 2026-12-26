@@ -56,7 +56,7 @@ struct Reader {
     compat: bool,
 }
 
-pub(super) struct RoPool {
+pub(in crate::matter::v10) struct RoPool {
     pub(super) path: PathBuf,
     pub(super) source: Source,
     slots: Arc<Pool<Reader>>,
@@ -67,7 +67,7 @@ type Pools = HashMap<(u64, u64), Weak<RoPool>>;
 static POOLS: LazyLock<Mutex<Pools>> = LazyLock::new(Default::default);
 
 impl RoPool {
-    pub(super) fn existing(home: &Path) -> Result<Arc<Self>, ActorError> {
+    pub(in crate::matter::v10) fn existing(home: &Path) -> Result<Arc<Self>, ActorError> {
         let path = home.join(super::super::super::MATTER_DATABASE);
         let source = Source::capture(&path)?;
         let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
@@ -123,7 +123,7 @@ impl RoPool {
         });
     }
 
-    pub(super) fn run<T: Send + 'static>(
+    pub(in crate::matter::v10) fn run<T: Send + 'static>(
         self: &Arc<Self>,
         deadline: Instant,
         f: impl FnOnce(&MatterKernelV10) -> Result<T, ActorError> + Send + 'static,

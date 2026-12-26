@@ -66,10 +66,10 @@ fn matter(tx: &MatterRead<'_>, p: &Value) -> StoreResult<Option<String>> {
     Ok(Some(doc["matterId"].as_str().ok_or(Error::Invalid)?.into()))
 }
 fn read(db: &WaitLedger<'_>, ws: &str, principal: &str, method: &str, p: &Value) -> Reply {
-    db.read(ws, |tx| -> StoreResult<Value> {
+    (|| -> StoreResult<Value> {
         if method == "project.wait.get" {
             let key = id("wait", &p["waitId"])?;
-            return Ok(json!({"ok":true,"version":1,"wait":tx.ok_or(Error::NotFound)?.wait(key)?}));
+            return Ok(json!({"ok":true,"version":1,"wait":db.wait(ws,key)?}));
         }
         let limit = p
             .get("limit")
@@ -94,27 +94,23 @@ fn read(db: &WaitLedger<'_>, ws: &str, principal: &str, method: &str, p: &Value)
         .filter(|x| *x <= MAX_SAFE)
         .ok_or(Error::Invalid)?;
         let mut out = json!({"ok":true,"version":1,"items":[]});
-        if let Some(tx) = tx {
-            let m = matter(tx, p)?;
-            let mut size = 0;
-            for (index, w) in tx
-                .waits(m.as_deref(), status, None, offset, limit as i64 + 1)?
-                .into_iter()
-                .enumerate()
-            {
-                let item = json!(w);
-                size += item.to_string().len();
-                if index as u64 == limit || size > 44000 {
-                    out["nextCursor"] = page_cursor(&binding, offset + index as u64).into();
-                    break;
-                }
-                out["items"].as_array_mut().unwrap().push(item);
+        let selector = p.get("matterId").map(|v| id("matter", v)).transpose()?;
+        let mut size = 0;
+        for (index, w) in db
+            .list(ws, selector, status, offset, limit as i64 + 1)?
+            .into_iter()
+            .enumerate()
+        {
+            let item = json!(w);
+            size += item.to_string().len();
+            if index as u64 == limit || size > 44000 {
+                out["nextCursor"] = page_cursor(&binding, offset + index as u64).into();
+                break;
             }
-        } else if p.get("matterId").is_some() {
-            return Err(Error::NotFound);
+            out["items"].as_array_mut().unwrap().push(item);
         }
         Ok(out)
-    })
+    })()
     .map_err(error)
 }
 
@@ -200,10 +196,7 @@ fn command(
     normalized.sort_all_objects();
     let hash = crate::sha256_json(&json!([method, normalized]));
     let replay = |tx: &MatterRead<'_>| tx.wait_receipt(principal, op, &hash);
-    if let Some(v) = db
-        .read(ws, |tx| tx.map_or(Ok(None), replay))
-        .map_err(error)?
-    {
+    if let Some(v) = db.receipt(ws, principal, op, &hash).map_err(error)? {
         return Ok(v);
     }
     let create = method == "project.wait.create";

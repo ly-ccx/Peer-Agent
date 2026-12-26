@@ -25,7 +25,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 mod directory;
 pub use directory::{DirectoryEntry, DirectoryReader};
 mod readers;
-use readers::RoPool;
+pub(super) use readers::RoPool;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -452,7 +452,8 @@ impl MatterActor {
         self.ro_pool.compat(None, f)
     }
 
-    pub(super) fn read_compat<T>(
+    #[cfg(test)]
+    fn read_compat<T>(
         &self,
         bot: Option<&str>,
         f: impl FnOnce(&Connection) -> Result<T, ActorError>,

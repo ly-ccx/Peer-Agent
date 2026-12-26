@@ -434,18 +434,13 @@ fn apply(state: &SourceState, delivery: Option<Delivery>) -> Result<(), Value> {
     // Reject replays before making any API call. Check again in the
     // committing transaction to cover a concurrent writer or lease rollover.
     let Some(waits) = db
-        .read(ws, |tx| -> StoreResult<_> {
-            let Some(tx) = tx else {
-                return Ok(Some(Vec::new()));
-            };
-            if let Some(d) = &delivery
-                && tx.seen_wait_delivery(&state.key, &d.id, &d.digest)?
-            {
-                return Ok(None);
-            }
-            tx.waits(None, Some("armed"), Some(&state.key), 0, -1)
-                .map(Some)
-        })
+        .delivery_candidates(
+            ws,
+            &state.key,
+            delivery
+                .as_ref()
+                .map(|d| (d.id.as_str(), d.digest.as_str())),
+        )
         .map_err(error)?
     else {
         // GitHub retries expect an idempotent acknowledgement. The native

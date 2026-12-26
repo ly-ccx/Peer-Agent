@@ -112,14 +112,10 @@ impl Fixture {
         command(self.home(), &self.ws, "owner", method, p, &Fake(ms))
     }
     fn wait(&self, id: &str) -> EventWait {
-        store(self.home())
-            .read(&self.ws, |tx| tx.unwrap().wait(id))
-            .unwrap()
+        store(self.home()).wait(&self.ws, id).unwrap()
     }
     fn wakes(&self) -> Vec<Value> {
-        store(self.home())
-            .read(&self.ws, |tx| tx.unwrap().bot_wakes())
-            .unwrap()
+        store(self.home()).bot_wakes(&self.ws).unwrap()
     }
     fn row_counts(&self) -> (u64, u64) {
         rusqlite::Connection::open(self.home().join(peer_store::matter::MATTER_DATABASE)).unwrap().query_row(
@@ -214,11 +210,7 @@ fn adr160_parent_revision_history_cancellation_and_suppression() {
     p["revision"] = 2.into();
     p["deadlineAt"] = iso(5000).into();
     f.run(CREATE, &p, 1000).unwrap();
-    let armed = || {
-        store(f.home())
-            .read(&f.ws, |r| r.unwrap().armed_wait_count(id))
-            .unwrap()
-    };
+    let armed = || store(f.home()).armed_wait_count(&f.ws, id).unwrap();
     assert_eq!(armed(), 2);
     let detail = || service.get(&f.ws, id, &DetailPage::default()).unwrap()["matter"].clone();
     assert_eq!(detail()["status"], "pending");

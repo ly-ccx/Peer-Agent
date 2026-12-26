@@ -29,46 +29,97 @@ impl<'a> WaitLedger<'a> {
     pub fn new(home: &'a Path) -> Self {
         Self { home }
     }
-    pub fn read<T>(
+    // Only the typed operations below can enter the reader. No command,
+    // receipt publication or source refresh may happen inside the loan.
+    fn snapshot<T: Send + 'static>(
         &self,
         ws: &str,
-        query: impl FnOnce(Option<&MatterRead<'_>>) -> Stored<T>,
+        query: impl FnOnce(&MatterRead<'_>) -> Stored<T> + Send + 'static,
     ) -> Stored<T> {
-        if let Ok(actor) = super::actor::actor_for(self.home) {
-            let mut out: Option<Stored<T>> = None;
-            actor
-                .read_compat(None, |conn| {
-                    let res: Stored<T> = (|| {
-                        let tx = conn.unchecked_transaction()?;
-                        query(Some(&MatterRead {
-                            db: &tx,
-                            scope: ws,
-                            version: 10,
-                        }))
-                    })();
-                    out = Some(res);
-                    Ok(())
-                })
-                .map_err(unavailable)?;
-            return out.ok_or(StoreError::Unavailable)?;
-        }
-        let k = MatterKernelV10::open_live(self.home).map_err(unavailable)?;
-        k.admit(None)?;
-        let tx = k.db.unchecked_transaction()?;
-        query(Some(&MatterRead {
-            db: &tx,
-            scope: ws,
-            version: 10,
-        }))
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let scope = ws.to_owned();
+        let pool = actor::RoPool::existing(self.home).map_err(unavailable)?;
+        pool.run(deadline, move |k| {
+            k.read_versioned(move |k| {
+                Ok(query(&MatterRead {
+                    db: &k.db,
+                    scope: &scope,
+                    version: 10,
+                }))
+            })
+            .map_err(ActorError::from_kernel)
+        })
+        .map_err(unavailable)?
+    }
+    pub fn wait(&self, ws: &str, key: &str) -> Stored<EventWait> {
+        let key = key.to_owned();
+        self.snapshot(ws, move |read| read.wait(&key))
+    }
+    pub fn list(
+        &self,
+        ws: &str,
+        selector: Option<&str>,
+        status: Option<&str>,
+        offset: u64,
+        limit: i64,
+    ) -> Stored<Vec<EventWait>> {
+        let selector = selector.map(str::to_owned);
+        let status = status.map(str::to_owned);
+        self.snapshot(ws,move|read|{
+            let matter=selector.as_deref().map(|key|->Stored<String>{
+                let id=if let Some(n)=key.strip_prefix('#'){
+                    read.db.query_row("SELECT matter_id FROM main.matters WHERE scope=?1 AND number=?2",params![read.scope,n.parse::<u64>().map_err(|_|StoreError::Invalid)?],|r|r.get(0)).optional()?
+                }else{
+                    read.db.query_row("SELECT matter_id FROM main.matters WHERE scope=?1 AND matter_id=?2",params![read.scope,key],|r|r.get(0)).optional()?
+                };
+                id.ok_or(StoreError::NotFound)
+            }).transpose()?;
+            read.waits(matter.as_deref(),status.as_deref(),None,offset,limit)
+        })
+    }
+    pub fn receipt(
+        &self,
+        ws: &str,
+        principal: &str,
+        op: &str,
+        hash: &str,
+    ) -> Stored<Option<Value>> {
+        let [principal, op, hash] = [principal, op, hash].map(str::to_owned);
+        self.snapshot(ws, move |read| read.wait_receipt(&principal, &op, &hash))
+    }
+    pub fn bot_wakes(&self, ws: &str) -> Stored<Vec<Value>> {
+        self.snapshot(ws, |read| read.bot_wakes())
+    }
+    pub fn armed_wait_count(&self, ws: &str, id: &str) -> Stored<u64> {
+        let id = id.to_owned();
+        self.snapshot(ws, move |read| read.armed_wait_count(&id))
+    }
+    pub fn delivery_candidates(
+        &self,
+        ws: &str,
+        source: &str,
+        delivery: Option<(&str, &str)>,
+    ) -> Stored<Option<Vec<EventWait>>> {
+        let source = source.to_owned();
+        let delivery = delivery.map(|(id, digest)| (id.to_owned(), digest.to_owned()));
+        self.snapshot(ws, move |read| {
+            if let Some((id, digest)) = delivery
+                && read.seen_wait_delivery(&source, &id, &digest)?
+            {
+                return Ok(None);
+            }
+            read.waits(None, Some("armed"), Some(&source), 0, -1)
+                .map(Some)
+        })
     }
     pub fn armed(&self, ws: &str, source: Option<&str>) -> Stored<Vec<EventWait>> {
-        self.read(ws, |read| {
-            let read = read.ok_or(StoreError::Unavailable)?;
-            let mut waits = read.waits(None, Some("armed"), source, 0, -1)?;
+        let source = source.map(str::to_owned);
+        self.snapshot(ws, move |read| {
+            let mut waits = read.waits(None, Some("armed"), source.as_deref(), 0, -1)?;
             if !read
                 .db
                 .prepare("SELECT 1 FROM workspace_writer WHERE workspace_id=? AND mode='active'")?
-                .exists([ws])?
+                .exists([read.scope])?
             {
                 waits.retain(|w| w.matter_id.is_none());
             }
