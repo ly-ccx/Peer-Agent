@@ -84,6 +84,11 @@ struct Peer {
     selections: VecDeque<Value>,
     replies: VecDeque<(Value, bool)>,
     budgets: VecDeque<Value>,
+    hold: Option<(
+        &'static str,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 }
 impl Peer {
     fn read(&mut self, groups: Vec<DirectoryGroup>, next: u32) {
@@ -187,6 +192,17 @@ impl Fixture {
                         .write_all(format!("{notification}\n").as_bytes())
                         .await
                         .unwrap();
+                }
+                if frame["result"]["outcome"] == "cut" {
+                    return;
+                }
+                let hold = {
+                    let mut peer = stub.lock().unwrap();
+                    peer.hold.take_if(|(method, _, _)| req["method"] == *method)
+                };
+                if let Some((_, started, resume)) = hold {
+                    started.send(()).unwrap();
+                    resume.await.unwrap();
                 }
                 if !frame.is_null() {
                     writer
