@@ -53,12 +53,11 @@ impl MatterService {
         let doc = self
             .store
             .require(scope, peer_store::matter::MatterQuery::get(id))?;
-        self.read(scope, |read| {
-            crate::orchestration::workbench::guard_matter(
-                read.ok_or(MatterStoreError::NotFound)?,
-                id,
-            )
-        })?;
+        self.require_query(
+            scope,
+            peer_store::matter::MatterQuery::has_unreconciled_fence(id),
+        )
+        .and_then(crate::orchestration::workbench::check_fence)?;
         let late = matches!(doc["status"].as_str(), Some("cancelled" | "delivered"))
             || doc["cancelSettling"] == true;
         let run_id = args["runId"]

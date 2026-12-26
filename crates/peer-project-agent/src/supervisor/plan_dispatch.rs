@@ -85,12 +85,12 @@ impl SessionSupervisor {
             &req.parent_conversation_id,
         )?;
         peer_store::matter::MatterStore::new(&self.data_home)
-            .read(&req.workspace_id, |r| {
-                crate::orchestration::workbench::guard_matter(
-                    r.ok_or(peer_store::matter::MatterStoreError::NotFound)?,
-                    &binding.matter_id,
-                )
-            })
+            .require(
+                &req.workspace_id,
+                peer_store::matter::MatterQuery::has_unreconciled_fence(&binding.matter_id),
+            )
+            .map_err(crate::matter::MatterError::from)
+            .and_then(crate::orchestration::workbench::check_fence)
             .map_err(crate::matter::MatterError::project_error)?;
         self.spawn_session_impl(
             req,

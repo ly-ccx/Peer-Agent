@@ -40,7 +40,10 @@ pub(crate) fn guard_matter(
     tx: &MatterRead<'_>,
     id: &str,
 ) -> Result<(), crate::matter::MatterError> {
-    if tx.has_unreconciled_fence(id)? {
+    check_fence(tx.has_unreconciled_fence(id)?)
+}
+pub(crate) fn check_fence(blocked: bool) -> Result<(), crate::matter::MatterError> {
+    if blocked {
         return Err(crate::matter::MatterError::Rejected("WORKTREE_FENCED"));
     }
     Ok(())
@@ -55,24 +58,20 @@ pub(crate) fn admit_execution(
     }
     Ok(())
 }
-pub(crate) fn check_plan(read: &MatterRead<'_>, id: &str, plan: &Value) -> MatterStoreResult<()> {
-    let session = plan["delegationOrigin"]["sessionId"]
-        .as_str()
-        .unwrap_or_default();
-    if (!id.is_empty() && read.has_unreconciled_fence(id)?)
-        || read.has_unreconciled_fence(session)?
-        || crate::worktree::workbench::execution_root_key(plan)
-            .map(|key| read.binding_fenced(&key))
-            .transpose()?
-            .unwrap_or(false)
-        || binding_key(plan)
-            .map(|key| read.binding_fenced(&key))
-            .transpose()?
-            .unwrap_or(false)
-    {
-        return Err(MatterStoreError::SessionOwned);
-    }
-    Ok(())
+pub(crate) fn plan_check(id: &str, plan: &Value) -> peer_store::matter::MatterQuery<()> {
+    peer_store::matter::MatterQuery::check_plan(
+        id,
+        plan["delegationOrigin"]["sessionId"]
+            .as_str()
+            .unwrap_or_default(),
+        [
+            crate::worktree::workbench::execution_root_key(plan),
+            binding_key(plan),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+    )
 }
 fn invalid() -> ProjectError {
     ProjectError::code("INVALID_INPUT")
@@ -142,13 +141,11 @@ fn read_events(
         return Ok(json!({"worker":view,"items":[]}));
     };
     let session = text(&view, "sessionId")?;
-    store.read(ws,|read|{
-        let tx=read.ok_or(MatterStoreError::NotFound)?;
-        if tx.session_owner(session)?.as_deref()!=Some(id){return Err(MatterStoreError::NotFound)}
+    store.require(ws,peer_store::matter::MatterQuery::session_events(id,session,after)).map(|(events,latest,artifacts)|{
         let mut out=json!({"worker":view,"items":[]});
         let mut seq=after;
         let mut bytes=0;
-        for row in tx.list_matter_events(id,after,100)?{
+        for row in events{
             if row.run_id.as_deref()==Some(session){
                 let summary=crate::redact_shell_output(&row.body).chars().take(1024).collect::<String>();
                 let event=json!({"seq":row.seq,"kind":row.kind,"summary":summary,"createdAt":row.created_at,"artifactPath":row.artifact_path,"sha256":row.artifact_sha256});
@@ -158,11 +155,11 @@ fn read_events(
             }
             seq=row.seq;
         }
-        if seq<tx.latest_matter_event_seq(id)?{out["nextAfterSeq"]=seq.into();}
-        if let Some(report)=tx.latest_matter_artifacts(id)?.into_iter().find(|r|r.run_id==session&&r.kind=="report"){
+        if seq<latest{out["nextAfterSeq"]=seq.into();}
+        if let Some(report)=artifacts.into_iter().find(|r|r.run_id==session&&r.kind=="report"){
             out["report"]=json!({"relativePath":report.relative_path,"sha256":report.sha256,"bytes":report.bytes});
         }
-        Ok(out)
+        out
     }).map_err(store_error)
 }
 

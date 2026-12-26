@@ -514,10 +514,19 @@ fn find_duplicate(
     source: &str,
     group: Option<&GroupMatterOrigin>,
 ) -> Result<Option<Value>> {
+    duplicate_in(tx.open_matters()?, brief, source, group)
+}
+
+fn duplicate_in(
+    rows: Vec<Value>,
+    brief: &Brief,
+    source: &str,
+    group: Option<&GroupMatterOrigin>,
+) -> Result<Option<Value>> {
     let title = normalize_matter_text(&brief.title);
     let goal = normalize_matter_text(&brief.goal);
     let anchor = group.map(|item| item.message_id.as_str()).unwrap_or(source);
-    for doc in tx.open_matters()? {
+    for doc in rows {
         let same_title = doc["title"]
             .as_str()
             .is_some_and(|value| normalize_matter_text(value) == title);
@@ -1349,10 +1358,8 @@ impl MatterService {
         source: &str,
         group: Option<&GroupMatterOrigin>,
     ) -> Result<Option<Value>> {
-        self.read(scope, |read| match read {
-            Some(read) => find_duplicate(read, brief, source, group),
-            None => Ok(None),
-        })
+        self.observe(scope, peer_store::matter::MatterQuery::open_matters())
+            .and_then(|rows| duplicate_in(rows.unwrap_or_default(), brief, source, group))
     }
 
     /// Bot cleanup of a never-started draft. Anything that has run, is waiting, needs a person, or has a claim stays with the user.

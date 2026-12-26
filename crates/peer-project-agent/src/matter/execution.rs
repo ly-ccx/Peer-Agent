@@ -352,16 +352,22 @@ impl MatterService {
         let revision = args["revision"].as_u64().ok_or_else(invalid)?;
         let operation = args["operationId"].as_str().ok_or_else(invalid)?;
         let spec = args["specRef"].as_str().ok_or_else(invalid)?;
-        let doc = self.read(&scope, |read| {
-            let tx = read.ok_or(MatterStoreError::NotFound)?;
-            let doc = tx.get(id)?;
-            if doc["revision"] != revision {
-                return Err(MatterError::Rejected("VERSION_CONFLICT"));
-            }
-            crate::orchestration::workbench::guard_matter(tx, id)?;
-            require_active(&doc)?;
-            Ok(doc)
-        })?;
+        let doc = self
+            .require_query(
+                &scope,
+                peer_store::matter::MatterQuery::get(id)
+                    .and(peer_store::matter::MatterQuery::has_unreconciled_fence(id)),
+            )
+            .and_then(|(doc, fenced)| {
+                if doc["revision"] != revision {
+                    return Err(MatterError::Rejected("VERSION_CONFLICT"));
+                }
+                if fenced {
+                    return Err(MatterError::Rejected("WORKTREE_FENCED"));
+                }
+                require_active(&doc)?;
+                Ok(doc)
+            })?;
         let versions = current_versions(&doc);
         let brief = doc["briefRevision"].as_u64().ok_or_else(invalid)?;
         let registered = spec_files::WorkerSpecification::load(&self.home, &scope, id, brief)

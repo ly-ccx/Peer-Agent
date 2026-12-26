@@ -355,17 +355,15 @@ impl QuietFeedProjector<'_> {
         tail: bool,
     ) -> Result<(Vec<QuietTimelineItem>, Vec<LiveWaitItem>), ()> {
         MatterStore::new(self.data_home)
-            .read::<_, MatterStoreError>(self.workspace_id, |db| {
-                let Some(db) = db else {
-                    return Ok(Default::default());
-                };
-                let live = if tail {
-                    db.armed_waits(33)?.iter().map(live_wait).collect()
-                } else {
-                    vec![]
-                };
+            .query(
+                self.workspace_id,
+                peer_store::matter::MatterQuery::wait_window(&iso(w.start), &iso(w.end), tail),
+            )
+            .and_then(|window| {
+                let (armed, settled) = window.unwrap_or_default();
+                let live = armed.iter().map(live_wait).collect();
                 let mut out = vec![];
-                for wait in db.settled_waits_in_window(&iso(w.start), &iso(w.end), 65)? {
+                for wait in settled {
                     let l = live_wait(&wait);
                     let at = ms(&wait.updated_at).ok_or(MatterStoreError::Unavailable)?;
                     out.push(item(

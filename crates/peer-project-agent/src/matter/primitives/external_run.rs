@@ -107,14 +107,16 @@ pub(crate) fn admit_external_run(
     }
     let service = MatterService::new(home);
     let files = MatterFiles::new(home);
-    service.read(scope, |r| {
-        let tx = r.ok_or(MatterStoreError::NotFound)?;
-        crate::orchestration::workbench::guard_matter(tx, matter_id)?;
-        if tx.retired_worker(run_id, required_epoch.unwrap_or(0))? {
-            return Err(MatterError::Rejected("WORKTREE_FENCED"));
-        }
-        Ok(())
-    })?;
+    service
+        .require_query(
+            scope,
+            peer_store::matter::MatterQuery::blocked_worker(
+                matter_id,
+                run_id,
+                required_epoch.unwrap_or(0),
+            ),
+        )
+        .and_then(crate::orchestration::workbench::check_fence)?;
     let mut meta = service.meta(matter_id, run_id);
     let write_binding = |meta: &mut Value, token: Option<i64>| {
         if let Some(token) = token {

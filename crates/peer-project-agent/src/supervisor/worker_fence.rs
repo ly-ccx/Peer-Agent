@@ -4,7 +4,7 @@ use super::*;
 use crate::worktree::workbench::{binding_key, store_error};
 use peer_runtime::harness::WorkerProcesses;
 use peer_store::matter::{
-    MatterStore, MatterStoreError,
+    MatterStore,
     worktree_fences::{Binding, Stop, WorkerKey},
 };
 
@@ -151,12 +151,8 @@ impl SessionSupervisor {
         let ws = origin["workspaceId"].as_str().unwrap_or_default();
         let id = origin["matterId"].as_str().unwrap_or_default();
         MatterStore::new(&self.data_home)
-            .read(ws, |read| {
-                if let Some(read) = read {
-                    crate::orchestration::workbench::check_plan(read, id, plan)?;
-                }
-                Ok::<_, MatterStoreError>(())
-            })
+            .query(ws, crate::orchestration::workbench::plan_check(id, plan))
+            .map(|_| ())
             .map_err(store_error)
     }
     pub(crate) fn index_binding(&self, plan: &Value) -> Result<Option<Binding>, ProjectError> {

@@ -8,7 +8,7 @@ use peer_protocol::presence::{
 };
 use peer_store::{
     ApprovalStore, StoreError,
-    matter::{MatterStore, MatterStoreError},
+    matter::{MatterQuery, MatterStore, MatterStoreError, MatterStoreResult},
     presence::PresenceReads,
 };
 use serde_json::{Value, json};
@@ -247,7 +247,7 @@ struct BatchPresenceContext<'a> {
 }
 
 impl<'a> BatchPresenceContext<'a> {
-    fn new(runtime: &'a ProjectHostRuntime, ids: &HashSet<String>) -> Self {
+    fn new(runtime: &'a ProjectHostRuntime, ids: &HashSet<String>) -> MatterStoreResult<Self> {
         let at = now_iso();
         let now = parse_iso_ms(&at).unwrap_or_default();
         let global_visible = peer_project_agent::global_bot_preferences(&runtime.data_home)
@@ -276,8 +276,8 @@ impl<'a> BatchPresenceContext<'a> {
             );
         }
         let mut matter_store = MatterStore::new(&runtime.data_home);
-        let _ = matter_store.begin_read_request();
-        Self {
+        matter_store.begin_read_request()?;
+        Ok(Self {
             at,
             now,
             global_visible,
@@ -287,7 +287,7 @@ impl<'a> BatchPresenceContext<'a> {
             matter_store,
             approvals: ApprovalStore::new(&runtime.data_home),
             reads: PresenceReads::new(&runtime.data_home),
-        }
+        })
     }
 
     fn visible_bot(&self, workspace: &str) -> Option<BotProfile> {
@@ -313,19 +313,14 @@ impl ProjectHostRuntime {
                     let reader = Arc::clone(&runtime);
                     let _ = tokio::task::spawn_blocking(move || {
                         for (ws,ids) in matters{
-                            let _=MatterStore::new(&reader.data_home).read::<_,MatterStoreError>(&ws,|read|{
-                                if let Some(read)=read{
-                                    for id in ids{
-                                        if let Ok(doc)=read.get(&id) && let Some(group)=doc["originGroupChatId"].as_str(){
-                                            dirty.insert(group.to_owned());
-                                        }
-                                    }
-                                }
-                                Ok(())
-                            });
+                            match MatterStore::new(&reader.data_home).query(&ws,MatterQuery::origin_groups(ids)){
+                                Ok(Some(groups))=>dirty.extend(groups),
+                                Ok(None)=>(),
+                                Err(_)=>return,
+                            }
                         }
                         if dirty.len() > 1 {
-                            reader.sync_presence_batch(dirty, false);
+                            let _=reader.sync_presence_batch(dirty, false);
                         } else if let Some(workspace) = dirty.into_iter().next() {
                             reader.sync_presence(&workspace);
                         }
@@ -450,10 +445,16 @@ impl ProjectHostRuntime {
         let Ok(_read) = self.presence_observation.lock() else {
             return;
         };
-        let projection = self
-            .visible_bot(workspace)
-            .map(|profile| self.project_presence(profile))
-            .or_else(|| self.project_group_presence(workspace));
+        let projection = match self.visible_bot(workspace) {
+            Some(profile) => self.project_presence(profile).map(Some),
+            None => self.project_group_presence(workspace),
+        };
+        let Ok(projection) = projection else {
+            return;
+        };
+        if peer_store::ReadDeadline::expired() {
+            return;
+        }
         self.presence.apply(workspace, projection, false);
     }
 
@@ -461,26 +462,43 @@ impl ProjectHostRuntime {
         &self,
         ids: impl IntoIterator<Item = String>,
         mark_observed_if_unsent: bool,
-    ) {
-        let Ok(_read) = self.presence_observation.lock() else {
-            return;
-        };
+    ) -> MatterStoreResult<()> {
+        let _limit = peer_store::ReadDeadline::enter(peer_store::ReadDeadline::after(
+            Duration::from_secs(5),
+        ));
+        let _read = self
+            .presence_observation
+            .lock()
+            .map_err(|_| MatterStoreError::Unavailable)?;
         let ids = ids.into_iter().collect::<HashSet<_>>();
-        let batch = BatchPresenceContext::new(self, &ids);
+        let batch = BatchPresenceContext::new(self, &ids)?;
+        let mut ready = Vec::with_capacity(ids.len());
         for workspace in ids {
-            let projection = batch
-                .visible_bot(&workspace)
-                .map(|profile| self.project_presence_with_batch(profile, &batch))
-                .or_else(|| self.project_group_presence(&workspace));
+            let projection = match batch.visible_bot(&workspace) {
+                Some(profile) => Some(self.project_presence_with_batch(profile, &batch)?),
+                None => self.project_group_presence(&workspace)?,
+            };
+            ready.push((workspace, projection));
+        }
+        if peer_store::ReadDeadline::expired() {
+            return Err(MatterStoreError::Busy);
+        }
+        for (workspace, projection) in ready {
             self.presence
                 .apply(&workspace, projection, mark_observed_if_unsent);
         }
+        Ok(())
     }
 
-    fn project_group_presence(&self, id: &str) -> Option<Projection> {
+    fn project_group_presence(&self, id: &str) -> MatterStoreResult<Option<Projection>> {
         let groups = GroupChatOrchestrator::new(&self.data_home);
-        let group = groups.get(id).ok()?;
-        let events = groups.window(id, None, None, 100).ok()?.events;
+        let Ok(group) = groups.get(id) else {
+            return Ok(None);
+        };
+        let events = groups
+            .window(id, None, None, 100)
+            .map_err(|_| MatterStoreError::Unavailable)?
+            .events;
         let last_terminal = events.iter().rev().find(|event| {
             event.kind == peer_protocol::group_chat::GroupEventKind::TurnState
                 && matches!(
@@ -496,9 +514,9 @@ impl ProjectHostRuntime {
         let mut matter_blocked = false;
         let store = MatterStore::new(&self.data_home);
         for member in &group.effective_members {
-            if let Ok(Some(facts)) = store.read::<_, MatterStoreError>(&member.bot_id, |read| {
-                read.map(|read| read.group_presence_facts(id)).transpose()
-            }) {
+            if let Some(facts) =
+                store.query(&member.bot_id, MatterQuery::group_presence_facts(id))?
+            {
                 active_matters += facts.active;
                 matter_runs += facts.active_runs;
                 matter_decisions.extend(facts.decisions);
@@ -539,7 +557,7 @@ impl ProjectHostRuntime {
         } else {
             (PresenceState::Idle, "Group is idle")
         };
-        Some(Projection {
+        Ok(Some(Projection {
             expires_at: completion
                 .as_ref()
                 .map(|(_, ttl)| Instant::now() + Duration::from_millis(*ttl)),
@@ -557,10 +575,10 @@ impl ProjectHostRuntime {
                 updated_at: at,
                 revision: 0,
             },
-        })
+        }))
     }
 
-    fn project_presence(&self, profile: BotProfile) -> Projection {
+    fn project_presence(&self, profile: BotProfile) -> MatterStoreResult<Projection> {
         let at = now_iso();
         let now = parse_iso_ms(&at).unwrap_or_default();
         let catalog = self
@@ -589,7 +607,7 @@ impl ProjectHostRuntime {
         &self,
         profile: BotProfile,
         batch: &BatchPresenceContext<'_>,
-    ) -> Projection {
+    ) -> MatterStoreResult<Projection> {
         let sessions: Vec<_> = batch
             .sessions_by_workspace
             .get(&profile.workspace_id)
@@ -616,7 +634,7 @@ impl ProjectHostRuntime {
         approvals: &ApprovalStore,
         matter_store: &MatterStore,
         reads: &PresenceReads<'_>,
-    ) -> Projection {
+    ) -> MatterStoreResult<Projection> {
         let workspace = profile.workspace_id;
         let active_turn = self
             .active_turns
@@ -658,18 +676,31 @@ impl ProjectHostRuntime {
                 })
                 .unwrap_or_default(),
         );
+        let mut memo = self
+            .presence
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&workspace)
+            .cloned()
+            .unwrap_or_default();
+        let (matters, (running, failed, turn_completion)) = matter_store.bot_presence_facts(
+            &workspace,
+            profile.registration_id.as_deref(),
+            &mut memo,
+        )?;
         let mut turns = self
             .presence
             .turns
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if turns.len() >= 512 && !turns.contains_key(&workspace) {
-            turns.clear()
+        if peer_store::ReadDeadline::expired() {
+            return Err(MatterStoreError::Busy);
         }
-        let memo = turns.entry(workspace.clone()).or_default();
-        let (matters, (running, failed, turn_completion)) = matter_store
-            .bot_presence_facts(&workspace, profile.registration_id.as_deref(), memo)
-            .unwrap_or_default();
+        if turns.len() >= 512 && !turns.contains_key(&workspace) {
+            turns.clear();
+        }
+        turns.insert(workspace.clone(), memo);
         drop(turns);
         let active_turn = active_turn || running;
         blocked |= failed;
@@ -744,7 +775,7 @@ impl ProjectHostRuntime {
         let expires_at = completion.as_ref().map(|(_, completed)| {
             Instant::now() + Duration::from_millis((completed + TTL_MS - now).max(0) as u64)
         });
-        Projection {
+        Ok(Projection {
             expires_at,
             snapshot: PresenceSnapshot {
                 entity_id: workspace,
@@ -759,7 +790,7 @@ impl ProjectHostRuntime {
                 updated_at: at.to_owned(),
                 revision: 0,
             },
-        }
+        })
     }
 }
 
@@ -793,7 +824,9 @@ pub(crate) fn snapshot(ctx: &ServerContext, params: Value) -> Result<Value, RpcE
     });
     ids.sort();
     ids.dedup();
-    runtime.sync_presence_batch(ids.iter().cloned(), true);
+    runtime
+        .sync_presence_batch(ids.iter().cloned(), true)
+        .map_err(|_| RpcError::internal_error("Presence unavailable"))?;
     for id in ids {
         if let Some(snapshot) = runtime.presence.snapshot_for(&id)
             && query
@@ -818,9 +851,13 @@ pub(crate) fn mark_read(ctx: &ServerContext, params: Value) -> Result<Value, Rpc
             runtime
                 .visible_bot(&mark.entity_id)
                 .map(|profile| runtime.project_presence(profile))
+                .transpose()
         }
     };
-    if project().is_none() {
+    if project()
+        .map_err(|_| RpcError::internal_error("Presence unavailable"))?
+        .is_none()
+    {
         return Ok(json!({"ok":false,"code":"NOT_FOUND"}));
     }
     let outcome = PresenceReads::new(&runtime.data_home).mark(
@@ -828,7 +865,7 @@ pub(crate) fn mark_read(ctx: &ServerContext, params: Value) -> Result<Value, Rpc
         &mark.completion_id,
         &mark.operation_id,
         || {
-            project().is_some_and(|projection| {
+            project().ok().flatten().is_some_and(|projection| {
                 projection.snapshot.completion_id.as_deref() == Some(mark.completion_id.as_str())
             })
         },

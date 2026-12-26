@@ -107,3 +107,86 @@ impl MatterQuery<Value> {
         })
     }
 }
+
+pub type EventWindow = (Vec<MatterEventRow>, i64, Vec<MatterArtifactRecord>);
+impl MatterQuery<EventWindow> {
+    pub fn session_events(id: &str, session: &str, after: i64) -> Self {
+        let id = id.to_owned();
+        let session = session.to_owned();
+        Self::new(move |r| {
+            if r.session_owner(&session)?.as_deref() != Some(&id) {
+                return Err(E::NotFound);
+            }
+            Ok((
+                r.list_matter_events(&id, after, 100)?,
+                r.latest_matter_event_seq(&id)?,
+                r.latest_matter_artifacts(&id)?,
+            ))
+        })
+    }
+}
+impl MatterQuery<(Vec<EventWait>, Vec<EventWait>)> {
+    pub fn wait_window(start: &str, end: &str, tail: bool) -> Self {
+        let start = start.to_owned();
+        let end = end.to_owned();
+        Self::new(move |r| {
+            Ok((
+                if tail { r.armed_waits(33)? } else { vec![] },
+                r.settled_waits_in_window(&start, &end, 65)?,
+            ))
+        })
+    }
+}
+impl MatterQuery<bool> {
+    pub fn blocked_worker(id: &str, run: &str, epoch: u64) -> Self {
+        let id = id.to_owned();
+        let run = run.to_owned();
+        Self::new(move |r| Ok(r.has_unreconciled_fence(&id)? || r.retired_worker(&run, epoch)?))
+    }
+}
+impl MatterQuery<()> {
+    pub fn check_plan(id: &str, session: &str, bindings: Vec<String>) -> Self {
+        let id = id.to_owned();
+        let session = session.to_owned();
+        Self::new(move |r| {
+            if (!id.is_empty() && r.has_unreconciled_fence(&id)?)
+                || r.has_unreconciled_fence(&session)?
+            {
+                return Err(E::SessionOwned);
+            }
+            for key in bindings {
+                if r.binding_fenced(&key)? {
+                    return Err(E::SessionOwned);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+impl MatterQuery<bool> {
+    pub fn live_slot(id: &str, session: &str, epoch: u64, run: &str) -> Self {
+        let id = id.to_owned();
+        let session = session.to_owned();
+        let run = run.to_owned();
+        Self::new(move |r| r.is_live_worker_slot(&id, &session, epoch, &run))
+    }
+}
+
+impl MatterQuery<Vec<String>> {
+    pub fn origin_groups(ids: std::collections::HashSet<String>) -> Self {
+        Self::new(move |r| {
+            let mut out = vec![];
+            for id in ids {
+                let doc = match r.get(&id) {
+                    Ok(doc) => doc,
+                    Err(E::NotFound) => continue,
+                    Err(e) => return Err(e),
+                };
+                if let Some(group) = doc["originGroupChatId"].as_str() {
+                    out.push(group.to_owned());
+                }
+            }
+            Ok(out)
+        })
+    }
+}

@@ -1,7 +1,7 @@
 use super::*;
 use peer_protocol::project_matter::WorkerCheckoutFailure as Failure;
 use peer_protocol::runtime_harness::RuntimeFrozenIdentity;
-use peer_store::matter::{MatterStore, MatterStoreError};
+use peer_store::matter::{MatterQuery, MatterStore};
 
 impl NativeConversationRuntime {
     #[allow(clippy::too_many_arguments)]
@@ -105,10 +105,7 @@ impl NativeConversationRuntime {
                 return Err(Failure::MatterBindingMismatch);
             }
             return MatterStore::new(&self.home)
-                .read(workspace, |read| {
-                    read.ok_or(MatterStoreError::NotFound)?
-                        .verify_worker_launch(p)
-                })
+                .require(workspace, MatterQuery::verify_worker_launch(p))
                 .map_err(|_| Failure::MatterBindingMismatch);
         }
         let root = bot["id"].as_str().ok_or(Failure::ScopeMismatch)?;
@@ -142,10 +139,10 @@ impl NativeConversationRuntime {
                     && (verifier(&row["progress"]["phase"], &row["progress"]["runner"])
                         || (contract.read_only
                             && MatterStore::new(&self.home)
-                                .read(workspace, |r| {
-                                    r.ok_or(MatterStoreError::NotFound)?
-                                        .active_review(plan, &contract.session_id)
-                                })
+                                .require(
+                                    workspace,
+                                    MatterQuery::active_review(plan, &contract.session_id),
+                                )
                                 .unwrap_or(false)))
                 {
                     return Ok(());

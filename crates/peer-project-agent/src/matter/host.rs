@@ -76,16 +76,19 @@ impl MatterService {
         let Some(session) = origin["sessionId"].as_str() else {
             return false;
         };
-        self.read(scope, |read| {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            crate::orchestration::workbench::check_plan(read, id, plan)?;
-            let doc = read.get(id)?;
-            require_active(&doc)?;
-            let Some(run) = plan["checkpointRun"].as_str() else {
-                return Ok(false);
-            };
-            let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
-            Ok(read.is_live_worker_slot(id, session, epoch, run)?)
+        self.require_query(
+            scope,
+            crate::orchestration::workbench::plan_check(id, plan)
+                .and(peer_store::matter::MatterQuery::get(id))
+                .and(peer_store::matter::MatterQuery::live_slot(
+                    id,
+                    session,
+                    origin["followUpEpoch"].as_u64().unwrap_or_default(),
+                    plan["checkpointRun"].as_str().unwrap_or_default(),
+                )),
+        )
+        .map(|(((), doc), live)| {
+            require_active(&doc).is_ok() && plan["checkpointRun"].is_string() && live
         })
         .unwrap_or(false)
     }
