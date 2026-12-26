@@ -268,6 +268,9 @@ pub fn unified_runtime_capsule_trigger(
                 active.set(Some(id.clone()));
             }
             let next = !popover_open.get_untracked();
+            if next {
+                button.focus_back_origin();
+            }
             popover_open.set(next);
             airspace.set_open(OVERLAY_RUNTIME_CAPSULE, next);
         })
@@ -427,9 +430,16 @@ pub fn unified_runtime_popover_overlay(
     let active_model_sig = signal(active_model_initial);
     let selected_effort_idx = signal(0usize);
 
+    let popup = nsh_core::element::element_ref();
     let dismiss = move || {
+        if !popover_open.get_untracked() {
+            return;
+        }
         popover_open.set(false);
         airspace.set_open(OVERLAY_RUNTIME_CAPSULE, false);
+        // A pointer-opened menu returns to the previous editor. Keyboard
+        // navigation returns to the trigger, without overriding a new focus.
+        anchor.get_untracked().focus_back(popup);
     };
     // Track confirmed and optimistic model changes, including rollback.
     effect(move || {
@@ -451,30 +461,23 @@ pub fn unified_runtime_popover_overlay(
     let trigger = signal(None);
     let height = signal(336_f32);
     let width = signal(480_f32);
-    let generation = Rc::new(std::cell::Cell::new(0_u64));
-    effect(move || {
-        let viewport = nsh_core::element::window();
-        let button = anchor.get();
-        let generation = generation.clone();
-        let current = generation.get().wrapping_add(1);
-        generation.set(current);
-        let _measure = spawn(async move {
-            let bounds = button.measure().await;
-            if generation.get() != current {
-                return;
-            }
-            if let Some(m) = bounds.filter(|m| {
-                m.page.y.0 < viewport.height.0
-                    && m.page.x.0 < viewport.width.0
-                    && m.page.y.0 + m.frame.size.height.0 > 0.
-                    && m.page.x.0 + m.frame.size.width.0 > 0.
-            }) {
-                let _ = trigger.try_set(Some(m));
-            } else if popover_open.try_get() == Some(true) {
+    // The window size can arrive before the new layout. Follow the actual
+    // trigger through ancestor movement, scrolling and zoom in the same
+    // layout commit, for exactly the lifetime of the mounted picker.
+    nsh_core::element::watch_measure(
+        move || anchor.get_untracked().node(),
+        move |m, viewport| {
+            if m.page.y.0 < viewport.height.0
+                && m.page.x.0 < viewport.width.0
+                && m.page.y.0 + m.frame.size.height.0 > 0.
+                && m.page.x.0 + m.frame.size.width.0 > 0.
+            {
+                trigger.set(Some(*m));
+            } else if popover_open.get_untracked() {
                 dismiss();
             }
-        });
-    });
+        },
+    );
 
     // Fine-grained reactive slices inside ONE static `popover` + TWO static `scroll`
     // containers (`picker_popover_mounts == 1` across streaming & engine switches, r45f Fix 14).
@@ -991,6 +994,7 @@ pub fn unified_runtime_popover_overlay(
     });
     let static_popover = popover(theme, Panel::Composer)
         .test_id("runtime-picker-popover")
+        .element_ref(&popup)
         .cursor(nsh_core::Cursor::Default)
         .w_full()
         .flex_col()

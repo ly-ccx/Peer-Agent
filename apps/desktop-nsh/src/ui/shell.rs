@@ -6413,6 +6413,10 @@ fn r46_g1_g3_runtime_picker_open_zero_composer_shrink_and_6pt_above_trigger() {
     app.wait_for("id:composer-card").unwrap();
     app.wait(std::time::Duration::from_millis(60)).unwrap();
 
+    let draft = "保留原稿与光标";
+    app.type_text("id:message-editor", draft).unwrap();
+    app.press_key("mod+a").unwrap();
+    app.wait(std::time::Duration::from_millis(60)).unwrap();
     let before = app
         .screen()
         .layout("id:composer-card")
@@ -6420,7 +6424,11 @@ fn r46_g1_g3_runtime_picker_open_zero_composer_shrink_and_6pt_above_trigger() {
         .expect("composer-card before open")
         .bounds;
 
-    app.press("id:runtime-capsule").unwrap();
+    app.press_at(
+        "id:runtime-capsule",
+        nsh_core::geometry::point(px(12.), px(12.)),
+    )
+    .unwrap();
     app.wait_for("id:runtime-picker-popover").unwrap();
     app.wait(std::time::Duration::from_millis(120)).unwrap();
 
@@ -6456,6 +6464,35 @@ fn r46_g1_g3_runtime_picker_open_zero_composer_shrink_and_6pt_above_trigger() {
     assert!(
         (gap - 6.).abs() <= 0.5 && right.abs() <= 0.5,
         "G3 button={button:?}, pop={pop:?}, gap={gap}, right={right}"
+    );
+    eprintln!("G3 initial button={button:?}, pop={pop:?}, gap={gap}, right={right}");
+    app.wait_for("id:message-editor-occluded-mirror").unwrap();
+    app.set_viewport(nsh_core::geometry::size(px(940.), px(600.)))
+        .unwrap();
+    app.wait(std::time::Duration::from_millis(220)).unwrap();
+    let bounds = |key| app.screen().layout(key).unwrap().unwrap().bounds;
+    let button = bounds("id:runtime-capsule");
+    let pop = bounds("id:runtime-picker-popover");
+    let gap = button.origin.y.0 - pop.origin.y.0 - pop.size.height.0;
+    let right = button.origin.x.0 + button.size.width.0 - pop.origin.x.0 - pop.size.width.0;
+    eprintln!("G3 resized button={button:?}, pop={pop:?}, gap={gap}, right={right}");
+    assert!((gap - 6.).abs() <= 0.5 && right.abs() <= 0.5);
+    assert!(pop.origin.x.0 >= 9.5 && pop.origin.y.0 >= 9.5);
+    app.press_key("Escape").unwrap();
+    app.wait_for_gone(
+        "id:runtime-picker-popover",
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(!app.shows("id:message-editor-occluded-mirror"));
+    assert_eq!(
+        app.screen().input_text("id:message-editor").unwrap(),
+        Some(draft)
+    );
+    app.press_key("shift+x").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:message-editor").unwrap(),
+        Some("X")
     );
 }
 
