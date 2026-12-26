@@ -2513,7 +2513,8 @@ fn recovery_without_projection_or_duplicate() {
             rows.push(json!({"kind":"system_card","id":"f","card":"agent_unavailable","replyTo":["u"],"meta":{"diagnostic":{"causeCode":"CONVERSATION_ATTACHMENT_UNSUPPORTED"}}}));
         }
         let (mut app, _, _) = mount(json!({"messages":rows}), 900.);
-        app.wait_for("移除不支持附件并填回草稿").unwrap();
+        app.wait_for("查看详情").unwrap();
+        assert!(app.shows("能读到吗"));
         assert!(!app.shows("CONVERSATION_ATTACHMENT_UNSUPPORTED"));
         assert_eq!(
             app.screen()
@@ -2524,22 +2525,19 @@ fn recovery_without_projection_or_duplicate() {
             1,
             "{case}"
         );
-        assert_eq!(
-            app.screen()
-                .texts()
-                .iter()
-                .filter(|s| **s == "移除不支持附件并填回草稿")
-                .count(),
-            1
-        );
+        assert!(!app.shows("移除不支持附件并填回草稿"));
+        assert!(!app.shows("填回输入框") && !app.shows("原地重试"));
         if case == "suspended" {
             assert!(app.shows("已暂停"));
         }
-        app.press("移除不支持附件并填回草稿").unwrap();
+        app.press("查看详情").unwrap();
         app.wait(Duration::from_millis(100)).unwrap();
-        assert_eq!(
-            app.screen().input_text("id:message-editor").unwrap(),
-            Some("能读到吗")
+        assert!(app.shows("能读到吗"));
+        assert!(
+            app.screen()
+                .input_text("id:message-editor")
+                .unwrap()
+                .is_none_or(str::is_empty)
         );
     }
 }
@@ -3082,7 +3080,8 @@ fn r45f_failed_message_remove_single_and_clear_all_and_fill_back_no_duplicate() 
         };
 
     push_local_failed(&b, "unknown", "收件情况尚未确认");
-    app.wait_for("核对记录").unwrap();
+    app.wait_for("还不能确认是否已发送。").unwrap();
+    assert!(app.shows("查看详情") && !app.shows("核对记录"));
     assert!(!app.shows("原地重试") && !app.shows("填回输入框"));
     b.send_worker_command(AppCommand::RetryInput(ws.clone(), "unknown".into()));
     assert!(worker.try_recv().is_err());

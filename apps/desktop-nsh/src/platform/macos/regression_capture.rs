@@ -2914,11 +2914,10 @@ fn prepare_r46_runtime_picker_zero_composer_shrink(
     bot.name = Some("大皮".into());
     bot.profile.display_name = "大皮".into();
     bot.active_runtime_binding = Some(crate::rpc::RuntimeBinding {
-        kind: "acp".into(),
-        acp_product_id: Some("antigravity-acp".into()),
-        instance_id: Some("antigravity-acp-default".into()),
-        model: Some("gemini-4-neon".into()),
-        effort: Some("xhigh".into()),
+        kind: "codex".into(),
+        instance_id: Some("local:codex".into()),
+        model: Some("gpt-6.3-astra".into()),
+        effort: Some("medium".into()),
         ..Default::default()
     });
     let logical = bot.logical_conversation_id.clone();
