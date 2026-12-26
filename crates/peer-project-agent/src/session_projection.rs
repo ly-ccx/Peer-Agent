@@ -2635,7 +2635,7 @@ pub fn get_session_projected(
     let supervisor = SessionSupervisor::new(data_home, None);
     let v10_rows = crate::supervisor::checkpoint::worker_store(data_home)
         .worker_inventory_by_session(trimmed)
-        .unwrap_or_default();
+        .ok()?;
     let (summary, plan, dep_summaries): (WorkSessionSummary, Value, Vec<WorkSessionSummary>) =
         if !v10_rows.is_empty() {
             let (best_summary, best_plan) = v10_rows

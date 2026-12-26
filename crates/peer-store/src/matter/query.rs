@@ -2,6 +2,7 @@
 //! or a writer. A new operation gets a fresh snapshot even on the same page.
 mod detail;
 mod handoff;
+mod inventory;
 mod list;
 pub use detail::DetailSnapshot;
 mod messages;
@@ -593,6 +594,64 @@ mod tests {
                 _ => assert_eq!(receipt.unwrap(), id),
             }
             assert_eq!(store.require("ws", query()).unwrap(), id);
+        }
+    }
+
+    #[test]
+    fn delayed_projection_retains_only_its_actual_registration_dependencies() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static GONE: AtomicBool = AtomicBool::new(false);
+        const BOT: &str = "a9b31a2e-96eb-45cc-959f-c496ed78c292";
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            super::super::tests::live(root.path(), &["ws", "other"]).with_registration(|_, s| {
+                (s == "other" || !GONE.load(Ordering::Acquire)).then(|| BOT.to_string())
+            });
+        let prepare = |scope: &str| {
+            store
+                .project_with_memory(scope, MatterQuery::registered_logical(BOT), |_, _| {
+                    Ok::<_, E>(())
+                })
+                .unwrap()
+        };
+        let inventory = || {
+            store.inventory(
+                true,
+                MatterQuery::new(|r| {
+                    assert!(r.db.is_readonly("main")?);
+                    Ok(["ws", "other"]
+                        .map(|s| (s.to_owned(), BOT.to_owned(), s.to_owned()))
+                        .to_vec())
+                }),
+                Ok,
+            )
+        };
+        let (a, first) = prepare("ws");
+        let (b, other) = prepare("other");
+        let (_, equal) = prepare("ws");
+        assert_eq!(inventory().unwrap(), ["ws", "other"]);
+        equal.adopt(()).unwrap();
+        GONE.store(true, Ordering::Release);
+        assert_eq!(inventory().unwrap(), ["other"]);
+        assert!(matches!(first.adopt(a), Err(E::Unavailable)));
+        assert!(other.adopt(b).unwrap().is_some());
+        GONE.store(false, Ordering::Release);
+        let (row, proof) = prepare("ws");
+        let _late = ReadDeadline::enter(Instant::now());
+        assert!(matches!(proof.adopt(row), Err(E::Busy)));
+    }
+    #[test]
+    fn registered_ordinary_read_has_no_borrowed_fallback() {
+        for (src, old) in [
+            (include_str!("../matter.rs"), "pub fn read<T,"),
+            (include_str!("v10/actor.rs"), "fn read_compat_existing"),
+            (
+                include_str!("v10/legacy_migrator/compat.rs"),
+                "fn read_ro_pool",
+            ),
+            (include_str!("v10/preparation.rs"), "self.kernel()?"),
+        ] {
+            assert!(!src.contains(old), "restored bypass: {old}");
         }
     }
 }

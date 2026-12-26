@@ -583,32 +583,13 @@ impl crate::matter::MatterStore {
     }
 
     pub fn pending_worktree_plans(&self) -> Stored<Vec<String>> {
-        if !self.path.try_exists().map_err(|_| E::Unavailable)? {
-            return Ok(vec![]);
-        }
-        let mut kernel = self.kernel()?;
-        kernel.admit(None)?;
-        let tx = kernel.db.transaction()?;
-        crate::matter::erasure::check_pending(&tx)?;
-        let lookup = self.registration.ok_or(E::Invalid)?;
-        let home = self
-            .path
-            .parent()
-            .and_then(Path::parent)
-            .ok_or(E::Invalid)?;
-        let mut stmt=tx.prepare("SELECT h.plan_id,m.scope,m.owner_bot_id FROM worker_plan_heads h
+        self.inventory(true,crate::matter::MatterQuery::new(|r|{
+            let mut stmt=r.db.prepare("SELECT m.scope,m.owner_bot_id,h.plan_id FROM worker_plan_heads h
             JOIN run_resources x USING(run_id) JOIN matter_runs r USING(run_id)
             JOIN matters m ON m.matter_id=r.matter_id AND m.scope=r.scope
             WHERE json_type(x.resource_json,'$.worktreeLifecycle.worktreeOperation.repoCommonDir')='text'")?;
-        let mut ids = Vec::new();
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let scope: String = row.get(1)?;
-            if lookup(home, &scope) == Some(row.get(2)?) {
-                ids.push(row.get(0)?);
-            }
-        }
-        Ok(ids)
+            Ok(stmt.query_map([],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
+        }),Ok)
     }
 
     pub fn worker_targets(&self, scope: &str) -> Stored<std::collections::HashMap<String, String>> {
@@ -655,94 +636,27 @@ impl crate::matter::MatterStore {
     }
 
     pub fn worker_inventory(&self, plan: Option<&str>) -> Stored<Vec<Value>> {
-        if !self.path.try_exists().map_err(|_| E::Unavailable)? {
-            return Ok(vec![]);
-        }
-        let mut kernel = self.kernel()?;
-        kernel.admit(None)?;
-        let tx = kernel.db.transaction()?;
-        crate::matter::erasure::check_pending(&tx)?;
-        // Resolve the requested head before SQLite visits the document
-        // views. The original predicates still verify the projected plan.
-        let selected;
-        let mut q = if plan.is_some() {
-            selected = format!(
-                "{WORKER_INVENTORY} AND (p.plan_id=?1 OR p.run_id=(SELECT run_id FROM worker_plan_heads WHERE plan_id=?1))"
-            );
-            tx.prepare(&selected)?
-        } else {
-            tx.prepare(WORKER_INVENTORY)?
-        };
-        let mut records = vec![];
-        let mut owners = std::collections::HashMap::new();
-        for row in q.query_map([plan], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })? {
-            let (scope, bot, raw) = row?;
-            if let Some(lookup) = self.registration {
-                let home = self
-                    .path
-                    .parent()
-                    .and_then(Path::parent)
-                    .ok_or(E::Invalid)?;
-                if owners
-                    .entry(scope.clone())
-                    .or_insert_with(|| lookup(home, &scope))
-                    .as_ref()
-                    != Some(&bot)
-                {
-                    continue;
-                }
-            }
-            records.push(serde_json::from_str(&raw).map_err(|_| E::Invalid)?);
-        }
-        Ok(records)
+        self.worker_records(plan.map(str::to_owned), None)
     }
-
-    /// O(1) indexed lookup for a single worker session in v10 `matters.sqlite`,
-    /// avoiding full `goal-plans/` scans on `project.bot.getSession`.
-    pub fn worker_inventory_by_session(&self, session_id: &str) -> Stored<Vec<Value>> {
-        if session_id.trim().is_empty() || !self.path.try_exists().map_err(|_| E::Unavailable)? {
+    pub fn worker_inventory_by_session(&self, session: &str) -> Stored<Vec<Value>> {
+        if session.trim().is_empty() {
             return Ok(vec![]);
         }
-        let mut kernel = self.kernel()?;
-        kernel.admit(None)?;
-        let tx = kernel.db.transaction()?;
-        crate::matter::erasure::check_pending(&tx)?;
-        let sql = format!("{WORKER_INVENTORY} AND p.session_id=?2");
-        let mut q = tx.prepare(&sql)?;
-        let mut records = vec![];
-        let mut owners = std::collections::HashMap::new();
-        for row in q.query_map(params![Option::<String>::None, session_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })? {
-            let (scope, bot, raw) = row?;
-            if let Some(lookup) = self.registration {
-                let home = self
-                    .path
-                    .parent()
-                    .and_then(Path::parent)
-                    .ok_or(E::Invalid)?;
-                if owners
-                    .entry(scope.clone())
-                    .or_insert_with(|| lookup(home, &scope))
-                    .as_ref()
-                    != Some(&bot)
-                {
-                    continue;
-                }
-            }
-            records.push(serde_json::from_str(&raw).map_err(|_| E::Invalid)?);
-        }
-        Ok(records)
+        self.worker_records(None, Some(session.to_owned()))
+    }
+    fn worker_records(&self, plan: Option<String>, session: Option<String>) -> Stored<Vec<Value>> {
+        self.inventory(false,crate::matter::MatterQuery::new(move |r|{
+            // Resolve the selected head before visiting the document views.
+            let suffix=if plan.is_some(){" AND (p.plan_id=?1 OR p.run_id=(SELECT run_id FROM worker_plan_heads WHERE plan_id=?1))"}
+                else if session.is_some(){" AND p.session_id=?2"}else{""};
+            let mut q=r.db.prepare_cached(&format!("{WORKER_INVENTORY}{suffix}"))?;
+            q.raw_bind_parameter(1,plan)?;
+            if let Some(session)=session {q.raw_bind_parameter(2,session)?;}
+            let mut rows=q.raw_query();
+            let mut records=Vec::new();
+            while let Some(row)=rows.next()?{records.push((row.get(0)?,row.get(1)?,row.get(2)?));}
+            Ok(records)
+        }), |raw|serde_json::from_str(&raw).map_err(|_|E::Invalid))
     }
 }
 
