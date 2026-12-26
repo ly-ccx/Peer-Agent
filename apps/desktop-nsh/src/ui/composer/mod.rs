@@ -154,7 +154,19 @@ pub(crate) fn dock_card(theme: Signal<FrostTheme>, dragging_files: Signal<bool>)
         .gap(px(8.0))
 }
 
-/// Renders the complete Frost v2 Composer card + floating popovers.
+pub(super) fn queue_key(
+    ws: String,
+    fallback: String,
+) -> Memo<crate::state::worker_queue::QueueTargetKey> {
+    let live = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    computed(move || {
+        let cid = live
+            .and_then(|f| f.live.with(|s| s.main_runtime_conversation_id(&ws)))
+            .unwrap_or_else(|| fallback.clone());
+        crate::state::worker_queue::QueueTargetKey::main_chat(ws.clone(), cid)
+    })
+}
+
 pub fn bot_composer_view(props: ComposerViewProps) -> View {
     #[cfg(test)]
     if let Some(probe) = use_context::<crate::ui::runtime_fields::MountProbe>() {
@@ -215,10 +227,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let ring = p.focus_ring;
     let placeholder = format!("给 {bot_name} {}", strings.composer_placeholder_suffix);
 
-    let queue_target_key = crate::state::worker_queue::QueueTargetKey::main_chat(
-        workspace_id.clone(),
-        conversation_id.clone(),
-    );
+    let queue_target_key = queue_key(workspace_id.clone(), conversation_id.clone());
     let bridge_for_send = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
         .unwrap_or_else(crate::state::RuntimeBridge::global);
 
@@ -226,11 +235,22 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         let on_send = Rc::clone(&callbacks.on_send);
         let cancel_pred = Rc::clone(&callbacks.on_cancel_prediction);
         let cid = composer_instance_id.clone();
-        let qkey = queue_target_key.clone();
+
         let bridge_send = std::sync::Arc::clone(&bridge_for_send);
         let ws_send_q = workspace_id.clone();
-        let conv_send_q = conversation_id.clone();
+
         Rc::new(move || {
+            let qkey = queue_target_key.get_untracked();
+            if bridge_send.has_rpc_client()
+                && (qkey.target_id.is_empty() || qkey.target_id.starts_with("bot:"))
+            {
+                attachment_notice.set(Some(if strings.locale.is_zh() {
+                    "会话尚未就绪，草稿已保留"
+                } else {
+                    "Conversation not ready. Your draft is saved."
+                }));
+                return;
+            }
             let text_val = draft.get_untracked();
             let atts = attachments.get_untracked();
             if text_val.trim().is_empty() && atts.is_empty() {
@@ -298,7 +318,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                         workspace_id: ws_send_q.clone(),
                         target_kind:
                             peer_contract::worker_delivery::WorkerDeliveryTargetKind::MainChat,
-                        target_id: conv_send_q.clone(),
+                        target_id: qkey.target_id.clone(),
                         matter_id: None,
                         operation_id: op_id,
                         text: text_val,
@@ -339,7 +359,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let ws_for_drop = workspace_id.clone();
     let ws_for_paste = workspace_id.clone();
     let ws_for_pick = workspace_id.clone();
-    let conv_for_pred = conversation_id.clone();
+
     let cid_for_pred = composer_instance_id.clone();
     let req_pred_cb = Rc::clone(&callbacks.on_request_prediction);
     let cancel_pred_change = Rc::clone(&callbacks.on_cancel_prediction);
@@ -429,7 +449,10 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 .relative()
                 .child(
                     continuity::editor(
-                        (workspace_id.clone(), conversation_id.clone()),
+                        match use_context::<crate::state::drafts::Key>() {
+                            Some(crate::state::drafts::Key::Bot(ws, id)) => (ws, id),
+                            _ => (workspace_id.clone(), conversation_id.clone()),
+                        },
                         draft,
                         quote,
                         attachments,
@@ -493,6 +516,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     })
                     .on_change(move |next: &str| {
                         let next_owned = next.to_owned();
+                        crate::state::reads::trace("editor-change");
                         draft.set(next_owned.clone());
                         let ver = {
                             let mut v = 0i64;
@@ -506,7 +530,10 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                         if !generating.get_untracked() && !next_owned.trim().is_empty() {
                             let req_cb = Rc::clone(&req_pred_cb);
                             let ws = ws_for_pred.clone();
-                            let conv = conv_for_pred.clone();
+                            let conv = queue_target_key.get_untracked().target_id;
+                            if conv.is_empty() || conv.starts_with("bot:") {
+                                return;
+                            }
                             let cid = cid_for_pred.clone();
                             let quote_id = quote.get_untracked().map(|q| q.message_id);
                             let _one_shot = spawn(async move {
@@ -924,34 +951,33 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     };
 
     let on_send_steered = Rc::clone(&callbacks.on_send);
-    let queue_tray = queue_strip::queue_strip_slot(
-        theme,
-        strings,
-        queue_target_key,
-        queue_strip::QueueStripCallbacks {
-            on_restore_to_draft: Rc::new(move |restored_text, restored_atts| {
-                queue_strip::restore_text_into_draft(draft, &restored_text);
-                if !restored_atts.is_empty() {
-                    attachments.update(|list| {
-                        for att in restored_atts {
-                            if !list.iter().any(|existing| existing.id == att.id) {
-                                list.push(att);
-                            }
+    let tray_callbacks = queue_strip::QueueStripCallbacks {
+        on_restore_to_draft: Rc::new(move |restored_text, restored_atts| {
+            queue_strip::restore_text_into_draft(draft, &restored_text);
+            if !restored_atts.is_empty() {
+                attachments.update(|list| {
+                    for att in restored_atts {
+                        if !list.iter().any(|existing| existing.id == att.id) {
+                            list.push(att);
                         }
-                    });
-                }
-                editor.focus();
-            }),
-            on_steered_live: Some(Rc::new(move |item| {
-                let payloads: Vec<_> = item
-                    .attachments
-                    .iter()
-                    .map(crate::state::worker_queue::queued_meta_to_payload)
-                    .collect();
-                on_send_steered(item.full_text, None, payloads);
-            })),
-        },
-    );
+                    }
+                });
+            }
+            editor.focus();
+        }),
+        on_steered_live: Some(Rc::new(move |item| {
+            let payloads: Vec<_> = item
+                .attachments
+                .iter()
+                .map(crate::state::worker_queue::queued_meta_to_payload)
+                .collect();
+            on_send_steered(item.full_text, None, payloads);
+        })),
+    };
+    let queue_tray = dynamic(move || {
+        let key = queue_target_key.get();
+        queue_strip::queue_strip_slot(theme, strings, key, tray_callbacks.clone())
+    });
 
     view()
         .w_full()

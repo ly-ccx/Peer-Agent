@@ -140,7 +140,8 @@ pub fn group_thread_view(
         .filter_map(|id| bot_map.get(id).cloned())
         .collect();
 
-    let events_sig = signal(
+    use crate::ui::first_read::Phase;
+    let visible = |thread: &crate::state::GroupThreadState| {
         thread
             .events
             .iter()
@@ -151,9 +152,67 @@ pub fn group_thread_view(
                     || !ev.attachments.is_empty()
             })
             .cloned()
-            .collect::<Vec<_>>(),
-    );
+            .collect::<Vec<_>>()
+    };
+    let turn = signal(thread.active_turn_id.clone());
+    let answering = signal(thread.answer_target().is_some());
+    let streaming = signal(thread.streaming_bot_ids.clone());
+    let events_sig = signal(visible(thread));
+    let read = signal(thread.read.clone());
+    let next_before = signal(thread.next_before_cursor.clone());
     let has_older_sig = signal(thread.has_older);
+    let live = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    if let Some(fields) = live {
+        let id = group.meta.id.clone();
+        let current = computed(move || {
+            fields
+                .live
+                .with(|s| s.group_threads.get(&id).cloned().unwrap_or_default())
+        });
+        effect(move || {
+            current.with(|g| {
+                batch(|| {
+                    let events = visible(g);
+                    if events_sig.with_untracked(|old| old != &events) {
+                        events_sig.set(events)
+                    }
+                    if turn.get_untracked() != g.active_turn_id {
+                        turn.set(g.active_turn_id.clone())
+                    }
+                    answering.set(g.answer_target().is_some());
+                    if streaming.get_untracked() != g.streaming_bot_ids {
+                        streaming.set(g.streaming_bot_ids.clone())
+                    }
+                    read.set(g.read.clone());
+                    next_before.set(g.next_before_cursor.clone());
+                    has_older_sig.set(g.has_older);
+                })
+            })
+        });
+    }
+    let phase = computed(move || {
+        read.with(|r| {
+            Phase::from_window(r, !events_sig.with(Vec::is_empty) || has_older_sig.get())
+                .for_selection(live)
+        })
+    });
+    let alpha = crate::ui::motion::first_content(phase);
+    let retry = callbacks.on_load_older.clone();
+    let feedback = crate::ui::first_read::feedback(
+        theme,
+        strings.locale.is_zh(),
+        phase,
+        116.,
+        "group-retry",
+        move || {
+            let older = read.with_untracked(|r| r.older == crate::state::reads::Read::Failed);
+            retry(if older {
+                next_before.get_untracked()
+            } else {
+                None
+            })
+        },
+    );
     let initial_draft = if initial_mention_open {
         "@".to_owned()
     } else {
@@ -175,17 +234,7 @@ pub fn group_thread_view(
     let ime_guard = signal(ImeCompositionGuard::new());
     let list_ref = element_ref();
 
-    let generating = thread.active_turn_id.is_some();
-    let answering = thread.answer_target().is_some();
-    let active_turn_id = thread.active_turn_id.clone().unwrap_or_else(|| {
-        thread
-            .events
-            .iter()
-            .rev()
-            .find_map(|e| e.turn_id.clone())
-            .unwrap_or_default()
-    });
-
+    let generating = computed(move || turn.with(Option::is_some));
     // Keep OverlayAirspaceCoordinator synchronized with the `@mention` popover state.
     effect(move || {
         let cur = draft.get();
@@ -204,7 +253,7 @@ pub fn group_thread_view(
     let bot_map_list = bot_map.clone();
     let on_open_link = Rc::clone(&callbacks.on_open_link);
     let on_expand_canvas = callbacks.on_expand_canvas.clone();
-    let next_before = thread.next_before_cursor.clone();
+
     let on_load_older = Rc::clone(&callbacks.on_load_older);
 
     let list_view = list(
@@ -245,64 +294,67 @@ pub fn group_thread_view(
     .follow_end(px(48.0))
     .on_load_more_at_start(move || {
         if has_older_sig.get_untracked() {
-            on_load_older(next_before.clone());
+            on_load_older(next_before.get_untracked());
         }
     });
 
     // Multi-Bot streaming footer indicator when one or more member Bots are replying.
-    let streaming_bar = if answering {
-        Some(
-            view().child(
-                text(if strings.locale.is_zh() {
-                    "正在回复上方追问"
-                } else {
-                    "Replying to the question above"
-                })
-                .text_size(px(FONT_SIZE_MICRO))
-                .text_color(p.graphite_base),
-            ),
-        )
-    } else if !thread.streaming_bot_ids.is_empty() {
-        let mut row = view()
-            .w_full()
-            .max_w(px(760.0))
-            .px(px(4.0))
-            .flex_row()
-            .items_center()
-            .gap(px(8.0));
-        for bid in &thread.streaming_bot_ids {
-            if let Some(bot) = bot_map.get(bid) {
-                let (exec_kind, manifest_id) = bot.effective_runtime();
-                row = row.child(bot_avatar_view(
-                    bot.avatar_spec(),
-                    custom_avatars.get(bid).map(String::as_str),
-                    20.0,
-                    6.0,
-                    dark,
-                    bot.mood(),
-                    exec_kind,
-                    manifest_id,
-                    AvatarCornerMarker::None,
-                    p.paper_sheet,
-                    p,
-                ));
+    let avatars = custom_avatars.clone();
+    let streaming_bar = dynamic(move || {
+        if answering.get() {
+            Some(
+                view().child(
+                    text(if strings.locale.is_zh() {
+                        "正在回复上方追问"
+                    } else {
+                        "Replying to the question above"
+                    })
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .text_color(p.graphite_base),
+                ),
+            )
+        } else if !streaming.with(Vec::is_empty) {
+            let mut row = view()
+                .w_full()
+                .max_w(px(760.0))
+                .px(px(4.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0));
+            for bid in &streaming.get() {
+                if let Some(bot) = bot_map.get(bid) {
+                    let (exec_kind, manifest_id) = bot.effective_runtime();
+                    row = row.child(bot_avatar_view(
+                        bot.avatar_spec(),
+                        avatars.get(bid).map(String::as_str),
+                        20.0,
+                        6.0,
+                        dark,
+                        bot.mood(),
+                        exec_kind,
+                        manifest_id,
+                        AvatarCornerMarker::None,
+                        p.paper_sheet,
+                        p,
+                    ));
+                }
             }
+            row = row.child(
+                text(strings.group_streaming_indicator)
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .text_color(p.graphite_soft),
+            );
+            Some(row)
+        } else {
+            None
         }
-        row = row.child(
-            text(strings.group_streaming_indicator)
-                .text_size(px(FONT_SIZE_MICRO))
-                .text_color(p.graphite_soft),
-        );
-        Some(row)
-    } else {
-        None
-    };
+    });
 
     // Send & stop actions.
     let send_action = {
         let on_send = Rc::clone(&callbacks.on_send_message);
         Rc::new(move || {
-            if generating && !answering {
+            if generating.get_untracked() && !answering.get_untracked() {
                 return;
             }
             let text_val = draft.get_untracked();
@@ -323,7 +375,6 @@ pub fn group_thread_view(
     let send_on_submit = Rc::clone(&send_action);
     let send_on_button = Rc::clone(&send_action);
     let stop_cb = Rc::clone(&callbacks.on_stop_turn);
-    let stop_turn_id = active_turn_id;
 
     let member_bots_key = member_bots.clone();
     let member_bots_picker = member_bots.clone();
@@ -411,7 +462,7 @@ pub fn group_thread_view(
                         .submit_behavior(SubmitBehavior::Submit)
                         .text_size(px(FONT_SIZE_BODY))
                         .text_color(p.graphite_base)
-                        .placeholder(if answering {
+                        .placeholder(if answering.get_untracked() {
                             if strings.locale.is_zh() {
                                 "回复上方追问"
                             } else {
@@ -525,16 +576,18 @@ pub fn group_thread_view(
                                         .text_color(p.graphite_soft),
                                 ),
                         )
-                        .when(generating, |row| {
+                        .child(dynamic(move || {
+                            let turn_id = turn.get()?;
+                            let stop_cb = stop_cb.clone();
                             let stopping = signal(false);
-                            row.child(
+                            Some(
                                 crate::ui::controls::peer_pressable(
                                     theme,
                                     strings.composer_stop,
                                     move || {
                                         if !stopping.get_untracked() {
                                             stopping.set(true);
-                                            stop_cb(stop_turn_id.clone());
+                                            stop_cb(turn_id.clone());
                                         }
                                     },
                                 )
@@ -586,9 +639,11 @@ pub fn group_thread_view(
                                     .text_color(p.keycap_fg),
                                 ),
                             )
-                        })
-                        .when(!generating || answering, |row| {
-                            row.child(
+                        }))
+                        .child(when(
+                            move || !generating.get() || answering.get(),
+                            move || {
+                                let send_on_button = send_on_button.clone();
                                 crate::ui::controls::peer_pressable(
                                     theme,
                                     strings.composer_send,
@@ -614,9 +669,9 @@ pub fn group_thread_view(
                                     PeerIconName::ArrowUp,
                                     14.5,
                                     p.keycap_fg,
-                                )),
-                            )
-                        }),
+                                ))
+                            },
+                        )),
                 ),
         );
 
@@ -633,7 +688,7 @@ pub fn group_thread_view(
                 .max_w(px(760.0))
                 .flex_col()
                 .gap(px(6.0))
-                .when_some(streaming_bar, |col, bar| col.child(bar))
+                .child(streaming_bar)
                 .child(
                     view().w_full().relative().child(group_composer).child(
                         view()
@@ -657,10 +712,11 @@ pub fn group_thread_view(
             crate::ui::cat_avatar::BotAvatarSpec::global_peer()
                 .theme
                 .color_key(),
-            thread.events.is_empty(),
+            computed(move || events_sig.with(Vec::is_empty)),
             signal(thread.events.iter().any(|e| e.streaming)),
         ))
-        .child(list_view)
+        .child(list_view.bind_opacity(&alpha))
+        .child(feedback)
         .child(bottom_dock)
 }
 

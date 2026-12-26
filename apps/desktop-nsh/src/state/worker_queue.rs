@@ -568,7 +568,12 @@ impl crate::state::RuntimeBridge {
     }
 
     pub(crate) fn hydrate_worker_queue(&self, key: QueueTargetKey) {
-        if self.is_embedded_capture() {
+        // A provisional local tray can render existing rows, but its placeholder
+        // is never a valid MainChat identity for a Core read.
+        if self.is_embedded_capture()
+            || (key.target_kind == WorkerDeliveryTargetKind::MainChat
+                && (key.target_id.is_empty() || key.target_id.starts_with("bot:")))
+        {
             return;
         }
         let Some((rpc, worker)) = self.read_client.get() else {

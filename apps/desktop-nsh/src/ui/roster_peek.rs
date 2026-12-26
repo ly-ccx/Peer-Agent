@@ -221,13 +221,7 @@ pub fn roster_peek_card(
         StatusTone::Idle => strings.state_idle,
     };
 
-    let preview_clean = bot_preview(bot, strings);
-    let preview_line = if preview_clean.is_empty() {
-        strings.no_preview.to_owned()
-    } else {
-        preview_clean
-    };
-
+    let preview_line = bot_preview(bot, strings);
     let active_summary = if bot.active_subtask_count() > 0 {
         Some(strings.working_count(bot.active_subtask_count()))
     } else {

@@ -53,7 +53,7 @@ fn mount_motion(
         s.conversations.insert(
             id,
             ConversationThreadState {
-                loaded: true,
+                read: crate::state::reads::Window::ready(),
                 messages: decode_read_conversation(
                     serde_json::from_value(raw.clone()).unwrap_or_else(|_| {
                         let mut v = raw;
@@ -3368,4 +3368,141 @@ fn roster_core_drawer_edit_commit_and_reload_keep_the_fixed_instance() {
     }
     assert_eq!(current().data["items"], json!([]));
     task.abort();
+}
+
+#[test]
+fn first_read_wait_failure_retry_content_and_empty_keep_editor() {
+    use crate::state::{
+        AppCommand,
+        reads::{Read, Window},
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"seed","role":"user","content":"initial"}]}),
+        860.,
+    );
+    let mut commands = b.test_worker();
+    b.update_snapshot(|s| {
+        let c = s.conversations.get_mut(&ws).unwrap();
+        c.messages.clear();
+        c.read = Window {
+            head: Read::Pending(30),
+            ..Default::default()
+        };
+        s.projections.remove(&ws);
+    });
+    app.wait_for("正在加载会话…").unwrap();
+    let editor = |app: &Headless| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("message-editor"))
+            .unwrap()
+            .id
+    };
+    let mounted = editor(&app);
+    app.type_text("id:message-editor", "不应重发").unwrap();
+    app.compose("id:message-editor", "组字").unwrap();
+    b.update_snapshot(|s| s.conversations.get_mut(&ws).unwrap().read.head = Read::Failed);
+    app.wait_for("暂时无法读取会话").unwrap();
+    app.press("id:conversation-retry").unwrap();
+    let mut reads = 0;
+    while let Ok(cmd) = commands.try_recv() {
+        match cmd {
+            AppCommand::RequestConversation {
+                workspace_id,
+                before: None,
+            } if workspace_id == ws => reads += 1,
+            AppCommand::SendBotMessage { .. }
+            | AppCommand::RetryInput(..)
+            | AppCommand::RetryDelivery(..) => panic!("reload may not send"),
+            _ => {}
+        }
+    }
+    assert_eq!(reads, 1);
+    b.update_snapshot(|s| {
+        let c = s.conversations.get_mut(&ws).unwrap();
+        c.read = Window::ready();
+        c.messages = decode_read_conversation(
+            serde_json::from_value(
+                json!({"ok":true,"messages":[{"id":"first","role":"user","content":"可读正文"}]}),
+            )
+            .unwrap(),
+        )
+        .messages
+        .into();
+    });
+    app.wait_for("id:bubble-first").unwrap();
+    b.update_snapshot(|s| s.conversations.get_mut(&ws).unwrap().read.head = Read::Pending(31));
+    app.wait(Duration::from_millis(80)).unwrap();
+    assert!(!app.screen().matches("id:conversation-loading").unwrap());
+    assert!(app.screen().matches("id:bubble-first").unwrap());
+    b.update_snapshot(|s| {
+        let c = s.conversations.get_mut(&ws).unwrap();
+        c.messages.clear();
+        c.read = Window::ready();
+    });
+    app.wait_for("今天想一起推进什么？").unwrap();
+    assert_eq!(editor(&app), mounted);
+    assert!(
+        app.screen()
+            .input_text("id:message-editor")
+            .unwrap()
+            .unwrap()
+            .contains("不应重发")
+    );
+}
+
+#[test]
+fn first_read_switch_back_keeps_draft_and_scopes_late_failure() {
+    use crate::state::{AppCommand, reads::Read};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"a-first","role":"user","content":"A 已可读"}]}),
+        860.,
+    );
+    b.update_snapshot(|s| {
+        let mut other = s
+            .bots
+            .iter()
+            .find(|bot| bot.workspace_id == ws)
+            .unwrap()
+            .clone();
+        other.workspace_id = "other-first-read".into();
+        other.bot_id = "other-registration".into();
+        other.logical_conversation_id = "other-window".into();
+        s.bots.push(other);
+        s.conversations
+            .entry("other-first-read".into())
+            .or_default()
+            .read
+            .head = Read::Pending(70);
+    });
+    app.wait(Duration::from_millis(160)).unwrap();
+    app.type_text("id:message-editor", "A 的草稿").unwrap();
+    b.send_ui_command(AppCommand::SelectWorkspace("other-first-read".into()));
+    app.wait_for("正在加载会话…").unwrap();
+    assert!(!app.screen().matches("id:bubble-a-first").unwrap());
+    app.type_text("id:message-editor", "B 的草稿").unwrap();
+    b.send_ui_command(AppCommand::SelectWorkspace(ws));
+    app.wait_for("id:bubble-a-first").unwrap();
+    b.update_snapshot(|s| {
+        s.conversations
+            .get_mut("other-first-read")
+            .unwrap()
+            .read
+            .head = Read::Failed
+    });
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert!(!app.screen().matches("id:conversation-retry").unwrap());
+    assert_eq!(
+        app.screen().input_text("id:message-editor").unwrap(),
+        Some("A 的草稿")
+    );
+    b.send_ui_command(AppCommand::SelectWorkspace("other-first-read".into()));
+    app.wait_for("暂时无法读取会话").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:message-editor").unwrap(),
+        Some("B 的草稿")
+    );
 }

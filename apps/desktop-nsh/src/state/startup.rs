@@ -61,7 +61,6 @@ impl RuntimeBridge {
 
 pub(super) async fn connect(
     cfg: LocalCoreClientConfig,
-    bridge: &RuntimeBridge,
 ) -> Result<(PeerRpcClient, FilteredEventReceiver, BootstrapSnapshot), LocalCoreError> {
     let result = async {
         let rpc = PeerRpcClient::connect(cfg).await?;
@@ -75,23 +74,6 @@ pub(super) async fn connect(
                 }));
             }
             tracing::warn!("Could not initialize Peer, preserving existing roster");
-        }
-        if let Some(bot) = default_bot(&snap.bots) {
-            let page = rpc
-                .read_conversation(&super::conversation_request(&bot.workspace_id, None))
-                .await?;
-            if !page.ok {
-                return Err(LocalCoreError::Protocol {
-                    message: "Conversation unavailable".into(),
-                });
-            }
-            bridge.update_snapshot(|s| {
-                merge_conversation_page(
-                    s.conversations.entry(bot.workspace_id.clone()).or_default(),
-                    page,
-                    false,
-                )
-            });
         }
         Ok((rpc, events, snap))
     };
@@ -286,7 +268,10 @@ mod tests {
         assert!(!host.pending.take().unwrap().await.unwrap());
         assert!(bridge.snapshot().host_error.is_some());
         assert!(!host.ensure(&rpc, &bridge, "peer").await);
-        bridge.update_snapshot(|s| s.conversations.entry("peer".into()).or_default().loaded = true);
+        bridge.update_snapshot(|s| {
+            s.conversations.entry("peer".into()).or_default().read =
+                crate::state::reads::Window::ready()
+        });
         delivery::changed(&rpc, &bridge, &json!({"workspaceIds":["peer"]})).await;
         let failed = bridge.presentation_snapshot();
         assert_eq!(failed.projections["peer"].snapshot_seq, 45);

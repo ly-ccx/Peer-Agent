@@ -1349,7 +1349,7 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
             .take(if suite.starts_with("r25-") { 1 } else { 3 })
             .map(|b| b.roster_key())
             .collect();
-        c.loaded = true;
+        c.read = crate::state::reads::Window::ready();
         c.live_turn = None;
         c.has_older = false;
         let projection = s.projections.entry(ws.clone()).or_default();
@@ -2623,7 +2623,7 @@ fn prepare_groups(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str
     s.group_threads.insert(
         id.into(),
         crate::state::GroupThreadState {
-            loaded: true,
+            read: crate::state::reads::Window::ready(),
             events: events.into(),
             latest_seq: 3,
             ..Default::default()
@@ -2838,7 +2838,7 @@ fn prepare_r46_paused_queue_after_stop(s: &mut crate::state::RuntimeSnapshot, di
     bot.preview = "已停止当前回合 · 排队消息已暂停".into();
     let logical = bot.logical_conversation_id.clone();
     let thread = s.conversations.entry(ws).or_default();
-    thread.loaded = true;
+    thread.read = crate::state::reads::Window::ready();
     thread.logical_conversation_id = logical;
     thread.active_runtime = bot.active_runtime_binding.clone();
     thread.live_turn = None;
@@ -2891,7 +2891,7 @@ fn prepare_r46_runtime_picker_zero_composer_shrink(
     });
     let logical = bot.logical_conversation_id.clone();
     let thread = s.conversations.entry(ws).or_default();
-    thread.loaded = true;
+    thread.read = crate::state::reads::Window::ready();
     thread.logical_conversation_id = logical;
     thread.active_runtime = bot.active_runtime_binding.clone();
     thread.live_turn = None;
@@ -2948,7 +2948,7 @@ fn prepare_r45h_single_processing_multi_step(s: &mut crate::state::RuntimeSnapsh
     bot.preview = "正在执行 11 步 CLI-First 任务书巡检…".into();
     let logical = bot.logical_conversation_id.clone();
     let thread = s.conversations.entry(ws.clone()).or_default();
-    thread.loaded = true;
+    thread.read = crate::state::reads::Window::ready();
     thread.logical_conversation_id = logical.clone();
     thread.active_runtime = bot.active_runtime_binding.clone();
     thread.draft_attachments.clear();
@@ -3037,7 +3037,7 @@ fn prepare_r45g_mainchat_queued_tray(s: &mut crate::state::RuntimeSnapshot, dir:
     bot.preview = "正在分析主聊排队托盘与并发读写链路…".into();
     let logical = bot.logical_conversation_id.clone();
     let thread = s.conversations.entry(ws.clone()).or_default();
-    thread.loaded = true;
+    thread.read = crate::state::reads::Window::ready();
     thread.logical_conversation_id = logical;
     thread.active_runtime = Some(crate::rpc::RuntimeBinding {
         kind: "codex".into(),

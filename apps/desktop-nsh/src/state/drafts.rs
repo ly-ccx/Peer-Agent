@@ -17,11 +17,32 @@ pub(crate) enum Key {
 #[derive(Default)]
 pub(crate) struct Book {
     topics: HashMap<String, u64>,
+    bots: HashMap<(String, String), Option<String>>,
     rows: HashMap<Key, Draft>,
     pending: HashMap<String, (Key, Draft, u64)>,
     revisions: HashMap<Key, u64>,
 }
 impl Book {
+    // A provisional editor belongs to one registration. Resolving its first
+    // logical ID binds the SAME key, including pending receipts and revisions.
+    pub(crate) fn bot(&mut self, ws: &str, registration: &str, cid: Option<String>) -> Key {
+        let scope = (ws.to_owned(), registration.to_owned());
+        let bound = self.bots.entry(scope).or_default();
+        if bound.is_none() {
+            bound.clone_from(&cid)
+        }
+        // Always derive the same key when revisiting the first resolved
+        // conversation after another logical thread in the same workspace.
+        let suffix = if *bound == cid {
+            ""
+        } else {
+            cid.as_deref().unwrap_or_default()
+        };
+        Key::Bot(
+            ws.into(),
+            format!("{}:{registration}:{suffix}", registration.len()),
+        )
+    }
     pub fn group(&self, id: &str) -> Key {
         Key::Group(id.into(), self.topics.get(id).copied().unwrap_or_default())
     }
@@ -93,4 +114,27 @@ fn stale_receipt_preserves_edits_and_topics() {
     b.next_topic("g");
     assert_eq!(b.read(&key), Some(d));
     assert!(b.read(&b.group("g")).is_none());
+}
+
+#[test]
+fn provisional_editor_binds_only_to_first_verified_identity() {
+    let mut book = Book::default();
+    let key = book.bot("w", "registration", None);
+    let draft = Draft {
+        text: "中文草稿".into(),
+        files: vec![ComposerAttachmentPayload {
+            id: "attachment".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    book.save(key.clone(), draft.clone());
+    let first = book.bot("w", "registration", Some("first".into()));
+    assert_eq!(first, key);
+    assert_eq!(book.read(&first), Some(draft));
+    let other = book.bot("w", "other", Some("first".into()));
+    assert!(book.read(&other).is_none());
+    let next = book.bot("w", "registration", Some("next".into()));
+    assert!(book.read(&next).is_none());
+    assert_eq!(book.bot("w", "registration", Some("first".into())), key);
 }

@@ -897,7 +897,9 @@ impl RuntimeFields {
         if self.column_widths.get_untracked() != latest.column_widths {
             self.column_widths.set(latest.column_widths);
         }
-        let unchanged = frame.with_untracked(|old| same_layout(old, &latest));
+        // Compare against the last published identity, even when promotion
+        // from an unresolved roster row deliberately kept the editor mounted.
+        let unchanged = self.live.with_untracked(|old| same_layout(old, &latest));
         if !unchanged {
             FRAME_REMOUNT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             frame.set(latest.clone());
@@ -1046,7 +1048,24 @@ fn same_layout(a: &RuntimeSnapshot, b: &RuntimeSnapshot) -> bool {
         && a.bots.iter().zip(&b.bots).all(|(x, y)| {
             x.workspace_id == y.workspace_id
                 && x.bot_id == y.bot_id
-                && x.logical_conversation_id == y.logical_conversation_id
+                && crate::state::reads::registration(x) == crate::state::reads::registration(y)
+                && (if !x.logical_conversation_id.is_empty() {
+                    x.logical_conversation_id == y.logical_conversation_id
+                } else {
+                    a.conversations
+                        .get(&x.workspace_id)
+                        .map(|c| &c.logical_conversation_id)
+                        .filter(|cid| !cid.is_empty())
+                        .is_none_or(|cid| {
+                            if y.logical_conversation_id.is_empty() {
+                                b.conversations
+                                    .get(&y.workspace_id)
+                                    .is_some_and(|c| &c.logical_conversation_id == cid)
+                            } else {
+                                cid == &y.logical_conversation_id
+                            }
+                        })
+                })
                 && x.path == y.path
                 && x.name == y.name
         })

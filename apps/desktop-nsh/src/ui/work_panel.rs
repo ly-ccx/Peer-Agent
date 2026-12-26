@@ -50,12 +50,18 @@ pub fn work_panel_card(
     let fields = use_context::<super::runtime_fields::RuntimeFields>();
     let workspace = use_context::<Workspace>();
     let checkout_ws = workspace.as_ref().map(|w| w.0.clone()).unwrap_or_default();
-    let projection = computed(move || {
-        fields
-            .zip(workspace.as_ref())
-            .and_then(|(f, ws)| f.projection(&ws.0).get())
-            .or_else(|| projection.clone())
+    let ws = checkout_ws.clone();
+    let failed = computed(move || {
+        fields.is_some_and(|f| {
+            f.live
+                .with(|s| s.projection_reads.get(&ws) == Some(&crate::state::reads::Read::Failed))
+        })
     });
+    let projection = computed(move || match fields.zip(workspace.as_ref()) {
+        Some((f, ws)) if !ws.0.is_empty() => f.projection(&ws.0).get(),
+        _ => projection.clone(),
+    });
+    let known = computed(move || projection.with(Option::is_some));
 
     if let Some(send) = use_context::<super::shell_wave4::SettingsDispatch>()
         && !checkout_ws.is_empty()
@@ -174,6 +180,9 @@ pub fn work_panel_card(
                         locale,
                         strings,
                         active_items,
+                        known,
+                        failed,
+                        checkout_ws.clone(),
                         highlighted_matter_id,
                         on_open_matter.clone(),
                         dark,
@@ -195,6 +204,7 @@ pub fn work_panel_card(
                         theme,
                         strings,
                         archived_count,
+                        known,
                         archive_expanded,
                         archived_items,
                         locale,
@@ -212,6 +222,9 @@ fn matters_section(
     locale: Locale,
     strings: UiStrings,
     active_items: Memo<Vec<MatterProjectionItem>>,
+    known: Memo<bool>,
+    failed: Memo<bool>,
+    ws: String,
     highlighted_matter_id: Signal<Option<String>>,
     on_open_matter: Rc<dyn Fn(String)>,
     dark: bool,
@@ -235,13 +248,42 @@ fn matters_section(
                         .text_color(p.graphite_base),
                 )
                 .child(
-                    text(move || strings.active_matters_count(active_items.with(Vec::len)))
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_soft),
+                    text(move || {
+                        if known.get() {
+                            strings.active_matters_count(active_items.with(Vec::len))
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .text_color(p.graphite_soft),
                 ),
         )
         .child(when(
-            move || active_items.with(Vec::is_empty),
+            move || failed.get(),
+            move || {
+                let ws = ws.clone();
+                let bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>();
+                crate::ui::controls::secondary_button(
+                    theme,
+                    if locale.is_zh() {
+                        "重新加载任务书"
+                    } else {
+                        "Reload tasks"
+                    },
+                    None,
+                    move || {
+                        if let Some(b) = &bridge {
+                            b.send_worker_command(crate::state::AppCommand::RequestProjection(
+                                ws.clone(),
+                            ));
+                        }
+                    },
+                )
+            },
+        ))
+        .child(when(
+            move || known.get() && active_items.with(Vec::is_empty),
             move || {
                 view()
                     .py(px(10.0))
@@ -509,6 +551,7 @@ fn archive_section(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     archived_count: Memo<usize>,
+    known: Memo<bool>,
     archive_expanded: Signal<bool>,
     archived_items: Memo<Vec<MatterProjectionItem>>,
     locale: Locale,
@@ -565,7 +608,11 @@ fn archive_section(
             ),
     )
     .child(dynamic(move || {
-        neutral_badge(theme, archived_count.get().to_string())
+        if known.get() {
+            neutral_badge(theme, archived_count.get().to_string())
+        } else {
+            view()
+        }
     }));
 
     let open_cb = open.clone();
@@ -583,7 +630,7 @@ fn archive_section(
                     .flex_col()
                     .gap(px(4.0))
                     .child(when(
-                        move || archived_items.with(Vec::is_empty),
+                        move || known.get() && archived_items.with(Vec::is_empty),
                         move || {
                             let msg = if archived_count.get() == 0 {
                                 strings.no_history

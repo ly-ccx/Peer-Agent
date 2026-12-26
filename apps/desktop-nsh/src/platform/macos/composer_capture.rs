@@ -282,7 +282,7 @@ pub(super) fn prepare_actions(s: &mut crate::state::RuntimeSnapshot, dir: &Path)
         item.title = title.into();
     }
     s.conversations.insert(ws,crate::state::ConversationThreadState{
-        loaded:true,
+        read:crate::state::reads::Window::ready(),
         active_runtime:Some(RuntimeBinding{kind:"codex".into(),model:Some("gpt-6.3-astra".into()),effort:Some("high".into()),..Default::default()}),
         messages:crate::rpc::decode_read_conversation(serde_json::from_value(json!({"ok":true,"messages":[{
             "id":"example","kind":"agent_reply","createdAt":"2026-12-21T07:16:22Z",

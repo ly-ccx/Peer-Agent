@@ -7,6 +7,17 @@ use crate::{
 };
 use nsh_core::prelude::*;
 use std::sync::Arc;
+pub(super) fn bot_key(bot: &crate::rpc::BotListItem) -> Key {
+    let ws = &bot.workspace_id;
+    if let Some(b) = use_context::<Arc<RuntimeBridge>>() {
+        let cid = b.snapshot().main_runtime_conversation_id(ws);
+        if let Ok(mut book) = b.drafts.lock() {
+            return book.bot(ws, crate::state::reads::registration(bot), cid);
+        }
+    }
+    Key::Bot(ws.clone(), bot.effective_conversation_id())
+}
+
 pub(super) struct Editor {
     pub text: Signal<String>,
     pub quote: Signal<Option<QuoteReference>>,

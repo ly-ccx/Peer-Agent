@@ -98,6 +98,8 @@ pub fn bot_conversation_view(
     provide_context(crate::ui::composer::attachments::ImageCache::default());
     let live = use_context::<crate::ui::runtime_fields::RuntimeFields>();
     let editor = element_ref();
+    let read = signal(thread.read.clone());
+    let pending = signal(!thread.pending.is_empty() || !thread.decisions.is_empty());
     let messages_sig = signal(thread.display_rows());
     let conversation = signal(thread.logical_conversation_id.clone());
     provide_context(scrubber::ConversationScope(conversation));
@@ -115,8 +117,10 @@ pub fn bot_conversation_view(
     provide_context(scrubber::ScrubberVisible(scrubber_visible));
     let floating_header = use_context::<FloatingHeaderOverlay>().is_some_and(|f| f.0);
 
+    let key = super::drafts::bot_key(bot);
+    provide_context(key.clone());
     let stored = super::drafts::bind(
-        crate::state::drafts::Key::Bot(bot.workspace_id.clone(), bot.effective_conversation_id()),
+        key,
         crate::state::drafts::Draft {
             quote: thread.draft_quote.clone(),
             files: thread.draft_attachments.clone(),
@@ -137,13 +141,22 @@ pub fn bot_conversation_view(
     let queue_tick = use_context::<crate::state::worker_queue::WorkerQueueTick>()
         .map(|t| t.0)
         .unwrap_or_else(|| signal(0));
-    let qkey = crate::state::worker_queue::QueueTargetKey::main_chat(
-        bot.workspace_id.clone(),
-        bot.effective_conversation_id(),
-    );
+    let qkey =
+        super::composer::queue_key(bot.workspace_id.clone(), bot.effective_conversation_id());
+    let binding = bridge_q.clone();
+    let registration = crate::state::reads::registration(bot).to_owned();
+    effect(move || {
+        let key = qkey.get();
+        if !key.target_id.is_empty()
+            && !key.target_id.starts_with("bot:")
+            && let Ok(mut book) = binding.drafts.lock()
+        {
+            book.bot(&key.workspace_id, &registration, Some(key.target_id));
+        }
+    });
     let queue_state = computed(move || {
         let _ = queue_tick.get();
-        bridge_q.worker_queues.get(&qkey)
+        bridge_q.worker_queues.get(&qkey.get())
     });
 
     let conv_active = signal(thread.is_turn_active());
@@ -220,53 +233,60 @@ pub fn bot_conversation_view(
         let conv_sig = fields.conversation(&bot.workspace_id);
         effect(move || {
             conv_sig.with(|opt| {
-                if let Some(t) = opt {
-                    batch(|| {
-                        if conversation.with_untracked(|id| id != &t.logical_conversation_id) {
-                            conversation.set(t.logical_conversation_id.clone());
-                        }
-                        let display = t.display_rows();
-                        if messages_sig.with_untracked(|rows| rows != &display) {
-                            messages_sig.set(display);
-                        }
-                        if has_older_sig.get_untracked() != t.has_older {
-                            has_older_sig.set(t.has_older);
-                        }
-                        if next_before.with_untracked(|old| old != &t.next_before) {
-                            next_before.set(t.next_before.clone());
-                        }
-                        let next_ph = t
-                            .live_turn
-                            .as_ref()
-                            .and_then(|lt| lt.visible_placeholder_chars());
-                        if placeholder_sig.get_untracked() != next_ph {
-                            placeholder_sig.set(next_ph);
-                        }
-                        let turn = t.live_turn.as_ref().filter(|lt| !lt.finished);
-                        let next_turn_id = turn.map(|t| t.turn_id.clone());
-                        if conv_active_turn.with_untracked(|old| old != &next_turn_id) {
-                            conv_active_turn.set(next_turn_id);
-                        }
-                        let next_active = t.is_turn_active();
-                        if conv_active.get_untracked() != next_active {
-                            conv_active.set(next_active);
-                        }
-                        let next_has_text = t.has_visible_streaming_text();
-                        if conv_has_text.get_untracked() != next_has_text {
-                            conv_has_text.set(next_has_text);
-                        }
-                        let next_brand = t.active_streaming_brand();
-                        if conv_brand.with_untracked(|old| old != &next_brand) {
-                            conv_brand.set(next_brand);
-                        }
-                        if notice.with_untracked(|old| old != &t.delivery) {
-                            notice.set(t.delivery.clone());
-                        }
-                        if banner_sig.with_untracked(|old| old != &t.needs_you_banner) {
-                            banner_sig.set(t.needs_you_banner.clone());
-                        }
-                    });
-                }
+                let fallback = ConversationThreadState::default();
+                let t = opt.as_ref().unwrap_or(&fallback);
+                batch(|| {
+                    if conversation.with_untracked(|id| id != &t.logical_conversation_id) {
+                        conversation.set(t.logical_conversation_id.clone());
+                    }
+                    if read.get_untracked() != t.read {
+                        read.set(t.read.clone());
+                    }
+                    let any = !t.pending.is_empty() || !t.decisions.is_empty();
+                    if pending.get_untracked() != any {
+                        pending.set(any)
+                    }
+                    let display = t.display_rows();
+                    if messages_sig.with_untracked(|rows| rows != &display) {
+                        messages_sig.set(display);
+                    }
+                    if has_older_sig.get_untracked() != t.has_older {
+                        has_older_sig.set(t.has_older);
+                    }
+                    if next_before.with_untracked(|old| old != &t.next_before) {
+                        next_before.set(t.next_before.clone());
+                    }
+                    let next_ph = t
+                        .live_turn
+                        .as_ref()
+                        .and_then(|lt| lt.visible_placeholder_chars());
+                    if placeholder_sig.get_untracked() != next_ph {
+                        placeholder_sig.set(next_ph);
+                    }
+                    let turn = t.live_turn.as_ref().filter(|lt| !lt.finished);
+                    let next_turn_id = turn.map(|t| t.turn_id.clone());
+                    if conv_active_turn.with_untracked(|old| old != &next_turn_id) {
+                        conv_active_turn.set(next_turn_id);
+                    }
+                    let next_active = t.is_turn_active();
+                    if conv_active.get_untracked() != next_active {
+                        conv_active.set(next_active);
+                    }
+                    let next_has_text = t.has_visible_streaming_text();
+                    if conv_has_text.get_untracked() != next_has_text {
+                        conv_has_text.set(next_has_text);
+                    }
+                    let next_brand = t.active_streaming_brand();
+                    if conv_brand.with_untracked(|old| old != &next_brand) {
+                        conv_brand.set(next_brand);
+                    }
+                    if notice.with_untracked(|old| old != &t.delivery) {
+                        notice.set(t.delivery.clone());
+                    }
+                    if banner_sig.with_untracked(|old| old != &t.needs_you_banner) {
+                        banner_sig.set(t.needs_you_banner.clone());
+                    }
+                });
             })
         });
     }
@@ -380,37 +400,64 @@ pub fn bot_conversation_view(
     let check = callbacks.on_check_status.clone();
     let zh = strings.locale.is_zh();
     let ws = bot.workspace_id.clone();
-    let empty = thread.loaded
-        && thread.decisions.is_empty()
-        && thread.messages.is_empty()
-        && !generating
-        && !thread.has_older;
+    use super::first_read::Phase;
+    let phase = computed(move || {
+        read.with(|r| {
+            Phase::from_window(
+                r,
+                !messages_sig.with(|m| m.is_empty())
+                    || (r.confirmed && (busy.get() || pending.get() || has_older_sig.get())),
+            )
+        })
+        .for_selection(live)
+    });
+    let empty = computed(move || {
+        phase.get() == Phase::Empty
+            || (phase.get() == Phase::RefreshFailed
+                && messages_sig.with(|m| m.is_empty())
+                && !busy.get()
+                && !pending.get()
+                && !has_older_sig.get())
+    });
+    if crate::state::reads::tracing_enabled() {
+        effect(move || {
+            crate::state::reads::trace(match phase.get() {
+                Phase::Waiting => "shell-waiting",
+                Phase::Failed => "shell-failed",
+                Phase::Empty => "shell-empty",
+                Phase::Content => "shell-content",
+                Phase::RefreshFailed => "shell-refresh-failed",
+            })
+        });
+    }
+    let alpha = super::motion::first_content(phase);
+    let retry = callbacks.on_load_older.clone();
+    let feedback =
+        super::first_read::feedback(theme, zh, phase, 116., "conversation-retry", move || {
+            let older = read.with_untracked(|r| r.older == crate::state::reads::Read::Failed);
+            retry(if older {
+                next_before.get_untracked()
+            } else {
+                None
+            })
+        });
     let dock_height = signal(140_f32);
     provide_context(message_list::DockHeight(dock_height));
     scrubber::viewport::Viewport::install(list_ref);
     let bottom_dock = super::composer::dock_frame()
-        .when(!empty, |v| v.absolute().bottom(px(0.)))
-        .pt(px(if empty {
-            16.
-        } else {
-            super::surface_effects::DOCK_FADE
-        }))
+        .style_with(move |s| if empty.get(){s.pt(px(16.))}else{s.absolute().bottom(px(0.)).pt(px(super::surface_effects::DOCK_FADE))})
         .flex_shrink_0()
-        .when(!empty, |v| {
-            v.child(super::surface_effects::edge(theme.get(), false))
-                .child(super::surface_effects::dock_fade(theme.get()))
-        })
+        .child(when(move ||!empty.get(),move ||super::surface_effects::edge(theme.get(), false)))
+        .child(when(move ||!empty.get(),move ||super::surface_effects::dock_fade(theme.get())))
         .child(
             super::composer::dock_column()
-                .when(!empty, |v| {
-                    v.on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
+                .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
                         // Measure only in-flow dock content. The fade and picker do not reserve space.
                         let h = b.size.height.0;
                         if h.is_finite() && h > 0. && dock_height.get_untracked() != h {
                             dock_height.set(h)
                         }
                     })
-                })
                 .flex_col()
                 .gap(px(8.0))
                 .child(dynamic(move || {
@@ -676,54 +723,68 @@ pub fn bot_conversation_view(
             empty,
             busy,
         ))
-        .when(empty, |v| v.justify_center().pt(px(48.)))
-        .child(if empty {
+        .style_with(move |s| {
+            if empty.get() {
+                s.justify_center().pt(px(48.))
+            } else {
+                s
+            }
+        })
+        .child({
             use crate::rpc::types::BotPresentation;
-            let p = theme.get().palette();
-            view()
-                .items_center()
-                .flex_col()
-                .gap(px(14.))
-                .pb(px(8.))
-                .child(
-                    crate::ui::surface_effects::island(theme.get(), 52.)
-                        .w(px(104.))
-                        .h(px(104.))
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            crate::ui::cat_avatar::welcome_cat(
-                                bot.avatar_spec(),
-                                theme.get().is_dark(),
-                                80.,
-                            )
-                            .rounded(px(40.))
-                            .overflow_hidden(),
-                        ),
-                )
-                .child(
-                    text(if zh {
-                        "今天想一起推进什么？"
-                    } else {
-                        "What shall we work on today?"
-                    })
-                    .text_size(px(24.))
-                    .text_color(p.graphite_base),
-                )
-                .child(
+            let welcome_bot = bot.clone();
+            when(
+                move || empty.get(),
+                move || {
+                    let bot = &welcome_bot;
+                    let p = theme.get().palette();
                     view()
-                        .rounded(px(crate::ui::theme::RADIUS_POPOVER))
-                        .bg(p.control_fill)
-                        .px(px(12.))
-                        .py(px(5.))
+                        .items_center()
+                        .flex_col()
+                        .gap(px(14.))
+                        .pb(px(8.))
                         .child(
-                            text(bot.display_name().to_owned())
-                                .text_size(px(12.))
-                                .text_color(p.graphite_soft),
-                        ),
-                )
-                .into_element()
-        } else {
+                            crate::ui::surface_effects::island(theme.get(), 52.)
+                                .w(px(104.))
+                                .h(px(104.))
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    crate::ui::cat_avatar::welcome_cat(
+                                        bot.avatar_spec(),
+                                        theme.get().is_dark(),
+                                        80.,
+                                    )
+                                    .rounded(px(40.))
+                                    .overflow_hidden(),
+                                ),
+                        )
+                        .child(
+                            text(if zh {
+                                "今天想一起推进什么？"
+                            } else {
+                                "What shall we work on today?"
+                            })
+                            .text_size(px(24.))
+                            .text_color(p.graphite_base),
+                        )
+                        .child(
+                            view()
+                                .rounded(px(crate::ui::theme::RADIUS_POPOVER))
+                                .bg(p.control_fill)
+                                .px(px(12.))
+                                .py(px(5.))
+                                .child(
+                                    text(bot.display_name().to_owned())
+                                        .text_size(px(12.))
+                                        .text_color(p.graphite_soft),
+                                ),
+                        )
+                        .into_element()
+                },
+            )
+        })
+        .child(
             virtualized_message_list(
                 theme,
                 bot.workspace_id.clone(),
@@ -741,22 +802,28 @@ pub fn bot_conversation_view(
                 on_load_older,
                 row_callbacks,
             )
-            .into_element()
-        })
-        .when(!empty && floating_header, |v| {
-            v.child(super::surface_effects::edge(theme.get(), true))
-                .child(super::surface_effects::header_fade(theme.get()))
-        })
-        .when(!empty, |v| {
-            v.child(scrubber::scrubber_overlay(
-                theme,
-                strings,
-                messages_sig,
-                list_ref,
-                highlighted_msg,
-                search_open,
+            .bind_opacity(&alpha)
+            .style_with(move |s| if empty.get() { s.hidden() } else { s }),
+        )
+        .child(feedback)
+        .when(floating_header, |v| {
+            v.child(when(
+                move || !empty.get(),
+                move || super::surface_effects::edge(theme.get(), true),
+            ))
+            .child(when(
+                move || !empty.get(),
+                move || super::surface_effects::header_fade(theme.get()),
             ))
         })
+        .child(scrubber::scrubber_overlay(
+            theme,
+            strings,
+            messages_sig,
+            list_ref,
+            highlighted_msg,
+            search_open,
+        ))
         .child(bottom_dock)
 }
 

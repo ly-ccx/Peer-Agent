@@ -105,7 +105,7 @@ pub(super) async fn connect(
     let result = OBSERVER
         .scope(observer, async {
             if matches!(cfg.transport, TransportMode::Stdio) {
-                return startup::connect(cfg, b).await;
+                return startup::connect(cfg).await;
             }
             let limit = Duration::from_secs(15);
             tokio::time::timeout_at(deadline, daemon(cfg))

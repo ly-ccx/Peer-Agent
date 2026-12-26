@@ -868,12 +868,76 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     });
 
     if props.subscribe_bridge {
+        // Menu, tray, search, deep links and navigation all converge here.
+        let missing_page = computed(move || {
+            fields.live.with(|s| {
+                if !s.ready || !s.connected {
+                    return None;
+                }
+                let target = selection.get()?;
+                let registration = match &target {
+                    RosterSelection::Bot(ws) => {
+                        let bot = s.bots.iter().find(|b| b.workspace_id == *ws)?;
+                        if s.conversations
+                            .get(ws)
+                            .is_some_and(|c| !c.read.needs_head())
+                        {
+                            return None;
+                        }
+                        bot.effective_bot_id().to_owned()
+                    }
+                    RosterSelection::Group(id) => {
+                        s.groups
+                            .iter()
+                            .find(|g| g.meta.id == *id && !g.meta.archived)?;
+                        if s.group_threads
+                            .get(id)
+                            .is_some_and(|g| !g.read.needs_head())
+                        {
+                            return None;
+                        }
+                        id.clone()
+                    }
+                };
+                Some((s.generation, registration, target))
+            })
+        });
+        let b = bridge.clone();
+        effect(move || {
+            if let Some((_, _, target)) = missing_page.get() {
+                b.send_worker_command(match target {
+                    RosterSelection::Bot(workspace_id) => AppCommand::RequestConversation {
+                        workspace_id,
+                        before: None,
+                    },
+                    RosterSelection::Group(group_chat_id) => AppCommand::RequestGroupWindow {
+                        group_chat_id,
+                        before_cursor: None,
+                    },
+                });
+            }
+        });
+        // Groups only ever read the matched coordinator's projection.
+        let missing_projection = computed(move || {
+            fields.live.with(|s| {
+                if !work_panel_open.get() || !s.ready || !s.connected {
+                    return None;
+                }
+                let bot = link_workspace(s, &selection.get())?;
+                let ws = &bot.workspace_id;
+                if s.projections.contains_key(ws) || s.projection_reads.contains_key(ws) {
+                    return None;
+                }
+                Some((
+                    s.generation,
+                    ws.clone(),
+                    s.main_runtime_conversation_id(ws)?,
+                ))
+            })
+        });
         let projection_bridge = bridge.clone();
         effect(move || {
-            if work_panel_open.get()
-                && let Some(RosterSelection::Bot(ws)) = selection.get()
-                && !projection_bridge.is_embedded_capture()
-            {
+            if let Some((_, ws, _)) = missing_projection.get() {
                 projection_bridge.send_worker_command(AppCommand::RequestProjection(ws));
             }
         });
@@ -1834,6 +1898,16 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                     )))
                     .child(super::columns::handle(columns, theme, true));
 
+                // Only an explicit topic change replaces a group editor. History
+                // publication and a draft receipt for another page cannot do so.
+                let topics=center_bridge_shell.clone();
+                let topic_epoch=computed(move ||fields.live.with(|s|s.draft_epoch));
+                let active_topic=computed(move ||{
+                    let _=topic_epoch.get();
+                    if let Some(RosterSelection::Group(id))=selection.get(){
+                        topics.drafts.lock().ok().map(|book|book.group(&id))
+                    }else{None}
+                });
                 let center_pane = view()
                     .test_id("center-paper-shell")
                     .relative()
@@ -1857,6 +1931,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                         } else {
                             snapshot.with(|_| {});
                         }
+                        let _ = active_topic.get();
                         let _ = selection.get();
                         center_paper_card(
                             center_link.clone(),
@@ -1923,7 +1998,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                                 let sel = selection.get();
                                 let active_ws_id = link_workspace(&snap, &sel)
                                     .map(|b| b.workspace_id.clone())
-                                    .unwrap_or_else(|| "ws-global".to_owned());
+                                    .unwrap_or_default();
                                 if inspector.selected.get().is_some() {
                                     return super::conversation::quiet_rail::panel(
                                         theme,
@@ -1939,17 +2014,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                                     .find(|b| b.workspace_id == active_ws_id)
                                     .map(|b| b.path.clone())
                                     .unwrap_or_default();
-                                let active_projection = active_bot(&snap, &sel)
-                                    .and_then(|b| snap.projections.get(&b.workspace_id).cloned())
-                                    .or_else(|| {
-                                        active_group(&snap, &sel).and_then(|g| {
-                                            g.meta
-                                                .coordinator_bot_id
-                                                .as_ref()
-                                                .and_then(|cid| snap.projections.get(cid).cloned())
-                                                .or_else(|| snap.projections.values().next().cloned())
-                                        })
-                                    });
+                                let active_projection = link_workspace(&snap,&sel)
+                                    .and_then(|b| snap.projections.get(&b.workspace_id).cloned());
                                 right_panel_host(
                                     theme,
                                     locale,
@@ -2892,9 +2958,7 @@ fn center_paper_card(
         let ws_retry = ws_id.clone();
         let b_rt = bridge.clone();
         let ws_rt = ws_id.clone();
-        let conv_rt = fields
-            .live
-            .with_untracked(|s| s.main_runtime_conversation_id(&ws_rt));
+
         let b_acc = bridge.clone();
         let ws_acc = ws_id.clone();
         let revision = snap.access_revisions.get(&ws_acc).copied();
@@ -2907,10 +2971,7 @@ fn center_paper_card(
         let b_canvas = bridge.clone();
         let ws_canvas = ws_id.clone();
 
-        let draft_key = crate::state::drafts::Key::Bot(
-            bot.workspace_id.clone(),
-            bot.effective_conversation_id(),
-        );
+        let draft_key = super::drafts::bot_key(bot);
         bot_conversation_view(
             theme,
             strings,
@@ -3031,7 +3092,9 @@ fn center_paper_card(
                 on_switch_runtime: Rc::new(move |binding: RuntimeBinding| {
                     b_rt.send_worker_command(AppCommand::SwitchConversationRuntime {
                         workspace_id: ws_rt.clone(),
-                        conversation_id: conv_rt.clone(),
+                        conversation_id: fields
+                            .live
+                            .with_untracked(|s| s.main_runtime_conversation_id(&ws_rt)),
                         binding,
                     });
                 }),
@@ -3073,9 +3136,10 @@ fn center_paper_card(
         )
     } else if let Some(group) = group_opt {
         let gid = group.meta.id.clone();
-        let default_gt = GroupThreadState::default();
-        let g_thread = snap.group_threads.get(&gid).unwrap_or(&default_gt);
-        let answer_to = g_thread.answer_target();
+        let current = fields
+            .live
+            .with_untracked(|s| s.group_threads.get(&gid).cloned().unwrap_or_default());
+        let g_thread = &current;
         let initial_mention_open = matches!(
             capture_popover_mode.get(),
             CapturePopoverMode::MentionPicker
@@ -3119,7 +3183,11 @@ fn center_paper_card(
                             }
                         }
                         b_send.send_worker_command(AppCommand::SendGroupMessage {
-                            answer_to: answer_to.clone(),
+                            answer_to: fields.live.with_untracked(|s| {
+                                s.group_threads
+                                    .get(&gid_send)
+                                    .and_then(GroupThreadState::answer_target)
+                            }),
                             group_chat_id: gid_send.clone(),
                             operation_id: next_op_id("grp-send"),
                             input_id,
@@ -4803,7 +4871,7 @@ fn r45f_live_streaming_whole_shell_zero_remount_preserves_hover_and_context_popo
         ws.clone(),
         crate::state::ConversationThreadState {
             logical_conversation_id: "conv-dapi".into(),
-            loaded: true,
+            read: crate::state::reads::Window::ready(),
             messages: vec![
                 crate::rpc::ConversationMessage {
                     id: "u-1".into(),
@@ -5079,7 +5147,7 @@ fn r45g_mainchat_queue_tray_anti_reordering_edit_delete_send_now_and_zero_remoun
         ws.clone(),
         crate::state::ConversationThreadState {
             logical_conversation_id: conv.clone(),
-            loaded: true,
+            read: crate::state::reads::Window::ready(),
             live_turn: Some(crate::rpc::LiveTurnStreamState {
                 turn_id: "turn-1".into(),
                 reply_text: "正在分析第一问…".into(),
@@ -5357,7 +5425,7 @@ fn r45h_multi_step_tool_turn_strictly_single_processing_indicator() {
         ws.clone(),
         crate::state::ConversationThreadState {
             logical_conversation_id: conv.clone(),
-            loaded: true,
+            read: crate::state::reads::Window::ready(),
             active_runtime: Some(crate::rpc::RuntimeBinding {
                 kind: "acp".into(),
                 acp_product_id: Some("antigravity-acp".into()),
@@ -5615,7 +5683,7 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
         ws.clone(),
         crate::state::ConversationThreadState {
             logical_conversation_id: conv.clone(),
-            loaded: true,
+            read: crate::state::reads::Window::ready(),
             active_runtime: Some(crate::rpc::RuntimeBinding {
                 kind: "acp".into(),
                 acp_product_id: Some("antigravity-acp".into()),
@@ -5852,7 +5920,7 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
         ws.clone(),
         crate::state::ConversationThreadState {
             logical_conversation_id: conv.clone(),
-            loaded: true,
+            read: crate::state::reads::Window::ready(),
             messages: vec![crate::rpc::ConversationMessage {
                 id: "u-1".into(),
                 role: crate::rpc::ConversationRole::User,
@@ -6004,7 +6072,7 @@ fn r46_background_empty_matter_changed_never_sets_global_command_error_and_user_
         ws.clone(),
         crate::state::ConversationThreadState {
             logical_conversation_id: conv.clone(),
-            loaded: true,
+            read: crate::state::reads::Window::ready(),
             messages: vec![crate::rpc::ConversationMessage {
                 id: "u-m1".into(),
                 role: crate::rpc::ConversationRole::User,
@@ -6093,7 +6161,7 @@ fn r46_monotonic_state_revision_drops_stale_deltas_and_single_processing_slot() 
         ws.clone(),
         crate::state::ConversationThreadState {
             logical_conversation_id: conv.clone(),
-            loaded: true,
+            read: crate::state::reads::Window::ready(),
             messages: vec![crate::rpc::ConversationMessage {
                 id: "u-rev-1".into(),
                 role: crate::rpc::ConversationRole::User,
@@ -6287,7 +6355,7 @@ fn r46_g1_g3_runtime_picker_open_zero_composer_shrink_and_8pt_above_card() {
         ws.clone(),
         crate::state::ConversationThreadState {
             logical_conversation_id: conv.clone(),
-            loaded: true,
+            read: crate::state::reads::Window::ready(),
             messages: vec![crate::rpc::ConversationMessage {
                 id: "u-g13".into(),
                 role: crate::rpc::ConversationRole::User,
@@ -6394,7 +6462,7 @@ fn r46_g2_queue_tray_expand_0_to_3_zero_composer_shrink() {
         ws.clone(),
         crate::state::ConversationThreadState {
             logical_conversation_id: conv.clone(),
-            loaded: true,
+            read: crate::state::reads::Window::ready(),
             messages: vec![crate::rpc::ConversationMessage {
                 id: "u-g2".into(),
                 role: crate::rpc::ConversationRole::User,
@@ -6507,7 +6575,7 @@ fn r46_g4_header_bot_settings_merged_into_left_capsule_and_deduped_from_right() 
         ws.clone(),
         crate::state::ConversationThreadState {
             logical_conversation_id: conv.clone(),
-            loaded: true,
+            read: crate::state::reads::Window::ready(),
             messages: vec![crate::rpc::ConversationMessage {
                 id: "u-g4".into(),
                 role: crate::rpc::ConversationRole::User,

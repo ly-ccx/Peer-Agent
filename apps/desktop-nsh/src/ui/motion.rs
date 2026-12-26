@@ -285,6 +285,26 @@ impl Presence {
     }
 }
 
+/// Only the first transition from no readable window to real rows animates.
+/// A cache hit, subsequent pushes and paging always start at full contrast.
+pub(super) fn first_content(phase: Memo<super::first_read::Phase>) -> AnimatedValue {
+    use super::first_read::Phase;
+    let alpha = animated_value(1.);
+    let armed = Cell::new(matches!(
+        phase.get_untracked(),
+        Phase::Waiting | Phase::Failed
+    ));
+    effect(move || match phase.get() {
+        Phase::Content | Phase::RefreshFailed if armed.replace(false) && !reduced() => {
+            alpha.set(0.84);
+            run(alpha, 1., DURATION_FAST, OUT, || {});
+        }
+        Phase::Empty => armed.set(false),
+        _ => {}
+    });
+    alpha
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

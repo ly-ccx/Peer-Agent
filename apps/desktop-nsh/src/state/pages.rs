@@ -81,7 +81,9 @@ impl RuntimeBridge {
                         return true;
                     }
                     c.messages.clear();
-                    c.loaded = false;
+                    c.read = Default::default();
+                    c.has_older = false;
+                    c.next_before = None;
                 }
                 Page::Group(id) => {
                     let Some(c) = s.group_threads.get_mut(id) else {
@@ -99,7 +101,9 @@ impl RuntimeBridge {
                         return true;
                     }
                     c.events.clear();
-                    c.loaded = false;
+                    c.read = Default::default();
+                    c.has_older = false;
+                    c.next_before_cursor = None;
                 }
             }
             false

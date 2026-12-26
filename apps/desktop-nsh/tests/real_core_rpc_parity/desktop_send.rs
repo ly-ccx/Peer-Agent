@@ -526,7 +526,7 @@ async fn verify_unlock(
             let Some(p) = s.projections.get(ws) else {
                 continue;
             };
-            if !s.conversations.get(ws).is_some_and(|c| c.loaded) || p.attempts.len() != 3 {
+            if !s.conversations.get(ws).is_some_and(|c| c.read.confirmed) || p.attempts.len() != 3 {
                 continue;
             }
             assert_eq!(

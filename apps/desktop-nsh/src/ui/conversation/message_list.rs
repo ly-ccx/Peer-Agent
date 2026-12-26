@@ -238,6 +238,13 @@ pub fn virtualized_message_list(
                 .w_full()
                 .items_center()
                 .pl(px(20.0))
+                .when(crate::state::reads::tracing_enabled(), |v| {
+                    v.on_layout(|b: &nsh_core::Bounds<nsh_core::Points>| {
+                        if b.size.height.0 > 0. {
+                            crate::state::reads::trace("row-layout");
+                        }
+                    })
+                })
                 .style_with(move |s| {
                     let right = if scrubber_visible.is_some_and(|v| v.0.get()) {
                         super::scrubber::SCRUBBER_CONTENT_RIGHT_INSET

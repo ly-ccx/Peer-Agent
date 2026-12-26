@@ -18,6 +18,7 @@ pub mod controls;
 pub mod conversation;
 mod drafts;
 pub mod fda_guide;
+mod first_read;
 pub(crate) mod frost_scrollbar;
 pub mod group;
 pub mod i18n;

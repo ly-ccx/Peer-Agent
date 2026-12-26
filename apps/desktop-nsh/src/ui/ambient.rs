@@ -150,7 +150,12 @@ fn clouds(key: Palette, sprites: Sprites, empty: bool, phase: Signal<f32>) -> Vi
     }
     layer
 }
-pub fn stage(theme: Signal<FrostTheme>, color: &str, empty: bool, busy: Signal<bool>) -> View {
+pub fn stage(
+    theme: Signal<FrostTheme>,
+    color: &str,
+    empty: Memo<bool>,
+    busy: Signal<bool>,
+) -> View {
     let Some(ctx) = use_context::<Ambient>() else {
         return view().absolute();
     };
@@ -214,7 +219,7 @@ pub fn stage(theme: Signal<FrostTheme>, color: &str, empty: bool, busy: Signal<b
                     sprites
                 }
             };
-            let current = clouds(key, sprites, empty, ctx.phase);
+            let current = clouds(key, sprites, empty.get(), ctx.phase);
             if let Some((old, prior)) = prev.filter(|(k, _)| *k != key)
                 && flow
                 && active.get_untracked()
@@ -236,13 +241,15 @@ pub fn stage(theme: Signal<FrostTheme>, color: &str, empty: bool, busy: Signal<b
                 return view()
                     .absolute()
                     .inset_0()
-                    .child(clouds(old, prior, empty, ctx.phase).style_with(move |s| {
-                        if mix.get() >= 1. {
-                            s.hidden()
-                        } else {
-                            s.opacity(1. - mix.get())
-                        }
-                    }))
+                    .child(
+                        clouds(old, prior, empty.get(), ctx.phase).style_with(move |s| {
+                            if mix.get() >= 1. {
+                                s.hidden()
+                            } else {
+                                s.opacity(1. - mix.get())
+                            }
+                        }),
+                    )
                     .child(current.style_with(move |s| s.opacity(mix.get())));
             }
             current

@@ -355,7 +355,7 @@ pub(super) async fn changed(rpc: &PeerRpcClient, b: &RuntimeBridge, params: &Val
             continue;
         }
         hydrate_single_projection(rpc, b, ws).await;
-        if snap.conversations.get(ws).is_some_and(|c| c.loaded) {
+        if snap.conversations.get(ws).is_some_and(|c| c.read.confirmed) {
             hydrate_conversation_window(rpc, b, ws, None).await;
         }
     }

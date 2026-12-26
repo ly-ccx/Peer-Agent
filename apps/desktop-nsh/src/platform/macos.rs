@@ -567,6 +567,48 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     glass.addSubview(&view);
     surface.load(platform::App::Rust(ui::root()));
 
+    // Opt-in isolated offscreen observation. Keep the same monotonic stderr
+    // timeline as the worker's request/response and the engine's layout marks.
+    if env::var_os("PEER_NSH_READ_TRACE").is_some()
+        && env::var("PEER_NSH_PRESERVE_LIVE_DATA").as_deref() == Ok("1")
+        && env::var("PEER_NSH_CAPTURE_SUITE").as_deref() == Ok("wave6")
+    {
+        let dark = env::var("PEER_NSH_READ_TRACE").as_deref() == Ok("dark");
+        let theme = if dark {
+            FrostTheme::Obsidian
+        } else {
+            FrostTheme::Paper
+        };
+        bridge.send_ui_command(AppCommand::SetTheme(theme));
+        surface.set_appearance(if dark {
+            platform::Appearance::Dark
+        } else {
+            platform::Appearance::Light
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline && !bridge.snapshot().ready {
+            pump_run_loop(&app, Duration::from_millis(8));
+        }
+        let mut edited = false;
+        for (name, delay) in [
+            ("handoff", 50),
+            ("edit", 120),
+            ("reading", 550),
+            ("settled", 1800),
+        ] {
+            pump_run_loop(&app, Duration::from_millis(delay));
+            assert!(!window.isVisible() && !window.isKeyWindow() && !app.isActive());
+            let file = capture_dir.join(format!("read-{name}-2x.png"));
+            eprintln!("first-read sample {name}");
+            autoreleasepool(|_| capture_retina_png(&view, theme, &file))
+                .expect("offscreen first read");
+            if !edited {
+                edited = composer_capture::operate(&view, &window, "queue-draft");
+                eprintln!("first-read native-draft {edited}");
+            }
+        }
+    }
+
     // Wait up to 8s for LocalCoreClient bootstrap + initial render commit.
     let ready_deadline = Instant::now() + Duration::from_secs(8);
     while !boot && Instant::now() < ready_deadline {

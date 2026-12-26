@@ -75,9 +75,9 @@ pub(super) fn live(
     #[cfg(test)]
     let test_override = use_context::<TestTranscriptOverride>();
     #[cfg(test)]
-    let transcript = test_override.map_or_else(|| signal(Transcript::default()), |o| o.0);
+    let transcript = test_override.map_or_else(|| signal(bridge.worker_cached(&key)), |o| o.0);
     #[cfg(not(test))]
-    let transcript = signal(Transcript::default());
+    let transcript = signal(bridge.worker_cached(&key));
     let live_warning = signal(None::<String>);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<bool>(1);
     let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
@@ -116,11 +116,24 @@ pub(super) fn live(
                     Some(t) => t,
                     None => return,
                 };
+                let owner = bridge.worker_owner(&key);
+                if next.read.failed() {
+                    next.read.head = crate::state::reads::Read::Idle;
+                    next.read.older = crate::state::reads::Read::Idle;
+                    if !transcript.try_set(next.clone()) {
+                        return;
+                    }
+                }
                 if let Some(verified_cid) = fast_tail_cid {
                     let tail_res = tokio::select! {
                         _ = &mut stopped => return,
                         v = bridge.worker_tail_only(key.clone(), verified_cid) => v,
                     };
+                    if bridge.worker_owner(&key) != owner {
+                        only_tail = false;
+                        before = None;
+                        continue;
+                    }
                     match tail_res {
                         Ok(tail) => {
                             let finished = tail["isStreaming"] != true;
@@ -149,6 +162,11 @@ pub(super) fn live(
                         _ = &mut stopped => return,
                         v = bridge.worker_window(key.clone(), before.clone(), only_tail) => v,
                     };
+                    if bridge.worker_owner(&key) != owner {
+                        only_tail = false;
+                        before = None;
+                        continue;
+                    }
                     match result {
                         Ok((s, page, tail, warn)) => {
                             cid = serde_json::from_value::<
@@ -163,6 +181,12 @@ pub(super) fn live(
                                 only_tail && warn.is_none() && tail["isStreaming"] != true;
                             let preserve = tail.is_null() && warn.is_some() && next.live.is_some();
                             next.apply(page, tail, before.is_some() || preserve);
+                            if !only_tail && warn.is_none() {
+                                next.read = crate::state::reads::Window::ready()
+                            }
+                            if warn.is_none() {
+                                bridge.cache_worker(&key, &owner.1, &next)
+                            }
                             let has_content = !next.rows.is_empty() || next.live.is_some();
                             // Stale-while-revalidate: once any message/stream content is visible,
                             // suppress & auto-clear top warning banners to eliminate vertical jitter.
@@ -175,9 +199,13 @@ pub(super) fn live(
                                 continue;
                             }
                         }
-                        Err(e) => {
+                        Err(_) => {
+                            if before.is_some() {
+                                next.read.older = crate::state::reads::Read::Failed
+                            } else {
+                                next.read.head = crate::state::reads::Read::Failed
+                            }
                             if next.rows.is_empty() && next.live.is_none() {
-                                next.error = Some(e);
                                 let _ = session.try_set(Value::Null);
                                 let _ = live_warning.try_set(None);
                             } else {
@@ -228,7 +256,9 @@ pub(super) fn live(
     let title = detail.title.clone();
     let turns = computed(move || {
         let mut turns = transcript.with(Transcript::turns);
-        if transcript.with(|t| t.rows.is_empty()) && session.with(|s| !s.is_null()) {
+        if transcript.with(|t| t.read.confirmed && t.rows.is_empty())
+            && session.with(|s| !s.is_null())
+        {
             let brief = session.with(|s| {
                 s["title"]
                     .as_str()
@@ -304,7 +334,24 @@ pub(super) fn live(
         }
     });
 
-    let copy_bridge = use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
+    let phase = computed(move || {
+        transcript.with(|t| {
+            crate::ui::first_read::Phase::from_window(&t.read, !turns.with(Vec::is_empty))
+        })
+    });
+    let alpha = crate::ui::motion::first_content(phase);
+    let feedback = crate::ui::first_read::feedback(
+        theme,
+        strings.locale.is_zh(),
+        phase,
+        0.,
+        "worker-history-retry",
+        move || {
+            let older =
+                transcript.with_untracked(|t| t.read.older == crate::state::reads::Read::Failed);
+            let _ = retry.try_send(older);
+        },
+    );
     view()
         .flex_1()
         .min_h_0()
@@ -356,108 +403,10 @@ pub(super) fn live(
                     )
             })
         }))
-        .child(feed.flex_1().min_h_0().w_full())
+        .child(feed.flex_1().min_h_0().w_full().bind_opacity(&alpha))
+        .child(feedback)
         .child(dynamic(move || {
-            let retry = retry.clone();
-            if let Some(reason) = transcript.with(|t| t.error.clone()) {
-                let zh = strings.locale.is_zh();
-                let p = theme.get().palette();
-                let safe_reason = sanitize_error_reason(&reason);
-                view()
-                    .w_full()
-                    .items_center()
-                    .px(px(24.))
-                    .py(px(14.))
-                    .child(
-                        view()
-                            .w_full()
-                            .max_w(px(720.))
-                            .flex_col()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                text(if zh {
-                                    "历史记录暂时没拉下来，点击重试即可恢复查看。"
-                                } else {
-                                    "History couldn't load right now. Retry to resume reading."
-                                })
-                                .text_size(px(12.))
-                                .text_color(p.graphite_soft),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        view().flex_shrink_0().child(
-                                            crate::ui::controls::secondary_button(
-                                                theme,
-                                                if zh { "重试" } else { "Retry" },
-                                                Some(Icon::Refresh),
-                                                move || {
-                                                    let _ = retry.try_send(false);
-                                                },
-                                            )
-                                            .test_id("worker-history-retry"),
-                                        ),
-                                    ),
-                            )
-                            .child(when(|| true, {
-                                let copy_bridge = copy_bridge.clone();
-                                move || {
-                                    let reason_copy = safe_reason.clone();
-                                    let copy_payload = safe_reason.clone();
-                                    let copy_b = copy_bridge.clone();
-                                    let copied = signal(false);
-                                    view()
-                                    .test_id("worker-history-reason-detail")
-                                    .w_full()
-                                    .max_w(px(640.))
-                                    .px(px(12.))
-                                    .py(px(8.))
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
-                                    .bg(p.paper_sunken)
-                                    .child(
-                                        text(reason_copy)
-                                            .text_size(px(11.5))
-                                            .text_color(p.graphite_soft),
-                                    )
-                                    .child(
-                                        view().flex_row().justify_end().child(
-                                            crate::ui::controls::ghost_button(
-                                                theme,
-                                                if copied.get() {
-                                                    if zh { "已复制" } else { "Copied" }
-                                                } else if zh {
-                                                    "复制诊断"
-                                                } else {
-                                                    "Copy diagnostic"
-                                                },
-                                                Some(if copied.get() {
-                                                    Icon::Check
-                                                } else {
-                                                    Icon::Copy
-                                                }),
-                                                move || {
-                                                    crate::ui::action_feedback::copy_with_feedback(
-                                                        copy_b.clone(),
-                                                        copy_payload.clone(),
-                                                        Some(copied),
-                                                    );
-                                                },
-                                            )
-                                            .test_id("worker-history-reason-copy"),
-                                        ),
-                                    )
-                                    .into_element()
-                                }
-                            })),
-                    )
-            } else if away.get() {
+            if away.get() {
                 view()
                     .absolute()
                     .right(px(16.))
@@ -475,28 +424,6 @@ pub(super) fn live(
                 view()
             }
         }))
-}
-
-pub(super) fn sanitize_error_reason(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "未知原因".into();
-    }
-    let clipped: String = trimmed.chars().take(320).collect();
-    if clipped.contains('/') || clipped.contains('\\') || clipped.contains("Bearer ") {
-        return "会话读取失败（已脱敏）".into();
-    }
-    let lower = clipped.to_ascii_lowercase();
-    if lower.contains("project.")
-        || lower.contains("classic.")
-        || lower.contains("getsession")
-        || lower.contains("timeout")
-        || lower.contains("rpc -")
-        || lower.contains("protocol error")
-    {
-        return "同步执行记录稍慢，请重试".into();
-    }
-    clipped
 }
 
 #[derive(Clone, Copy)]
@@ -580,17 +507,7 @@ fn verified_identity_ignores_other_epochs() {
 }
 
 #[test]
-fn history_error_exposes_reason_on_first_render() {
-    assert_eq!(
-        sanitize_error_reason("实时会话身份不匹配（streamId）"),
-        "实时会话身份不匹配（streamId）"
-    );
-    let raw_rpc = concat!("project.bot.", "getSession · ", "TIMEOUT");
-    assert_eq!(sanitize_error_reason(raw_rpc), "同步执行记录稍慢，请重试");
-    assert_eq!(
-        sanitize_error_reason("failed reading /Users/secret/file.db"),
-        "会话读取失败（已脱敏）"
-    );
+fn history_error_exposes_only_scoped_reload_on_first_render() {
     #[component]
     fn Harness() -> impl IntoElement {
         let theme = signal(FrostTheme::Paper);
@@ -630,8 +547,7 @@ fn history_error_exposes_reason_on_first_render() {
     let mut app = nsh_testing::Headless::start(cfg).unwrap();
     app.set_viewport(nsh_core::geometry::size(px(1016.0), px(860.0)))
         .unwrap();
-    app.wait_for("历史记录暂时没拉下来，点击重试即可恢复查看。")
-        .unwrap();
+    app.wait_for("暂时无法读取会话").unwrap();
     app.wait(std::time::Duration::from_millis(60)).unwrap();
     let retry_node = app
         .screen()
@@ -646,5 +562,6 @@ fn history_error_exposes_reason_on_first_render() {
         retry_node.bounds.origin.x.0,
         retry_node.bounds.size.width.0
     );
-    app.wait_for("id:worker-history-reason-detail").unwrap();
+    app.wait_for_gone("尚未连接", std::time::Duration::from_millis(100))
+        .unwrap();
 }

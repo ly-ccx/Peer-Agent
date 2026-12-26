@@ -5,6 +5,7 @@
 
 mod notifications;
 mod ordered;
+pub mod reads;
 use crate::{
     platform::permissions::OsPermissionSnapshot,
     rpc::{
@@ -46,6 +47,7 @@ use crate::{
     },
     updater::UpdaterSnapshot,
 };
+use reads::hydrate_conversation_window;
 
 pub use crate::state_wave4::{
     apply_wave4_verification_fixture, apply_wave5_downloading_fixture,
@@ -204,7 +206,7 @@ pub struct ConversationThreadState {
     pub decision_stamp: Option<(u64, u64, u64)>,
     pub settled: std::collections::BTreeMap<String, DecisionGateCardModel>,
     pub needs_you_banner: Option<NeedsYouBanner>,
-    pub loaded: bool,
+    pub read: reads::Window,
     /// Optional prefilled composer quote (used by Quote action and verification fixtures).
     pub draft_quote: Option<QuoteReference>,
     /// Optional prefilled composer attachments (used by verification fixtures).
@@ -227,7 +229,7 @@ pub struct GroupThreadState {
     pub has_older: bool,
     pub next_before_cursor: Option<String>,
     pub latest_seq: u64,
-    pub loaded: bool,
+    pub read: reads::Window,
 }
 
 /// Snapshot rendered by the desktop shell.
@@ -263,6 +265,7 @@ pub struct RuntimeSnapshot {
     pub settings_domain_errors: std::collections::BTreeMap<String, String>,
     pub model_feedback: HashMap<String, serde_json::Value>,
     pub projections: Shard<ProjectionSnapshot>,
+    pub projection_reads: Shard<reads::Read>,
     pub conversations: Shard<ConversationThreadState>,
     pub group_threads: Shard<GroupThreadState>,
     pub runtime_catalog: RuntimeCatalogState,
@@ -417,6 +420,7 @@ impl Default for RuntimeSnapshot {
             settings_domain_errors: std::collections::BTreeMap::new(),
             model_feedback: Default::default(),
             projections: Default::default(),
+            projection_reads: Default::default(),
             conversations: Default::default(),
             group_threads: Default::default(),
             runtime_catalog: RuntimeCatalogState::default(),
@@ -984,6 +988,7 @@ pub struct RuntimeBridge {
     pub(crate) decision_rpc_hops: std::sync::atomic::AtomicU64,
     dismissed_store_path: Mutex<Option<PathBuf>>,
     persisted_dismissals: Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    worker_history: Mutex<worker_transcript::Cache>,
     pub worker_queues: Arc<worker_queue::WorkerQueueStore>,
 }
 
@@ -1032,6 +1037,7 @@ impl RuntimeBridge {
             decision_rpc_hops: Default::default(),
             dismissed_store_path: Mutex::new(None),
             persisted_dismissals: Default::default(),
+            worker_history: Default::default(),
             worker_queues,
         })
     }
@@ -1124,6 +1130,7 @@ impl RuntimeBridge {
         if let Ok(mut guard) = self.snapshot.lock() {
             let before = guard.clone();
             f(&mut guard);
+            reads::changed(&before, &mut guard);
             subagent_roster::reconcile(&mut guard, &before);
             // Hydration and unrelated preference saves can finish after a selection.
             if let Some((_, choice)) = guard.pending_locale.clone() {
@@ -1972,7 +1979,7 @@ impl RuntimeBridge {
                                 }
                             });
                         }
-                        hydrate_sidecars(&rpc_bg, &bridge_bg, bots_snapshot,!daemon).await;
+                        hydrate_sidecars(&rpc_bg, &bridge_bg, bots_snapshot).await;
                     });
 
                     let mut leases = HashMap::<String, crate::rpc::editor::Lease>::new();
@@ -2011,6 +2018,12 @@ impl RuntimeBridge {
                                             let _ = rpc_c.verify_or_rebind_bundle().await;
                                         });
                                     }
+                                    Some(AppCommand::RequestConversation { .. } | AppCommand::RequestGroupWindow { .. } | AppCommand::RequestProjection(_))
+                                        if matches!(rpc.state(), ConnectionState::Disconnected { .. }) => {
+                                            // A successful probe delivers Connected, which rehydrates the selected window.
+                                            let rpc_c = rpc.clone();
+                                            tokio::spawn(async move { let _ = rpc_c.probe_now().await; });
+                                        }
                                     Some(AppCommand::RequestProjection(workspace_id)) => {
                                         let rpc_c = rpc.clone();
                                         let bridge_c = Arc::clone(&bridge);
@@ -2418,9 +2431,8 @@ impl RuntimeBridge {
                                     }
                                     Some(AppCommand::OpenGroupReceipt(ws,id))=>{
                                         if groups::refresh(&rpc,&bridge,&id,Some(&ws)).await{
-                                            bridge.visit(pages::Page::Group(id.clone()));
-                                            hydrate_group_window(&rpc,&bridge,&id,None).await;
-                                            bridge.send_ui_command(AppCommand::SelectGroup(id));
+                                            bridge.send_ui_command(AppCommand::SelectGroup(id.clone()));
+                                            bridge.send_worker_command(AppCommand::RequestGroupWindow{group_chat_id:id,before_cursor:None});
                                         }else{failed("群聊已归档或当前不可访问，请刷新后重试。","Group archived or unavailable. Refresh and try again.");}
                                     }
                                     Some(AppCommand::RequestGroupWindow {
@@ -2428,13 +2440,14 @@ impl RuntimeBridge {
                                         before_cursor,
                                     }) => {
                                         bridge.visit(pages::Page::Group(group_chat_id.clone()));
-                                        hydrate_group_window(&rpc, &bridge, &group_chat_id, before_cursor.as_deref()).await;
+                                        let (rpc,bridge)=(rpc.clone(),bridge.clone());
+                                        tokio::spawn(async move {hydrate_group_window(&rpc, &bridge, &group_chat_id, before_cursor.as_deref()).await;});
                                     }
                                     Some(AppCommand::NewGroupConversation{group_chat_id,operation_id})=>{
                                         if delivery::Scope::Group(group_chat_id.clone()).check(&bridge,rpc.new_group_conversation(&group_chat_id,&operation_id).await){
                                             if let Ok(mut book)=bridge.drafts.lock(){book.next_topic(&group_chat_id);}
                                             bridge.update_snapshot(|s|{s.group_threads.remove(&group_chat_id);s.draft_epoch=s.draft_epoch.wrapping_add(1);});
-                                            hydrate_group_window(&rpc,&bridge,&group_chat_id,None).await;
+                                            bridge.send_worker_command(AppCommand::RequestGroupWindow{group_chat_id,before_cursor:None});
                                         }
                                     }
                                     Some(AppCommand::SendGroupMessage {
@@ -3143,6 +3156,7 @@ impl RuntimeBridge {
                                         } => {
                                             host.lock().await.begin(&rpc,&bridge);
                                             bridge.update_snapshot(|s| {
+                                                if generation<s.generation {return}
                                                 s.connected = true;
                                                 s.reconnecting = false;
                                                 s.generation = generation;
@@ -3312,19 +3326,26 @@ async fn resync_open_conversations(
     bridge: &RuntimeBridge,
     snap: BootstrapSnapshot,
 ) {
+    if snap.connection_generation.max(1) < bridge.snapshot().generation {
+        return;
+    }
     let bots = snap.bots.clone();
     apply_bootstrap(bridge, snap);
     // Reconnect and lag recovery must also repair open threads outside the startup shortlist.
     let current = bridge.snapshot();
     for bot in bots.iter().skip(2).filter(|b| !b.is_global()) {
         let ws = &bot.workspace_id;
-        if current.conversations.get(ws).is_some_and(|c| c.loaded) {
+        if current
+            .conversations
+            .get(ws)
+            .is_some_and(|c| c.read.confirmed)
+        {
             hydrate_conversation_window(rpc, bridge, ws, None).await;
             hydrate_single_projection(rpc, bridge, ws).await;
         }
     }
     for (id, thread) in &current.group_threads {
-        if thread.loaded {
+        if thread.read.confirmed {
             hydrate_group_window(rpc, bridge, id, None).await;
         }
     }
@@ -3338,7 +3359,7 @@ async fn resync_open_conversations(
         )
         .await;
     }
-    hydrate_sidecars(rpc, bridge, bots, false).await;
+    hydrate_sidecars(rpc, bridge, bots).await;
 }
 
 async fn hydrate_bootstrap_and_sidecars(
@@ -3348,7 +3369,7 @@ async fn hydrate_bootstrap_and_sidecars(
 ) {
     let bots_snapshot = snap.bots.clone();
     apply_bootstrap(bridge, snap);
-    hydrate_sidecars(rpc, bridge, bots_snapshot, false).await;
+    hydrate_sidecars(rpc, bridge, bots_snapshot).await;
 }
 
 pub(crate) fn default_bot(bots: &[BotListItem]) -> Option<&BotListItem> {
@@ -3359,16 +3380,12 @@ async fn hydrate_sidecars(
     rpc: &PeerRpcClient,
     bridge: &RuntimeBridge,
     bots_snapshot: Vec<BotListItem>,
-    primary_loaded: bool,
 ) {
     // The shell selects Peer by identity regardless of roster order. Load its
     // history before unrelated model discovery, projections or worktree probes.
     let primary = default_bot(&bots_snapshot);
-    if !primary_loaded && let Some(bot) = primary {
-        hydrate_conversation_window(rpc, bridge, &bot.workspace_id, None).await;
-    }
-
     if let Some(bot) = primary {
+        hydrate_conversation_window(rpc, bridge, &bot.workspace_id, None).await;
         hydrate_single_projection(rpc, bridge, &bot.workspace_id).await;
     }
 
@@ -3380,16 +3397,6 @@ async fn hydrate_sidecars(
     // Fetch authoritative Matter projections, initial conversation window, access policy,
     // git worktree baseline, and any custom avatars for the first few active Bots.
     for (idx, bot) in bots_snapshot.iter().take(6).enumerate() {
-        let req = ReadProjectionRequest {
-            after_seq: None,
-            cursor: None,
-            workspace_id: bot.workspace_id.clone(),
-            bot_id: bot.effective_bot_id().to_owned(),
-            logical_conversation_id: bot.effective_conversation_id(),
-            locale: bridge.snapshot().locale,
-            limit: 20,
-        };
-        ordered::load(rpc, bridge, req).await;
         let is_primary = primary.is_some_and(|current| current.workspace_id == bot.workspace_id);
         if !is_primary {
             if idx < 2 {
@@ -3515,40 +3522,6 @@ pub(crate) fn optimistic_input(
         reply_to: Vec::new(),
     });
 }
-async fn hydrate_conversation_window(
-    rpc: &PeerRpcClient,
-    bridge: &RuntimeBridge,
-    workspace_id: &str,
-    before: Option<String>,
-) {
-    let prepend = before.is_some();
-    let req = conversation_request(workspace_id, before);
-    if let Ok(page) = rpc.read_conversation(&req).await
-        && page.ok
-    {
-        let ws = workspace_id.to_owned();
-        bridge.update_snapshot(|s| {
-            let conv = s.conversations.entry(ws.clone()).or_default();
-            bridge.apply_persisted_dismissals_for(&ws, conv);
-            merge_conversation_page(conv, page, prepend);
-        });
-        if !prepend {
-            approvals::refresh(rpc, bridge, workspace_id).await;
-        }
-    } else {
-        bridge.update_snapshot(|s| {
-            s.command_error = Some(
-                if s.locale.starts_with("zh") {
-                    "暂时无法刷新对话，请检查连接后重试。"
-                } else {
-                    "Could not refresh the conversation. Check the connection and retry."
-                }
-                .into(),
-            );
-        });
-    }
-}
-
 impl GroupThreadState {
     pub fn answer_target(&self) -> Option<crate::rpc::group::GroupAnswer> {
         let turn = self.active_turn_id.as_ref()?;
@@ -3616,22 +3589,45 @@ async fn hydrate_group_window(
     before_cursor: Option<&str>,
 ) {
     let prepend = before_cursor.is_some();
-    if let Ok(win) = rpc
+    let gid = group_chat_id.to_owned();
+    let mut start = None;
+    bridge.update_snapshot(|s| {
+        if !s.connected {
+            return;
+        }
+        let id = s.revision + 1;
+        let g = s.group_threads.entry(gid.clone()).or_default();
+        if g.read
+            .begin(id, before_cursor, g.next_before_cursor.as_deref())
+        {
+            start = Some(id)
+        }
+    });
+    let Some(ticket) = start else { return };
+    let win = rpc
         .read_group_window(group_chat_id, before_cursor, None, 60)
         .await
-        && win.ok
-    {
-        let gid = group_chat_id.to_owned();
-        bridge.update_snapshot(|s| {
-            if win
-                .events
-                .iter()
-                .any(|e| !e.group_id.is_empty() && e.group_id != gid)
-            {
-                return;
-            }
-            let thread = s.group_threads.entry(gid).or_default();
-            if !prepend && win.latest_seq < thread.latest_seq {
+        .ok();
+    bridge.update_snapshot(|s| {
+        let Some(thread) = s.group_threads.get_mut(&gid) else {
+            return;
+        };
+        let win = win.filter(|w| {
+            w.ok && (prepend || w.latest_seq >= thread.latest_seq)
+                && w.events
+                    .iter()
+                    .all(|e| e.group_id.is_empty() || e.group_id == gid)
+        });
+        if !thread.read.finish(
+            ticket,
+            before_cursor,
+            thread.next_before_cursor.as_deref(),
+            win.is_some(),
+        ) {
+            return;
+        }
+        if let Some(win) = win {
+            if !prepend && win.events.is_empty() && !thread.events.is_empty() {
                 return;
             }
             if prepend {
@@ -3670,9 +3666,8 @@ async fn hydrate_group_window(
             thread.latest_seq = thread.latest_seq.max(win.latest_seq);
             thread.next_before_cursor = win.next_before_cursor;
             thread.has_older = thread.next_before_cursor.is_some();
-            thread.loaded = true;
-        });
-    }
+        }
+    });
 }
 
 fn current_hhmm() -> String {
@@ -4239,7 +4234,10 @@ pub fn merge_conversation_page(
     receipts::reconcile_terminal(conv, None);
     position_replies(conv.messages.edit());
     prune_history(&mut conv.messages);
-    conv.loaded = true;
+    if !prepend {
+        conv.read.head = reads::Read::Confirmed;
+        conv.read.confirmed = true;
+    }
 }
 
 /// Immediately settles a 「需要你拍板」 decision gate card into its compact answered bar.
@@ -4447,7 +4445,9 @@ async fn hydrate_single_projection_inner(
         cursor: None,
         workspace_id: bot.workspace_id.clone(),
         bot_id: bot.effective_bot_id().to_owned(),
-        logical_conversation_id: bot.effective_conversation_id(),
+        logical_conversation_id: snap
+            .main_runtime_conversation_id(workspace_id)
+            .unwrap_or_default(),
         locale: snap.locale.clone(),
         limit: 20,
     };
@@ -4465,11 +4465,11 @@ fn apply_bootstrap(bridge: &RuntimeBridge, snap: BootstrapSnapshot) {
         SettingsAppearanceMode::System => None,
     };
     bridge.update_snapshot(|s| {
-        s.connected = true;
-        s.reconnecting = false;
         if snap.connection_generation.max(1) < s.generation {
             return;
         }
+        s.connected = true;
+        s.reconnecting = false;
         s.generation = snap.connection_generation.max(1);
         s.server_version = snap.server_version;
         s.daemon_pid = snap.daemon_pid;
@@ -5256,7 +5256,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             summary: "发版前是否启用离线流程图双键缓存 · 等你拍板".to_owned(),
             focus_decision: true,
         }),
-        loaded: true,
+        read: crate::state::reads::Window::ready(),
         draft_quote: Some(QuoteReference {
             message_id: "msg-bot-short".to_owned(),
             sender_name: "Peer".to_owned(),
@@ -5433,7 +5433,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
     snapshot.group_threads.insert(
         "grp-v020-train".to_owned(),
         GroupThreadState {
-            loaded: true,
+            read: crate::state::reads::Window::ready(),
             latest_seq: 6,
             has_older: false,
             next_before_cursor: None,

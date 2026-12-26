@@ -853,7 +853,7 @@ fn regular_bot_row(
     } else if let Some(first_worker) = bot.active_workers.first() {
         format!("{}{}", strings.working_prefix, first_worker.title)
     } else {
-        strings.no_preview.to_owned()
+        String::new()
     };
 
     let ring_color = if is_selected {

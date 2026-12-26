@@ -1796,7 +1796,11 @@ fn discovered_engine_round_trip() {
                 .engines
                 .iter()
                 .any(|e| e.id == "configured" && e.models.iter().any(|m| m.id == "gpt-6.3-astra"))
-            && s.conversations.len() >= 2
+            // Admission creates the window before its RPC completes. Wait for
+            // actual page publication before asserting the persisted binding.
+            && s.conversations.values().filter(|c|c.read.confirmed).count() >= 2
+            && s.bots.iter().find(|bot|!bot.is_global()).is_some_and(|bot|
+                s.conversations.get(&bot.workspace_id).is_some_and(|c|c.read.confirmed))
     });
     eprintln!(
         "engines: {:?}",

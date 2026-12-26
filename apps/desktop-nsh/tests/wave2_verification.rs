@@ -161,7 +161,7 @@ fn conversation_stream_markdown_katex_code_and_high_priority_control_stop() {
         let live_md = "正在流式输出公式 $E = mc^2$ 与 Rust 代码：\n\n```rust\nfn stop() {}\n```";
         let thread = ConversationThreadState {
             logical_conversation_id: "conv-stream".to_owned(),
-            loaded: true,
+            read: peer_desktop_nsh::state::reads::Window::ready(),
             live_turn: Some(LiveTurnStreamState {
                 reply_to: Vec::new(),
                 telemetry: None,
@@ -264,7 +264,7 @@ fn quiet_rail_opens_inspector_zero_english_enums_and_streaming_char_counter_fade
     #[component]
     fn QuietRailRoot() -> impl IntoElement {
         let thread = ConversationThreadState {
-            loaded: true,
+            read: peer_desktop_nsh::state::reads::Window::ready(),
             live_turn: Some(LiveTurnStreamState {
                 telemetry: None,
                 turn_id: "t-wait".to_owned(),
@@ -1133,7 +1133,7 @@ fn group_chat_thread_mention_picker_airspace_and_editor_2_to_6_validation() {
             ..GroupChatView::default()
         };
         let thread = GroupThreadState {
-            loaded: true,
+            read: peer_desktop_nsh::state::reads::Window::ready(),
             latest_seq: 1,
             events: vec![GroupChatEventItem {
                 group_id: "grp-test".to_owned(),

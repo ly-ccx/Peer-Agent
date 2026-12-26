@@ -7,7 +7,7 @@ pub(crate) struct Transcript {
     pub stream: String,
     pub rev: u64,
     pub live: Option<Arc<Value>>,
-    pub error: Option<String>,
+    pub read: super::reads::Window,
 }
 pub(crate) fn source_time(row: &Value) -> Option<String> {
     ["createdAt", "at", "timestamp", "startedAt"]
@@ -132,7 +132,9 @@ fn merge_row_monotonically(old: &Value, incoming: &Value) -> Value {
 }
 impl Transcript {
     pub fn apply(&mut self, page: Value, tail: Value, older: bool) {
-        self.error = None;
+        if !page.is_null() {
+            self.read = super::reads::Window::ready();
+        }
         if let Some(rows) = page["window"].as_array() {
             if older || self.rows.is_empty() {
                 self.cursor = page["cursor"]
@@ -542,4 +544,50 @@ fn r41_repro_dedups_terminal_reattach_and_preserves_steps_and_time() {
     );
     // Also verify source_time reads startedAt directly.
     assert!(source_time(&json!({"startedAt": started_ms})).is_some());
+}
+
+// A mounted Run serializes reads in worker_stream. Only verified snapshots
+// survive unmount. Never use another epoch, registration or conversation.
+use crate::rpc::worker_conversation::RunKey;
+#[derive(Default)]
+pub(super) struct Cache(std::collections::VecDeque<(RunKey, String, Transcript)>);
+impl super::RuntimeBridge {
+    pub(crate) fn worker_owner(&self, key: &RunKey) -> (u64, String) {
+        let s = self.snapshot();
+        (
+            s.generation,
+            s.bots
+                .iter()
+                .find(|b| b.workspace_id == key.ws)
+                .map(|b| format!("{}:{}", s.generation, super::reads::registration(b)))
+                .unwrap_or_default(),
+        )
+    }
+    pub(crate) fn worker_cached(&self, key: &RunKey) -> Transcript {
+        let (_, owner) = self.worker_owner(key);
+        if owner.is_empty() || key.expected.is_none() {
+            return Transcript::default();
+        }
+        self.worker_history
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.0.iter()
+                    .find(|(k, bot, _)| k == key && bot == &owner)
+                    .map(|(_, _, t)| t.clone())
+            })
+            .unwrap_or_default()
+    }
+    pub(crate) fn cache_worker(&self, key: &RunKey, owner: &str, t: &Transcript) {
+        if owner.is_empty() || key.expected.is_none() || !t.read.confirmed {
+            return;
+        }
+        if let Ok(mut c) = self.worker_history.lock() {
+            c.0.retain(|(k, _, _)| k != key);
+            if t.rows.len() <= 120 {
+                c.0.push_front((key.clone(), owner.into(), t.clone()));
+                c.0.truncate(8);
+            }
+        }
+    }
 }

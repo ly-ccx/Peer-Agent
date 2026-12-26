@@ -149,10 +149,28 @@ impl RuntimeBridge {
         self.ordered.lock().is_ok_and(|s| s.contains_key(ws))
     }
     pub(super) fn baseline(&self, ws: &str, p: ProjectionSnapshot) {
+        self.publish_baseline(ws, p, None)
+    }
+    fn publish_baseline(&self, ws: &str, p: ProjectionSnapshot, ticket: Option<u64>) {
         let mut store = OrderedProjectionStore::default();
         store.update(&p.wire);
+        let mut applied = false;
         if let Ok(mut stores) = self.ordered.lock() {
             self.update_snapshot(|s| {
+                if s.ready && (!s.connected || !s.bots.iter().any(|b| b.workspace_id == ws)) {
+                    return;
+                }
+                if let Some(id) = ticket {
+                    if s.projection_reads.get(ws) != Some(&reads::Read::Pending(id)) {
+                        return;
+                    }
+                    s.projection_reads.insert(ws.into(), reads::Read::Confirmed);
+                }
+                if s.main_runtime_conversation_id(ws)
+                    .is_some_and(|id| id != p.logical_conversation_id)
+                {
+                    return;
+                }
                 if s.projections.get(ws).is_some_and(|prior| {
                     prior.logical_conversation_id == p.logical_conversation_id
                         && (prior.generation, prior.snapshot_seq) > (p.generation, p.snapshot_seq)
@@ -191,9 +209,12 @@ impl RuntimeBridge {
                     bot.state.needs_you = bot.state.needs_you.saturating_sub(resolved as u32);
                 }
                 s.projections.insert(ws.to_owned(), p);
+                applied = true;
             });
         }
-        super::delivery::auto_check(self, ws);
+        if applied {
+            super::delivery::auto_check(self, ws);
+        }
     }
     fn accept(&self, delta: Delta, replay: bool) -> Step {
         let Ok(mut stores) = self.ordered.lock() else {
@@ -202,6 +223,9 @@ impl RuntimeBridge {
         let Some(store) = stores.get_mut(&delta.workspace_id) else {
             return Step::Reset;
         };
+        if delta.projection.logical_conversation_id != store.logical {
+            return Step::Ignore;
+        }
         let step = store.step(&delta.projection);
         // If a concurrent baseline load already advanced `store.seq` to the exact same
         // `(generation, snapshot_seq)` without carrying `delta.messages`, recover any
@@ -214,6 +238,12 @@ impl RuntimeBridge {
             let ws = delta.workspace_id;
             let incoming = delta.messages;
             self.update_snapshot(|s| {
+                if s.main_runtime_conversation_id(&ws)
+                    .is_some_and(|id| id != store.logical)
+                    || (s.ready && !s.projections.contains_key(&ws))
+                {
+                    return;
+                }
                 let conv = s.conversations.entry(ws).or_default();
                 let mut prior: Vec<ConversationMessage> = conv.messages.iter().cloned().collect();
                 for row in incoming {
@@ -281,7 +311,15 @@ impl RuntimeBridge {
             {
                 return Step::Reset;
             }
-            self.update_snapshot(|s| store.apply(delta, s));
+            self.update_snapshot(|s| {
+                if s.main_runtime_conversation_id(&delta.workspace_id)
+                    .is_some_and(|id| id != store.logical)
+                    || (s.ready && !s.projections.contains_key(&delta.workspace_id))
+                {
+                    return;
+                }
+                store.apply(delta, s);
+            });
             return Step::Apply;
         }
         step
@@ -292,10 +330,6 @@ impl RuntimeBridge {
         }
     }
 }
-static PROJECTION_RETRY_IN_FLIGHT: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<String>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-
 pub(super) async fn load(
     rpc: &PeerRpcClient,
     bridge: &RuntimeBridge,
@@ -308,30 +342,31 @@ pub(super) async fn load(
         return;
     }
     req.cursor = Some("ordered:v1".into());
-    match rpc.read_projection_v1(&req).await {
-        Ok(page) => {
-            if let Ok(mut set) = PROJECTION_RETRY_IN_FLIGHT.lock() {
-                set.remove(&ws);
-            }
-            bridge.baseline(&ws, page);
-            bridge.update_snapshot(|s| {
-                if s.command_error.as_deref().is_some_and(|e| {
-                    e.starts_with("暂时无法同步工作进度")
-                        || e.starts_with("Unable to sync workspace progress")
-                }) {
-                    s.command_error = None;
-                }
-            });
+    let mut ticket = None;
+    bridge.update_snapshot(|s| {
+        if !s.connected
+            || s.main_runtime_conversation_id(&ws).as_ref() != Some(&req.logical_conversation_id)
+            || !s
+                .bots
+                .iter()
+                .any(|bot| bot.workspace_id == ws && bot.effective_bot_id() == req.bot_id)
+            || matches!(s.projection_reads.get(&ws), Some(reads::Read::Pending(_)))
+        {
+            return;
         }
+        ticket = Some(s.revision + 1);
+        s.projection_reads
+            .insert(ws.clone(), reads::Read::Pending(s.revision + 1));
+    });
+    let Some(id) = ticket else { return };
+    let retryable = match rpc.read_projection_v1(&req).await {
+        Ok(page) if page.logical_conversation_id == req.logical_conversation_id => {
+            bridge.publish_baseline(&ws, page, ticket);
+            return;
+        }
+        Ok(_) => false,
         Err(err) => {
-            bridge.invalidate(&ws);
-            // Never expose raw RPC method names or `TIMEOUT` codes in user-facing UI (r45f Fix 12).
-            tracing::warn!(
-                workspace = %ws,
-                diagnostic = %crate::rpc::diagnostic("project.bot.readProjectionV1", &err),
-                "projection load failed; scheduling silent backoff retry"
-            );
-            let retryable = matches!(
+            matches!(
                 err,
                 peer_core_rpc::LocalCoreError::Timeout { .. }
                     | peer_core_rpc::LocalCoreError::Disconnected { .. }
@@ -344,58 +379,35 @@ pub(super) async fn load(
                         .and_then(|d| d.get("retryable"))
                         .and_then(serde_json::Value::as_bool)
                         == Some(true)
-            );
-            let bridge_retry_opt = retryable.then(|| bridge.owner.upgrade()).flatten();
-            let should_spawn = bridge_retry_opt.is_some()
-                && PROJECTION_RETRY_IN_FLIGHT
-                    .lock()
-                    .is_ok_and(|mut set| set.insert(ws.clone()));
-            if should_spawn && let Some(bridge_retry) = bridge_retry_opt {
-                let rpc_retry = rpc.clone();
-                let req_retry = req.clone();
-                let ws_retry = ws.clone();
-                tokio::spawn(async move {
-                    let mut synced = false;
-                    for delay_ms in [600u64, 1500, 3000] {
-                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                        if let Ok(page) = rpc_retry.read_projection_v1(&req_retry).await {
-                            bridge_retry.baseline(&ws_retry, page);
-                            bridge_retry.update_snapshot(|s| {
-                                if s.command_error.as_deref().is_some_and(|e| {
-                                    e.starts_with("暂时无法同步工作进度")
-                                        || e.starts_with("Unable to sync workspace progress")
-                                }) {
-                                    s.command_error = None;
-                                }
-                            });
-                            synced = true;
-                            break;
-                        }
-                    }
-                    if let Ok(mut set) = PROJECTION_RETRY_IN_FLIGHT.lock() {
-                        set.remove(&ws_retry);
-                    }
-                    if !synced {
-                        bridge_retry.update_snapshot(|s| {
-                            s.command_error = Some(if s.locale.starts_with("zh") {
-                                "暂时无法同步工作进度，请稍后重试。".into()
-                            } else {
-                                "Unable to sync workspace progress right now. Please try again."
-                                    .into()
-                            });
-                        });
-                    }
-                });
-            } else if !retryable {
-                bridge.update_snapshot(|s| {
-                    s.command_error = Some(if s.locale.starts_with("zh") {
-                        "暂时无法同步工作进度，请稍后重试。".into()
-                    } else {
-                        "Unable to sync workspace progress right now. Please try again.".into()
-                    });
-                });
-            }
+            )
         }
+    };
+    let fail = move |b: &RuntimeBridge, ws: &str| {
+        b.update_snapshot(|s| {
+            if s.projection_reads.get(ws) == Some(&reads::Read::Pending(id)) {
+                s.projection_reads.insert(ws.into(), reads::Read::Failed);
+            }
+        })
+    };
+    if retryable && let Some(b) = bridge.owner.upgrade() {
+        let rpc = rpc.clone();
+        tokio::spawn(async move {
+            for ms in [600, 1500, 3000] {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                if b.snapshot().projection_reads.get(&ws) != Some(&reads::Read::Pending(id)) {
+                    return;
+                }
+                if let Ok(page) = rpc.read_projection_v1(&req).await
+                    && page.logical_conversation_id == req.logical_conversation_id
+                {
+                    b.publish_baseline(&ws, page, ticket);
+                    return;
+                }
+            }
+            fail(&b, &ws);
+        });
+    } else {
+        fail(bridge, &ws)
     }
 }
 pub(super) async fn dispatch(
@@ -467,7 +479,7 @@ pub(super) async fn receive(
             let req = ReadProjectionRequest {
                 workspace_id: ws.clone(),
                 bot_id: bot.effective_bot_id().into(),
-                logical_conversation_id: bot.effective_conversation_id(),
+                logical_conversation_id: snap.main_runtime_conversation_id(&ws).unwrap_or_default(),
                 locale: snap.locale,
                 limit: 20,
                 after_seq: Some(seq),
@@ -532,6 +544,12 @@ mod tests {
         let bridge = RuntimeBridge::new_isolated();
         bridge.baseline("w", delta(3).projection.into());
         let before = bridge.snapshot();
+        let mut wrong = delta(3);
+        wrong.projection.logical_conversation_id = "different".into();
+        wrong
+            .messages
+            .push(serde_json::from_value(json!({"id":"wrong","content":"wrong"})).unwrap());
+        assert_eq!(bridge.accept(wrong, false), Step::Ignore);
         for seq in [3, 1, 2, 3] {
             assert_eq!(bridge.accept(delta(seq), false), Step::Ignore)
         }
@@ -620,6 +638,7 @@ mod tests {
         let bridge = RuntimeBridge::new_isolated();
         let bots = rpc.list_bots().await.unwrap().items;
         bridge.update_snapshot(|s| {
+            s.connected = true;
             s.bots = bots;
             s.locale = "zh".into();
             let thread = s.conversations.entry(ws.clone()).or_default();
@@ -703,6 +722,7 @@ mod tests {
         let control = connect(engine.clone(), home.path()).await;
         let reference = RuntimeBridge::new_isolated();
         reference.update_snapshot(|s| {
+            s.connected = true;
             s.bots = bridge.snapshot().bots;
             s.locale = "zh".into();
         });
