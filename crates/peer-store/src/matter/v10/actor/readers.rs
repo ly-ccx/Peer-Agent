@@ -60,6 +60,7 @@ pub(in crate::matter) struct RoPool {
     pub(super) path: PathBuf,
     source: std::sync::OnceLock<Source>,
     slots: Arc<Pool<Reader>>,
+    pub(in crate::matter) registrations: crate::matter::query::Pending,
     pub(super) prior: Mutex<Weak<LogicalMap>>,
 }
 
@@ -86,6 +87,7 @@ impl RoPool {
             path: path.clone(),
             source: std::sync::OnceLock::new(),
             slots: Pool::new(RO_POOL_SIZE),
+            registrations: Default::default(),
             prior: Mutex::default(),
         });
         pools.insert(path, (Arc::downgrade(&pool), None));
@@ -95,6 +97,9 @@ impl RoPool {
         let pool = Self::route(home)?;
         pool.verify()?;
         Ok(pool)
+    }
+    pub(in crate::matter) fn accepting(&self) -> bool {
+        self.slots.check().is_ok()
     }
     pub(in crate::matter) fn bound(&self) -> bool {
         self.source.get().is_some()

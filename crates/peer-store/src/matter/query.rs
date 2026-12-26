@@ -1,10 +1,12 @@
 //! Owned, closed read operations. A page pins the source, never a transaction
 //! or a writer. A new operation gets a fresh snapshot even on the same page.
+mod pending;
 mod plans;
 use super::*;
 use crate::ReadDeadline;
 use MatterStoreError as E;
 use peer_protocol::memory::MemoryRef;
+pub(super) use pending::Pending;
 use std::{sync::Arc, time::Instant};
 use v10::actor::{ActorError, ActorErrorKind, RoPool};
 
@@ -157,9 +159,9 @@ impl MatterStore {
         let scope = scope.to_string();
         #[cfg(test)]
         let hook = HOOK.take();
-        let value = pool
+        let (value, ticket) = pool
             .bounded(deadline, move |loan| {
-                let run = || -> Result<Option<T>, X> {
+                let run = || -> Result<_, X> {
                     #[cfg(test)]
                     if let Some(f) = &hook {
                         f("source");
@@ -181,14 +183,17 @@ impl MatterStore {
                         if store.present(&pinned)? {
                             return Err(E::Unavailable.into());
                         }
-                        return Ok(None);
+                        return Ok((None, pending::Ticket::Missing));
                     }
                     budget()?;
                     #[cfg(test)]
                     if let Some(f) = &hook {
                         f("registration");
                     }
-                    let principal = store.principal(&scope)?;
+                    let principal = store
+                        .principal(&scope)
+                        .inspect_err(|_| pinned.registrations.invalidate(&scope))?;
+                    let ticket = pinned.registrations.observe(&scope, &principal)?;
                     let missing = matches!(principal, Some((None, _)));
                     let bot = principal.as_ref().and_then(|(id, _)| id.clone());
                     let mut refs = None;
@@ -252,21 +257,32 @@ impl MatterStore {
                     if let Some(f) = &hook {
                         f("after_memory");
                     }
-                    if principal != store.principal(&scope)? || !store.present(&pinned)? {
+                    let current = store
+                        .principal(&scope)
+                        .inspect_err(|_| pinned.registrations.invalidate(&scope))?;
+                    if principal != current {
+                        pinned.registrations.invalidate(&scope);
+                        return Err(E::Unavailable.into());
+                    }
+                    if !store.present(&pinned)? {
                         return Err(E::Unavailable.into());
                     }
                     budget()?;
-                    Ok(result)
+                    Ok((result, ticket))
                 };
                 run()
             })
             .map_err(unavailable)??;
-        if Instant::now() >= deadline {
-            return Err(E::Busy.into());
+        #[cfg(test)]
+        if let Some(hook) = AT_RECEIPT.take() {
+            hook();
         }
+        pool.registrations.accept(&pool, ticket, deadline)?;
         Ok(value)
     }
 }
+#[cfg(test)]
+thread_local! {static AT_RECEIPT:std::cell::Cell<Option<Box<dyn FnOnce()>>>=const {std::cell::Cell::new(None)};}
 #[cfg(test)]
 type Probe = Box<dyn Fn(&str) + Send>;
 #[cfg(test)]
@@ -455,5 +471,64 @@ mod tests {
         drop(guard);
         assert!(HOOK.take().is_some());
         assert!(!store.path.exists());
+    }
+
+    #[test]
+    fn adoption_rejects_an_expired_or_invalidated_registration_only_in_its_scope() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static GONE: AtomicBool = AtomicBool::new(false);
+        let root = tempfile::tempdir().unwrap();
+        const BOT: &str = "a9b31a2e-96eb-45cc-959f-c496ed78c292";
+        let store =
+            super::super::tests::live(root.path(), &["ws", "other"]).with_registration(|_, s| {
+                (s == "other" || !GONE.load(Ordering::Acquire)).then(|| BOT.to_string())
+            });
+        let query = || MatterQuery::registered_logical(BOT);
+        let id = store.require("ws", query()).unwrap();
+        for mode in ["same", "different", "expired", "revoked"] {
+            let (ready, received) = std::sync::mpsc::channel();
+            let (release, hold) = std::sync::mpsc::channel();
+            let start = Instant::now();
+            let until = start + Duration::from_millis(if mode == "expired" { 30 } else { 2000 });
+            let a = store.clone();
+            let first = std::thread::spawn(move || {
+                let _limit = ReadDeadline::enter(until);
+                AT_RECEIPT.set(Some(Box::new(move || {
+                    ready.send(Instant::now()).unwrap();
+                    hold.recv_timeout(Duration::from_secs(3)).unwrap();
+                })));
+                a.require("ws", MatterQuery::registered_logical(BOT))
+            });
+            let done = received.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(done < until);
+            match mode {
+                "revoked" => {
+                    GONE.store(true, Ordering::Release);
+                    assert!(matches!(store.query("ws", query()), Ok(None)));
+                    GONE.store(false, Ordering::Release);
+                }
+                "different" => {
+                    store.require("other", query()).unwrap();
+                }
+                "same" => {
+                    assert_eq!(store.require("ws", query()).unwrap(), id);
+                }
+                _ => std::thread::sleep(Duration::from_millis(120)),
+            }
+            release.send(()).unwrap();
+            let receipt = first.join().unwrap();
+            eprintln!(
+                "adopt {mode} start=0 ready={:?} D={:?} receipt={:?} result={receipt:?}",
+                done - start,
+                until - start,
+                start.elapsed()
+            );
+            match mode {
+                "revoked" => assert!(matches!(receipt, Err(E::Unavailable))),
+                "expired" => assert!(matches!(receipt, Err(E::Busy))),
+                _ => assert_eq!(receipt.unwrap(), id),
+            }
+            assert_eq!(store.require("ws", query()).unwrap(), id);
+        }
     }
 }
