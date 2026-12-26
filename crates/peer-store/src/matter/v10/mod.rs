@@ -86,7 +86,7 @@ struct PathGate {
     active_rw: std::sync::atomic::AtomicUsize,
 }
 
-pub(super) struct ActivePathGuard(std::sync::Arc<PathGate>);
+pub(super) struct ActivePathGuard(std::sync::Arc<PathGate>, Option<actor::Source>);
 
 impl Drop for ActivePathGuard {
     fn drop(&mut self) {
@@ -151,7 +151,7 @@ pub(super) fn open_live_with_header<T>(
     cutover::require_live_header_locked(&canonical, has_active_writer)?;
     let value = open(&canonical)?;
     gate.active_rw.fetch_add(1, Ordering::Release);
-    Ok((value, ActivePathGuard(gate.clone())))
+    Ok((value, ActivePathGuard(gate.clone(), None)))
 }
 
 pub(super) fn apply_compat_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
@@ -281,7 +281,7 @@ pub struct MatterKernelV10 {
 impl MatterKernelV10 {
     /// A dedicated directory owns both the candidate and its timeline files.
     pub fn open_isolated(root: &Path) -> Result<Self> {
-        let guard = cutover::writer_guard(root)?;
+        let guard = acquire_live_guard(root)?;
         let path = root.join("candidate.sqlite");
         if !path.try_exists()? {
             upgrade_v9_to_v10_candidate(None, &path)?;
@@ -456,7 +456,7 @@ impl MatterKernelV10 {
             .map_err(|_| Error::Invalid)?;
         let source = actor::read_source(&path)?;
         let guard = cutover::reader_guard(root)?;
-        let (db, active) = open_live_with_header(&admitted, |canonical| {
+        let (db, mut active) = open_live_with_header(&admitted, |canonical| {
             let db = rusqlite::Connection::open_with_flags(
                 canonical,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -474,6 +474,7 @@ impl MatterKernelV10 {
             Ok(db)
         })?;
         upgrade::validate_live(&db, &admitted)?;
+        active.1 = Some(source);
         if source != actor::read_source(&path)? {
             return Err(Error::Fenced);
         }
@@ -818,7 +819,19 @@ impl MatterKernelV10 {
         }))
     }
 
+    fn verify_reader(&self) -> Result<()> {
+        if let Some(source) = self._active.as_ref().and_then(|g| g.1) {
+            source.verify(&self.root.join("matters.sqlite"))?;
+        }
+        Ok(())
+    }
     pub fn logical_for_bot(&self, workspace: &str, bot: &str) -> Result<Option<String>> {
+        self.verify_reader()?;
+        let result = self.logical_for_bot_in(workspace, bot)?;
+        self.verify_reader()?;
+        Ok(result)
+    }
+    fn logical_for_bot_in(&self, workspace: &str, bot: &str) -> Result<Option<String>> {
         if workspace.trim().is_empty()
             || bot.trim().is_empty()
             || workspace.contains('\0')
@@ -847,6 +860,14 @@ impl MatterKernelV10 {
     /// Batch lookup of all `(workspace_id, bot_id) -> logical_conversation_id` mappings
     /// in a single SQLite query (eliminates N+1 lookups during `initial_roster`).
     pub fn logical_for_bots_all(
+        &self,
+    ) -> Result<std::collections::HashMap<(String, String), String>> {
+        self.verify_reader()?;
+        let result = self.logical_for_bots_unchecked()?;
+        self.verify_reader()?;
+        Ok(result)
+    }
+    fn logical_for_bots_unchecked(
         &self,
     ) -> Result<std::collections::HashMap<(String, String), String>> {
         let mut stmt = self.db.prepare_cached(

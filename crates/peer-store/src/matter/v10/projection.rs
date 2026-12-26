@@ -2038,8 +2038,17 @@ impl MatterKernelV10 {
         l: &str,
     ) -> Result<(LogicalTimelinePage, ForegroundHead)> {
         let tx = self.db.unchecked_transaction()?;
-        let mut page = self.conversation_window_in(&tx, w, bot, l, None, 100)?;
-        let facts = Self::question_facts(&tx, l, None)?;
+        self.directory_snapshot_in(&tx, w, bot, l)
+    }
+    pub(super) fn directory_snapshot_in(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        w: &str,
+        bot: &str,
+        l: &str,
+    ) -> Result<(LogicalTimelinePage, ForegroundHead)> {
+        let mut page = self.conversation_window_in(tx, w, bot, l, None, 100)?;
+        let facts = Self::question_facts(tx, l, None)?;
         if let Some(question) = facts.first() {
             if let Some(existing) = page.messages.iter_mut().find(|m| m["id"] == question["id"]) {
                 *existing = question.clone();
@@ -2047,7 +2056,7 @@ impl MatterKernelV10 {
                 page.messages.insert(0, question.clone());
             }
         }
-        let head = super::foreground::head(&tx, w, bot, l)?;
+        let head = super::foreground::head(tx, w, bot, l)?;
         Ok((page, head))
     }
 

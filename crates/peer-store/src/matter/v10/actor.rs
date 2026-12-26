@@ -22,6 +22,8 @@ use super::{Error, MatterKernelV10, upgrade, version};
 #[cfg(test)]
 use rusqlite::OpenFlags;
 use rusqlite::{Connection, OptionalExtension, params};
+mod directory;
+pub use directory::{DirectoryEntry, DirectoryReader};
 mod readers;
 use readers::RoPool;
 use std::{
@@ -283,11 +285,47 @@ fn read_contents_in(conn: &rusqlite::Transaction<'_>) -> Result<Contents, ActorE
     Ok((matters, roster))
 }
 
-fn read_contents(conn: &Connection) -> Result<Contents, ActorError> {
+// A checked observation may validate a publication, never rebuild or restamp it.
+fn confirms(conn: &Connection, published: &MatterReadModelSnapshot) -> Result<bool, ActorError> {
     let tx = conn.unchecked_transaction().map_err(ActorError::from_sql)?;
-    let contents = read_contents_in(&tx)?;
-    tx.commit().map_err(ActorError::from_sql)?;
-    Ok(contents)
+    version(&tx).map_err(ActorError::from_kernel)?;
+    let mut stmt=tx.prepare_cached("SELECT matter_id,scope,number,status,revision,active_run_id,changed_at FROM main.matters ORDER BY matter_id").map_err(ActorError::from_sql)?;
+    let mut rows = stmt.query_map([], summary).map_err(ActorError::from_sql)?;
+    for expected in published.matters.values() {
+        if rows
+            .next()
+            .transpose()
+            .map_err(ActorError::from_sql)?
+            .as_ref()
+            != Some(expected)
+        {
+            return Ok(false);
+        }
+    }
+    if rows
+        .next()
+        .transpose()
+        .map_err(ActorError::from_sql)?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let mut stmt=tx.prepare_cached("SELECT workspace_id,bot_id,logical_conversation_id FROM main.logical_conversations ORDER BY workspace_id,bot_id").map_err(ActorError::from_sql)?;
+    let mut rows = stmt.query([]).map_err(ActorError::from_sql)?;
+    for ((w, b), l) in published.roster.iter() {
+        let Some(row) = rows.next().map_err(ActorError::from_sql)? else {
+            return Ok(false);
+        };
+        for (i, expected) in [w, b, l].into_iter().enumerate() {
+            if expected.trim().is_empty()
+                || expected.contains('\0')
+                || row.get::<_, String>(i).map_err(ActorError::from_sql)? != *expected
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(rows.next().map_err(ActorError::from_sql)?.is_none())
 }
 
 fn load_snapshot_from_conn(
@@ -378,10 +416,8 @@ impl MatterActor {
         lease::check_entry()?;
         self.read(|db| {
             let published = self.snapshot();
-            let (matters, roster) = read_contents(db)?;
             if published.data_version < 0
-                || *published.matters != matters
-                || *published.roster != roster
+                || !confirms(db, &published)?
                 || !Arc::ptr_eq(&published, &self.snapshot())
             {
                 return Err(store_error("snapshot_unconfirmed"));
@@ -428,7 +464,7 @@ impl MatterActor {
     ) -> Result<Option<String>, ActorError> {
         self.ro_pool
             .run(Instant::now() + Duration::from_secs(5), |k| {
-                k.logical_for_bot(workspace_id, bot_id)
+                k.logical_for_bot_in(workspace_id, bot_id)
                     .map_err(ActorError::from_kernel)
             })
     }
@@ -1274,10 +1310,18 @@ pub fn evict_actor(data_home: &Path) {
     let actor = STRONG_ACTORS
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .remove(&canonical_home);
+        .get(&canonical_home)
+        .cloned();
     drop(_opening);
     if let Some(actor) = actor {
         actor.shutdown();
+        let mut actors = STRONG_ACTORS.lock().unwrap_or_else(|p| p.into_inner());
+        if actors
+            .get(&canonical_home)
+            .is_some_and(|current| Arc::ptr_eq(current, &actor))
+        {
+            actors.remove(&canonical_home);
+        }
     }
 }
 
@@ -1487,18 +1531,39 @@ mod tests {
 #[cfg(test)]
 mod atomicity;
 
-pub(super) fn read_source(path: &Path) -> super::Result<impl PartialEq> {
+pub(super) use readers::Source;
+pub(super) fn read_source(path: &Path) -> super::Result<Source> {
     readers::Source::capture(path).map_err(Into::into)
 }
 type LogicalMap = HashMap<(String, String), String>;
 pub(super) fn all_logical(home: &Path) -> super::Result<Arc<LogicalMap>> {
-    RoPool::existing(home)?
-        .run(Instant::now() + Duration::from_secs(5), |k| {
-            k.logical_for_bots_all()
-                .map(Arc::new)
-                .map_err(ActorError::from_kernel)
-        })
-        .map_err(Into::into)
+    let pool = RoPool::existing(home)?;
+    let prior = pool.prior.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let observed=pool.run(Instant::now()+Duration::from_secs(5), |k| {
+        let tx=k.db.unchecked_transaction().map_err(ActorError::from_sql)?;
+        version(&tx).map_err(ActorError::from_kernel)?;
+        // The legacy API needs every key. Compare the complete current cursor
+        // to the caller-held map before deciding whether to allocate a new one.
+        if let Some(old)=prior.upgrade() {
+            let mut stmt=tx.prepare_cached("SELECT workspace_id,bot_id,logical_conversation_id FROM main.logical_conversations").map_err(ActorError::from_sql)?;
+            let mut rows=stmt.query([]).map_err(ActorError::from_sql)?;
+            let mut count=0;
+            let mut equal=true;
+            while let Some(row)=rows.next().map_err(ActorError::from_sql)? {
+                let key=(row.get(0).map_err(ActorError::from_sql)?,row.get(1).map_err(ActorError::from_sql)?);
+                let value:String=row.get(2).map_err(ActorError::from_sql)?;
+                if old.get(&key)!=Some(&value){equal=false;break;}
+                count+=1;
+            }
+            if equal && count==old.len(){return Ok(old);}
+        }
+        k.logical_for_bots_unchecked().map(Arc::new).map_err(ActorError::from_kernel)
+    })?;
+    let mut latest = pool.prior.lock().unwrap_or_else(|p| p.into_inner());
+    if Weak::ptr_eq(&prior, &latest) {
+        *latest = Arc::downgrade(&observed);
+    }
+    Ok(observed)
 }
 pub(super) fn read_compat_existing<T>(
     home: &Path,

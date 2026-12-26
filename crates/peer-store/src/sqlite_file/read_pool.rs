@@ -85,6 +85,11 @@ impl<T> Pool<T> {
         }
     }
 
+    pub(crate) fn drained(&self) -> bool {
+        let s = self.lock();
+        s.closed && s.occupied == 0
+    }
+
     pub(crate) fn close(&self) {
         let idle = {
             let mut s = self.lock();
@@ -93,9 +98,12 @@ impl<T> Pool<T> {
             }
             s.closed = true;
             self.ready.notify_all();
+            s.occupied += s.idle.len();
             std::mem::take(&mut s.idle)
         };
+        let count = idle.len();
         drop(idle);
+        self.lock().occupied -= count;
     }
 
     pub(crate) fn visit_idle(&self, mut visit: impl FnMut(&T)) {

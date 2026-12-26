@@ -8,7 +8,7 @@ use crate::sqlite_file::{
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Source {
+pub(in crate::matter::v10) struct Source {
     pub(super) db: (u64, u64),
     root: (u64, u64),
     guard: (u64, u64),
@@ -24,7 +24,7 @@ impl Source {
         })
     }
 
-    pub(super) fn verify(&self, path: &Path) -> Result<(), ActorError> {
+    pub(in crate::matter::v10) fn verify(&self, path: &Path) -> Result<(), ActorError> {
         if Self::capture(path)? != *self {
             return Err(changed());
         }
@@ -60,6 +60,7 @@ pub(super) struct RoPool {
     pub(super) path: PathBuf,
     pub(super) source: Source,
     slots: Pool<Reader>,
+    pub(super) prior: Mutex<Weak<LogicalMap>>,
 }
 
 type Pools = HashMap<(u64, u64), Weak<RoPool>>;
@@ -74,14 +75,17 @@ impl RoPool {
             if pool.source != source {
                 return Err(changed());
             }
-            pool.slots.check().map_err(unavailable)?;
-            return Ok(pool);
+            if !pool.slots.drained() {
+                pool.slots.check().map_err(unavailable)?;
+                return Ok(pool);
+            }
         }
         pools.retain(|_, p| p.strong_count() != 0);
         let pool = Arc::new(Self {
             path,
             source,
             slots: Pool::new(RO_POOL_SIZE),
+            prior: Mutex::default(),
         });
         pools.insert(source.db, Arc::downgrade(&pool));
         Ok(pool)
