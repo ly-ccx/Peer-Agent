@@ -162,12 +162,7 @@ type AnyReply = Box<dyn std::any::Any + Send>;
 type WriteBox = Box<dyn FnOnce(&Connection) -> Result<(AnyReply, bool), ActorError> + Send>;
 type ReplyTx = mpsc::SyncSender<std::result::Result<AnyReply, ActorError>>;
 
-struct BorrowedWriterReply {
-    conn: Connection,
-    durability: Durability,
-    return_tx: mpsc::SyncSender<(Connection, Durability, bool)>,
-}
-
+mod lease;
 enum ActorCmd {
     Write {
         durability: Durability,
@@ -175,7 +170,7 @@ enum ActorCmd {
         reply: ReplyTx,
     },
     BorrowWriter {
-        reply: mpsc::SyncSender<std::result::Result<BorrowedWriterReply, ActorError>>,
+        reply: mpsc::SyncSender<std::result::Result<lease::Loan, ActorError>>,
     },
     RefreshSnapshot {
         reply: mpsc::SyncSender<std::result::Result<(), ActorError>>,
@@ -184,21 +179,6 @@ enum ActorCmd {
         reply: mpsc::SyncSender<()>,
     },
     Shutdown,
-}
-
-struct WriterLease {
-    conn: Option<Connection>,
-    durability: Durability,
-    dirty: bool,
-    return_tx: mpsc::SyncSender<(Connection, Durability, bool)>,
-}
-
-impl Drop for WriterLease {
-    fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            let _ = self.return_tx.send((conn, self.durability, self.dirty));
-        }
-    }
 }
 
 /// Formats a signed 64-bit integer into a stack buffer with zero heap allocation.
@@ -362,7 +342,7 @@ fn load_snapshot_from_conn(
         let mut stmt = conn
             .prepare_cached(
                 "SELECT matter_id, scope, number, status, revision, active_run_id, changed_at
-                 FROM matters",
+                 FROM main.matters",
             )
             .map_err(ActorError::from_sql)?;
         let rows = stmt
@@ -387,7 +367,7 @@ fn load_snapshot_from_conn(
     {
         let mut stmt = conn
             .prepare_cached(
-                "SELECT workspace_id, bot_id, logical_conversation_id FROM logical_conversations",
+                "SELECT workspace_id, bot_id, logical_conversation_id FROM main.logical_conversations",
             )
             .map_err(ActorError::from_sql)?;
         let rows = stmt
@@ -475,6 +455,7 @@ impl MatterActor {
     pub fn snapshot_checked(
         &self,
     ) -> std::result::Result<Arc<MatterReadModelSnapshot>, ActorError> {
+        lease::check_entry()?;
         let cached = self.snapshot.load();
         let ro = self.ro_pool.acquire()?;
         let dv_res = ro
@@ -597,6 +578,7 @@ impl MatterActor {
     /// Refresh the Write-Through snapshot after a commit executed outside the
     /// actor writer thread.
     pub fn refresh_snapshot(&self) -> std::result::Result<(), ActorError> {
+        lease::check_entry()?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(ActorCmd::RefreshSnapshot { reply: reply_tx })
@@ -615,40 +597,32 @@ impl MatterActor {
     /// immutability temp triggers already installed) on the caller's stack so
     /// non-`'static` closures run with zero `open_live`, zero `compat.sql`
     /// rebuild, and zero cross-connection SQLite lock contention.
+    /// The legacy dirty flag is not commit evidence. Keep SQLite hooks and
+    /// the connection on the caller thread until this synchronous loan ends.
     pub fn with_writer<T>(
         &self,
         bot: Option<&str>,
         f: impl FnOnce(&mut Connection) -> std::result::Result<(T, bool), ActorError>,
     ) -> std::result::Result<T, ActorError> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(ActorCmd::BorrowWriter { reply: reply_tx })
-            .map_err(|_| ActorError {
-                kind: ActorErrorKind::Shutdown,
-                message: "actor_shutdown".into(),
-            })?;
-        let borrowed = reply_rx.recv().map_err(|_| ActorError {
-            kind: ActorErrorKind::Shutdown,
-            message: "actor_reply_dropped".into(),
-        })??;
-        let mut lease = WriterLease {
-            conn: Some(borrowed.conn),
-            durability: borrowed.durability,
-            dirty: false,
-            return_tx: borrowed.return_tx,
-        };
-        let conn = lease.conn.as_mut().expect("writer leased");
-        conn.prepare_cached("DELETE FROM caller")
-            .and_then(|mut s| s.execute([]))
-            .map_err(ActorError::from_sql)?;
-        if let Some(b) = bot {
-            conn.prepare_cached("INSERT INTO caller VALUES(?1)")
-                .and_then(|mut s| s.execute([b]))
+        let (result, committed) = self.loan(|kernel| {
+            let conn = &mut kernel.db;
+            conn.prepare_cached("DELETE FROM caller")
+                .and_then(|mut s| s.execute([]))
                 .map_err(ActorError::from_sql)?;
+            if let Some(b) = bot {
+                conn.prepare_cached("INSERT INTO caller VALUES(?1)")
+                    .and_then(|mut s| s.execute([b]))
+                    .map_err(ActorError::from_sql)?;
+            }
+            f(conn)
+        })?;
+        match result {
+            Err(e) if committed && e.is_transient_lock() => Err(store_error(format!(
+                "committed_before_error: {}",
+                e.message
+            ))),
+            other => other.map(|(value, _)| value),
         }
-        let (value, dirty) = f(conn)?;
-        lease.dirty = dirty;
-        Ok(value)
     }
 
     /// Execute a `MatterKernelV10` closure directly on the actor's single-writer
@@ -656,62 +630,27 @@ impl MatterActor {
     /// writers (ADR 176 §4.3). Never hold across `.await`.
     pub fn with_kernel<T>(
         &self,
-        dirty_on_ok: bool,
+        _dirty_on_ok: bool,
         f: impl FnOnce(&mut MatterKernelV10) -> super::Result<T>,
     ) -> super::Result<T> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(ActorCmd::BorrowWriter { reply: reply_tx })
-            .map_err(|_| Error::Fenced)?;
-        let borrowed =
-            reply_rx
-                .recv()
-                .map_err(|_| Error::Fenced)?
-                .map_err(|err| match err.kind {
-                    ActorErrorKind::Busy => Error::Sql(rusqlite::Error::SqliteFailure(
-                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                        Some(err.message),
-                    )),
-                    ActorErrorKind::Locked => Error::Sql(rusqlite::Error::SqliteFailure(
-                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
-                        Some(err.message),
-                    )),
-                    ActorErrorKind::Fenced => Error::Fenced,
-                    ActorErrorKind::Invalid => Error::Invalid,
-                    ActorErrorKind::Schema(v) => Error::Version(v),
-                    ActorErrorKind::Store | ActorErrorKind::Shutdown => Error::Unknown,
-                })?;
-        struct BorrowedKernel {
-            kernel: Option<MatterKernelV10>,
-            durability: Durability,
-            dirty: bool,
-            return_tx: mpsc::SyncSender<(Connection, Durability, bool)>,
+        let (result, committed) = self.loan(f).map_err(|err| match err.kind {
+            ActorErrorKind::Busy => Error::Sql(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some(err.message),
+            )),
+            ActorErrorKind::Locked => Error::Sql(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+                Some(err.message),
+            )),
+            ActorErrorKind::Fenced => Error::Fenced,
+            ActorErrorKind::Invalid => Error::Invalid,
+            ActorErrorKind::Schema(v) => Error::Version(v),
+            ActorErrorKind::Store | ActorErrorKind::Shutdown => Error::Unknown,
+        })?;
+        match result {
+            Err(e) if committed && e.is_busy() => Err(Error::Unknown),
+            other => other,
         }
-        impl Drop for BorrowedKernel {
-            fn drop(&mut self) {
-                if let Some(kernel) = self.kernel.take() {
-                    let _ = self
-                        .return_tx
-                        .send((kernel.into_conn(), self.durability, self.dirty));
-                }
-            }
-        }
-        let root = self
-            .db_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        let mut lease = BorrowedKernel {
-            kernel: Some(MatterKernelV10::from_borrowed_conn(root, borrowed.conn)),
-            durability: borrowed.durability,
-            dirty: false,
-            return_tx: borrowed.return_tx,
-        };
-        let res = f(lease.kernel.as_mut().expect("borrowed kernel"));
-        if res.is_ok() && dirty_on_ok {
-            lease.dirty = true;
-        }
-        res
     }
 
     /// Release idle SQLite page cache memory on both the writer connection and
@@ -735,6 +674,7 @@ impl MatterActor {
         f: impl FnOnce(&Connection) -> std::result::Result<(T, bool), ActorError> + Send + 'static,
     ) -> std::result::Result<T, ActorError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        lease::check_entry()?;
         let op: WriteBox = Box::new(move |conn| {
             let (value, auth_changed) = f(conn)?;
             Ok((Box::new(value) as AnyReply, auth_changed))
@@ -1253,39 +1193,6 @@ impl Drop for MatterActor {
     }
 }
 
-fn handle_borrow_writer(
-    conn: Connection,
-    current_durability: &mut Durability,
-    reply: mpsc::SyncSender<std::result::Result<BorrowedWriterReply, ActorError>>,
-    publisher: &Publisher,
-) -> Option<Connection> {
-    if *current_durability != Durability::Strong {
-        if let Err(err) = conn.execute_batch("PRAGMA synchronous=FULL") {
-            let _ = reply.send(Err(ActorError::from_sql(err)));
-            return Some(conn);
-        }
-        *current_durability = Durability::Strong;
-    }
-    let (ret_tx, ret_rx) = mpsc::sync_channel(1);
-    let sent = reply.send(Ok(BorrowedWriterReply {
-        conn,
-        durability: *current_durability,
-        return_tx: ret_tx,
-    }));
-    if sent.is_err() {
-        return None;
-    }
-    let Ok((returned, dur, dirty)) = ret_rx.recv() else {
-        return None;
-    };
-    *current_durability = dur;
-    if dirty && publisher.publish(&returned, true).is_err() {
-        publisher.invalidate();
-        return None;
-    }
-    Some(returned)
-}
-
 fn store_error(message: impl Into<String>) -> ActorError {
     ActorError {
         kind: ActorErrorKind::Store,
@@ -1326,6 +1233,7 @@ impl Publisher {
 }
 
 fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<ActorCmd>, publisher: Publisher) {
+    lease::mark_actor_thread();
     let mut durability = Durability::Transient;
     let mut pending = None;
     let mut writes = Vec::with_capacity(MAX_BATCH_SIZE);
@@ -1343,7 +1251,14 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<ActorCmd>, publisher
                 let _ = reply.send(());
             }
             ActorCmd::BorrowWriter { reply } => {
-                match handle_borrow_writer(conn, &mut durability, reply, &publisher) {
+                if durability != Durability::Strong {
+                    if let Err(err) = conn.execute_batch("PRAGMA synchronous=FULL") {
+                        let _ = reply.send(Err(ActorError::from_sql(err)));
+                        continue;
+                    }
+                    durability = Durability::Strong;
+                }
+                match lease::serve(conn, reply, &publisher) {
                     Some(c) => conn = c,
                     None => break,
                 }

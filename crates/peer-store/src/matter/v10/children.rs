@@ -160,11 +160,14 @@ impl MatterKernelV10 {
         c.check(&tx, false)?;
         let mut proof = tx.savepoint()?;
         let ok = prove(&proof, &self.root, c, count, ids).is_ok();
-        if ok {
-            proof.commit()?
-        } else {
+        if !ok {
             proof.rollback()?;
-            drop(proof)
+        }
+        // ROLLBACK TO leaves the savepoint open. Require RELEASE to succeed
+        // before recording either result in the original outer transaction.
+        proof.commit()?;
+        if tx.is_autocommit() {
+            return Err(Error::Unknown);
         }
         one(tx.execute("UPDATE turn_attempts SET state=?,version=version+1,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE attempt_id=? AND state='running' AND timeline_message_id IS NULL",params![if ok{"waiting_children"}else{"effect_unknown"},c.fence.now,c.attempt])?)?;
         if !ok {

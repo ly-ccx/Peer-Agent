@@ -2802,6 +2802,11 @@ fn suspended_requires_closed_readonly_slice_and_intact_checkpoint() -> Result<()
     Ok(())
 }
 
+#[test]
+fn borrowed_child_proof_failure_commits_diagnosis_before_return() -> Result<()> {
+    exercise_native_closure("slice_child_loan")
+}
+
 fn exercise_native_closure(case: &str) -> Result<()> {
     use peer_protocol::{
         ConversationDispatchPhase, ConversationPendingTool, NativeProcessRecorder,
@@ -2894,6 +2899,27 @@ fn exercise_native_closure(case: &str) -> Result<()> {
                         at,
                     )
                     .unwrap();
+            }
+            if case == "slice_child_loan" {
+                let actor = MatterActor::open(home.path()).unwrap();
+                let before = actor.snapshot();
+                let result = actor.with_kernel(true, |kernel| {
+                    kernel.wait_for_children(c, 2, &["worker".into()])
+                });
+                assert!(matches!(result, Err(Error::Unknown)));
+                assert_eq!(actor.current_seq(), before.seq + 1);
+                assert_eq!(actor.snapshot().auth_epoch, before.auth_epoch + 1);
+                let (state, version, diagnosed): (String, i64, bool) = k.db.query_row(
+                    "SELECT state,version,diagnostic_json IS NOT NULL FROM turn_attempts
+                     WHERE attempt_id=? AND input_id='in' AND logical_conversation_id=?",
+                    params![id, l],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                assert_eq!(state, "failed");
+                assert_eq!(version, claim.version + 2);
+                assert!(diagnosed);
+                assert_eq!(count(&k.db, "SELECT count(*) FROM foreground_children"), 0);
+                return Ok(());
             }
             if case == "slice_child_missing" {
                 assert!(matches!(

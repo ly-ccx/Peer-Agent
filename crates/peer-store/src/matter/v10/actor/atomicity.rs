@@ -470,3 +470,271 @@ fn mixed_tiers_preserve_order_and_do_not_restart_after_rollback() {
         assert_eq!(actor.current_seq(), 0);
     }
 }
+
+#[test]
+fn borrowed_commit_publishes_even_on_error_and_read_or_rollback_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor = MatterActor::open(dir.path()).unwrap();
+    let mut epoch = actor.subscribe_auth_epoch();
+    let err = actor.with_kernel(false, |k| -> crate::matter::v10::Result<()> {
+        k.initialize_workspace(
+            Fence {
+                workspace: "w",
+                owner: "host",
+                generation: 1,
+                now: 1000,
+            },
+            60000,
+            "b",
+        )?;
+        Err(Error::Conflict)
+    });
+    assert!(matches!(err, Err(Error::Conflict)));
+    let snapshot = actor.snapshot();
+    let logical:String=reopen(&actor).query_row("SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id='w' AND bot_id='b'",[],|r|r.get(0)).unwrap();
+    assert_eq!(
+        snapshot.roster.get(&("w".into(), "b".into())),
+        Some(&logical)
+    );
+    assert_eq!((snapshot.seq, snapshot.auth_epoch), (1, 1));
+    assert_eq!(*epoch.borrow_and_update(), 1);
+    actor
+        .with_writer(Some("b"), |db| {
+            assert!(actor.with_writer(None, |_| Ok(((), false))).is_err());
+            db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE absent(x); ROLLBACK;")
+                .unwrap();
+            Ok(((), true))
+        })
+        .unwrap();
+    actor.with_kernel(true, |_| Ok(())).unwrap();
+    assert_eq!(*actor.snapshot(), *snapshot);
+    assert!(!epoch.has_changed().unwrap());
+    let err = actor
+        .with_writer::<()>(None, |db| {
+            db.execute_batch(
+                "BEGIN IMMEDIATE; CREATE TABLE proof(x); INSERT INTO proof VALUES(1); COMMIT",
+            )
+            .unwrap();
+            Err(ActorError {
+                kind: ActorErrorKind::Busy,
+                message: "after_commit".into(),
+            })
+        })
+        .unwrap_err();
+    assert!(!err.is_transient_lock());
+    assert_eq!(actor.current_seq(), 2);
+    assert_eq!(*epoch.borrow_and_update(), 2);
+    let err = actor.with_kernel(false, |k| -> crate::matter::v10::Result<()> {
+        k.db_ref().execute_batch("INSERT INTO proof VALUES(2)")?;
+        Err(Error::Sql(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        )))
+    });
+    assert!(matches!(err, Err(Error::Unknown)));
+    assert_eq!(actor.current_seq(), 3);
+    assert_eq!(*epoch.borrow_and_update(), 3);
+    assert_eq!(
+        reopen(&actor)
+            .query_row("SELECT count(*) FROM proof", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn unfinished_loan_never_leaks_into_next_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor = MatterActor::open(dir.path()).unwrap();
+    for prior in [false, true] {
+        let err = actor
+            .with_writer(None, |db| {
+                if prior {
+                    db.execute_batch("CREATE TABLE prior(x)").unwrap();
+                }
+                db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE leaked(x)")
+                    .unwrap();
+                Ok(((), true))
+            })
+            .unwrap_err();
+        assert!(!err.is_transient_lock());
+        assert_eq!(actor.current_seq(), u64::from(prior));
+        assert_eq!(
+            reopen(&actor)
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name='leaked'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+    }
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = actor.with_writer::<()>(None, |db| {
+            db.execute_batch(
+                "INSERT INTO prior VALUES(1); BEGIN IMMEDIATE; INSERT INTO prior VALUES(2)",
+            )
+            .unwrap();
+            panic!("borrowed unwind");
+        });
+    }));
+    assert!(panic.is_err());
+    assert_eq!(actor.current_seq(), 2);
+    actor
+        .write(Durability::Strong, |db| {
+            db.execute("INSERT INTO prior VALUES(3)", []).unwrap();
+            Ok(((), false))
+        })
+        .unwrap();
+    assert_eq!(
+        reopen(&actor)
+            .query_row("SELECT sum(x) FROM prior", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
+}
+
+#[test]
+fn failed_snapshot_or_unprovable_return_quarantines_writer() {
+    for mode in ["snapshot", "cleanup", "replaced"] {
+        let dir = tempfile::tempdir().unwrap();
+        let actor = MatterActor::open(dir.path()).unwrap();
+        let err = actor
+            .with_writer(None, |db| {
+                match mode {
+                    "snapshot" => db
+                        .execute_batch(
+                            "BEGIN IMMEDIATE; CREATE TABLE committed(x);
+                             INSERT INTO workspace_writer VALUES('w',1,'host',60000,'active',0);
+                             INSERT INTO logical_conversations(logical_conversation_id,workspace_id,bot_id)
+                             VALUES('l','w',CAST(X'80' AS TEXT)); COMMIT",
+                        )
+                        .unwrap(),
+                    "cleanup" => {
+                        db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE uncommitted(x)")
+                            .unwrap();
+                        db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_SQL_LENGTH, 5)
+                            .unwrap();
+                    }
+                    _ => db.authorizer(
+                        None::<
+                            fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization,
+                        >,
+                    ),
+                }
+                Ok(((), false))
+            })
+            .unwrap_err();
+        assert!(!err.is_transient_lock());
+        assert_eq!(actor.current_seq(), 0);
+        assert_eq!(actor.snapshot().auth_epoch, 1);
+        assert_eq!(*actor.subscribe_auth_epoch().borrow(), 1);
+        assert!(actor.snapshot_checked().is_err());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let n = calls.clone();
+        assert!(
+            actor
+                .write(Durability::Strong, move |_| {
+                    n.fetch_add(1, Ordering::Relaxed);
+                    Ok(((), false))
+                })
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        actor.shutdown();
+        let rows = reopen(&actor)
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name IN ('committed','uncommitted')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        eprintln!("return={mode} err={err:?} committed_rows={rows} next_calls=0");
+        assert_eq!(rows, i64::from(mode == "snapshot"));
+    }
+}
+
+#[test]
+fn exit_after_commit_before_receipt_reopens_one_effect() {
+    const MARKER: &str = "PEER_TEST_ACTOR_LOST_REPLY";
+    if let Some(home) = std::env::var_os(MARKER) {
+        // A disconnected receiver drops the successful payload on the writer
+        // thread. Exit right there, without shutdown, destructors or a second write.
+        struct Exit;
+        impl Drop for Exit {
+            fn drop(&mut self) {
+                std::process::exit(86);
+            }
+        }
+        let actor = MatterActor::open(Path::new(&home)).unwrap();
+        let (reply, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        actor.tx.send(ActorCmd::Write{
+            durability:Durability::Strong,
+            op:Box::new(|db|{
+                db.execute("UPDATE workspace_writer SET projection_seq=projection_seq+1 WHERE workspace_id='lost'",[]).unwrap();
+                Ok((Box::new(Exit),true))
+            }),reply
+        }).unwrap();
+        actor.shutdown();
+        panic!("successful reply was never delivered to the closed channel");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut kernel = MatterKernelV10::open_live(dir.path()).unwrap();
+    let logical = kernel
+        .initialize_workspace(
+            Fence {
+                workspace: "lost",
+                owner: "host",
+                generation: 1,
+                now: 1000,
+            },
+            60000,
+            "bot",
+        )
+        .unwrap();
+    drop(kernel);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "matter::v10::actor::atomicity::exit_after_commit_before_receipt_reopens_one_effect",
+        ])
+        .env(MARKER, dir.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(86));
+    let db = Connection::open_with_flags(
+        dir.path().join(crate::matter::MATTER_DATABASE),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT projection_seq FROM workspace_writer WHERE workspace_id='lost'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    let actor = MatterActor::open(dir.path()).unwrap();
+    assert_eq!(
+        actor.read_logical_for_bot("lost", "bot").unwrap(),
+        Some(logical)
+    );
+    actor.write(Durability::Strong,|db|{
+        assert_eq!(db.execute("UPDATE workspace_writer SET lease_until=70000 WHERE workspace_id='lost' AND projection_seq=1",[]).unwrap(),1);
+        Ok(((),false))
+    }).unwrap();
+    assert_eq!(
+        reopen(&actor)
+            .query_row(
+                "SELECT projection_seq FROM workspace_writer WHERE workspace_id='lost'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+}
