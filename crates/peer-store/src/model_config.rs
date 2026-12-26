@@ -22,7 +22,7 @@ pub struct ModelConfigTransaction {
     snapshot: ModelConfigSnapshot,
 }
 fn decode(bytes: &[u8]) -> Result<Value, StoreError> {
-    let value = peer_protocol::decode_json_bounded(
+    let value = peer_protocol::decode_unique_json(
         bytes,
         peer_protocol::JsonLimits {
             bytes: MAX_BYTES,
@@ -51,12 +51,20 @@ impl ModelConfigStore {
         }
     }
     pub fn read(&self) -> Result<ModelConfigSnapshot, StoreError> {
+        self.read_inner(false)
+    }
+    /// Reconciliation never mistakes a missing source for an empty directory.
+    pub fn read_existing(&self) -> Result<ModelConfigSnapshot, StoreError> {
+        self.read_inner(true)
+    }
+    fn read_inner(&self, require_existing: bool) -> Result<ModelConfigSnapshot, StoreError> {
         let before = files::identity(&self.file)?;
         let raw = files::read(&self.file, MAX_BYTES)?;
         if files::identity(&self.file)? != before {
             return Err(StoreError::VersionChanged);
         }
         let value = match &raw {
+            None if require_existing => return Err(StoreError::ReadFailed),
             None => json!({"version":2,"channels":[],"models":[]}),
             Some(bytes) => decode(bytes)?,
         };
@@ -107,21 +115,44 @@ impl ModelConfigTransaction {
         value: &Value,
         cancel: Option<&AtomicBool>,
     ) -> Result<ModelConfigSnapshot, StoreError> {
+        self.commit_checked(expected, value, cancel, || Ok(()))
+    }
+    /// Repeat the owner's cancellation and authority check immediately before
+    /// publication, under the same source and directory lock as the byte CAS.
+    pub fn commit_checked(
+        self,
+        expected: &str,
+        value: &Value,
+        cancel: Option<&AtomicBool>,
+        mut admit: impl FnMut() -> Result<(), StoreError>,
+    ) -> Result<ModelConfigSnapshot, StoreError> {
         self.lock.check_owned()?;
         if self.snapshot.source_revision != expected {
             return Err(StoreError::VersionChanged);
         }
         let bytes = serde_json::to_vec_pretty(value).map_err(|_| StoreError::InvalidInput)?;
-        decode(&bytes)?;
+        let decoded = decode(&bytes)?;
+        if serde_json::to_vec_pretty(&decoded).map_err(|_| StoreError::InvalidInput)? != bytes {
+            return Err(StoreError::InvalidInput);
+        }
+        admit()?;
         durable_jsonl::check_cancel(cancel)?;
         self.lock.check_owned()?;
         durable_jsonl::replace_checked(&self.store.file, &bytes, cancel, || {
             if self.store.read()?.source_revision != expected {
                 return Err(StoreError::VersionChanged);
             }
-            self.lock.check_owned()
+            self.lock.check_owned()?;
+            admit()
         })?;
         let next = self.store.read().map_err(|_| StoreError::CommitUncertain)?;
+        if serde_json::to_vec_pretty(&next.value).map_err(|_| StoreError::CommitUncertain)? != bytes
+            || !next
+                .source_revision
+                .ends_with(&format!(":{:x}", Sha256::digest(&bytes)))
+        {
+            return Err(StoreError::CommitUncertain);
+        }
         self.lock
             .release()
             .map_err(|_| StoreError::CommitUncertain)?;

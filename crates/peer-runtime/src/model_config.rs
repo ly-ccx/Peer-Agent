@@ -18,9 +18,11 @@ mod channel;
 pub use channel::supports_fast_channel;
 pub mod connectivity;
 pub mod crud;
+pub mod directory;
 pub mod local_ollama;
 pub mod models_catalog;
 mod transaction;
+pub use transaction::require_direct_writer;
 #[cfg(test)]
 mod wave1a_tests;
 pub(crate) use binding::ModelBinding;
