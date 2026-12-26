@@ -210,7 +210,7 @@ pub fn sidebar_footer_tools(
         .px(px(SIDEBAR_GUTTER))
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(1.0))
         .flex_shrink_0()
         .child(
             crate::ui::controls::PeerButton::ghost(theme, strings.settings)
