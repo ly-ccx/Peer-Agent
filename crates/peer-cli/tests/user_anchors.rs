@@ -131,10 +131,13 @@ async fn native_host_preserves_raw_spawn_anchor_and_denies_ordinary_wake_spawn()
                 .filter(|p| p.is_active() && p.workspace_id == w)
                 .and_then(|p| p.registration_id)
         })
-        .read(workspace_id, |tx| {
-            tx.unwrap()
-                .foreground_tool_steps(None, &[format!("tool-result://{call}")])
-        })
+        .require(
+            workspace_id,
+            peer_store::matter::MatterQuery::foreground_steps(
+                None,
+                &[format!("tool-result://{call}")],
+            ),
+        )
         .unwrap();
     assert_eq!(evidence.len(), 1);
     let (logical, _, _, step) = &evidence[0];

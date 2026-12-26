@@ -434,7 +434,7 @@ mod tests {
         begin_erasure(db.erasure_connection(), &token(&scope, &reference.id)).unwrap();
         drop(db);
         assert!(matches!(
-            store.read("test", |_| Ok::<_, MatterStoreError>(())),
+            store.query("test", MatterQuery::counts()),
             Err(MatterStoreError::ErasurePending)
         ));
         store.resume_memory_erasure().unwrap();
@@ -443,19 +443,21 @@ mod tests {
         assert_eq!(receipt.domain, "matter");
         assert_eq!(receipt.affected_count, 1);
         store
-            .read("test", |read| -> MatterStoreResult<()> {
-                let reader = read.unwrap();
-                assert!(!reader.get("matter")?.to_string().contains(marker));
-                assert!(reader.memory_refs()?.is_empty());
-                assert!(!reader.activities("matter", 0, 10)?[0].body.contains(marker));
-                let payload: String = reader.db.query_row(
-                    "SELECT payload_json FROM memory_delivery_candidates WHERE state='unknown'",
-                    [],
-                    |r| r.get(0),
-                )?;
-                assert!(!payload.contains(marker));
-                Ok(())
-            })
+            .require(
+                "test",
+                MatterQuery::new(move |reader| {
+                    assert!(!reader.get("matter")?.to_string().contains(marker));
+                    assert!(reader.memory_refs()?.is_empty());
+                    assert!(!reader.activities("matter", 0, 10)?[0].body.contains(marker));
+                    let payload: String = reader.db.query_row(
+                        "SELECT payload_json FROM memory_delivery_candidates WHERE state='unknown'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    assert!(!payload.contains(marker));
+                    Ok(())
+                }),
+            )
             .unwrap();
         let original = reference.clone();
         assert!(matches!(

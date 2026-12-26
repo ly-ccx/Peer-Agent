@@ -324,6 +324,7 @@ impl RoPool {
             .map_err(unavailable)?
     }
 
+    #[cfg(test)]
     pub(super) fn compat<T>(
         &self,
         bot: Option<&str>,

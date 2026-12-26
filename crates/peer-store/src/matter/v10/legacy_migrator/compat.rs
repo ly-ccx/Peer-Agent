@@ -241,54 +241,6 @@ impl MatterStore {
         }
         outcome.ok_or(E::Unavailable)?
     }
-    pub(in crate::matter) fn read_ro_pool<T, X: From<E>>(
-        &self,
-        scope: &str,
-        query: impl FnOnce(Option<&MatterRead<'_>>) -> std::result::Result<T, X>,
-    ) -> std::result::Result<T, X> {
-        let home = self.home()?;
-        let bot = match self.registration {
-            Some(lookup) => match lookup(home, scope) {
-                Some(id) => Some(id),
-                None => {
-                    super::actor::read_compat_existing(home, None, |conn| {
-                        erasure::check_pending(conn).map_err(|_| super::actor::ActorError {
-                            kind: super::actor::ActorErrorKind::Fenced,
-                            message: "erasure_pending".into(),
-                        })
-                    })
-                    .map_err(|_| E::Unavailable)?;
-                    return query(None);
-                }
-            },
-            None => None,
-        };
-        let mut out: Option<std::result::Result<T, X>> = None;
-        let actor_res = super::actor::read_compat_existing(home, bot.as_deref(), |conn| {
-            let res: std::result::Result<T, X> = (|| {
-                let tx = conn.unchecked_transaction().map_err(E::from)?;
-                super::version(&tx).map_err(local)?;
-                erasure::check_pending(&tx)?;
-                query(Some(&MatterRead {
-                    scope,
-                    version: 10,
-                    db: &tx,
-                }))
-            })();
-            out = Some(res);
-            Ok(())
-        });
-        if let Err(err) = actor_res {
-            return Err(match err.kind {
-                super::actor::ActorErrorKind::Busy | super::actor::ActorErrorKind::Locked => {
-                    E::Busy
-                }
-                _ => E::Unavailable,
-            }
-            .into());
-        }
-        out.ok_or(E::Unavailable)?
-    }
 }
 impl MatterKernelV10 {
     pub(in crate::matter) fn bus_receipt<T>(

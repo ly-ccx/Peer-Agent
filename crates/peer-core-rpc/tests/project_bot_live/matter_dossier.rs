@@ -1275,7 +1275,10 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
     });
     let available = || {
         store
-            .read(scope, |r| r.unwrap().task_tool_steps(&id, &refs))
+            .require(
+                scope,
+                peer_store::matter::MatterQuery::foreground_steps(Some(&id), &refs),
+            )
             .is_ok_and(|v| v.len() == 1)
     };
     assert!(available());
@@ -2391,7 +2394,10 @@ async fn verify_worker_matter_delivery(git_workspace: bool, use_roster: bool) {
         assert!(!assignment.contains("absolutePath") && !assignment.contains(".peer-agent"));
         let events = service.collaboration_events(scope, id, 0, 100).unwrap();
         let open = store
-            .read(scope, |read| read.unwrap().open_collaboration_events(id))
+            .require(
+                scope,
+                peer_store::matter::MatterQuery::open_collaboration_events(id),
+            )
             .unwrap();
         let submissions: Vec<_> = events["events"]
             .as_array()

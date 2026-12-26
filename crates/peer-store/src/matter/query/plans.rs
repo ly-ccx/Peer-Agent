@@ -17,6 +17,9 @@ macro_rules! operations {
 }
 
 operations! {
+    counts(;) -> (u64,u64);
+    bot_wakes(;) -> Vec<Value>;
+    armed_waits(; limit: usize) -> Vec<EventWait>;
     last_cancelled_run(id: &str; ) -> Option<String>;
     cited_gate_reply(id: &str, gate: &str, activity: &str; ) -> Option<String>;
     open_collaboration_events(id: &str;) -> Vec<Value>;
@@ -215,6 +218,17 @@ impl MatterQuery<Option<OutboxIntent>> {
                     .as_str()
                     .ok_or(E::Invalid)?,
             )
+        })
+    }
+}
+
+impl MatterQuery<Option<(String, i64)>> {
+    pub fn turn_completion(bot: &str) -> Self {
+        let bot = bot.to_owned();
+        Self::new(move |r| {
+            r.bot_turn_presence(&bot)
+                .map(|v| v.2)
+                .map_err(|e| if e.is_busy() { E::Busy } else { E::Unavailable })
         })
     }
 }

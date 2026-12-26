@@ -1387,7 +1387,10 @@ fn adr160_worker_and_worktree_daemon_g04() {
     );
     assert_unused_operation(&home, &entry.workspace_id, "abandon");
     let current = peer_store::matter::MatterStore::new(&home)
-        .read(&entry.workspace_id, |r| r.unwrap().get(id))
+        .require(
+            &entry.workspace_id,
+            peer_store::matter::MatterQuery::get(id),
+        )
         .unwrap();
     for (v, code) in [
         (revision, "VERSION_CONFLICT"),
@@ -1678,7 +1681,10 @@ fn adr160_trusted_webhook_daemon_verifies_and_rejects_replays() {
     assert_eq!(show()["status"], "fired");
     assert!(post(sig.trim()).starts_with("HTTP/1.1 409"));
     let wakes = peer_store::matter::MatterStore::new(&home)
-        .read(&entry.workspace_id, |read| read.unwrap().bot_wakes())
+        .require(
+            &entry.workspace_id,
+            peer_store::matter::MatterQuery::bot_wakes(),
+        )
         .unwrap();
     assert_eq!(wakes.len(), 1);
     assert_eq!(wakes[0]["kind"], "wait_fired");

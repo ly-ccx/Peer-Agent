@@ -1049,7 +1049,10 @@ async fn handoff_rpc_active_matter_repair_spawns_worker_only_when_promoted() {
         assert_repair_request(worker_posts[0], &json!(&session_id), &before, &home);
         let store = peer_store::matter::MatterStore::new(&home);
         let epoch1 = store
-            .read(&ws, |r| r.unwrap().run(&matter_id, &session_id, 1))
+            .require(
+                &ws,
+                peer_store::matter::MatterQuery::run(&matter_id, &session_id, 1),
+            )
             .unwrap();
         assert_eq!(epoch1["followUpEpoch"], 1);
     }
@@ -1088,7 +1091,10 @@ async fn handoff_rpc_active_matter_repair_spawns_worker_only_when_promoted() {
         assert!(posts.lock().await.is_empty());
         let store = peer_store::matter::MatterStore::new(&home);
         let rows = store
-            .read(&ws, |r| r.unwrap().runs(&matter_id, 0, 10, false))
+            .require(
+                &ws,
+                peer_store::matter::MatterQuery::runs(&matter_id, 0, 10, false),
+            )
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["sessionId"], session_id);

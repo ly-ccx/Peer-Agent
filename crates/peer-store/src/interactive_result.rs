@@ -69,10 +69,10 @@ fn profile_identity(home: &Path, owner: &InteractiveOwner) -> Option<files::File
         Some(id) => {
             let bot = id.as_str().filter(|id| !id.is_empty())?;
             crate::matter::MatterStore::new(home)
-                .read(&owner.workspace_id, |read| {
-                    read.ok_or(crate::matter::MatterStoreError::NotFound)?
-                        .is_registered_parent(bot, &owner.conversation_id)
-                })
+                .require(
+                    &owner.workspace_id,
+                    crate::matter::MatterQuery::is_registered_parent(bot, &owner.conversation_id),
+                )
                 .ok()?
         }
     };

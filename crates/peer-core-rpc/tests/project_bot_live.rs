@@ -6115,9 +6115,10 @@ async fn adr160_restart_reconciles_reaped_worker_and_owner_review_replays_proof(
     let store = peer_store::matter::MatterStore::new(&home);
     tokio::time::timeout(Duration::from_secs(10), async {
         while store
-            .read(&ws_id, |r| {
-                r.unwrap().has_unreconciled_fence(&spawned.session_id)
-            })
+            .require(
+                &ws_id,
+                peer_store::matter::MatterQuery::has_unreconciled_fence(&spawned.session_id),
+            )
             .unwrap()
         {
             tokio::time::sleep(Duration::from_millis(50)).await;

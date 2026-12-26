@@ -341,23 +341,6 @@ impl MatterStore {
         Ok(Some(LegacyConnection { db, _guard: guard }))
     }
 
-    /// Run a scope-bound snapshot. A missing database represents an empty inventory.
-    pub fn read<T, E: From<MatterStoreError>>(
-        &self,
-        scope: &str,
-        query: impl FnOnce(Option<&MatterRead<'_>>) -> Result<T, E>,
-    ) -> Result<T, E> {
-        let request = self.read_source()?;
-        let _limit = crate::ReadDeadline::enter(request.deadline);
-        let value = if request.present {
-            self.read_ro_pool(scope, query)?
-        } else {
-            query(None)?
-        };
-        request.check(self)?;
-        Ok(value)
-    }
-
     /// Use SQLite's cross-process writer lock for sequence allocation, CAS,
     /// idempotency and all changes attached to one operation.
     pub fn mutate<E: From<MatterStoreError>>(
@@ -1892,11 +1875,8 @@ mod tests {
         let mut store = live(dir.path(), &["scope"]);
         create(&store, "mine", "create").unwrap();
         store.begin_read_request().unwrap();
-        let get = |scope: &str| {
-            store.read(scope, |read| {
-                read.unwrap().list(MatterGroup::Active, None, 10)
-            })
-        };
+        let get =
+            |scope: &str| store.require(scope, MatterQuery::first_page(MatterGroup::Active, 10));
         assert!(get("other").unwrap().is_empty());
         assert_eq!(get("scope").unwrap().len(), 1);
         let writer = Connection::open(&store.path).unwrap();
@@ -1932,8 +1912,9 @@ mod tests {
         let store = MatterStore::new(home.path());
         assert!(
             store
-                .read("scope", |db| Ok::<_, MatterStoreError>(db.is_none()))
+                .query("scope", MatterQuery::counts())
                 .unwrap()
+                .is_none()
         );
         assert!(!home.path().join(MATTER_DATABASE).exists());
         let store = live(home.path(), &["scope"]);
@@ -1997,15 +1978,17 @@ mod tests {
             create(&store, &format!("matter-{number}"), &format!("op-{number}")).unwrap();
         }
         store
-            .read("scope", |read| {
-                let read = read.unwrap();
-                let first = read.activity_targets(0, 100)?;
-                assert_eq!(first.len(), 100);
-                let second = read.activity_targets(first.last().unwrap().1, 100)?;
-                assert_eq!(second, vec![("matter-101".to_owned(), 101)]);
-                assert!(read.activity_targets(second[0].1, 100)?.is_empty());
-                Ok::<_, MatterStoreError>(())
-            })
+            .require(
+                "scope",
+                MatterQuery::new(|read| {
+                    let first = read.activity_targets(0, 100)?;
+                    assert_eq!(first.len(), 100);
+                    let second = read.activity_targets(first.last().unwrap().1, 100)?;
+                    assert_eq!(second, vec![("matter-101".to_owned(), 101)]);
+                    assert!(read.activity_targets(second[0].1, 100)?.is_empty());
+                    Ok::<_, MatterStoreError>(())
+                }),
+            )
             .unwrap();
     }
 

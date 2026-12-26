@@ -389,7 +389,7 @@ proptest! {
 // through the store against an independent copy for each generated case.
 #[test]
 fn property_io_five_plus_one_counts_unique_matter() {
-    use peer_store::matter::{MATTER_DATABASE, MatterGroup, MatterStore, MatterStoreError};
+    use peer_store::matter::{MATTER_DATABASE, MatterGroup, MatterQuery, MatterStore};
     use peer_store::{HostIdentity, HostLeaseStore, HostSurface, matter::v10::MatterKernelV10};
     const BOT: &str = "a9b31a2e-96eb-45cc-959f-c496ed78c292";
     let admit = |home: &std::path::Path| {
@@ -448,16 +448,7 @@ fn property_io_five_plus_one_counts_unique_matter() {
         let mut unique: std::collections::BTreeSet<_> = ids.into_iter().collect();
         let existed = !unique.insert(sixth);
         prop_assert_eq!(create(home.path(), sixth).replay, existed);
-        let (counts, preview, full) = store(home.path())
-            .read("scope", |read| {
-                let read = read.unwrap();
-                Ok::<_, MatterStoreError>((
-                    read.counts()?,
-                    read.list(MatterGroup::Active, None, 5)?,
-                    read.list(MatterGroup::Active, None, 6)?,
-                ))
-            })
-            .unwrap();
+        let ((counts,preview),full)=store(home.path()).require("scope",MatterQuery::counts().and(MatterQuery::first_page(MatterGroup::Active,5)).and(MatterQuery::first_page(MatterGroup::Active,6))).unwrap();
         let expected: Vec<_> = unique.iter().rev().copied().collect();
         let observed: Vec<_> = full
             .iter()

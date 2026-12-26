@@ -34,24 +34,6 @@ impl MatterService {
             .ok_or(MatterStoreError::NotFound.into())
     }
 
-    pub(super) fn read<T>(
-        &self,
-        scope: &str,
-        query: impl FnOnce(Option<&MatterRead<'_>>) -> Result<T>,
-    ) -> Result<T> {
-        self.store.read(scope, |read| {
-            if let Some(read) = read {
-                let refs = read.memory_refs()?;
-                self.admits_memory(&refs)?;
-                let result = query(Some(read))?;
-                self.admits_memory(&refs)?;
-                Ok(result)
-            } else {
-                query(None)
-            }
-        })
-    }
-
     pub(crate) fn bind_worker_memory(
         &self,
         scope: &str,

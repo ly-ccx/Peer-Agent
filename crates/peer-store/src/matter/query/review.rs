@@ -382,3 +382,13 @@ impl MatterQuery<Vec<Review>> {
         })
     }
 }
+
+impl MatterQuery<Steps> {
+    /// Private inputs to the existing host evidence projector, scoped to
+    /// the registered caller, generation, matter and requested references.
+    pub fn foreground_steps(id: Option<&str>, refs: &[String]) -> Self {
+        let id = id.map(str::to_owned);
+        let refs = refs.to_vec();
+        Self::new(move |r| r.foreground_tool_steps(id.as_deref(), &refs))
+    }
+}

@@ -479,10 +479,10 @@ fn quiet_wait_windows_are_scoped_half_open_and_limited() {
             Ok(())
         })
         .unwrap();
-    store
-        .read::<_, MatterStoreError>("other", |db| {
-            assert!(db.unwrap().armed_waits(1)?.is_empty());
-            Ok(())
-        })
-        .unwrap();
+    assert!(
+        store
+            .require("other", super::MatterQuery::armed_waits(1))
+            .unwrap()
+            .is_empty()
+    );
 }

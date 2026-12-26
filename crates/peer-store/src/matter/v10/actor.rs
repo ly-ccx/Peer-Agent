@@ -1588,10 +1588,3 @@ pub(super) fn all_logical(home: &Path) -> super::Result<Arc<LogicalMap>> {
     }
     Ok(observed)
 }
-pub(super) fn read_compat_existing<T>(
-    home: &Path,
-    bot: Option<&str>,
-    f: impl FnOnce(&Connection) -> Result<T, ActorError>,
-) -> Result<T, ActorError> {
-    RoPool::existing(home)?.compat(bot, f)
-}

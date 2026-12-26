@@ -904,11 +904,9 @@ mod tests {
                 .1
                 .2;
             let direct = MatterStore::new(home.path())
-                .read::<_, MatterStoreError>(w, |r| {
-                    Ok(r.and_then(|r| r.bot_turn_presence(bot).ok())
-                        .and_then(|v| v.2))
-                })
-                .unwrap();
+                .query(w, MatterQuery::turn_completion(bot))
+                .unwrap()
+                .flatten();
             assert_eq!(cached, direct);
             cached
         };

@@ -229,10 +229,7 @@ proptest! {
         );
         prop_assert!(rejected);
         let (edited, other) = again
-            .read("scope", |r| {
-                let r = r.unwrap();
-                Ok::<_, MatterStoreError>((r.get(id)?, r.get(ids[1 - selected])?))
-            })
+            .require("scope",peer_store::matter::MatterQuery::get(id).and(peer_store::matter::MatterQuery::get(ids[1-selected])))
             .unwrap();
         prop_assert_eq!(edited, updated.receipt);
         prop_assert_eq!(&other["revision"], &json!(1));

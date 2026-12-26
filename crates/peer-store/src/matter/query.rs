@@ -41,16 +41,6 @@ fn budget() -> MatterStoreResult<()> {
     }
     Ok(())
 }
-impl ReadRequest {
-    // Checked inside the bounded execution, including the missing-file case.
-    pub(super) fn check(&self, store: &MatterStore) -> MatterStoreResult<()> {
-        budget()?;
-        if store.present(&self.pool)? != self.present {
-            return Err(E::Unavailable);
-        }
-        budget()
-    }
-}
 type Principal = Option<(Option<String>, Option<crate::files::FileIdentity>)>;
 type MemoryCheck<X> = fn(&Path, &[MemoryRef]) -> Result<(), X>;
 
