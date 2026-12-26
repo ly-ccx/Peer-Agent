@@ -2170,7 +2170,7 @@ fn prepare_decision(s: &mut crate::state::RuntimeSnapshot, suite: &str) {
     }
 }
 
-fn prepare_r41_scrubber(s: &mut crate::state::RuntimeSnapshot) {
+pub(super) fn prepare_r41_scrubber(s: &mut crate::state::RuntimeSnapshot) {
     let ws = s.bots[0].workspace_id.clone();
     let mut rows = Vec::new();
     let prompts = [

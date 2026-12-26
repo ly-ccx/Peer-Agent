@@ -495,6 +495,7 @@ fn run_silent_perf_probe() -> ExitCode {
 
 mod composer_capture;
 mod regression_capture;
+mod scrubber_capture;
 mod startup_probe;
 pub(crate) use regression_capture::r45_usage_activity_fixture;
 
@@ -528,7 +529,8 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
             s.last_error = Some("暂时无法连接本地服务，请稍后重试。".into());
         });
     }
-    if !boot {
+    let rail_order = scrubber_capture::order();
+    if !boot && rail_order.is_none() {
         bridge.start_core_worker();
     }
 
@@ -565,6 +567,21 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
     glass.addSubview(&view);
+    if let Some(order) = rail_order {
+        let host = scrubber_capture::Host {
+            app: &app,
+            window: &window,
+            glass: &glass,
+            view: &view,
+            dir: capture_dir,
+            bridge: &bridge,
+        };
+        host.prepare();
+        surface.load(platform::App::Rust(ui::root()));
+        host.run(order);
+        surface.stop();
+        return ExitCode::SUCCESS;
+    }
     surface.load(platform::App::Rust(ui::root()));
 
     // Opt-in isolated offscreen observation. Keep the same monotonic stderr
@@ -1498,6 +1515,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     let mut any_focused = false;
     let mut any_active = false;
     let mut shots_json = serde_json::Map::new();
+    let mut incomplete_preset = false;
 
     for spec in &specs {
         if surfaces {
@@ -1971,6 +1989,12 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        if capture_suite == "r41-scrubber-search-active"
+            && !scrubber_capture::check_preset(&out_path, spec.theme)
+        {
+            eprintln!("{}: incomplete preset search pixels", spec.key);
+            incomplete_preset = true;
+        }
         if capture_suite == "tahoe-workpanel-expanded" {
             assert!(composer_capture::operate(&view, &window, "还原分栏"));
             pump_run_loop(&app, Duration::from_millis(250));
@@ -2054,5 +2078,9 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
 
     surface.stop();
     bridge.shutdown_blocking(true, Duration::from_secs(5));
-    ExitCode::SUCCESS
+    if incomplete_preset {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
