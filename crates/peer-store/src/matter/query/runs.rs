@@ -88,3 +88,55 @@ impl MatterRead<'_> {
         Ok(matched)
     }
 }
+
+type SidebarRow = (String, Value, bool, Vec<Value>);
+impl MatterQuery<Vec<SidebarRow>> {
+    pub fn sidebar(ids: Vec<String>) -> Self {
+        Self::new(move |r| {
+            let mut rows = Vec::with_capacity(ids.len());
+            for id in ids {
+                let doc = match r.get(&id) {
+                    Ok(doc) => doc,
+                    Err(E::NotFound) => continue,
+                    Err(e) => return Err(e),
+                };
+                let gate = r.open_gate(&id)?.is_some();
+                let runs = r.runs(&id, 0, 50, false)?;
+                rows.push((id, doc, gate, runs));
+            }
+            Ok(rows)
+        })
+    }
+}
+impl MatterQuery<Vec<Value>> {
+    pub fn cleanup_runs(
+        matter: &str,
+        legacy: Option<Option<String>>,
+        preferred: Vec<(String, Option<String>)>,
+    ) -> Self {
+        let matter = matter.to_owned();
+        Self::new(move |r| {
+            if let Some(expected) = legacy
+                && r.last_cancelled_run(&matter)? != expected
+            {
+                return Err(E::Unavailable);
+            }
+            let mut runs = vec![];
+            for (id, session) in preferred {
+                runs.push(
+                    r.run_by_identity(&matter, &id, session.as_deref())?
+                        .unwrap_or_else(|| serde_json::json!({"runId":id})),
+                );
+            }
+            for offset in (0..).step_by(100) {
+                let page = r.runs(&matter, offset, 100, false)?;
+                let last = page.len() < 100;
+                runs.extend(page);
+                if last {
+                    break;
+                }
+            }
+            Ok(runs)
+        })
+    }
+}

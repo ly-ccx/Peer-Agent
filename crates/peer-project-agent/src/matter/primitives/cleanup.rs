@@ -48,38 +48,36 @@ impl MatterService {
         active_run: Option<&str>,
         doc: &Value,
     ) -> Result<Vec<Value>> {
-        Ok(self.store.read(scope, |read| {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            let legacy = if doc["cancelledRunId"].is_null() {
-                read.last_cancelled_run(matter_id)?
-            } else {
-                None
-            };
-            let preferred = [
-                active_run,
-                doc["cancelCleanupRunId"].as_str(),
-                doc["cancelledRunId"].as_str().or(legacy.as_deref()),
-            ];
-            let mut runs = Vec::new();
-            for id in preferred.into_iter().flatten() {
-                let meta = self.meta(matter_id, id);
-                let legacy_session = (meta["runId"].as_str() == Some(id))
-                    .then(|| meta["sessionId"].as_str())
-                    .flatten();
-                let row = read.run_by_identity(matter_id, id, legacy_session)?;
-                runs.push(row.unwrap_or_else(|| json!({"runId":id})));
-            }
-            const PAGE_SIZE: u32 = 100;
-            for offset in (0..).step_by(PAGE_SIZE as usize) {
-                let page = read.runs(matter_id, offset, PAGE_SIZE, false)?;
-                let last_page = page.len() < PAGE_SIZE as usize;
-                runs.extend(page);
-                if last_page {
-                    break;
-                }
-            }
-            Ok::<_, MatterStoreError>(runs)
-        })?)
+        use peer_store::matter::MatterQuery;
+        let mut store = self.store.clone();
+        store.begin_read_request()?;
+        // Discover only the legacy key. Recheck it with the full page after
+        // reading the optional file hint outside the SQLite transaction.
+        let legacy = doc["cancelledRunId"]
+            .is_null()
+            .then(|| store.require(scope, MatterQuery::last_cancelled_run(matter_id)))
+            .transpose()?;
+        let preferred = [
+            active_run,
+            doc["cancelCleanupRunId"].as_str(),
+            doc["cancelledRunId"]
+                .as_str()
+                .or_else(|| legacy.as_ref()?.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|id| {
+            let meta = self.meta(matter_id, id);
+            let session = (meta["runId"].as_str() == Some(id))
+                .then(|| meta["sessionId"].as_str().map(str::to_owned))
+                .flatten();
+            (id.to_owned(), session)
+        })
+        .collect();
+        Ok(store.require(
+            scope,
+            MatterQuery::cleanup_runs(matter_id, legacy, preferred),
+        )?)
     }
 
     pub(super) fn cleanup_worktrees(

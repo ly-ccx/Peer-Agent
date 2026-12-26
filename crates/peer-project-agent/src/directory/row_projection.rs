@@ -7,7 +7,7 @@ impl BotDirectory {
         facts: LogicalSummary,
         sessions: &HashMap<String, Vec<BotListSession>>,
         now: i64,
-    ) -> (BotRowProjection, Vec<Value>) {
+    ) -> Result<(BotRowProjection, Vec<Value>), ProjectError> {
         profile.active_conversation_id = facts.logical.clone();
         let preview = last_summary_message(&facts.messages);
         let mut row = self.project_row_with_preview(
@@ -16,10 +16,10 @@ impl BotDirectory {
             preview.as_ref(),
             sessions,
             now,
-        );
+        )?;
         row.item.active_runtime_binding = facts.runtime;
         row.item.logical_conversation_id = facts.logical;
-        (row, facts.messages)
+        Ok((row, facts.messages))
     }
     pub(super) fn project_row(
         &self,
@@ -27,7 +27,7 @@ impl BotDirectory {
         messages: &[Value],
         sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
         now_ms: i64,
-    ) -> BotRowProjection {
+    ) -> Result<BotRowProjection, ProjectError> {
         let profile = self.presented_profile(profile);
         let last_msg = last_summary_message(messages);
         self.project_row_with_preview(
@@ -46,7 +46,7 @@ impl BotDirectory {
         last_msg: Option<&BotListMessage>,
         sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
         now_ms: i64,
-    ) -> BotRowProjection {
+    ) -> Result<BotRowProjection, ProjectError> {
         self.project_row_inputs(
             profile,
             messages,
@@ -118,7 +118,7 @@ impl BotDirectory {
         sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
         now_ms: i64,
         row_cache: Option<&Mutex<Option<CachedBotRow>>>,
-    ) -> BotRowProjection {
+    ) -> Result<BotRowProjection, ProjectError> {
         let workspace_id = profile.workspace_id.clone();
         let sessions = sessions_by_workspace
             .get(&workspace_id)
@@ -176,13 +176,16 @@ impl BotDirectory {
             .registration_id
             .as_ref()
             .and(profile.active_conversation_id.clone());
-        let mut cache = row_cache.map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
         let active_workers = super::list_projection::build_active_workers(
             &self.data_home,
             &workspace_id,
             sessions,
             now_ms,
-        );
+        )?;
+        if peer_store::ReadDeadline::expired() {
+            return Err(ProjectError::code("ROSTER_UNAVAILABLE"));
+        }
+        let mut cache = row_cache.map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(previous) = cache.as_deref().and_then(Option::as_ref)
             && logical.is_none()
             && previous.row.item.logical_conversation_id.is_none()
@@ -194,7 +197,7 @@ impl BotDirectory {
             let mut row = previous.row.clone();
             row.item.active_runtime_binding = active_runtime_binding;
             row.item.active_workers = active_workers;
-            return row;
+            return Ok(row);
         }
         let mut item =
             project_bot_list_item(profile, last_msg, sessions, &attention, cursor.as_deref());
@@ -223,6 +226,6 @@ impl BotDirectory {
                 });
             }
         }
-        row
+        Ok(row)
     }
 }

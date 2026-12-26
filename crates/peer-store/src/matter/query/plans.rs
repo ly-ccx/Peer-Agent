@@ -17,6 +17,11 @@ macro_rules! operations {
 }
 
 operations! {
+    last_cancelled_run(id: &str; ) -> Option<String>;
+    cited_gate_reply(id: &str, gate: &str, activity: &str; ) -> Option<String>;
+    open_collaboration_events(id: &str;) -> Vec<Value>;
+    require_never_dispatched(id: &str;) -> ();
+    recent_activities(id: &str; limit:u32) -> Vec<Activity>;
     latest_matter_artifacts(id: &str; ) -> Vec<MatterArtifactRecord>;
     presentation_records(id: &str; ) -> Option<v10::MatterPresentationRecords>;
     live_runs_for_session(id: &str, session: &str; ) -> Vec<Value>;

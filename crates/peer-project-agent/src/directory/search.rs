@@ -130,6 +130,7 @@ impl DirectorySearch {
                 directory.project_row_with_preview((*profile).clone(), &[], None, sessions, now_ms)
             };
 
+            let Ok(row) = row else { continue };
             let stamp = BotText {
                 title: row.item.profile.display_name.clone(),
                 preview: row.item.preview.clone(),

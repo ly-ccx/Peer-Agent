@@ -230,63 +230,57 @@ fn load_matter_sidebar_info(
     data_home: &std::path::Path,
     workspace_id: &str,
     matter_ids: &[String],
-) -> HashMap<String, MatterSidebarInfo> {
+) -> Result<HashMap<String, MatterSidebarInfo>, ProjectError> {
     let mut map = HashMap::new();
     if matter_ids.is_empty() {
-        return map;
+        return Ok(map);
     }
-    let store = peer_store::matter::MatterStore::new(data_home);
-    let _: std::result::Result<(), peer_store::matter::MatterStoreError> =
-        store.read(workspace_id, |read| {
-            let Some(read) = read else {
-                return Ok(());
-            };
-            for mid in matter_ids {
-                if let Ok(doc) = read.get(mid) {
-                    let status = doc["status"].as_str().unwrap_or("");
-                    let terminal = matches!(status, "delivered" | "cancelled" | "paused");
-                    let has_open_gate = doc["openGate"].is_object() && !doc["openGate"].is_null()
-                        || doc["needsYouDecision"].is_object()
-                            && !doc["needsYouDecision"].is_null()
-                        || read.open_gate(mid).ok().flatten().is_some();
-                    let needs_you = doc["needsYou"] == true || has_open_gate;
-                    let number = doc["number"].as_u64().and_then(|n| u32::try_from(n).ok());
-                    let title = doc["title"].as_str().map(str::to_owned);
-                    let runs = read.runs(mid, 0, 50, false).unwrap_or_default();
-                    let mut inactive_run_ids = HashSet::new();
-                    for run in &runs {
-                        if !peer_state_kernel::is_live_run_state(
-                            run["state"].as_str(),
-                            run["hostStatus"].as_str(),
-                        ) {
-                            if let Some(rid) = run["runId"].as_str() {
-                                inactive_run_ids.insert(rid.to_owned());
-                            }
-                            if let Some(sid) = run["sessionId"].as_str() {
-                                inactive_run_ids.insert(sid.to_owned());
-                            }
-                        }
-                    }
-                    let run_count = runs.len();
-                    map.insert(
-                        mid.clone(),
-                        MatterSidebarInfo {
-                            number,
-                            terminal,
-                            needs_you,
-                            has_open_gate,
-                            title,
-                            run_count: run_count.max(1),
-                            inactive_run_ids,
-                        },
-                    );
+    let facts = peer_store::matter::MatterStore::new(data_home)
+        .query(
+            workspace_id,
+            peer_store::matter::MatterQuery::sidebar(matter_ids.to_owned()),
+        )
+        .map_err(|_| ProjectError::code("ROSTER_UNAVAILABLE"))?;
+    for (mid, doc, gate, runs) in facts.unwrap_or_default() {
+        let status = doc["status"].as_str().unwrap_or("");
+        let terminal = matches!(status, "delivered" | "cancelled" | "paused");
+        let has_open_gate = doc["openGate"].is_object() && !doc["openGate"].is_null()
+            || doc["needsYouDecision"].is_object() && !doc["needsYouDecision"].is_null()
+            || gate;
+        let needs_you = doc["needsYou"] == true || has_open_gate;
+        let number = doc["number"].as_u64().and_then(|n| u32::try_from(n).ok());
+        let title = doc["title"].as_str().map(str::to_owned);
+
+        let mut inactive_run_ids = HashSet::new();
+        for run in &runs {
+            if !peer_state_kernel::is_live_run_state(
+                run["state"].as_str(),
+                run["hostStatus"].as_str(),
+            ) {
+                if let Some(rid) = run["runId"].as_str() {
+                    inactive_run_ids.insert(rid.to_owned());
+                }
+                if let Some(sid) = run["sessionId"].as_str() {
+                    inactive_run_ids.insert(sid.to_owned());
                 }
             }
-            Ok(())
-        });
-    map
+        }
+        let run_count = runs.len();
+        map.insert(
+            mid,
+            MatterSidebarInfo {
+                number,
+                terminal,
+                needs_you,
+                has_open_gate,
+                title,
+                run_count: run_count.max(1),
+                inactive_run_ids,
+            },
+        );
+    }
+    Ok(map)
 }
-
 /// Build the live left-sidebar `activeWorkers` list for one Bot workspace.
 /// Zero SQLite overhead when a Bot has no candidate live sub-worker sessions.
 pub fn build_active_workers(
@@ -294,7 +288,7 @@ pub fn build_active_workers(
     workspace_id: &str,
     sessions: &[BotListSession],
     now_ms: i64,
-) -> Vec<ActiveWorkerRow> {
+) -> Result<Vec<ActiveWorkerRow>, ProjectError> {
     let candidates: Vec<&BotListSession> = sessions
         .iter()
         .filter(|s| {
@@ -302,7 +296,7 @@ pub fn build_active_workers(
         })
         .collect();
     if candidates.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut matter_ids = Vec::new();
@@ -314,7 +308,7 @@ pub fn build_active_workers(
             matter_ids.push(mid.clone());
         }
     }
-    let matter_map = load_matter_sidebar_info(data_home, workspace_id, &matter_ids);
+    let matter_map = load_matter_sidebar_info(data_home, workspace_id, &matter_ids)?;
 
     let mut rows = Vec::with_capacity(candidates.len());
     for s in candidates {
@@ -395,7 +389,7 @@ pub fn build_active_workers(
             })
             .then_with(|| b.run_id.cmp(&a.run_id))
     });
-    rows
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -499,7 +493,8 @@ mod item735_sidebar_tests {
             "ws-a",
             &[sess],
             parse_iso_ms("2026-12-24T01:01:18Z").unwrap(),
-        );
+        )
+        .unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].is_standalone);
         assert_eq!(rows[0].matter_id, None);

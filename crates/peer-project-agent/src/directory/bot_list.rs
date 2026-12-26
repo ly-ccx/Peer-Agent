@@ -140,7 +140,7 @@ impl BotDirectory {
         for (profile, facts) in profiles {
             if let Some(facts) = facts {
                 rows.push(
-                    self.summary_row(profile, facts, sessions_by_workspace, now_ms)
+                    self.summary_row(profile, facts, sessions_by_workspace, now_ms)?
                         .0,
                 );
                 continue;
@@ -198,7 +198,7 @@ impl BotDirectory {
                 sessions_by_workspace,
                 now_ms,
                 Some(&facts.row),
-            ));
+            )?);
         }
         if peer_store::ReadDeadline::expired() {
             return Err(ProjectError::code("ROSTER_UNAVAILABLE"));
@@ -224,14 +224,21 @@ impl BotDirectory {
         for (profile, facts) in profiles {
             let workspace_id = profile.workspace_id.clone();
             if let Some(facts) = facts {
-                let (row, messages) =
-                    self.summary_row(profile, facts, sessions_by_workspace, now_ms);
+                let Ok((row, messages)) =
+                    self.summary_row(profile, facts, sessions_by_workspace, now_ms)
+                else {
+                    continue;
+                };
                 out.push(row);
                 observe(&workspace_id, messages);
                 continue;
             }
             let messages = self.summary_messages(&profile, &reader);
-            out.push(self.project_row(profile, &messages, sessions_by_workspace, now_ms));
+            let Ok(row) = self.project_row(profile, &messages, sessions_by_workspace, now_ms)
+            else {
+                continue;
+            };
+            out.push(row);
             observe(&workspace_id, messages);
         }
         out
@@ -325,7 +332,7 @@ impl BotDirectory {
                 facts,
                 sessions_by_workspace,
                 now_ms,
-            );
+            )?;
             snapshot.check()?;
             return Ok(BotDetail {
                 profile: row.item.profile.clone(),
@@ -359,7 +366,8 @@ impl BotDirectory {
             last_message.as_ref(),
             sessions_by_workspace,
             now_ms,
-        );
+        )?;
+        snapshot.check()?;
         Ok(BotDetail {
             item: row.item,
             path: self.workspace_path(workspace_id),
@@ -383,7 +391,7 @@ impl BotDirectory {
                 snapshot.check()?;
                 let profile = snapshot.profile;
                 return Ok(self
-                    .summary_row(profile, facts, sessions_by_workspace, now_ms)
+                    .summary_row(profile, facts, sessions_by_workspace, now_ms)?
                     .0
                     .attention);
             }
@@ -391,7 +399,7 @@ impl BotDirectory {
             snapshot.check()?;
             let profile = snapshot.profile;
             return Ok(self
-                .project_row(profile, &messages, sessions_by_workspace, now_ms)
+                .project_row(profile, &messages, sessions_by_workspace, now_ms)?
                 .attention);
         }
         Ok(self
