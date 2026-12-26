@@ -1407,21 +1407,21 @@ impl MatterService {
         scope: &str,
         id: &str,
     ) -> Result<Option<crate::vnext::projection::MatterPresentationBundle>> {
-        self.read(scope, |read| {
-            let Some(read) = read else { return Ok(None) };
-            let Some(records) = read.presentation_records(id)? else {
-                return Ok(None);
-            };
-            Ok(
+        Ok(self
+            .observe(
+                scope,
+                peer_store::matter::MatterQuery::presentation_records(id),
+            )?
+            .flatten()
+            .and_then(|records| {
                 crate::vnext::projection::build_matter_presentation_from_records_with_home(
                     &records,
                     Some(&self.home),
                     false,
                     None,
                 )
-                .ok(),
-            )
-        })
+                .ok()
+            }))
     }
 
     pub(crate) fn session_owner(
@@ -1430,20 +1430,21 @@ impl MatterService {
         session: &str,
         epoch: u64,
     ) -> Result<Option<peer_protocol::project_matter::MatterOwner>> {
-        self.read(scope, |read| {
-            let Some(read) = read else { return Ok(None) };
-            let Some(id) = read.session_owner(session)? else {
-                return Ok(None);
-            };
-            let doc = read.get(&id)?;
-            Ok(Some(peer_protocol::project_matter::MatterOwner {
-                matter_id: id.clone(),
-                matter_number: Some(doc["number"].as_u64().ok_or_else(invalid)?),
-                follow_up_epoch: epoch,
-                run_available: read.run(&id, session, epoch).is_ok()
-                    && activity::protected_history(&doc),
-            }))
-        })
+        let Some((id, doc, available)) = self
+            .observe(
+                scope,
+                peer_store::matter::MatterQuery::owner_status(session, epoch),
+            )?
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(peer_protocol::project_matter::MatterOwner {
+            matter_id: id,
+            matter_number: Some(doc["number"].as_u64().ok_or_else(invalid)?),
+            follow_up_epoch: epoch,
+            run_available: available && activity::protected_history(&doc),
+        }))
     }
 
     pub fn session_owners(
@@ -1451,15 +1452,17 @@ impl MatterService {
         scope: &str,
         session_ids: &[Value],
     ) -> Result<Vec<Option<String>>> {
-        self.read(scope, |read| {
-            session_ids
-                .iter()
-                .map(|session| match (read, session["sessionId"].as_str()) {
-                    (Some(read), Some(id)) => Ok(read.session_owner(id)?),
-                    _ => Ok(None),
-                })
-                .collect()
-        })
+        Ok(self
+            .observe(
+                scope,
+                peer_store::matter::MatterQuery::owners(
+                    session_ids
+                        .iter()
+                        .map(|session| session["sessionId"].as_str().map(str::to_owned))
+                        .collect(),
+                ),
+            )?
+            .unwrap_or_else(|| vec![None; session_ids.len()]))
     }
 
     pub(crate) fn safe_catalog(&self, scope: &str) -> Result<Value> {

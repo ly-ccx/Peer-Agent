@@ -139,16 +139,19 @@ impl WorkerSpecification {
         revision: u64,
     ) -> std::result::Result<Self, crate::ProjectError> {
         let (doc, artifact) = MatterStore::new(home)
-            .read(scope, |read| {
-                let read = read.ok_or(MatterStoreError::NotFound)?;
-                let doc = read.get(matter)?;
-                let artifact = read
-                    .latest_matter_artifacts(matter)?
-                    .into_iter()
-                    .find(|artifact| {
+            .require(
+                scope,
+                peer_store::matter::MatterQuery::get(matter).and(
+                    peer_store::matter::MatterQuery::latest_matter_artifacts(matter),
+                ),
+            )
+            .map(|(doc, artifacts)| {
+                (
+                    doc,
+                    artifacts.into_iter().find(|artifact| {
                         artifact.kind == "spec" && u64::try_from(artifact.version) == Ok(revision)
-                    });
-                Ok::<_, MatterStoreError>((doc, artifact))
+                    }),
+                )
             })
             .map_err(|_| crate::ProjectError::code("matter_worker_spec_unavailable"))?;
         let artifact = artifact
@@ -352,9 +355,15 @@ pub(super) fn duplicate_spec(
     doc: &Value,
     body: Option<&str>,
 ) -> Result<Value> {
+    duplicate_spec_from(tx.latest_matter_artifacts(matter_id(doc)?)?, doc, body)
+}
+pub(super) fn duplicate_spec_from(
+    artifacts: Vec<peer_store::matter::MatterArtifactRecord>,
+    doc: &Value,
+    body: Option<&str>,
+) -> Result<Value> {
     let revision = doc["briefRevision"].as_u64().ok_or_else(invalid)?;
-    let spec = tx
-        .latest_matter_artifacts(matter_id(doc)?)?
+    let spec = artifacts
         .into_iter()
         .find(|a| a.kind == "spec" && a.version == revision as i64)
         .ok_or(MatterError::Rejected("SOURCE_UNAVAILABLE"))?;

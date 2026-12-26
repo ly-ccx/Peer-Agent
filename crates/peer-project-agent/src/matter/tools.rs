@@ -485,13 +485,16 @@ impl MatterService {
                     authorization.group_origin.as_ref(),
                 )? && existing["matterId"].as_str() == Some(target_id.as_str())
                 {
-                    let receipt = self.read(&workspace, |read| {
-                        spec_files::duplicate_spec(
-                            read.ok_or(MatterStoreError::NotFound)?,
-                            &existing,
-                            body,
-                        )
-                    })?;
+                    let receipt = spec_files::duplicate_spec_from(
+                        self.require_query(
+                            &workspace,
+                            peer_store::matter::MatterQuery::latest_matter_artifacts(matter_id(
+                                &existing,
+                            )?),
+                        )?,
+                        &existing,
+                        body,
+                    )?;
                     let revision = receipt["revision"].as_u64().ok_or_else(invalid)?;
                     state.matter.target = Some((target_id, revision));
                     state.matter_changes.push(receipt.clone());

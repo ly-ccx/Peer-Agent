@@ -437,20 +437,7 @@ impl MatterService {
         matter_id: &str,
         session_id: &str,
     ) -> Result<Vec<Value>> {
-        const PAGE_SIZE: u32 = 100;
-        let mut matched = Vec::new();
-        for offset in (0..).step_by(PAGE_SIZE as usize) {
-            let page = read.runs(matter_id, offset, PAGE_SIZE, true)?;
-            let last_page = page.len() < PAGE_SIZE as usize;
-            matched.extend(
-                page.into_iter()
-                    .filter(|run| run["sessionId"].as_str() == Some(session_id)),
-            );
-            if last_page {
-                break;
-            }
-        }
-        Ok(matched)
+        Ok(read.live_runs_for_session(matter_id, session_id)?)
     }
 
     pub(super) fn record_supervised_run(&self, run: SupervisedRun<'_>) -> Result<Value> {

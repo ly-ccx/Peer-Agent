@@ -572,12 +572,16 @@ impl MatterService {
                 versions.brief_revision,
                 request
             ]);
-            let existing = self.read(op.scope, |r| {
-                let r = r.ok_or(MatterStoreError::NotFound)?;
-                if let Some(commit) = r.replay(op.id, &json!([op.actor.name(), fp]))? {
-                    return Ok(Some(commit));
-                }
-                let doc = checked(r, id, versions)?;
+            let (existing, checks) = self.require_query(
+                op.scope,
+                peer_store::matter::MatterQuery::dispatch_check(
+                    id,
+                    op.id,
+                    json!([op.actor.name(), fp]),
+                    versions,
+                ),
+            )?;
+            if let Some((doc, first)) = checks {
                 if !initial(&doc)
                     || t.task.as_ref().is_none_or(|(target, brief)| {
                         target != id || Some(*brief) != versions.brief_revision
@@ -585,9 +589,8 @@ impl MatterService {
                 {
                     return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
                 }
-                r.require_first_dispatch(id)?;
-                Ok(None)
-            })?;
+                first?;
+            }
             if let Some(commit) = existing {
                 if commit.receipt["run"].is_null() {
                     return Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"));

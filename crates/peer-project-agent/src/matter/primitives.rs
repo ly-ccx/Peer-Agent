@@ -241,24 +241,21 @@ pub(crate) fn auto_submit_external_bound(
         .as_u64()
         .unwrap_or_default();
     let service = MatterService::new(home);
-    let delivery = service.store.read(scope, |read| {
-        let read = read.ok_or(MatterStoreError::NotFound)?;
-        if let Some((_, token)) = authority
-            && !read.worker_run_lease_is_current(matter_id, run_id, epoch, token, now_ms())?
-        {
-            return Err(MatterError::Rejected("LEASE_REQUIRED"));
+    let delivery = match service.store.require(
+        scope,
+        peer_store::matter::MatterQuery::submission_status(
+            matter_id,
+            run_id,
+            epoch,
+            authority.map(|(_, token)| token),
+        ),
+    )? {
+        None => return Err(MatterError::Rejected("LEASE_REQUIRED")),
+        Some((true, _)) => ExternalDelivery::Submitted,
+        Some((false, question)) => {
+            question.map_or(ExternalDelivery::Missing, ExternalDelivery::WaitingForReply)
         }
-        if read.worker_submission(matter_id, run_id, epoch)?.is_some()
-            || (authority.is_none()
-                && epoch == 0
-                && read.has_matter_submission(matter_id, run_id)?)
-        {
-            return Ok(ExternalDelivery::Submitted);
-        }
-        Ok(read
-            .open_worker_question(matter_id, run_id, epoch)?
-            .map_or(ExternalDelivery::Missing, ExternalDelivery::WaitingForReply))
-    })?;
+    };
     if delivery != ExternalDelivery::Missing {
         return Ok(delivery);
     }
@@ -499,13 +496,6 @@ fn valid_run_token(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 fn file_error(error: peer_store::MatterFileError) -> MatterError {
     match error {
         peer_store::MatterFileError::TooLarge { bytes, limit } => MatterError::ArtifactTooLarge {
@@ -549,3 +539,9 @@ mod resolve;
 mod revision;
 mod run_delivery;
 mod supervised_dispatch;
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}

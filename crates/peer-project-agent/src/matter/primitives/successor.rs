@@ -458,14 +458,16 @@ impl MatterService {
                 &doc["pendingHandoff"],
             );
         }
-        let (previous_id, previous_run, live_runs) = self.read(turn.scope, |read| {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            let live_runs = read.runs(id, 0, 100, true)?;
+        let (previous_id, previous_run, live_runs) = {
+            let (live_runs, all_runs) = self.require_query(
+                turn.scope,
+                peer_store::matter::MatterQuery::runs(id, 0, 100, true)
+                    .and(peer_store::matter::MatterQuery::runs(id, 0, 100, false)),
+            )?;
             let previous_from_doc = doc["pendingHandoff"]["request"]["previous"]
                 .as_str()
                 .or_else(|| doc["activeRunId"].as_str())
                 .map(str::to_owned);
-            let all_runs = read.runs(id, 0, 100, false)?;
             let (previous_id, previous_run) = match previous_from_doc {
                 Some(active) => {
                     let matched = all_runs.into_iter().find(|run| {
@@ -482,8 +484,8 @@ impl MatterService {
                     (sid, latest)
                 }
             };
-            Ok((previous_id, previous_run, live_runs))
-        })?;
+            (previous_id, previous_run, live_runs)
+        };
         let Some(previous_id) = previous_id else {
             return Err(MatterError::Rejected("contract_missing"));
         };
@@ -514,14 +516,12 @@ impl MatterService {
             }
         }
         let meta = self.meta(id, &previous_id);
-        let previous_unknown = self.read(turn.scope, |read| {
-            let Some(read) = read else {
-                return Ok(false);
-            };
-            Ok(Self::live_runs_for_session(read, id, &previous_id)?
-                .iter()
-                .any(|run| run["state"] == "unknown"))
-        })?;
+        let previous_unknown = self
+            .observe(
+                turn.scope,
+                peer_store::matter::MatterQuery::live_runs_for_session(id, &previous_id),
+            )?
+            .is_some_and(|runs| runs.iter().any(|run| run["state"] == "unknown"));
         let any_unknown = live_runs
             .iter()
             .any(|run| run["state"] == "unknown" || run["hostStatus"] == "awaiting_outcome");
@@ -1033,19 +1033,21 @@ impl MatterService {
         let mut handoff_commit: Option<String> = None;
         if let Some(plan) = plan.as_ref() {
             let status = crate::supervisor::derive_session_status(plan);
-            let completed = status == "result_ready"
-                && self.read(turn.scope, |read| {
-                    let origin = &plan["delegationOrigin"];
-                    let row = read.ok_or(MatterStoreError::NotFound)?.run(
+            let completed = status == "result_ready" && {
+                let origin = &plan["delegationOrigin"];
+                let row = self.require_query(
+                    turn.scope,
+                    peer_store::matter::MatterQuery::run(
                         id,
                         origin["sessionId"].as_str().ok_or_else(invalid)?,
                         origin["followUpEpoch"].as_u64().ok_or_else(invalid)?,
-                    )?;
-                    Ok(row["state"] == "settled"
-                        && row["resultId"].is_string()
-                        && row["runId"] == plan["checkpointRun"]
-                        && row["executionOutcome"] == "completed")
-                })?;
+                    ),
+                )?;
+                row["state"] == "settled"
+                    && row["resultId"].is_string()
+                    && row["runId"] == plan["checkpointRun"]
+                    && row["executionOutcome"] == "completed"
+            };
             if !completed && !matches!(status.as_str(), "cancelled" | "failed" | "superseded") {
                 let stopped = match supervisor
                     .cancel_session_by_agent(turn.scope, &previous_id, "matter handoff", true)

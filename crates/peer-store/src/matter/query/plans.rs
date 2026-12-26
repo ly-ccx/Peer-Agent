@@ -17,6 +17,9 @@ macro_rules! operations {
 }
 
 operations! {
+    latest_matter_artifacts(id: &str; ) -> Vec<MatterArtifactRecord>;
+    presentation_records(id: &str; ) -> Option<v10::MatterPresentationRecords>;
+    live_runs_for_session(id: &str, session: &str; ) -> Vec<Value>;
     get_by_number(; number: u64) -> Value;
     execution_contract(run: &str; ) -> Option<Value>;
     runs(id: &str; offset: u32, limit: u32, live_only: bool) -> Vec<Value>;
