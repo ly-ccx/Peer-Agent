@@ -583,6 +583,10 @@ mod tests {
                 .unwrap()
         );
         drop(db);
+        // ADR 177 keeps a live writer's version guard until shutdown. Prove
+        // both refusal while open and erasure fencing after it exits.
+        assert!(Cutover::acquire(root).is_err());
+        v10::evict_actor(home.path());
         assert!(matches!(
             Cutover::acquire(root)
                 .unwrap()

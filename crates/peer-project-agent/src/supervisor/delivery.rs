@@ -858,7 +858,7 @@ impl SessionSupervisor {
 
 #[cfg(test)]
 mod tests {
-    use peer_store::matter::v10::{MatterActor, actor_for};
+    use peer_store::matter::v10::actor_for;
     use peer_store::matter::v11::SteerReceipt;
     use peer_store::matter::v11::{
         DeliveryEngineKind, DeliveryHeadState, DeliveryIntent, DeliveryMode, DeliverySenderKind,

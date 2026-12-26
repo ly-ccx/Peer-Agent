@@ -5172,6 +5172,59 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
     Ok(())
 }
 
+// A breaker hop needs a settled predecessor. Exercise actual parent
+// settlement instead of consuming a second mailbox while the first is leased.
+fn close_breaker_fixture_turns(
+    k: &mut MatterKernelV10,
+    l: &str,
+    target: &str,
+    now: i64,
+) -> Result<()> {
+    let fence = Fence { now, ..F };
+    for index in 0..4 {
+        let key = format!("fixture-{target}-{index}");
+        let claim = k
+            .claim_next_due_input(Operation { fence, key: &key }, l, 5000)?
+            .expect("pending breaker fixture input");
+        let turn = format!("fixture-turn-{target}-{index}");
+        k.transition_attempt(
+            Operation { fence, key: &turn },
+            &claim.attempt_id,
+            claim.version,
+            Transition::Running(&turn),
+        )?;
+        let c = ForegroundExecution {
+            fence,
+            bot: "bot",
+            logical: l,
+            generation: 0,
+            attempt: &claim.attempt_id,
+            turn: &turn,
+            lease_generation: claim.lease_generation,
+        };
+        k.record_foreground_execution(
+            c,
+            &json!({"id":turn,"turnId":turn,"kind":"agent_turn"}),
+            &[],
+        )?;
+        if claim.input_id == target {
+            k.finish_quiet_autonomous_turn(c)?;
+            return Ok(());
+        }
+        assert!(!claim.input_id.starts_with("auto-wake:"));
+        k.seal_foreground_reply(
+            c,
+            &json!({"kind":"agent_reply","role":"assistant","content":"Received."}),
+        )?;
+        k.finish_foreground_reply(
+            c,
+            &json!({"id":format!("{turn}-final"),"turnId":turn,"kind":"agent_turn"}),
+            &[],
+        )?;
+    }
+    panic!("missing autonomous wake {target}");
+}
+
 #[test]
 fn autonomous_chain_dual_breaker_thresholds_and_owner_watermark_resets() -> Result<()> {
     let (_dir, mut k, l) = fixture()?;
@@ -5404,6 +5457,7 @@ fn autonomous_chain_dual_breaker_thresholds_and_owner_watermark_resets() -> Resu
                 admission: &admission,
             },
         )?;
+        close_breaker_fixture_turns(&mut k, &l, &format!("auto-wake:idle-{idx}"), now)?;
     }
 
     let (run3, lease3, res3) = spawn_on_matter(
@@ -5507,6 +5561,7 @@ fn autonomous_chain_dual_breaker_thresholds_and_owner_watermark_resets() -> Resu
                 admission: &admission,
             },
         )?;
+        close_breaker_fixture_turns(&mut k, &l, &format!("auto-wake:ok-{idx}"), now)?;
     }
     let (_run7, _lease7, res7) = spawn_and_claim(&mut k, "ok-6", 400, "completed", json!({}))?;
     let chain7 = k.evaluate_autonomous_chain("w", "bot", &l, &res7)?;
@@ -5796,6 +5851,7 @@ fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result
                 admission: &admission,
             },
         )?;
+        close_breaker_fixture_turns(&mut k, &l, &format!("auto-wake:ro-{idx}"), now)?;
     }
 
     // Case 2: code_patch with 0 commits + changed worktreeFacts dirty fingerprint -> progress!
@@ -5838,6 +5894,7 @@ fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result
             admission: &admission,
         },
     )?;
+    close_breaker_fixture_turns(&mut k, &l, "auto-wake:patch-1", 200)?;
     // Same report_digest, still 0 commits, but worktree changed from a.rs -> a.rs + b.rs -> STILL progress!
     let (_r_p2, _l_p2, res_p2) = spawn_result(
         &mut k,
@@ -5910,6 +5967,7 @@ fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result
                 admission: &admission,
             },
         )?;
+        close_breaker_fixture_turns(&mut k, &l, &format!("auto-wake:cross-{idx}"), now)?;
     }
     let (_rc, _lc, res_c) = spawn_result(
         &mut k,
@@ -5986,6 +6044,7 @@ fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result
                 admission: &admission,
             },
         )?;
+        close_breaker_fixture_turns(&mut k, &l, &format!("auto-wake:dup-{idx}"), now)?;
     }
     let (_r_dup3, _l_dup3, res_dup3) = spawn_result(
         &mut k,

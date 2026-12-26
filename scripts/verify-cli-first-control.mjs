@@ -159,9 +159,21 @@ async function fixture(trace, binary, queue = false) {
             // Now commit via managed `peer matter commit` CLI and submit cleanly!
             const commitRes = runCli(['matter', 'commit', '--all', '--message', 'Add verified fixture report']);
             assert.equal(commitRes.status, 0, commitRes.out + commitRes.err);
+            // Distinguish the managed commit, submitted report and parent
+            // observation. All Git reads stay inside the fixture worktree.
+            const git = args => {
+              const result = spawnSync('git',args,{encoding:'utf8',env:process.env});
+              assert.equal(result.status,0,result.stderr);
+              return result.stdout.trim();
+            };
+            const commit = git(['rev-parse','HEAD']);
+            assert.match(commit,/^[a-f0-9]{40,64}$/);
+            assert.equal(git(['show','HEAD:report.md']),'Verified specification.');
+            assert.equal(git(['status','--porcelain']),'');
+            record({matter:page.matterId,dirtyRejected:dirtyJson.details.causeCode,commit,tree:git(['rev-parse','HEAD^{tree}'])});
             const subRes = runCli(['matter', 'submit', '--json-stdin'], {operation_id:'gate-submit',short_summary:'Fixture report',report_body:report});
             assert.equal(subRes.status, 0, subRes.out + subRes.err);
-            record({submitted:page.matterId,committed:true,specSha:sha(spec),reportSha:sha(report)});
+            record({submitted:page.matterId,committed:true,commit,specSha:sha(spec),reportSha:sha(report)});
             answer='Fixture report submitted.';
           } else if(text.lastIndexOf('[gate:dispatch]')>text.lastIndexOf('[gate:resolve]')){
             const invalid = runCli(['matter', 'dispatch', '--json-stdin'], {operation_id:'gate-invalid',title:'Test',goal:'Verify',done_means:['Checked'],spec_body:'a'.repeat(32769)});
@@ -225,6 +237,9 @@ async function integrated(binary,box,env){
       if(last!==d.runs[0]?.state){last=d.runs[0]?.state;emit({state:last,failure:d.runs[0].failureCode,status:d.matter.status});}
       return d.matter.latestReportArtifact && !d.matter.activeRunId;
     },23000);
+    const receipt=rows().find(row=>row.matter===matterId&&row.dirtyRejected);
+    assert.equal(receipt?.dirtyRejected,'UNCOMMITTED_WORKTREE_CHANGES');
+    assert.ok(rows().some(row=>row.submitted===matterId && row.commit===receipt.commit));
     await project.run('[gate:resolve] '+matterId,{},60000);
     assert.ok(rows().some(r=>r.resolved===matterId));
     await accessLevel(project,'restricted_local');
@@ -257,8 +272,7 @@ async function integrated(binary,box,env){
       }
     }
   } finally {
-    await core.shutdown();
-    rows().forEach(emit);
+    try { await core.shutdown(); } finally { rows().forEach(emit); }
   }
 }
 
