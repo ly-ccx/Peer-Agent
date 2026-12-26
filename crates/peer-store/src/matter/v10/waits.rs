@@ -38,7 +38,7 @@ impl<'a> WaitLedger<'a> {
     ) -> Stored<T> {
         let deadline = crate::ReadDeadline::after(std::time::Duration::from_secs(5));
         let scope = ws.to_owned();
-        let pool = actor::RoPool::existing(self.home).map_err(unavailable)?;
+        let pool = actor::RoPool::route(self.home).map_err(unavailable)?;
         pool.run(deadline, move |k| {
             k.read_versioned(move |k| {
                 Ok(query(&MatterRead {

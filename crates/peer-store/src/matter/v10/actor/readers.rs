@@ -58,45 +58,72 @@ struct Reader {
 
 pub(in crate::matter) struct RoPool {
     pub(super) path: PathBuf,
-    pub(super) source: Source,
+    source: std::sync::OnceLock<Source>,
     slots: Arc<Pool<Reader>>,
     pub(super) prior: Mutex<Weak<LogicalMap>>,
 }
 
-type Pools = HashMap<(u64, u64), Weak<RoPool>>;
+// Reserve admission by logical name before touching the filesystem. On
+// first actual use also claim the physical file, so aliases cannot oversubscribe.
+type Pools = HashMap<PathBuf, (Weak<RoPool>, Option<Source>)>;
 static POOLS: LazyLock<Mutex<Pools>> = LazyLock::new(Default::default);
 
 impl RoPool {
-    pub(in crate::matter) fn existing(home: &Path) -> Result<Arc<Self>, ActorError> {
+    pub(in crate::matter) fn route(home: &Path) -> Result<Arc<Self>, ActorError> {
         let path = home.join(super::super::super::MATTER_DATABASE);
-        let source = Source::capture(&path)?;
         let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(pool) = pools.get(&source.db).and_then(Weak::upgrade) {
-            if pool.source != source {
-                return Err(changed());
-            }
-            if !pool.slots.drained() {
-                pool.slots.check().map_err(unavailable)?;
-                return Ok(pool);
-            }
+        if let Some(pool) = pools.get(&path).and_then(|(p, _)| p.upgrade())
+            && !pool.slots.drained()
+        {
+            pool.slots.check().map_err(unavailable)?;
+            return Ok(pool);
         }
-        pools.retain(|_, p| p.strong_count() != 0);
+        pools.retain(|_, (p, _)| p.strong_count() != 0);
+        if pools.len() >= 64 {
+            return Err(unavailable(Failure::Busy));
+        }
         let pool = Arc::new(Self {
-            path,
-            source,
+            path: path.clone(),
+            source: std::sync::OnceLock::new(),
             slots: Pool::new(RO_POOL_SIZE),
             prior: Mutex::default(),
         });
-        pools.insert(source.db, Arc::downgrade(&pool));
+        pools.insert(path, (Arc::downgrade(&pool), None));
         Ok(pool)
+    }
+    pub(in crate::matter) fn existing(home: &Path) -> Result<Arc<Self>, ActorError> {
+        let pool = Self::route(home)?;
+        pool.verify()?;
+        Ok(pool)
+    }
+    pub(in crate::matter) fn bound(&self) -> bool {
+        self.source.get().is_some()
+    }
+    fn bind(&self) -> Result<(), ActorError> {
+        if let Some(source) = self.source.get() {
+            return source.verify(&self.path);
+        }
+        let source = Source::capture(&self.path)?;
+        let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
+        if pools.iter().any(|(path, (p, bound))| {
+            path != &self.path && p.strong_count() != 0 && bound.is_some_and(|b| b.db == source.db)
+        }) {
+            return Err(changed());
+        }
+        let (owner, bound) = pools.get_mut(&self.path).ok_or_else(changed)?;
+        if !std::ptr::eq(owner.as_ptr(), self) || *self.source.get_or_init(|| source) != source {
+            return Err(changed());
+        }
+        *bound = Some(source);
+        Ok(())
     }
 
     #[cfg(test)]
-    pub(super) fn await_return(&self) {
+    pub(in crate::matter) fn await_return(&self) {
         self.slots.await_return()
     }
     #[cfg(test)]
-    pub(super) fn occupied(&self) -> usize {
+    pub(in crate::matter) fn occupied(&self) -> usize {
         self.slots.occupied()
     }
 
@@ -105,7 +132,7 @@ impl RoPool {
     }
 
     pub(super) fn verify_source(&self) -> Result<(), ActorError> {
-        if let Err(error) = self.source.verify(&self.path) {
+        if let Err(error) = self.bind() {
             self.close();
             return Err(error);
         }
@@ -158,6 +185,18 @@ impl RoPool {
         compat: bool,
         f: impl FnOnce(&MatterKernelV10) -> Result<T, ActorError>,
     ) -> Result<T, ActorError> {
+        let value = self.with_reader(&mut slot, deadline, wait_until, compat, f)?;
+        slot.recycle_until(Some(deadline)).map_err(unavailable)?;
+        Ok(value)
+    }
+    fn with_reader<T>(
+        &self,
+        slot: &mut Slot<Reader>,
+        deadline: Instant,
+        wait_until: Instant,
+        compat: bool,
+        f: impl FnOnce(&MatterKernelV10) -> Result<T, ActorError>,
+    ) -> Result<T, ActorError> {
         self.verify()?;
         if slot.reader.is_none() {
             let home = self
@@ -198,7 +237,6 @@ impl RoPool {
         if Instant::now() >= deadline {
             return Err(unavailable(Failure::Busy));
         }
-        slot.recycle_until(Some(deadline)).map_err(unavailable)?;
         Ok(result)
     }
 }
@@ -224,31 +262,61 @@ impl From<ActorError> for Error {
     }
 }
 
-impl RoPool {
+pub(in crate::matter) struct Loan<'a> {
+    pool: &'a RoPool,
+    slot: &'a mut Slot<Reader>,
+    deadline: Instant,
+    wait: Instant,
+}
+impl Loan<'_> {
     // Bind the temporary caller inside the same read transaction and always
     // roll it back. A failed cleanup quarantines the physical connection.
-    pub(in crate::matter) fn scoped<T: Send + 'static>(
+    pub(in crate::matter) fn scoped<T>(
+        &mut self,
+        bot: Option<String>,
+        query: impl FnOnce(&Connection) -> T,
+    ) -> Result<T, ActorError> {
+        self.pool
+            .with_reader(self.slot, self.deadline, self.wait, true, move |kernel| {
+                let tx = kernel
+                    .db
+                    .unchecked_transaction()
+                    .map_err(ActorError::from_sql)?;
+                super::super::version(&tx).map_err(ActorError::from_kernel)?;
+                if let Some(id) = bot {
+                    tx.prepare_cached("INSERT INTO temp.caller VALUES(?1)")
+                        .and_then(|mut s| s.execute([id]))
+                        .map_err(ActorError::from_sql)?;
+                }
+                let value = query(&tx);
+                tx.rollback().map_err(ActorError::from_sql)?;
+                Ok(value)
+            })
+    }
+}
+impl RoPool {
+    pub(in crate::matter) fn bounded<T: Send + 'static, X: Send + 'static>(
         self: &Arc<Self>,
         deadline: Instant,
-        bot: Option<String>,
-        query: impl FnOnce(&Connection) -> T + Send + 'static,
-    ) -> Result<T, ActorError> {
+        run: impl FnOnce(&mut Loan<'_>) -> Result<T, X> + Send + 'static,
+    ) -> Result<Result<T, X>, ActorError> {
         let wait = deadline.min(Instant::now() + Duration::from_millis(50));
-        self.run_with(deadline, wait, true, move |kernel| {
-            let tx = kernel
-                .db
-                .unchecked_transaction()
-                .map_err(ActorError::from_sql)?;
-            super::super::version(&tx).map_err(ActorError::from_kernel)?;
-            if let Some(id) = bot {
-                tx.prepare_cached("INSERT INTO temp.caller VALUES(?1)")
-                    .and_then(|mut s| s.execute([id]))
-                    .map_err(ActorError::from_sql)?;
-            }
-            let value = query(&tx);
-            tx.rollback().map_err(ActorError::from_sql)?;
-            Ok(value)
-        })
+        let pool = self.clone();
+        self.slots
+            .execute(deadline, wait, move |mut slot| {
+                let _guard = crate::ReadDeadline::enter(deadline);
+                let result = run(&mut Loan {
+                    pool: &pool,
+                    slot: &mut slot,
+                    deadline,
+                    wait,
+                });
+                if result.is_ok() {
+                    slot.recycle_until(Some(deadline)).map_err(unavailable)?;
+                }
+                Ok(result)
+            })
+            .map_err(unavailable)?
     }
 
     pub(super) fn compat<T>(

@@ -21,71 +21,93 @@ fn unavailable(error: ActorError) -> E {
 
 #[derive(Clone)]
 pub(super) struct ReadRequest {
-    identity: Option<DatabaseIdentity>,
-    pub(super) pool: Option<Arc<RoPool>>,
+    pool: Arc<RoPool>,
+    pub(super) present: bool,
     pub(super) deadline: Instant,
 }
+fn budget() -> MatterStoreResult<()> {
+    if ReadDeadline::expired() {
+        return Err(E::Busy);
+    }
+    Ok(())
+}
 impl ReadRequest {
+    // Checked inside the bounded execution, including the missing-file case.
     pub(super) fn check(&self, store: &MatterStore) -> MatterStoreResult<()> {
-        if database_identity(&store.path)? != self.identity {
+        budget()?;
+        if store.present(&self.pool)? != self.present {
             return Err(E::Unavailable);
         }
-        if let Some(pool) = &self.pool {
-            store.admitted_path()?;
-            pool.verify().map_err(unavailable)?;
-        }
-        if Instant::now() >= self.deadline {
-            return Err(E::Busy);
-        }
-        Ok(())
+        budget()
     }
 }
+type Principal = Option<(Option<String>, Option<crate::files::FileIdentity>)>;
+type MemoryCheck<X> = fn(&Path, &[MemoryRef]) -> Result<(), X>;
+
 impl MatterStore {
-    pub fn begin_read_request(&mut self) -> MatterStoreResult<()> {
-        self.read_request = Some(self.capture_source()?);
-        Ok(())
+    fn root(&self) -> MatterStoreResult<&Path> {
+        self.path.parent().and_then(Path::parent).ok_or(E::Invalid)
     }
-    fn capture_source(&self) -> MatterStoreResult<ReadRequest> {
-        let deadline = ReadDeadline::after(Duration::from_secs(5));
+
+    fn present(&self, pool: &RoPool) -> MatterStoreResult<bool> {
+        budget()?;
+        if database_identity(&self.path)?.is_none() {
+            if pool.bound() {
+                return Err(E::Unavailable);
+            }
+            return Ok(false);
+        }
+        self.admitted_path()?;
+        pool.verify().map_err(unavailable)?;
+        Ok(true)
+    }
+
+    fn route(&self) -> MatterStoreResult<(Arc<RoPool>, Instant)> {
+        let deadline = self.read_request.as_ref().map_or_else(
+            || ReadDeadline::after(Duration::from_secs(5)),
+            |r| ReadDeadline::restrict(r.deadline),
+        );
         if Instant::now() >= deadline {
             return Err(E::Busy);
         }
-        let identity = database_identity(&self.path)?;
-        let pool = if identity.is_some() {
-            Some(
-                RoPool::existing(
-                    self.path
-                        .parent()
-                        .and_then(Path::parent)
-                        .ok_or(E::Invalid)?,
-                )
-                .map_err(unavailable)?,
-            )
-        } else {
-            None
+        let pool = match &self.read_request {
+            Some(request) => request.pool.clone(),
+            None => RoPool::route(self.root()?).map_err(unavailable)?,
         };
-        let request = ReadRequest {
-            identity,
-            pool,
-            deadline,
-        };
-        request.check(self)?;
-        Ok(request)
+        Ok((pool, deadline))
+    }
+    pub fn begin_read_request(&mut self) -> MatterStoreResult<()> {
+        self.read_request = Some(self.read_source()?);
+        Ok(())
     }
     pub(super) fn read_source(&self) -> MatterStoreResult<ReadRequest> {
-        let Some(mut request) = self.read_request.clone() else {
-            return self.capture_source();
-        };
-        request.deadline = ReadDeadline::restrict(request.deadline);
-        request.check(self)?;
-        Ok(request)
+        let (pool, deadline) = self.route()?;
+        let store = self.clone();
+        let pinned = pool.clone();
+        pool.bounded(deadline, move |_| {
+            store.present(&pinned).and_then(|present| {
+                if store
+                    .read_request
+                    .as_ref()
+                    .is_some_and(|request| request.present != present)
+                {
+                    return Err(E::Unavailable);
+                }
+                Ok(ReadRequest {
+                    pool: pinned,
+                    present,
+                    deadline,
+                })
+            })
+        })
+        .map_err(unavailable)?
     }
     pub fn query<T: Send + 'static>(
         &self,
         scope: &str,
         query: MatterQuery<T>,
     ) -> MatterStoreResult<Option<T>> {
-        Observation::start(self, scope)?.run(query)
+        self.execute::<T, E>(scope, query, None)
     }
     pub fn require<T: Send + 'static>(
         &self,
@@ -94,103 +116,161 @@ impl MatterStore {
     ) -> MatterStoreResult<T> {
         self.query(scope, query)?.ok_or(E::NotFound)
     }
-    /// Governance runs outside a Matter loan. Check the exact references again
-    /// in the payload transaction so a concurrent link cannot escape admission.
-    pub fn memory_observation<'a>(
-        &'a self,
-        scope: &str,
-    ) -> MatterStoreResult<MemoryObservation<'a>> {
-        let observation = Observation::start(self, scope)?;
-        let refs = observation.run(MatterQuery::new(|r| r.memory_refs()))?;
-        Ok(MemoryObservation { observation, refs })
-    }
-}
 
-struct Observation<'a> {
-    store: &'a MatterStore,
-    request: ReadRequest,
-    scope: String,
-    registration: Option<Option<String>>,
-}
-impl<'a> Observation<'a> {
-    fn start(store: &'a MatterStore, scope: &str) -> MatterStoreResult<Self> {
-        let request = store.read_source()?;
-        let home = store
-            .path
-            .parent()
-            .and_then(Path::parent)
-            .ok_or(E::Invalid)?;
-        let registration = request
-            .pool
-            .as_ref()
-            .and_then(|_| store.registration.map(|f| f(home, scope)));
-        Ok(Self {
-            store,
-            request,
-            scope: scope.to_owned(),
-            registration,
-        })
+    /// Host governance sees only existing references and their home. No
+    /// connection, application result or mutable state passes to this check.
+    pub fn query_with_memory<T: Send + 'static, X: From<E> + Send + 'static>(
+        &self,
+        scope: &str,
+        query: MatterQuery<T>,
+        admit: MemoryCheck<X>,
+    ) -> Result<Option<T>, X> {
+        self.execute(scope, query, Some(admit))
     }
-    fn run<T: Send + 'static>(&self, query: MatterQuery<T>) -> MatterStoreResult<Option<T>> {
-        let Some(pool) = &self.request.pool else {
-            self.request.check(self.store)?;
+
+    fn principal(&self, scope: &str) -> MatterStoreResult<Principal> {
+        let Some(lookup) = self.registration else {
             return Ok(None);
         };
-        let scope = self.scope.clone();
-        let missing = self.registration == Some(None);
-        let deadline = ReadDeadline::restrict(self.request.deadline);
-        let result = pool
-            .scoped(deadline, self.registration.clone().flatten(), move |db| {
-                erasure::check_pending(db)?;
-                if missing {
-                    return Ok(None);
-                }
-                (query.0)(&MatterRead {
-                    scope: &scope,
-                    db,
-                    version: 10,
-                })
-                .map(Some)
-            })
-            .map_err(unavailable)??;
-        let home = self
-            .store
-            .path
-            .parent()
-            .and_then(Path::parent)
-            .ok_or(E::Invalid)?;
-        if self.registration != self.store.registration.map(|f| f(home, &self.scope)) {
+        let home = self.root()?;
+        if !crate::valid_id(scope, true) {
+            return Err(E::Invalid);
+        }
+        let path = home.join("projects").join(scope).join("profile.json");
+        let identity = || crate::files::raw_identity(&path).map_err(|_| E::Unavailable);
+        let before = identity()?;
+        let bot = lookup(home, scope);
+        if identity()? != before || bot.is_none() && before.is_some() {
             return Err(E::Unavailable);
         }
-        self.request.check(self.store)?;
+        Ok(Some((bot, before)))
+    }
+    fn execute<T: Send + 'static, X: From<E> + Send + 'static>(
+        &self,
+        scope: &str,
+        query: MatterQuery<T>,
+        admit: Option<MemoryCheck<X>>,
+    ) -> Result<Option<T>, X> {
+        let (pool, deadline) = self.route()?;
+        let store = self.clone();
+        let pinned = pool.clone();
+        let scope = scope.to_string();
+        #[cfg(test)]
+        let hook = HOOK.take();
+        let value = pool
+            .bounded(deadline, move |loan| {
+                let run = || -> Result<Option<T>, X> {
+                    #[cfg(test)]
+                    if let Some(f) = &hook {
+                        f("source");
+                    }
+                    let present = store.present(&pinned)?;
+                    if store
+                        .read_request
+                        .as_ref()
+                        .is_some_and(|request| request.present != present)
+                    {
+                        return Err(E::Unavailable.into());
+                    }
+                    if !present {
+                        #[cfg(test)]
+                        if let Some(f) = &hook {
+                            f("missing");
+                        }
+                        budget()?;
+                        if store.present(&pinned)? {
+                            return Err(E::Unavailable.into());
+                        }
+                        return Ok(None);
+                    }
+                    budget()?;
+                    #[cfg(test)]
+                    if let Some(f) = &hook {
+                        f("registration");
+                    }
+                    let principal = store.principal(&scope)?;
+                    let missing = matches!(principal, Some((None, _)));
+                    let bot = principal.as_ref().and_then(|(id, _)| id.clone());
+                    let mut refs = None;
+                    if let Some(check) = admit
+                        && !missing
+                    {
+                        budget()?;
+                        let found = loan
+                            .scoped(bot.clone(), |db| {
+                                erasure::check_pending(db)?;
+                                MatterRead {
+                                    scope: &scope,
+                                    db,
+                                    version: 10,
+                                }
+                                .memory_refs()
+                            })
+                            .map_err(unavailable)??;
+                        budget()?;
+                        #[cfg(test)]
+                        if let Some(f) = &hook {
+                            f("before_memory");
+                        }
+                        check(store.root()?, &found)?;
+                        refs = Some(found);
+                    }
+                    budget()?;
+                    let result = loan
+                        .scoped(bot, |db| {
+                            erasure::check_pending(db)?;
+                            if missing {
+                                return Ok(None);
+                            }
+                            let read = MatterRead {
+                                scope: &scope,
+                                db,
+                                version: 10,
+                            };
+                            if let Some(expected) = &refs
+                                && read.memory_refs()? != *expected
+                            {
+                                return Err(E::Unavailable);
+                            }
+                            (query.0)(&read).map(Some)
+                        })
+                        .map_err(unavailable)??;
+                    #[cfg(test)]
+                    if let Some(f) = &hook {
+                        f("after_sql");
+                    }
+                    budget()?;
+                    if let (Some(check), Some(found)) = (admit, refs) {
+                        #[cfg(test)]
+                        if let Some(f) = &hook {
+                            f("before_memory");
+                        }
+                        check(store.root()?, &found)?;
+                    }
+                    budget()?;
+                    #[cfg(test)]
+                    if let Some(f) = &hook {
+                        f("after_memory");
+                    }
+                    if principal != store.principal(&scope)? || !store.present(&pinned)? {
+                        return Err(E::Unavailable.into());
+                    }
+                    budget()?;
+                    Ok(result)
+                };
+                run()
+            })
+            .map_err(unavailable)??;
         if Instant::now() >= deadline {
-            return Err(E::Busy);
+            return Err(E::Busy.into());
         }
-        Ok(result)
+        Ok(value)
     }
 }
-
-pub struct MemoryObservation<'a> {
-    observation: Observation<'a>,
-    refs: Option<Vec<MemoryRef>>,
-}
-impl MemoryObservation<'_> {
-    pub fn references(&self) -> &[MemoryRef] {
-        self.refs.as_deref().unwrap_or_default()
-    }
-    pub fn query<T: Send + 'static>(self, query: MatterQuery<T>) -> MatterStoreResult<Option<T>> {
-        let Some(refs) = self.refs else {
-            self.observation.request.check(self.observation.store)?;
-            return Ok(None);
-        };
-        self.observation.run(MatterQuery::new(move |r| {
-            if r.memory_refs()? != refs {
-                return Err(E::Unavailable);
-            }
-            (query.0)(r)
-        }))
-    }
-}
+#[cfg(test)]
+type Probe = Box<dyn Fn(&str) + Send>;
+#[cfg(test)]
+thread_local! { static HOOK: std::cell::Cell<Option<Probe>>=const{std::cell::Cell::new(None)}; }
 
 type ReadOperation<T> = dyn FnOnce(&MatterRead<'_>) -> MatterStoreResult<T> + Send;
 pub struct MatterQuery<T>(Box<ReadOperation<T>>);
@@ -304,5 +384,76 @@ mod tests {
             "scope request limit=120ms return={:?} release after return",
             returned - now
         );
+    }
+
+    #[test]
+    fn source_registration_governance_and_missing_reads_end_before_slot_release() {
+        for stage in [
+            "source",
+            "registration",
+            "before_memory",
+            "after_sql",
+            "after_memory",
+            "missing",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = if stage == "missing" {
+                MatterStore::new(temp.path())
+            } else {
+                super::super::tests::live(temp.path(), &["ws"])
+            };
+            let pool = RoPool::route(temp.path()).unwrap();
+            let (ready, entered) = std::sync::mpsc::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let caller = std::thread::current().id();
+            HOOK.set(Some(Box::new(move |at| {
+                if at == stage {
+                    assert_ne!(caller, std::thread::current().id());
+                    ready.send(Instant::now()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+            })));
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(120);
+            let bound = ReadDeadline::enter(deadline);
+            let result =
+                store.query_with_memory("ws", MatterQuery::open_matters(), |_, _| Ok::<_, E>(()));
+            let returned = Instant::now();
+            drop(bound);
+            assert!(matches!(result, Err(E::Busy)), "{stage}: {result:?}");
+            let reached = entered.try_recv().unwrap();
+            assert!(reached < deadline && returned >= deadline);
+            assert_eq!(pool.occupied(), 1);
+            let released = Instant::now();
+            release.send(()).unwrap();
+            pool.await_return();
+            let recovered = Instant::now();
+            assert_eq!(pool.occupied(), 0);
+            let next = store.query("ws", MatterQuery::open_matters()).unwrap();
+            assert_eq!(next.is_none(), stage == "missing");
+            assert_eq!(store.path.exists(), stage != "missing");
+            eprintln!(
+                "stage={stage} start=0 reached={:?} D={:?} return={:?} release={:?} recovered={:?} peak=1 next_ok=true",
+                reached - start,
+                deadline - start,
+                returned - start,
+                released - start,
+                recovered - start
+            );
+        }
+    }
+    #[test]
+    fn expired_requests_do_not_start_another_source_probe() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = MatterStore::new(temp.path());
+        let guard = ReadDeadline::enter(Instant::now());
+        HOOK.set(Some(Box::new(|_| panic!("expired probe"))));
+        assert!(matches!(
+            store.query("ws", MatterQuery::open_matters()),
+            Err(E::Busy)
+        ));
+        drop(guard);
+        assert!(HOOK.take().is_some());
+        assert!(!store.path.exists());
     }
 }

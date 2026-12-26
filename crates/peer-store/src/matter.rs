@@ -22,8 +22,8 @@ pub use artifact::{MatterArtifact, matter_directory_identity, read_matter_artifa
 pub use collaboration::{
     LeaseBeatStatus, MatterArtifactRecord, MatterEventDraft, MatterEventRow, MatterRunLease,
 };
+pub use query::MatterQuery;
 use query::ReadRequest;
-pub use query::{MatterQuery, MemoryObservation};
 
 #[derive(Default)]
 pub struct MatterListBatchEntry {
@@ -110,6 +110,7 @@ impl From<serde_json::Error> for MatterStoreError {
 pub type MatterStoreResult<T> = Result<T, MatterStoreError>;
 
 pub type RevisionHook = fn(&MatterWrite<'_>, &str, &Value, bool) -> MatterStoreResult<()>;
+#[derive(Clone)]
 pub struct MatterStore {
     registration: Option<fn(&Path, &str) -> Option<String>>,
     hook: Option<RevisionHook>,
@@ -348,7 +349,7 @@ impl MatterStore {
     ) -> Result<T, E> {
         let request = self.read_source()?;
         let _limit = crate::ReadDeadline::enter(request.deadline);
-        let value = if request.pool.is_some() {
+        let value = if request.present {
             self.read_ro_pool(scope, query)?
         } else {
             query(None)?

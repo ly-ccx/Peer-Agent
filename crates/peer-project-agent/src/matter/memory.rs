@@ -12,18 +12,8 @@ impl MatterService {
         scope: &str,
         query: peer_store::matter::MatterQuery<T>,
     ) -> Result<Option<T>> {
-        let _deadline = peer_store::ReadDeadline::enter(peer_store::ReadDeadline::after(
-            std::time::Duration::from_secs(5),
-        ));
-        let source = self.store.memory_observation(scope)?;
-        let refs = source.references().to_vec();
-        self.admits_memory(&refs)?;
-        let result = source.query(query)?;
-        self.admits_memory(&refs)?;
-        if peer_store::ReadDeadline::expired() {
-            return Err(MatterStoreError::Busy.into());
-        }
-        Ok(result)
+        self.store
+            .query_with_memory(scope, query, Self::check_memory)
     }
     pub(super) fn require_query<T: Send + 'static>(
         &self,
@@ -67,29 +57,31 @@ impl MatterService {
     }
 
     pub(crate) fn admits_memory(&self, refs: &[MemoryRef]) -> Result<()> {
+        Self::check_memory(&self.home, refs)
+    }
+
+    fn check_memory(home: &Path, refs: &[MemoryRef]) -> Result<()> {
         if refs.is_empty() {
             return Ok(());
         }
         let denied = || MatterError::Rejected("MEMORY_REFERENCE_UNAVAILABLE");
-        let path = self.home.join("project-runtime/memory-governance.sqlite");
+        let path = home.join("project-runtime/memory-governance.sqlite");
         match std::fs::symlink_metadata(path) {
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
-                    && std::fs::symlink_metadata(
-                        self.home.join("project-runtime/memory-purge.key"),
-                    )
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                    && std::fs::symlink_metadata(home.join("project-runtime/memory-purge.key"))
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
             {
                 return Ok(());
             }
             Ok(meta) if meta.file_type().is_file() => {}
             _ => return Err(denied()),
         }
-        let key = crate::memory::migration::read_purge_key(&self.home).map_err(|_| denied())?;
-        let legacy = crate::memory::migration::read_memory_format(&self.home)
+        let key = crate::memory::migration::read_purge_key(home).map_err(|_| denied())?;
+        let legacy = crate::memory::migration::read_memory_format(home)
             .map_err(|_| denied())?
             .is_none();
-        if MemoryGovernance::existing_references_admitted(&self.home, &key, refs, legacy)
+        if MemoryGovernance::existing_references_admitted(home, &key, refs, legacy)
             .map_err(|_| denied())?
             != Some(true)
         {

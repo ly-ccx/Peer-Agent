@@ -1559,7 +1559,7 @@ pub(super) fn read_source(path: &Path) -> super::Result<Source> {
 }
 type LogicalMap = HashMap<(String, String), String>;
 pub(super) fn all_logical(home: &Path) -> super::Result<Arc<LogicalMap>> {
-    let pool = RoPool::existing(home)?;
+    let pool = RoPool::route(home)?;
     let prior = pool.prior.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let previous = prior.clone();
     let observed=pool.run(crate::ReadDeadline::after(Duration::from_secs(5)), move |k| {
