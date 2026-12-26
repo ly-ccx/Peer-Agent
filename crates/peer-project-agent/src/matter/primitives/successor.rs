@@ -1281,10 +1281,18 @@ impl MatterService {
         id: &str,
         run: Option<&str>,
     ) -> Result<Value> {
-        let mut baseline = json!({"activitySeq":read.last_activity_seq(id)?});
-        let Some(run) = run else { return Ok(baseline) };
-        let fact = read.run_by_identity(id, run, None)?;
-        let artifacts = read.latest_matter_artifacts(id)?;
+        self.baseline_from(id, run, read.retry_baseline_inputs(id, run)?)
+    }
+    fn baseline_from(
+        &self,
+        id: &str,
+        run: Option<&str>,
+        (seq, fact, artifacts): (u64, Option<Value>, Vec<MatterArtifactRecord>),
+    ) -> Result<Value> {
+        let mut baseline = json!({"activitySeq":seq});
+        let Some(run) = run else {
+            return Ok(baseline);
+        };
         if let Some(r) = fact.as_ref()
             && (r["executionMode"] != "write"
                 || r["deliveryContract"] == "research_report"
@@ -1357,70 +1365,26 @@ impl MatterService {
 
     fn retry_counts(&self, read: &MatterRead<'_>, doc: &Value) -> Result<(usize, usize)> {
         let id = matter_id(doc)?;
-        let mut after = self.retry_baseline(read, id, doc["activeRunId"].as_str())?;
-        let mut total = 0;
+        let after = self.retry_baseline(read, id, doc["activeRunId"].as_str())?;
+        let trail = read.retry_trail(id, after["activitySeq"].as_u64().unwrap_or_default())?;
+        Self::tally_retries(after, trail)
+    }
+    fn tally_retries(mut after: Value, trail: Option<Vec<Value>>) -> Result<(usize, usize)> {
         let mut idle = 0;
-        let mut end = read.latest_matter_event_seq(id)?;
-        while end > 0 {
-            let start = (end - 64).max(0);
-            for row in read
-                .list_matter_events(id, start, (end - start) as u32)?
-                .into_iter()
-                .rev()
+        let trail = trail.ok_or_else(invalid)?;
+        let total = trail.len();
+        for (index, before) in trail.into_iter().enumerate() {
+            if index == idle
+                && ["code", "evidence"]
+                    .iter()
+                    .all(|key| after[*key].is_null() || after[*key] == before[*key])
             {
-                if row.author_role == "owner"
-                    && serde_json::from_str::<Value>(&row.payload_json).map_err(|_| invalid())?["staleRunReply"]
-                        != true
-                {
-                    return Ok((total, idle));
-                }
-                if row.kind != "handoff_run"
-                    && !(row.kind == "revision_request" && row.author_role == "parent_bot")
-                {
-                    continue;
-                }
-                let payload: Value =
-                    serde_json::from_str(&row.payload_json).map_err(|_| invalid())?;
-                if payload["staleRunReply"] == true {
-                    continue;
-                }
-                let before = &payload["retryBaseline"];
-                // Legacy owner upgrades were recorded as host handoffs.
-                if row.kind == "handoff_run"
-                    && before.is_null()
-                    && payload["parentContractDigest"].is_null()
-                    && payload["executionContract"]["grant_origin"]
-                        .as_str()
-                        .is_some_and(|v| v.starts_with("upgrade:"))
-                {
-                    return Ok((total, idle));
-                }
-                // UI reruns can exist only in the activity log.
-                if let Some(mut seq) = before["activitySeq"].as_u64() {
-                    while seq < after["activitySeq"].as_u64().unwrap_or_default() {
-                        let page = read.activities(id, seq, 100)?;
-                        let Some(last) = page.last() else { break };
-                        if page.iter().any(|a| a.actor_kind == "user") {
-                            return Ok((total, idle));
-                        }
-                        seq = last.seq;
-                    }
-                }
-                if total == idle
-                    && ["code", "evidence"]
-                        .iter()
-                        .all(|key| after[*key].is_null() || after[*key] == before[*key])
-                {
-                    idle += 1;
-                }
-                total += 1;
-                after = before.clone();
+                idle += 1;
             }
-            end = start;
+            after = before;
         }
         Ok((total, idle))
     }
-
     // Both admission paths hold the same per-Matter successor lock. Recheck
     // under SQLite's write transaction before publishing a decision + receipt.
     pub(super) fn retry_breaker(
@@ -1432,14 +1396,11 @@ impl MatterService {
         expected: Option<u64>,
     ) -> Result<Option<Value>> {
         let limit = |(total, idle): (usize, usize)| total >= 6 || idle >= 3;
-        let trip = self.read(scope, |r| {
-            let read = r.ok_or(MatterStoreError::NotFound)?;
-            let doc = read.get(id)?;
-            if doc["pendingHandoff"].is_object() {
-                return Err(MatterError::Rejected("handoff_pending"));
-            }
-            Ok(limit(self.retry_counts(read, &doc)?))
-        })?;
+        let (inputs, receipt) =
+            self.projection_input(scope, peer_store::matter::MatterQuery::retry_inputs(id))?;
+        let (run, baseline, trail) = inputs.ok_or(MatterError::Rejected("handoff_pending"))?;
+        let after = self.baseline_from(id, run.as_deref(), baseline)?;
+        let trip = receipt.adopt(limit(Self::tally_retries(after, trail)?))?;
         if !trip {
             return Ok(None);
         }

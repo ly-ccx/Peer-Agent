@@ -22,6 +22,18 @@ fn guard_runs(runs: &[Value]) -> Result<()> {
     Ok(())
 }
 
+type HandoffFacts = (
+    bool,
+    Option<Value>,
+    Vec<Value>,
+    bool,
+    Option<bool>,
+    Vec<Activity>,
+);
+enum HandoffSource<'a> {
+    Writer(&'a MatterRead<'a>),
+    Snapshot(Box<HandoffFacts>),
+}
 struct PreparedHandoff {
     pack: ContextHandoffPack,
     source_session: String,
@@ -64,29 +76,49 @@ impl MatterService {
         if !host.holds_lease(scope) {
             return Err(MatterError::Rejected("LEASE_REQUIRED"));
         }
-        self.read(scope, |tx| {
-            let tx = tx.ok_or(MatterStoreError::NotFound)?;
-            let doc = tx.get(id)?;
-            self.prepare_handoff(supervisor, tx, scope, id, &doc, target_runtime)?
-                .preview(&doc)
-        })
+        let ((doc, inputs), receipt) =
+            self.projection_input(scope, peer_store::matter::MatterQuery::handoff(id))?;
+        let preview = self
+            .prepare_handoff(
+                supervisor,
+                HandoffSource::Snapshot(Box::new(inputs)),
+                scope,
+                id,
+                &doc,
+                target_runtime,
+            )?
+            .preview(&doc)?;
+        Ok(receipt.adopt(preview)?)
     }
 
     fn prepare_handoff(
         &self,
         supervisor: &crate::SessionSupervisor,
-        tx: &MatterRead<'_>,
+        source_facts: HandoffSource<'_>,
         scope: &str,
         id: &str,
         doc: &Value,
         target_runtime: &WorkerRuntimeSpec,
     ) -> Result<PreparedHandoff> {
-        crate::orchestration::workbench::guard_matter(tx, id)?;
+        match &source_facts {
+            HandoffSource::Writer(tx) => crate::orchestration::workbench::guard_matter(tx, id)?,
+            HandoffSource::Snapshot(facts) => {
+                crate::orchestration::workbench::check_fence(facts.0)?
+            }
+        }
         require_active(doc)?;
-        let latest = tx.runs(id, 0, 1, false)?.pop();
-        let runs = tx.runs(id, 0, 101, true)?;
-        guard_runs(&runs)?;
-        if tx.has_unsettled_execution(id)? || unresolved_decision(doc) || doc["needsYou"] == true {
+        let (latest, unsettled) = match &source_facts {
+            HandoffSource::Writer(tx) => {
+                let latest = tx.runs(id, 0, 1, false)?.pop();
+                guard_runs(&tx.runs(id, 0, 101, true)?)?;
+                (latest, tx.has_unsettled_execution(id)?)
+            }
+            HandoffSource::Snapshot(facts) => {
+                guard_runs(&facts.2)?;
+                (facts.1.clone(), facts.3)
+            }
+        };
+        if unsettled || unresolved_decision(doc) || doc["needsYou"] == true {
             return Err(MatterError::Rejected("HANDOFF_BLOCKED_ACTIVE_RUN"));
         }
         let source = latest.ok_or(MatterError::Rejected("HANDOFF_SOURCE_UNAVAILABLE"))?;
@@ -113,7 +145,10 @@ impl MatterService {
         supervisor
             .guard_handoff_plan(&source_plan)
             .map_err(|error| MatterError::Rejected(error.code))?;
-        if let Some(unknown) = tx.blocking_task_command(id)? {
+        if let Some(unknown) = match &source_facts {
+            HandoffSource::Writer(tx) => tx.blocking_task_command(id)?,
+            HandoffSource::Snapshot(facts) => facts.4,
+        } {
             return Err(MatterError::Rejected(if unknown {
                 "HANDOFF_BLOCKED_UNKNOWN_OUTCOME"
             } else {
@@ -155,12 +190,14 @@ impl MatterService {
         let report = supervisor
             .read_report(scope, source_session)
             .map_err(|error| MatterError::Rejected(error.code))?;
-        let decisions = tx
-            .recent_activities(id, 32)?
-            .into_iter()
-            .filter(|item| item.kind == "decision_answered" && item.actor_kind == "user")
-            .map(|item| item.body)
-            .collect();
+        let decisions = match source_facts {
+            HandoffSource::Writer(tx) => tx.recent_activities(id, 32)?,
+            HandoffSource::Snapshot(facts) => facts.5,
+        }
+        .into_iter()
+        .filter(|item| item.kind == "decision_answered" && item.actor_kind == "user")
+        .map(|item| item.body)
+        .collect();
         let mut links = vec![
             format!("peer-matter://{id}"),
             format!("peer-run://{source_session}/{attempt}"),
@@ -329,8 +366,14 @@ impl MatterService {
                     )?;
                 }
                 let expected = current_versions(&doc);
-                let prepared_handoff =
-                    self.prepare_handoff(supervisor, tx, scope, id, &doc, &input.target_runtime)?;
+                let prepared_handoff = self.prepare_handoff(
+                    supervisor,
+                    HandoffSource::Writer(tx),
+                    scope,
+                    id,
+                    &doc,
+                    &input.target_runtime,
+                )?;
                 let preview = prepared_handoff.preview(&doc)?;
                 if preview_token.is_some_and(|token| preview["previewToken"] != token) {
                     return Err(MatterError::Rejected("HANDOFF_PREVIEW_STALE"));
