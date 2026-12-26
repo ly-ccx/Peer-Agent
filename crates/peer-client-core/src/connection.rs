@@ -783,12 +783,7 @@ impl HostConnectionPool {
             if let Some(s) = &mut all {
                 let a = &mut s.projection;
                 let b = &mut page.projection;
-                if a.logical_conversation_id != b.logical_conversation_id
-                    || a.generation != b.generation
-                    || a.snapshot_seq != b.snapshot_seq
-                    || a.source_watermarks != b.source_watermarks
-                    || b.reset_required
-                {
+                if !same_logical_page(a, b) {
                     return Err(Error::Conflict);
                 }
                 if cursor.is_some() {
@@ -829,4 +824,40 @@ impl HostConnectionPool {
         }
         Err(Error::Conflict)
     }
+}
+
+fn same_logical_page(
+    a: &crate::LogicalConversationProjectionV2,
+    b: &crate::LogicalConversationProjectionV2,
+) -> bool {
+    a.logical_conversation_id == b.logical_conversation_id
+        && a.actions == b.actions
+        && a.generation == b.generation
+        && a.snapshot_seq == b.snapshot_seq
+        && a.source_watermarks == b.source_watermarks
+        && !a.reset_required
+        && !b.reset_required
+}
+
+#[test]
+fn logical_page_cannot_restore_a_stale_or_substituted_action() {
+    let f: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../packages/protocol/fixtures/projection.json"
+    ))
+    .unwrap();
+    let page: crate::LogicalConversationProjectionV2 =
+        serde_json::from_value(f["response"].clone()).unwrap();
+    assert!(!page.actions.is_empty());
+    assert!(same_logical_page(&page, &page));
+    let mut other = page.clone();
+    other.actions[0].version += 1;
+    assert!(!same_logical_page(&page, &other));
+    other.discard_actions();
+    assert!(!same_logical_page(&other, &page));
+    let mut newer = page.clone();
+    newer.snapshot_seq += 1;
+    assert!(!same_logical_page(&newer, &page));
+    newer = page.clone();
+    newer.logical_conversation_id.push_str("-another");
+    assert!(!same_logical_page(&page, &newer));
 }

@@ -1539,6 +1539,45 @@ fn cancel_all_reverse(reverse_cancels: &Arc<Mutex<ReverseCancelMap>>) {
     }
 }
 
+// Keep the raw action list until the required target decoder has checked
+// every map entry. Other endpoint payloads keep their existing semantics.
+fn unique_action_lists(frame: &[u8]) -> bool {
+    use peer_contract::projection::NeedsYouActionProjection;
+    #[derive(serde::Deserialize)]
+    struct Actions {
+        #[serde(default, rename = "actions")]
+        _actions: Vec<NeedsYouActionProjection>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Response {
+        #[serde(default, rename = "actions")]
+        _actions: Vec<NeedsYouActionProjection>,
+        #[serde(rename = "projection")]
+        _projection: Option<Actions>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        #[serde(rename = "result")]
+        _result: Option<Response>,
+        #[serde(rename = "params")]
+        _params: Option<Actions>,
+    }
+    serde_json::from_slice::<Envelope>(frame).is_ok()
+}
+
+fn carries_projection(value: &Value) -> bool {
+    value
+        .get("projection")
+        .is_some_and(|p| p.get("actions").is_some())
+        || (value.get("actions").is_some()
+            && (value.get("logicalConversationId").is_some()
+                || value.get("projectionSeq").is_some()
+                || value["actions"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|row| row.get("subject").is_some() && row.get("actionId").is_some())
+                })))
+}
+
 fn process_inbound_frame(inner: &Arc<ClientInner>, conn: &ActiveConnection, frame: &[u8]) {
     if frame.len() > MAX_FRAME_BYTES || frame.iter().all(u8::is_ascii_whitespace) {
         return;
@@ -1574,6 +1613,10 @@ fn process_inbound_frame(inner: &Arc<ClientInner>, conn: &ActiveConnection, fram
                 Some(cutover) => Err(cutover),
                 None => Err(LocalCoreError::Rpc(rpc_err)),
             }
+        } else if obj.get("result").is_some_and(carries_projection) && !unique_action_lists(frame) {
+            Err(LocalCoreError::Protocol {
+                message: "Invalid projection action material".into(),
+            })
         } else {
             Ok(obj.get("result").cloned().unwrap_or(Value::Null))
         };
@@ -1661,6 +1704,15 @@ fn process_inbound_frame(inner: &Arc<ClientInner>, conn: &ActiveConnection, fram
         }
     }
 
+    let mut params = params;
+    if method == peer_contract::registry::PROJECT_BOT_PROJECTION_DELTA
+        && !unique_action_lists(frame)
+        && let Some(fields) = params.as_object_mut()
+    {
+        // Retain the routing identity for invalidation. The mandatory list
+        // must be absent so the folded duplicate can never become a command.
+        fields.remove("actions");
+    }
     let _ = inner.events_tx.send(LocalCoreEvent::Notification {
         method: method.to_owned(),
         params,

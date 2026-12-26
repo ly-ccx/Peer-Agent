@@ -32,7 +32,11 @@ pub fn execute(
     kind: &str,
     q: &Command,
 ) -> Result<Value> {
-    if q.operation_id.trim().is_empty()
+    if q.workspace_id != main.workspace
+        || q.bot_id != main.bot
+        || q.logical_conversation_id != main.logical
+        || q.action_id.trim().is_empty()
+        || q.operation_id.trim().is_empty()
         || q.operation_id.len() > 256
         || q.expected_version <= 0
         || (kind == "decision_gate") != q.answers.is_some()
@@ -40,18 +44,13 @@ pub fn execute(
         return Err(Error::Incompatible);
     }
     if kind == "reconcile" && q.confirmed == Some(true) {
-        if q.retry_input.is_some()
-            || q.attempt_id.is_some()
-            || q.workspace_id != main.workspace
-            || q.bot_id != main.bot
-            || q.logical_conversation_id != main.logical
-        {
+        if q.retry_input.is_some() || q.attempt_id.is_some() {
             return Err(Error::Incompatible);
         }
         let id = q
             .action_id
             .strip_prefix("reconcile-")
-            .filter(|id| !id.is_empty())
+            .filter(|id| !id.trim().is_empty())
             .ok_or(Error::Incompatible)?;
         let fence = checked_fence(host, k, main, None, true)?;
         let receipt = db::actor_for(host.data_home())
@@ -74,7 +73,7 @@ pub fn execute(
         let id = q
             .attempt_id
             .as_deref()
-            .filter(|id| !id.is_empty())
+            .filter(|id| !id.trim().is_empty())
             .ok_or(Error::Incompatible)?;
         if q.retry_input == Some(true)
             || q.confirmed != Some(true)
@@ -133,7 +132,9 @@ pub fn execute(
     let action = view
         .actions
         .iter()
-        .find(|a| a.action_id == q.action_id && a.enabled && a.kind == kind)
+        .find(|a| {
+            a.action_id == q.action_id && a.enabled && a.kind == kind && a.subject.has_target()
+        })
         .ok_or(Error::PermissionDenied)?;
     if action.version != q.expected_version as u64 {
         return Err(Error::Conflict);

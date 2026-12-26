@@ -88,7 +88,7 @@ pub(crate) fn alert(theme: Signal<FrostTheme>, workspace: String, zh: bool) -> i
             let snapshot = snapshot.as_ref()?;
             let item = snapshot.items.iter().find(|item| {
                 !item.archived && snapshot.actions.iter().any(|a| {
-                    a.enabled && a.kind=="reconcile"
+                    a.offered() && a.kind=="reconcile"
                     && item.action_ids.contains(&a.action_id)
                     && matches!(&a.subject, peer_contract::projection::ActionSubject::Matter {matter_id} if matter_id==&item.matter_id)
                 })

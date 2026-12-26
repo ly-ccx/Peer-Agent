@@ -89,3 +89,17 @@ test('unknown turn carries only controlled interruption facts', () => {
   delete row.failure;
   assert.ok(p.isTurnAttemptProjection(row));
 });
+
+test('live subjects match the shared four-target matrix after object decoding', () => {
+  const cases = JSON.parse(readFileSync(new URL('../fixtures/action-subjects.json', import.meta.url), 'utf8'));
+  const {subject: _, ...action} = f.response.actions[0];
+  assert.equal(p.isNeedsYouActionProjection(action), false);
+  for (const {raw, valid, duplicate} of cases) {
+    assert.equal(p.parseActionSubject(raw) !== undefined, valid, raw);
+    // Object-only guards see the already folded value.
+    if (duplicate) continue;
+    const subject = JSON.parse(raw);
+    assert.equal(p.isActionSubject(subject), valid, raw);
+    assert.equal(p.isReadProjectionV1Response({...f.response, actions: [{...action, subject}]}), valid, raw);
+  }
+});

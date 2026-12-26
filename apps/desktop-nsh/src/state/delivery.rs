@@ -493,7 +493,7 @@ fn notice(s: &RuntimeSnapshot, ws: &str, c: &ConversationThreadState) -> Option<
             let projected = |kind: &str| {
                 p.actions.iter().find_map(|x| {
                     if x.kind != kind
-                        || !x.enabled
+                        || !x.offered()
                         || x.version != a.version
                         || !matches!(&x.subject, peer_contract::projection::ActionSubject::Attempt { attempt_id } if attempt_id == &a.attempt_id)
                         || !a.action_ids.contains(&x.action_id)
@@ -781,6 +781,11 @@ pub(super) async fn recover(
                 rpc.call::<peer_contract::registry::ProjectBotReconcileEffectUnknown>(&req)
                     .await
             };
+            if matches!(res, Err(peer_core_rpc::LocalCoreError::Protocol { .. }))
+                && let Some(page) = s.projections.get(ws)
+            {
+                b.invalidate_actions(ws, page);
+            }
             res.map(|mut v| {
                 if let Some(projection) = v.projection.take() {
                     b.baseline(ws, projection.into());
@@ -810,7 +815,7 @@ pub(super) async fn recover(
             {
                 if v["reason"]=="execution_not_proven" && let Recovery::Reconcile{logical,generation,attempt,version,..}=&requested
                     && let Some(p)=s.projections.get(ws) && p.generation==*generation && p.logical_conversation_id==*logical
-                    && let Some(confirm)=p.actions.iter().find(|a| a.enabled && a.kind=="confirm_skip_unknown" && a.version==*version
+                    && let Some(confirm)=p.actions.iter().find(|a| a.offered() && a.kind=="confirm_skip_unknown" && a.version==*version
                         && matches!(&a.subject,peer_contract::projection::ActionSubject::Attempt{attempt_id} if attempt_id==attempt)) {
                     s.checked_turns.insert(ws.to_owned(),Recovery::ConfirmSkip{logical:logical.clone(),generation:*generation,attempt:attempt.clone(),action:confirm.action_id.clone(),version:*version,retry:false});
                 }

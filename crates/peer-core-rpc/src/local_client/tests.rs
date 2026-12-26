@@ -2023,3 +2023,21 @@ fn r43_p01_native_parsers_negative_guards_and_security_framework_bench() {
         );
     }
 }
+
+#[test]
+fn raw_projection_actions_reject_escaped_duplicate_keys_before_value_conversion() {
+    let action = r#"{"actionId":"reconcile-m","kind":"reconcile","target":"m","display":{"zh":"核对","en":"Check"},"priority":1,"version":1,"enabled":true,"subject":{"matterId":"m"}}"#;
+    for envelope in [
+        r#"{"result":{"actions":[ACTION]}}"#,
+        r#"{"result":{"projection":{"actions":[ACTION]}}}"#,
+        r#"{"params":{"actions":[ACTION]}}"#,
+    ] {
+        let valid = envelope.replace("ACTION", action);
+        assert!(super::unique_action_lists(valid.as_bytes()));
+        for extra in [r#""matterId":"other","#, r#""ma\u0074terId":"m","#] {
+            let malformed =
+                valid.replace(r#""matterId":"m""#, &format!(r#"{extra}"matterId":"m""#));
+            assert!(!super::unique_action_lists(malformed.as_bytes()));
+        }
+    }
+}

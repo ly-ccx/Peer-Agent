@@ -86,9 +86,24 @@ const attempt = shape({kind: oneOf(['attempt']), attemptId: ref});
 const mail = shape({kind: oneOf(['result_mail']), resultId: ref, mailSeq: uint});
 export type FailureSubjectV1 = Infer<typeof attempt> | Infer<typeof mail>;
 export const isFailureSubjectV1 = (v: unknown): v is FailureSubjectV1 => attempt(v) || mail(v);
-const gate = shape({gateId: str}), result = shape({resultId: str}), turn = shape({attemptId: str});
-export type ActionSubject = Infer<typeof gate> | Infer<typeof result> | Infer<typeof turn>;
-export const isActionSubject = (v: unknown): v is ActionSubject => gate(v) || result(v) || turn(v);
+const gate = shape({gateId: str}), result = shape({resultId: str}), turn = shape({attemptId: str}), matter = shape({matterId: str});
+export type ActionSubject = Infer<typeof gate> | Infer<typeof result> | Infer<typeof turn> | Infer<typeof matter>;
+export const isActionSubject = (v: unknown): v is ActionSubject => gate(v) || result(v) || turn(v) || matter(v);
+
+// Use this at raw subject boundaries. An object guard cannot recover two
+// equivalent property names once JSON.parse has discarded the first one.
+export function parseActionSubject(raw: string): ActionSubject | undefined {
+  // Exactly two JSON strings (key and value) with no intervening members.
+  // JSON.parse below checks escape syntax and decodes the property name.
+  if (!/^\s*\{\s*"(?:[^"\\]|\\.)*"\s*:\s*"(?:[^"\\]|\\.)*"\s*\}\s*$/.test(raw)) return;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isActionSubject(parsed) ? parsed : undefined;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return;
+  }
+}
 
 const isFailureFields = shape({
   subject: isFailureSubjectV1,

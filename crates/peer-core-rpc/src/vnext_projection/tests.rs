@@ -1428,3 +1428,126 @@ async fn r45f_read_projection_and_get_session_sub_50ms_under_concurrent_git_work
         "getSession P99 must be < 100ms under 4 concurrent slow tasks (was {sess_p99:.2}ms)"
     );
 }
+
+#[tokio::test]
+async fn matter_target_is_generated_revalidated_and_replayed_once() {
+    use peer_store::matter::v10::{Fence, Operation, Run};
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let engine = crate::CoreEngine::new(
+        crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned()),
+        peer_runtime::CancellationToken::new(),
+        None,
+    )
+    .unwrap();
+    let ctx = engine.context_for_client(1);
+    let host = ctx.project_host.host();
+    let (entry, profile) = host.bind_workspace(repo.path(), Some("Test")).unwrap();
+    let w = &entry.workspace_id;
+    let bot = profile.registration_id.unwrap();
+    host.ensure_lease(w).unwrap();
+    let mut k = MatterKernelV10::open_live(home.path()).unwrap();
+    let logical = k.logical_for_bot(w, &bot).unwrap().unwrap();
+    let writer = k.workspace_writer_state(w).unwrap().unwrap();
+    let fence = Fence {
+        workspace: w,
+        owner: host.host_id(),
+        generation: writer.generation,
+        now: chrono::Utc::now().timestamp_millis(),
+    };
+    k.initialize_run(Operation{fence,key:"fixture-run"}, &logical,
+        Run{matter:"matter-804",run:"run-804",epoch:0,version:1},"session-804",
+        &json!({"deliveryContract":"research_report","executionMode":"read_only","isolation":"none"}),60_000).unwrap();
+    // Simulate a previously interrupted worker, without launching any engine.
+    assert_eq!(
+        k.db_ref()
+            .execute(
+                "UPDATE matter_runs SET state='effect_unknown' WHERE run_id='run-804'",
+                []
+            )
+            .unwrap(),
+        1
+    );
+    let read = json!({"workspaceId":w,"botId":bot,"logicalConversationId":logical,"limit":10,"locale":"zh"});
+    let page = super::live::read(&ctx, read).unwrap();
+    let raw = serde_json::to_vec(&page).unwrap();
+    let projection: peer_protocol::projection::ReadProjectionV1Response =
+        serde_json::from_slice(&raw).unwrap();
+    let action = projection
+        .actions
+        .iter()
+        .find(|a| a.action_id == "reconcile-matter-804")
+        .unwrap();
+    assert!(action.offered());
+    assert_eq!(json!(action.subject), json!({"matterId":"matter-804"}));
+    let cmd = json!({"workspaceId":w,"botId":bot,"logicalConversationId":logical,
+        "actionId":action.action_id,"expectedVersion":action.version,"operationId":"reconcile-op","confirmed":true});
+    let apply = |q| super::live::action(&ctx, q, "reconcile");
+    let results = || {
+        k.db_ref()
+            .query_row(
+                "SELECT count(*) FROM matter_results WHERE run_id='run-804'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    for (key, value) in [
+        ("workspaceId", json!("other")),
+        ("botId", json!("other")),
+        ("logicalConversationId", json!("other")),
+        ("actionId", json!("reconcile- ")),
+        ("actionId", json!("reconcile-missing")),
+        ("expectedVersion", json!(action.version + 1)),
+        ("confirmed", json!(false)),
+        ("operationId", json!(" ")),
+        ("subject", json!({"matterId":"matter-804"})),
+    ] {
+        let mut forged = cmd.clone();
+        forged[key] = value;
+        assert!(apply(forged).is_err(), "{key}");
+        assert_eq!(results(), 0);
+    }
+    let owner = |id: &str| {
+        assert_eq!(
+            k.db_ref()
+                .execute(
+                    "UPDATE workspace_writer SET owner=?1,lease_until=?2 WHERE workspace_id=?3",
+                    rusqlite::params![id, chrono::Utc::now().timestamp_millis() + 60_000, w],
+                )
+                .unwrap(),
+            1
+        );
+    };
+    owner("another-writer");
+    assert!(apply(cmd.clone()).is_err());
+    assert_eq!(results(), 0);
+    owner(host.host_id());
+    // Two clients race the same version with distinct operation keys.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let compete = |client| {
+        let client_ctx = engine.context_for_client(client);
+        let mut request = cmd.clone();
+        request["operationId"] = json!(format!("op-{client}"));
+        let barrier = barrier.clone();
+        tokio::task::spawn_blocking(move || {
+            barrier.wait();
+            let result = super::live::action(&client_ctx, request.clone(), "reconcile");
+            (request, result)
+        })
+    };
+    let (left, right) = tokio::join!(compete(2), compete(3));
+    let mut accepted = [left.unwrap(), right.unwrap()]
+        .into_iter()
+        .filter_map(|(q, r)| r.ok().map(|v| (q, v)));
+    let (cmd, first) = accepted.next().expect("one current owner command");
+    assert!(accepted.next().is_none());
+    assert_eq!(first["status"], "committed");
+    let replay = apply(cmd.clone()).unwrap();
+    assert_eq!(first["receipt"], replay["receipt"]);
+    let mut conflict = cmd;
+    conflict["expectedVersion"] = json!(action.version + 1);
+    assert!(apply(conflict).is_err());
+    assert_eq!(results(), 1);
+    engine.shutdown_and_drain().await;
+}

@@ -13,7 +13,7 @@ fn retry<'a>(
     p.actions.iter().find(|a| {
         a.kind == "retry_attempt"
             && !a.action_id.is_empty()
-            && a.enabled
+            && a.offered()
             && matches!(&a.subject, ActionSubject::Attempt { attempt_id } if attempt_id == &attempt.attempt_id)
             && a.version == attempt.version
             && attempt.action_ids.contains(&a.action_id)
@@ -377,6 +377,7 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
 }
 
 pub(super) async fn retry_input(
+    bridge: &RuntimeBridge,
     rpc: &PeerRpcClient,
     s: &RuntimeSnapshot,
     ws: &str,
@@ -417,6 +418,11 @@ pub(super) async fn retry_input(
     };
     rpc.call::<peer_contract::registry::ProjectBotRetryAttempt>(&req)
         .await
+        .inspect_err(|e| {
+            if matches!(e, peer_core_rpc::LocalCoreError::Protocol { .. }) {
+                bridge.invalidate_actions(ws, p);
+            }
+        })
         .is_ok_and(|v| v.status.as_deref() == Some("committed"))
 }
 

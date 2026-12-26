@@ -2245,7 +2245,7 @@ impl RuntimeBridge {
                                         tokio::spawn(async move {
                                             let current=bridge_c.snapshot();
                                             let ensured = host_c.lock().await.ensure(&rpc_c,&bridge_c,&ws).await;
-                                            if !ensured || !receipts::retry_input(&rpc_c,&current,&ws,&id).await{
+                                            if !ensured || !receipts::retry_input(&bridge_c,&rpc_c,&current,&ws,&id).await{
                                                 bridge_c.update_snapshot(|s|s.chat_error=Some((delivery::Scope::bot(&current,&ws),if s.locale.starts_with("zh"){"重试状态已变更，正在刷新对话。"}else{"Retry state changed. Refreshing the conversation."}.into())));
                                             }
                                             hydrate_conversation_window(&rpc_c,&bridge_c,&ws,None).await;

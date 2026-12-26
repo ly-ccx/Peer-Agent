@@ -10,7 +10,7 @@ pub(crate) fn offered(s: &RuntimeSnapshot, mid: &str) -> Option<ProjectionAction
             .any(|i| i.matter_id == mid && !i.archived && i.action_ids.contains(&action_id))
     })?;
     let action = p.actions.iter().find(|a| {
-        a.enabled
+        a.offered()
             && a.kind == "reconcile"
             && a.action_id == action_id
             && matches!(&a.subject,ActionSubject::Matter{matter_id} if matter_id==mid)
@@ -37,6 +37,7 @@ impl RuntimeBridge {
         use crate::ui::controls::feedback::NoticeTone;
         let ws = req.workspace_id.clone();
         let mid = req.action_id.trim_start_matches("reconcile-").to_owned();
+        let before = self.snapshot();
         let result = if let Some((rpc, worker)) = self.read_client.get() {
             let rpc = rpc.clone();
             worker
@@ -55,6 +56,11 @@ impl RuntimeBridge {
         } else {
             None
         };
+        if result.is_none()
+            && let Some(page) = before.projections.get(&ws)
+        {
+            self.invalidate_actions(&ws, page);
+        }
         let has_isolated_changes = self.snapshot().projections.get(&ws).is_some_and(|p| {
             p.items
                 .iter()

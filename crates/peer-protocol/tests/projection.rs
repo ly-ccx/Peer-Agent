@@ -201,3 +201,26 @@ fn every_safe_message_matches_the_shared_dictionary() {
         }
     }
 }
+
+#[test]
+fn required_action_subjects_are_single_entry_objects_before_json_normalization() {
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../packages/protocol/fixtures/action-subjects.json"
+    ))
+    .unwrap();
+    let mut response = fixture()["response"].clone();
+    let action = &mut response["actions"][0];
+    action.as_object_mut().unwrap().remove("subject");
+    assert!(serde_json::from_value::<NeedsYouActionProjection>(action.clone()).is_err());
+    action["subject"] = json!("SUBJECT_FIXTURE");
+    let template = response.to_string();
+    for case in cases.as_array().unwrap() {
+        let subject = case["raw"].as_str().unwrap();
+        let raw = template.replace("\"SUBJECT_FIXTURE\"", subject);
+        assert_eq!(
+            serde_json::from_str::<ReadProjectionV1Response>(&raw).is_ok(),
+            case["valid"].as_bool().unwrap(),
+            "{subject}"
+        );
+    }
+}

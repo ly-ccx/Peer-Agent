@@ -26,6 +26,9 @@ impl OrderedProjectionStore {
         if !p.logical_conversation_id.is_empty() && p.logical_conversation_id != self.logical {
             return Step::Ignore;
         }
+        if p.generation < self.generation {
+            return Step::Ignore;
+        }
         if p.reset_required || p.generation != self.generation {
             return Step::Reset;
         }
@@ -177,6 +180,16 @@ impl RuntimeBridge {
                 }) {
                     return;
                 }
+                if let Some(prior) = s.projections.get_mut(ws)
+                    && prior.logical_conversation_id == p.logical_conversation_id
+                    && (prior.generation, prior.snapshot_seq) == (p.generation, p.snapshot_seq)
+                    && prior.actions != p.actions
+                {
+                    // A conflicting replay has no authority to restore controls.
+                    stores.remove(ws);
+                    discard_actions(prior);
+                    return;
+                }
                 if let Some(thread) = s.conversations.get_mut(ws) {
                     if thread.logical_conversation_id.is_empty() {
                         thread
@@ -324,12 +337,46 @@ impl RuntimeBridge {
         }
         step
     }
-    fn invalidate(&self, ws: &str) {
+    // Drop both the keyed delta base and its controls, retaining the readable
+    // page. A late error cannot revoke a newer revision or a different thread.
+    pub(super) fn invalidate_actions(&self, ws: &str, prior: &ProjectionSnapshot) {
+        self.invalidate_read_actions(ws, prior, None);
+    }
+    fn invalidate_read_actions(&self, ws: &str, prior: &ProjectionSnapshot, ticket: Option<u64>) {
         if let Ok(mut stores) = self.ordered.lock() {
-            stores.remove(ws);
+            self.update_snapshot(|s| {
+                if let Some(id) = ticket
+                    && (s.projection_reads.get(ws) != Some(&reads::Read::Pending(id))
+                        || s.main_runtime_conversation_id(ws).as_ref()
+                            != Some(&prior.logical_conversation_id))
+                {
+                    return;
+                }
+                let Some(page) = s.projections.get_mut(ws) else {
+                    return;
+                };
+                if page.logical_conversation_id != prior.logical_conversation_id
+                    || (page.generation, page.snapshot_seq)
+                        != (prior.generation, prior.snapshot_seq)
+                {
+                    return;
+                }
+                stores.remove(ws);
+                discard_actions(page);
+            });
         }
     }
 }
+fn discard_actions(page: &mut ProjectionSnapshot) {
+    page.wire.discard_actions();
+    page.items = page
+        .wire
+        .items
+        .iter()
+        .map(crate::rpc::MatterProjectionItem::from)
+        .collect();
+}
+
 pub(super) async fn load(
     rpc: &PeerRpcClient,
     bridge: &RuntimeBridge,
@@ -343,6 +390,7 @@ pub(super) async fn load(
     }
     req.cursor = Some("ordered:v1".into());
     let mut ticket = None;
+    let mut prior = None;
     bridge.update_snapshot(|s| {
         if !s.connected
             || s.main_runtime_conversation_id(&ws).as_ref() != Some(&req.logical_conversation_id)
@@ -354,6 +402,7 @@ pub(super) async fn load(
         {
             return;
         }
+        prior = s.projections.get(&ws).cloned();
         ticket = Some(s.revision + 1);
         s.projection_reads
             .insert(ws.clone(), reads::Read::Pending(s.revision + 1));
@@ -366,6 +415,12 @@ pub(super) async fn load(
         }
         Ok(_) => false,
         Err(err) => {
+            if let Some(page) = prior
+                .as_ref()
+                .filter(|p| p.logical_conversation_id == req.logical_conversation_id)
+            {
+                bridge.invalidate_read_actions(&ws, page, ticket);
+            }
             matches!(
                 err,
                 peer_core_rpc::LocalCoreError::Timeout { .. }
@@ -454,6 +509,19 @@ pub(super) async fn receive(
         .as_str()
         .unwrap_or_default()
         .to_owned();
+    let prior = bridge.snapshot().projections.get(&ws).cloned();
+    if let Some(page) = &prior {
+        let incoming = params["generation"]
+            .as_u64()
+            .zip(params["snapshotSeq"].as_u64());
+        if params["logicalConversationId"]
+            .as_str()
+            .is_some_and(|id| id != page.logical_conversation_id)
+            || incoming.is_some_and(|version| version < (page.generation, page.snapshot_seq))
+        {
+            return;
+        }
+    }
     let mut required_seq = 0;
     let step = match peer_contract::decode_notification::<
         peer_contract::registry::ProjectBotProjectionDelta,
@@ -512,7 +580,9 @@ pub(super) async fn receive(
             }
         }
     }
-    bridge.invalidate(&ws);
+    if let Some(page) = &prior {
+        bridge.invalidate_actions(&ws, page);
+    }
     hydrate_single_projection(rpc, bridge, &ws).await;
     hydrate_conversation_window(rpc, bridge, &ws, None).await;
 }
@@ -539,6 +609,33 @@ mod tests {
             messages: vec![],
         }
     }
+    #[test]
+    fn invalid_action_update_revokes_only_the_current_page_and_its_delta_base() {
+        let bridge = RuntimeBridge::new_isolated();
+        let mut page = delta(3).projection;
+        page.actions.push(serde_json::from_value(json!({
+            "actionId":"reconcile-m","kind":"reconcile","target":"m","display":{"zh":"","en":""},
+            "priority":1,"version":1,"enabled":true,"subject":{"matterId":"m"}
+        })).unwrap());
+        bridge.baseline("w", page.clone().into());
+        let old = bridge.snapshot().projections["w"].clone();
+        page.snapshot_seq = 4;
+        bridge.baseline("w", page.into());
+        bridge.invalidate_actions("w", &old);
+        let fresh = bridge.snapshot().projections["w"].clone();
+        assert_eq!(fresh.actions.len(), 1);
+        bridge.invalidate_actions("w", &fresh);
+        assert!(bridge.snapshot().projections["w"].actions.is_empty());
+        assert_eq!(bridge.snapshot().projections["w"].snapshot_seq, 4);
+        bridge.baseline("w", fresh.clone());
+        assert!(bridge.snapshot().projections["w"].actions.is_empty());
+        assert_eq!(bridge.accept(delta(5), false), Step::Reset);
+        let mut newer = fresh;
+        newer.wire.snapshot_seq = 5;
+        bridge.baseline("w", newer);
+        assert_eq!(bridge.snapshot().projections["w"].actions.len(), 1);
+    }
+
     #[test]
     fn duplicate_gap_tombstone_and_reset() {
         let bridge = RuntimeBridge::new_isolated();

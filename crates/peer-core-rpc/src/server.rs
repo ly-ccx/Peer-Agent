@@ -2669,6 +2669,31 @@ where
             continue;
         };
 
+        // The ordinary compatibility decoder permits duplicate members. Check
+        // command material against the original bytes before using its Value.
+        if projection_command(method)
+            && peer_protocol::decode_unique_json(
+                &frame,
+                JsonLimits {
+                    bytes: MAX_FRAME_BYTES,
+                    nodes: 32_768,
+                    depth: 64,
+                    string_bytes: MAX_INBOUND_STRING_BYTES,
+                },
+            )
+            .is_err()
+        {
+            let id = reply_id.flatten().unwrap_or(Value::Null);
+            if let Err(err) = client_writer
+                .send_value(
+                    &RpcError::invalid_params("Ambiguous projection command").to_response(id),
+                )
+                .await
+            {
+                break Err(err);
+            }
+            continue;
+        }
         let params = obj.get("params").cloned().unwrap_or(Value::Null);
         if method == "core.shutdown" {
             // Requests can finish while next_line is parked. A completed
@@ -3163,4 +3188,16 @@ mod worker_stream_tests {
         assert_eq!(snapshot()["terminalStatus"], "aborted");
         assert_eq!(streams.list_active()["conversationIds"], json!(["bot"]));
     }
+}
+
+fn projection_command(method: &str) -> bool {
+    use peer_contract::registry::*;
+    matches!(
+        method,
+        PROJECT_BOT_CONFIRM_SKIP_UNKNOWN
+            | PROJECT_BOT_RECONCILE_EFFECT_UNKNOWN
+            | PROJECT_BOT_RETRY_ATTEMPT
+            | PROJECT_BOT_REOPEN_FINALIZATION
+            | PROJECT_BOT_ANSWER_DECISION_GATE
+    )
 }

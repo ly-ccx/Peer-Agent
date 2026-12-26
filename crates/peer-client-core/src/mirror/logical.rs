@@ -42,7 +42,8 @@ impl OfflineMirror {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if tx.execute("INSERT INTO logical_snapshots VALUES(?,?,?,?,?,?) ON CONFLICT(host_id,workspace_id,logical_id)
         DO UPDATE SET generation=excluded.generation,seq=excluded.seq,body=excluded.body
-        WHERE (excluded.generation,excluded.seq)>=(generation,seq)",params![host,w,l,p.generation,p.snapshot_seq,encode(s)?])?!=1{return Err(Error::Conflict)}
+        WHERE (excluded.generation,excluded.seq)>(generation,seq)
+        OR ((excluded.generation,excluded.seq)=(generation,seq) AND excluded.body=body)",params![host,w,l,p.generation,p.snapshot_seq,encode(s)?])?!=1{return Err(Error::Conflict)}
         let matters: Vec<_> = s
             .legacy_map
             .iter()
@@ -100,7 +101,23 @@ impl OfflineMirror {
     ) -> Result<Option<LogicalSnapshotV2>> {
         let db = self.db.lock().map_err(|_| Error::Offline)?;
         let bytes=db.query_row("SELECT body FROM logical_snapshots WHERE host_id=? AND workspace_id=? AND logical_id=?",params![host,w,l],|r|r.get::<_,Vec<u8>>(0)).optional()?;
-        bytes.map(|b| decode(&b)).transpose()
+        drop(db);
+        let Some(bytes) = bytes else { return Ok(None) };
+        // Historical blobs can contain unknown actions or duplicate subject keys.
+        // Never re-encode this view into storage or expose a cached command.
+        let mut value: serde_json::Value = decode(&bytes)?;
+        let page = value
+            .get_mut("projection")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or(Error::Invalid)?;
+        page.insert("actions".into(), serde_json::Value::Array(Vec::new()));
+        let mut snapshot: LogicalSnapshotV2 =
+            serde_json::from_value(value).map_err(|_| Error::Invalid)?;
+        if snapshot.workspace_id != w || snapshot.projection.logical_conversation_id != l {
+            return Err(Error::Conflict);
+        }
+        snapshot.projection.discard_actions();
+        Ok(Some(snapshot))
     }
 
     pub fn resolve_link(
@@ -138,7 +155,7 @@ impl OfflineMirror {
         m: &OfflineMutationV2,
     ) -> Result<bool> {
         if ![host, w, l, &m.operation_id].into_iter().all(valid_id)
-            || m.action_id.is_empty()
+            || m.action_id.trim().is_empty()
             || m.expected_version == 0
         {
             return Err(Error::Invalid);
@@ -157,6 +174,65 @@ impl OfflineMirror {
 mod tests {
     use super::*;
     use crate::{ConversationMessage, LegacyIdMapping, LogicalConversationProjectionV2, Message};
+    #[test]
+    fn cached_actions_are_read_only_even_when_mixed_with_malformed_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = OfflineMirror::open(&tmp.path().join("cache.sqlite")).unwrap();
+        let f: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../packages/protocol/fixtures/projection.json"
+        ))
+        .unwrap();
+        let page = &f["response"];
+        let mut stored = serde_json::json!({"workspaceId":"w","projection":page,"legacyMap":[]});
+        let logical = page["logicalConversationId"].as_str().unwrap();
+        let mut damaged = page["actions"][0].clone();
+        damaged["subject"] = serde_json::json!("BAD_TARGET");
+        stored["projection"]["actions"]
+            .as_array_mut()
+            .unwrap()
+            .push(damaged);
+        let raw = stored
+            .to_string()
+            .replace(
+                r#""BAD_TARGET""#,
+                r#"{"gateId":"a","g\u0061teId":"b","unknown":[{},null,["x"]]}"#,
+            )
+            .into_bytes();
+        assert!(decode::<LogicalSnapshotV2>(&raw).is_err());
+        db.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO logical_snapshots VALUES('h','w',?,1,1,?)",
+                params![logical, raw],
+            )
+            .unwrap();
+        let visible = db
+            .logical_snapshot("h", "w", logical)
+            .unwrap()
+            .unwrap()
+            .projection;
+        let mut expected: LogicalConversationProjectionV2 =
+            serde_json::from_value(page.clone()).unwrap();
+        expected.discard_actions();
+        assert_eq!(visible, expected);
+        assert!(!visible.items.is_empty() && visible.actions.is_empty());
+        assert!(
+            visible
+                .items
+                .iter()
+                .all(|i| i.action_ids.is_empty() && i.presentation.actions.is_empty())
+        );
+        assert!(visible.attempts.iter().all(|a| a.action_ids.is_empty()));
+        let unchanged: Vec<u8> = db
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT body FROM logical_snapshots", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw, unchanged);
+    }
+
     #[test]
     fn e03_legacy_snapshot_links_replay_and_host_isolation() {
         let tmp = tempfile::tempdir().unwrap();
@@ -221,6 +297,12 @@ mod tests {
             };
             db.apply_logical_snapshot(host, &s).unwrap();
             assert_eq!(before, db.snapshot(Some(host)).unwrap());
+            let mut collision = s.clone();
+            collision.projection.segment_no += 1;
+            assert!(matches!(
+                db.apply_logical_snapshot(host, &collision),
+                Err(Error::Conflict)
+            ));
             s.projection.snapshot_seq -= 1;
             assert!(matches!(
                 db.apply_logical_snapshot(host, &s),

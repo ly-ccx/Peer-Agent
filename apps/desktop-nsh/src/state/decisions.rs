@@ -100,7 +100,7 @@ pub(crate) fn request(
         a.kind == "decision_gate"
             && matches!(&a.subject, peer_contract::projection::ActionSubject::Gate { gate_id } if gate_id == &req.gate_id)
     })?;
-    if !action.enabled
+    if !action.offered()
         || source.version != Some(action.version)
         || !projection.items.iter().any(|item| {
             item.matter_id == req.matter_id && item.action_ids.contains(&action.action_id)
@@ -238,6 +238,7 @@ pub(super) async fn submit(rpc: &PeerRpcClient, b: &RuntimeBridge, req: AnswerDe
     let ws = &req.workspace_id;
     b.decision_rpc_hops
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let before = b.snapshot().projections.get(ws).cloned();
     let reply = if method == "project.bot.answerDecisionGate" {
         match serde_json::from_value::<peer_contract::responses::ProjectionActionParams>(data) {
             Ok(req_p) => rpc
@@ -261,6 +262,12 @@ pub(super) async fn submit(rpc: &PeerRpcClient, b: &RuntimeBridge, req: AnswerDe
             }),
         }
     };
+    if matches!(reply, Err(peer_core_rpc::LocalCoreError::Protocol { .. }))
+        && method == "project.bot.answerDecisionGate"
+        && let Some(page) = &before
+    {
+        b.invalidate_actions(ws, page);
+    }
     let unknown = match &reply {
         Ok(_) => false,
         Err(peer_core_rpc::LocalCoreError::Rpc(err)) => {
@@ -283,6 +290,13 @@ pub(super) async fn submit(rpc: &PeerRpcClient, b: &RuntimeBridge, req: AnswerDe
             if method == "project.bot.answerDecisionGate"
                 && let Some(v) = receipt_payload
                 && let Some(seq) = v["projectionSeq"].as_u64()
+                && let Some(prior) = &before
+                && s.projections.get(ws).is_some_and(|current| {
+                    current.logical_conversation_id == prior.logical_conversation_id
+                        && current.generation == prior.generation
+                        && seq > current.snapshot_seq
+                })
+                && v["actions"].is_array()
             {
                 single_hop_applied = true;
                 if let Some(proj) = s.projections.get_mut(ws) {
@@ -464,7 +478,7 @@ pub(super) fn finalization(
         .as_deref()?;
     let a = p.actions.iter().find(|a| {
         a.kind == "retry_finalization"
-            && a.enabled
+            && a.offered()
             && matches!(&a.subject, peer_contract::projection::ActionSubject::Result { result_id } if result_id == result)
     })?;
     Some(

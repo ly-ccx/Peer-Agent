@@ -420,6 +420,39 @@ pub enum ActionSubject {
     #[serde(skip_serializing, deserialize_with = "crate::lenient::ignore")]
     Invalid,
 }
+// Standalone ActionSubject also decodes legacy values. Live actions must
+// retain exactly one map entry, even before a JSON Value folds duplicate keys.
+fn live_subject<'de, D: Deserializer<'de>>(d: D) -> Result<ActionSubject, D::Error> {
+    #[derive(Deserialize)]
+    enum Target {
+        #[serde(rename = "gateId")]
+        Gate(String),
+        #[serde(rename = "attemptId")]
+        Attempt(String),
+        #[serde(rename = "resultId")]
+        Result(String),
+        #[serde(rename = "matterId")]
+        Matter(String),
+    }
+    Ok(match Target::deserialize(d)? {
+        Target::Gate(gate_id) => ActionSubject::Gate { gate_id },
+        Target::Attempt(attempt_id) => ActionSubject::Attempt { attempt_id },
+        Target::Result(result_id) => ActionSubject::Result { result_id },
+        Target::Matter(matter_id) => ActionSubject::Matter { matter_id },
+    })
+}
+
+impl ActionSubject {
+    pub fn has_target(&self) -> bool {
+        match self {
+            Self::Gate { gate_id: id }
+            | Self::Attempt { attempt_id: id }
+            | Self::Result { result_id: id }
+            | Self::Matter { matter_id: id } => !id.trim().is_empty(),
+            Self::Invalid => false,
+        }
+    }
+}
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u8", into = "u8")]
 pub struct VersionOne;
@@ -862,6 +895,7 @@ pub struct QuietRailProjection {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NeedsYouActionProjection {
     pub action_id: String,
+    #[serde(deserialize_with = "live_subject")]
     pub subject: ActionSubject,
     pub version: u64,
     pub kind: String,
@@ -936,6 +970,30 @@ pub struct ReadProjectionV1Response {
         deserialize_with = "present"
     )]
     pub next_archived_cursor: Option<String>,
+}
+
+impl NeedsYouActionProjection {
+    /// Presentation eligibility only. Core still authorizes the operation.
+    pub fn offered(&self) -> bool {
+        self.enabled
+            && self.version > 0
+            && !self.action_id.trim().is_empty()
+            && self.subject.has_target()
+    }
+}
+
+impl ReadProjectionV1Response {
+    /// A readable page is never sufficient authority to reconstruct its controls.
+    pub fn discard_actions(&mut self) {
+        self.actions.clear();
+        for item in &mut self.items {
+            item.action_ids.clear();
+            item.presentation.actions.clear();
+        }
+        for attempt in &mut self.attempts {
+            attempt.action_ids.clear();
+        }
+    }
 }
 
 #[test]
