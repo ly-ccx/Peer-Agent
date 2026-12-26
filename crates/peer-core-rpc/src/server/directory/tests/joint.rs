@@ -95,12 +95,22 @@ async fn relay(
     let mut responses = 0;
     let mut first = Value::Null;
     let mut log = String::new();
+    let mut reads = 0;
+    let mut selections = 0;
     loop {
         tokio::select! {
             req=from_nsh.next_line()=>{
                 let Some(line)=req.unwrap() else {break};
                 let v:Value=serde_json::from_str(&line).unwrap();
                 log.push_str(&format!("> {line}\n"));
+                if v["method"]==READ_DIRECTORY {
+                    reads+=1;
+                    if reads==2 {
+                        if case=="noIsolation"{engine.directory.freeze();}
+                        if case=="noAuthority"{control.revoked.store(true,Ordering::SeqCst);}
+                    }
+                }
+                if v["method"]==peer_contract::registry::PROVIDER_DIRECTORY_READ{selections+=1;}
                 if v["method"]==READ_DIRECTORY && case.starts_with("old") {
                     if case=="oldTimeout" { continue; }
                     if case=="oldDisconnect" {break;}
@@ -130,6 +140,17 @@ async fn relay(
                     first=v["result"].clone();
                     println!("client={name} access={}",first["access"]);
                 }
+                if v["result"]["access"]=="conditional" && reads==2 && matches!(case,"noReference"|"noAction"){
+                    let mut altered=v.clone();
+                    if case=="noReference"{altered["result"]["groups"][0]["conditions"]["rename"]=Value::Null;}
+                    else{altered["result"]["actions"]=json!(["address"]);}
+                    let accepted=peer_protocol::directory::matches_reply(READ_DIRECTORY,&json!({"version":"v1"}),&altered["result"]);
+                    println!("synthetic {case} protocol_valid={accepted}");
+                    assert_eq!(accepted,case=="noAction");
+                    log.push_str(&format!("! {altered}\n"));
+                    to_nsh.write_all(format!("{altered}\n").as_bytes()).await.unwrap();
+                    continue;
+                }
                 if pending.as_ref().is_some_and(|(id,_)|id==&v["id"]){
                     let (_,before)=pending.take().unwrap();
                     let after=cold(&engine);
@@ -158,6 +179,21 @@ async fn relay(
         "client={name} requests={calls} replies={responses} writes={writes} notifications={events}"
     );
     assert_eq!(responses, calls);
+    println!("client={name} readDirectory={reads} readForEdit={selections}");
+    if case.starts_with("no") && name == "A" {
+        assert_eq!(
+            (reads, selections),
+            (
+                2,
+                if matches!(case, "noAuthority" | "noReference") {
+                    1
+                } else {
+                    2
+                }
+            )
+        );
+        assert_eq!((calls, writes, events), (0, 0, 0));
+    }
     if case.starts_with("old") && name == "A" {
         assert_eq!(
             log.matches("classic.llm.providers.readDirectory").count(),
@@ -189,15 +225,20 @@ async fn joint_host() {
     let mut doc = fixture();
     doc["channels"][0]["name"] = json!("Original");
     doc["channels"][1]["name"] = json!("Destination");
-    doc["channels"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("customHeaders");
+    if case != "noHeaders" {
+        doc["channels"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("customHeaders");
+    }
     doc["channels"][1]["authMethod"] = json!("api_key");
     doc["channels"][1]["provider"] = json!("openai");
     doc["models"][1]["enabled"] = json!(false);
     if matches!(case.as_str(), "last" | "successor" | "empty" | "first") {
         doc["models"].as_array_mut().unwrap().remove(1);
+    }
+    if case == "backfill" {
+        doc["models"][0]["model"] = json!("gpt-5.4");
     }
     if case == "successor" {
         doc["models"][0]["isDefault"] = json!(true);
@@ -261,9 +302,17 @@ async fn joint_host() {
         engine.llm.pending_oauth(),
         control.occupied.load(Ordering::SeqCst)
     );
+    if case == "budget" {
+        assert_eq!(after["channels"][0]["spendBudget"]["monthlyLimitUsd"], "40");
+    }
+    if case == "select" {
+        assert_eq!(after["models"][0]["isDefault"], true);
+        assert_eq!(after["models"][2]["isDefault"], false);
+    }
     assert_eq!(engine.llm.maintenance_attempts(), 0);
     assert!(engine.llm.pending_oauth().is_null());
-    if case.starts_with("old")
+    if case.starts_with("no")
+        || case.starts_with("old")
         || matches!(case.as_str(), "default" | "revoke" | "aba" | "abaDelete")
     {
         assert_eq!(doc.to_string(), after.to_string());

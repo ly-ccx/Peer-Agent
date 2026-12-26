@@ -129,6 +129,10 @@ fn joint_desktop() {
     } else {
         rt.block_on(publish(&rpc, &bridge));
     }
+    if case == "budget" {
+        let read = edits::Read::issue(&rpc, &bridge, true, false);
+        rt.block_on(edits::budgets(&rpc, &bridge, read));
+    }
     let initial = bridge.snapshot();
     let mut row = initial
         .providers
@@ -168,7 +172,142 @@ fn joint_desktop() {
         true
     };
     match case.as_str() {
-        "same" | "sameSilent" | "held" => {
+        "noReference" | "noAction" | "noIsolation" | "noAuthority" | "noHeaders" => {
+            let ticket = edits::Read::issue(&rpc, &bridge, true, false);
+            let view = rt.block_on(rpc.read_providers(ticket.source.connection));
+            println!("case={case} directory_error={:?}", view.as_ref().err());
+            match case.as_str() {
+                "noAuthority" => assert!(
+                    matches!(&view,Err(peer_core_rpc::LocalCoreError::Rpc(e)) if e.code== -32003)
+                ),
+                "noReference" => assert!(matches!(
+                    &view,
+                    Err(peer_core_rpc::LocalCoreError::Protocol { .. })
+                )),
+                "noIsolation" => assert!(view.as_ref().unwrap().catalog.is_none()),
+                "noAction" => assert_eq!(
+                    view.as_ref().unwrap().catalog.as_ref().unwrap().actions,
+                    [peer_contract::directory::Action::Address]
+                ),
+                _ => assert!(
+                    view.as_ref()
+                        .unwrap()
+                        .catalog
+                        .as_ref()
+                        .unwrap()
+                        .unverified
+                        .contains("g")
+                ),
+            }
+            bridge.update_snapshot(|s| edits::publish_directory(s, &view));
+            let s = bridge.snapshot();
+            if case == "noReference" {
+                edit.original = Some(ProviderBaseline::capture(
+                    &s.providers[0],
+                    s.edits.catalog.clone(),
+                    false,
+                ));
+            }
+            row.name = "Keep".into();
+            assert!(!run(AppCommand::SaveProvider(Box::new(row.clone()), edit)));
+            let s = bridge.snapshot();
+            println!(
+                "draft={} projections={} saved={} command_error={:?}",
+                row.name,
+                s.providers.len(),
+                s.settings_saved.is_some(),
+                s.command_error
+            );
+            assert_eq!(s.providers.is_empty(), case == "noAuthority");
+            assert_eq!(row.name, "Keep");
+            assert!(s.command_error.is_some() && s.settings_saved.is_none());
+        }
+        "budget" | "select" => {
+            let cmd = if case == "budget" {
+                AppCommand::SaveChannelBudget {
+                    edit: edit.clone(),
+                    provider_id: "g".into(),
+                    monthly_limit: "40".into(),
+                    currency: "USD".into(),
+                    calibration_note: None,
+                }
+            } else {
+                AppCommand::SetDefaultProviderModel {
+                    source: old,
+                    provider_id: "g".into(),
+                    group_id: "g".into(),
+                    expected: initial.edits.conditions["g"].complete.clone(),
+                }
+            };
+            assert!(run(cmd));
+            let s = bridge.snapshot();
+            assert!(s.command_error.is_none(), "{:?}", s.command_error);
+            if case == "budget" {
+                assert!(matches!(
+                    s.edits.providers.results["g"].1,
+                    Outcome::Budget(_)
+                ));
+            } else {
+                assert!(s.edits.catalog.unwrap().groups[0].rows[0].is_default);
+            }
+            edit.operation = "after".into();
+            row.name = "stale".into();
+            assert!(run(AppCommand::SaveProvider(Box::new(row), edit)));
+            assert_eq!(
+                bridge.snapshot().edits.providers.results["g"].1,
+                Outcome::Rejected
+            );
+        }
+        "backfill" => {
+            let mut events = rpc.subscribe_events().with_state_changes(false);
+            assert!(!row.model_entries[0].supports_reasoning);
+            rt.block_on(async {
+                let r = rpc
+                    .inner()
+                    .request("classic.llm.pricing.backfill", json!({}))
+                    .await
+                    .unwrap();
+                assert_eq!(r["updated"], 1);
+                let e = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let peer_core_rpc::LocalCoreEvent::Notification { method, params } = e else {
+                    panic!()
+                };
+                assert_eq!(params["reason"], "pricing_backfill");
+                assert!(!bridge.snapshot().providers[0].model_entries[0].supports_reasoning);
+                crate::state::dispatch_test_notification(&rpc, &bridge, &method, params.clone())
+                    .await
+                    .unwrap();
+                let snap = bridge.snapshot();
+                let m = &snap.providers[0].model_entries[0];
+                println!(
+                    "backfill id={} context={:?} reasoning={} vision={}",
+                    m.id, m.context_window, m.supports_reasoning, m.supports_vision
+                );
+                assert_eq!(m.id, "g");
+                assert!(m.supports_reasoning && m.supports_vision);
+                assert_eq!(
+                    rpc.inner()
+                        .request("classic.llm.pricing.backfill", json!({}))
+                        .await
+                        .unwrap()["updated"],
+                    0
+                );
+                competing(&other, "delete").await;
+                competing(&other, "create").await;
+                crate::state::dispatch_test_notification(&rpc, &bridge, &method, params)
+                    .await
+                    .unwrap();
+                let s = bridge.snapshot();
+                assert!(s.providers.iter().all(|p| p.id != "g"));
+                let new = s.providers.iter().find(|p| p.name == "Original").unwrap();
+                assert_eq!(new.model_entries[0].model, "one");
+                assert!(!new.model_entries[0].supports_reasoning);
+            });
+        }
+        "same" | "sameFresh" | "menu" | "menuFresh" | "sameSilent" | "held" => {
             let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
             let (mut app, b, _) = mount_with(
                 json!({"messages":[{"id":"r","kind":"agent_reply","content":"设置"}]}),
@@ -186,13 +325,53 @@ fn joint_desktop() {
             app.clear("provider-name").unwrap();
             app.type_text("provider-name", "Draft").unwrap();
             let field = app.screen().id("provider-name").unwrap();
+            if case.starts_with("menu") {
+                app.press("更多操作").unwrap();
+                app.wait(Duration::from_millis(100)).unwrap();
+                assert!(app.menu().is_some());
+                if case == "menu" {
+                    rt.block_on(competing(&other, "replace"));
+                }
+                rt.block_on(publish(&rpc, &b));
+                app.wait(Duration::from_millis(100)).unwrap();
+                app.choose_menu_item("删除该渠道").unwrap();
+                app.wait(Duration::from_millis(100)).unwrap();
+                let cmd = inbox.try_recv().unwrap();
+                let AppCommand::RemoveProvider(frozen) = &cmd else {
+                    panic!()
+                };
+                assert_eq!(
+                    frozen.original.as_ref().unwrap().catalog,
+                    before.edits.catalog
+                );
+                rt.block_on(handle_wave4_worker_command(&rpc, &b, cmd));
+                app.wait(Duration::from_millis(120)).unwrap();
+                let s = b.snapshot();
+                println!(
+                    "menu draft={:?} saved={} err={:?}",
+                    app.screen().input_text("provider-name").unwrap(),
+                    s.settings_saved.is_some(),
+                    s.command_error
+                );
+                if case == "menu" {
+                    assert_eq!(s.edits.providers.results["g"].1, Outcome::Rejected);
+                    assert_eq!(
+                        app.screen().input_text("provider-name").unwrap(),
+                        Some("Draft")
+                    );
+                    assert!(s.settings_saved.is_none());
+                } else {
+                    assert_eq!(s.edits.providers.results["g"].1, Outcome::Removed);
+                }
+                return;
+            }
             if case != "held" {
-                if case == "same" {
+                if matches!(case.as_str(), "same" | "sameFresh") {
                     rt.block_on(competing(&other, "rename"))
                 }
                 rt.block_on(publish(&rpc, &b));
                 app.wait(Duration::from_millis(120)).unwrap();
-                app.press(if case == "same" {
+                app.press(if matches!(case.as_str(), "same" | "sameFresh") {
                     "External"
                 } else {
                     "Original"
@@ -232,9 +411,25 @@ fn joint_desktop() {
             );
             assert_eq!(draft, Some(if case == "held" { "Newer" } else { "Draft" }));
             assert!(retained, "same item rebound a draft");
-            if case == "same" {
+            if matches!(case.as_str(), "same" | "sameFresh") {
                 assert_eq!(now.providers[0].name, "External");
                 assert_eq!(now.edits.providers.results["g"].1, Outcome::Rejected);
+                assert!(now.settings_saved.is_none());
+                assert!(inbox.try_recv().is_err());
+                if case == "sameFresh" {
+                    app.press("Destination").unwrap();
+                    app.press("External").unwrap();
+                    assert_eq!(
+                        app.screen().input_text("provider-name").unwrap(),
+                        Some("Draft")
+                    );
+                    app.press("保存渠道").unwrap();
+                    let next = inbox.try_recv().unwrap();
+                    rt.block_on(handle_wave4_worker_command(&rpc, &b, next));
+                    app.wait(Duration::from_millis(120)).unwrap();
+                    assert_eq!(b.snapshot().providers[0].name, "Draft");
+                    assert!(b.snapshot().settings_saved.is_some());
+                }
             } else {
                 assert_eq!(now.providers[0].name, "Draft");
                 assert!(now.settings_saved.is_some());
@@ -263,7 +458,7 @@ fn joint_desktop() {
             assert!(current.edits.providers.results.is_empty());
             assert_eq!(current.providers[0].name, "Draft");
         }
-        "aba" | "abaDelete" => {
+        "aba" | "abaDelete" | "abaFresh" | "abaDeleteFresh" => {
             row.name = "my draft".into();
             let ticket = edits::Read::issue(&rpc, &bridge, true, false);
             rt.block_on(publish(&other, &bridge));
@@ -273,7 +468,7 @@ fn joint_desktop() {
             assert_ne!(mid.client, old.client);
             assert_eq!(mid.connection, old.connection);
             let valid = old.valid(&rpc, &now);
-            let sent = run(if case == "abaDelete" {
+            let sent = run(if case.starts_with("abaDelete") {
                 AppCommand::RemoveProvider(edit)
             } else {
                 AppCommand::SaveProvider(Box::new(row.clone()), edit)
@@ -286,6 +481,25 @@ fn joint_desktop() {
             );
             assert!(!ticket.directory(&rpc, &now));
             assert!(!valid && !sent, "revived owner across client change");
+            assert!(bridge.snapshot().settings_saved.is_none());
+            assert_eq!(row.name, "my draft");
+            if case.ends_with("Fresh") {
+                let fresh = ProviderSave {
+                    source: now.edits.source,
+                    operation: "fresh".into(),
+                    original: Some(ProviderBaseline::capture(
+                        &now.providers[0],
+                        now.edits.catalog.clone(),
+                        false,
+                    )),
+                };
+                assert!(run(if case == "abaFresh" {
+                    AppCommand::SaveProvider(Box::new(row), fresh)
+                } else {
+                    AppCommand::RemoveProvider(fresh)
+                }));
+                assert!(bridge.snapshot().settings_saved.is_some());
+            }
         }
         "sealchange" | "sealdelete" | "sealrecreate" | "rowRemove" | "rowNormal" | "last"
         | "sealnormal" | "successor" | "empty" => {
@@ -316,6 +530,7 @@ fn joint_desktop() {
             assert_eq!(now.settings_saved.is_some(), !stale);
             if stale {
                 assert_eq!(now.edits.providers.results["g"].1, Outcome::Rejected);
+                assert!(now.settings_saved.is_none());
             } else {
                 assert_eq!(now.edits.providers.results["g"].1, Outcome::Removed);
             }
