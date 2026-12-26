@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn cached_actions_are_read_only_even_when_mixed_with_malformed_targets() {
         let tmp = tempfile::tempdir().unwrap();
-        let db = OfflineMirror::open(&tmp.path().join("cache.sqlite")).unwrap();
+        let db = OfflineMirror::open(tmp.path().join("cache.sqlite")).unwrap();
         let f: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../packages/protocol/fixtures/projection.json"
         ))
