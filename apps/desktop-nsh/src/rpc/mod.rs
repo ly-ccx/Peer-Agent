@@ -7,8 +7,11 @@ pub mod automations;
 pub mod capabilities;
 pub mod conversation;
 mod decode;
+pub mod directory;
 pub(crate) mod editor;
 pub mod group;
+#[cfg(test)]
+mod legacy_tests;
 pub mod matter;
 pub mod runtime;
 pub mod settings;
@@ -124,6 +127,7 @@ pub struct PeerRpcClient {
     #[cfg(test)]
     pub(crate) reads: ReadTrace,
     inner: LocalCoreClient,
+    pub(crate) directory: directory::Queue,
     daemon_home: Option<PathBuf>,
 }
 
@@ -134,6 +138,7 @@ impl PeerRpcClient {
             matches!(config.transport, TransportMode::Daemon).then(|| config.data_home.clone());
         let inner = LocalCoreClient::connect(config).await?;
         Ok(Self {
+            directory: directory::queue(inner.instance()),
             inner,
             daemon_home,
             #[cfg(test)]
@@ -153,6 +158,7 @@ impl PeerRpcClient {
     {
         let inner = LocalCoreClient::connect_io(reader, writer, config).await?;
         Ok(Self {
+            directory: directory::queue(inner.instance()),
             inner,
             daemon_home: None,
             #[cfg(test)]
@@ -163,6 +169,7 @@ impl PeerRpcClient {
     /// Wraps an already-connected [`LocalCoreClient`].
     pub fn from_client(inner: LocalCoreClient) -> Self {
         Self {
+            directory: directory::queue(inner.instance()),
             inner,
             daemon_home: None,
             #[cfg(test)]
@@ -608,7 +615,7 @@ impl PeerRpcClient {
 
     /// Reads the dynamic runtime engine, model, and reasoning-effort catalog from Peer Core
     /// (`runtime.list`, `runtime.instances.list`, `runtime.manifests.list`, `classic.llm.catalog`,
-    /// `classic.llm.providers.groups`, and `runtime.instances.probe({ all: true })`).
+    /// the negotiated provider directory, and `runtime.instances.probe({ all: true })`).
     ///
     /// Zero models hardcoded and zero raw UUIDs surfaced as display names.
     pub async fn load_runtime_catalog(&self) -> Result<RuntimeCatalogState, LocalCoreError> {
@@ -636,7 +643,7 @@ impl PeerRpcClient {
                 },
             ),
         );
-        let providers = llm_groups_res?.providers;
+        let providers = llm_groups_res?.selection.providers;
         let mut probes = Vec::new();
         if let Ok(all_p) = all_probes_res {
             probes.extend(
@@ -1549,24 +1556,16 @@ impl PeerRpcClient {
         .await
     }
 
-    /// Lists configured LLM providers (`classic.llm.providers.list`).
+    /// Onboarding only needs real rows. Avoid maintenance in the old list RPC.
     pub async fn llm_providers_list(
         &self,
     ) -> Result<Vec<peer_contract::responses::Provider>, LocalCoreError> {
-        self.call::<peer_contract::registry::ClassicLlmProvidersList>(
-            &peer_contract::wire::Empty {},
-        )
-        .await
-    }
-
-    /// Lists all configured LLM provider channel groups including empty channels (`classic.llm.providers.groups`).
-    pub async fn llm_providers_groups(
-        &self,
-    ) -> Result<Vec<peer_contract::responses::Provider>, LocalCoreError> {
-        self.call::<peer_contract::registry::ClassicLlmProvidersGroups>(
-            &peer_contract::wire::Empty {},
-        )
-        .await
+        let mut rows = crate::state_wave4::edits::directory(self)
+            .await?
+            .selection
+            .providers;
+        rows.retain(|row| row.model.as_ref().is_some_and(|m| !m.is_empty()));
+        Ok(rows)
     }
 
     /// Lists normalized Peer Core model catalog entries (`classic.llm.catalog`).
@@ -1575,75 +1574,6 @@ impl PeerRpcClient {
     ) -> Result<Vec<peer_contract::model_catalog::ModelCatalogEntry>, LocalCoreError> {
         self.call::<peer_contract::registry::ClassicLlmCatalog>(&peer_contract::wire::Empty {})
             .await
-    }
-
-    /// Adds an LLM provider (`classic.llm.providers.add`).
-    pub async fn llm_provider_add(
-        &self,
-        payload: Value,
-    ) -> Result<peer_contract::responses::Provider, LocalCoreError> {
-        self.checked_request::<peer_contract::registry::ClassicLlmProvidersAdd>(payload)
-            .await
-    }
-
-    /// Adds a model to an existing provider channel group (`classic.llm.providers.add_model`).
-    pub async fn llm_provider_add_model(
-        &self,
-        group_id: &str,
-        patch: Value,
-    ) -> Result<Vec<peer_contract::responses::Provider>, LocalCoreError> {
-        self.checked_request::<peer_contract::registry::ClassicLlmProvidersAddModel>(
-            json!({ "groupId": group_id, "patch": patch }),
-        )
-        .await
-    }
-
-    /// Updates an LLM provider (`classic.llm.providers.update`).
-    pub async fn llm_provider_update(
-        &self,
-        payload: Value,
-    ) -> Result<peer_contract::responses::Provider, LocalCoreError> {
-        self.checked_request::<peer_contract::registry::ClassicLlmProvidersUpdate>(payload)
-            .await
-    }
-
-    /// Removes a single LLM model entry (`classic.llm.providers.remove`).
-    pub async fn llm_provider_remove(
-        &self,
-        provider_id: &str,
-    ) -> Result<Vec<peer_contract::responses::Provider>, LocalCoreError> {
-        self.call::<peer_contract::registry::ClassicLlmProvidersRemove>(
-            &peer_contract::params::ClassicLlmProvidersRemoveParams {
-                id: Some(provider_id.to_owned()),
-            },
-        )
-        .await
-    }
-
-    /// Removes an entire LLM provider channel group (`classic.llm.providers.remove_group`).
-    pub async fn llm_provider_remove_group(
-        &self,
-        group_id: &str,
-    ) -> Result<Vec<peer_contract::responses::Provider>, LocalCoreError> {
-        self.call::<peer_contract::registry::ClassicLlmProvidersRemoveGroup>(
-            &peer_contract::params::ClassicLlmProvidersRemoveGroupParams {
-                group_id: Some(group_id.to_owned()),
-            },
-        )
-        .await
-    }
-
-    /// Marks one model config entry as the default Peer Core model (`classic.llm.providers.set_default`).
-    pub async fn llm_provider_set_default(
-        &self,
-        provider_id: &str,
-    ) -> Result<Vec<peer_contract::responses::Provider>, LocalCoreError> {
-        self.call::<peer_contract::registry::ClassicLlmProvidersSetDefault>(
-            &peer_contract::params::ClassicLlmProvidersSetDefaultParams {
-                id: Some(provider_id.to_owned()),
-            },
-        )
-        .await
     }
 
     /// Tests LLM provider connectivity (`classic.llm.providers.test`).

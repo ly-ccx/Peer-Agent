@@ -1,8 +1,12 @@
-//! A write reply proves what was written. Only a matching subsequent read can
-//! supply conditions for the next edit. A notification alone proves neither.
+//! Source-bound forms and the only Desktop directory mutation dispatcher.
+mod budget;
+mod intent;
+mod receipt;
 use super::*;
+pub(crate) use budget::budget;
 use edits::{ProviderBaseline, Source};
-use peer_contract::responses::Provider;
+use intent::Intent;
+use peer_contract::directory::{Change, DirectoryResult, Outcome as Reply, Reason};
 use peer_core_rpc::LocalCoreError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,29 +19,40 @@ pub struct ProviderSave {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Confirmed(Box<ProviderBaseline>),
-    ModelAdded,
+    ModelAdded(Box<ProviderBaseline>),
     Budget(String),
+    Removed,
     Rejected,
     Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Check {
-    original: Option<ProviderBaseline>,
-    id: String,
-    group: String,
-    name: String,
-    url: String,
-    model: Option<String>,
-    secret: bool,
-    renamed: bool,
-    addressed: bool,
+pub(crate) fn read_only(s: &RuntimeSnapshot) -> &'static str {
+    if s.locale.starts_with("zh") {
+        "当前只能查看，修改尚未提交"
+    } else {
+        "View only. Your changes have not been submitted."
+    }
+}
+
+pub(crate) fn changed(s: &RuntimeSnapshot) -> &'static str {
+    if s.locale.starts_with("zh") {
+        "内容已变化，草稿已保留。请重新选择后再试"
+    } else {
+        "The content changed. Your draft was kept. Select it again and retry."
+    }
+}
+
+fn uncertain(s: &RuntimeSnapshot) -> &'static str {
+    if s.locale.starts_with("zh") {
+        "正在核对修改结果，请勿重复提交"
+    } else {
+        "Checking your changes. Please do not submit them again."
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Writes {
     pending: Option<(String, String)>,
-    check: Option<Check>,
     pub results: std::collections::BTreeMap<String, (String, Outcome)>,
 }
 
@@ -46,297 +61,132 @@ impl Writes {
         self.pending.is_some() || matches!(self.results.get(id), Some((_, Outcome::Unknown)))
     }
     pub fn admit(s: &mut RuntimeSnapshot, row: &LlmProviderRecord, edit: &ProviderSave) -> bool {
-        let allowed = !row.api_key_masked.contains(['•', '*'])
-            && match &edit.original {
-                None => {
-                    row.id.starts_with("prov-custom-")
-                        && !s.settings_domain_errors.contains_key("providers")
-                }
-                Some(old) => {
-                    old.patch(row).is_some()
-                        && s.edits.conditions.contains_key(&row.id)
-                        && s.providers
-                            .iter()
-                            .any(|p| p.id == row.id && p.group_id == row.group_id)
-                }
-            };
-        Self::start(s, edit, &row.id, allowed)
+        let intent = edit
+            .original
+            .as_ref()
+            .and_then(|old| Intent::save(old, row));
+        Self::start(s, edit, intent.as_ref(), false)
     }
     pub fn admit_related(s: &mut RuntimeSnapshot, edit: &ProviderSave) -> bool {
+        Self::start(s, edit, None, true)
+    }
+    pub fn admit_command(s: &mut RuntimeSnapshot, cmd: &AppCommand) -> bool {
+        let (edit, intent) = match cmd {
+            AppCommand::SaveProvider(row, edit) => return Self::admit(s, row, edit),
+            AppCommand::SaveChannelBudget { edit, .. } => return Self::admit_related(s, edit),
+            AppCommand::RemoveProvider(edit) => (edit, edit.remove(None)),
+            AppCommand::RemoveProviderModel { provider_id, edit } => {
+                (edit, edit.remove(Some(provider_id)))
+            }
+            AppCommand::AddProviderModel { edit, model, label } => {
+                (edit, edit.add(model, label.as_deref()))
+            }
+            _ => return false,
+        };
+        Self::start(s, edit, intent.as_ref(), false)
+    }
+    fn start(
+        s: &mut RuntimeSnapshot,
+        edit: &ProviderSave,
+        intent: Option<&Intent>,
+        budget: bool,
+    ) -> bool {
         let Some(old) = &edit.original else {
             return false;
         };
-        let allowed = s.providers.iter().any(|p| old.matches(p));
-        Self::start(s, edit, &old.id, allowed)
-    }
-    fn start(s: &mut RuntimeSnapshot, edit: &ProviderSave, id: &str, allowed: bool) -> bool {
-        if !s.connected
-            || edit.source.connection == 0
-            || edit.source != s.edits.source
-            || s.edits.providers.pending.is_some()
-        {
+        if !s.connected || edit.source.connection == 0 || edit.source != s.edits.source {
             return false;
         }
-        if !allowed || s.edits.providers.blocked(id) {
-            s.command_error = Some(
-                if s.locale.starts_with("zh") {
-                    "请核对渠道配置，输入已保留。"
-                } else {
-                    "Check the provider settings. Your input was kept."
-                }
-                .into(),
+        let unknown = s.edits.uncertain
+            || matches!(
+                s.edits.providers.results.get(&old.id),
+                Some((_, Outcome::Unknown))
             );
-            if !s.edits.providers.blocked(id) {
+        let allowed = if budget {
+            old.can_budget(s)
+        } else {
+            intent
+                .zip(s.edits.catalog.as_ref())
+                .is_some_and(|(intent, current)| intent.permitted(current))
+        };
+        if unknown || !allowed || s.edits.providers.pending.is_some() {
+            let message = if unknown || s.edits.providers.pending.is_some() {
+                uncertain(s)
+            } else if s.edits.catalog.is_none() || (!budget && intent.is_none()) {
+                read_only(s)
+            } else {
+                changed(s)
+            };
+            s.command_error = Some(message.into());
+            s.settings_saved = None;
+            if !unknown && s.edits.providers.pending.is_none() {
                 s.edits
                     .providers
                     .results
-                    .insert(id.to_owned(), (edit.operation.clone(), Outcome::Rejected));
+                    .insert(old.id.clone(), (edit.operation.clone(), Outcome::Rejected));
             }
             return false;
         }
         s.edits.directory += 1;
         s.settings_saved = None;
         s.command_error = None;
-        s.edits.providers.pending = Some((id.to_owned(), edit.operation.clone()));
+        s.edits.providers.pending = Some((old.id.clone(), edit.operation.clone()));
         true
     }
-
     fn owns(&self, id: &str, op: &str) -> bool {
         self.pending
             .as_ref()
             .is_some_and(|(key, ticket)| key == id && ticket == op)
     }
-
     pub fn finish(s: &mut RuntimeSnapshot, outcome: Outcome) {
-        let Some((key, operation)) = s.edits.providers.pending.take() else {
+        let Some((key, op)) = s.edits.providers.pending.take() else {
             return;
         };
-        s.edits.providers.check = None;
-        let zh = s.locale.starts_with("zh");
         match &outcome {
-            Outcome::Confirmed(_) | Outcome::ModelAdded | Outcome::Budget(_) => {
-                if s.command_error.is_none() && s.edits.failed.is_empty() {
-                    s.settings_saved = Some(std::time::Instant::now());
-                }
-            }
-            Outcome::Rejected => {
-                s.command_error = Some(
-                    if zh {
-                        "渠道未保存，请核对更改。输入已保留。"
-                    } else {
-                        "Provider not saved. Check your changes. Your input was kept."
-                    }
-                    .into(),
-                )
-            }
+            Outcome::Rejected => s.command_error = Some(changed(s).into()),
             Outcome::Unknown => {
-                s.command_error = Some(
-                    if zh {
-                        "暂时无法确认保存结果，请核对渠道配置。输入已保留。"
-                    } else {
-                        "Save unconfirmed. Check the provider settings. Your input was kept."
-                    }
-                    .into(),
-                )
+                s.command_error = Some(uncertain(s).into());
+                s.settings_saved = None;
             }
-        }
-        s.edits.providers.results.insert(key, (operation, outcome));
-    }
-
-    pub(super) fn reconcile(
-        s: &mut RuntimeSnapshot,
-        dir: Option<&peer_contract::responses::ProviderDirectory>,
-    ) {
-        let Some(dir) = dir else {
-            Self::finish(s, Outcome::Unknown);
-            return;
-        };
-        let Some(check) = s.edits.providers.check.take() else {
-            return;
-        };
-        let next = check.verify(dir);
-        Self::finish(
-            s,
-            next.map(Box::new)
-                .map_or(Outcome::Unknown, Outcome::Confirmed),
-        );
-    }
-}
-
-impl Check {
-    fn receipt(edit: &ProviderSave, row: &LlmProviderRecord, reply: Provider) -> Option<Self> {
-        let group = reply.group_id?;
-        let name = reply.name?;
-        let url = reply.base_url?;
-        let secret = !row.api_key_masked.trim().is_empty();
-        if reply.id.is_empty()
-            || group.is_empty()
-            || (secret && reply.api_key_configured != Some(true))
-        {
-            return None;
-        }
-        if let Some(old) = &edit.original {
-            if old.id != reply.id
-                || old.group != group
-                || old.model != reply.model
-                || (row.name != old.name && name != row.name)
-                || (row.base_url != old.url && url != row.base_url)
-            {
-                return None;
+            _ if s.command_error.is_none() && s.edits.failed.is_empty() => {
+                s.settings_saved = Some(std::time::Instant::now())
             }
-        } else if name != row.name || url != row.base_url {
-            return None;
+            _ => {}
         }
-        let renamed = edit
-            .original
-            .as_ref()
-            .is_none_or(|old| old.name != row.name);
-        let addressed = edit
-            .original
-            .as_ref()
-            .is_none_or(|old| old.url != row.base_url);
-        Some(Self {
-            renamed,
-            addressed,
-            original: edit.original.clone(),
-            id: reply.id,
-            group,
-            name,
-            url,
-            model: reply.model,
-            secret,
-        })
-    }
-
-    fn verify(self, dir: &peer_contract::responses::ProviderDirectory) -> Option<ProviderBaseline> {
-        let mut matches = dir.providers.iter().filter(|p| p.id == self.id);
-        let row = matches.next()?;
-        if matches.next().is_some()
-            || row.group_id.as_ref() != Some(&self.group)
-            || row.model != self.model
-            || row.name.as_ref() != Some(&self.name)
-            || row.base_url.as_ref() != Some(&self.url)
-            || (self.secret && row.api_key_configured != Some(true))
-        {
-            return None;
-        }
-        let mut conditions = dir.conditions.get(&self.id)?.clone();
-        if conditions.complete.is_empty()
-            || conditions.rename.is_empty()
-            || conditions.address.is_empty()
-        {
-            return None;
-        }
-        let mut next = ProviderBaseline {
-            id: self.id,
-            group: self.group,
-            model: self.model,
-            name: self.name,
-            url: self.url,
-            conditions: None,
-            budget: String::new(),
-        };
-        if let Some(old) = self.original {
-            let prior = old.conditions?;
-            next.budget = old.budget;
-            if !self.secret && self.renamed != self.addressed {
-                // The reciprocal stamp includes the target and every other
-                // field except the one just written. Never adopt a concurrent
-                // writer's sibling or use their full selection for a batch.
-                let sibling_changed = if self.renamed {
-                    old.url != next.url
-                } else {
-                    old.name != next.name
-                };
-                if sibling_changed {
-                    conditions.complete.clear();
-                } else if self.renamed && prior.address != conditions.address
-                    || self.addressed && prior.rename != conditions.rename
-                {
-                    return None;
-                }
-            }
-            if !self.renamed && !self.secret {
-                next.name = old.name;
-                conditions.rename = prior.rename;
-            }
-            if !self.addressed && !self.secret {
-                next.url = old.url;
-                conditions.address = prior.address;
-            }
-        }
-        next.conditions = Some(conditions);
-        Some(next)
-    }
-}
-
-pub(super) async fn save(
-    rpc: &PeerRpcClient,
-    bridge: &RuntimeBridge,
-    row: LlmProviderRecord,
-    edit: ProviderSave,
-) {
-    let current = |s: &RuntimeSnapshot| {
-        edit.source.valid(rpc, s)
-            && bridge.current_reader(rpc)
-            && s.edits.providers.owns(&row.id, &edit.operation)
-    };
-    if !current(&bridge.snapshot()) {
-        return;
-    }
-    let result = if let Some(old) = &edit.original {
-        let Some(patch) = old.patch(&row) else { return };
-        rpc.checked_request::<peer_contract::registry::ProviderApply>(patch)
-            .await
-    } else {
-        let mut payload = json!({"name":row.name,"channelId":row.channel_id,"provider":"openai","baseUrl":row.base_url,"authMethod":row.auth_method});
-        if !row.api_key_masked.trim().is_empty() && !row.api_key_masked.contains(['•', '*']) {
-            payload["apiKey"] = json!(row.api_key_masked.trim());
-        }
-        if let Some(first) = row.models.first() {
-            payload["model"] = json!(first);
-        }
-        rpc.llm_provider_add(payload).await
-    };
-    let mut refresh = None;
-    bridge.update_snapshot(|s| {
-        if !current(s) {
-            return;
-        }
-        s.edits.directory += 1;
-        refresh = Some(edits::Read {
-            source: edit.source,
-            directory: s.edits.directory,
-            preferences: s.edits.preferences,
-        });
-        match result {
-            Ok(reply) => match Check::receipt(&edit, &row, reply) {
-                Some(check) => s.edits.providers.check = Some(check),
-                None => Writes::finish(s, Outcome::Unknown),
-            },
-            Err(LocalCoreError::Rpc(e)) if e.code == -32003 => {
-                Writes::finish(s, Outcome::Rejected);
-                edits::install_directory(s, None);
-                refresh = None;
-            }
-            Err(LocalCoreError::Rpc(e)) if matches!(e.code, -32602..=-32600) => {
-                Writes::finish(s, Outcome::Rejected)
-            }
-            Err(_) => Writes::finish(s, Outcome::Unknown),
-        }
-    });
-    if let Some(ticket) = refresh {
-        refresh_directory(rpc, bridge, ticket).await;
+        s.edits.providers.results.insert(key, (op, outcome));
     }
 }
 
 impl ProviderBaseline {
+    fn can_budget(&self, s: &RuntimeSnapshot) -> bool {
+        !self.creating
+            && !s.edits.uncertain
+            && !self.budget.is_empty()
+            && self
+                .catalog
+                .as_ref()
+                .zip(s.edits.catalog.as_ref())
+                .is_some_and(|(old, current)| {
+                    old.scope == current.scope
+                        && !current.unverified.contains(&self.group)
+                        && old
+                            .group(&self.group)
+                            .is_some_and(|g| g.conditions.complete.is_some())
+                        && current
+                            .group(&self.group)
+                            .is_some_and(|g| g.conditions.complete.is_some())
+                })
+            && s.providers
+                .iter()
+                .any(|p| self.matches(p) && self.budget == p.budget_revision)
+    }
     fn matches(&self, row: &LlmProviderRecord) -> bool {
         row.id == self.id
             && row.group_id == self.group
             && row.model_entries.first().map(|m| &m.model) == self.model.as_ref()
     }
 }
+
 impl ProviderSave {
     fn current(&self, rpc: &PeerRpcClient, bridge: &RuntimeBridge, s: &RuntimeSnapshot) -> bool {
         self.source.valid(rpc, s)
@@ -349,10 +199,211 @@ impl ProviderSave {
     fn finish(&self, rpc: &PeerRpcClient, bridge: &RuntimeBridge, result: Outcome) {
         bridge.update_snapshot(|s| {
             if self.current(rpc, bridge, s) {
-                Writes::finish(s, result);
+                Writes::finish(s, result)
             }
         });
     }
+    fn remove(&self, row: Option<&str>) -> Option<Intent> {
+        Intent::bind(
+            self.original.as_ref()?,
+            row,
+            if row.is_some() {
+                Change::RemoveRow {}
+            } else {
+                Change::RemoveGroup {}
+            },
+        )
+    }
+    fn add(&self, model: &str, label: Option<&str>) -> Option<Intent> {
+        if label.is_some() || model.trim().is_empty() {
+            return None;
+        }
+        Intent::bind(
+            self.original.as_ref()?,
+            None,
+            Change::AddModel {
+                model: model.trim().to_owned(),
+            },
+        )
+    }
+
+    pub(super) async fn delete(
+        self,
+        rpc: &PeerRpcClient,
+        bridge: &RuntimeBridge,
+        row: Option<&str>,
+    ) {
+        let intent = self.remove(row);
+        self.send(rpc, bridge, intent).await
+    }
+
+    async fn send(self, rpc: &PeerRpcClient, bridge: &RuntimeBridge, intent: Option<Intent>) {
+        let (Some(intent), Some(old)) = (intent, &self.original) else {
+            return self.finish(rpc, bridge, Outcome::Rejected);
+        };
+        let mut lane = rpc.directory.lock().await;
+        let snapshot = bridge.snapshot();
+        if !self.current(rpc, bridge, &snapshot) {
+            return;
+        }
+        if !snapshot
+            .edits
+            .catalog
+            .as_ref()
+            .is_some_and(|c| intent.permitted(c))
+        {
+            return self.finish(rpc, bridge, Outcome::Rejected);
+        }
+        // Last cancellation point before allocating a number. No await between
+        // reservation and polling the pinned transport. Dropping the future
+        // after this point deliberately leaves the request unresolved.
+        let generation = self.source.connection;
+        let Some(request) = lane.begin(
+            generation,
+            &intent.before.scope,
+            intent.target.clone(),
+            intent.change.clone(),
+        ) else {
+            return self.finish(
+                rpc,
+                bridge,
+                if lane.restricted() {
+                    Outcome::Unknown
+                } else {
+                    Outcome::Rejected
+                },
+            );
+        };
+        let result = rpc
+            .inner()
+            .mutate_directory(generation, &request, Default::default())
+            .await;
+        let reply = match result {
+            Ok(DirectoryResult {
+                version,
+                scope,
+                operation,
+                target,
+                action,
+                outcome,
+            }) if version == request.version
+                && scope == request.scope
+                && operation == request.operation
+                && target == request.target
+                && action == request.change.action() =>
+            {
+                Some(outcome)
+            }
+            Err(LocalCoreError::Rpc(e)) if e.code == peer_contract::errors::CODE_UNAUTHORIZED => {
+                self.deny(rpc, bridge);
+                return;
+            }
+            _ => None,
+        };
+        if let Some(Reply::Rejected { reason }) = &reply {
+            if *reason != Reason::Sequence {
+                lane.settle(&request);
+            }
+            if *reason == Reason::Denied {
+                self.deny(rpc, bridge);
+                return;
+            }
+        }
+        if matches!(reply, Some(Reply::Unchanged {})) {
+            lane.settle(&request);
+        }
+        if !self.current(rpc, bridge, &bridge.snapshot()) {
+            return;
+        }
+        let ticket = edits::Read::issue(rpc, bridge, true, false);
+        if ticket.source != self.source {
+            return;
+        }
+        let mut read = lane.read(rpc, generation).await;
+        let mut readonly = false;
+        let outcome = match reply {
+            Some(Reply::Committed { effects }) => {
+                let verified = read
+                    .as_ref()
+                    .ok()
+                    .and_then(|d| d.catalog.as_deref())
+                    .and_then(|after| intent.verify(&effects, after, old));
+                if verified.is_some() {
+                    lane.settle(&request);
+                }
+                verified.unwrap_or(Outcome::Unknown)
+            }
+            Some(Reply::Rejected {
+                reason: Reason::Sequence,
+            }) => Outcome::Unknown,
+            Some(Reply::Rejected { reason }) => {
+                readonly = matches!(
+                    reason,
+                    Reason::IsolationRequired
+                        | Reason::CredentialsUnproven
+                        | Reason::Unsupported
+                        | Reason::Incomplete
+                );
+                Outcome::Rejected
+            }
+            Some(Reply::Unchanged {}) => Outcome::Rejected,
+            _ => Outcome::Unknown,
+        };
+        let outcome = if lane.restricted() {
+            Outcome::Unknown
+        } else {
+            outcome
+        };
+        if let Ok(r) = &mut read {
+            r.uncertain = lane.restricted();
+        }
+        drop(lane);
+        let mut refresh = false;
+        bridge.update_snapshot(|s| {
+            if !self.current(rpc, bridge, s) {
+                return;
+            }
+            if matches!(outcome, Outcome::Unknown) {
+                s.edits.uncertain = true;
+                s.edits.catalog = None;
+            }
+            Writes::finish(s, outcome);
+            if readonly {
+                s.command_error = Some(read_only(s).into())
+            }
+            if ticket.directory(rpc, s) {
+                edits::publish_directory(s, &read);
+                refresh = read.is_ok();
+            }
+        });
+        if refresh && let Ok(dir) = read {
+            refresh_provider_details(rpc, bridge, ticket, &dir.selection.providers).await;
+        }
+    }
+
+    fn deny(&self, rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
+        bridge.update_snapshot(|s| {
+            if self.current(rpc, bridge, s) {
+                s.edits.directory += 1;
+                Writes::finish(s, Outcome::Rejected);
+                edits::install_directory(s, None);
+                s.command_error = Some(read_only(s).into());
+            }
+        })
+    }
+}
+
+pub(super) async fn save(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    row: LlmProviderRecord,
+    edit: ProviderSave,
+) {
+    let intent = edit
+        .original
+        .as_ref()
+        .and_then(|old| Intent::save(old, &row));
+    edit.send(rpc, bridge, intent).await
 }
 
 pub(super) async fn add_model(
@@ -362,145 +413,9 @@ pub(super) async fn add_model(
     model: String,
     label: Option<String>,
 ) {
-    let Some(old) = &edit.original else { return };
-    let state = bridge.snapshot();
-    if !edit.current(rpc, bridge, &state) {
-        return;
-    }
-    if !state.providers.iter().any(|p| old.matches(p)) {
-        edit.finish(rpc, bridge, Outcome::Rejected);
-        return;
-    }
-    let mut patch = json!({"model":model.trim()});
-    if let Some(lbl) = label {
-        patch["modelLabel"] = json!(lbl);
-    }
-    // The classic RPC only accepts a group ID. This local correlation is
-    // for settling the input. It is not a substitute for a Core condition.
-    let result = rpc.llm_provider_add_model(&old.group, patch).await;
-    let outcome = match result {
-        Ok(rows)
-            if rows.iter().any(|p| {
-                !p.id.is_empty()
-                    && p.group_id.as_ref() == Some(&old.group)
-                    && p.model.as_deref() == Some(model.trim())
-            }) =>
-        {
-            Outcome::ModelAdded
-        }
-        Err(LocalCoreError::Rpc(e)) if matches!(e.code, -32602..=-32600 | -32003) => {
-            Outcome::Rejected
-        }
-        _ => Outcome::Unknown,
-    };
-    let mut ticket = None;
-    bridge.update_snapshot(|s| {
-        if edit.current(rpc, bridge, s) {
-            Writes::finish(s, outcome);
-            s.edits.directory += 1;
-            ticket = Some(edits::Read {
-                source: edit.source,
-                directory: s.edits.directory,
-                preferences: s.edits.preferences,
-            });
-        }
-    });
-    if let Some(ticket) = ticket {
-        refresh_directory(rpc, bridge, ticket).await;
-    }
+    let intent = edit.add(&model, label.as_deref());
+    edit.send(rpc, bridge, intent).await
 }
 
-pub(super) async fn budget(
-    rpc: &PeerRpcClient,
-    bridge: &RuntimeBridge,
-    edit: ProviderSave,
-    group: String,
-    amount: String,
-    currency: String,
-) {
-    let Some(old) = &edit.original else { return };
-    let valid = |s: &RuntimeSnapshot| {
-        edit.current(rpc, bridge, s)
-            && !old.budget.is_empty()
-            && old.group == group
-            && s.providers
-                .iter()
-                .any(|p| old.matches(p) && p.budget_revision == old.budget)
-    };
-    let Some(limit) = usd_limit(&amount, &currency) else {
-        bridge.update_snapshot(|s| {
-            if edit.current(rpc, bridge, s) {
-                Writes::finish(s, Outcome::Rejected);
-                s.command_error = Some(
-                    if s.locale.starts_with("zh") {
-                        "请输入大于零的美元金额，最多两位小数"
-                    } else {
-                        "Enter a positive USD amount with at most two decimal places."
-                    }
-                    .into(),
-                );
-            }
-        });
-        return;
-    };
-    if !valid(&bridge.snapshot()) {
-        edit.finish(rpc, bridge, Outcome::Rejected);
-        return;
-    }
-    let Some(config) = rpc
-        .usage_channel_budget(&group)
-        .await
-        .ok()
-        .and_then(|v| serde_json::to_value(v).ok())
-        .and_then(|prior| edit_budget(&prior, &old.budget, limit.clone()))
-        .filter(|_| valid(&bridge.snapshot()))
-    else {
-        edit.finish(rpc, bridge, Outcome::Rejected);
-        return;
-    };
-    let saved = match rpc
-        .usage_save_channel_budget(&group, &old.budget, config)
-        .await
-    {
-        Ok(value) if !value.revision.is_empty() => value,
-        Err(LocalCoreError::Rpc(e)) if matches!(e.code, -32602..=-32600 | -32003) => {
-            return edit.finish(rpc, bridge, Outcome::Rejected);
-        }
-        _ => return edit.finish(rpc, bridge, Outcome::Unknown),
-    };
-    if !edit.current(rpc, bridge, &bridge.snapshot()) {
-        return;
-    }
-    let check = rpc
-        .usage_channel_budget(&group)
-        .await
-        .ok()
-        .filter(|v| v.revision == saved.revision);
-    bridge.update_snapshot(|s| {
-        if !edit.current(rpc, bridge, s) {
-            return;
-        }
-        if let Some(value) = check
-            && let Some(row) = s.providers.iter_mut().find(|p| {
-                old.matches(p)
-                    && (p.budget_revision == old.budget || p.budget_revision == saved.revision)
-            })
-        {
-            let mut verified = row.clone();
-            apply_channel_budget_response(&mut verified, &value);
-            if verified
-                .monthly_budget_limit
-                .as_deref()
-                .and_then(|v| usd_limit(v, "USD"))
-                .as_ref()
-                == Some(&limit)
-            {
-                *row = verified;
-                crate::rpc::usage::reconcile_budget_cards(&mut s.usage_state, &s.providers);
-                Writes::finish(s, Outcome::Budget(saved.revision));
-                return;
-            }
-        }
-        Writes::finish(s, Outcome::Unknown);
-    });
-}
+#[cfg(test)]
+mod tests;

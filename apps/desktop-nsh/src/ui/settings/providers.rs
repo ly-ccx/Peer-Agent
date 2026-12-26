@@ -71,11 +71,11 @@ pub fn resolve_billing_calibration_state(
 pub struct ProvidersCallbacks {
     pub on_save_provider:
         Rc<dyn Fn(LlmProviderRecord, crate::state_wave4::provider_save::ProviderSave)>,
-    pub on_remove_provider: Rc<dyn Fn(String)>,
+    pub on_remove_provider: Rc<dyn Fn(crate::state_wave4::provider_save::ProviderSave)>,
     pub on_test_provider: Rc<dyn Fn(String)>,
     pub on_add_model: super::ModelCallback,
-    pub on_remove_model: Rc<dyn Fn(String, String)>,
-    pub on_set_default_model: Rc<dyn Fn(String, String, String)>,
+    pub on_remove_model: Rc<dyn Fn(String, crate::state_wave4::provider_save::ProviderSave)>,
+    pub on_set_default_model: Rc<dyn Fn(String, String, String, crate::state_wave4::edits::Source)>,
     pub on_fetch_models: Rc<dyn Fn(String, String)>,
     pub on_start_oauth: Rc<dyn Fn(String, String)>,
     pub on_submit_oauth_code: Rc<dyn Fn(String, String)>,
@@ -153,10 +153,19 @@ pub fn providers_settings_view(
     let drafts = use_context::<ChannelDraft>().expect("settings owns channel inputs");
     let adding = drafts.adding;
     let source = drafts.source();
+    let catalog = computed(move || {
+        fields.and_then(|f| {
+            f.live.with(|s| {
+                (s.edits.source == source)
+                    .then(|| s.edits.catalog.clone())
+                    .flatten()
+            })
+        })
+    });
     if drafts.selected.get_untracked().is_none()
         && let Some(p) = providers.first()
     {
-        drafts.choose(source, p, false);
+        drafts.choose(source, p, false, catalog.get_untracked());
     }
     let rows = computed(move || {
         fields
@@ -184,6 +193,7 @@ pub fn providers_settings_view(
     let master_column = dynamic(move || {
         let providers = rows.get();
         let providers_for_add = providers.clone();
+        let creation = catalog.get();
         let total_channels = providers.len();
 
         // Left 276pt master column (grouped by channel, 1:1 with v0.1.0 ProviderDirectory)
@@ -201,6 +211,7 @@ pub fn providers_settings_view(
                     .get()
                     .is_some_and(|(_, k)| k == super::channel::identity(&prov_clone));
                 let snap = prov_clone.clone();
+                let shown = catalog.get();
                 let sub = subtitle_text.clone();
 
                 crate::ui::controls::PeerSelectableRow::new(
@@ -211,7 +222,7 @@ pub fn providers_settings_view(
                 .selected(is_sel)
                 .radius(RADIUS_ROW)
                 .on_press(move || {
-                    drafts.choose(source, &snap, false);
+                    drafts.choose(source, &snap, false, shown.clone());
                 })
                 .build()
                 .px(px(10.0))
@@ -363,7 +374,7 @@ pub fn providers_settings_view(
                                     billing_portal_url: None,
                                     last_calibration_note: None,
                                 };
-                                drafts.choose(source, &new_rec, true);
+                                drafts.choose(source, &new_rec, true, creation.clone());
                             },
                         )
                         .test_id("providers-add-btn"),
@@ -385,7 +396,8 @@ pub fn providers_settings_view(
         let dark = theme.get().is_dark();
         let detail_providers = rows.get_untracked();
         let draft=adding.get();
-        let Some(prov) = draft.as_ref().into_iter().chain(detail_providers.iter())
+        let retained=drafts.retained();
+        let Some(prov) = draft.as_ref().into_iter().chain(detail_providers.iter()).chain(retained.as_ref())
             .find(|pr| drafts.active(pr).is_some())
 
         else {
@@ -501,7 +513,7 @@ pub fn providers_settings_view(
         let remove_cb = Rc::clone(&detail_cbs.on_remove_provider);
         let fetch_cb_menu = Rc::clone(&detail_cbs.on_fetch_models);
         let pid_test = prov.id.clone();
-        let gid_remove = prov.group_id.clone();
+        let removal = ChannelDraft::removal(source,prov,catalog.get());
         let pid_fetch_menu = prov.id.clone();
         let gid_fetch_menu = prov.group_id.clone();
 
@@ -529,7 +541,7 @@ pub fn providers_settings_view(
                 label: if zh { "删除该渠道" } else { "Remove provider" }.to_owned(),
                 icon: Some(PeerIconName::Trash),
                 danger: true,
-                on_select: Rc::new(move || remove_cb(gid_remove.clone())),
+                on_select: Rc::new(move || remove_cb(removal.clone())),
             },
         ];
 
@@ -856,12 +868,15 @@ pub fn providers_settings_view(
             );
         } else {
             let mut rows_col = view().w_full().flex_col().gap(px(6.0));
+            let origin=catalog.get();
+            let prov_save_for_removal=Rc::new(prov.clone());
             for entry in &prov.model_entries {
                 let mid_default = entry.id.clone();
                 let gid_default = prov.group_id.clone();
                 let mid_test = entry.id.clone();
                 let mid_remove = entry.id.clone();
-                let gid_remove = prov.group_id.clone();
+                let origin=origin.clone();
+                let shown=prov_save_for_removal.clone();
                 let expected=conditions.get(&entry.id).map(|c|c.complete.clone()).unwrap_or_default();
                 let set_def_cb = Rc::clone(&detail_cbs.on_set_default_model);
                 let test_model_cb = Rc::clone(&detail_cbs.on_test_provider);
@@ -959,7 +974,7 @@ pub fn providers_settings_view(
                                         if zh { "设为默认" } else { "Set default" },
                                         None,
                                         move || {
-                                            set_def_cb(mid_default.clone(), gid_default.clone(),expected.clone());
+                                            set_def_cb(mid_default.clone(), gid_default.clone(),expected.clone(),source);
                                         },
                                     ).test_id(&format!("default-model-{}",entry.id)))
                                 })
@@ -973,7 +988,7 @@ pub fn providers_settings_view(
                                     theme,
                                     if zh { "移除" } else { "Remove" },
                                     Some(PeerIconName::Trash),
-                                    move || rm_model_cb(mid_remove.clone(), gid_remove.clone()),
+                                    move || rm_model_cb(mid_remove.clone(), ChannelDraft::removal(source,&shown,origin.clone())),
                                 ).test_id(&format!("remove-model-{}",entry.id))),
                         ),
                 );

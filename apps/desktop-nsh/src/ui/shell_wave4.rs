@@ -241,7 +241,7 @@ pub fn build_settings_center_callbacks(
                 AppCommand::SaveProvider(Box::new(prov), original),
             );
         }),
-        on_remove_provider: Rc::new(move |pid: String| {
+        on_remove_provider: Rc::new(move |pid| {
             dispatch_wave4(snapshot, &b_rm_prov, AppCommand::RemoveProvider(pid));
         }),
         on_test_provider: Rc::new(move |pid: String| {
@@ -254,22 +254,20 @@ pub fn build_settings_center_callbacks(
                 AppCommand::AddProviderModel { edit, model, label },
             );
         }),
-        on_remove_provider_model: Rc::new(move |provider_id: String, group_id: String| {
+        on_remove_provider_model: Rc::new(move |provider_id: String, edit| {
             dispatch_wave4(
                 snapshot,
                 &b_rm_model,
-                AppCommand::RemoveProviderModel {
-                    provider_id,
-                    group_id,
-                },
+                AppCommand::RemoveProviderModel { provider_id, edit },
             );
         }),
         on_set_default_provider_model: Rc::new(
-            move |provider_id: String, group_id: String, expected| {
+            move |provider_id: String, group_id: String, expected, source| {
                 dispatch_wave4(
                     snapshot,
                     &b_def_model,
                     AppCommand::SetDefaultProviderModel {
+                        source,
                         expected,
                         provider_id,
                         group_id,

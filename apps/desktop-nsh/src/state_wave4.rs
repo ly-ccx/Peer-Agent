@@ -108,8 +108,27 @@ async fn refresh_directory(rpc: &PeerRpcClient, bridge: &RuntimeBridge, ticket: 
     if !ticket.directory(rpc, &bridge.snapshot()) {
         return;
     }
-    let (directory, catalog, instances, manifests) = tokio::join!(
-        edits::directory(rpc),
+    let directory = rpc.read_providers(ticket.source.connection).await;
+    bridge.update_snapshot(|s| {
+        if ticket.directory(rpc, s) {
+            edits::publish_directory(s, &directory);
+        }
+    });
+    if let Ok(dir) = directory {
+        refresh_provider_details(rpc, bridge, ticket, &dir.selection.providers).await;
+    }
+}
+
+async fn refresh_provider_details(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    ticket: edits::Read,
+    rows: &[peer_contract::responses::Provider],
+) {
+    if !ticket.directory(rpc, &bridge.snapshot()) {
+        return;
+    }
+    let (catalog, instances, manifests) = tokio::join!(
         rpc.llm_catalog(),
         rpc.runtime_instances_list(),
         rpc.runtime_manifests_list()
@@ -118,18 +137,15 @@ async fn refresh_directory(rpc: &PeerRpcClient, bridge: &RuntimeBridge, ticket: 
         if !ticket.directory(rpc, s) {
             return;
         }
-        edits::install_directory(s, directory.as_ref().ok());
-        if let Ok(dir) = directory {
-            let mut next = decode_runtime_catalog_with_llm(
-                None,
-                instances.as_ref().ok(),
-                manifests.as_ref().ok(),
-                &[],
-                catalog.as_ref().ok().map(Vec::as_slice),
-                Some(&dir.providers),
-            );
-            edits::replace_peer(s, &mut next);
-        }
+        let mut next = decode_runtime_catalog_with_llm(
+            None,
+            instances.as_ref().ok(),
+            manifests.as_ref().ok(),
+            &[],
+            catalog.as_ref().ok().map(Vec::as_slice),
+            Some(rows),
+        );
+        edits::replace_peer(s, &mut next);
     });
     edits::budgets(rpc, bridge, ticket).await;
 }
@@ -344,7 +360,7 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         mcp_inst,
         mcp_caps,
     ) = tokio::join!(
-        edits::directory(rpc),
+        rpc.read_providers(ticket.source.connection),
         rpc.llm_catalog(),
         edits::read(rpc),
         rpc.vault_global_rules_get(),
@@ -414,7 +430,10 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         }
     }
     let core_settings_failed = settings_raw_res.is_err();
-    let raw_providers = providers_groups_res.as_ref().ok().map(|d| &d.providers);
+    let raw_providers = providers_groups_res
+        .as_ref()
+        .ok()
+        .map(|d| &d.selection.providers);
     let llm_catalog_val = llm_catalog_res.ok();
     let rt_instances_val = rt_instances_res.ok();
     let rt_manifests_val = rt_manifests_res.ok();
@@ -467,7 +486,7 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         if let Ok(rows) = proposals {
             s.automations.proposals = crate::rpc::automations::active_proposals(&rows);
         }
-        edits::install_directory(s, providers_groups_res.as_ref().ok());
+        edits::publish_directory(s, &providers_groups_res);
         if rt_instances_val
             .as_ref()
             .and_then(|v| v.revision)
@@ -800,6 +819,21 @@ pub async fn handle_wave4_worker_command(
 }
 async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: AppCommand) {
     match cmd {
+        AppCommand::RemoveProvider(edit) => return edit.delete(rpc, bridge, None).await,
+        AppCommand::RemoveProviderModel { provider_id, edit } => {
+            return edit.delete(rpc, bridge, Some(&provider_id)).await;
+        }
+        AppCommand::QuickAddProviderAndVerify(_) => {
+            // v1 cannot bind credentials, diagnostics and compensation together.
+            bridge.update_snapshot(|s| {
+                s.quick_provider_feedback = Some(crate::state::QuickProviderFeedback {
+                    pending: false,
+                    ok: false,
+                    message: provider_save::read_only(s).into(),
+                });
+            });
+            return;
+        }
         AppCommand::SaveProvider(row, edit) => {
             return provider_save::save(rpc, bridge, *row, edit).await;
         }
@@ -883,7 +917,6 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             | AppCommand::EnableRemoteAndCreatePairing
             | AppCommand::CompleteOnboarding
             | AppCommand::ProbeLocalOllama
-            | AppCommand::QuickAddProviderAndVerify(_)
             | AppCommand::DiscoverLocalProjects
             | AppCommand::BatchCreateProjectBots(_)
             | AppCommand::SetSyncRuntimeQuotas(_)
@@ -1149,24 +1182,6 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
         AppCommand::ReleaseIdleRuntimePool => {
             crate::state::delivery::check(bridge, rpc.runtime_pool_release_all().await);
         }
-        AppCommand::RemoveProvider(provider_id) => {
-            let group_id = bridge
-                .snapshot()
-                .providers
-                .iter()
-                .find(|p| p.id == provider_id || p.group_id == provider_id)
-                .map(|p| p.group_id.clone())
-                .unwrap_or_else(|| provider_id.clone());
-            if !rpc
-                .llm_provider_remove_group(&group_id)
-                .await
-                .as_ref()
-                .is_ok()
-            {
-                fail("未能删除服务商 / Provider removal unconfirmed")
-            }
-            refresh_providers_and_catalog(rpc, bridge).await;
-        }
         AppCommand::TestProvider(id) => {
             let start = std::time::Instant::now();
             bridge.update_snapshot(|s| {
@@ -1202,45 +1217,75 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     .insert(group_id, json!({"ok":models.is_some(),"models":models}));
             });
         }
-        AppCommand::RemoveProviderModel { provider_id, .. } => {
-            let result = rpc.llm_provider_remove(&provider_id).await;
-            if !result
-                .as_ref()
-                .is_ok_and(|a| a.iter().all(|m| m.id != provider_id))
-            {
-                fail(
-                    "移除未确认，请检查渠道配置后重试 / Removal unconfirmed. Check the channel and try again.",
-                )
-            }
-            refresh_providers_and_catalog(rpc, bridge).await;
-        }
         AppCommand::SetDefaultProviderModel {
+            source: shown,
             provider_id,
             group_id,
             expected,
         } => {
-            if expected.is_empty() {
-                fail("请更新服务后保存。 / Update Core to save.");
+            let lane = rpc.directory.lock().await;
+            let snap = bridge.snapshot();
+            if !shown.valid(rpc, &snap) || !bridge.current_reader(rpc) {
+                return;
+            }
+            if snap.edits.uncertain || lane.restricted() || snap.edits.catalog.is_none() {
+                fail(provider_save::read_only(&snap));
+                return;
+            }
+            if expected.is_empty()
+                || snap
+                    .edits
+                    .conditions
+                    .get(&provider_id)
+                    .is_none_or(|c| c.complete != expected)
+                || snap.edits.catalog.as_ref().is_none_or(|c| {
+                    c.unverified.contains(&group_id)
+                        || c.group(&group_id).is_none_or(|g| {
+                            !g.rows
+                                .iter()
+                                .any(|r| r.id == provider_id && r.conditions.complete.is_some())
+                        })
+                })
+            {
+                fail(provider_save::changed(&snap));
                 return;
             }
             let result = rpc
                 .call::<peer_contract::registry::ProviderSelect>(
                     &peer_contract::params::ProviderSelection {
                         id: provider_id.clone(),
-                        group_id,
+                        group_id: group_id.clone(),
                         expected,
                     },
                 )
                 .await;
-            if !result.as_ref().is_ok_and(|a| {
-                a.iter()
-                    .any(|m| m.id == provider_id && m.is_default == Some(true))
-            }) {
-                fail(
-                    "这个模型已不可用，请重新选择。 / This model is no longer available. Choose again.",
-                )
+            drop(lane);
+            if !shown.valid(rpc, &bridge.snapshot()) || !bridge.current_reader(rpc) {
+                return;
             }
+            let confirmed = result.as_ref().is_ok_and(|a| {
+                let mut defaults = a.iter().filter(|m| m.is_default == Some(true));
+                defaults
+                    .next()
+                    .is_some_and(|m| m.id == provider_id && m.group_id.as_ref() == Some(&group_id))
+                    && defaults.next().is_none()
+            });
             refresh_providers_and_catalog(rpc, bridge).await;
+            let after = bridge.snapshot();
+            if !shown.valid(rpc, &after) || !bridge.current_reader(rpc) {
+                return;
+            }
+            if !confirmed
+                || !after
+                    .edits
+                    .catalog
+                    .as_ref()
+                    .and_then(|c| c.group(&group_id))
+                    .is_some_and(|g| g.rows.iter().any(|r| r.id == provider_id && r.is_default))
+            {
+                fail(provider_save::changed(&after));
+                return;
+            }
         }
         AppCommand::StartOAuthFlow {
             domain, target_id, ..
@@ -1610,125 +1655,6 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     s.local_ollama = Some(p);
                 }
             });
-        }
-        AppCommand::QuickAddProviderAndVerify(input) => {
-            let zh = bridge.snapshot().locale.starts_with("zh");
-            bridge.update_snapshot(|s| {
-                s.quick_provider_feedback = Some(crate::state::QuickProviderFeedback {
-                    pending: true,
-                    ok: false,
-                    message: if zh {
-                        "正在验证连接并保存配置…"
-                    } else {
-                        "Verifying connection…"
-                    }
-                    .into(),
-                });
-            });
-            let legacy_provider = match input.channel_id.as_str() {
-                "anthropic"
-                | "anthropic-compatible"
-                | "glm-coding-plan-cn"
-                | "glm-coding-plan-global"
-                | "minimax-cn"
-                | "minimax-global" => "anthropic",
-                "deepseek" if input.base_url.trim_end_matches('/').ends_with("/anthropic") => {
-                    "anthropic"
-                }
-                "google-ai" => "gemini",
-                _ => "openai",
-            };
-            let mut payload = serde_json::Map::new();
-            payload.insert("name".into(), json!(input.name.trim()));
-            payload.insert("channelId".into(), json!(input.channel_id.trim()));
-            if !input.service_template_id.trim().is_empty() {
-                payload.insert(
-                    "serviceTemplateId".into(),
-                    json!(input.service_template_id.trim()),
-                );
-            }
-            payload.insert("provider".into(), json!(legacy_provider));
-            payload.insert("authMethod".into(), json!("api_key"));
-            if !input.base_url.trim().is_empty() {
-                payload.insert("baseUrl".into(), json!(input.base_url.trim()));
-            }
-            if !input.model.trim().is_empty() {
-                payload.insert("model".into(), json!(input.model.trim()));
-            }
-            if !input.api_key.trim().is_empty() {
-                payload.insert("apiKey".into(), json!(input.api_key.trim()));
-            }
-            match rpc.llm_provider_add(Value::Object(payload)).await {
-                Ok(saved) => {
-                    let group_id = saved
-                        .group_id
-                        .as_deref()
-                        .unwrap_or(saved.id.as_str())
-                        .to_owned();
-                    match rpc.llm_provider_test(&saved.id).await {
-                        Ok(tested) if tested.success => {
-                            refresh_providers_and_catalog(rpc, bridge).await;
-                            bridge.update_snapshot(|s| {
-                                s.quick_provider_feedback =
-                                    Some(crate::state::QuickProviderFeedback {
-                                        pending: false,
-                                        ok: true,
-                                        message: if zh {
-                                            format!("{} 已连通并启用。", input.name.trim())
-                                        } else {
-                                            format!("{} connected and ready.", input.name.trim())
-                                        },
-                                    });
-                            });
-                        }
-                        Ok(tested) => {
-                            let _ = rpc.llm_provider_remove_group(&group_id).await;
-                            refresh_providers_and_catalog(rpc, bridge).await;
-                            let detail = tested
-                                .error
-                                .filter(|e| !e.trim().is_empty())
-                                .unwrap_or_else(|| {
-                                    if zh {
-                                        "连接验证失败，请核对密钥或模型名称。".into()
-                                    } else {
-                                        "Verification failed. Check your key or model.".into()
-                                    }
-                                });
-                            bridge.update_snapshot(|s| {
-                                s.quick_provider_feedback =
-                                    Some(crate::state::QuickProviderFeedback {
-                                        pending: false,
-                                        ok: false,
-                                        message: detail,
-                                    });
-                            });
-                        }
-                        Err(err) => {
-                            let _ = rpc.llm_provider_remove_group(&group_id).await;
-                            refresh_providers_and_catalog(rpc, bridge).await;
-                            let msg = crate::state::delivery::error(&err, zh);
-                            bridge.update_snapshot(|s| {
-                                s.quick_provider_feedback =
-                                    Some(crate::state::QuickProviderFeedback {
-                                        pending: false,
-                                        ok: false,
-                                        message: msg,
-                                    });
-                            });
-                        }
-                    }
-                }
-                Err(err) => {
-                    let msg = crate::state::delivery::error(&err, zh);
-                    bridge.update_snapshot(|s| {
-                        s.quick_provider_feedback = Some(crate::state::QuickProviderFeedback {
-                            pending: false,
-                            ok: false,
-                            message: msg,
-                        });
-                    });
-                }
-            }
         }
         AppCommand::DiscoverLocalProjects => {
             let zh = bridge.snapshot().locale.starts_with("zh");

@@ -1,6 +1,8 @@
 //! Window-owned provider inputs. Controls observe only their own form. A
 //! result addresses that same form even when another channel is on screen.
 use super::*;
+use crate::rpc::directory::Catalog;
+type Origin = Option<std::sync::Arc<Catalog>>;
 use crate::state_wave4::{
     edits::{ProviderBaseline, Source},
     provider_save::{Outcome, ProviderSave},
@@ -25,7 +27,9 @@ pub(super) fn identity(p: &LlmProviderRecord) -> Identity {
 }
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Form {
+    shown: Signal<LlmProviderRecord>,
     pub original: Signal<Option<ProviderBaseline>>,
+    creation: Option<Signal<ProviderBaseline>>,
     pub editing_name: Signal<String>,
     pub editing_url: Signal<String>,
     pub editing_key: Signal<String>,
@@ -77,12 +81,26 @@ impl ChannelDraft {
             pending: signal(None),
         };
         effect(move || {
-            let source = live.with(|s| s.edits.source);
-            if this
-                .selected
-                .get_untracked()
-                .is_some_and(|(old, _)| old != source)
+            let (source, revoked) = live.with(|s| {
+                (
+                    s.edits.source,
+                    s.providers.is_empty() && s.settings_domain_errors.contains_key("providers"),
+                )
+            });
+            if revoked
+                || this
+                    .selected
+                    .get_untracked()
+                    .is_some_and(|(old, _)| old != source)
             {
+                this.forms.with_untracked(|all| {
+                    for (_, _, f) in all {
+                        f.editing_key.set(String::new())
+                    }
+                });
+                if revoked {
+                    this.forms.set(vec![]);
+                }
                 this.selected.set(None);
                 this.adding.set(None);
                 this.pending.set(None);
@@ -105,11 +123,11 @@ impl ChannelDraft {
             let form = sent.form;
             let mut baseline = match result {
                 Outcome::Confirmed(baseline) => *baseline,
-                Outcome::ModelAdded => {
+                Outcome::ModelAdded(next) => {
                     if form.new_model_draft.get_untracked() == sent.model {
                         form.new_model_draft.set(String::new());
                     }
-                    return;
+                    *next
                 }
                 Outcome::Budget(revision) => {
                     if let Some(mut old) = form.original.get_untracked() {
@@ -119,11 +137,13 @@ impl ChannelDraft {
                     }
                     return;
                 }
-                Outcome::Unknown | Outcome::Rejected => return,
+                Outcome::Unknown | Outcome::Rejected | Outcome::Removed => return,
             };
-            if let Some(old) = form.original.get_untracked() {
-                baseline.budget = old.budget;
-            } else {
+            let previous = form.original.get_untracked();
+            if let Some(old) = &previous {
+                baseline.budget.clone_from(&old.budget)
+            }
+            if previous.is_none_or(|old| old.id != baseline.id || old.model != baseline.model) {
                 let Some(row) = live.with_untracked(|s| {
                     s.providers
                         .iter()
@@ -133,6 +153,7 @@ impl ChannelDraft {
                     return;
                 };
                 let key = identity(&row);
+                form.shown.set(row);
                 this.forms.update(|all| {
                     all.retain(|(_, _, f)| *f != form);
                     all.push((source, key.clone(), form));
@@ -173,7 +194,21 @@ impl ChannelDraft {
     pub fn source(self) -> Source {
         self.live.with_untracked(|s| s.edits.source)
     }
-    pub fn choose(self, shown: Source, row: &LlmProviderRecord, new: bool) {
+    pub fn retained(self) -> Option<LlmProviderRecord> {
+        let (source, key) = self.selected.get()?;
+        if source != self.source() {
+            return None;
+        }
+        let form = self.lookup(source, &key)?;
+        let removed = self.live.with_untracked(|s| {
+            matches!(
+                s.edits.providers.results.get(&key.id),
+                Some((_, Outcome::Removed))
+            )
+        });
+        (!removed || form.dirty.get_untracked()).then(|| form.shown.get_untracked())
+    }
+    pub fn choose(self, shown: Source, row: &LlmProviderRecord, new: bool, catalog: Origin) {
         // Never pair an old row callback with a newer object's conditions.
         if self
             .live
@@ -181,9 +216,10 @@ impl ChannelDraft {
         {
             return;
         }
-        let (source, conditions) = self
-            .live
-            .with_untracked(|s| (s.edits.source, s.edits.conditions.get(&row.id).cloned()));
+        let source = shown;
+        if self.live.with_untracked(|s| s.edits.catalog != catalog) {
+            return;
+        }
         if new
             && let Some((_, key, _)) = self.forms.with_untracked(|all| {
                 all.iter()
@@ -203,12 +239,34 @@ impl ChannelDraft {
             return;
         }
         let key = identity(row);
-        if self.selected.get_untracked().as_ref() == Some(&(source, key.clone())) {
-            return;
-        }
-        if self.lookup(source, &key).is_none() {
+        if let Some(form) = self.lookup(source, &key) {
+            // Only an explicit selection may re-anchor a rejected draft.
+            if self.pending.get_untracked().is_none()
+                && !new
+                && let Some(old) = form.original.get_untracked()
+                && old.catalog != catalog
+                && self.live.with_untracked(|s| !s.edits.uncertain)
+            {
+                if form.editing_name.get_untracked() == old.name {
+                    form.editing_name.set(row.name.clone())
+                }
+                if form.editing_url.get_untracked() == old.url {
+                    form.editing_url.set(row.base_url.clone())
+                }
+                form.shown.set(row.clone());
+                form.original
+                    .set(Some(ProviderBaseline::capture(row, catalog, false)));
+            }
+            if self.selected.get_untracked().as_ref() == Some(&(source, key.clone())) {
+                return;
+            }
+        } else {
             let form = self.owner.run(|| Form {
-                original: signal((!new).then(|| ProviderBaseline::from(row, conditions))),
+                shown: signal(row.clone()),
+                original: signal(
+                    (!new).then(|| ProviderBaseline::capture(row, catalog.clone(), false)),
+                ),
+                creation: new.then(|| signal(ProviderBaseline::capture(row, catalog, true))),
                 editing_name: signal(row.name.clone()),
                 editing_url: signal(row.base_url.clone()),
                 editing_key: signal(String::new()),
@@ -238,6 +296,13 @@ impl ChannelDraft {
             return None;
         }
         self.lookup(source, &key)
+    }
+    pub fn removal(source: Source, row: &LlmProviderRecord, catalog: Origin) -> ProviderSave {
+        ProviderSave {
+            source,
+            operation: crate::ui::shell::next_op_id("remove"),
+            original: Some(ProviderBaseline::capture(row, catalog, false)),
+        }
     }
     pub fn begin(self, form: Form, row: &LlmProviderRecord) -> Option<ProviderSave> {
         let original = form.original.get_untracked();
@@ -287,7 +352,7 @@ impl ChannelDraft {
         Some(ProviderSave {
             source,
             operation,
-            original,
+            original: original.or_else(|| form.creation.map(|v| v.get_untracked())),
         })
     }
 }

@@ -74,6 +74,7 @@ async fn stale_desktop_default_action_cannot_replace_a_real_entry_with_the_same_
     });
     refresh_providers_and_catalog(&rpc, &bridge).await;
     let command = |id: &str| AppCommand::SetDefaultProviderModel {
+        source: bridge.snapshot().edits.source,
         provider_id: id.into(),
         group_id: "X".into(),
         expected: bridge.snapshot().edits.conditions[id].complete.clone(),
@@ -187,7 +188,7 @@ async fn provider_save_advances_only_its_confirmed_fields_and_stops_after_confli
     let state = bridge.snapshot();
     let mut row = state.providers[0].clone();
     let source = state.edits.source;
-    let mut basis = ProviderBaseline::from(&row, state.edits.conditions.get(&row.id).cloned());
+    let mut basis = ProviderBaseline::capture(&row, state.edits.catalog.clone(), false);
     let start = basis.clone();
     for (op, name, url) in [
         ("one", "B", "https://a.invalid/v1"),
@@ -219,7 +220,7 @@ async fn provider_save_advances_only_its_confirmed_fields_and_stops_after_confli
         basis = next.as_ref().clone();
     }
     let external = directory(&other).await.unwrap();
-    let external_name = external.conditions[&row.id].rename.clone();
+    let external_name = external.selection.conditions[&row.id].rename.clone();
     other.checked_request::<peer_contract::registry::ProviderApply>(json!({
         "selection":{"id":row.id,"groupId":row.group_id,"expected":external_name},"name":"Another"
     })).await.unwrap();
@@ -267,9 +268,10 @@ async fn provider_disconnect_and_revocation_invalidate_pending_before_late_reply
     let edit = ProviderSave {
         source: state.edits.source,
         operation: "stale".into(),
-        original: Some(ProviderBaseline::from(
+        original: Some(ProviderBaseline::capture(
             &row,
-            state.edits.conditions.get(&row.id).cloned(),
+            state.edits.catalog.clone(),
+            false,
         )),
     };
     row.name = "B".into();

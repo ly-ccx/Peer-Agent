@@ -89,11 +89,13 @@ pub struct SettingsCenterCallbacks {
     pub on_release_runtime_pool: Rc<dyn Fn()>,
     pub on_save_provider:
         Rc<dyn Fn(LlmProviderRecord, crate::state_wave4::provider_save::ProviderSave)>,
-    pub on_remove_provider: Rc<dyn Fn(String)>,
+    pub on_remove_provider: Rc<dyn Fn(crate::state_wave4::provider_save::ProviderSave)>,
     pub on_test_provider: Rc<dyn Fn(String)>,
     pub on_add_provider_model: ModelCallback,
-    pub on_remove_provider_model: Rc<dyn Fn(String, String)>,
-    pub on_set_default_provider_model: Rc<dyn Fn(String, String, String)>,
+    pub on_remove_provider_model:
+        Rc<dyn Fn(String, crate::state_wave4::provider_save::ProviderSave)>,
+    pub on_set_default_provider_model:
+        Rc<dyn Fn(String, String, String, crate::state_wave4::edits::Source)>,
     pub on_fetch_provider_models: Rc<dyn Fn(String, String)>,
     pub on_start_oauth: Rc<dyn Fn(String, String)>,
     pub on_submit_oauth_code: Rc<dyn Fn(String, String)>,
@@ -890,7 +892,7 @@ mod r45_settings_banner_tests {
             on_test_provider: Rc::new(|_| {}),
             on_add_provider_model: Rc::new(|_, _, _| {}),
             on_remove_provider_model: Rc::new(|_, _| {}),
-            on_set_default_provider_model: Rc::new(|_, _, _| {}),
+            on_set_default_provider_model: Rc::new(|_, _, _, _| {}),
             on_fetch_provider_models: Rc::new(|_, _| {}),
             on_start_oauth: Rc::new(|_, _| {}),
             on_submit_oauth_code: Rc::new(|_, _| {}),

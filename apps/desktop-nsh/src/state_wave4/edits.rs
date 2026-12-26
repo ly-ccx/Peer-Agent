@@ -1,6 +1,7 @@
 //! Admission and publication fences live in the same critical section as
 //! RuntimeSnapshot. No settings or model documents are cached here.
 use super::*;
+use crate::rpc::directory::{Catalog, Reading};
 use peer_contract::{
     params::{ApplyPreferencesParams, PreferenceAction, PreferenceChange},
     responses::{PreferenceView, ProviderConditions},
@@ -41,6 +42,8 @@ pub struct Publication {
     pub revisions: Revisions,
     pub conditions: BTreeMap<String, ProviderConditions>,
     pub providers: provider_save::Writes,
+    pub catalog: Option<Arc<Catalog>>,
+    pub uncertain: bool,
     pub routing_revision: String,
     pub confirmed: u64,
     pub failed: BTreeMap<String, u64>,
@@ -498,26 +501,11 @@ pub async fn write(
     Ok(())
 }
 
-pub async fn directory(
-    rpc: &PeerRpcClient,
-) -> Result<peer_contract::responses::ProviderDirectory, LocalCoreError> {
-    match rpc
-        .call::<peer_contract::registry::ProviderDirectoryRead>(&peer_contract::wire::Empty {})
-        .await
-    {
-        Err(e) if unsupported(&e) => {
-            let providers = match rpc.llm_providers_groups().await {
-                Err(e) if unsupported(&e) => rpc.llm_providers_list().await?,
-                rows => rows?,
-            };
-            Ok(peer_contract::responses::ProviderDirectory {
-                providers,
-                conditions: Default::default(),
-                routing_revision: String::new(),
-            })
-        }
-        result => result,
-    }
+pub async fn directory(rpc: &PeerRpcClient) -> Result<Reading, LocalCoreError> {
+    let ConnectionState::Connected { generation, .. } = rpc.state() else {
+        return Err(LocalCoreError::Cancelled);
+    };
+    rpc.read_providers(generation).await
 }
 pub fn clear_peer(catalog: &mut crate::rpc::RuntimeCatalogState) {
     catalog.engines.retain(|e| e.kind != "peer");
@@ -553,15 +541,21 @@ pub fn replace_peer(s: &mut RuntimeSnapshot, next: &mut crate::rpc::RuntimeCatal
     }
     sync_peer_labels(s);
 }
-pub fn install_directory(
-    s: &mut RuntimeSnapshot,
-    dir: Option<&peer_contract::responses::ProviderDirectory>,
-) {
-    provider_save::Writes::reconcile(s, dir);
+pub fn install_directory(s: &mut RuntimeSnapshot, dir: Option<&Reading>) {
+    s.edits.catalog = None;
+    if let Some(d) = dir {
+        s.edits.uncertain |= d.uncertain;
+        if !s.edits.uncertain {
+            s.edits.catalog.clone_from(&d.catalog);
+        }
+    } else {
+        provider_save::Writes::finish(s, provider_save::Outcome::Unknown);
+    }
     s.edits.conditions.clear();
     s.edits.routing_revision.clear();
     s.providers.clear();
-    if let Some(d) = dir {
+    if let Some(reading) = dir {
+        let d = &reading.selection;
         s.edits.conditions.clone_from(&d.conditions);
         s.edits.routing_revision.clone_from(&d.routing_revision);
         s.providers = decode_providers_list(&d.providers);
@@ -580,12 +574,33 @@ pub fn install_directory(
         );
     }
 }
+pub fn publish_directory(s: &mut RuntimeSnapshot, result: &Result<Reading, LocalCoreError>) {
+    match result {
+        Ok(reading) => install_directory(s, Some(reading)),
+        Err(
+            LocalCoreError::Timeout { .. }
+            | LocalCoreError::Backpressure { .. }
+            | LocalCoreError::Protocol { .. },
+        ) => {
+            // A transient failure is neither an empty directory nor proof of revocation.
+            s.edits.catalog = None;
+            s.edits.conditions.clear();
+            s.edits.routing_revision.clear();
+            s.settings_domain_errors
+                .insert("providers".into(), provider_save::read_only(s).into());
+        }
+        Err(_) => install_directory(s, None),
+    }
+}
 pub async fn budgets(rpc: &PeerRpcClient, bridge: &RuntimeBridge, ticket: Read) {
     let snapshot = bridge.snapshot();
     if !ticket.directory(rpc, &snapshot) {
         return;
     }
     for row in snapshot.providers {
+        if !ticket.directory(rpc, &bridge.snapshot()) {
+            return;
+        }
         if row.group_id.is_empty() {
             continue;
         }
@@ -596,10 +611,11 @@ pub async fn budgets(rpc: &PeerRpcClient, bridge: &RuntimeBridge, ticket: Read) 
         bridge.update_snapshot(|s| {
             current = ticket.directory(rpc, s);
             if current
-                && let Some(p) = s
-                    .providers
-                    .iter_mut()
-                    .find(|p| p.id == row.id && p.group_id == row.group_id)
+                && let Some(p) = s.providers.iter_mut().find(|p| {
+                    p.id == row.id
+                        && p.group_id == row.group_id
+                        && p.budget_revision == row.budget_revision
+                })
             {
                 apply_channel_budget_response(p, &value);
                 crate::rpc::usage::reconcile_budget_cards(&mut s.usage_state, &s.providers);
@@ -620,6 +636,8 @@ pub struct ProviderBaseline {
     pub url: String,
     pub conditions: Option<ProviderConditions>,
     pub budget: String,
+    pub catalog: Option<Arc<Catalog>>,
+    pub creating: bool,
 }
 impl ProviderBaseline {
     pub fn from(row: &LlmProviderRecord, conditions: Option<ProviderConditions>) -> Self {
@@ -631,8 +649,18 @@ impl ProviderBaseline {
             url: row.base_url.clone(),
             conditions,
             budget: row.budget_revision.clone(),
+            catalog: None,
+            creating: false,
         }
     }
+    pub fn capture(row: &LlmProviderRecord, catalog: Option<Arc<Catalog>>, creating: bool) -> Self {
+        Self {
+            catalog,
+            creating,
+            ..Self::from(row, None)
+        }
+    }
+    #[cfg(test)]
     pub fn patch(&self, row: &LlmProviderRecord) -> Option<Value> {
         if self.id != row.id || self.group != row.group_id {
             return None;

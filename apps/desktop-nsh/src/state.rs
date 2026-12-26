@@ -819,7 +819,7 @@ pub enum AppCommand {
         Box<LlmProviderRecord>,
         crate::state_wave4::provider_save::ProviderSave,
     ),
-    RemoveProvider(String),
+    RemoveProvider(crate::state_wave4::provider_save::ProviderSave),
     TestProvider(String),
     AddProviderModel {
         edit: crate::state_wave4::provider_save::ProviderSave,
@@ -828,9 +828,10 @@ pub enum AppCommand {
     },
     RemoveProviderModel {
         provider_id: String,
-        group_id: String,
+        edit: crate::state_wave4::provider_save::ProviderSave,
     },
     SetDefaultProviderModel {
+        source: crate::state_wave4::edits::Source,
         expected: String,
         provider_id: String,
         group_id: String,
@@ -1683,33 +1684,33 @@ impl RuntimeBridge {
             }
             return;
         }
+        static NEXT_PICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         if matches!(
             &cmd,
             AppCommand::SaveProvider(..)
+                | AppCommand::RemoveProvider(_)
+                | AppCommand::RemoveProviderModel { .. }
                 | AppCommand::AddProviderModel { .. }
                 | AppCommand::SaveChannelBudget { .. }
         ) {
             use crate::state_wave4::provider_save::{Outcome, Writes};
             let tx = self.worker_tx.lock().ok().and_then(|tx| tx.clone());
+            let mut preview =
+                runtime_picks::previews(&cmd).then(|| self.pending_picks.lock().unwrap());
             self.update_snapshot(|s| {
-                let accepted = match &cmd {
-                    AppCommand::SaveProvider(row, edit) => Writes::admit(s, row, edit),
-                    AppCommand::AddProviderModel { edit, .. }
-                    | AppCommand::SaveChannelBudget { edit, .. } => Writes::admit_related(s, edit),
-                    _ => false,
-                };
-                if accepted && !tx.is_some_and(|tx| tx.send(cmd.clone()).is_ok()) {
-                    Writes::finish(s, Outcome::Rejected);
+                if Writes::admit_command(s, &cmd) {
+                    if !tx.is_some_and(|tx| tx.send(cmd.clone()).is_ok()) {
+                        Writes::finish(s, Outcome::Rejected);
+                    } else if let Some(queue) = preview.as_mut() {
+                        queue.push_back((NEXT_PICK.fetch_add(1, Ordering::Relaxed), false, cmd));
+                    }
                 }
             });
             return;
         }
         if matches!(
             cmd,
-            AppCommand::RemoveProvider(_)
-                | AppCommand::RemoveProviderModel { .. }
-                | AppCommand::SetDefaultProviderModel { .. }
-                | AppCommand::UpdateModelRouting { .. }
+            AppCommand::SetDefaultProviderModel { .. } | AppCommand::UpdateModelRouting { .. }
         ) {
             self.update_snapshot(|s| s.edits.directory += 1);
         }
@@ -1856,8 +1857,6 @@ impl RuntimeBridge {
             if let Ok(mut queue) = self.pending_picks.lock()
                 && tx.send(cmd.clone()).is_ok()
             {
-                static NEXT_PICK: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(1);
                 queue.push_back((NEXT_PICK.fetch_add(1, Ordering::Relaxed), false, cmd));
                 self.snapshot_version.fetch_add(1, Ordering::Release);
                 self.ui_wake.notify_waiters();

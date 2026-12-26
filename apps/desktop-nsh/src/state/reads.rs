@@ -104,6 +104,9 @@ pub(super) fn changed(old: &RuntimeSnapshot, s: &mut RuntimeSnapshot) {
         s.edits.directory += 1;
         s.edits.probe += 1;
         s.edits.conditions.clear();
+        s.edits.catalog = None;
+        s.providers.clear();
+        crate::state_wave4::edits::clear_peer(&mut s.runtime_catalog);
         s.edits.providers = Default::default();
         s.edits.routing_revision.clear();
         s.edits.revisions.clear();
